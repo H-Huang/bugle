@@ -2,6 +2,7 @@ export type SettingsTabKey =
   | "dashcam"
   | "voice"
   | "agents"
+  | "tools"
   | "models"
   | "shortcuts"
   | "privacy"
@@ -84,6 +85,14 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ["noise", "gate", "vad", "threshold", "quiet", "noisy", "hands-free", "fan"],
   },
   {
+    id: "voice-ask-send-keyword",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Ask mode voice send keyword",
+    description: "Say a configurable keyword (e.g. “send it”) in Ask mode to submit hands-free",
+    keywords: ["keyword", "send", "submit", "over", "ask", "hands-free", "voice", "trigger", "phrase"],
+  },
+  {
     id: "voice-dictionary",
     tab: "voice",
     tabLabel: "Voice",
@@ -155,8 +164,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     tab: "shortcuts",
     tabLabel: "Shortcuts",
     title: "Global keyboard shortcuts",
-    description: "Record custom hotkeys for Voice Type, Attach Context, Capture & Ask, Stealth, Flag",
-    keywords: ["hotkey", "shortcut", "keybinding", "voice type", "dictate", "attach", "stealth", "toggle", "flag"],
+    description: "Record custom hotkeys for Voice Type, Send Spoken Ask (⌥↩), Attach Context, Capture & Ask, Stealth, Flag",
+    keywords: ["hotkey", "shortcut", "keybinding", "voice type", "dictate", "send", "enter", "ask", "attach", "stealth", "toggle", "flag"],
   },
   // Privacy & Triggers
   {
@@ -207,6 +216,15 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     title: "Dev flight recorder",
     description: "5-min pre-DSP RAM ring, rolling clips, and 60s issue flag bundles",
     keywords: ["flight", "recorder", "flag", "debug", "repro", "dev", "dsp", "logs"],
+  },
+  // Tools & Extensions
+  {
+    id: "tools-installed",
+    tab: "tools",
+    tabLabel: "Tools",
+    title: "Installed tools & extensions",
+    description: "Enable declarative tool.json prompt tools and local/remote agent-bus plugins",
+    keywords: ["tools", "plugins", "extensions", "sdk", "custom", "tool.json", "starter", "api"],
   },
 ];
 

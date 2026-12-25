@@ -1,6 +1,8 @@
 import {
+  createContext,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -23,6 +25,7 @@ import {
   MessageSquareText,
   Mic,
   MicOff,
+  Puzzle,
   Save,
   Scale,
   Send,
@@ -48,7 +51,9 @@ import {
 } from "../lib/transcriptSections";
 import type {
   CallInspectLens,
+  CustomTranscriptAction,
   FlaggedExcerpt,
+  InstalledTool,
   RecordAssistMode,
   SavedTranscriptSummary,
   SaveTranscriptContextInput,
@@ -267,6 +272,14 @@ function renderTextWithFlaggedPhrases(text: string, phrases: string[]) {
 
 type PresetInspectLens = Exclude<CallInspectLens, "custom">;
 
+const CustomTranscriptActionsContext = createContext<{
+  actions: CustomTranscriptAction[];
+  onRun: (toolId: string, actionId: string, excerpt: string) => void;
+}>({
+  actions: [],
+  onRun: () => {},
+});
+
 const EXCERPT_LENS_ACTIONS: Array<{
   id: PresetInspectLens;
   label: string;
@@ -362,6 +375,7 @@ const InlineExcerptActions = memo(function InlineExcerptActions({
   const [copiedExcerpt, triggerCopiedExcerpt] = useTransientFlag(1300);
   const trayRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const customTools = useContext(CustomTranscriptActionsContext);
 
   useEffect(() => {
     if (!autoFocus) return;
@@ -486,6 +500,26 @@ const InlineExcerptActions = memo(function InlineExcerptActions({
               </button>
             );
           })}
+          {customTools.actions.map((toolAction) => (
+            <button
+              key={`${toolAction.toolId}:${toolAction.actionId}`}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                customTools.onRun(toolAction.toolId, toolAction.actionId, excerpt);
+                onClose();
+              }}
+              title={
+                toolAction.hint
+                  ? `${toolAction.hint} (${toolAction.toolName})`
+                  : `Run ${toolAction.toolName}`
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-fuchsia-400/35 bg-fuchsia-500/15 px-1.5 py-0.5 text-[10px] font-medium text-fuchsia-100 transition hover:border-fuchsia-300/55 hover:bg-fuchsia-500/25"
+            >
+              <Puzzle className="h-2.5 w-2.5 shrink-0 text-fuchsia-300" />
+              <span>{toolAction.label}</span>
+            </button>
+          ))}
         </div>
 
         <div className="flex items-center gap-0.5">
@@ -1114,8 +1148,89 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const [speakerNameDraft, setSpeakerNameDraft] = useState("");
   const [speakerSaving, setSpeakerSaving] = useState(false);
   const [speakerError, setSpeakerError] = useState<string | null>(null);
+  const [installedTools, setInstalledTools] = useState<InstalledTool[]>([]);
   const activeRef = useRef(active);
   activeRef.current = active;
+
+  useEffect(() => {
+    let disposed = false;
+    const loadTools = () => {
+      const fn = api.listInstalledTools;
+      if (typeof fn !== "function") return;
+      Promise.resolve(fn())
+        .then((tools) => {
+          if (!disposed && Array.isArray(tools)) {
+            setInstalledTools(tools);
+          }
+        })
+        .catch(() => {});
+    };
+    loadTools();
+    let unlisten: (() => void) | undefined;
+    if (typeof api.onHudEvent === "function") {
+      Promise.resolve(
+        api.onHudEvent((evt) => {
+          if (evt.type === "toolsUpdated") {
+            loadTools();
+          }
+        })
+      )
+        .then((fn) => {
+          if (typeof fn !== "function") return;
+          if (disposed) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const customTranscriptActions = useMemo<CustomTranscriptAction[]>(() => {
+    const out: CustomTranscriptAction[] = [];
+    for (const tool of installedTools) {
+      if (!tool.enabled) continue;
+      for (const slot of tool.manifest.slots) {
+        if (slot.type === "transcriptAction") {
+          out.push({
+            toolId: tool.manifest.id,
+            toolName: tool.manifest.name,
+            actionId: slot.id,
+            label: slot.label,
+            hint: slot.hint ?? tool.manifest.description,
+          });
+        }
+      }
+    }
+    return out;
+  }, [installedTools]);
+
+  const handleRunCustomToolAction = useCallback(
+    (toolId: string, actionId: string, excerpt: string) => {
+      if (typeof api.invokeCustomToolAction !== "function") return;
+      void api
+        .invokeCustomToolAction({
+          toolId,
+          actionId,
+          selectedText: excerpt,
+        })
+        .catch(() => {});
+    },
+    []
+  );
+
+  const customToolsContextValue = useMemo(
+    () => ({
+      actions: customTranscriptActions,
+      onRun: handleRunCustomToolAction,
+    }),
+    [customTranscriptActions, handleRunCustomToolAction]
+  );
 
   const sections = useMemo(
     () => buildTranscriptSections(transcripts),
@@ -1840,6 +1955,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const showStandaloneUserInterim = Boolean(interimUser) && !attachUserInline;
 
   return (
+    <CustomTranscriptActionsContext.Provider value={customToolsContextValue}>
     <div
       className={`flex min-h-0 flex-col border-b border-white/10 bg-emerald-950/20 px-3 py-2 ${
         expandToFill ? "flex-1" : "max-h-[48%] shrink-0"
@@ -2907,5 +3023,6 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         )}
       </div>
     </div>
+    </CustomTranscriptActionsContext.Provider>
   );
 });

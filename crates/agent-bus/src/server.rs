@@ -31,11 +31,11 @@ pub type CaptureCallback = Arc<
 const MAX_CARD_ID_CHARS: usize = 128;
 const MAX_CARD_TITLE_CHARS: usize = 512;
 const MAX_CARD_SUBTITLE_CHARS: usize = 512;
-const MAX_CARD_MARKDOWN_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_CARD_MARKDOWN_BYTES: usize = 128 * 1024;
 const MAX_CARD_ACTIONS: usize = 16;
 const MAX_WS_CONNECTIONS: usize = 32;
-const MAX_WS_FRAME_BYTES: usize = 128 * 1024;
-const MAX_WS_MESSAGE_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_WS_FRAME_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_WS_MESSAGE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub struct BusServerState {
@@ -45,8 +45,12 @@ pub struct BusServerState {
     pub events_tx: broadcast::Sender<HudEvent>,
     pub on_capture: CaptureCallback,
     pub clips_dir: Arc<RwLock<Option<String>>>,
-    ws_conn_limit: Arc<Semaphore>,
-    capture_lock: Arc<Semaphore>,
+    pub tool_registry: Arc<hud_sdk::ToolRegistry>,
+    pub tool_tokens: Arc<hud_sdk::ToolTokenStore>,
+    pub transcription_leases: Arc<hud_sdk::TranscriptionLeaseManager>,
+    pub tool_bridge: Arc<crate::tools_api::ToolBusBridge>,
+    pub(crate) ws_conn_limit: Arc<Semaphore>,
+    pub(crate) capture_lock: Arc<Semaphore>,
 }
 
 impl BusServerState {
@@ -78,6 +82,11 @@ impl BusServerState {
             })
         });
 
+        let default_tools_dir = dirs::config_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("computer-hud")
+            .join("tools");
+
         Self {
             token,
             store,
@@ -85,6 +94,10 @@ impl BusServerState {
             events_tx,
             on_capture: capture_cb,
             clips_dir: Arc::new(RwLock::new(None)),
+            tool_registry: Arc::new(hud_sdk::ToolRegistry::new(default_tools_dir)),
+            tool_tokens: Arc::new(hud_sdk::ToolTokenStore::new()),
+            transcription_leases: Arc::new(hud_sdk::TranscriptionLeaseManager::new()),
+            tool_bridge: Arc::new(crate::tools_api::ToolBusBridge::default()),
             ws_conn_limit: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
             capture_lock: Arc::new(Semaphore::new(1)),
         }
@@ -92,6 +105,25 @@ impl BusServerState {
 
     pub fn with_clips_dir(mut self, clips_dir: Arc<RwLock<Option<String>>>) -> Self {
         self.clips_dir = clips_dir;
+        self
+    }
+
+    pub fn with_tool_bridge(mut self, bridge: Arc<crate::tools_api::ToolBusBridge>) -> Self {
+        self.tool_bridge = bridge;
+        self
+    }
+
+    pub fn with_tool_runtime(
+        mut self,
+        registry: Arc<hud_sdk::ToolRegistry>,
+        tokens: Arc<hud_sdk::ToolTokenStore>,
+        leases: Arc<hud_sdk::TranscriptionLeaseManager>,
+        bridge: Arc<crate::tools_api::ToolBusBridge>,
+    ) -> Self {
+        self.tool_registry = registry;
+        self.tool_tokens = tokens;
+        self.transcription_leases = leases;
+        self.tool_bridge = bridge;
         self
     }
 
@@ -189,7 +221,7 @@ fn truncate_chars(s: &mut String, max_chars: usize) {
     }
 }
 
-fn truncate_bytes_utf8(s: &mut String, max_bytes: usize) {
+pub(crate) fn truncate_bytes_utf8(s: &mut String, max_bytes: usize) {
     if s.len() > max_bytes {
         let mut idx = max_bytes;
         while idx > 0 && !s.is_char_boundary(idx) {
@@ -199,7 +231,7 @@ fn truncate_bytes_utf8(s: &mut String, max_bytes: usize) {
     }
 }
 
-fn sanitize_and_validate_card(card: &mut HudCard) -> std::result::Result<(), String> {
+pub(crate) fn sanitize_and_validate_card(card: &mut HudCard) -> std::result::Result<(), String> {
     let trimmed_id = card.id.trim().to_string();
     if trimmed_id.is_empty() {
         return Err("card id must not be empty".to_string());
@@ -242,6 +274,7 @@ pub fn build_router(state: BusServerState) -> Router {
         .route("/api/cards/{id}", delete(delete_card_handler))
         .route("/mcp", post(mcp_handler))
         .route("/ws", get(ws_handler))
+        .merge(crate::tools_api::tool_api_router())
         .layer(middleware::from_fn(check_host_header))
         .layer(cors)
         .with_state(state)
@@ -310,7 +343,7 @@ async fn health_handler() -> impl IntoResponse {
 
 /// Strips large base64 thumbnail blobs from snapshots returned over text-oriented MCP/REST
 /// endpoints to prevent megabyte-scale JSON responses and LLM token waste.
-fn strip_snapshot_thumb(mut snap: ContextSnapshot) -> ContextSnapshot {
+pub(crate) fn strip_snapshot_thumb(mut snap: ContextSnapshot) -> ContextSnapshot {
     snap.screenshot_thumb_base64 = None;
     snap
 }

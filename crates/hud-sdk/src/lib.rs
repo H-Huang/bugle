@@ -1,0 +1,336 @@
+pub mod leases;
+pub mod registry;
+pub mod tokens;
+
+pub use leases::{
+    AudioStreamKind, LeaseTransition, TranscriptionLeaseInfo, TranscriptionLeaseManager,
+    TranscriptionLeaseRequest,
+};
+pub use registry::{
+    render_prompt_template, starter_action_items_tool_json, PromptTemplateVars, ToolRegistry,
+};
+pub use tokens::{ToolPrincipal, ToolTokenStore};
+
+use anyhow::Result;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use shared_types::{ContextSnapshot, HudCard, HudEvent, TranscriptSegment};
+use std::collections::HashMap;
+use tokio::sync::broadcast;
+
+/// Explicit capability scopes declared by a tool in its manifest.
+///
+/// Enforced on both in-process declarative tools and out-of-process `agent-bus` tools via
+/// per-tool scoped bearer tokens.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCapability {
+    TranscriptRead,
+    TranscriptionLease,
+    ScreenOcr,
+    ScreenCapture,
+    MemorySearch,
+    LlmStream,
+    InputType,
+    AgentDispatch,
+    UiCards,
+}
+
+impl ToolCapability {
+    pub fn is_sensitive(self) -> bool {
+        matches!(
+            self,
+            Self::ScreenCapture | Self::InputType | Self::TranscriptionLease | Self::AgentDispatch
+        )
+    }
+}
+
+/// Declarative UI surfaces where an installed tool can appear in the HUD shell.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum UiSlot {
+    /// Pinned button in the HUD rail / top action bar.
+    Rail {
+        id: String,
+        label: String,
+        #[serde(default)]
+        icon: Option<String>,
+    },
+    /// Button in the inline action tray when clicking a transcript section.
+    TranscriptAction {
+        id: String,
+        label: String,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        hint: Option<String>,
+    },
+    /// Global shortcut trigger (reserved for future shortcut binding).
+    Hotkey {
+        id: String,
+        default_shortcut: String,
+    },
+    /// Auto-surfaces when focused app or URL matches.
+    ContextRule {
+        #[serde(default)]
+        apps: Vec<String>,
+        #[serde(default)]
+        url_patterns: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ToolRuntime {
+    /// Built directly into the host binary.
+    Builtin,
+    /// Zero-code declarative `tool.json` prompt/action tool executed in-process.
+    Declarative,
+    /// Local child process spawned by the host with `COMPUTER_HUD_BUS_URL` + scoped token.
+    Process {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: HashMap<String, String>,
+    },
+    /// External/remote tool connecting dynamically over `agent-bus`.
+    External,
+}
+
+/// Context inputs gathered by the host before executing a declarative `tool.json` prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarativeInputs {
+    #[serde(default = "default_true")]
+    pub selected_text: bool,
+    #[serde(default = "default_transcript_window_secs")]
+    pub transcript_window_secs: u64,
+    #[serde(default = "default_true")]
+    pub include_screen_ocr: bool,
+    #[serde(default)]
+    pub include_screenshot: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_transcript_window_secs() -> u64 {
+    120
+}
+
+impl Default for DeclarativeInputs {
+    fn default() -> Self {
+        Self {
+            selected_text: true,
+            transcript_window_secs: default_transcript_window_secs(),
+            include_screen_ocr: true,
+            include_screenshot: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarativePrompt {
+    pub system: String,
+    pub user: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarativeOutputAction {
+    pub id: String,
+    pub label: String,
+    /// Built-in card action behavior: `"copy_card"` or `"type_card"`.
+    #[serde(default = "default_copy_action")]
+    pub builtin: String,
+}
+
+fn default_copy_action() -> String {
+    "copy_card".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarativeOutput {
+    #[serde(default = "default_output_target")]
+    pub target: String,
+    #[serde(default)]
+    pub card_title: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<DeclarativeOutputAction>,
+}
+
+fn default_output_target() -> String {
+    "hudCard".to_string()
+}
+
+impl Default for DeclarativeOutput {
+    fn default() -> Self {
+        Self {
+            target: default_output_target(),
+            card_title: None,
+            actions: vec![DeclarativeOutputAction {
+                id: "copy".to_string(),
+                label: "Copy".to_string(),
+                builtin: "copy_card".to_string(),
+            }],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclarativeToolSpec {
+    #[serde(default)]
+    pub inputs: DeclarativeInputs,
+    pub prompt: DeclarativePrompt,
+    #[serde(default)]
+    pub output: DeclarativeOutput,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolManifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub capabilities: Vec<ToolCapability>,
+    #[serde(default)]
+    pub slots: Vec<UiSlot>,
+    #[serde(default = "default_runtime")]
+    pub runtime: ToolRuntime,
+    #[serde(default)]
+    pub declarative: Option<DeclarativeToolSpec>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_version() -> String {
+    "0.1.0".to_string()
+}
+
+fn default_runtime() -> ToolRuntime {
+    ToolRuntime::Declarative
+}
+
+impl ToolManifest {
+    pub fn has_capability(&self, cap: ToolCapability) -> bool {
+        self.capabilities.contains(&cap)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let id = self.id.trim();
+        if id.is_empty() || id.len() > 96 {
+            anyhow::bail!("tool id must be 1..=96 characters");
+        }
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            anyhow::bail!("tool id `{id}` contains invalid characters (allowed: a-zA-Z0-9._-)");
+        }
+        if self.name.trim().is_empty() {
+            anyhow::bail!("tool `{id}` must have a non-empty name");
+        }
+        match &self.runtime {
+            ToolRuntime::Declarative => {
+                let spec = self.declarative.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("declarative tool `{id}` requires a `prompt` / `declarative` spec")
+                })?;
+                if spec.prompt.user.trim().is_empty() {
+                    anyhow::bail!("declarative tool `{id}` must have a non-empty `prompt.user`");
+                }
+            }
+            ToolRuntime::Process { command, .. } => {
+                if command.trim().is_empty() {
+                    anyhow::bail!("process tool `{id}` requires a non-empty `runtime.command`");
+                }
+            }
+            ToolRuntime::Builtin | ToolRuntime::External => {}
+        }
+        Ok(())
+    }
+}
+
+/// View of an installed or dynamically registered tool returned to the UI & API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledTool {
+    pub manifest: ToolManifest,
+    pub enabled: bool,
+    pub running: bool,
+    #[serde(default)]
+    pub source_dir: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Payload delivered when a user invokes a tool slot action (e.g. clicking a transcript action).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolActionPayload {
+    #[serde(default)]
+    pub selected_text: Option<String>,
+    #[serde(default)]
+    pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub extra: serde_json::Value,
+}
+
+/// Request from a tool to run an LLM completion via the host's configured model provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolLlmRequest {
+    pub system_prompt: String,
+    pub user_prompt: String,
+    #[serde(default)]
+    pub include_screenshot: bool,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+/// Stable host capability contract exposed to native `HudTool` implementations.
+#[async_trait]
+pub trait HudHostApi: Send + Sync {
+    async fn acquire_transcription(&self, req: TranscriptionLeaseRequest) -> Result<String>;
+    async fn release_transcription(&self, lease_id: &str) -> Result<()>;
+    fn subscribe_events(&self) -> broadcast::Receiver<HudEvent>;
+    async fn get_current_context(&self) -> Result<Option<ContextSnapshot>>;
+    async fn capture_screen(&self) -> Result<ContextSnapshot>;
+    async fn get_transcript_window(&self, seconds: u64) -> Result<Vec<TranscriptSegment>>;
+    async fn complete_llm(&self, req: ToolLlmRequest) -> Result<String>;
+    async fn type_text(&self, text: &str) -> Result<()>;
+    async fn upsert_card(&self, card: HudCard) -> Result<HudCard>;
+    async fn dismiss_card(&self, card_id: &str) -> Result<bool>;
+}
+
+/// Trait implemented by native in-process Rust tools (both built-in MIT tools and
+/// optional private crates linked into commercial builds).
+#[async_trait]
+pub trait HudTool: Send + Sync {
+    fn manifest(&self) -> &ToolManifest;
+
+    async fn on_event(&self, _event: &HudEvent, _host: &dyn HudHostApi) -> Result<()> {
+        Ok(())
+    }
+
+    async fn on_action(
+        &self,
+        action_id: &str,
+        payload: ToolActionPayload,
+        host: &dyn HudHostApi,
+    ) -> Result<()>;
+}

@@ -17,6 +17,7 @@ import type {
   DiscoveredSession,
   FastPreviewFrame,
   HudEvent,
+  InstalledTool,
   McpClientStatus,
   McpInstallResult,
   PermissionStatus,
@@ -102,7 +103,13 @@ export const api = {
   flagDictationDrop: (args: {
     cardId: string;
     expectedNote?: string | null;
-  }) => invoke<DictationReproSummary>("flag_dictation_drop", args),
+    correctedText?: string | null;
+  }) =>
+    invoke<DictationReproSummary>("flag_dictation_drop", {
+      cardId: args.cardId,
+      expectedNote: args.expectedNote ?? null,
+      correctedText: args.correctedText ?? null,
+    }),
   flagRecordMishear: (args?: {
     expectedNote?: string | null;
     excerpt?: string | null;
@@ -161,6 +168,24 @@ export const api = {
     invoke<ToolRouteState>("set_tool_overrides", { overrides }),
   setVoiceAppAction: (appName: string, action: "type" | "ask" | "auto") =>
     invoke<ToolRouteState>("set_voice_app_action", { appName, action }),
+  listInstalledTools: () => invoke<InstalledTool[]>("list_installed_tools"),
+  reloadInstalledTools: () => invoke<InstalledTool[]>("reload_installed_tools"),
+  setToolEnabled: (toolId: string, enabled: boolean) =>
+    invoke<InstalledTool[]>("set_tool_enabled", { toolId, enabled }),
+  invokeCustomToolAction: (args: {
+    toolId: string;
+    actionId: string;
+    selectedText?: string | null;
+    customPrompt?: string | null;
+  }) =>
+    invoke<void>("invoke_custom_tool_action", {
+      toolId: args.toolId,
+      actionId: args.actionId,
+      selectedText: args.selectedText ?? null,
+      customPrompt: args.customPrompt ?? null,
+    }),
+  openToolsFolder: () => invoke<void>("open_tools_folder"),
+  createStarterTool: () => invoke<InstalledTool[]>("create_starter_tool"),
   setCallMode: (enabled: boolean) => invoke<boolean>("set_call_mode", { enabled }),
   toggleCallMic: () => invoke<boolean>("toggle_call_mic"),
   setCallAutoAnswer: (enabled: boolean) =>
@@ -263,6 +288,7 @@ export const api = {
     }),
   startVoiceRecording: () => invoke<void>("start_voice_recording"),
   stopVoiceAndSubmit: () => invoke<void>("stop_voice_and_submit"),
+  sendActiveAskVoice: () => invoke<boolean>("send_active_ask_voice"),
   cancelActiveStream: () => invoke<void>("cancel_active_stream"),
   dismissCard: (cardId: string) => invoke<boolean>("dismiss_card", { cardId }),
   clearCards: (scope?: "all" | "call" | "activity") =>

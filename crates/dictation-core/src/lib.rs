@@ -5,7 +5,8 @@ pub mod record;
 pub mod text_pipeline;
 
 pub use text_pipeline::{
-    extract_canonical_terms, parse_vocabulary_entry, remove_filler_words, DictationTextPipeline,
+    extract_canonical_terms, match_trailing_send_keyword, parse_vocabulary_entry,
+    primary_send_keyword, remove_filler_words, DictationTextPipeline, TrailingKeywordMatch,
     VocabEntry,
 };
 

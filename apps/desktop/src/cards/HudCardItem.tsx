@@ -9,7 +9,6 @@ import {
   FolderOpen,
   Loader2,
   Mic,
-  Pencil,
   Send,
   Sparkles,
   Webhook,
@@ -29,19 +28,17 @@ interface Props {
   onDismiss: (cardId: string) => void;
   onCopy: (text: string) => void;
   onAction: (card: HudCard, action: HudCardAction) => void;
-  onFixTranscript?: (args: {
-    cardId: string;
-    clipId?: string | null;
-    rawText: string;
-    correctedText: string;
-  }) => Promise<void>;
   onFlagDrop?: (args: {
     cardId: string;
     expectedNote?: string | null;
+    correctedText?: string | null;
   }) => Promise<void>;
   onOpenReprosFolder?: () => void;
-  autoEdit?: boolean;
-  onAutoEditConsumed?: () => void;
+  sendAskHotkeyLabel?: string;
+  onSendAskVoice?: () => void;
+  onAskDraft?: (prompt: string) => void;
+  autoFlag?: boolean;
+  onAutoFlagConsumed?: () => void;
 }
 
 function summarizeDictationAlert(
@@ -126,90 +123,85 @@ export const HudCardItem = memo(function HudCardItem({
   onDismiss,
   onCopy,
   onAction,
-  onFixTranscript,
   onFlagDrop,
   onOpenReprosFolder,
-  autoEdit,
-  onAutoEditConsumed,
+  sendAskHotkeyLabel,
+  onSendAskVoice,
+  onAskDraft,
+  autoFlag,
+  onAutoFlagConsumed,
 }: Props) {
   const [copied, triggerCopied] = useTransientFlag(1400);
-  const [editing, setEditing] = useState(false);
-  const [editDraft, setEditDraft] = useState("");
-  const [savingFix, setSavingFix] = useState(false);
-  const editInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [flagging, setFlagging] = useState(false);
+  const [flagOriginalText, setFlagOriginalText] = useState("");
+  const [editDraft, setEditDraft] = useState("");
   const [flagNote, setFlagNote] = useState("");
   const [savingFlag, setSavingFlag] = useState(false);
+  const editInputRef = useRef<HTMLTextAreaElement | null>(null);
   const flagInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    if (flagging && flagInputRef.current) {
-      flagInputRef.current.focus();
-    }
-  }, [flagging]);
+  const canEditTranscript = card.status !== "error";
 
-  const submitFlagDrop = async (overrideNote?: string) => {
-    if (!onFlagDrop || savingFlag) return;
-    setSavingFlag(true);
-    try {
-      const note = (overrideNote ?? flagNote).trim();
-      await onFlagDrop({
-        cardId: card.id,
-        expectedNote: note || null,
-      });
-      setFlagging(false);
-      setFlagNote("");
-    } finally {
-      setSavingFlag(false);
-    }
+  const openFlagComposer = () => {
+    setFlagOriginalText(card.markdown);
+    setEditDraft(card.markdown);
+    setFlagNote("");
+    setFlagging(true);
+  };
+
+  const closeFlagComposer = () => {
+    setFlagging(false);
+    setFlagOriginalText("");
+    setEditDraft("");
+    setFlagNote("");
   };
 
   useEffect(() => {
-    if (autoEdit && !editing && card.markdown.trim()) {
+    if (autoFlag && !flagging) {
+      setFlagOriginalText(card.markdown);
       setEditDraft(card.markdown);
-      setEditing(true);
-      onAutoEditConsumed?.();
+      setFlagNote("");
+      setFlagging(true);
+      onAutoFlagConsumed?.();
     }
-  }, [autoEdit, editing, card.markdown, onAutoEditConsumed]);
+  }, [autoFlag, flagging, card.markdown, onAutoFlagConsumed]);
 
   useEffect(() => {
-    if (editing && editInputRef.current) {
+    if (!flagging) return;
+    if (canEditTranscript && editInputRef.current) {
       editInputRef.current.focus();
       editInputRef.current.setSelectionRange(
         editInputRef.current.value.length,
         editInputRef.current.value.length
       );
+    } else if (flagInputRef.current) {
+      flagInputRef.current.focus();
     }
-  }, [editing]);
+  }, [flagging, canEditTranscript]);
 
-  const startEditing = () => {
-    setEditDraft(card.markdown);
-    setEditing(true);
-  };
+  const hasTranscriptEdit =
+    canEditTranscript &&
+    Boolean(editDraft.trim()) &&
+    editDraft.trim() !== flagOriginalText.trim();
 
-  const cancelEditing = () => {
-    setEditing(false);
-    setEditDraft("");
-  };
-
-  const submitFix = async () => {
-    if (!onFixTranscript || savingFix) return;
-    const cleaned = editDraft.trim();
-    if (!cleaned || cleaned === card.markdown.trim()) {
-      setEditing(false);
-      return;
-    }
-    setSavingFix(true);
+  const submitFlagDrop = async (opts?: {
+    overrideNote?: string;
+    skipEdit?: boolean;
+  }) => {
+    if (!onFlagDrop || savingFlag) return;
+    setSavingFlag(true);
     try {
-      await onFixTranscript({
+      const note = (opts?.overrideNote ?? flagNote).trim();
+      const edited =
+        !opts?.skipEdit && hasTranscriptEdit ? editDraft.trim() : null;
+      await onFlagDrop({
         cardId: card.id,
-        clipId: card.metadata?.clipId ?? null,
-        rawText: card.metadata?.rawTranscript || card.markdown,
-        correctedText: cleaned,
+        expectedNote: note || null,
+        correctedText: edited,
       });
-      setEditing(false);
+      closeFlagComposer();
     } finally {
-      setSavingFix(false);
+      setSavingFlag(false);
     }
   };
 
@@ -222,6 +214,8 @@ export const HudCardItem = memo(function HudCardItem({
   };
 
   const kind = classifyCard(card);
+  const isAskListeningCard = card.source === "ask-listening";
+  const isAskDraftCard = card.source === "ask-draft";
   const isRecordCard =
     !card.source.startsWith("call-inspect:") &&
     (card.source.startsWith("call:") || card.metadata?.targetMode === "call");
@@ -231,18 +225,28 @@ export const HudCardItem = memo(function HudCardItem({
     card.source === "call:questions" ||
     card.source === "call:summary" ||
     card.source === "call:flagged";
-  const recordPromptSubtitle =
-    isRecordCard &&
-    card.subtitle?.trim() &&
-    card.subtitle.trim() !== "Using visible screen context"
-      ? card.subtitle.trim()
+  const rawSubtitle = card.subtitle?.trim() || "";
+  const isGenericStatusSubtitle =
+    !rawSubtitle ||
+    rawSubtitle === "Using visible screen context" ||
+    rawSubtitle === "Finalizing question..." ||
+    rawSubtitle.startsWith("Listening about ") ||
+    rawSubtitle.startsWith("Draft from ");
+  const promptSubtitle =
+    !isAskListeningCard &&
+    !isAskDraftCard &&
+    kind === "ai" &&
+    !isGenericStatusSubtitle
+      ? rawSubtitle
       : null;
   const isLogEntry = kind === "dictation" || kind === "screenshot" || kind === "paste";
   const isPlainTextBody =
-    isLogEntry &&
-    kind !== "screenshot" &&
-    card.status !== "error" &&
-    card.status !== "info";
+    isAskListeningCard ||
+    isAskDraftCard ||
+    (isLogEntry &&
+      kind !== "screenshot" &&
+      card.status !== "error" &&
+      card.status !== "info");
   const meta = extractCompactMeta(card.subtitle);
   const ctxMeta = card.metadata ?? undefined;
   const dictationAlert =
@@ -379,23 +383,25 @@ export const HudCardItem = memo(function HudCardItem({
       <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-400" />
     );
 
-  const labelText = isRecordCard
-    ? card.source === "call:questions"
-      ? "What to Ask"
-      : card.source === "call:summary"
-        ? "Summary"
-        : card.source === "call:flagged"
-          ? "Flagged Recap"
-          : isRecordAutoAction
-            ? "Live Answer"
-            : "Answer"
-    : kind === "dictation"
-      ? card.status === "streaming"
-        ? "Live Dictation"
-        : "Dictation"
-      : kind === "screenshot"
-        ? "Screenshot"
-        : card.title;
+  const labelText = isAskListeningCard
+    ? "Ask HUD · Listening"
+    : isRecordCard
+      ? card.source === "call:questions"
+        ? "What to Ask"
+        : card.source === "call:summary"
+          ? "Summary"
+          : card.source === "call:flagged"
+            ? "Flagged Recap"
+            : isRecordAutoAction
+              ? "Live Answer"
+              : "Answer"
+      : kind === "dictation"
+        ? card.status === "streaming"
+          ? "Live Dictation"
+          : "Dictation"
+        : kind === "screenshot"
+          ? "Screenshot"
+          : card.title;
 
   return (
     <article
@@ -442,10 +448,10 @@ export const HudCardItem = memo(function HudCardItem({
           )}
           {ctxMeta?.corrected && (
             <span
-              title="Correction learned for future voice passes"
+              title="Transcript edit & diff saved for offline personalization"
               className="shrink-0 rounded border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.2 text-[9.5px] font-medium text-emerald-300"
             >
-              Learned
+              Edited
             </span>
           )}
           {flaggedReproPath && (
@@ -453,12 +459,12 @@ export const HudCardItem = memo(function HudCardItem({
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => onOpenReprosFolder?.()}
-              title={`Saved audio clip & log: ${flaggedReproPath}${ctxMeta?.dictationFlaggedNote ? ` · Note: "${ctxMeta.dictationFlaggedNote}"` : ""} (click to open folder)`}
+              title={`Saved audio clip, diff & log: ${flaggedReproPath}${ctxMeta?.dictationFlaggedNote ? ` · Note: "${ctxMeta.dictationFlaggedNote}"` : ""} (click to open folder)`}
               className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.2 text-[9.5px] font-medium text-amber-200 transition hover:bg-amber-500/25"
             >
               <FolderOpen className="h-2.5 w-2.5" />
               <span>
-                Clip saved
+                Flagged
                 {flaggedAudioSecs && flaggedAudioSecs > 0
                   ? ` · ${flaggedAudioSecs.toFixed(1)}s`
                   : ""}
@@ -468,6 +474,39 @@ export const HudCardItem = memo(function HudCardItem({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {isAskListeningCard && onSendAskVoice && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onSendAskVoice}
+              aria-label={`Send spoken question${sendAskHotkeyLabel ? ` (${sendAskHotkeyLabel})` : ""}`}
+              title={`Send spoken question to Ask HUD${sendAskHotkeyLabel ? ` (${sendAskHotkeyLabel})` : ""}`}
+              className="mr-1 inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/20 px-2 py-0.5 text-[10.5px] font-medium text-sky-100 transition hover:bg-sky-500/35"
+            >
+              <Send className="h-2.5 w-2.5" />
+              <span>Send</span>
+              {sendAskHotkeyLabel && (
+                <kbd className="rounded bg-sky-950/70 px-1 font-mono text-[9.5px] text-sky-200">
+                  {sendAskHotkeyLabel}
+                </kbd>
+              )}
+            </button>
+          )}
+
+          {isAskDraftCard && onAskDraft && card.markdown.trim() && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onAskDraft(card.markdown.trim())}
+              aria-label="Send draft to Ask HUD"
+              title="Send this unsent draft to Ask HUD with current screen context"
+              className="mr-1 inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/18 px-2 py-0.5 text-[10.5px] font-medium text-sky-100 transition hover:bg-sky-500/30"
+            >
+              <Send className="h-2.5 w-2.5" />
+              <span>Ask HUD</span>
+            </button>
+          )}
+
           {timeLabel && (
             <span className="mr-1 font-mono text-[10px] text-slate-500">
               {timeLabel}
@@ -476,41 +515,26 @@ export const HudCardItem = memo(function HudCardItem({
 
           {kind === "dictation" &&
             card.status !== "error" &&
-            onFlagDrop &&
-            !editing && (
+            onFlagDrop && (
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
-                  setFlagging((prev) => !prev);
+                  if (flagging) {
+                    closeFlagComposer();
+                  } else {
+                    openFlagComposer();
+                  }
                 }}
-                aria-label="Report dictation issue and save audio clip"
-                title="Report missed or misheard word (saves last 15s audio + log)"
+                aria-label="Flag or edit dictation"
+                title="Flag dictation — edit the transcript and/or note what went wrong (saves audio + diff)"
                 className={`rounded-md p-1 transition ${
-                  flagging || flaggedReproPath
+                  flagging || flaggedReproPath || ctxMeta?.corrected
                     ? "bg-amber-500/20 text-amber-300"
                     : "text-slate-400 hover:bg-amber-500/20 hover:text-amber-200"
                 }`}
               >
                 <Flag className="h-3.5 w-3.5" />
-              </button>
-            )}
-
-          {kind === "dictation" &&
-            card.status !== "streaming" &&
-            card.status !== "error" &&
-            !!card.markdown.trim() &&
-            onFixTranscript &&
-            !editing && (
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={startEditing}
-                aria-label="Fix transcript to teach voice profile"
-                title="Fix misheard word (teaches your voice profile)"
-                className="rounded-md p-1 text-slate-400 transition hover:bg-emerald-500/20 hover:text-emerald-200"
-              >
-                <Pencil className="h-3.5 w-3.5" />
               </button>
             )}
 
@@ -600,7 +624,7 @@ export const HudCardItem = memo(function HudCardItem({
               type="button"
               disabled={savingFlag}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void submitFlagDrop("")}
+              onClick={() => void submitFlagDrop({ overrideNote: "", skipEdit: true })}
               className="shrink-0 rounded border border-amber-400/35 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-100 transition hover:bg-amber-500/30 disabled:opacity-50"
             >
               {savingFlag ? "Saving..." : "Save clip"}
@@ -609,53 +633,8 @@ export const HudCardItem = memo(function HudCardItem({
         </div>
       )}
 
-      {/* Inline Issue Report Composer (saves last 15s audio + pass-by-pass log) */}
-      {flagging && (
-        <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-slate-950/85 px-2 py-1.5">
-          <Flag className="h-3 w-3 shrink-0 text-amber-300" />
-          <input
-            ref={flagInputRef}
-            type="text"
-            value={flagNote}
-            onChange={(e) => setFlagNote(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void submitFlagDrop();
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                setFlagging(false);
-                setFlagNote("");
-              }
-            }}
-            placeholder="What was missed or misheard? (optional — Enter to save)"
-            className="min-w-0 flex-1 bg-transparent text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
-          />
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              setFlagging(false);
-              setFlagNote("");
-            }}
-            className="rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-white/10 hover:text-slate-200"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={savingFlag}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => void submitFlagDrop()}
-            className="rounded border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
-          >
-            {savingFlag ? "Saving..." : "Save Clip"}
-          </button>
-        </div>
-      )}
-
-      {/* Clean Question / Triggering Transcript Quote for Record Conversation Cards */}
-      {recordPromptSubtitle && (
+      {/* Clean User Question / Triggering Transcript Quote for Ask HUD & Record Cards */}
+      {promptSubtitle && (
         <div
           className={`mt-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] leading-snug ${
             isRecordAutoAction
@@ -670,12 +649,15 @@ export const HudCardItem = memo(function HudCardItem({
           >
             {isRecordAutoAction ? "On" : "You"}
           </span>
-          <span>
-            {isRecordAutoAction
-              ? `“${recordPromptSubtitle}”`
-              : recordPromptSubtitle}
+          <span className="whitespace-pre-wrap">
+            {isRecordAutoAction ? `“${promptSubtitle}”` : promptSubtitle}
           </span>
         </div>
+      )}
+
+      {/* Subtle status hint while live-previewing spoken Ask HUD question or unsent draft */}
+      {(isAskListeningCard || isAskDraftCard) && rawSubtitle && (
+        <p className="mt-1 text-[10.5px] text-sky-200/80">{rawSubtitle}</p>
       )}
 
       {/* Warning/Info Note only when relevant (e.g. clipboard fallback) */}
@@ -697,43 +679,91 @@ export const HudCardItem = memo(function HudCardItem({
             : "hud-markdown text-[13px] leading-[1.6] text-slate-100"
         }`}
       >
-        {editing ? (
-          <div className="space-y-1.5">
-            <textarea
-              ref={editInputRef}
-              rows={2}
-              value={editDraft}
-              onChange={(e) => setEditDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void submitFix();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  cancelEditing();
-                }
-              }}
-              className="w-full resize-none rounded-lg border border-emerald-400/40 bg-slate-950/90 px-2.5 py-1.5 text-[13px] leading-snug text-white focus:border-emerald-400 focus:outline-none"
-            />
-            <div className="flex items-center justify-between gap-2 text-[10.5px]">
+        {flagging ? (
+          <div
+            data-testid="dictation-flag-composer"
+            className="space-y-2 rounded-lg border border-amber-400/35 bg-slate-950/90 p-2"
+          >
+            {canEditTranscript && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <span className="font-medium text-slate-300">
+                    Edit transcript (optional)
+                  </span>
+                  {hasTranscriptEdit && (
+                    <span className="rounded bg-emerald-500/20 px-1.5 py-[1px] font-medium text-emerald-300">
+                      Diff ready
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  ref={editInputRef}
+                  aria-label="Edit transcript"
+                  rows={2}
+                  value={editDraft}
+                  placeholder="Type what you meant to say..."
+                  onChange={(e) => setEditDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                      e.preventDefault();
+                      void submitFlagDrop();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      closeFlagComposer();
+                    }
+                  }}
+                  className="w-full resize-none rounded-md border border-white/12 bg-black/40 px-2 py-1.5 text-[12.5px] leading-snug text-white focus:border-amber-400/60 focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 rounded-md border border-white/10 bg-black/35 px-2 py-1">
+              <Flag className="h-3 w-3 shrink-0 text-amber-300" />
+              <input
+                ref={flagInputRef}
+                type="text"
+                aria-label="What went wrong"
+                value={flagNote}
+                onChange={(e) => setFlagNote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void submitFlagDrop();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    closeFlagComposer();
+                  }
+                }}
+                placeholder="What went wrong? (optional — Enter to save)"
+                className="min-w-0 flex-1 bg-transparent text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-[10px]">
               <span className="text-slate-400">
-                Enter to save & teach voice profile · Esc to cancel
+                Saves audio, transcript{hasTranscriptEdit ? " + edit diff" : ""} &amp; note for offline learning
               </span>
-              <div className="flex items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={cancelEditing}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={closeFlagComposer}
                   className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-slate-300 hover:bg-white/10"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
-                  disabled={savingFix}
-                  onClick={() => void submitFix()}
-                  className="rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
+                  disabled={savingFlag}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void submitFlagDrop()}
+                  className="rounded-md border border-amber-400/45 bg-amber-500/20 px-2 py-0.5 font-medium text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
                 >
-                  {savingFix ? "Saving..." : "Save Fix"}
+                  {savingFlag
+                    ? "Saving..."
+                    : hasTranscriptEdit
+                      ? "Save Flag & Diff"
+                      : "Save Flag"}
                 </button>
               </div>
             </div>
@@ -754,9 +784,11 @@ export const HudCardItem = memo(function HudCardItem({
         ) : (
           <span className="italic text-slate-400">
             {card.status === "streaming"
-              ? kind === "dictation"
-                ? "Listening..."
-                : "Thinking..."
+              ? isAskListeningCard
+                ? "Listening... speak your question"
+                : kind === "dictation"
+                  ? "Listening..."
+                  : "Thinking..."
               : "No content."}
           </span>
         )}

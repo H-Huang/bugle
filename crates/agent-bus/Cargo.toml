@@ -16,6 +16,7 @@ chrono = { workspace = true }
 context-engine = { path = "../context-engine" }
 dirs = { workspace = true }
 futures-util = { workspace = true }
+hud-sdk = { path = "../hud-sdk" }
 keyring = { workspace = true }
 parking_lot = { workspace = true }
 perception = { path = "../perception" }

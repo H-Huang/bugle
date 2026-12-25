@@ -30,7 +30,9 @@ pub const LIVE_WINDOW_OVERLAP_SAMPLES: usize = 16_000 * 5; // 5s overlap so fast
 pub const MAX_ROLLOVER_CARRYOVER_SAMPLES: usize = 16_000 * 10; // cap carry-over when lagged typing pulls overlap earlier
 pub const MIN_LIVE_WINDOW_SAMPLES: usize = 4_000; // 250ms minimum speech window
 pub const MAX_LIVE_BACKSPACES: usize = 20;
+pub const MAX_LIVE_SINGLE_WORD_BACKSPACES: usize = 32;
 pub const MAX_FINAL_BACKSPACES: usize = 40;
+pub const MAX_FINAL_SINGLE_WORD_BACKSPACES: usize = 48;
 
 /// Peak amplitude above quiet room/electronics floor (~0.002-0.009) indicating speech onset.
 pub const SPEECH_ONSET_PEAK: f32 = 0.015;
@@ -747,7 +749,11 @@ pub fn compute_safe_tail_diff_detailed(
         });
     }
 
-    // Divergence is inside the locked prefix: fall back to 0-backspace anchor-aligned suffix append.
+    // Divergence is inside the locked prefix: first check whether it is an unambiguous
+    // single-word in-clause self-correction just past `max_backspaces` (e.g. "I think the anchor
+    // pillow is the only one that" -> "I think the anchor pill is the only one that" at 23 chars
+    // vs MAX_LIVE_BACKSPACES=20), where every preceding word and all >= 2 trailing words of
+    // `already_typed` match 1-for-1 and no completed sentence boundary is crossed.
     let already_words: Vec<&str> = already_typed.split_whitespace().collect();
     let desired_words: Vec<&str> = desired.split_whitespace().collect();
     if already_words.is_empty() || desired_words.is_empty() {
@@ -756,6 +762,36 @@ pub fn compute_safe_tail_diff_detailed(
 
     let already_norm: Vec<String> = already_words.iter().map(|w| normalize_stream_word(w)).collect();
     let desired_norm: Vec<String> = desired_words.iter().map(|w| normalize_stream_word(w)).collect();
+
+    let single_word_max_bs = if max_backspaces >= MAX_FINAL_BACKSPACES {
+        max_backspaces.max(MAX_FINAL_SINGLE_WORD_BACKSPACES)
+    } else {
+        max_backspaces.max(MAX_LIVE_SINGLE_WORD_BACKSPACES)
+    };
+    let single_word_allowed =
+        total_chars.saturating_sub(locked_prefix_chars(already_typed, single_word_max_bs));
+    if backspaces <= single_word_allowed && desired_norm.len() >= already_norm.len() {
+        let mut diff_idx = 0usize;
+        while diff_idx < already_norm.len() && already_norm[diff_idx] == desired_norm[diff_idx] {
+            diff_idx += 1;
+        }
+        let trailing_len = already_norm.len().saturating_sub(diff_idx + 1);
+        if diff_idx < already_norm.len()
+            && trailing_len >= 2
+            && !already_norm[diff_idx].is_empty()
+            && !desired_norm[diff_idx].is_empty()
+            && already_norm[diff_idx + 1..]
+                == desired_norm[diff_idx + 1..diff_idx + 1 + trailing_len]
+        {
+            return Some(TailDiff {
+                backspaces,
+                insert,
+                strategy: DiffStrategy::ExactTail,
+            });
+        }
+    }
+
+    // Otherwise fall back to locked-prefix anchor-aligned suffix append / tail repair.
 
     let build_anchor_append = |end: usize| -> Option<TailDiff> {
         let mut append = String::new();
@@ -837,8 +873,125 @@ pub fn compute_safe_tail_diff_detailed(
         None
     };
 
+    let find_penultimate_tail_replace = |require_word_change: bool| -> Option<TailDiff> {
+        if already_words.len() < 3 {
+            return None;
+        }
+        let mut word_byte_starts: Vec<usize> = Vec::with_capacity(already_words.len());
+        let mut search_from = 0usize;
+        for w in &already_words {
+            if let Some(rel) = already_typed[search_from..].find(w) {
+                let pos = search_from + rel;
+                word_byte_starts.push(pos);
+                search_from = pos + w.len();
+            }
+        }
+        if word_byte_starts.len() != already_words.len() {
+            return None;
+        }
+        let max_drop_tail = already_words.len().saturating_sub(2);
+        for drop_tail in 1..=max_drop_tail {
+            let penult_end = already_norm.len() - drop_tail;
+            let tail_slice = &already_words[penult_end..];
+            if drop_tail > 1
+                && tail_slice[..tail_slice.len().saturating_sub(1)]
+                    .iter()
+                    .any(|w| w.ends_with(['.', '?', '!']))
+            {
+                break;
+            }
+            let tail_start_byte = word_byte_starts[penult_end];
+            let tail_raw = &already_typed[tail_start_byte..];
+            let tail_chars = tail_raw.chars().count();
+            if tail_chars == 0 {
+                break;
+            }
+            let first_tail_word_chars = already_words[penult_end].chars().count();
+            if tail_chars.saturating_sub(first_tail_word_chars) > allowed_backspaces {
+                break;
+            }
+
+            let mut matched_prev_end: Option<usize> = None;
+            for anchor_len in [3usize, 2] {
+                if penult_end < anchor_len || desired_norm.len() < anchor_len {
+                    continue;
+                }
+                let anchor = &already_norm[penult_end - anchor_len..penult_end];
+                if anchor.iter().any(|w| w.is_empty()) {
+                    continue;
+                }
+                let mut best: Option<(usize, usize)> = None;
+                let max_penult_dist = if anchor_len >= 3 { 18usize } else { 12usize };
+                for start in 0..=desired_norm.len() - anchor_len {
+                    if &desired_norm[start..start + anchor_len] == anchor {
+                        let end = start + anchor_len;
+                        let dist = end.abs_diff(penult_end);
+                        if dist <= max_penult_dist
+                            && best.map(|(_, d)| dist < d).unwrap_or(true)
+                        {
+                            best = Some((end, dist));
+                        }
+                    }
+                }
+                if let Some((end, _)) = best {
+                    matched_prev_end = Some(end);
+                    break;
+                }
+            }
+            if let Some(prev_end) = matched_prev_end {
+                let replacement_word_count = desired_words.len().saturating_sub(prev_end);
+                let length_ok = if max_backspaces >= MAX_FINAL_BACKSPACES {
+                    drop_tail == 1 || replacement_word_count + 1 >= drop_tail
+                } else {
+                    drop_tail == 1 || replacement_word_count >= drop_tail
+                };
+                if prev_end < desired_words.len() && length_ok {
+                    if require_word_change
+                        && desired_norm[prev_end..].starts_with(&already_norm[penult_end..])
+                    {
+                        continue;
+                    }
+                    let replacement = desired_words[prev_end..].join(" ");
+                    if drop_tail <= 3 && tail_chars <= allowed_backspaces && !require_word_change {
+                        if replacement != tail_raw {
+                            return Some(TailDiff {
+                                backspaces: tail_chars,
+                                insert: replacement,
+                                strategy: DiffStrategy::PenultimateTailReplace,
+                            });
+                        }
+                    } else {
+                        let stabilized = stabilize_prefix_words(tail_raw, &replacement);
+                        if let Some((bs, ins)) = compute_text_replace_diff(tail_raw, &stabilized) {
+                            if bs <= allowed_backspaces
+                                && (!require_word_change || bs > 0)
+                                && (!ins.is_empty() || replacement_word_count + 1 >= drop_tail)
+                            {
+                                return Some(TailDiff {
+                                    backspaces: bs,
+                                    insert: ins,
+                                    strategy: DiffStrategy::PenultimateTailReplace,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
     // 1. High-confidence 2–3 word exact tail anchor (0 backspaces).
     if let Some(end) = find_tail_anchor(&[3, 2]) {
+        // During primary-model polish (`max_backspaces >= MAX_FINAL_BACKSPACES`), don't let a
+        // matching trailing suffix (e.g. "...Is there any way to") mask a misheard earlier clause
+        // ("work from along" -> "works well.") that is still within `allowed_backspaces` and
+        // cleanly anchored after a locked-prefix word flip ("Before" <-> "For").
+        if max_backspaces >= MAX_FINAL_BACKSPACES {
+            if let Some(repair) = find_penultimate_tail_replace(true) {
+                return Some(repair);
+            }
+        }
         return build_anchor_append(end);
     }
 
@@ -889,85 +1042,11 @@ pub fn compute_safe_tail_diff_detailed(
     // 3. Tertiary tail-clause replacement fallback (run BEFORE weak 1-word tail anchor so a
     //    matching final word like "performance" never masks a penultimate correction like
     //    "precision of performance" -> "precision or performance?"): when an earlier locked word
-    //    mutated AND the trailing 1–3 typed words were misheard, anchor on the 2–3 words
-    //    immediately BEFORE those misheard tail words and replace ONLY that divergent suffix
-    //    (strictly within `allowed_backspaces`, never crossing locked text or interior sentence
-    //    boundaries).
-    if already_words.len() >= 3 {
-        let mut word_byte_starts: Vec<usize> = Vec::with_capacity(already_words.len());
-        let mut search_from = 0usize;
-        for w in &already_words {
-            if let Some(rel) = already_typed[search_from..].find(w) {
-                let pos = search_from + rel;
-                word_byte_starts.push(pos);
-                search_from = pos + w.len();
-            }
-        }
-        if word_byte_starts.len() == already_words.len() {
-            for drop_tail in 1..=3usize {
-                if already_words.len() < drop_tail + 2 {
-                    break;
-                }
-                let penult_end = already_norm.len() - drop_tail;
-                let tail_slice = &already_words[penult_end..];
-                if drop_tail > 1
-                    && tail_slice[..tail_slice.len().saturating_sub(1)]
-                        .iter()
-                        .any(|w| w.ends_with(['.', '?', '!']))
-                {
-                    break;
-                }
-                let tail_start_byte = word_byte_starts[penult_end];
-                let tail_raw = &already_typed[tail_start_byte..];
-                let tail_chars = tail_raw.chars().count();
-                if tail_chars == 0 || tail_chars > allowed_backspaces {
-                    break;
-                }
-
-                let mut matched_prev_end: Option<usize> = None;
-                for anchor_len in [3usize, 2] {
-                    if penult_end < anchor_len || desired_norm.len() < anchor_len {
-                        continue;
-                    }
-                    let anchor = &already_norm[penult_end - anchor_len..penult_end];
-                    if anchor.iter().any(|w| w.is_empty()) {
-                        continue;
-                    }
-                    let mut best: Option<(usize, usize)> = None;
-                    let max_penult_dist = if anchor_len >= 3 { 18usize } else { 12usize };
-                    for start in 0..=desired_norm.len() - anchor_len {
-                        if &desired_norm[start..start + anchor_len] == anchor {
-                            let end = start + anchor_len;
-                            let dist = end.abs_diff(penult_end);
-                            if dist <= max_penult_dist
-                                && best.map(|(_, d)| dist < d).unwrap_or(true)
-                            {
-                                best = Some((end, dist));
-                            }
-                        }
-                    }
-                    if let Some((end, _)) = best {
-                        matched_prev_end = Some(end);
-                        break;
-                    }
-                }
-                if let Some(prev_end) = matched_prev_end {
-                    let replacement_word_count = desired_words.len().saturating_sub(prev_end);
-                    if prev_end < desired_words.len()
-                        && (drop_tail == 1 || replacement_word_count >= drop_tail)
-                    {
-                        let replacement = desired_words[prev_end..].join(" ");
-                        if replacement != tail_raw {
-                            return Some(TailDiff {
-                                backspaces: tail_chars,
-                                insert: replacement,
-                                strategy: DiffStrategy::PenultimateTailReplace,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+    //    mutated AND the trailing typed words were misheard, anchor on the 2–3 words immediately
+    //    BEFORE that misheard tail and replace ONLY that divergent suffix (strictly within
+    //    `allowed_backspaces`, never crossing locked text or interior sentence boundaries).
+    if let Some(repair) = find_penultimate_tail_replace(false) {
+        return Some(repair);
     }
 
     // 4. Last-resort 1-word distinctive tail anchor (0 backspaces) when neither multi-word tail
@@ -1265,6 +1344,7 @@ pub struct LiveDictationEngine {
     pub skipped_idle_passes: usize,
     pub locked_anchor_fallbacks: usize,
     pub stalled_new_word_passes: usize,
+    pub stalled_unagreed_passes: usize,
     pub confirmed_sentence_lock_chars: usize,
     pub pause_polished_lock_chars: usize,
     pub last_pause_polish_attempted_speech_sample: usize,
@@ -1300,6 +1380,7 @@ impl LiveDictationEngine {
             skipped_idle_passes: 0,
             locked_anchor_fallbacks: 0,
             stalled_new_word_passes: 0,
+            stalled_unagreed_passes: 0,
             confirmed_sentence_lock_chars: 0,
             pause_polished_lock_chars: 0,
             last_pause_polish_attempted_speech_sample: 0,
@@ -1329,6 +1410,7 @@ impl LiveDictationEngine {
         self.last_typed_advance_samples = sample_count;
         self.idle_silence_checked_samples = sample_count;
         self.stalled_new_word_passes = 0;
+        self.stalled_unagreed_passes = 0;
         self.confirmed_sentence_lock_chars = 0;
         self.pause_polished_lock_chars = 0;
         self.last_pause_polish_attempted_speech_sample = sample_count;
@@ -1358,6 +1440,7 @@ impl LiveDictationEngine {
         self.last_transcribed_samples = sample_count;
         self.idle_silence_checked_samples = sample_count;
         self.stalled_new_word_passes = 0;
+        self.stalled_unagreed_passes = 0;
         self.confirmed_sentence_lock_chars = self.typed_text.chars().count();
         self.pause_polished_lock_chars = self
             .typed_text
@@ -1667,6 +1750,7 @@ impl LiveDictationEngine {
         self.prev_transcript = self.committed_window_prefix.clone();
         self.stable_same_passes = 0;
         self.stalled_new_word_passes = 0;
+        self.stalled_unagreed_passes = 0;
         if kind == RolloverKind::PauseBoundary {
             self.confirmed_sentence_lock_chars = self
                 .confirmed_sentence_lock_chars
@@ -1947,13 +2031,20 @@ impl LiveDictationEngine {
             );
         }
 
-        // 5b. Mid-utterance stall recovery: if Whisper has produced brand-new words for >= 2
-        //     consecutive passes that could not safely diff onto the locked prefix (e.g. an
-        //     earlier locked word mutated while the trailing 1–2 words were short stopwords),
-        //     commit `typed_text` and roll the window forward so live tracking never freezes.
-        if self.stalled_new_word_passes >= 2
-            && !self.typed_text.trim().is_empty()
-            && sample_count.saturating_sub(self.window_start_sample) >= 16_000 * 3
+        // 5b. Mid-utterance stall recovery:
+        //     - If Whisper produced 2 consecutive AGREED passes with new words
+        //       (`stalled_new_word_passes >= 2`) that could not safely diff onto the locked prefix
+        //       (e.g. an earlier locked sentence mutated while the trailing words were short
+        //       stopwords), commit `typed_text` and roll forward so live tracking never freezes.
+        //     - If consecutive passes haven't even agreed with each other
+        //       (`stalled_unagreed_passes`, e.g. fast streaming model oscillating "works more well"
+        //       <-> "works my mom" across 300ms), wait for >= 5 consecutive unagreed passes on a
+        //       >= 5s window before rolling so we never prematurely lock unpolished fast-model
+        //       garbage out of `large-v3-turbo`'s pause/final polish audio window.
+        let active_window_len = sample_count.saturating_sub(self.window_start_sample);
+        if !self.typed_text.trim().is_empty()
+            && ((self.stalled_new_word_passes >= 2 && active_window_len >= 16_000 * 3)
+                || (self.stalled_unagreed_passes >= 5 && active_window_len >= 16_000 * 5))
         {
             let new_start = sample_count
                 .saturating_sub(16_000 * 2)
@@ -2377,6 +2468,7 @@ impl LiveDictationEngine {
 
         if delta.is_some() {
             self.stalled_new_word_passes = 0;
+            self.stalled_unagreed_passes = 0;
         } else {
             let typed_words = self.typed_text.split_whitespace().count();
             let desired_has_new = desired
@@ -2384,10 +2476,15 @@ impl LiveDictationEngine {
                 .map(|d| d.split_whitespace().count() > typed_words)
                 .unwrap_or(false);
             let transcript_far_ahead = curr_word_count >= typed_words + 3;
-            if typed_words >= 3 && (desired_has_new || transcript_far_ahead) {
+            if typed_words >= 3 && desired_has_new {
                 self.stalled_new_word_passes = self.stalled_new_word_passes.saturating_add(1);
+                self.stalled_unagreed_passes = 0;
+            } else if typed_words >= 3 && transcript_far_ahead {
+                self.stalled_new_word_passes = 0;
+                self.stalled_unagreed_passes = self.stalled_unagreed_passes.saturating_add(1);
             } else {
                 self.stalled_new_word_passes = 0;
+                self.stalled_unagreed_passes = 0;
             }
         }
 
@@ -3543,5 +3640,210 @@ mod tests {
         assert!(engine
             .typed_text
             .ends_with("precision or performance? on macOS right"));
+    }
+
+    #[test]
+    fn unagreed_fast_model_oscillation_does_not_prematurely_rollover_and_final_polish_fixes_work_from_along() {
+        // Repro from drop-20261225-224909-855-4822f022-a30 ("work from along" -> "works well."):
+        // 1. Streaming small.en-q5_1 typed "Before my current use cases work from along" (43 chars)
+        //    and then produced 2 unagreed oscillating passes while "Is there any way to..." began.
+        //    Previously `transcript_far_ahead` incremented `stalled_new_word_passes` to 2 after
+        //    300ms and fired a ContinuousWindow rollover at 3.7s, permanently locking
+        //    "work from along" in `committed_window_prefix` and slicing its audio out of
+        //    large-v3-turbo's final polish window.
+        let mut engine = LiveDictationEngine::new(true);
+        let mut pcm = vec![0.0005f32; 56_362]; // leading silence before onset
+        pcm.extend(vec![0.10f32; 55_936]); // ~3.5s active speech -> total 112_298 samples (winStart ~53_162)
+        assert!(engine.slice_window(&pcm[..91_477]).is_some());
+
+        let passes = [
+            (62_464, "before my"),
+            (63_829, "Before my current"),
+            (65_194, "Before my current"),
+            (68_266, "before my current use."),
+            (69_290, "before my current use case."),
+            (70_656, "before my current use case."),
+            (74_922, "before my current use cases."),
+            (76_458, "before my current use cases were."),
+            (86_698, "Before my current use cases work so long."),
+            (88_917, "before my current use cases work from along."),
+            (91_477, "before my current use cases work from along."),
+        ];
+        for (samples, raw) in passes {
+            let plan = engine.plan_pass(samples, raw).expect("streaming pass");
+            let ok = plan.delta.is_some();
+            engine.commit_pass(&plan, ok);
+        }
+        assert_eq!(engine.typed_text, "Before my current use cases work from along");
+
+        // Two unagreed oscillating passes when the next clause starts: MUST NOT trigger rollover.
+        let p17 = engine
+            .plan_pass(
+                106_496,
+                "For my current use case this works more well. Is there-",
+            )
+            .expect("p17");
+        engine.commit_pass(&p17, p17.delta.is_some());
+        let p18 = engine
+            .plan_pass(
+                109_568,
+                "Before my current use case this works my mom Is there any-",
+            )
+            .expect("p18");
+        engine.commit_pass(&p18, p18.delta.is_some());
+        assert_eq!(engine.stalled_new_word_passes, 0);
+        assert_eq!(engine.stalled_unagreed_passes, 2);
+
+        // Next window slice at 112_298 samples (~3.7s into window) MUST NOT roll over!
+        assert!(engine.slice_window(&pcm).is_some());
+        assert!(
+            engine.rollover_events.is_empty(),
+            "2 unagreed oscillating passes must NOT trigger premature ContinuousWindow rollover: {:?}",
+            engine.rollover_events
+        );
+        assert!(engine.committed_window_prefix.is_empty());
+
+        // Final audio plan MUST still include the full utterance audio for large-v3-turbo!
+        match engine.plan_final_audio(&pcm) {
+            FinalAudioPlan::RunWhisper { prefix, pcm_slice } => {
+                assert!(prefix.is_none());
+                assert!(
+                    pcm_slice.len() >= 55_000,
+                    "large-v3-turbo must receive full unrolled utterance audio, got {} samples",
+                    pcm_slice.len()
+                );
+            }
+            other => panic!("expected RunWhisper on full unrolled utterance, got {other:?}"),
+        }
+
+        // 2a. Final primary-model polish while typed_text ends at "work from along" (even with a
+        //     locked-prefix word-0 flip "Before" -> "For"): must cleanly fix "work from along"!
+        let final_a = engine
+            .plan_final_diff("For my current use case this works well. Is there any way to...")
+            .expect("final diff while stalled at 'work from along'");
+        let (bs_a, ins_a) = final_a.delta.expect("must emit tail repair delta");
+        assert!(bs_a <= MAX_FINAL_BACKSPACES);
+        assert_eq!(
+            apply_tail_edit(&engine.typed_text, bs_a, &ins_a),
+            "Before my current use case this works well. Is there any way to..."
+        );
+
+        // 2b. Final primary-model polish when "Is there any way to" was ALSO already typed:
+        //     matching trailing suffix ["any", "way", "to"] MUST NOT mask "work from along" -> "works well."!
+        engine.typed_text =
+            "Before my current use cases work from along Is there any way to".to_string();
+        let final_b = engine
+            .plan_final_diff("For my current use case this works well. Is there any way to...")
+            .expect("final diff when 'Is there any way to' is already typed");
+        let (bs_b, ins_b) = final_b.delta.expect("must repair interior editable tail");
+        assert!(bs_b <= MAX_FINAL_BACKSPACES);
+        assert_eq!(
+            apply_tail_edit(&engine.typed_text, bs_b, &ins_b),
+            "Before my current use case this works well. Is there any way to..."
+        );
+
+        // 2c. 1-word contraction ("work from along" [3w] -> "works well." [2w]) despite word-0 flip:
+        let final_c = engine
+            .plan_final_diff("For my current use cases works well. Is there any way to...")
+            .expect("final diff with 1-word contraction");
+        let (bs_c, ins_c) = final_c.delta.expect("must allow 1-word contraction in final polish");
+        assert!(bs_c <= MAX_FINAL_BACKSPACES);
+        assert_eq!(
+            apply_tail_edit(&engine.typed_text, bs_c, &ins_c),
+            "Before my current use cases works well. Is there any way to..."
+        );
+
+        // 3. Safety invariant: when an earlier locked word flips ("The" -> "A") but NO words in
+        //    the editable tail changed, final polish still appends with 0 backspaces.
+        let benign = compute_safe_tail_diff_detailed(
+            "The quick brown fox jumped over the lazy dog today",
+            "A quick brown fox jumped over the lazy dog today tomorrow",
+            MAX_FINAL_BACKSPACES,
+        )
+        .expect("benign tail append");
+        assert_eq!(benign.backspaces, 0);
+        assert_eq!(benign.insert, " tomorrow");
+        assert_eq!(benign.strategy, DiffStrategy::LockedPrefixAnchorAppend);
+    }
+
+    #[test]
+    fn single_word_in_clause_self_correction_fixes_pillow_to_pill_just_past_live_window() {
+        // Repro from drop-20261225-225739-846-471ec40d-ba7 ("anchor pillow" -> "anchor pill"):
+        // small.en-q5_1 typed "I think the anchor pillow is the only one that" (46 chars), then
+        // corrected "pillow" -> "pill" on 4 consecutive passes. At 23 chars back (3 chars past
+        // MAX_LIVE_BACKSPACES=20), every word before and all 5 words after "pillow" matched 1-for-1
+        // with no sentence boundary in between — live streaming must fix "pillow" -> "pill" in place.
+        let mut engine = LiveDictationEngine::new(true);
+        let passes = [
+            (7_060_309, "I think that."),
+            (7_062_016, "I think they're in."),
+            (7_063_381, "I think the anchor."),
+            (7_067_306, "I think the anchor..."),
+            (7_069_184, "I think the anchor pill."),
+            (7_071_573, "I think the anchor pillow."),
+            (7_074_133, "I think the anchor pillow is..."),
+            (7_076_864, "I think the anchor pillow is the..."),
+            (7_079_765, "I think the anchor pillow is the..."),
+            (7_083_008, "I think the anchor pillow is the only one."),
+            (7_085_909, "I think the anchor pillow is the only one that..."),
+            (7_088_640, "I think the anchor pillow is the only one that has"),
+        ];
+        for (samples, raw) in passes {
+            let plan = engine.plan_pass(samples, raw).expect("streaming pass");
+            let ok = plan.delta.is_some();
+            engine.commit_pass(&plan, ok);
+        }
+        assert_eq!(
+            engine.typed_text,
+            "I think the anchor pillow is the only one that"
+        );
+
+        // Next 2 passes agree on "pill" instead of "pillow" (23 backspaces <= 32 single-word allowance).
+        let p13 = engine
+            .plan_pass(
+                7_091_541,
+                "I think the anchor pill is the only one that is genuine.",
+            )
+            .expect("p13");
+        engine.commit_pass(&p13, p13.delta.is_some());
+
+        let p14 = engine
+            .plan_pass(
+                7_095_125,
+                "I think the anchor pill is the only one that has generalized",
+            )
+            .expect("p14");
+        assert_eq!(
+            p14.delta,
+            Some((23, " is the only one that".to_string())),
+            "2-pass agreed single-word fix 'pillow' -> 'pill' must repair at 23 backspaces"
+        );
+        engine.commit_pass(&p14, true);
+        assert_eq!(
+            engine.typed_text,
+            "I think the anchor pill is the only one that"
+        );
+        assert_eq!(engine.locked_anchor_fallbacks, 0);
+
+        // Safety guards:
+        // 1. Multi-word rewrite past MAX_LIVE_BACKSPACES (2 words changed) MUST still be blocked.
+        let multi = compute_safe_tail_diff_detailed(
+            "I think the red pillow is the only one that",
+            "I think the blue pill is the only one that works",
+            MAX_LIVE_BACKSPACES,
+        )
+        .expect("multi-word rewrite falls back to 0-bs anchor append");
+        assert_eq!(multi.backspaces, 0);
+        assert_eq!(multi.insert, " works");
+
+        // 2. Single-word change across a completed sentence boundary MUST still stay locked.
+        let cross_sentence = compute_safe_tail_diff_detailed(
+            "Anchor pillow. Is the only one",
+            "Anchor pill. Is the only one left",
+            MAX_LIVE_BACKSPACES,
+        )
+        .expect("sentence boundary stays locked");
+        assert_eq!(cross_sentence.backspaces, 0);
+        assert_eq!(cross_sentence.insert, " left");
     }
 }

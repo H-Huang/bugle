@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "starter.action-items",
+  "name": "Action Items",
+  "version": "1.0.0",
+  "description": "Extract owners, decisions, and next steps from any spoken excerpt or meeting snippet.",
+  "capabilities": ["transcript_read", "screen_ocr", "llm_stream", "ui_cards"],
+  "slots": [
+    {
+      "type": "transcriptAction",
+      "id": "extract",
+      "label": "Action items",
+      "icon": "check-square",
+      "hint": "Extract owners, decisions & next steps into a HUD card"
+    },
+    {
+      "type": "rail",
+      "id": "extract-recent",
+      "label": "Actions",
+      "icon": "check-square"
+    }
+  ],
+  "inputs": {
+    "selectedText": true,
+    "transcriptWindowSecs": 120,
+    "includeScreenOcr": true,
+    "includeScreenshot": false
+  },
+  "prompt": {
+    "system": "You extract concrete action items, owners, and open decisions from live conversations. Respond with crisp Markdown checkboxes (- [ ] Owner: task) and a short Decisions section if applicable.",
+    "user": "Focus excerpt:\n{{selectedText}}\n\nRecent transcript:\n{{transcriptWindow}}\n\nActive window ({{appName}} — {{windowTitle}}):\n{{screenOcr}}"
+  },
+  "output": {
+    "target": "hudCard",
+    "cardTitle": "Action Items",
+    "actions": [
+      { "id": "copy", "label": "Copy Markdown", "builtin": "copy_card" },
+      { "id": "type", "label": "Type into App", "builtin": "type_card" }
+    ]
+  }
+}

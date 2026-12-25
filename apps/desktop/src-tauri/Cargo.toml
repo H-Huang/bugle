@@ -31,6 +31,7 @@ chrono = { workspace = true }
 context-engine = { path = "../../../crates/context-engine" }
 dictation-core = { path = "../../../crates/dictation-core" }
 dirs = { workspace = true }
+hud-sdk = { path = "../../../crates/hud-sdk" }
 parking_lot = { workspace = true }
 perception = { path = "../../../crates/perception" }
 serde = { workspace = true }

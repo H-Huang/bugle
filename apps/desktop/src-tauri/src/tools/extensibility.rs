@@ -1,0 +1,579 @@
+use crate::{
+    collect_now, copy_and_paste_into_focused_app, open_or_reveal_path_blocking, spawn_save_settings,
+    AppState,
+};
+use agent_bus::{complete_once, stream_completion, ToolBusBridge, VisionMessage};
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use hud_sdk::{
+    render_prompt_template, starter_action_items_tool_json, InstalledTool, LeaseTransition,
+    PromptTemplateVars, ToolActionPayload, ToolCapability, ToolLlmRequest, ToolRuntime,
+};
+use parking_lot::Mutex;
+use shared_types::{
+    HudActionKind, HudActionStyle, HudCard, HudCardAction, HudCardStatus, HudEvent,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tauri::State;
+use uuid::Uuid;
+
+/// Default user-writable tools directory (`<config_dir>/computer-hud/tools`).
+pub fn default_tools_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("computer-hud")
+        .join("tools")
+}
+
+/// Manages local Tier 2 child-process tools (`runtime.type == "process"`).
+#[derive(Default)]
+pub struct ToolProcessSupervisor {
+    children: Mutex<HashMap<String, tokio::process::Child>>,
+}
+
+impl ToolProcessSupervisor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stop_tool(&self, state: &AppState, tool_id: &str) {
+        if let Some(mut child) = self.children.lock().remove(tool_id) {
+            let _ = child.start_kill();
+        }
+        state.tool_tokens.revoke(tool_id);
+        let (released, transition) = state.transcription_leases.release_all_for_owner(tool_id);
+        if released > 0 {
+            apply_transcription_lease_transition(state, transition);
+        }
+        state.tool_registry.set_runtime_status(tool_id, false, None);
+    }
+
+    pub fn stop_all(&self, state: &AppState) {
+        let keys: Vec<String> = self.children.lock().keys().cloned().collect();
+        for tool_id in keys {
+            self.stop_tool(state, &tool_id);
+        }
+    }
+
+    /// Reconciles running Tier 2 process tools against the enabled tools in `ToolRegistry`.
+    pub fn sync_with_registry(&self, state: &AppState) {
+        let installed = state.tool_registry.list();
+        let wanted_ids: HashSet<String> = installed
+            .iter()
+            .filter(|t| t.enabled && matches!(t.manifest.runtime, ToolRuntime::Process { .. }))
+            .map(|t| t.manifest.id.clone())
+            .collect();
+
+        // Stop any process tools that were removed or disabled.
+        let running_ids: Vec<String> = self.children.lock().keys().cloned().collect();
+        for id in running_ids {
+            if !wanted_ids.contains(&id) {
+                self.stop_tool(state, &id);
+            }
+        }
+
+        // Reap any exited children so they can report errors or restart cleanly.
+        {
+            let mut guard = self.children.lock();
+            let ids: Vec<String> = guard.keys().cloned().collect();
+            for id in ids {
+                if let Some(child) = guard.get_mut(&id) {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        guard.remove(&id);
+                        let err_msg = if status.success() {
+                            None
+                        } else {
+                            Some(format!("process exited with {status}"))
+                        };
+                        state.tool_registry.set_runtime_status(&id, false, err_msg);
+                    }
+                }
+            }
+        }
+
+        let mcp_port = state.settings.read().mcp_port;
+        let bus_url = format!("http://127.0.0.1:{mcp_port}");
+
+        for tool in installed {
+            if !tool.enabled {
+                continue;
+            }
+            let ToolRuntime::Process {
+                command,
+                args,
+                env,
+            } = &tool.manifest.runtime
+            else {
+                continue;
+            };
+            let id = tool.manifest.id.clone();
+            if self.children.lock().contains_key(&id) {
+                continue;
+            }
+
+            let scoped_token = state
+                .tool_tokens
+                .issue(id.clone(), &tool.manifest.capabilities);
+            let mut cmd = tokio::process::Command::new(command);
+            cmd.args(args)
+                .env("COMPUTER_HUD_BUS_URL", &bus_url)
+                .env("COMPUTER_HUD_TOOL_TOKEN", &scoped_token)
+                .env("COMPUTER_HUD_TOOL_ID", &id)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            if let Some(dir) = &tool.source_dir {
+                cmd.current_dir(dir);
+            }
+
+            match cmd.spawn() {
+                Ok(child) => {
+                    self.children.lock().insert(id.clone(), child);
+                    state.tool_registry.set_runtime_status(&id, true, None);
+                    tracing::info!(tool_id = %id, command, "started Computer HUD process tool");
+                }
+                Err(err) => {
+                    state.tool_tokens.revoke(&id);
+                    let msg = format!("failed to spawn `{command}`: {err}");
+                    tracing::warn!(tool_id = %id, %msg);
+                    state
+                        .tool_registry
+                        .set_runtime_status(&id, false, Some(msg));
+                }
+            }
+        }
+    }
+}
+
+/// Applies ref-counted live transcription lease changes onto the desktop audio pipelines
+/// without disrupting active user Call Copilot or Dashcam recording sessions.
+pub fn apply_transcription_lease_transition(state: &AppState, transition: LeaseTransition) {
+    state
+        .tool_sys_audio_lease_active
+        .store(transition.system_audio_needed, Ordering::SeqCst);
+
+    if transition.system_audio_changed {
+        let sys_audio = state.sys_audio.clone();
+        let should_run = state.is_any_system_audio_session_active();
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if should_run {
+                    if !sys_audio.is_active() {
+                        if let Err(err) = sys_audio.start() {
+                            tracing::warn!(%err, "failed to start system audio for tool lease");
+                        }
+                    }
+                } else if sys_audio.is_active() {
+                    sys_audio.stop();
+                }
+            })
+            .await;
+        });
+    }
+}
+
+/// Builds the host callback bridge passed to `BusServerState::with_tool_runtime`.
+pub fn build_tool_bus_bridge(state: &AppState) -> Arc<ToolBusBridge> {
+    let st_tr = state.clone();
+    let on_transcription_transition = Arc::new(move |transition: LeaseTransition| -> Result<()> {
+        apply_transcription_lease_transition(&st_tr, transition);
+        Ok(())
+    });
+
+    let st_llm = state.clone();
+    let on_complete_llm = Arc::new(move |req: ToolLlmRequest| {
+        let st = st_llm.clone();
+        Box::pin(async move {
+            let mut model_cfg = st.settings.read().primary_model.clone();
+            if let Some(max_toks) = req.max_tokens {
+                model_cfg.max_tokens = max_toks.clamp(64, 4096);
+            }
+            let api_key = st.secrets.get_for_provider(&model_cfg.provider);
+            let (image_base64, image_mime) = if req.include_screenshot {
+                let st_cap = st.clone();
+                match tokio::task::spawn_blocking(move || collect_now(&st_cap, true)).await {
+                    Ok(Ok((snap, Some(frame), _))) if !snap.redacted => {
+                        (Some(frame.to_base64()), frame.mime_type)
+                    }
+                    _ => (None, String::new()),
+                }
+            } else {
+                (None, String::new())
+            };
+
+            let msg = VisionMessage {
+                system_prompt: req.system_prompt,
+                user_text: req.user_prompt,
+                image_base64,
+                image_mime,
+            };
+            complete_once(&model_cfg, api_key.as_deref(), &msg).await
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>
+    });
+
+    let st_type = state.clone();
+    let on_type_text = Arc::new(move |text: String| -> Result<()> {
+        let st = st_type.clone();
+        let pid = st.focused_window.read().as_ref().and_then(|w| w.pid);
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = copy_and_paste_into_focused_app(&text, pid, false).await {
+                tracing::warn!(%err, "tool type_text action failed");
+            }
+        });
+        Ok(())
+    });
+
+    let st_invoke = state.clone();
+    let on_invoke_tool = Arc::new(
+        move |tool_id: String, action_id: String, payload: ToolActionPayload| -> Result<()> {
+            dispatch_tool_action(&st_invoke, &tool_id, &action_id, payload)
+        },
+    );
+
+    Arc::new(ToolBusBridge {
+        on_transcription_transition: Some(on_transcription_transition),
+        on_complete_llm: Some(on_complete_llm),
+        on_type_text: Some(on_type_text),
+        on_invoke_tool: Some(on_invoke_tool),
+    })
+}
+
+/// Dispatches an action invocation for either an in-process declarative tool (`tool.json`)
+/// or a process/external tool subscribed over `agent-bus`.
+pub fn dispatch_tool_action(
+    state: &AppState,
+    tool_id: &str,
+    action_id: &str,
+    payload: ToolActionPayload,
+) -> Result<()> {
+    let tool = state
+        .tool_registry
+        .get(tool_id)
+        .ok_or_else(|| anyhow!("tool `{tool_id}` is not installed"))?;
+    if !tool.enabled {
+        return Err(anyhow!(
+            "tool `{tool_id}` is disabled; enable it in Settings → Tools first"
+        ));
+    }
+
+    match &tool.manifest.runtime {
+        ToolRuntime::Declarative => {
+            spawn_declarative_tool_run(state.clone(), tool, action_id.to_string(), payload);
+            Ok(())
+        }
+        ToolRuntime::Process { .. } | ToolRuntime::External | ToolRuntime::Builtin => {
+            let _ = state.events_tx.send(HudEvent::ToolActionInvoked {
+                tool_id: tool_id.to_string(),
+                action_id: action_id.to_string(),
+                selected_text: payload.selected_text,
+                custom_prompt: payload.custom_prompt,
+                card_id: payload.card_id,
+            });
+            Ok(())
+        }
+    }
+}
+
+fn spawn_declarative_tool_run(
+    state: AppState,
+    tool: InstalledTool,
+    action_id: String,
+    payload: ToolActionPayload,
+) {
+    let manifest = tool.manifest;
+    let Some(spec) = manifest.declarative.clone() else {
+        return;
+    };
+
+    if !manifest.has_capability(ToolCapability::LlmStream)
+        || !manifest.has_capability(ToolCapability::UiCards)
+    {
+        tracing::warn!(
+            tool_id = %manifest.id,
+            "declarative tool missing required llm_stream or ui_cards capability"
+        );
+        return;
+    }
+
+    let card_id = format!("tool-{}-{}", manifest.id, Uuid::new_v4().simple());
+    let title = spec
+        .output
+        .card_title
+        .clone()
+        .unwrap_or_else(|| manifest.name.clone());
+
+    let actions: Vec<HudCardAction> = spec
+        .output
+        .actions
+        .iter()
+        .map(|a| {
+            let (kind, style) = match a.builtin.as_str() {
+                "type_card" => (HudActionKind::SendToAgent, HudActionStyle::Primary),
+                _ => (HudActionKind::Copy, HudActionStyle::Secondary),
+            };
+            HudCardAction {
+                id: a.id.clone(),
+                label: a.label.clone(),
+                kind,
+                payload: None,
+                style,
+            }
+        })
+        .collect();
+
+    let now = Utc::now();
+    let initial_card = HudCard {
+        id: card_id.clone(),
+        title: title.clone(),
+        subtitle: Some(format!("Tool · {} ({action_id})", manifest.name)),
+        markdown: String::new(),
+        source: format!("tool:{}", manifest.id),
+        status: HudCardStatus::Streaming,
+        created_at: now,
+        updated_at: now,
+        actions,
+        metadata: serde_json::json!({
+            "toolId": manifest.id,
+            "actionId": action_id,
+        }),
+    };
+    state.upsert_card(initial_card);
+
+    tauri::async_runtime::spawn(async move {
+        let wants_ocr =
+            spec.inputs.include_screen_ocr && manifest.has_capability(ToolCapability::ScreenOcr);
+        let wants_screenshot = spec.inputs.include_screenshot
+            && manifest.has_capability(ToolCapability::ScreenCapture);
+
+        let (snapshot, image_base64, image_mime) = if wants_screenshot {
+            let st_cap = state.clone();
+            match tokio::task::spawn_blocking(move || collect_now(&st_cap, true)).await {
+                Ok(Ok((snap, frame, _))) => {
+                    if snap.redacted {
+                        (Some(snap), None, String::new())
+                    } else if let Some(f) = frame {
+                        (Some(snap), Some(f.to_base64()), f.mime_type)
+                    } else {
+                        (Some(snap), None, String::new())
+                    }
+                }
+                _ => (state.store.latest_snapshot(), None, String::new()),
+            }
+        } else if wants_ocr {
+            (state.store.latest_snapshot(), None, String::new())
+        } else {
+            (None, None, String::new())
+        };
+
+        let transcript_window = if spec.inputs.transcript_window_secs > 0
+            && manifest.has_capability(ToolCapability::TranscriptRead)
+        {
+            let mins = spec.inputs.transcript_window_secs.div_ceil(60).clamp(1, 60);
+            let segs = state
+                .store
+                .get_transcript_window(Some(mins), None, None, None, 40);
+            segs.into_iter()
+                .map(|s| {
+                    let who = s
+                        .speaker_label
+                        .unwrap_or_else(|| format!("{:?}", s.speaker));
+                    format!("{who}: {}", s.text)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
+
+        let (app_name, window_title, url, screen_ocr) = match snapshot {
+            Some(snap) if !snap.redacted => (
+                snap.window.app_name,
+                snap.window.window_title,
+                snap.window.url.unwrap_or_default(),
+                if wants_ocr {
+                    snap.combined_text
+                } else {
+                    String::new()
+                },
+            ),
+            _ => (String::new(), String::new(), String::new(), String::new()),
+        };
+
+        let vars = PromptTemplateVars {
+            selected_text: payload.selected_text.unwrap_or_default(),
+            custom_prompt: payload.custom_prompt.unwrap_or_default(),
+            transcript_window,
+            app_name,
+            window_title,
+            url,
+            screen_ocr,
+        };
+
+        let msg = VisionMessage {
+            system_prompt: render_prompt_template(&spec.prompt.system, &vars),
+            user_text: render_prompt_template(&spec.prompt.user, &vars),
+            image_base64,
+            image_mime,
+        };
+
+        let model_cfg = state.settings.read().primary_model.clone();
+        let api_key = state.secrets.get_for_provider(&model_cfg.provider);
+        let st_delta = state.clone();
+        let cid_delta = card_id.clone();
+
+        match stream_completion(&model_cfg, api_key.as_deref(), &msg, move |delta| {
+            st_delta.append_card_delta(&cid_delta, delta);
+        })
+        .await
+        {
+            Ok(_) => {
+                state.finish_card(&card_id, HudCardStatus::Done, None);
+            }
+            Err(err) => {
+                state.finish_card(
+                    &card_id,
+                    HudCardStatus::Error,
+                    Some(format!("Error running tool: {err}")),
+                );
+            }
+        }
+    });
+}
+
+/// Initializes disk tools on app startup using `settings.enabled_tools`.
+pub fn init_tools_on_startup(state: &AppState) {
+    let enabled: HashSet<String> = state
+        .settings
+        .read()
+        .enabled_tools
+        .iter()
+        .cloned()
+        .collect();
+    if let Err(err) = state.tool_registry.reload_from_disk(&enabled) {
+        tracing::warn!(%err, "failed to load Computer HUD tools on startup");
+    }
+    state.tool_supervisor.sync_with_registry(state);
+}
+
+#[tauri::command]
+pub fn list_installed_tools(state: State<'_, AppState>) -> Vec<InstalledTool> {
+    state.tool_registry.list()
+}
+
+#[tauri::command]
+pub fn reload_installed_tools(state: State<'_, AppState>) -> Result<Vec<InstalledTool>, String> {
+    let enabled: HashSet<String> = state
+        .settings
+        .read()
+        .enabled_tools
+        .iter()
+        .cloned()
+        .collect();
+    let list = state
+        .tool_registry
+        .reload_from_disk(&enabled)
+        .map_err(|e| e.to_string())?;
+    state.tool_supervisor.sync_with_registry(state.inner());
+    let _ = state.events_tx.send(HudEvent::ToolsUpdated);
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn set_tool_enabled(
+    state: State<'_, AppState>,
+    tool_id: String,
+    enabled: bool,
+) -> Result<Vec<InstalledTool>, String> {
+    let trimmed = tool_id.trim();
+    if trimmed.is_empty() {
+        return Err("tool_id cannot be empty".to_string());
+    }
+    if state.tool_registry.set_enabled(trimmed, enabled).is_none() {
+        return Err(format!("tool `{trimmed}` not found"));
+    }
+
+    let updated_settings = {
+        let mut s = state.settings.write();
+        s.enabled_tools.retain(|id| id != trimmed);
+        if enabled {
+            s.enabled_tools.push(trimmed.to_string());
+        }
+        s.clone()
+    };
+    spawn_save_settings(state.settings.clone());
+    state.tool_supervisor.sync_with_registry(state.inner());
+    let _ = state
+        .events_tx
+        .send(HudEvent::SettingsUpdated(Box::new(updated_settings)));
+    let _ = state.events_tx.send(HudEvent::ToolsUpdated);
+    Ok(state.tool_registry.list())
+}
+
+#[tauri::command]
+pub fn invoke_custom_tool_action(
+    state: State<'_, AppState>,
+    tool_id: String,
+    action_id: String,
+    selected_text: Option<String>,
+    custom_prompt: Option<String>,
+) -> Result<(), String> {
+    dispatch_tool_action(
+        state.inner(),
+        &tool_id,
+        &action_id,
+        ToolActionPayload {
+            selected_text,
+            custom_prompt,
+            card_id: None,
+            extra: serde_json::Value::Null,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn open_tools_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.tool_registry.tools_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create tools dir: {e}"))?;
+        open_or_reveal_path_blocking(&dir, false)
+    })
+    .await
+    .map_err(|e| format!("open tools folder error: {e}"))?
+}
+
+#[tauri::command]
+pub fn create_starter_tool(state: State<'_, AppState>) -> Result<Vec<InstalledTool>, String> {
+    let tool_dir = state.tool_registry.tools_dir().join("action-items");
+    std::fs::create_dir_all(&tool_dir)
+        .map_err(|e| format!("failed to create starter tool dir: {e}"))?;
+    std::fs::write(tool_dir.join("tool.json"), starter_action_items_tool_json())
+        .map_err(|e| format!("failed to write starter tool.json: {e}"))?;
+
+    let updated_settings = {
+        let mut s = state.settings.write();
+        if !s.enabled_tools.iter().any(|id| id == "starter.action-items") {
+            s.enabled_tools.push("starter.action-items".to_string());
+        }
+        s.clone()
+    };
+    spawn_save_settings(state.settings.clone());
+
+    let enabled: HashSet<String> = updated_settings.enabled_tools.iter().cloned().collect();
+    let list = state
+        .tool_registry
+        .reload_from_disk(&enabled)
+        .map_err(|e| e.to_string())?;
+    let _ = state
+        .events_tx
+        .send(HudEvent::SettingsUpdated(Box::new(updated_settings)));
+    let _ = state.events_tx.send(HudEvent::ToolsUpdated);
+    Ok(list)
+}

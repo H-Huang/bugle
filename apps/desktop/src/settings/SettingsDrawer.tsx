@@ -14,6 +14,7 @@ import {
   Mic,
   Minimize2,
   Plus,
+  Puzzle,
   RefreshCw,
   Search,
   Shield,
@@ -35,12 +36,14 @@ import type {
   DevRecorderStats,
   DiscoveredSession,
   HotkeyConfig,
+  InstalledTool,
   McpClientStatus,
   PermissionStatus,
   ProviderKind,
   SecretKeyStatus,
   StealthVerification,
   SttProviderKind,
+  ToolCapability,
   TriggerRule,
   VoiceDataCollectionMode,
   VoiceDatasetStats,
@@ -116,6 +119,13 @@ const SHORTCUT_DEFINITIONS: Array<{
     defaultValue: "Alt+Space",
   },
   {
+    key: "sendAsk",
+    label: "Send Spoken Ask",
+    description:
+      "Send your spoken Ask HUD question when not typing into an input box (active only while Ask HUD is listening)",
+    defaultValue: "Alt+Enter",
+  },
+  {
     key: "pasteScreenshot",
     label: "Attach Context",
     description: "Attach smart HUD context or screenshot after speaking",
@@ -180,6 +190,7 @@ const NAV_ITEMS: Array<{
   { id: "dashcam", label: "Dashcam", shortLabel: "Dashcam", icon: Database },
   { id: "voice", label: "Voice & Dictation", shortLabel: "Voice", icon: Mic },
   { id: "agents", label: "Agents & MCP", shortLabel: "Agents", icon: Terminal },
+  { id: "tools", label: "Tools & Extensions", shortLabel: "Tools", icon: Puzzle },
   { id: "models", label: "Models & Keys", shortLabel: "Models", icon: Cpu },
   { id: "shortcuts", label: "Shortcuts", shortLabel: "Shortcuts", icon: Keyboard },
   { id: "privacy", label: "Privacy & Rules", shortLabel: "Privacy", icon: Shield },
@@ -287,6 +298,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const [mcpClients, setMcpClients] = useState<McpClientStatus[]>([]);
   const [wiringClientId, setWiringClientId] = useState<string | null>(null);
   const [mcpWireFeedback, setMcpWireFeedback] = useState<string | null>(null);
+  const [installedTools, setInstalledTools] = useState<InstalledTool[]>([]);
+  const [toolsBusy, setToolsBusy] = useState(false);
+  const [toolsFeedback, setToolsFeedback] = useState<string | null>(null);
+  const [copiedToolApiUrl, triggerCopiedToolApiUrl] = useTransientFlag(1600);
   const [editingKeyProvider, setEditingKeyProvider] = useState<string | null>(
     null
   );
@@ -512,6 +527,16 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           if (!disposed && Array.isArray(clients)) setMcpClients(clients);
         })
         .catch(() => {});
+    }
+    if (tab === "tools") {
+      const listFn = api.listInstalledTools;
+      if (typeof listFn === "function") {
+        Promise.resolve(listFn())
+          .then((tools) => {
+            if (!disposed && Array.isArray(tools)) setInstalledTools(tools);
+          })
+          .catch(() => {});
+      }
     }
     if (tab === "voice" || tab === "developer") {
       api
@@ -1930,6 +1955,97 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     }
                   />
                 </SettingRow>
+
+                <SettingRow
+                  settingId="voice-ask-send-keyword"
+                  highlighted={highlightedSettingId === "voice-ask-send-keyword"}
+                  title="Ask Mode Voice Send Keyword"
+                  description="Say this phrase at the end of a question in Ask mode to stop listening and send without touching the keyboard."
+                  vertical
+                  badge={
+                    <ToggleSwitch
+                      tone="sky"
+                      ariaLabel="Ask Mode Voice Send Keyword"
+                      checked={draft.stt.askSendKeywordEnabled ?? true}
+                      onChange={(askSendKeywordEnabled) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          stt: { ...prev.stt, askSendKeywordEnabled },
+                        }))
+                      }
+                    />
+                  }
+                >
+                  {(draft.stt.askSendKeywordEnabled ?? true) && (
+                    <div className="space-y-2">
+                      <input
+                        type="text"
+                        aria-label="Ask send keyword"
+                        className={inputClass}
+                        placeholder="e.g. send it, over, submit"
+                        value={draft.stt.askSendKeyword ?? "send it"}
+                        onChange={(e) =>
+                          commitDraft(
+                            (prev) => ({
+                              ...prev,
+                              stt: {
+                                ...prev.stt,
+                                askSendKeyword: e.target.value,
+                              },
+                            }),
+                            "debounced"
+                          )
+                        }
+                        onBlur={flushPendingSave}
+                      />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {["send it", "over", "submit", "go ahead", "ask hud"].map(
+                          (preset) => {
+                            const current = (
+                              draft.stt.askSendKeyword ?? "send it"
+                            )
+                              .trim()
+                              .toLowerCase();
+                            const active = current === preset;
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() =>
+                                  commitDraft((prev) => ({
+                                    ...prev,
+                                    stt: {
+                                      ...prev.stt,
+                                      askSendKeyword: preset,
+                                    },
+                                  }))
+                                }
+                                className={`rounded-md border px-2 py-0.5 text-[10px] transition ${
+                                  active
+                                    ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
+                                    : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.08]"
+                                }`}
+                              >
+                                &ldquo;{preset}&rdquo;
+                              </button>
+                            );
+                          }
+                        )}
+                      </div>
+                      <p className="text-[9.5px] leading-snug text-slate-500">
+                        Comma-separated aliases supported (e.g.{" "}
+                        <code className="text-slate-300">send it, over</code>).
+                        Stripped before sending; never interrupts Voice Type.
+                      </p>
+                      {draft.stt.provider !== "localWhisper" && (
+                        <p className="text-[9.5px] leading-snug text-amber-300/90">
+                          Hands-free auto-stop requires Local Whisper; with cloud
+                          STT the trailing keyword is stripped when you stop.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </SettingRow>
               </SettingCard>
 
               <SettingCard
@@ -2102,7 +2218,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
 
                 <SettingRow
-                  stacked
+                  vertical
                   title="Always Type into these apps"
                   description="Voice live-types straight into the focused input in these apps (overrides default)."
                 >
@@ -2140,7 +2256,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
 
                 <SettingRow
-                  stacked
+                  vertical
                   title="Always Ask HUD in these apps"
                   description="Voice asks the HUD AI using a fresh screenshot, URL, and OCR of the page instead of typing."
                 >
@@ -3382,6 +3498,229 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   </div>
                 </SettingCard>
               )}
+            </>
+          )}
+
+          {/* ===================== TOOLS & EXTENSIONS ===================== */}
+          {tab === "tools" && (
+            <>
+              <SettingCard
+                title="Installed Tools & Extensions"
+                description="Drop zero-code tool.json prompt tools or local process plugins into your tools folder. Third-party tools stay disabled until you approve their capabilities."
+                icon={<Puzzle className="h-3.5 w-3.5 text-fuchsia-300" />}
+                right={
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={toolsBusy}
+                      onClick={() => {
+                        if (typeof api.createStarterTool !== "function") return;
+                        setToolsBusy(true);
+                        setToolsFeedback(null);
+                        void api
+                          .createStarterTool()
+                          .then((list) => {
+                            setInstalledTools(list);
+                            setToolsFeedback(
+                              "Created & enabled starter Action Items tool (available when clicking any transcript excerpt)."
+                            );
+                          })
+                          .catch((err) => {
+                            setToolsFeedback(String(err));
+                          })
+                          .finally(() => setToolsBusy(false));
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-fuchsia-400/35 bg-fuchsia-500/15 px-2 py-1 text-[10px] font-medium text-fuchsia-100 transition hover:bg-fuchsia-500/25 disabled:opacity-50"
+                    >
+                      <Plus className="h-2.5 w-2.5" />
+                      <span>Starter Tool</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void api.openToolsFolder?.().catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:bg-white/[0.09]"
+                    >
+                      <FolderOpen className="h-2.5 w-2.5" />
+                      <span>Folder</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={toolsBusy}
+                      onClick={() => {
+                        if (typeof api.reloadInstalledTools !== "function") return;
+                        setToolsBusy(true);
+                        void api
+                          .reloadInstalledTools()
+                          .then((list) => {
+                            setInstalledTools(list);
+                            setToolsFeedback(`Reloaded ${list.length} tool(s) from disk.`);
+                          })
+                          .catch((err) => setToolsFeedback(String(err)))
+                          .finally(() => setToolsBusy(false));
+                      }}
+                      aria-label="Reload installed tools"
+                      className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:bg-white/[0.09] disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-2.5 w-2.5 ${toolsBusy ? "animate-spin" : ""}`}
+                      />
+                    </button>
+                  </div>
+                }
+              >
+                <div
+                  data-setting-id="tools-installed"
+                  className={`py-2.5 ${
+                    highlightedSettingId === "tools-installed"
+                      ? "rounded-lg ring-1 ring-sky-400/60"
+                      : ""
+                  }`}
+                >
+                  {toolsFeedback && (
+                    <div className="mb-2 rounded-lg border border-fuchsia-400/25 bg-fuchsia-500/10 px-2.5 py-1.5 text-[10.5px] text-fuchsia-100">
+                      {toolsFeedback}
+                    </div>
+                  )}
+
+                  {installedTools.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-white/10 bg-white/[0.02] px-3 py-4 text-center">
+                      <p className="text-[11px] font-medium text-slate-200">
+                        No custom tools installed yet
+                      </p>
+                      <p className="mt-1 text-[10px] text-slate-400">
+                        Click <span className="text-fuchsia-200">Starter Tool</span> to
+                        generate an editable{" "}
+                        <code className="text-slate-300">tool.json</code> example, or
+                        connect a Node/Python/Rust tool over the local{" "}
+                        <code className="text-slate-300">agent-bus</code> API.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {installedTools.map((tool) => {
+                        const sensitiveCaps = new Set<ToolCapability>([
+                          "screen_capture",
+                          "input_type",
+                          "transcription_lease",
+                          "agent_dispatch",
+                        ]);
+                        const runtimeLabel =
+                          tool.manifest.runtime.type === "declarative"
+                            ? "Declarative tool.json"
+                            : tool.manifest.runtime.type === "process"
+                              ? "Process plugin"
+                              : tool.manifest.runtime.type === "external"
+                                ? "External agent-bus"
+                                : "Built-in";
+                        return (
+                          <div
+                            key={tool.manifest.id}
+                            className="rounded-lg border border-white/10 bg-slate-950/60 p-2.5"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[11.5px] font-semibold text-white">
+                                    {tool.manifest.name}
+                                  </span>
+                                  <span className="rounded bg-white/[0.06] px-1.5 py-[1px] font-mono text-[9px] text-slate-400">
+                                    v{tool.manifest.version}
+                                  </span>
+                                  <span className="rounded border border-sky-400/25 bg-sky-500/10 px-1.5 py-[1px] text-[9px] font-medium text-sky-200">
+                                    {runtimeLabel}
+                                  </span>
+                                  {tool.running && (
+                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-400/30 bg-emerald-500/12 px-1.5 py-[1px] text-[9px] font-medium text-emerald-200">
+                                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                                      Running
+                                    </span>
+                                  )}
+                                </div>
+                                {tool.manifest.description && (
+                                  <p className="mt-0.5 text-[10.5px] text-slate-400">
+                                    {tool.manifest.description}
+                                  </p>
+                                )}
+                                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                  {tool.manifest.capabilities.map((cap) => {
+                                    const sensitive = sensitiveCaps.has(cap);
+                                    return (
+                                      <span
+                                        key={cap}
+                                        className={`rounded border px-1.5 py-[1px] font-mono text-[9px] ${
+                                          sensitive
+                                            ? "border-amber-400/30 bg-amber-500/12 text-amber-200"
+                                            : "border-white/10 bg-white/[0.04] text-slate-300"
+                                        }`}
+                                      >
+                                        {cap}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                                {tool.lastError && (
+                                  <p className="mt-1.5 rounded border border-rose-400/25 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
+                                    {tool.lastError}
+                                  </p>
+                                )}
+                              </div>
+
+                              <ToggleSwitch
+                                tone="emerald"
+                                ariaLabel={`Enable ${tool.manifest.name}`}
+                                checked={tool.enabled}
+                                disabled={
+                                  toolsBusy ||
+                                  tool.manifest.runtime.type === "external"
+                                }
+                                onChange={(next) => {
+                                  if (typeof api.setToolEnabled !== "function") return;
+                                  setToolsBusy(true);
+                                  void api
+                                    .setToolEnabled(tool.manifest.id, next)
+                                    .then((list) => setInstalledTools(list))
+                                    .catch((err) => setToolsFeedback(String(err)))
+                                    .finally(() => setToolsBusy(false));
+                                }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </SettingCard>
+
+              <SettingCard
+                title="Local Tool Platform API (agent-bus)"
+                description="Process and external tools connect over 127.0.0.1 HTTP + WebSocket using per-tool scoped bearer tokens and ref-counted live transcription leases."
+                icon={<Terminal className="h-3.5 w-3.5 text-sky-300" />}
+              >
+                <SettingRow
+                  title="Base API Endpoint"
+                  description="POST /leases/transcription, GET /tools/events (WS), POST /llm/complete, POST /cards"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = `http://127.0.0.1:${draft.mcpPort}/api/v1`;
+                      void api.copyToClipboard(url).catch(() => {});
+                      triggerCopiedToolApiUrl();
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-slate-950/70 px-2 py-1 font-mono text-[10px] text-slate-200 transition hover:border-sky-400/40"
+                  >
+                    <span>http://127.0.0.1:{draft.mcpPort}/api/v1</span>
+                    {copiedToolApiUrl ? (
+                      <Check className="h-2.5 w-2.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-2.5 w-2.5 text-slate-400" />
+                    )}
+                  </button>
+                </SettingRow>
+              </SettingCard>
             </>
           )}
 

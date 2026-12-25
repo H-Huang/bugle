@@ -1124,6 +1124,29 @@ char *hud_ax_extract_focused_window(int32_t pid, int max_nodes, int max_chars) {
         NSUInteger totalChars = 0;
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.20;
 
+        // Capture any currently highlighted/selected text in the focused UI element first
+        // (e.g. highlighted passage in Chrome, Safari, editor, or PDF viewer).
+        CFTypeRef focusedElemRef = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedElemRef) == kAXErrorSuccess
+            && focusedElemRef != NULL) {
+            AXUIElementRef focusedElem = (AXUIElementRef)focusedElemRef;
+            AXUIElementSetMessagingTimeout(focusedElem, 0.15f);
+            NSString *selectedText = copyAXStringAttr(focusedElem, kAXSelectedTextAttribute);
+            if (selectedText != nil) {
+                NSString *trimmedSel = [selectedText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trimmedSel.length > 0) {
+                    if (trimmedSel.length > 3000) {
+                        trimmedSel = [trimmedSel substringToIndex:3000];
+                    }
+                    NSString *selBlock = [NSString stringWithFormat:@"[Selected Text]\n%@", trimmedSel];
+                    [chunks addObject:selBlock];
+                    [seen addObject:trimmedSel];
+                    totalChars += selBlock.length;
+                }
+            }
+            CFRelease(focusedElemRef);
+        }
+
         walkAXElement(
             win,
             chunks,

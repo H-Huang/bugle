@@ -39,6 +39,49 @@ pub struct CollectionResult {
     pub changed: bool,
 }
 
+/// Returns true when the focused app is a web browser whose macOS Accessibility tree
+/// typically exposes only toolbar/tab chrome (~500–1200 chars) rather than the rendered DOM body.
+fn is_browser_app_name(app_name: &str) -> bool {
+    let lower = app_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "google chrome"
+            | "google chrome canary"
+            | "chrome"
+            | "chromium"
+            | "safari"
+            | "safari technology preview"
+            | "arc"
+            | "brave browser"
+            | "brave"
+            | "microsoft edge"
+            | "edge"
+            | "firefox"
+            | "firefox developer edition"
+            | "vivaldi"
+            | "opera"
+            | "zen"
+            | "zen browser"
+            | "orion"
+    )
+}
+
+/// Decides whether on-device Vision OCR should run for a captured snapshot.
+///
+/// Ordinary native apps with >=300 chars of AX text skip redundant OCR, while web browsers
+/// (whose AX tree without `AXEnhancedUserInterface` only contains toolbar/tab labels, not page
+/// content) run OCR on forced Ask captures and whenever AX text is toolbar-sized (<1600 chars).
+fn should_run_ocr(app_name: &str, ax_text: Option<&str>, force_capture: bool) -> bool {
+    let ax_len = ax_text.map(str::len).unwrap_or(0);
+    if ax_len < 300 {
+        return true;
+    }
+    if is_browser_app_name(app_name) {
+        return force_capture || ax_len < 1600;
+    }
+    false
+}
+
 /// Captures active window metadata, enforces PrivacyGuard, captures screenshot,
 /// runs Tier 0 diffing, and conditionally runs local OCR when AX text is sparse.
 #[allow(clippy::too_many_arguments)]
@@ -180,15 +223,17 @@ pub fn collect_context_snapshot(
 
     let changed = force_capture || detector.has_changed(prev.as_ref(), &snapshot);
 
-    if changed && enable_ocr {
-        let ax_len = snapshot.ax_text.as_deref().map(str::len).unwrap_or(0);
-        // Run on-device OCR only when AX text is unavailable or sparse (<300 chars).
-        // When AX already extracted rich text, skip redundant 300-900ms Vision OCR even on forced captures.
-        if ax_len < 300 && frame.is_some() {
-            if let Some(f) = &frame {
-                if let Ok(Some(ocr_txt)) = ocr.extract_text(&f.bytes) {
-                    snapshot.ocr_text = Some(ocr_txt);
-                }
+    if changed
+        && enable_ocr
+        && should_run_ocr(
+            &snapshot.window.app_name,
+            snapshot.ax_text.as_deref(),
+            force_capture,
+        )
+    {
+        if let Some(f) = &frame {
+            if let Ok(Some(ocr_txt)) = ocr.extract_text(&f.bytes) {
+                snapshot.ocr_text = Some(ocr_txt);
             }
         }
     }
@@ -389,5 +434,24 @@ mod tests {
             res.snapshot.redaction_reason.as_deref(),
             Some("Blocked URL pattern: bank")
         );
+    }
+
+    #[test]
+    fn browser_toolbar_ax_text_still_triggers_ocr_for_page_content() {
+        let chrome_toolbar_ax = "Back\nForward\nReload\nAddress and search bar\n".repeat(20);
+        assert!(chrome_toolbar_ax.len() > 700);
+        // Google Chrome's toolbar/tab AX text must still run Vision OCR to read actual webpage text.
+        assert!(should_run_ocr("Google Chrome", Some(&chrome_toolbar_ax), false));
+        assert!(should_run_ocr("Google Chrome", Some(&chrome_toolbar_ax), true));
+        assert!(should_run_ocr("Safari", Some(&chrome_toolbar_ax), false));
+        // Even large browser AX trees run OCR on explicit forced Ask captures.
+        let large_ax = "x".repeat(2000);
+        assert!(should_run_ocr("Google Chrome", Some(&large_ax), true));
+        assert!(!should_run_ocr("Google Chrome", Some(&large_ax), false));
+        // Native apps with rich AX text still skip redundant OCR.
+        assert!(!should_run_ocr("Notes", Some(&chrome_toolbar_ax), false));
+        assert!(!should_run_ocr("Notes", Some(&chrome_toolbar_ax), true));
+        // Any app with sparse AX text (<300 chars) runs OCR.
+        assert!(should_run_ocr("Orca", Some("● Orca"), false));
     }
 }

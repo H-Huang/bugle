@@ -143,6 +143,8 @@ export interface SttConfig {
   finalPassBeamSize?: number;
   smartPolish?: boolean;
   callMicDefaultOn?: boolean;
+  askSendKeywordEnabled?: boolean;
+  askSendKeyword?: string;
   dataCollection?: VoiceDataCollectionConfig;
 }
 
@@ -329,6 +331,7 @@ export interface HotkeyConfig {
   toggleHud: string;
   captureAndAsk: string;
   pushToTalk: string;
+  sendAsk?: string;
   pasteScreenshot: string;
   modeInput: string;
   modeAsk: string;
@@ -389,6 +392,7 @@ export interface DictationReproSummary {
   audioSeconds: number;
   passCount: number;
   reprosDir: string;
+  edited?: boolean;
 }
 
 export interface HudCard {
@@ -436,6 +440,7 @@ export interface AppSettings {
   devRecorder?: DevRecorderConfig;
   dashcam?: DashcamSettings;
   voiceAppRouting?: VoiceAppRoutingConfig;
+  enabledTools?: string[];
   inputContextMode?: InputContextMode;
   showContextSwitchesInActivityLog?: boolean;
   lastHudMode?: "input" | "ask" | "call" | null;
@@ -705,4 +710,91 @@ export type HudEvent =
   | {
       type: "dashcamClipSaved";
       data: SavedDashcamClip;
+    }
+  | {
+      type: "toolActionInvoked";
+      data: {
+        toolId: string;
+        actionId: string;
+        selectedText?: string | null;
+        customPrompt?: string | null;
+        cardId?: string | null;
+      };
+    }
+  | {
+      type: "toolsUpdated";
     };
+
+export type ToolCapability =
+  | "transcript_read"
+  | "transcription_lease"
+  | "screen_ocr"
+  | "screen_capture"
+  | "memory_search"
+  | "llm_stream"
+  | "input_type"
+  | "agent_dispatch"
+  | "ui_cards";
+
+export type ToolUiSlot =
+  | {
+      type: "rail";
+      id: string;
+      label: string;
+      icon?: string | null;
+    }
+  | {
+      type: "transcriptAction";
+      id: string;
+      label: string;
+      icon?: string | null;
+      hint?: string | null;
+    }
+  | {
+      type: "hotkey";
+      id: string;
+      defaultShortcut: string;
+    }
+  | {
+      type: "contextRule";
+      apps: string[];
+      urlPatterns: string[];
+    };
+
+export type ToolRuntime =
+  | { type: "builtin" }
+  | { type: "declarative" }
+  | {
+      type: "process";
+      command: string;
+      args: string[];
+      env: Record<string, string>;
+    }
+  | { type: "external" };
+
+export interface ToolManifest {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  capabilities: ToolCapability[];
+  slots: ToolUiSlot[];
+  runtime: ToolRuntime;
+}
+
+export interface InstalledTool {
+  manifest: ToolManifest;
+  enabled: boolean;
+  running: boolean;
+  sourceDir?: string | null;
+  lastError?: string | null;
+}
+
+export interface CustomTranscriptAction {
+  toolId: string;
+  toolName: string;
+  actionId: string;
+  label: string;
+  hint?: string | null;
+}

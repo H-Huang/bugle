@@ -1,0 +1,20 @@
+[package]
+name = "hud-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core tool extensibility SDK, capability registry, and ref-counted transcription lease manager for Computer HUD."
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shared-types = { path = "../shared-types" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

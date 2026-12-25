@@ -50,6 +50,7 @@ dependencies = [
  "context-engine",
  "dirs 6.0.0",
  "futures-util",
+ "hud-sdk",
  "keyring",
  "parking_lot",
  "perception",
@@ -824,6 +825,7 @@ dependencies = [
  "context-engine",
  "dictation-core",
  "dirs 6.0.0",
+ "hud-sdk",
  "parking_lot",
  "perception",
  "serde",
@@ -2237,6 +2239,23 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
+name = "hud-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "shared-types",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "hybrid-array"
