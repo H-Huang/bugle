@@ -20,6 +20,11 @@ const mockApi = vi.hoisted(() => ({
   setSettingsWindowExpanded: vi.fn(),
   copyToClipboard: vi.fn(),
   verifyStealth: vi.fn(),
+  listInstalledTools: vi.fn(),
+  reloadInstalledTools: vi.fn(),
+  setToolEnabled: vi.fn(),
+  openToolsFolder: vi.fn(),
+  createStarterTool: vi.fn(),
 }));
 
 vi.mock("../lib/ipc", () => ({
@@ -380,5 +385,139 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     await waitFor(() => {
       expect(mockApi.installMcpClient).toHaveBeenCalledWith("antigravity", true);
     });
+  });
+
+  it("configures Ask mode voice send keyword via search, presets, and toggle", async () => {
+    const user = userEvent.setup();
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    const searchBox = screen.getByLabelText("Search settings");
+    await user.type(searchBox, "keyword");
+    await user.click(await screen.findByText(/Ask mode voice send keyword/i));
+
+    const kwInput = await screen.findByLabelText("Ask send keyword");
+    expect(kwInput).toHaveValue("send it");
+
+    // Click a 1-click preset ("over") -> auto-saves immediately
+    await user.click(screen.getByRole("button", { name: /^[“"]over[”"]$/i }));
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stt: expect.objectContaining({
+            askSendKeyword: "over",
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+
+    // Toggle off -> auto-saves disabled state
+    await user.click(
+      screen.getByRole("switch", { name: "Ask Mode Voice Send Keyword" })
+    );
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stt: expect.objectContaining({
+            askSendKeywordEnabled: false,
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+  });
+
+  it("manages custom tools in Settings -> Tools (create starter tool, inspect capabilities, toggle enable)", async () => {
+    const starterTool = {
+      manifest: {
+        schemaVersion: 1,
+        id: "starter.action-items",
+        name: "Action Items",
+        version: "1.0.0",
+        description: "Extract owners, decisions, and next steps.",
+        capabilities: ["transcript_read", "screen_ocr", "llm_stream", "ui_cards"] as const,
+        slots: [
+          {
+            type: "transcriptAction" as const,
+            id: "extract",
+            label: "Action items",
+          },
+        ],
+        runtime: { type: "declarative" as const },
+      },
+      enabled: true,
+      running: false,
+    };
+    mockApi.listInstalledTools.mockResolvedValue([]);
+    mockApi.createStarterTool.mockResolvedValue([starterTool]);
+    mockApi.setToolEnabled.mockResolvedValue([{ ...starterTool, enabled: false }]);
+
+    const user = userEvent.setup();
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        initialTab="tools"
+        permissions={null}
+        secretStatus={{
+          openai: true,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421/mcp"
+        mcpTokenPath="/tmp/mcp-token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    expect(
+      await screen.findByText(/No custom tools installed yet/i)
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Starter Tool/i }));
+    expect(mockApi.createStarterTool).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Action Items")).toBeInTheDocument();
+    expect(screen.getByText("transcript_read")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("switch", { name: "Enable Action Items" }));
+    expect(mockApi.setToolEnabled).toHaveBeenCalledWith(
+      "starter.action-items",
+      false
+    );
   });
 });

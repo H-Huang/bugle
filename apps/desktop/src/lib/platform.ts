@@ -41,6 +41,9 @@ export function formatHotkey(
           return "⇧";
         case "space":
           return "Space";
+        case "enter":
+        case "return":
+          return "↩";
         case "slash":
           return "/";
         default:
@@ -66,6 +69,9 @@ export function formatHotkey(
         return "Shift";
       case "space":
         return "Space";
+      case "enter":
+      case "return":
+        return "Enter";
       case "slash":
         return "/";
       default:

@@ -1,4 +1,4 @@
-use crate::dictation_trace::DictationTraceRecord;
+use crate::dictation_trace::{DictationTraceRecord, TranscriptEditDiff};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use perception::{compute_rms, encode_pcm_16khz_to_wav, process_mic_pcm};
@@ -370,6 +370,8 @@ pub struct DevFlagInput<'a> {
     pub fallback_processed_pcm_16k: Option<&'a [f32]>,
     pub card_id: Option<&'a str>,
     pub card_text: Option<&'a str>,
+    pub corrected_text: Option<&'a str>,
+    pub edit_diff: Option<&'a TranscriptEditDiff>,
 }
 
 #[derive(Debug, Serialize)]
@@ -393,6 +395,10 @@ struct DevFlagManifest<'a> {
     card_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     card_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrected_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_diff: Option<&'a TranscriptEditDiff>,
     vad_threshold: f32,
     stt_model: &'a str,
     stt_streaming_model: Option<&'a str>,
@@ -435,6 +441,10 @@ struct DevTimelineFlag<'a> {
     context: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     typed_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrected_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_diff: Option<&'a TranscriptEditDiff>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dropped_words: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -519,6 +529,8 @@ pub fn save_dev_flag_bundle(
         context_label,
         card_id: input.card_id,
         card_text: input.card_text.map(str::trim).filter(|s| !s.is_empty()),
+        corrected_text: input.corrected_text.map(str::trim).filter(|s| !s.is_empty()),
+        edit_diff: input.edit_diff,
         vad_threshold: input.settings.stt.vad_threshold,
         stt_model: &input.settings.stt.model,
         stt_streaming_model: input.settings.stt.streaming_model.as_deref(),
@@ -562,6 +574,8 @@ pub fn save_dev_flag_bundle(
         app: app_name,
         context: context_label,
         typed_text: manifest.typed_text,
+        corrected_text: manifest.corrected_text,
+        edit_diff: manifest.edit_diff,
         dropped_words: manifest.dropped_words,
         anomalies: manifest.anomalies,
         audio_secs: audio_seconds,
@@ -796,6 +810,8 @@ mod tests {
                 fallback_processed_pcm_16k: None,
                 card_id: None,
                 card_text: None,
+                corrected_text: None,
+                edit_diff: None,
             },
         )
         .expect("save flag bundle");

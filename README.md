@@ -120,17 +120,37 @@ Then open **Settings → Agents & MCP** inside the HUD and click **Copy Antigrav
 
 ---
 
+## Extensible Tools & SDK
+
+Computer HUD decouples its **MIT perception/ML platform core** (Whisper, Silero VAD, CoreML diarization, ScreenCaptureKit, Apple Vision OCR, Privacy Guard, Dashcam SQLite memory) from **pluggable Tools** so anyone can build custom workflows—from 20-line zero-code prompt tools to full live-transcription background processes:
+
+1. **Tier 1 — Zero-Code Declarative Tools (`tool.json`):**
+   - Drop a `tool.json` into your tools directory (click **Settings → Tools → Starter Tool** to generate a working example immediately, or copy [examples/tools/action-items/tool.json](examples/tools/action-items/tool.json)).
+   - Tools declare `slots` (`transcriptAction`, `rail`, `hotkey`, `contextRule`), `capabilities`, `inputs`, and a `prompt` template (`{{selectedText}}`, `{{transcriptWindow}}`, `{{appName}}`, `{{windowTitle}}`, `{{screenOcr}}`).
+   - Enabled `transcriptAction` tools appear directly inside the inline click-to-act tray whenever you click a transcript excerpt.
+2. **Tier 2 — Local Process & External Tools (`agent-bus` HTTP + WebSocket SDK):**
+   - Spawned process tools (`manifest.json` with `runtime.type: "process"`) receive `COMPUTER_HUD_BUS_URL` and an ephemeral per-tool scoped `COMPUTER_HUD_TOOL_TOKEN` enforced against their approved `capabilities`.
+   - Call `/api/v1/leases/transcription` for **ref-counted live Mic / SystemAudio transcription** (auto-released on disconnect), subscribe to capability-filtered live `HudEvent`s over `/api/v1/tools/events` (WebSocket), run `/api/v1/llm/complete`, search Dashcam memory via `/api/v1/memory/search`, and push interactive cards via `/api/v1/cards`.
+   - See the zero-dependency JS SDK in [examples/tools/sdk/computer-hud-sdk.mjs](examples/tools/sdk/computer-hud-sdk.mjs) and the working [examples/tools/live-keyword-watcher](examples/tools/live-keyword-watcher/manifest.json) example.
+3. **Native In-Process Rust Tools (`crates/hud-sdk`):**
+   - Implement the `HudTool` trait against `HudHostApi` for zero-overhead native Rust tools.
+
+---
+
 ## Workspace Architecture
 
 ```text
 computer-hud/
 ├── crates/
 │   ├── shared-types/      # ContextSnapshot, HudCard, TriggerRule, AppSettings, Dashcam & HudEvent schemas
+│   ├── hud-sdk/           # ToolManifest, ToolCapability, HudHostApi, HudTool, ToolRegistry, scoped tokens, ref-counted transcription leases
 │   ├── dictation-core/    # Pure-Rust LiveDictationEngine, audio DSP, text pipeline, diarization math
 │   ├── perception/        # ScreenCapturer, WindowInspector, Apple Vision OCR, embedded Whisper, Silero VAD, CoreML diarization
 │   ├── adapters/          # Live coding agent session adapters (Orca, tmux, Antigravity, macOS Terminal)
 │   ├── context-engine/    # Tier 0 perceptual/text diff, PrivacyGuard, SQLite Dashcam memory store, Context/Tool routers
-│   └── agent-bus/         # Multi-provider streaming VLM client, Axum MCP/WS server + computer-hud-mcp stdio bridge
+│   └── agent-bus/         # Multi-provider streaming VLM client, Axum MCP + /api/v1 scoped Tool API + WS server
+├── examples/
+│   └── tools/             # Starter Tier 1 tool.json, Tier 2 Node.js process tool, and zero-dep JS SDK
 └── apps/
     └── desktop/           # Tauri v2 shell (src-tauri/) + React 19 / Tailwind v4 floating HUD UI (src/)
 ```

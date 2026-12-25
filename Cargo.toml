@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/shared-types",
+    "crates/hud-sdk",
     "crates/dictation-core",
     "crates/perception",
     "crates/adapters",

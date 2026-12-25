@@ -161,6 +161,12 @@ const mockApi = vi.hoisted(() => ({
   openDashcamClip: vi.fn(),
   getToolRouteState: vi.fn(),
   setToolOverrides: vi.fn(),
+  listInstalledTools: vi.fn(),
+  reloadInstalledTools: vi.fn(),
+  setToolEnabled: vi.fn(),
+  invokeCustomToolAction: vi.fn(),
+  openToolsFolder: vi.fn(),
+  createStarterTool: vi.fn(),
   setCallMode: vi.fn(),
   toggleCallMic: vi.fn(),
   setCallAutoAnswer: vi.fn(),
@@ -234,6 +240,8 @@ describe("Record Mode End-to-End UI Workflows", () => {
     listeners.clear();
     vi.clearAllMocks();
 
+    mockApi.listInstalledTools.mockResolvedValue([]);
+    mockApi.invokeCustomToolAction.mockResolvedValue(undefined);
     mockApi.getBootstrapState.mockResolvedValue(createBootstrap());
     mockApi.discoverSessions.mockResolvedValue([]);
     mockApi.getPermissions.mockResolvedValue({
@@ -1671,5 +1679,138 @@ describe("Record Mode End-to-End UI Workflows", () => {
     ).toBeInTheDocument();
     // Transcript drawer no longer renders the always-on "Recording" label
     expect(screen.queryByText("Recording")).not.toBeInTheDocument();
+  });
+
+  it("merges Flag and Edit on dictation cards into a single composer that saves transcript edits, diff, and note", async () => {
+    const user = userEvent.setup();
+    mockApi.flagDictationDrop.mockResolvedValue({
+      jsonPath: "/tmp/drop-card-flag-1.json",
+      wavPath: "/tmp/drop-card-flag-1.wav",
+      audioSeconds: 4.2,
+      passCount: 3,
+      reprosDir: "/tmp",
+      edited: true,
+    });
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: false,
+        cards: [
+          {
+            id: "card-flag-1",
+            title: "Dictation",
+            subtitle: "Typed into Orca · 78ms",
+            markdown: "restart call lima for inter gravity",
+            source: "live-dictation",
+            status: "streaming",
+            createdAt: isoAt(-5_000),
+            updatedAt: isoAt(-5_000),
+            actions: [],
+            metadata: {
+              appName: "Orca",
+              targetMode: "focusedAppPaste",
+            },
+          },
+        ],
+      })
+    );
+
+    render(<App />);
+    await screen.findByText("restart call lima for inter gravity");
+
+    // Only one unified Flag button exists (no separate Fix/Pencil button)
+    const flagBtn = screen.getByRole("button", {
+      name: /Flag or edit dictation/i,
+    });
+    expect(
+      screen.queryByRole("button", { name: /Fix transcript/i })
+    ).not.toBeInTheDocument();
+
+    await user.click(flagBtn);
+    await screen.findByTestId("dictation-flag-composer");
+
+    // Initially shows "Save Flag"; editing the transcript switches it to "Save Flag & Diff"
+    expect(
+      screen.getByRole("button", { name: /^Save Flag$/i })
+    ).toBeInTheDocument();
+
+    const transcriptBox = screen.getByLabelText("Edit transcript");
+    expect(transcriptBox).toHaveValue("restart call lima for inter gravity");
+    await user.clear(transcriptBox);
+    await user.type(transcriptBox, "restart Colima for Antigravity");
+
+    const noteInput = screen.getByLabelText("What went wrong");
+    await user.type(noteInput, "misheard Colima and Antigravity");
+
+    const saveBtn = screen.getByRole("button", { name: /Save Flag & Diff/i });
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(mockApi.flagDictationDrop).toHaveBeenCalledWith({
+        cardId: "card-flag-1",
+        expectedNote: "misheard Colima and Antigravity",
+        correctedText: "restart Colima for Antigravity",
+      });
+    });
+  });
+
+  it("renders enabled custom tool transcriptAction chips in the inline excerpt tray and invokes them", async () => {
+    const user = userEvent.setup();
+    mockApi.listInstalledTools.mockResolvedValue([
+      {
+        manifest: {
+          schemaVersion: 1,
+          id: "starter.action-items",
+          name: "Action Items",
+          version: "1.0.0",
+          description: "Extract owners and tasks",
+          capabilities: ["transcript_read", "llm_stream", "ui_cards"],
+          slots: [
+            {
+              type: "transcriptAction",
+              id: "extract",
+              label: "Action items",
+              hint: "Extract tasks",
+            },
+          ],
+          runtime: { type: "declarative" },
+        },
+        enabled: true,
+        running: false,
+      },
+    ]);
+    mockApi.invokeCustomToolAction.mockResolvedValue(undefined);
+    mockApi.getBootstrapState.mockResolvedValue(
+      createBootstrap({
+        callActive: true,
+        recentTranscripts: [
+          {
+            id: "seg-tool-1",
+            timestamp: isoAt(-10_000),
+            speaker: "system",
+            source: "systemAudio",
+            speakerId: "spk_1",
+            speakerLabel: "Alex",
+            text: "Let's ship the extensible tool SDK by Friday.",
+          },
+        ],
+      })
+    );
+
+    render(<App />);
+    const line = await screen.findByText(
+      "Let's ship the extensible tool SDK by Friday."
+    );
+    await user.click(line);
+
+    const customActionBtn = await screen.findByRole("button", {
+      name: "Action items",
+    });
+    await user.click(customActionBtn);
+
+    expect(mockApi.invokeCustomToolAction).toHaveBeenCalledWith({
+      toolId: "starter.action-items",
+      actionId: "extract",
+      selectedText: "Let's ship the extensible tool SDK by Friday.",
+    });
   });
 });

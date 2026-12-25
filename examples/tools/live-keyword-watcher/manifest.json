@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "example.live-keyword-watcher",
+  "name": "Live Keyword Watcher",
+  "version": "1.0.0",
+  "description": "Acquires a shared live call transcription lease and pushes a HUD card whenever pricing, SLA, or deadline keywords are spoken.",
+  "capabilities": [
+    "transcription_lease",
+    "transcript_read",
+    "llm_stream",
+    "ui_cards"
+  ],
+  "slots": [
+    {
+      "type": "transcriptAction",
+      "id": "fact-check",
+      "label": "Fact-check",
+      "hint": "Verify claims and surface hidden assumptions using the example process tool"
+    }
+  ],
+  "runtime": {
+    "type": "process",
+    "command": "node",
+    "args": ["index.mjs"]
+  }
+}

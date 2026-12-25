@@ -242,6 +242,10 @@ fn default_final_pass_beam_size() -> u8 {
     3
 }
 
+fn default_ask_send_keyword() -> String {
+    "send it".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceDataCollectionConfig {
@@ -316,6 +320,13 @@ pub struct SttConfig {
     /// of a call are captured and attributed by default (persisted when toggled).
     #[serde(default = "default_true")]
     pub call_mic_default_on: bool,
+    /// Enable hands-free spoken send keyword while recording in Ask mode (e.g., "... send it").
+    #[serde(default = "default_true")]
+    pub ask_send_keyword_enabled: bool,
+    /// Configurable trailing spoken keyword(s) that stop Ask-mode recording and submit without
+    /// touching the keyboard (comma-separated aliases supported, e.g. `"send it, over"`).
+    #[serde(default = "default_ask_send_keyword")]
+    pub ask_send_keyword: String,
     /// Local ML-ready voice dataset collection settings (defaults to Off).
     #[serde(default)]
     pub data_collection: VoiceDataCollectionConfig,
@@ -341,6 +352,8 @@ impl Default for SttConfig {
             final_pass_beam_size: default_final_pass_beam_size(),
             smart_polish: false,
             call_mic_default_on: true,
+            ask_send_keyword_enabled: true,
+            ask_send_keyword: default_ask_send_keyword(),
             data_collection: VoiceDataCollectionConfig::default(),
         }
     }
@@ -455,6 +468,10 @@ impl Default for PrivacyConfig {
     }
 }
 
+fn default_send_ask_hotkey() -> String {
+    "Alt+Enter".to_string()
+}
+
 fn default_paste_screenshot_hotkey() -> String {
     "Alt+S".to_string()
 }
@@ -556,6 +573,8 @@ pub struct HotkeyConfig {
     pub toggle_hud: String,
     pub capture_and_ask: String,
     pub push_to_talk: String,
+    #[serde(default = "default_send_ask_hotkey")]
+    pub send_ask: String,
     #[serde(default = "default_paste_screenshot_hotkey")]
     pub paste_screenshot: String,
     #[serde(default = "default_mode_input_hotkey")]
@@ -580,6 +599,7 @@ impl Default for HotkeyConfig {
             toggle_hud: "CommandOrControl+Shift+Space".to_string(),
             capture_and_ask: "CommandOrControl+Shift+A".to_string(),
             push_to_talk: "Alt+Space".to_string(),
+            send_ask: default_send_ask_hotkey(),
             paste_screenshot: default_paste_screenshot_hotkey(),
             mode_input: default_mode_input_hotkey(),
             mode_ask: default_mode_ask_hotkey(),
@@ -792,6 +812,14 @@ pub enum HudEvent {
     DevFlagSaved(DevFlagSummary),
     DashcamStatusChanged(DashcamStatus),
     DashcamClipSaved(SavedDashcamClip),
+    ToolActionInvoked {
+        tool_id: String,
+        action_id: String,
+        selected_text: Option<String>,
+        custom_prompt: Option<String>,
+        card_id: Option<String>,
+    },
+    ToolsUpdated,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1033,6 +1061,9 @@ pub struct AppSettings {
     /// Per-app voice routing rules (Type into app vs Ask HUD with page/screen context).
     #[serde(default)]
     pub voice_app_routing: VoiceAppRoutingConfig,
+    /// User-approved IDs of installed disk tools (`<config>/computer-hud/tools/*`).
+    #[serde(default)]
+    pub enabled_tools: Vec<String>,
 }
 
 impl AppSettings {
@@ -1148,6 +1179,7 @@ impl Default for AppSettings {
             last_hud_mode: None,
             dashcam: DashcamSettings::default(),
             voice_app_routing: VoiceAppRoutingConfig::default(),
+            enabled_tools: Vec::new(),
         }
     }
 }

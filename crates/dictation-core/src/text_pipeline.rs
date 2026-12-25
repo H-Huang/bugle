@@ -703,6 +703,113 @@ fn levenshtein_ascii(a: &str, b: &str) -> usize {
     prev[bb.len()]
 }
 
+/// Result of matching a configurable trailing spoken send keyword (e.g. `"send it"`, `"over"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrailingKeywordMatch {
+    /// Prompt text before the matched keyword, with trailing whitespace and connector punctuation
+    /// (`","`, `";"`, `":"`, `"-"`, `"..."`) stripped while preserving terminal `?` / `!` / `.`.
+    /// May be empty if the inspected window only contained the keyword itself.
+    pub stripped_prompt: String,
+    /// The canonical keyword phrase from `keyword_spec` that matched.
+    pub matched_keyword: String,
+}
+
+/// Returns the first configured spoken send keyword from a comma/pipe-separated spec, if any.
+pub fn primary_send_keyword(keyword_spec: &str) -> Option<String> {
+    parse_send_keywords(keyword_spec)
+        .into_iter()
+        .next()
+        .map(|(phrase, _)| phrase)
+}
+
+fn parse_send_keywords(keyword_spec: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for raw in keyword_spec.split([',', ';', '|', '\n']) {
+        let phrase = raw.trim();
+        if phrase.is_empty() {
+            continue;
+        }
+        let tokens = split_match_tokens(phrase);
+        if tokens.is_empty() {
+            continue;
+        }
+        out.push((phrase.to_string(), tokens));
+    }
+    out
+}
+
+/// Matches a configurable trailing spoken send keyword at the end of `text` (case-insensitive,
+/// punctuation-tolerant, word-boundary safe).
+///
+/// Supports multiple comma/pipe-separated aliases in `keyword_spec` (e.g. `"send it, over"`).
+/// Longest multi-word alias wins when aliases overlap.
+pub fn match_trailing_send_keyword(
+    text: &str,
+    keyword_spec: &str,
+) -> Option<TrailingKeywordMatch> {
+    let mut candidates = parse_send_keywords(keyword_spec);
+    if candidates.is_empty() {
+        return None;
+    }
+    let spans = scan_word_spans(text);
+    if spans.is_empty() {
+        return None;
+    }
+
+    // Longest multi-word alias first so e.g. `"go ahead"` matches before `"go"`.
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+
+    for (phrase, kw_tokens) in candidates {
+        let k = kw_tokens.len();
+        if spans.len() < k {
+            continue;
+        }
+        let start_idx = spans.len() - k;
+        let tokens_match = spans[start_idx..]
+            .iter()
+            .zip(kw_tokens.iter())
+            .all(|(span, tok)| span.lower == *tok);
+        if !tokens_match {
+            continue;
+        }
+        // Reject sentence-boundary gaps inside a multi-word keyword (e.g. "Did you send? It...")
+        let internal_gaps_ok = (start_idx..spans.len().saturating_sub(1))
+            .all(|idx| is_simple_word_gap(&text[spans[idx].end..spans[idx + 1].start]));
+        if !internal_gaps_ok {
+            continue;
+        }
+
+        let prefix = clean_prompt_before_keyword(&text[..spans[start_idx].start]);
+        return Some(TrailingKeywordMatch {
+            stripped_prompt: prefix,
+            matched_keyword: phrase,
+        });
+    }
+
+    None
+}
+
+fn clean_prompt_before_keyword(raw_prefix: &str) -> String {
+    let mut s = raw_prefix.trim_end();
+    loop {
+        if let Some(without_ellipsis) = s.strip_suffix("...") {
+            s = without_ellipsis.trim_end();
+            continue;
+        }
+        if let Some(without_unicode_ellipsis) = s.strip_suffix('…') {
+            s = without_unicode_ellipsis.trim_end();
+            continue;
+        }
+        let trimmed = s.trim_end_matches([',', ';', ':', '-', '—', '–']);
+        if trimmed.len() != s.len() {
+            s = trimmed.trim_end();
+            continue;
+        }
+        break;
+    }
+    s.trim().to_string()
+}
+
 /// Curated set of common English words that phonetic near-miss matching must NEVER rewrite.
 /// Explicit `heard_as` aliases still override if the user intentionally asks for them.
 fn is_common_english_word(word: &str) -> bool {
@@ -1022,5 +1129,62 @@ mod tests {
             remove_filler_words("we should, um. Next sentence"),
             "we should. Next sentence"
         );
+    }
+
+    #[test]
+    fn match_trailing_send_keyword_handles_punctuation_casing_aliases_and_boundaries() {
+        // Basic trailing match with punctuation and connector comma
+        let m = match_trailing_send_keyword("What does this error mean, send it.", "send it")
+            .expect("should match trailing keyword");
+        assert_eq!(m.stripped_prompt, "What does this error mean");
+        assert_eq!(m.matched_keyword, "send it");
+
+        // Preserves question mark before keyword
+        let m = match_trailing_send_keyword("Why is this failing? Send it!", "send it")
+            .expect("should match case-insensitively");
+        assert_eq!(m.stripped_prompt, "Why is this failing?");
+
+        // Strips hesitation ellipsis before keyword
+        let m = match_trailing_send_keyword("Explain this function... send it.", "send it")
+            .expect("should strip pause ellipsis");
+        assert_eq!(m.stripped_prompt, "Explain this function");
+
+        // Does NOT match mid-sentence occurrence
+        assert_eq!(
+            match_trailing_send_keyword("Can you send it to the server?", "send it"),
+            None
+        );
+
+        // Does NOT match partial word boundary
+        assert_eq!(
+            match_trailing_send_keyword("Please resend it.", "send it"),
+            None
+        );
+        assert_eq!(
+            match_trailing_send_keyword("I am sending it.", "send it"),
+            None
+        );
+
+        // Does NOT match across a sentence break inside a multi-word keyword
+        assert_eq!(
+            match_trailing_send_keyword("Did you send? It failed.", "send it"),
+            None
+        );
+
+        // Supports comma-separated aliases and prefers longest match
+        let m = match_trailing_send_keyword("Summarize this page, go ahead!", "go, go ahead")
+            .expect("should match longest alias");
+        assert_eq!(m.stripped_prompt, "Summarize this page");
+        assert_eq!(m.matched_keyword, "go ahead");
+
+        // Keyword spoken alone produces empty stripped_prompt so callers can guard against empty prompts
+        let m = match_trailing_send_keyword("Send it.", "send it")
+            .expect("should match standalone keyword");
+        assert_eq!(m.stripped_prompt, "");
+
+        // Empty/whitespace keyword spec disables matching
+        assert_eq!(match_trailing_send_keyword("Hello send it.", "   "), None);
+        assert_eq!(primary_send_keyword("  send it , over "), Some("send it".into()));
+        assert_eq!(primary_send_keyword("   "), None);
     }
 }

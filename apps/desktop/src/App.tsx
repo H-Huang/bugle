@@ -21,7 +21,7 @@ import {
   Loader2,
   MessageSquare,
   Mic,
-  Pencil,
+  Send,
   ShieldAlert,
   Sparkles,
   Terminal,
@@ -156,7 +156,7 @@ export default function App() {
     useState<ActiveTranscriptInspect | null>(null);
 
   const [compact, setCompact] = useState(false);
-  const [autoEditCardId, setAutoEditCardId] = useState<string | null>(null);
+  const [autoFlagCardId, setAutoFlagCardId] = useState<string | null>(null);
   const [compactLiveText, setCompactLiveText] = useState("");
   const [compactDictationLinger, setCompactDictationLinger] = useState<
     string | null
@@ -823,7 +823,10 @@ export default function App() {
                   });
                 }
               } else {
-                if (evt.data.source === "live-dictation") {
+                if (
+                  evt.data.source === "live-dictation" ||
+                  evt.data.source === "ask-listening"
+                ) {
                   const liveText = evt.data.markdown.trim();
                   const isListening = prevVoiceEventStateRef.current === "listening";
                   if (!isListening || evt.data.status === "streaming") {
@@ -831,6 +834,7 @@ export default function App() {
                     setCompactLiveText(liveText);
                   }
                   if (
+                    evt.data.source === "live-dictation" &&
                     evt.data.status === "done" &&
                     liveText &&
                     !isListening
@@ -855,7 +859,8 @@ export default function App() {
                   if (
                     evt.data.source === "context-switch" &&
                     prev.length > 0 &&
-                    prev[0].source === "live-dictation" &&
+                    (prev[0].source === "live-dictation" ||
+                      prev[0].source === "ask-listening") &&
                     prev[0].status === "streaming" &&
                     prev[0].metadata?.contextKey === evt.data.metadata?.contextKey
                   ) {
@@ -1115,6 +1120,7 @@ export default function App() {
         (c) =>
           c.status === "streaming" &&
           c.source !== "live-dictation" &&
+          c.source !== "ask-listening" &&
           !c.source.startsWith("screenshot:")
       ),
     [cards]
@@ -1187,6 +1193,7 @@ export default function App() {
     const hk = settings?.hotkeys;
     return {
       ptt: formatHotkey(hk?.pushToTalk, "Alt+Space", isMacPlatform),
+      sendAsk: formatHotkey(hk?.sendAsk, "Alt+Enter", isMacPlatform),
       screenshot: formatHotkey(hk?.pasteScreenshot, "Alt+S", isMacPlatform),
       modeInput: formatHotkey(hk?.modeInput, "Alt+1", isMacPlatform),
       modeAsk: formatHotkey(hk?.modeAsk, "Alt+2", isMacPlatform),
@@ -1608,46 +1615,38 @@ export default function App() {
     [notify]
   );
 
-  const handleFixTranscript = useCallback(
-    async (args: {
-      cardId: string;
-      clipId?: string | null;
-      rawText: string;
-      correctedText: string;
-    }) => {
-      try {
-        await api.submitVoiceCorrection(args);
-        notify("Correction saved to your voice profile");
-      } catch (err) {
-        notify(`Failed to save fix: ${String(err)}`);
-      }
-    },
-    [notify]
-  );
-
   const compactFlagInFlightRef = useRef(false);
 
   const handleFlagDictationDrop = useCallback(
-    async (args: { cardId: string; expectedNote?: string | null }) => {
+    async (args: {
+      cardId: string;
+      expectedNote?: string | null;
+      correctedText?: string | null;
+    }) => {
       if (compactFlagInFlightRef.current) return;
       compactFlagInFlightRef.current = true;
       try {
         const res = await api.flagDictationDrop(args);
         triggerCompactFlagSaved();
         const audioLabel =
-          res.audioSeconds > 0 ? ` (${res.audioSeconds.toFixed(1)}s audio + log)` : " (log)";
+          res.audioSeconds > 0
+            ? ` (${res.audioSeconds.toFixed(1)}s audio + log)`
+            : " (log)";
+        const edited = Boolean(res.edited || args.correctedText?.trim());
         notify(
           voiceStateRef.current === "listening"
-            ? `Saved clip${audioLabel} — started fresh episode`
-            : `Saved dictation clip${audioLabel}`
+            ? `Flagged clip${audioLabel} — started fresh episode`
+            : edited
+              ? `Flagged & saved edit diff${audioLabel}`
+              : `Flagged dictation${audioLabel}`
         );
       } catch (err) {
-        notify(`Failed to save clip: ${String(err)}`);
+        notify(`Failed to save flag: ${String(err)}`);
       } finally {
         compactFlagInFlightRef.current = false;
       }
     },
-    [notify]
+    [notify, triggerCompactFlagSaved]
   );
 
   const handleOpenDictationReprosFolder = useCallback(() => {
@@ -2400,6 +2399,12 @@ export default function App() {
       return modeCards;
     }
     return modeCards.filter((card) => {
+      if (
+        card.status === "streaming" &&
+        (card.source === "ask-listening" || card.source === "live-dictation")
+      ) {
+        return true;
+      }
       const ck = card.metadata?.contextKey?.trim();
       if (focusedContextKey && ck) {
         return ck === focusedContextKey;
@@ -2427,14 +2432,55 @@ export default function App() {
       )
   );
 
-  const handleFixFromCompact = useCallback(async () => {
+  const handleFlagFromCompact = useCallback(async () => {
     if (!latestDictationCard) return;
-    setAutoEditCardId(latestDictationCard.id);
+    if (voiceStateRef.current !== "idle") {
+      await handleFlagDictationDrop({
+        cardId: latestDictationCard.id,
+        expectedNote: null,
+        correctedText: null,
+      });
+      return;
+    }
+    setAutoFlagCardId(latestDictationCard.id);
     if (compact) {
       setCompact(false);
       await api.setCompactMode(false);
     }
-  }, [compact, latestDictationCard]);
+  }, [compact, handleFlagDictationDrop, latestDictationCard]);
+
+  const activeAskListeningCard = useMemo(
+    () =>
+      cards.find(
+        (c) => c.source === "ask-listening" && c.status === "streaming"
+      ) ?? null,
+    [cards]
+  );
+
+  const primaryAskSendKeyword = useMemo(() => {
+    if (
+      settings?.stt.provider !== "localWhisper" ||
+      !(settings?.stt.askSendKeywordEnabled ?? true)
+    ) {
+      return null;
+    }
+    return (
+      (settings?.stt.askSendKeyword ?? "send it")
+        .split(/[,;|\n]/)
+        .map((s) => s.trim())
+        .find(Boolean) ?? null
+    );
+  }, [
+    settings?.stt.provider,
+    settings?.stt.askSendKeywordEnabled,
+    settings?.stt.askSendKeyword,
+  ]);
+
+  const handleSendActiveAskVoice = useCallback(() => {
+    void api.sendActiveAskVoice().catch((err) => {
+      notify(`Failed to send spoken question: ${String(err)}`);
+    });
+  }, [notify]);
 
   const compactDisplayText =
     voiceState === "listening" || voiceState === "transcribing"
@@ -2680,12 +2726,14 @@ export default function App() {
           </div>
         </div>
 
-        {/* Compact Live Dictation Strip — shows live speech when HUD is collapsed */}
+        {/* Compact Live Dictation / Ask HUD Strip — shows live speech when HUD is collapsed */}
         {showCompactDictationStrip && (
           <div
             className={`flex items-center gap-2 border-t px-3 py-1.5 transition-colors ${
               voiceState === "listening"
-                ? "border-rose-400/25 bg-rose-950/35 text-rose-50"
+                ? activeAskListeningCard
+                  ? "border-sky-400/30 bg-sky-950/45 text-sky-50"
+                  : "border-rose-400/25 bg-rose-950/35 text-rose-50"
                 : voiceState === "transcribing"
                   ? "border-amber-400/25 bg-amber-950/30 text-amber-50"
                   : "border-emerald-400/25 bg-emerald-950/25 text-emerald-50"
@@ -2693,7 +2741,13 @@ export default function App() {
           >
             <div className="shrink-0">
               {voiceState === "listening" ? (
-                <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-rose-500/20 text-rose-300">
+                <span
+                  className={`inline-flex h-5 w-5 items-center justify-center rounded-full ${
+                    activeAskListeningCard
+                      ? "bg-sky-500/25 text-sky-300"
+                      : "bg-rose-500/20 text-rose-300"
+                  }`}
+                >
                   <Mic className="h-3 w-3 animate-pulse" />
                 </span>
               ) : voiceState === "transcribing" ? (
@@ -2717,7 +2771,11 @@ export default function App() {
               ) : (
                 <span className="italic text-slate-400">
                   {voiceState === "listening"
-                    ? "Listening…"
+                    ? activeAskListeningCard
+                      ? primaryAskSendKeyword
+                        ? `Ask HUD · press ${hotkeyLabels.sendAsk} or say "${primaryAskSendKeyword}" to send`
+                        : `Ask HUD · press ${hotkeyLabels.sendAsk} to send`
+                      : "Listening…"
                     : voiceState === "transcribing"
                       ? "Finishing…"
                       : ""}
@@ -2725,33 +2783,28 @@ export default function App() {
               )}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {voiceState === "idle" &&
-                latestDictationCard &&
-                latestDictationCard.status !== "streaming" &&
-                latestDictationCard.status !== "error" &&
-                Boolean(latestDictationCard.markdown.trim()) && (
-                  <button
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => void handleFixFromCompact()}
-                    className="inline-flex items-center gap-1 rounded-md border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-100 transition hover:bg-emerald-500/30"
-                    title="Fix a misheard word & teach your voice dictionary"
-                  >
-                    <Pencil className="h-2.5 w-2.5" />
-                    <span>Fix</span>
-                  </button>
-                )}
-              {latestDictationCard && (
+              {activeAskListeningCard && voiceState === "listening" && (
                 <button
                   type="button"
-                  disabled={compactFlagSaved}
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() =>
-                    void handleFlagDictationDrop({
-                      cardId: latestDictationCard.id,
-                      expectedNote: null,
-                    })
-                  }
+                  onClick={handleSendActiveAskVoice}
+                  aria-label={`Send spoken question (${hotkeyLabels.sendAsk})`}
+                  title={`Send spoken question to Ask HUD (${hotkeyLabels.sendAsk})`}
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/25 px-2 py-0.5 text-[10.5px] font-medium text-sky-50 transition hover:bg-sky-500/40"
+                >
+                  <Send className="h-2.5 w-2.5" />
+                  <span>Send</span>
+                  <kbd className="rounded bg-sky-950/75 px-1 font-mono text-[9.5px] text-sky-200">
+                    {hotkeyLabels.sendAsk}
+                  </kbd>
+                </button>
+              )}
+              {!activeAskListeningCard && latestDictationCard && (
+                <button
+                  type="button"
+                  disabled={compactFlagSaved && voiceState !== "idle"}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void handleFlagFromCompact()}
                   className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
                     compactFlagSaved ||
                     latestDictationCard.metadata?.dictationFlaggedPath
@@ -2761,13 +2814,11 @@ export default function App() {
                         : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-amber-400/35 hover:bg-amber-500/15 hover:text-amber-100"
                   }`}
                   title={
-                    compactFlagSaved
-                      ? "Clip saved — ready for next dictation episode"
-                      : compactDictationHasAlert
-                        ? latestDictationCard.metadata?.dictationDroppedWords?.length
-                          ? `Possible missed word: ${latestDictationCard.metadata.dictationDroppedWords.join(", ")} — click to save clip (up to 30s audio + log)`
-                          : "Dictation hiccup detected — click to save clip (up to 30s audio + log)"
-                        : "Flag missed or misheard word (saves clip & starts fresh episode)"
+                    voiceState !== "idle"
+                      ? compactFlagSaved
+                        ? "Flag saved — ready for next dictation episode"
+                        : "Flag dictation (saves clip & starts fresh episode)"
+                      : "Flag or edit dictation (add a note and/or fix transcript to save audio + diff)"
                   }
                 >
                   {compactFlagSaved ||
@@ -3433,11 +3484,13 @@ export default function App() {
                               onDismiss={handleDismissCard}
                               onCopy={handleCopyText}
                               onAction={handleCardAction}
-                              onFixTranscript={handleFixTranscript}
                               onFlagDrop={handleFlagDictationDrop}
                               onOpenReprosFolder={handleOpenDictationReprosFolder}
-                              autoEdit={autoEditCardId === card.id}
-                              onAutoEditConsumed={() => setAutoEditCardId(null)}
+                              sendAskHotkeyLabel={hotkeyLabels.sendAsk}
+                              onSendAskVoice={handleSendActiveAskVoice}
+                              onAskDraft={(draft) => void handleSubmitPrompt(draft)}
+                              autoFlag={autoFlagCardId === card.id}
+                              onAutoFlagConsumed={() => setAutoFlagCardId(null)}
                             />
                           );
                         })
@@ -3455,7 +3508,17 @@ export default function App() {
                   activeTargetKind={settings?.activeTarget.kind}
                   isStreaming={isStreaming}
                   pttHotkeyLabel={hotkeyLabels.ptt}
+                  sendAskHotkeyLabel={
+                    activeAskListeningCard || !dictateArmed
+                      ? hotkeyLabels.sendAsk
+                      : undefined
+                  }
                   captureAskHotkeyLabel={hotkeyLabels.captureAsk}
+                  askSendKeyword={
+                    activeAskListeningCard || !dictateArmed
+                      ? primaryAskSendKeyword
+                      : null
+                  }
                   codePresets={codePresets}
                   activePresetId={settings?.activePresetId}
                   onToggleVoice={handleToggleVoice}

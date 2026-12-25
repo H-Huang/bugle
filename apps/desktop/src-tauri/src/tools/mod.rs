@@ -1,4 +1,5 @@
 pub mod dictation_trace;
+pub mod extensibility;
 pub mod live_dictation;
 
 use crate::AppState;
@@ -9,8 +10,10 @@ use context_engine::{
 use std::sync::atomic::Ordering;
 use tauri::State;
 
-pub fn compute_tool_route_state(state: &AppState) -> ToolRouteState {
-    let focused_window = state.focused_window.read().clone().unwrap_or_default();
+pub fn compute_tool_route_state_for_window(
+    state: &AppState,
+    focused_window: shared_types::ActiveWindowInfo,
+) -> ToolRouteState {
     let hud_focused = state.hud_focused.load(Ordering::Relaxed);
     let (dashcam_paused, voice_app_routing) = {
         let s = state.settings.read();
@@ -42,6 +45,11 @@ pub fn compute_tool_route_state(state: &AppState) -> ToolRouteState {
     };
     let overrides = state.tool_overrides.read().clone();
     evaluate_active_tools(&signals, &overrides)
+}
+
+pub fn compute_tool_route_state(state: &AppState) -> ToolRouteState {
+    let focused_window = state.focused_window.read().clone().unwrap_or_default();
+    compute_tool_route_state_for_window(state, focused_window)
 }
 
 #[tauri::command]

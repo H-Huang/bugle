@@ -23,7 +23,9 @@ interface Props {
   activeTargetKind?: AgentTargetKind;
   isStreaming: boolean;
   pttHotkeyLabel: string;
+  sendAskHotkeyLabel?: string;
   captureAskHotkeyLabel: string;
+  askSendKeyword?: string | null;
   codePresets: PromptPreset[];
   activePresetId?: string;
   onToggleVoice: () => void;
@@ -44,7 +46,9 @@ export const PromptBar = memo(function PromptBar({
   activeTargetKind,
   isStreaming,
   pttHotkeyLabel,
+  sendAskHotkeyLabel,
   captureAskHotkeyLabel,
+  askSendKeyword,
   codePresets,
   activePresetId,
   onToggleVoice,
@@ -188,7 +192,13 @@ export const PromptBar = memo(function PromptBar({
           className="min-w-0 flex-1 bg-transparent px-1 text-[12.5px] text-slate-100 placeholder-slate-400 focus:outline-none select-text"
           placeholder={
             voiceState === "listening"
-              ? `Listening... tap ${pttHotkeyLabel} to stop`
+              ? askSendKeyword
+                ? sendAskHotkeyLabel
+                  ? `Listening... press ${sendAskHotkeyLabel} or say "${askSendKeyword}" to send`
+                  : `Listening... say "${askSendKeyword}" or tap ${pttHotkeyLabel} to send`
+                : sendAskHotkeyLabel
+                  ? `Listening... press ${sendAskHotkeyLabel} to send (${pttHotkeyLabel} to stop)`
+                  : `Listening... tap ${pttHotkeyLabel} to stop`
               : flaggedCount > 0
                 ? "Ask about your flagged phrases or transcript..."
                 : callActive

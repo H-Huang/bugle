@@ -445,6 +445,145 @@ pub fn append_trace_record(
     file.write_all(line.as_bytes())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptReplacement {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptEditDiff {
+    pub original_text: String,
+    pub edited_text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replacements: Vec<TranscriptReplacement>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inserted_phrases: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deleted_phrases: Vec<String>,
+}
+
+/// Computes a structured word-level diff between the original dictated transcript and the user's
+/// edited transcript so offline personalization / debugging gets exact `(from -> to)` replacements,
+/// dropped-word insertions, and hallucination deletions.
+pub fn compute_transcript_edit_diff(
+    original: &str,
+    edited: &str,
+) -> Option<TranscriptEditDiff> {
+    let orig_trimmed = original.trim();
+    let edit_trimmed = edited.trim();
+    if edit_trimmed.is_empty() || orig_trimmed == edit_trimmed {
+        return None;
+    }
+
+    let a: Vec<&str> = orig_trimmed.split_whitespace().collect();
+    let b: Vec<&str> = edit_trimmed.split_whitespace().collect();
+    let n = a.len();
+    let m = b.len();
+
+    // Guard against huge inputs (dictation cards are short, typically <200 words).
+    if n.saturating_mul(m) > 250_000 {
+        return Some(TranscriptEditDiff {
+            original_text: orig_trimmed.to_string(),
+            edited_text: edit_trimmed.to_string(),
+            replacements: vec![TranscriptReplacement {
+                from: orig_trimmed.to_string(),
+                to: edit_trimmed.to_string(),
+            }],
+            inserted_phrases: Vec::new(),
+            deleted_phrases: Vec::new(),
+        });
+    }
+
+    // Standard LCS table on exact tokens (so casing/punctuation fixes are captured too).
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut replacements = Vec::new();
+    let mut inserted_phrases = Vec::new();
+    let mut deleted_phrases = Vec::new();
+    let mut del_buf: Vec<&str> = Vec::new();
+    let mut ins_buf: Vec<&str> = Vec::new();
+
+    let flush_hunk = |del: &mut Vec<&str>,
+                      ins: &mut Vec<&str>,
+                      reps: &mut Vec<TranscriptReplacement>,
+                      ins_list: &mut Vec<String>,
+                      del_list: &mut Vec<String>| {
+        match (del.is_empty(), ins.is_empty()) {
+            (true, true) => {}
+            (false, false) => {
+                reps.push(TranscriptReplacement {
+                    from: del.join(" "),
+                    to: ins.join(" "),
+                });
+            }
+            (true, false) => {
+                ins_list.push(ins.join(" "));
+            }
+            (false, true) => {
+                del_list.push(del.join(" "));
+            }
+        }
+        del.clear();
+        ins.clear();
+    };
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            flush_hunk(
+                &mut del_buf,
+                &mut ins_buf,
+                &mut replacements,
+                &mut inserted_phrases,
+                &mut deleted_phrases,
+            );
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            del_buf.push(a[i]);
+            i += 1;
+        } else {
+            ins_buf.push(b[j]);
+            j += 1;
+        }
+    }
+    while i < n {
+        del_buf.push(a[i]);
+        i += 1;
+    }
+    while j < m {
+        ins_buf.push(b[j]);
+        j += 1;
+    }
+    flush_hunk(
+        &mut del_buf,
+        &mut ins_buf,
+        &mut replacements,
+        &mut inserted_phrases,
+        &mut deleted_phrases,
+    );
+
+    Some(TranscriptEditDiff {
+        original_text: orig_trimmed.to_string(),
+        edited_text: edit_trimmed.to_string(),
+        replacements,
+        inserted_phrases,
+        deleted_phrases,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DictationReproSummary {
@@ -453,6 +592,7 @@ pub struct DictationReproSummary {
     pub audio_seconds: f32,
     pub pass_count: usize,
     pub repros_dir: String,
+    pub edited: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -461,18 +601,26 @@ struct DictationReproBundle<'a> {
     timestamp: String,
     card_id: &'a str,
     card_text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrected_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_diff: Option<&'a TranscriptEditDiff>,
     expected_note: Option<&'a str>,
     wav_path: Option<&'a str>,
     audio_seconds: f32,
     trace: Option<&'a DictationTraceRecord>,
 }
 
-/// Persists a user-flagged dropped-word repro bundle (`.wav` + `.json`) into `repros_dir`
-/// so real-world dictation misses can be turned directly into deterministic E2E fixtures.
+/// Persists a user-flagged dictation issue / edit repro bundle (`.wav` + `.json`) into `repros_dir`
+/// so real-world dictation misses and user edits (with structured diff) can be used for offline
+/// debugging and personalization.
+#[allow(clippy::too_many_arguments)]
 pub fn save_drop_repro_bundle(
     repros_dir: &Path,
     card_id: &str,
     card_text: &str,
+    corrected_text: Option<&str>,
+    edit_diff: Option<&TranscriptEditDiff>,
     expected_note: Option<&str>,
     trace: Option<&DictationTraceRecord>,
     pcm_16k: Option<&[f32]>,
@@ -504,10 +652,13 @@ pub fn save_drop_repro_bundle(
     };
 
     let cleaned_note = expected_note.map(str::trim).filter(|s| !s.is_empty());
+    let cleaned_corrected = corrected_text.map(str::trim).filter(|s| !s.is_empty());
     let bundle = DictationReproBundle {
         timestamp: now.to_rfc3339(),
         card_id,
         card_text,
+        corrected_text: cleaned_corrected,
+        edit_diff,
         expected_note: cleaned_note,
         wav_path: wav_path_str.as_deref(),
         audio_seconds,
@@ -524,6 +675,7 @@ pub fn save_drop_repro_bundle(
         audio_seconds,
         pass_count: trace.map(|t| t.passes.len()).unwrap_or(0),
         repros_dir: repros_dir.to_string_lossy().to_string(),
+        edited: edit_diff.is_some(),
     })
 }
 
@@ -666,6 +818,7 @@ pub fn save_record_repro_bundle(
         audio_seconds: primary_secs,
         pass_count: input.transcripts.len(),
         repros_dir: repros_dir.to_string_lossy().to_string(),
+        edited: false,
     })
 }
 
@@ -761,16 +914,24 @@ mod tests {
 
         // 35s synthetic PCM should be clamped to 30s (MAX_REPRO_PCM_SAMPLES).
         let pcm = vec![0.1f32; 16_000 * 35];
+        let diff = compute_transcript_edit_diff(
+            "I just tried to say and it did not",
+            "I just tried to say capture and it did not",
+        )
+        .expect("diff present");
         let summary = save_drop_repro_bundle(
             &dir,
             "card-abc-123",
             "I just tried to say and it did not",
             Some("I just tried to say capture and it did not"),
+            Some(&diff),
+            Some("dropped the word capture"),
             None,
             Some(&pcm),
         )
         .expect("save repro bundle");
 
+        assert!(summary.edited);
         assert!((summary.audio_seconds - 30.0).abs() < 0.05);
         let wav_path = PathBuf::from(summary.wav_path.expect("wav path"));
         let json_path = PathBuf::from(&summary.json_path);
@@ -780,8 +941,46 @@ mod tests {
         assert_eq!(&wav_bytes[..4], b"RIFF");
         let json_text = std::fs::read_to_string(&json_path).expect("read json");
         assert!(json_text.contains("I just tried to say capture and it did not"));
+        assert!(json_text.contains("\"insertedPhrases\""));
+        assert!(json_text.contains("dropped the word capture"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_transcript_edit_diff_captures_replacements_insertions_and_deletions() {
+        assert!(compute_transcript_edit_diff("hello world", "hello world").is_none());
+        assert!(compute_transcript_edit_diff("hello world", "   ").is_none());
+
+        let rep = compute_transcript_edit_diff(
+            "restart call lima and check inter gravity",
+            "restart Colima and check Antigravity",
+        )
+        .expect("replacement diff");
+        assert_eq!(
+            rep.replacements,
+            vec![
+                TranscriptReplacement {
+                    from: "call lima".to_string(),
+                    to: "Colima".to_string(),
+                },
+                TranscriptReplacement {
+                    from: "inter gravity".to_string(),
+                    to: "Antigravity".to_string(),
+                },
+            ]
+        );
+        assert!(rep.inserted_phrases.is_empty());
+        assert!(rep.deleted_phrases.is_empty());
+
+        let mixed = compute_transcript_edit_diff(
+            "Mm check the build failed",
+            "check the production build failed",
+        )
+        .expect("mixed diff");
+        assert_eq!(mixed.deleted_phrases, vec!["Mm".to_string()]);
+        assert_eq!(mixed.inserted_phrases, vec!["production".to_string()]);
+        assert!(mixed.replacements.is_empty());
     }
 
     #[test]
