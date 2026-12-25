@@ -1,0 +1,393 @@
+pub mod diff;
+pub mod memory;
+pub mod privacy;
+pub mod routing;
+pub mod triggers;
+
+pub use diff::{token_change_ratio, ChangeDetector};
+pub use memory::store;
+pub use memory::{
+    default_clips_dir, export_pinned_session_clip, export_retroactive_clip, parse_memory_query,
+    retrieve_dashcam_context, sanitize_fts_query, ContextStore, ExportClipOptions,
+    ParsedMemoryQuery, PruneReport, RetrievedMemoryContext,
+};
+pub use privacy::PrivacyGuard;
+pub use routing::context_router as router;
+pub use routing::context_router::{
+    build_ollama_router_prompt, extract_workspace_project, is_coding_agent_input_window,
+    parse_ollama_decision, refine_decision_with_ollama, resolve_workspace_subject,
+    route_context_local, window_context_key, window_display_label, ContextDecision,
+    ContextOverride, ContextRouteInput, ContextRoutingSource, ContextWindowChoice,
+    RecentWindowBuffer, RecentWindowEntry, SentContextRecord, SentContextTracker,
+    TranscriptAttachment, WorkspaceSubject,
+};
+pub use routing::tool_router::{
+    evaluate_active_tools, is_coding_or_text_window, is_ignored_audio_app, is_meeting_window,
+    ContextSignals, HudScenario, ToolOverrides, ToolRouteState, VoiceHotkeyAction,
+};
+pub use triggers::{TriggerEngine, TriggerMatch};
+
+use anyhow::Result;
+use chrono::Utc;
+use perception::{CaptureProbe, CapturedFrame, OcrEngine, ScreenCapturer, WindowInspector};
+use shared_types::{ContextSnapshot, PrivacyConfig};
+use uuid::Uuid;
+
+pub struct CollectionResult {
+    pub snapshot: ContextSnapshot,
+    pub frame: Option<CapturedFrame>,
+    pub changed: bool,
+}
+
+/// Captures active window metadata, enforces PrivacyGuard, captures screenshot,
+/// runs Tier 0 diffing, and conditionally runs local OCR when AX text is sparse.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_context_snapshot(
+    inspector: &dyn WindowInspector,
+    capturer: &dyn ScreenCapturer,
+    ocr: &dyn OcrEngine,
+    privacy: &PrivacyConfig,
+    store: &ContextStore,
+    detector: &ChangeDetector,
+    enable_ocr: bool,
+    force_capture: bool,
+) -> Result<CollectionResult> {
+    let need_url_for_privacy = !privacy.blocked_url_patterns.is_empty();
+    let (mut win_ctx, pre_block_reason) = inspector.inspect_active_window_guarded(
+        need_url_for_privacy,
+        &|info| PrivacyGuard::check(info, privacy),
+    )?;
+
+    // If the user clicked inside Computer HUD itself (e.g. clicking Snap & Ask),
+    // preserve the last non-HUD window metadata so context describes what's underneath the HUD.
+    // Crucially, if the previous snapshot was already redacted (which cleared its title/URL),
+    // preserve its redaction reason so focusing the HUD never bypasses PrivacyGuard!
+    let mut hud_self_focused = false;
+    let mut prev_redaction_reason: Option<String> = None;
+    if win_ctx.info.pid == Some(std::process::id()) {
+        hud_self_focused = true;
+        // Never leak the HUD's own accessibility tree as the underlying app's text.
+        win_ctx.ax_text = None;
+        if let Some(prev) = store.latest_snapshot() {
+            if prev.window.pid != Some(std::process::id()) && !prev.window.app_name.is_empty() {
+                if prev.redacted {
+                    prev_redaction_reason = Some(
+                        prev.redaction_reason
+                            .unwrap_or_else(|| "Sensitive window".to_string()),
+                    );
+                }
+                win_ctx.info = prev.window;
+            } else {
+                win_ctx.info.app_name = "Active Display".to_string();
+                win_ctx.info.window_title.clear();
+                win_ctx.info.pid = None;
+                win_ctx.info.bundle_id = None;
+                win_ctx.info.url = None;
+            }
+        } else {
+            win_ctx.info.app_name = "Active Display".to_string();
+            win_ctx.info.window_title.clear();
+            win_ctx.info.pid = None;
+            win_ctx.info.bundle_id = None;
+            win_ctx.info.url = None;
+        }
+    }
+
+    let block_reason = if hud_self_focused {
+        prev_redaction_reason.or_else(|| PrivacyGuard::check(&win_ctx.info, privacy))
+    } else {
+        pre_block_reason.or_else(|| PrivacyGuard::check(&win_ctx.info, privacy))
+    };
+
+    if let Some(reason) = block_reason {
+        let mut snap = ContextSnapshot::redacted(win_ctx.info, reason);
+        snap.recent_transcripts = store.recent_transcripts(8);
+        let prev = store.latest_snapshot();
+        let changed = detector.has_changed(prev.as_ref(), &snap);
+        if changed || force_capture {
+            store.push_snapshot(snap.clone());
+        }
+        return Ok(CollectionResult {
+            snapshot: snap,
+            frame: None,
+            changed,
+        });
+    }
+
+    let prev = store.latest_snapshot();
+
+    // Fast Tier-0 shortcut: when background watching (force_capture == false) and window metadata
+    // + raw AX text haven't changed from `prev`, probe the display's 64-bit dHash (~2µs) BEFORE
+    // paying for image resizing, JPEG encoding, thumbnail generation, OCR, or disk writes.
+    let meta_or_ax_changed = match prev.as_ref() {
+        None => true,
+        Some(p) => {
+            p.redacted
+                || p.window.app_name != win_ctx.info.app_name
+                || p.window.window_title != win_ctx.info.window_title
+                || p.window.url != win_ctx.info.url
+                || token_change_ratio(
+                    p.ax_text.as_deref().unwrap_or(""),
+                    win_ctx.ax_text.as_deref().unwrap_or(""),
+                ) >= detector.text_change_threshold
+        }
+    };
+
+    let frame = if !force_capture && !meta_or_ax_changed {
+        let prev_hash = prev.as_ref().and_then(|p| p.image_hash);
+        match capturer.capture_if_changed(
+            Some(&win_ctx.info),
+            prev_hash,
+            detector.image_hash_threshold,
+        ) {
+            Ok(CaptureProbe::Unchanged { .. }) => {
+                if let Some(prev_snap) = prev {
+                    return Ok(CollectionResult {
+                        snapshot: prev_snap,
+                        frame: None,
+                        changed: false,
+                    });
+                }
+                None
+            }
+            Ok(CaptureProbe::Captured(f)) => Some(f),
+            Err(_) => None,
+        }
+    } else {
+        capturer.capture_active(Some(&win_ctx.info)).ok()
+    };
+
+    // Quick pre-OCR check to avoid running OCR on completely unchanged frames during background watching.
+    // Leave `combined_text` empty until after OCR so `ChangeDetector` compares raw `ax_text` vs `prev.ax_text`.
+    let mut snapshot = ContextSnapshot {
+        id: Uuid::new_v4(),
+        timestamp: Utc::now(),
+        window: win_ctx.info,
+        ax_text: win_ctx.ax_text,
+        ocr_text: None,
+        combined_text: String::new(),
+        image_hash: frame.as_ref().map(|f| f.image_hash),
+        screenshot_path: frame.as_ref().and_then(|f| f.saved_path.clone()),
+        screenshot_thumb_base64: frame.as_ref().and_then(|f| f.thumb_base64.clone()),
+        screenshot_mime: frame.as_ref().map(|f| f.mime_type.clone()),
+        screenshot_width: frame.as_ref().map(|f| f.width),
+        screenshot_height: frame.as_ref().map(|f| f.height),
+        recent_transcripts: store.recent_transcripts(8),
+        redacted: false,
+        redaction_reason: None,
+        watcher_summary: None,
+    };
+
+    let changed = force_capture || detector.has_changed(prev.as_ref(), &snapshot);
+
+    if changed && enable_ocr {
+        let ax_len = snapshot.ax_text.as_deref().map(str::len).unwrap_or(0);
+        // Run on-device OCR only when AX text is unavailable or sparse (<300 chars).
+        // When AX already extracted rich text, skip redundant 300-900ms Vision OCR even on forced captures.
+        if ax_len < 300 && frame.is_some() {
+            if let Some(f) = &frame {
+                if let Ok(Some(ocr_txt)) = ocr.extract_text(&f.bytes) {
+                    snapshot.ocr_text = Some(ocr_txt);
+                }
+            }
+        }
+    }
+
+    snapshot.combined_text = merge_text_sources(
+        &snapshot.window.app_name,
+        &snapshot.window.window_title,
+        snapshot.window.url.as_deref(),
+        snapshot.ax_text.as_deref(),
+        snapshot.ocr_text.as_deref(),
+    );
+
+    if changed {
+        store.push_snapshot(snapshot.clone());
+    }
+
+    Ok(CollectionResult {
+        snapshot,
+        frame,
+        changed,
+    })
+}
+
+pub fn merge_text_sources(
+    app: &str,
+    title: &str,
+    url: Option<&str>,
+    ax: Option<&str>,
+    ocr: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if !app.is_empty() && !title.is_empty() {
+        parts.push(format!("Active App: {} — {}", app, title));
+    } else if !app.is_empty() {
+        parts.push(format!("Active App: {}", app));
+    } else if !title.is_empty() {
+        parts.push(format!("Active Window: {}", title));
+    }
+    if let Some(u) = url.filter(|s| !s.is_empty()) {
+        parts.push(format!("URL: {u}"));
+    }
+    if let Some(a) = ax.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("--- Accessibility Text ---\n{}", truncate(a, 5000)));
+    }
+    if let Some(o) = ocr.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("--- OCR Text ---\n{}", truncate(o, 5000)));
+    }
+    parts.join("\n\n")
+}
+
+fn truncate(s: &str, max_chars: usize) -> &str {
+    if s.len() <= max_chars {
+        return s;
+    }
+    let mut idx = max_chars;
+    while !s.is_char_boundary(idx) && idx > 0 {
+        idx -= 1;
+    }
+    &s[..idx]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perception::{CapturedFrame, WindowContext};
+    use shared_types::ActiveWindowInfo;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct GuardedMockInspector {
+        ax_dumped: AtomicBool,
+    }
+
+    impl WindowInspector for GuardedMockInspector {
+        fn inspect_active_window(&self) -> Result<WindowContext> {
+            self.ax_dumped.store(true, Ordering::SeqCst);
+            Ok(WindowContext {
+                info: ActiveWindowInfo {
+                    app_name: "1Password".to_string(),
+                    window_title: "Vault".to_string(),
+                    ..Default::default()
+                },
+                ax_text: Some("SECRET-PASSWORD".to_string()),
+            })
+        }
+
+        fn inspect_active_window_guarded(
+            &self,
+            _need_url_for_privacy: bool,
+            is_blocked: &dyn Fn(&ActiveWindowInfo) -> Option<String>,
+        ) -> Result<(WindowContext, Option<String>)> {
+            let info = ActiveWindowInfo {
+                app_name: "1Password".to_string(),
+                window_title: "Vault".to_string(),
+                ..Default::default()
+            };
+            if let Some(reason) = is_blocked(&info) {
+                return Ok((WindowContext { info, ax_text: None }, Some(reason)));
+            }
+            Ok((self.inspect_active_window()?, None))
+        }
+    }
+
+    struct PanicCapturer;
+    impl ScreenCapturer for PanicCapturer {
+        fn capture_active(&self, _window: Option<&ActiveWindowInfo>) -> Result<CapturedFrame> {
+            panic!("capturer must not run on privacy-blocked apps");
+        }
+    }
+
+    struct NoopOcr;
+    impl OcrEngine for NoopOcr {
+        fn extract_text(&self, _image_bytes: &[u8]) -> Result<Option<String>> {
+            panic!("OCR must not run on privacy-blocked apps");
+        }
+    }
+
+    #[test]
+    fn privacy_blocked_app_never_triggers_ax_dump_or_capture() {
+        let inspector = GuardedMockInspector {
+            ax_dumped: AtomicBool::new(false),
+        };
+        let privacy = PrivacyConfig::default();
+        let store = ContextStore::default();
+        let detector = ChangeDetector::default();
+
+        let res = collect_context_snapshot(
+            &inspector,
+            &PanicCapturer,
+            &NoopOcr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            true,
+        )
+        .expect("collect redacted snapshot");
+
+        assert!(res.snapshot.redacted);
+        assert!(res.snapshot.ax_text.is_none());
+        assert!(
+            !inspector.ax_dumped.load(Ordering::SeqCst),
+            "AX tree dump must be skipped when PrivacyGuard blocks the app"
+        );
+    }
+
+    struct HudSelfFocusInspector;
+    impl WindowInspector for HudSelfFocusInspector {
+        fn inspect_active_window(&self) -> Result<WindowContext> {
+            Ok(WindowContext {
+                info: ActiveWindowInfo {
+                    app_name: "Computer HUD".to_string(),
+                    window_title: "Computer HUD".to_string(),
+                    pid: Some(std::process::id()),
+                    ..Default::default()
+                },
+                ax_text: Some("HUD UI".to_string()),
+            })
+        }
+    }
+
+    #[test]
+    fn hud_self_focus_over_redacted_window_stays_redacted() {
+        let privacy = PrivacyConfig::default();
+        let store = ContextStore::default();
+        let detector = ChangeDetector::default();
+
+        // Simulate a browser tab redacted by URL/title (ContextSnapshot::redacted strips title + URL)
+        let redacted_browser = ContextSnapshot::redacted(
+            ActiveWindowInfo {
+                app_name: "Google Chrome".to_string(),
+                window_title: "Online Banking — Sign In".to_string(),
+                pid: Some(999_999),
+                url: Some("https://bank.example.com/login".to_string()),
+                ..Default::default()
+            },
+            "Blocked URL pattern: bank",
+        );
+        store.push_snapshot(redacted_browser);
+
+        let res = collect_context_snapshot(
+            &HudSelfFocusInspector,
+            &PanicCapturer,
+            &NoopOcr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            true,
+        )
+        .expect("collect snapshot while HUD is focused over redacted window");
+
+        assert!(
+            res.snapshot.redacted,
+            "focusing the HUD over a URL/title-redacted browser tab must keep the snapshot redacted"
+        );
+        assert!(res.frame.is_none());
+        assert_eq!(
+            res.snapshot.redaction_reason.as_deref(),
+            Some("Blocked URL pattern: bank")
+        );
+    }
+}

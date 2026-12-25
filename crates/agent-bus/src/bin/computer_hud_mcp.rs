@@ -1,0 +1,149 @@
+use anyhow::Result;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+fn load_mcp_token() -> Option<String> {
+    std::env::var("COMPUTER_HUD_MCP_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let p = dirs::config_dir()?.join("computer-hud").join("mcp-token");
+            std::fs::read_to_string(p)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+async fn write_ndjson_line(stdout: &mut tokio::io::Stdout, line: &str) -> Result<()> {
+    stdout.write_all(line.as_bytes()).await?;
+    stdout.write_all(b"\n").await?;
+    stdout.flush().await?;
+    Ok(())
+}
+
+/// Stdio-to-HTTP MCP proxy for Computer HUD.
+/// Configure this binary in Antigravity (`~/.gemini/antigravity-cli/settings.json`),
+/// Claude Desktop, or Cursor to connect any MCP agent to your live floating HUD.
+#[tokio::main]
+async fn main() -> Result<()> {
+    let port: u16 = std::env::var("COMPUTER_HUD_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(38421);
+    let endpoint = format!("http://127.0.0.1:{port}/mcp");
+
+    let mut token = load_mcp_token();
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let err_resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                });
+                write_ndjson_line(&mut stdout, &err_resp.to_string()).await?;
+                continue;
+            }
+        };
+
+        // Reload token from disk if proxy launched before Computer HUD generated mcp-token.
+        if token.is_none() {
+            token = load_mcp_token();
+        }
+
+        let is_notification = parsed.is_object() && parsed.get("id").is_none();
+        let req_id = parsed.get("id").cloned().unwrap_or(Value::Null);
+
+        let send_once = |tok: &Option<String>| {
+            let mut req = client.post(&endpoint).json(&parsed);
+            if let Some(ref t) = tok {
+                req = req.bearer_auth(t);
+            }
+            req.send()
+        };
+
+        let mut resp_res = send_once(&token).await;
+        // If HUD rotated or created mcp-token after proxy startup, reload and retry once on 401.
+        if let Ok(ref resp) = resp_res {
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                let refreshed = load_mcp_token();
+                if refreshed != token && refreshed.is_some() {
+                    token = refreshed;
+                    resp_res = send_once(&token).await;
+                }
+            }
+        }
+
+        match resp_res {
+            Ok(resp) => {
+                if is_notification {
+                    continue;
+                }
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    let err_resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32000,
+                            "message": format!("Computer HUD MCP HTTP {status}: {}", text.trim())
+                        }
+                    });
+                    write_ndjson_line(&mut stdout, &err_resp.to_string()).await?;
+                    continue;
+                }
+                // Compact-serialize JSON so embedded newlines never corrupt NDJSON stdout.
+                let out_line = match serde_json::from_str::<Value>(text.trim()) {
+                    Ok(val) => serde_json::to_string(&val).unwrap_or_default(),
+                    Err(_) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32603,
+                            "message": "Computer HUD MCP returned invalid or empty JSON response"
+                        }
+                    })
+                    .to_string(),
+                };
+                if !out_line.is_empty() {
+                    write_ndjson_line(&mut stdout, &out_line).await?;
+                }
+            }
+            Err(err) => {
+                if is_notification {
+                    continue;
+                }
+                let err_resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32000,
+                        "message": format!("Computer HUD is not running on {endpoint}: {err}")
+                    }
+                });
+                write_ndjson_line(&mut stdout, &err_resp.to_string()).await?;
+            }
+        }
+    }
+
+    Ok(())
+}

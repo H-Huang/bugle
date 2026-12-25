@@ -1,0 +1,362 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import type {
+  AgentBriefSummary,
+  AppSettings,
+  AudioInputDeviceInfo,
+  BootstrapState,
+  CallInspectLens,
+  ContextOverride,
+  ContextSnapshot,
+  DashcamStatus,
+  DevFlagSummary,
+  DevRecorderStats,
+  DictationReproSummary,
+  DiscoveredSession,
+  FastPreviewFrame,
+  HudEvent,
+  McpClientStatus,
+  McpInstallResult,
+  PermissionStatus,
+  RecentWindowEntry,
+  RecordAssistMode,
+  SavedDashcamClip,
+  SavedTranscriptSummary,
+  SaveTranscriptContextInput,
+  SaveTranscriptFlagInput,
+  SaveTranscriptSectionInput,
+  SecretKeyStatus,
+  StealthVerification,
+  ToolOverrides,
+  ToolRouteState,
+  VoiceDatasetStats,
+  WhisperModelInfo,
+} from "../types";
+
+// Multiplex all frontend subscribers onto a single Tauri IPC event listener so
+// opening drawers/panels never duplicates JSON deserialization across the bridge.
+type HudEventCallback = (evt: HudEvent) => void;
+const hudSubscribers = new Set<HudEventCallback>();
+let sharedUnlisten: UnlistenFn | null = null;
+let sharedListenPromise: Promise<void> | null = null;
+
+async function ensureSharedHudListener(): Promise<void> {
+  if (sharedUnlisten) return;
+  if (!sharedListenPromise) {
+    sharedListenPromise = listen<HudEvent>("hud-event", (event) => {
+      const payload = event.payload;
+      for (const cb of hudSubscribers) {
+        try {
+          cb(payload);
+        } catch (err) {
+          console.error("HUD event subscriber error:", err);
+        }
+      }
+    })
+      .then((unlisten) => {
+        if (hudSubscribers.size === 0) {
+          unlisten();
+        } else {
+          sharedUnlisten = unlisten;
+        }
+      })
+      .finally(() => {
+        sharedListenPromise = null;
+      });
+  }
+  await sharedListenPromise;
+}
+
+let savedExpandedSize: { width: number; height: number } | null = null;
+let savedPreSettingsSize: { width: number; height: number } | null = null;
+let compactReqSeq = 0;
+let settingsExpandSeq = 0;
+
+export const api = {
+  getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
+  updateSettings: (settings: AppSettings) =>
+    invoke<AppSettings>("update_settings", { settings }),
+  setSecretKey: (provider: string, key: string) =>
+    invoke<SecretKeyStatus>("set_secret_key", { provider, key }),
+  listWhisperModels: () => invoke<WhisperModelInfo[]>("list_whisper_models"),
+  listAudioInputDevices: () =>
+    invoke<AudioInputDeviceInfo[]>("list_audio_input_devices"),
+  downloadWhisperModel: (modelId: string) =>
+    invoke<WhisperModelInfo>("download_whisper_model", { modelId }),
+  deleteWhisperModel: (modelId: string) =>
+    invoke<WhisperModelInfo[]>("delete_whisper_model", { modelId }),
+  getVoiceDatasetStats: () =>
+    invoke<VoiceDatasetStats>("get_voice_dataset_stats"),
+  openVoiceDatasetFolder: () => invoke<void>("open_voice_dataset_folder"),
+  clearVoiceDataset: () => invoke<VoiceDatasetStats>("clear_voice_dataset"),
+  clearLearnedVocabulary: () =>
+    invoke<VoiceDatasetStats>("clear_learned_vocabulary"),
+  submitVoiceCorrection: (args: {
+    cardId: string;
+    clipId?: string | null;
+    rawText: string;
+    correctedText: string;
+  }) => invoke<VoiceDatasetStats>("submit_voice_correction", args),
+  flagDictationDrop: (args: {
+    cardId: string;
+    expectedNote?: string | null;
+  }) => invoke<DictationReproSummary>("flag_dictation_drop", args),
+  flagRecordMishear: (args?: {
+    expectedNote?: string | null;
+    excerpt?: string | null;
+    seconds?: number | null;
+  }) =>
+    invoke<DictationReproSummary>("flag_record_mishear", {
+      expectedNote: args?.expectedNote ?? null,
+      excerpt: args?.excerpt ?? null,
+      seconds: args?.seconds ?? null,
+    }),
+  openDictationReprosFolder: () =>
+    invoke<void>("open_dictation_repros_folder"),
+  flagDevIssue: (args?: { note?: string | null; seconds?: number | null }) =>
+    invoke<DevFlagSummary>("flag_dev_issue", {
+      note: args?.note ?? null,
+      seconds: args?.seconds ?? null,
+    }),
+  getDevRecorderStats: () =>
+    invoke<DevRecorderStats>("get_dev_recorder_stats"),
+  openDevRecorderFolder: () => invoke<void>("open_dev_recorder_folder"),
+  clearDevRecorderClips: () =>
+    invoke<DevRecorderStats>("clear_dev_recorder_clips"),
+  getPermissions: () => invoke<PermissionStatus>("get_permissions"),
+  requestPermission: (kind: string) =>
+    invoke<PermissionStatus>("request_os_permission", { kind }),
+  restartApp: () => invoke<void>("restart_app"),
+  toggleStealth: () => invoke<boolean>("toggle_stealth"),
+  verifyStealth: () => invoke<StealthVerification>("verify_stealth"),
+  getDashcamStatus: () => invoke<DashcamStatus>("get_dashcam_status"),
+  setDashcamPaused: (paused: boolean) =>
+    invoke<DashcamStatus>("set_dashcam_paused", { paused }),
+  saveDashcamClip: (args: {
+    lastMinutes: number;
+    title?: string | null;
+    flaggedExcerpts?: string[] | null;
+  }) =>
+    invoke<SavedDashcamClip>("save_dashcam_clip", {
+      lastMinutes: args.lastMinutes,
+      title: args.title ?? null,
+      flaggedExcerpts:
+        args.flaggedExcerpts && args.flaggedExcerpts.length > 0
+          ? args.flaggedExcerpts
+          : null,
+    }),
+  startDashcamSession: (title?: string | null) =>
+    invoke<DashcamStatus>("start_dashcam_session", { title: title ?? null }),
+  stopDashcamSession: (flaggedExcerpts?: string[] | null) =>
+    invoke<SavedDashcamClip | null>("stop_dashcam_session", {
+      flaggedExcerpts:
+        flaggedExcerpts && flaggedExcerpts.length > 0 ? flaggedExcerpts : null,
+    }),
+  openDashcamClip: (path: string, revealInFolder = false) =>
+    invoke<void>("open_dashcam_clip", { path, revealInFolder }),
+  getToolRouteState: () => invoke<ToolRouteState>("get_tool_route_state"),
+  setToolOverrides: (overrides: ToolOverrides) =>
+    invoke<ToolRouteState>("set_tool_overrides", { overrides }),
+  setVoiceAppAction: (appName: string, action: "type" | "ask" | "auto") =>
+    invoke<ToolRouteState>("set_voice_app_action", { appName, action }),
+  setCallMode: (enabled: boolean) => invoke<boolean>("set_call_mode", { enabled }),
+  toggleCallMic: () => invoke<boolean>("toggle_call_mic"),
+  setCallAutoAnswer: (enabled: boolean) =>
+    invoke<boolean>("set_call_auto_answer", { enabled }),
+  askCallCopilot: (mode: RecordAssistMode, flaggedExcerpts?: string[]) =>
+    invoke<void>("ask_call_copilot", {
+      mode,
+      flaggedExcerpts:
+        flaggedExcerpts && flaggedExcerpts.length > 0 ? flaggedExcerpts : null,
+    }),
+  inspectCallTranscript: (args: {
+    segmentId: string;
+    excerpt: string;
+    speaker: string;
+    lens: CallInspectLens;
+    customQuestion?: string | null;
+  }) => invoke<string>("inspect_call_transcript", args),
+  cancelCallInspect: () => invoke<void>("cancel_call_inspect"),
+  captureRecordingContextSnapshot: () =>
+    invoke<SaveTranscriptContextInput | null>(
+      "capture_recording_context_snapshot"
+    ),
+  saveCallTranscript: (args: {
+    title?: string | null;
+    context?: string | null;
+    sections: SaveTranscriptSectionInput[];
+    flaggedExcerpts?: SaveTranscriptFlagInput[] | null;
+    pageContexts?: SaveTranscriptContextInput[] | null;
+    includePageContext?: boolean;
+    durationSecs?: number | null;
+    existingFileName?: string | null;
+  }) =>
+    invoke<SavedTranscriptSummary>("save_call_transcript", {
+      title: args.title ?? null,
+      context: args.context ?? null,
+      sections: args.sections,
+      flaggedExcerpts:
+        args.flaggedExcerpts && args.flaggedExcerpts.length > 0
+          ? args.flaggedExcerpts
+          : null,
+      pageContexts:
+        args.pageContexts && args.pageContexts.length > 0
+          ? args.pageContexts
+          : null,
+      includePageContext: args.includePageContext ?? true,
+      durationSecs: args.durationSecs ?? null,
+      existingFileName: args.existingFileName ?? null,
+    }),
+  openSavedTranscript: (args?: {
+    fileName?: string | null;
+    reveal?: boolean;
+  }) =>
+    invoke<void>("open_saved_transcript", {
+      fileName: args?.fileName ?? null,
+      reveal: args?.reveal ?? false,
+    }),
+  clearTranscripts: () => invoke<void>("clear_transcripts"),
+  renameCallSpeaker: (speakerId: string, label: string) =>
+    invoke<string>("rename_call_speaker", { speakerId, label }),
+  mergeCallSpeakers: (sourceId: string, targetId: string) =>
+    invoke<string>("merge_call_speakers", { sourceId, targetId }),
+  discoverSessions: () => invoke<DiscoveredSession[]>("discover_sessions"),
+  captureFastPreview: () =>
+    invoke<FastPreviewFrame>("capture_fast_preview_frame"),
+  capturePreviewNow: () => invoke<ContextSnapshot>("capture_preview_now"),
+  captureAndAsk: (
+    prompt?: string,
+    flaggedExcerpts?: string[],
+    contextOverride?: ContextOverride | null
+  ) =>
+    invoke<void>("capture_and_ask", {
+      prompt: prompt || null,
+      flaggedExcerpts:
+        flaggedExcerpts && flaggedExcerpts.length > 0 ? flaggedExcerpts : null,
+      contextOverride: contextOverride ?? null,
+    }),
+  getRecentWindows: () => invoke<RecentWindowEntry[]>("get_recent_windows"),
+  copyAgentBrief: (args?: {
+    prompt?: string | null;
+    flaggedExcerpts?: string[] | null;
+    contextOverride?: ContextOverride | null;
+  }) =>
+    invoke<AgentBriefSummary>("copy_agent_brief", {
+      prompt: args?.prompt || null,
+      flaggedExcerpts:
+        args?.flaggedExcerpts && args.flaggedExcerpts.length > 0
+          ? args.flaggedExcerpts
+          : null,
+      contextOverride: args?.contextOverride ?? null,
+    }),
+  pasteContextToApp: (args?: {
+    contextOverride?: ContextOverride | null;
+    includeTranscript?: boolean;
+    rawScreenshotOnly?: boolean;
+  }) =>
+    invoke<void>("paste_context_to_app", {
+      contextOverride: args?.contextOverride ?? null,
+      includeTranscript: args?.includeTranscript ?? false,
+      rawScreenshotOnly: args?.rawScreenshotOnly ?? false,
+    }),
+  startVoiceRecording: () => invoke<void>("start_voice_recording"),
+  stopVoiceAndSubmit: () => invoke<void>("stop_voice_and_submit"),
+  cancelActiveStream: () => invoke<void>("cancel_active_stream"),
+  dismissCard: (cardId: string) => invoke<boolean>("dismiss_card", { cardId }),
+  clearCards: (scope?: "all" | "call" | "activity") =>
+    invoke<void>("clear_cards", { scope: scope ?? null }),
+  triggerCardAction: (cardId: string, actionId: string) =>
+    invoke<string>("trigger_card_action", { cardId, actionId }),
+  getMcpConfigSnippet: () => invoke<string>("get_mcp_config_snippet"),
+  getMcpClientsStatus: () => invoke<McpClientStatus[]>("get_mcp_clients_status"),
+  installMcpClient: (clientId: string, includeRule = false) =>
+    invoke<McpInstallResult>("install_mcp_client", { clientId, includeRule }),
+  uninstallMcpClient: (clientId: string) =>
+    invoke<McpInstallResult>("uninstall_mcp_client", { clientId }),
+  setMcpRuleEnabled: (clientId: string, enabled: boolean) =>
+    invoke<McpInstallResult>("set_mcp_rule_enabled", { clientId, enabled }),
+  pickLocalPath: (kind: "directory" | "file", prompt?: string) =>
+    invoke<string | null>("pick_local_path", {
+      kind,
+      prompt: prompt ?? null,
+    }),
+  revealLocalPath: (path: string) => invoke<void>("reveal_local_path", { path }),
+  copyToClipboard: async (text: string) => {
+    try {
+      await writeText(text);
+    } catch {
+      await navigator.clipboard.writeText(text);
+    }
+  },
+  setCompactMode: async (compact: boolean, compactHeight = 88) => {
+    const reqId = ++compactReqSeq;
+    try {
+      const win = getCurrentWindow();
+      const [physSize, scale] = await Promise.all([
+        win.innerSize(),
+        win.scaleFactor(),
+      ]);
+      if (reqId !== compactReqSeq) return;
+      const logicalWidth = Math.max(360, Math.round(physSize.width / scale));
+      const logicalHeight = Math.round(physSize.height / scale);
+      if (compact) {
+        if (logicalHeight > 220) {
+          savedExpandedSize = { width: logicalWidth, height: logicalHeight };
+        }
+        await win.setSize(new LogicalSize(logicalWidth, compactHeight));
+      } else {
+        const targetWidth = savedExpandedSize?.width ?? logicalWidth;
+        const targetHeight = savedExpandedSize?.height ?? 620;
+        await win.setSize(new LogicalSize(targetWidth, targetHeight));
+      }
+    } catch {
+      // Ignore in non-Tauri browser preview
+    }
+  },
+  setSettingsWindowExpanded: async (expanded: boolean) => {
+    const reqId = ++settingsExpandSeq;
+    try {
+      const win = getCurrentWindow();
+      const [physSize, scale] = await Promise.all([
+        win.innerSize(),
+        win.scaleFactor(),
+      ]);
+      if (reqId !== settingsExpandSeq) return;
+      const logicalWidth = Math.max(360, Math.round(physSize.width / scale));
+      const logicalHeight = Math.max(240, Math.round(physSize.height / scale));
+      if (expanded) {
+        if (!savedPreSettingsSize) {
+          savedPreSettingsSize = { width: logicalWidth, height: logicalHeight };
+        }
+        const targetWidth = Math.max(logicalWidth, 740);
+        const targetHeight = Math.max(logicalHeight, 640);
+        await win.setSize(new LogicalSize(targetWidth, targetHeight));
+      } else if (savedPreSettingsSize) {
+        const restore = savedPreSettingsSize;
+        savedPreSettingsSize = null;
+        await win.setSize(new LogicalSize(restore.width, restore.height));
+      }
+    } catch {
+      // Ignore in non-Tauri browser preview
+    }
+  },
+  onHudEvent: async (cb: HudEventCallback): Promise<UnlistenFn> => {
+    hudSubscribers.add(cb);
+    try {
+      await ensureSharedHudListener();
+    } catch (err) {
+      hudSubscribers.delete(cb);
+      throw err;
+    }
+    return () => {
+      hudSubscribers.delete(cb);
+      if (hudSubscribers.size === 0 && sharedUnlisten) {
+        const fn = sharedUnlisten;
+        sharedUnlisten = null;
+        fn();
+      }
+    };
+  },
+};

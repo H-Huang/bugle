@@ -1,0 +1,3504 @@
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  AlertTriangle,
+  AppWindow,
+  Bookmark,
+  Check,
+  Copy,
+  ExternalLink,
+  Flag,
+  FolderOpen,
+  Headphones,
+  KeyRound,
+  Loader2,
+  MessageSquare,
+  Mic,
+  Pencil,
+  ShieldAlert,
+  Sparkles,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { HudCardItem } from "./cards/HudCardItem";
+import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
+import { setAudioLevel } from "./lib/audioLevelStore";
+import { getContextPalette } from "./lib/contextColor";
+import { formatShortTime, useTransientFlag } from "./lib/hooks";
+import { api } from "./lib/ipc";
+import { getMcpAwarenessSuggestion } from "./lib/mcpDetection";
+import type { SettingsTabKey } from "./settings/settingsIndex";
+import { detectIsMac, formatHotkey } from "./lib/platform";
+import { PermissionsBanner } from "./settings/PermissionsBanner";
+import { AudioLevelBars } from "./tools/AudioLevelBars";
+import { PromptBar } from "./tools/PromptBar";
+import { TranscriptDrawer } from "./tools/TranscriptDrawer";
+import type { ActiveTranscriptInspect } from "./tools/TranscriptInspector";
+import type {
+  ActiveWindowInfo,
+  AgentTargetKind,
+  AppSettings,
+  CallInspectLens,
+  ContextOverride,
+  ContextSnapshot,
+  DashcamStatus,
+  DiscoveredSession,
+  FlaggedExcerpt,
+  HudCard,
+  HudCardAction,
+  McpClientStatus,
+  PermissionStatus,
+  RecordAssistMode,
+  SavedDashcamClip,
+  SavedTranscriptSummary,
+  SecretKeyStatus,
+  ToolOverrides,
+  ToolRouteState,
+  TranscriptSegment,
+  VoiceState,
+} from "./types";
+
+const LazySettingsDrawer = lazy(() => import("./settings/SettingsDrawer"));
+const LazyTranscriptInspector = lazy(
+  () => import("./tools/TranscriptInspector")
+);
+const LazyScreenPreviewPanel = lazy(
+  () => import("./dashcam/ScreenPreviewPanel")
+);
+
+const QUICK_PROMPTS = ["Explain screen", "Spot bugs", "Summarize"] as const;
+const COMMAND_DECK_VOICE_SCALES = [0.45, 0.9, 1.0, 0.7, 0.5] as const;
+const MAX_INSPECT_CARDS = 50;
+
+function isErrorMessage(text?: string | null): boolean {
+  if (!text) return false;
+  return /^(failed|error|call audio failed|deep dive failed|mic unavailable|preview failed|screenshot failed|ask failed)/i.test(
+    text
+  );
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [permissions, setPermissions] = useState<PermissionStatus | null>(null);
+  const [permissionsDismissed, setPermissionsDismissed] = useState(false);
+  const [secretStatus, setSecretStatus] = useState<SecretKeyStatus>({
+    openai: false,
+    anthropic: false,
+    gemini: false,
+    deepgram: false,
+    openaiCompatible: false,
+  });
+  const [cards, setCards] = useState<HudCard[]>([]);
+  const [latestSnapshot, setLatestSnapshot] = useState<ContextSnapshot | null>(
+    null
+  );
+  const [focusedWindow, setFocusedWindow] = useState<ActiveWindowInfo | null>(
+    null
+  );
+  const [focusedWindowRedacted, setFocusedWindowRedacted] = useState(false);
+  const [focusedWindowRedactionReason, setFocusedWindowRedactionReason] =
+    useState<string | null>(null);
+  const [feedContextFilter, setFeedContextFilter] = useState<"all" | "current">(
+    "all"
+  );
+  const [sessions, setSessions] = useState<DiscoveredSession[]>([]);
+  const [mcpEndpoint, setMcpEndpoint] = useState("http://127.0.0.1:38421/mcp");
+  const [mcpTokenPath, setMcpTokenPath] = useState("");
+  const [systemAudioBackend, setSystemAudioBackend] = useState("");
+
+  const [voiceState, setVoiceState] = useState<VoiceState>("idle");
+  const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
+  const [pausedForPrivacy, setPausedForPrivacy] = useState(false);
+
+  const [callActive, setCallActive] = useState(false);
+  const [callMicActive, setCallMicActive] = useState(false);
+  const [callAutoAnswer, setCallAutoAnswer] = useState(false);
+  const [callMessage, setCallMessage] = useState<string | null>(null);
+  const [dashcamStatus, setDashcamStatus] = useState<DashcamStatus | null>(null);
+  const [toolRoute, setToolRoute] = useState<ToolRouteState | null>(null);
+  const [toolOverrides, setToolOverrides] = useState<ToolOverrides>({});
+  const toolOverridesRef = useRef<ToolOverrides>({});
+  useEffect(() => {
+    toolOverridesRef.current = toolOverrides;
+  }, [toolOverrides]);
+  const [lastSavedClip, setLastSavedClip] = useState<SavedDashcamClip | null>(
+    null
+  );
+  const [transcripts, setTranscripts] = useState<TranscriptSegment[]>([]);
+  const [flaggedExcerpts, setFlaggedExcerpts] = useState<FlaggedExcerpt[]>([]);
+  const flaggedExcerptsRef = useRef<FlaggedExcerpt[]>([]);
+  useEffect(() => {
+    flaggedExcerptsRef.current = flaggedExcerpts;
+  }, [flaggedExcerpts]);
+  const [callInterim, setCallInterim] = useState<{
+    system: string;
+    systemAt: number;
+    user: string;
+    userAt: number;
+  }>({ system: "", systemAt: 0, user: "", userAt: 0 });
+  const [callLatencyMs, setCallLatencyMs] = useState<number | null>(null);
+  const [lastSavedRecording, setLastSavedRecording] =
+    useState<SavedTranscriptSummary | null>(null);
+  const [inspectCards, setInspectCards] = useState<Record<string, HudCard>>({});
+  const [validInspectCardIds, setValidInspectCardIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [inspectCache, setInspectCache] = useState<Record<string, string>>({});
+  const [activeInspect, setActiveInspect] =
+    useState<ActiveTranscriptInspect | null>(null);
+
+  const [compact, setCompact] = useState(false);
+  const [autoEditCardId, setAutoEditCardId] = useState<string | null>(null);
+  const [compactLiveText, setCompactLiveText] = useState("");
+  const [compactDictationLinger, setCompactDictationLinger] = useState<
+    string | null
+  >(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] =
+    useState<SettingsTabKey>("dashcam");
+  const [showPreview, setShowPreview] = useState(false);
+  const [showShortcutHints, setShowShortcutHints] = useState(false);
+  const [mcpClients, setMcpClients] = useState<McpClientStatus[]>([]);
+  const [wiringMcpClientId, setWiringMcpClientId] = useState<string | null>(null);
+  const [dismissedMcpIds, setDismissedMcpIds] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem("computerHud.dismissedMcpBannerIds");
+      if (!raw) return new Set();
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? new Set(parsed.filter((v): v is string => typeof v === "string"))
+        : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+  const [altHeld, setAltHeld] = useState(false);
+  const [refreshingPreview, setRefreshingPreview] = useState(false);
+  const [copiedAll, triggerCopiedAll] = useTransientFlag(1600);
+  const [compactFlagSaved, triggerCompactFlagSaved] = useTransientFlag(1600);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const toastTimer = useRef<number | null>(null);
+  const compactLingerTimerRef = useRef<number | null>(null);
+  const compactLastLiveTextRef = useRef<string>("");
+  const compactLiveScrollRef = useRef<HTMLDivElement | null>(null);
+  const prevVoiceEventStateRef = useRef<VoiceState>("idle");
+  const voiceStateRef = useRef<VoiceState>("idle");
+  const voiceBusyRef = useRef(false);
+  const callActiveRef = useRef(false);
+  const lastVoiceListenEndRef = useRef<number>(0);
+  const modeReqIdRef = useRef(0);
+  const inspectReqIdRef = useRef(0);
+  const settingsRef = useRef<AppSettings | null>(null);
+  const isMacPlatform = detectIsMac(permissions?.platform);
+  const isMacPlatformRef = useRef<boolean>(isMacPlatform);
+  const focusedWindowRedactedRef = useRef(false);
+  const activeInspectRef = useRef<ActiveTranscriptInspect | null>(null);
+  const inspectCardsRef = useRef<Record<string, HudCard>>({});
+  const inspectCardOrderRef = useRef<string[]>([]);
+  const inspectCacheRef = useRef<Record<string, string>>({});
+  const showShortcutHintsRef = useRef(false);
+  const showSettingsRef = useRef(false);
+  const showPreviewRef = useRef(false);
+
+  // Batch high-frequency `cardTokenDelta` IPC events into one React commit per animation frame.
+  const pendingDeltasRef = useRef<Map<string, string>>(new Map());
+  const deltaRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    isMacPlatformRef.current = isMacPlatform;
+  }, [isMacPlatform]);
+
+  useEffect(() => {
+    focusedWindowRedactedRef.current = focusedWindowRedacted;
+  }, [focusedWindowRedacted]);
+
+  useEffect(() => {
+    callActiveRef.current = callActive;
+  }, [callActive]);
+
+  useEffect(() => {
+    activeInspectRef.current = activeInspect;
+  }, [activeInspect]);
+
+  useEffect(() => {
+    inspectCardsRef.current = inspectCards;
+  }, [inspectCards]);
+
+  useEffect(() => {
+    inspectCacheRef.current = inspectCache;
+  }, [inspectCache]);
+
+  useEffect(() => {
+    const wasOpen = showSettingsRef.current;
+    showShortcutHintsRef.current = showShortcutHints;
+    showSettingsRef.current = showSettings;
+    showPreviewRef.current = showPreview;
+    if (wasOpen && !showSettings) {
+      setSettingsInitialTab("dashcam");
+      void api
+        .getMcpClientsStatus()
+        .then((clients) => {
+          if (Array.isArray(clients)) {
+            setMcpClients(clients);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [showShortcutHints, showSettings, showPreview]);
+
+  useEffect(() => {
+    if (voiceState === "listening" || voiceStateRef.current === "listening") {
+      lastVoiceListenEndRef.current = Date.now();
+    }
+    voiceStateRef.current = voiceState;
+    if (voiceState === "listening") {
+      // Avoid layout shift from Alt-held shortcut strip while PTT (⌥Space) is held.
+      setAltHeld(false);
+    }
+  }, [voiceState]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current !== null) {
+        window.clearTimeout(toastTimer.current);
+      }
+      if (compactLingerTimerRef.current !== null) {
+        window.clearTimeout(compactLingerTimerRef.current);
+      }
+      if (deltaRafRef.current !== null) {
+        window.cancelAnimationFrame(deltaRafRef.current);
+      }
+    };
+  }, []);
+
+  // Prevent leaked Space keydown/keyup from Push-to-Talk (⌥Space) from accidentally
+  // clicking a focused toolbar button (like Code/Call) when Alt is released before Space.
+  useEffect(() => {
+    const swallowLeakedPttSpace = (e: KeyboardEvent) => {
+      if (e.code !== "Space") return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isTextInput =
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(target?.isContentEditable);
+      if (isTextInput) return;
+
+      const recentlyListening =
+        voiceStateRef.current === "listening" ||
+        Date.now() - lastVoiceListenEndRef.current < 500;
+      if (e.altKey || recentlyListening) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    window.addEventListener("keydown", swallowLeakedPttSpace, true);
+    window.addEventListener("keyup", swallowLeakedPttSpace, true);
+    return () => {
+      window.removeEventListener("keydown", swallowLeakedPttSpace, true);
+      window.removeEventListener("keyup", swallowLeakedPttSpace, true);
+    };
+  }, []);
+
+  const notify = useCallback((msg: string, durationMs = 2600) => {
+    setToast(msg);
+    if (toastTimer.current !== null) {
+      window.clearTimeout(toastTimer.current);
+    }
+    toastTimer.current = window.setTimeout(() => {
+      toastTimer.current = null;
+      setToast(null);
+    }, durationMs);
+  }, []);
+
+  const refreshToolRoute = useCallback(async () => {
+    try {
+      const route = await api.getToolRouteState();
+      if (route) {
+        setToolRoute(route);
+      }
+    } catch {
+      // Ignore outside Tauri runtime or when mocked tests omit getToolRouteState
+    }
+  }, []);
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      const list = await api.discoverSessions();
+      setSessions(list);
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+  }, []);
+
+  const refreshPermissions = useCallback(async () => {
+    try {
+      const perms = await api.getPermissions();
+      setPermissions((prev) =>
+        prev &&
+        prev.screenRecording === perms.screenRecording &&
+        prev.accessibility === perms.accessibility &&
+        prev.microphone === perms.microphone &&
+        prev.platform === perms.platform
+          ? prev
+          : perms
+      );
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+  }, []);
+
+  const handleCapturePreview = useCallback(
+    async (expandPanel = true) => {
+      setRefreshingPreview(true);
+      try {
+        const snap = await api.capturePreviewNow();
+        setLatestSnapshot(snap);
+        setPausedForPrivacy(snap.redacted);
+        if (expandPanel) {
+          setShowPreview(true);
+        }
+      } catch (err) {
+        notify(`Preview failed: ${String(err)}`);
+      } finally {
+        setRefreshingPreview(false);
+      }
+    },
+    [notify]
+  );
+
+  const handleCloseInspect = useCallback(() => {
+    const current = activeInspectRef.current;
+    const cardStatus = current?.cardId
+      ? inspectCardsRef.current[current.cardId]?.status
+      : undefined;
+    if (
+      current &&
+      !current.error &&
+      (!current.cardId || !cardStatus || cardStatus === "streaming")
+    ) {
+      void api.cancelCallInspect().catch(() => {});
+    }
+    inspectReqIdRef.current += 1;
+    setActiveInspect(null);
+  }, []);
+
+  // Centralized Escape priority (Shortcut Hints > Settings > Deep-Dive Inspector > Screen Preview)
+  // and peek Orca-style shortcut badges while holding Option (Alt) outside PTT.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === ",") {
+        e.preventDefault();
+        setShowSettings((prev) => !prev);
+        return;
+      }
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        if (showShortcutHintsRef.current) {
+          e.preventDefault();
+          setShowShortcutHints(false);
+        } else if (showSettingsRef.current) {
+          e.preventDefault();
+          setShowSettings(false);
+        } else if (activeInspectRef.current) {
+          e.preventDefault();
+          handleCloseInspect();
+        } else if (showPreviewRef.current) {
+          e.preventDefault();
+          setShowPreview(false);
+        }
+      }
+      if (
+        e.key === "Alt" &&
+        !e.repeat &&
+        !showSettingsRef.current &&
+        voiceStateRef.current !== "listening"
+      ) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        const isEditable =
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          Boolean(target?.isContentEditable);
+        if (!isEditable) {
+          setAltHeld(true);
+        }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Alt") {
+        setAltHeld(false);
+      }
+    };
+    const onBlur = () => setAltHeld(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [handleCloseInspect]);
+
+  // Re-check macOS permissions whenever returning to HUD
+  useEffect(() => {
+    const onFocus = () => {
+      void refreshPermissions();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshPermissions]);
+
+  // Gently poll permissions while Screen Recording is missing on macOS
+  const needsMacScreenRecording = Boolean(
+    permissions &&
+      permissions.platform === "macos" &&
+      !permissions.screenRecording
+  );
+  useEffect(() => {
+    if (!needsMacScreenRecording) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      void refreshPermissions();
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [needsMacScreenRecording, refreshPermissions]);
+
+  // Attach HUD event listener BEFORE fetching bootstrap state so zero startup events are lost.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    const flushPendingDeltas = () => {
+      deltaRafRef.current = null;
+      if (disposed || pendingDeltasRef.current.size === 0) return;
+      const batch = pendingDeltasRef.current;
+      pendingDeltasRef.current = new Map();
+
+      setInspectCards((prev) => {
+        let changed = false;
+        let next = prev;
+        for (const [cardId, delta] of batch) {
+          const existing = prev[cardId];
+          if (!existing) continue;
+          if (!changed) {
+            next = { ...prev };
+            changed = true;
+          }
+          next[cardId] = { ...existing, markdown: existing.markdown + delta };
+        }
+        return changed ? next : prev;
+      });
+
+      setCards((prev) => {
+        let changed = false;
+        const next = prev.map((c) => {
+          const delta = batch.get(c.id);
+          if (!delta) return c;
+          changed = true;
+          return { ...c, markdown: c.markdown + delta };
+        });
+        return changed ? next : prev;
+      });
+    };
+
+    const scheduleDeltaFlush = (cardId: string, delta: string) => {
+      const prev = pendingDeltasRef.current.get(cardId);
+      pendingDeltasRef.current.set(cardId, prev ? prev + delta : delta);
+      if (deltaRafRef.current === null) {
+        deltaRafRef.current = window.requestAnimationFrame(flushPendingDeltas);
+      }
+    };
+
+    const init = async () => {
+      try {
+        const fn = await api.onHudEvent((evt) => {
+          if (disposed) return;
+          switch (evt.type) {
+            case "contextChanged":
+              setLatestSnapshot(evt.data);
+              setPausedForPrivacy(evt.data.redacted);
+              if (evt.data.window.appName || evt.data.window.windowTitle) {
+                focusedWindowRedactedRef.current = evt.data.redacted;
+                setFocusedWindow(evt.data.window);
+                setFocusedWindowRedacted(evt.data.redacted);
+                setFocusedWindowRedactionReason(
+                  evt.data.redactionReason ?? null
+                );
+              }
+              break;
+            case "focusedWindowChanged":
+              focusedWindowRedactedRef.current = evt.data.redacted;
+              setFocusedWindow(evt.data.window);
+              setFocusedWindowRedacted(evt.data.redacted);
+              setFocusedWindowRedactionReason(evt.data.redactionReason ?? null);
+              setPausedForPrivacy(evt.data.redacted);
+              void refreshToolRoute();
+              break;
+            case "voiceStateChanged": {
+              const prevState = prevVoiceEventStateRef.current;
+              prevVoiceEventStateRef.current = evt.data.state;
+              setVoiceState(evt.data.state);
+              setAudioLevel("voice", evt.data.level);
+              if (evt.data.state === "listening" && prevState !== "listening") {
+                if (compactLingerTimerRef.current !== null) {
+                  window.clearTimeout(compactLingerTimerRef.current);
+                  compactLingerTimerRef.current = null;
+                }
+                setCompactDictationLinger(null);
+                compactLastLiveTextRef.current = "";
+                setCompactLiveText("");
+              } else if (
+                evt.data.state === "idle" &&
+                (prevState === "listening" || prevState === "transcribing")
+              ) {
+                const finalText = compactLastLiveTextRef.current.trim();
+                if (finalText) {
+                  setCompactDictationLinger(finalText);
+                  if (compactLingerTimerRef.current !== null) {
+                    window.clearTimeout(compactLingerTimerRef.current);
+                  }
+                  compactLingerTimerRef.current = window.setTimeout(() => {
+                    compactLingerTimerRef.current = null;
+                    setCompactDictationLinger(null);
+                  }, 4500);
+                }
+              }
+              if (typeof evt.data.message === "string") {
+                setVoiceMessage(evt.data.message);
+              } else if (evt.data.state === "idle") {
+                setVoiceMessage(null);
+              }
+              break;
+            }
+            case "voiceTranscribed":
+              if (evt.data.source === "pushToTalk" && evt.data.text.trim()) {
+                const heard = evt.data.text.trim();
+                compactLastLiveTextRef.current = heard;
+                setCompactLiveText(heard);
+                if (prevVoiceEventStateRef.current !== "listening") {
+                  setCompactDictationLinger(heard);
+                  if (compactLingerTimerRef.current !== null) {
+                    window.clearTimeout(compactLingerTimerRef.current);
+                  }
+                  compactLingerTimerRef.current = window.setTimeout(() => {
+                    compactLingerTimerRef.current = null;
+                    setCompactDictationLinger(null);
+                  }, 4500);
+                }
+              }
+              if (evt.data.source !== "pushToTalk") {
+                setTranscripts((prev) => {
+                  if (prev.some((seg) => seg.id === evt.data.id)) {
+                    return prev;
+                  }
+                  return [...prev, evt.data].slice(-200);
+                });
+              }
+              setCallInterim((prev) =>
+                evt.data.speaker === "system"
+                  ? prev.system
+                    ? { ...prev, system: "", systemAt: 0 }
+                    : prev
+                  : prev.user
+                    ? { ...prev, user: "", userAt: 0 }
+                    : prev
+              );
+              if (!callActiveRef.current && evt.data.source !== "systemAudio") {
+                notify(`Heard: "${evt.data.text}"`);
+              }
+              break;
+            case "callTranscriptInterim": {
+              const now = Date.now();
+              setCallInterim((prev) =>
+                evt.data.speaker === "system"
+                  ? prev.system === evt.data.text
+                    ? prev
+                    : {
+                        ...prev,
+                        system: evt.data.text,
+                        systemAt: evt.data.text ? now : 0,
+                      }
+                  : prev.user === evt.data.text
+                    ? prev
+                    : {
+                        ...prev,
+                        user: evt.data.text,
+                        userAt: evt.data.text ? now : 0,
+                      }
+              );
+              if (
+                evt.data.latencyMs !== undefined &&
+                evt.data.latencyMs !== null
+              ) {
+                setCallLatencyMs(evt.data.latencyMs);
+              }
+              break;
+            }
+            case "speakerRenamed": {
+              const { speakerId, label } = evt.data;
+              setTranscripts((prev) =>
+                prev.map((seg) =>
+                  seg.speakerId === speakerId
+                    ? { ...seg, speakerLabel: label }
+                    : seg
+                )
+              );
+              setFlaggedExcerpts((prev) =>
+                prev.map((item) =>
+                  item.speakerId === speakerId
+                    ? { ...item, speakerLabel: label }
+                    : item
+                )
+              );
+              setActiveInspect((prev) =>
+                prev && prev.speakerId === speakerId
+                  ? { ...prev, speakerLabel: label }
+                  : prev
+              );
+              break;
+            }
+            case "speakersMerged": {
+              const { sourceId, targetId, targetLabel, targetColor } = evt.data;
+              setTranscripts((prev) =>
+                prev.map((seg) =>
+                  seg.speakerId === sourceId
+                    ? {
+                        ...seg,
+                        speakerId: targetId,
+                        speakerLabel: targetLabel,
+                        speakerColor: targetColor ?? seg.speakerColor,
+                      }
+                    : seg
+                )
+              );
+              setFlaggedExcerpts((prev) =>
+                prev.map((item) =>
+                  item.speakerId === sourceId
+                    ? {
+                        ...item,
+                        speakerId: targetId,
+                        speakerLabel: targetLabel,
+                        speakerColor: targetColor ?? item.speakerColor,
+                      }
+                    : item
+                )
+              );
+              setActiveInspect((prev) =>
+                prev && prev.speakerId === sourceId
+                  ? {
+                      ...prev,
+                      speakerId: targetId,
+                      speakerLabel: targetLabel,
+                      speakerColor: targetColor ?? prev.speakerColor,
+                    }
+                  : prev
+              );
+              break;
+            }
+            case "callStateChanged":
+              callActiveRef.current = evt.data.active;
+              setCallActive(evt.data.active);
+              setCallMicActive(evt.data.micActive);
+              setCallAutoAnswer(evt.data.autoAnswer);
+              setAudioLevel("call", evt.data.level);
+              if (!evt.data.active) {
+                inspectReqIdRef.current += 1;
+                setCallInterim({ system: "", systemAt: 0, user: "", userAt: 0 });
+                setCallLatencyMs(null);
+                setActiveInspect(null);
+                if (
+                  typeof evt.data.message === "string" &&
+                  /fail|error|denied|permission/i.test(evt.data.message)
+                ) {
+                  notify(evt.data.message, 7000);
+                }
+              } else if (!evt.data.micActive) {
+                setCallInterim((prev) =>
+                  prev.user ? { ...prev, user: "", userAt: 0 } : prev
+                );
+              }
+              if (typeof evt.data.message === "string") {
+                setCallMessage(evt.data.message);
+              } else if (!evt.data.active) {
+                setCallMessage(null);
+              }
+              break;
+            case "triggerFired":
+              notify(`Trigger: ${evt.data.ruleName}`);
+              break;
+            case "cardUpserted":
+              // Drop any stale buffered token deltas for this card since upsert carries authoritative markdown.
+              pendingDeltasRef.current.delete(evt.data.id);
+              if (evt.data.source.startsWith("call-inspect:")) {
+                const order = inspectCardOrderRef.current;
+                if (!order.includes(evt.data.id)) {
+                  order.push(evt.data.id);
+                }
+                const evictedIds = new Set<string>();
+                if (order.length > MAX_INSPECT_CARDS) {
+                  const keepId = activeInspectRef.current?.cardId;
+                  for (
+                    let i = 0;
+                    i < order.length &&
+                    order.length - evictedIds.size > MAX_INSPECT_CARDS;
+                    i++
+                  ) {
+                    const k = order[i];
+                    if (k !== evt.data.id && k !== keepId) {
+                      evictedIds.add(k);
+                    }
+                  }
+                  if (evictedIds.size > 0) {
+                    inspectCardOrderRef.current = order.filter(
+                      (k) => !evictedIds.has(k)
+                    );
+                  }
+                }
+                const isDoneNonEmpty =
+                  evt.data.status === "done" &&
+                  evt.data.markdown.trim().length > 0;
+                setInspectCards((prev) => {
+                  const next = { ...prev, [evt.data.id]: evt.data };
+                  for (const k of evictedIds) {
+                    delete next[k];
+                  }
+                  return next;
+                });
+                setValidInspectCardIds((prev) => {
+                  let changed = false;
+                  const hasSelf = prev.has(evt.data.id);
+                  if (isDoneNonEmpty !== hasSelf) {
+                    changed = true;
+                  }
+                  if (!changed && evictedIds.size > 0) {
+                    for (const k of evictedIds) {
+                      if (prev.has(k)) {
+                        changed = true;
+                        break;
+                      }
+                    }
+                  }
+                  if (!changed) return prev;
+                  const next = new Set(prev);
+                  for (const k of evictedIds) {
+                    next.delete(k);
+                  }
+                  if (isDoneNonEmpty) {
+                    next.add(evt.data.id);
+                  } else {
+                    next.delete(evt.data.id);
+                  }
+                  return next;
+                });
+                if (evictedIds.size > 0) {
+                  setInspectCache((prev) => {
+                    let changed = false;
+                    const next: Record<string, string> = {};
+                    for (const [k, cid] of Object.entries(prev)) {
+                      if (evictedIds.has(cid)) {
+                        changed = true;
+                      } else {
+                        next[k] = cid;
+                      }
+                    }
+                    return changed ? next : prev;
+                  });
+                }
+              } else {
+                if (evt.data.source === "live-dictation") {
+                  const liveText = evt.data.markdown.trim();
+                  const isListening = prevVoiceEventStateRef.current === "listening";
+                  if (!isListening || evt.data.status === "streaming") {
+                    compactLastLiveTextRef.current = liveText;
+                    setCompactLiveText(liveText);
+                  }
+                  if (
+                    evt.data.status === "done" &&
+                    liveText &&
+                    !isListening
+                  ) {
+                    setCompactDictationLinger(liveText);
+                    if (compactLingerTimerRef.current !== null) {
+                      window.clearTimeout(compactLingerTimerRef.current);
+                    }
+                    compactLingerTimerRef.current = window.setTimeout(() => {
+                      compactLingerTimerRef.current = null;
+                      setCompactDictationLinger(null);
+                    }, 2500);
+                  }
+                }
+                setCards((prev) => {
+                  const idx = prev.findIndex((c) => c.id === evt.data.id);
+                  if (idx >= 0) {
+                    const next = [...prev];
+                    next[idx] = evt.data;
+                    return next;
+                  }
+                  if (
+                    evt.data.source === "context-switch" &&
+                    prev.length > 0 &&
+                    prev[0].source === "live-dictation" &&
+                    prev[0].status === "streaming" &&
+                    prev[0].metadata?.contextKey === evt.data.metadata?.contextKey
+                  ) {
+                    return [prev[0], evt.data, ...prev.slice(1)].slice(0, 40);
+                  }
+                  return [evt.data, ...prev].slice(0, 40);
+                });
+              }
+              break;
+            case "cardTokenDelta":
+              scheduleDeltaFlush(evt.data.cardId, evt.data.delta);
+              break;
+            case "cardDismissed":
+              pendingDeltasRef.current.delete(evt.data.cardId);
+              inspectCardOrderRef.current = inspectCardOrderRef.current.filter(
+                (id) => id !== evt.data.cardId
+              );
+              setInspectCards((prev) => {
+                if (!prev[evt.data.cardId]) return prev;
+                const next = { ...prev };
+                delete next[evt.data.cardId];
+                return next;
+              });
+              setValidInspectCardIds((prev) => {
+                if (!prev.has(evt.data.cardId)) return prev;
+                const next = new Set(prev);
+                next.delete(evt.data.cardId);
+                return next;
+              });
+              setInspectCache((prev) => {
+                let changed = false;
+                const next: Record<string, string> = {};
+                for (const [k, cid] of Object.entries(prev)) {
+                  if (cid === evt.data.cardId) {
+                    changed = true;
+                  } else {
+                    next[k] = cid;
+                  }
+                }
+                return changed ? next : prev;
+              });
+              setActiveInspect((prev) =>
+                prev && prev.cardId === evt.data.cardId ? null : prev
+              );
+              setCards((prev) => {
+                if (!prev.some((c) => c.id === evt.data.cardId)) return prev;
+                return prev.filter((c) => c.id !== evt.data.cardId);
+              });
+              break;
+            case "watcherStateChanged":
+              setPausedForPrivacy(
+                evt.data.pausedForPrivacy || focusedWindowRedactedRef.current
+              );
+              setSettings((prev) => {
+                if (!prev) return prev;
+                if (
+                  prev.watchingEnabled === evt.data.watching &&
+                  prev.clickThrough === evt.data.clickThrough
+                ) {
+                  return prev;
+                }
+                return {
+                  ...prev,
+                  watchingEnabled: evt.data.watching,
+                  clickThrough: evt.data.clickThrough,
+                };
+              });
+              break;
+            case "settingsUpdated":
+              setSettings(evt.data);
+              void refreshToolRoute();
+              break;
+            case "devFlagSaved":
+              notify(
+                evt.data.audioSeconds > 0
+                  ? `Flagged ${evt.data.audioSeconds.toFixed(0)}s (${evt.data.id})`
+                  : `Saved flag (${evt.data.id})`
+              );
+              break;
+            case "dashcamStatusChanged":
+              setDashcamStatus(evt.data);
+              void refreshToolRoute();
+              break;
+            case "dashcamClipSaved":
+              setLastSavedClip(evt.data);
+              notify(
+                `Saved Dashcam clip: ${evt.data.title} (${evt.data.snapshotCount} snaps · ${evt.data.transcriptCount} lines)`
+              );
+              break;
+            case "modeSwitched": {
+              setSettings(evt.data.settings);
+              const nextCall = evt.data.mode === "call";
+              callActiveRef.current = nextCall;
+              setCallActive(nextCall);
+              setShowSettings(false);
+              if (nextCall) {
+                const nextOverrides: ToolOverrides = {
+                  ...toolOverridesRef.current,
+                  transcriptDrawer: true,
+                };
+                setToolOverrides(nextOverrides);
+                void api.setToolOverrides(nextOverrides).catch(() => {});
+                setShowPreview(false);
+              } else {
+                const nextOverrides: ToolOverrides = {
+                  ...toolOverridesRef.current,
+                  dictate: evt.data.mode === "input",
+                  transcriptDrawer: false,
+                };
+                setToolOverrides(nextOverrides);
+                void api.setToolOverrides(nextOverrides).catch(() => {});
+              }
+              void refreshToolRoute();
+              const isMac = isMacPlatformRef.current;
+              const label =
+                evt.data.mode === "input"
+                  ? `Voice Type (${formatHotkey(evt.data.settings.hotkeys.modeInput, "Alt+1", isMac)})`
+                  : evt.data.mode === "ask"
+                    ? `Ask (${formatHotkey(evt.data.settings.hotkeys.modeAsk, "Alt+2", isMac)})`
+                    : `Transcript (${formatHotkey(evt.data.settings.hotkeys.modeCall, "Alt+3", isMac)})`;
+              notify(`Tool: ${label}`);
+              break;
+            }
+            case "shortcutHintsToggled":
+              setShowShortcutHints((v) => !v);
+              break;
+            default:
+              break;
+          }
+        });
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      } catch {
+        // Ignore outside Tauri runtime
+      }
+
+      try {
+        const boot = await api.getBootstrapState();
+        if (disposed) return;
+        setSettings(boot.settings);
+        setPermissions(boot.permissions);
+        setSecretStatus(boot.secretStatus);
+        const feedCards: HudCard[] = [];
+        const deepDiveCards: Record<string, HudCard> = {};
+        for (const c of boot.cards) {
+          if (c.source.startsWith("call-inspect:")) {
+            deepDiveCards[c.id] = c;
+          } else {
+            feedCards.push(c);
+          }
+        }
+        setCards((prev) => {
+          if (prev.length === 0) return feedCards.slice(0, 30);
+          const seen = new Set(prev.map((c) => c.id));
+          return [...prev, ...feedCards.filter((c) => !seen.has(c.id))].slice(
+            0,
+            30
+          );
+        });
+        setInspectCards((prev) => ({ ...deepDiveCards, ...prev }));
+        const bootDeepDiveEntries = Object.values(deepDiveCards);
+        if (bootDeepDiveEntries.length > 0) {
+          for (const c of bootDeepDiveEntries) {
+            if (!inspectCardOrderRef.current.includes(c.id)) {
+              inspectCardOrderRef.current.push(c.id);
+            }
+          }
+          const validBootIds = bootDeepDiveEntries
+            .filter((c) => c.status === "done" && c.markdown.trim().length > 0)
+            .map((c) => c.id);
+          if (validBootIds.length > 0) {
+            setValidInspectCardIds((prev) => {
+              const next = new Set(prev);
+              for (const id of validBootIds) {
+                next.add(id);
+              }
+              return next;
+            });
+          }
+        }
+        setLatestSnapshot(boot.latestSnapshot ?? null);
+        setPausedForPrivacy(
+          Boolean(
+            boot.focusedWindowRedacted ?? boot.latestSnapshot?.redacted ?? false
+          )
+        );
+        if (boot.focusedWindow) {
+          focusedWindowRedactedRef.current = Boolean(
+            boot.focusedWindowRedacted
+          );
+          setFocusedWindow(boot.focusedWindow);
+          setFocusedWindowRedacted(Boolean(boot.focusedWindowRedacted));
+          setFocusedWindowRedactionReason(
+            boot.focusedWindowRedactionReason ?? null
+          );
+        } else if (boot.latestSnapshot?.window) {
+          setFocusedWindow(boot.latestSnapshot.window);
+        }
+        const bootTranscripts = (boot.recentTranscripts ?? []).filter(
+          (seg) => seg.source !== "pushToTalk"
+        );
+        setTranscripts((prev) => {
+          if (prev.length === 0) return bootTranscripts.slice(-200);
+          const seen = new Set(bootTranscripts.map((s) => s.id));
+          return [...bootTranscripts, ...prev.filter((s) => !seen.has(s.id))].slice(
+            -200
+          );
+        });
+        const restoredCall = Boolean(boot.callActive);
+        callActiveRef.current = restoredCall;
+        setCallActive(restoredCall);
+        setCallMicActive(Boolean(boot.callMicActive));
+        setCallAutoAnswer(boot.callAutoAnswer ?? false);
+        setMcpEndpoint(boot.mcpEndpoint);
+        setMcpTokenPath(boot.mcpTokenPath);
+        setSystemAudioBackend(boot.systemAudioBackend);
+        if (boot.dashcamStatus) {
+          setDashcamStatus(boot.dashcamStatus);
+        }
+        if (boot.toolRoute) {
+          setToolRoute(boot.toolRoute);
+        }
+      } catch (err) {
+        console.error("Bootstrap failed:", err);
+      }
+
+      void refreshSessions();
+      void api
+        .getMcpClientsStatus()
+        .then((clients) => {
+          if (!disposed && Array.isArray(clients)) {
+            setMcpClients(clients);
+          }
+        })
+        .catch(() => {});
+    };
+
+    void init();
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+      if (deltaRafRef.current !== null) {
+        window.cancelAnimationFrame(deltaRafRef.current);
+        deltaRafRef.current = null;
+      }
+      pendingDeltasRef.current.clear();
+    };
+  }, [notify, refreshSessions, refreshToolRoute]);
+
+  const isStreaming = useMemo(
+    () =>
+      cards.some(
+        (c) =>
+          c.status === "streaming" &&
+          c.source !== "live-dictation" &&
+          !c.source.startsWith("screenshot:")
+      ),
+    [cards]
+  );
+
+  // Whether the selected primary LLM provider is missing an API key (independent of current target)
+  const primaryModelNeedsApiKey = useMemo(() => {
+    if (!settings) return false;
+    switch (settings.primaryModel.provider) {
+      case "openAi":
+        return !secretStatus.openai;
+      case "anthropic":
+        return !secretStatus.anthropic;
+      case "gemini":
+        return !secretStatus.gemini;
+      default:
+        return false;
+    }
+  }, [settings, secretStatus]);
+
+  const primaryNeedsApiKey = useMemo(() => {
+    if (!settings || !primaryModelNeedsApiKey) return false;
+    return (
+      callActive ||
+      settings.activeTarget.kind === "directVlm" ||
+      settings.activeTarget.kind === "focusedAppAiDraft"
+    );
+  }, [settings, primaryModelNeedsApiKey, callActive]);
+
+  const orcaSessions = useMemo(() => {
+    const agentSessions = sessions.filter((s) => Boolean(s.agentIdentity));
+    return agentSessions.length > 0
+      ? agentSessions
+      : sessions.filter((s) => s.kind === "orcaTerminal");
+  }, [sessions]);
+
+  const isBackgroundTerminalTarget =
+    settings?.activeTarget.kind === "orcaTerminal" ||
+    settings?.activeTarget.kind === "tmuxPane" ||
+    settings?.activeTarget.kind === "activeTerminal" ||
+    settings?.activeTarget.kind === "managedAntigravity";
+
+  const activeTargetBadge = useMemo(() => {
+    if (!settings) return "Ask HUD";
+    const t = settings.activeTarget;
+    switch (t.kind) {
+      case "directVlm":
+        return "Ask HUD";
+      case "focusedAppPaste":
+        return "Paste to App";
+      case "focusedAppAiDraft":
+        return "AI Draft to App";
+      case "orcaTerminal":
+        return t.orcaTerminalLabel || "Background Agent";
+      case "tmuxPane":
+        return `tmux: ${t.tmuxTarget || "unset"}`;
+      case "activeTerminal":
+        return t.terminalAppName || "Terminal";
+      case "managedAntigravity":
+        return "Antigravity SDK";
+    }
+  }, [settings]);
+
+  const codePresets = useMemo(
+    () => (settings?.presets ?? []).filter((p) => p.id !== "call-copilot"),
+    [settings?.presets]
+  );
+
+  const hotkeyLabels = useMemo(() => {
+    const hk = settings?.hotkeys;
+    return {
+      ptt: formatHotkey(hk?.pushToTalk, "Alt+Space", isMacPlatform),
+      screenshot: formatHotkey(hk?.pasteScreenshot, "Alt+S", isMacPlatform),
+      modeInput: formatHotkey(hk?.modeInput, "Alt+1", isMacPlatform),
+      modeAsk: formatHotkey(hk?.modeAsk, "Alt+2", isMacPlatform),
+      modeCall: formatHotkey(hk?.modeCall, "Alt+3", isMacPlatform),
+      shortcutHints: formatHotkey(
+        hk?.toggleShortcutHints,
+        "Alt+Slash",
+        isMacPlatform
+      ),
+      captureAsk: formatHotkey(
+        hk?.captureAndAsk,
+        "CommandOrControl+Shift+A",
+        isMacPlatform
+      ),
+      toggleHud: formatHotkey(
+        hk?.toggleHud,
+        "CommandOrControl+Shift+Space",
+        isMacPlatform
+      ),
+      clickThrough: formatHotkey(
+        hk?.toggleClickThrough,
+        "CommandOrControl+Alt+Shift+T",
+        isMacPlatform
+      ),
+      toggleStealth: formatHotkey(
+        hk?.toggleStealth,
+        "CommandOrControl+Alt+Shift+G",
+        isMacPlatform
+      ),
+    };
+  }, [settings?.hotkeys, isMacPlatform]);
+
+  const handleSaveSettings = useCallback(
+    async (
+      next: AppSettings,
+      opts?: { close?: boolean; silent?: boolean }
+    ) => {
+      try {
+        const saved = await api.updateSettings(next);
+        setSettings(saved);
+        if (opts?.close !== false) {
+          setShowSettings(false);
+        }
+        if (!opts?.silent) {
+          notify("Settings saved");
+        }
+      } catch (err) {
+        notify(`Failed to save settings: ${String(err)}`, 6000);
+        throw err;
+      }
+    },
+    [notify]
+  );
+
+  const handleSaveSecret = useCallback(async (provider: string, key: string) => {
+    const updated = await api.setSecretKey(provider, key);
+    setSecretStatus(updated);
+  }, []);
+
+  const handleToggleVoice = useCallback(async () => {
+    if (voiceBusyRef.current) return;
+    const state = voiceStateRef.current;
+    if (state === "transcribing") return;
+    voiceBusyRef.current = true;
+    try {
+      if (state === "listening") {
+        await api.stopVoiceAndSubmit();
+      } else {
+        await api.startVoiceRecording();
+      }
+    } catch (err) {
+      setVoiceState("error");
+      notify(String(err));
+    } finally {
+      voiceBusyRef.current = false;
+    }
+  }, [notify]);
+
+  const handleToggleStealth = useCallback(async () => {
+    try {
+      const enabled = await api.toggleStealth();
+      setSettings((prev) =>
+        prev ? { ...prev, excludeFromCapture: enabled } : prev
+      );
+      if (enabled) {
+        try {
+          const check = await api.verifyStealth();
+          const showKey = formatHotkey(
+            settingsRef.current?.hotkeys.toggleHud,
+            "CommandOrControl+Shift+Space",
+            isMacPlatform
+          );
+          if (check.verified) {
+            notify(
+              `Stealth ON (verified hidden: WindowServer${
+                check.screenCaptureKitChecked ? " + ScreenCaptureKit" : ""
+              }, Dock & Tray) · ${showKey} to show/hide`
+            );
+          } else {
+            notify(check.summary);
+          }
+        } catch {
+          const showKey = formatHotkey(
+            settingsRef.current?.hotkeys.toggleHud,
+            "CommandOrControl+Shift+Space",
+            isMacPlatform
+          );
+          notify(`Stealth ON — hidden from screen share (${showKey} to show/hide)`);
+        }
+      } else {
+        notify("Stealth OFF — HUD, Dock & menu bar icon visible");
+      }
+    } catch (err) {
+      notify(String(err));
+    }
+  }, [isMacPlatform, notify]);
+
+  const handleToggleCallMic = useCallback(async () => {
+    try {
+      const next = await api.toggleCallMic();
+      setCallMicActive(next);
+    } catch (err) {
+      notify(String(err));
+    }
+  }, [notify]);
+
+  const handleToggleCallAutoAnswer = useCallback(async () => {
+    try {
+      const next = await api.setCallAutoAnswer(!callAutoAnswer);
+      setCallAutoAnswer(next);
+    } catch (err) {
+      notify(String(err));
+    }
+  }, [callAutoAnswer, notify]);
+
+  const handleTimedRecordingSaved = useCallback(
+    (summary: SavedTranscriptSummary | null) => {
+      if (summary) {
+        setLastSavedRecording(summary);
+      }
+      const nextOverrides: ToolOverrides = {
+        ...toolOverridesRef.current,
+        transcriptDrawer: false,
+      };
+      setToolOverrides(nextOverrides);
+      void api
+        .setToolOverrides(nextOverrides)
+        .then((route) => {
+          if (route) setToolRoute(route);
+        })
+        .catch(() => {});
+      void api.setCallMode(false).catch(() => {});
+    },
+    []
+  );
+
+  const handleClearTranscripts = useCallback(async () => {
+    try {
+      inspectReqIdRef.current += 1;
+      await api.clearTranscripts();
+      setTranscripts([]);
+      setFlaggedExcerpts([]);
+      setCallInterim({ system: "", systemAt: 0, user: "", userAt: 0 });
+      setActiveInspect(null);
+      setInspectCache({});
+    } catch (err) {
+      notify(`Failed to clear transcripts: ${String(err)}`);
+    }
+  }, [notify]);
+
+  const handleToggleFlagSegment = useCallback((seg: TranscriptSegment) => {
+    const clean = seg.text.trim();
+    if (!clean) return;
+    const lineFlagId = `line:${seg.id}`;
+    setFlaggedExcerpts((prev) => {
+      if (prev.some((item) => item.id === lineFlagId)) {
+        return prev.filter((item) => item.id !== lineFlagId);
+      }
+      return [
+        ...prev,
+        {
+          id: lineFlagId,
+          segmentId: seg.id,
+          text: clean,
+          speaker: seg.speaker === "user" ? "user" : "system",
+          speakerId: seg.speakerId ?? null,
+          speakerLabel: seg.speakerLabel ?? null,
+          speakerColor: seg.speakerColor ?? null,
+          timestamp: seg.timestamp,
+          isPhrase: false,
+        },
+      ];
+    });
+  }, []);
+
+  const handleFlagPhrase = useCallback(
+    (args: {
+      segmentId: string;
+      text: string;
+      speaker: "user" | "system";
+      speakerId?: string | null;
+      speakerLabel?: string | null;
+      speakerColor?: number | null;
+      timestamp?: string;
+    }) => {
+      const clean = args.text.trim();
+      if (!clean) return;
+      const normalized = clean.toLowerCase();
+      setFlaggedExcerpts((prev) => {
+        if (
+          prev.some(
+            (item) =>
+              item.isPhrase &&
+              item.segmentId === args.segmentId &&
+              item.text.toLowerCase() === normalized
+          )
+        ) {
+          return prev.filter(
+            (item) =>
+              !(
+                item.isPhrase &&
+                item.segmentId === args.segmentId &&
+                item.text.toLowerCase() === normalized
+              )
+          );
+        }
+        return [
+          ...prev,
+          {
+            id: `phrase:${args.segmentId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+            segmentId: args.segmentId,
+            text: clean,
+            speaker: args.speaker,
+            speakerId: args.speakerId ?? null,
+            speakerLabel: args.speakerLabel ?? null,
+            speakerColor: args.speakerColor ?? null,
+            timestamp: args.timestamp,
+            isPhrase: true,
+          },
+        ];
+      });
+    },
+    []
+  );
+
+  const handleRemoveFlag = useCallback((id: string) => {
+    setFlaggedExcerpts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleClearFlags = useCallback(() => {
+    setFlaggedExcerpts([]);
+  }, []);
+
+  const formatFlaggedContext = useCallback(() => {
+    return flaggedExcerptsRef.current.map(
+      (item) =>
+        `${
+          item.speakerLabel?.trim() ||
+          (item.speaker === "system" ? "Them" : "You")
+        }: ${item.text}`
+    );
+  }, []);
+
+  const handleAskCallCopilot = useCallback(
+    (mode: RecordAssistMode) => {
+      const flagged = formatFlaggedContext();
+      void api.askCallCopilot(mode, flagged).catch((err) => {
+        notify(`Ask failed: ${String(err)}`);
+      });
+    },
+    [formatFlaggedContext, notify]
+  );
+
+  const handlePasteContext = useCallback(
+    (args?: {
+      contextOverride?: ContextOverride | null;
+      includeTranscript?: boolean;
+      rawScreenshotOnly?: boolean;
+    }) => {
+      void api.pasteContextToApp(args).catch((err) => {
+        notify(`Attach context failed: ${String(err)}`);
+      });
+    },
+    [notify]
+  );
+
+  const mcpSuggestion = useMemo(
+    () =>
+      getMcpAwarenessSuggestion(focusedWindow, mcpClients, dismissedMcpIds),
+    [focusedWindow, mcpClients, dismissedMcpIds]
+  );
+
+  const handleOpenAgentsSettings = useCallback(() => {
+    setSettingsInitialTab("agents");
+    setShowSettings(true);
+  }, []);
+
+  const handleInstallMcpClient = useCallback(
+    async (clientId: string) => {
+      if (wiringMcpClientId) return;
+      setWiringMcpClientId(clientId);
+      try {
+        const res = await api.installMcpClient(clientId, true);
+        setMcpClients((prev) =>
+          prev.some((c) => c.id === res.client.id)
+            ? prev.map((c) => (c.id === res.client.id ? res.client : c))
+            : [...prev, res.client]
+        );
+        notify(res.message);
+      } catch (err) {
+        notify(`MCP setup failed: ${String(err)}`);
+      } finally {
+        setWiringMcpClientId(null);
+      }
+    },
+    [notify, wiringMcpClientId]
+  );
+
+  const handleDismissMcpBanner = useCallback((clientId: string) => {
+    setDismissedMcpIds((prev) => {
+      const next = new Set(prev);
+      next.add(clientId);
+      try {
+        window.localStorage.setItem(
+          "computerHud.dismissedMcpBannerIds",
+          JSON.stringify(Array.from(next))
+        );
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const handleQuickPrompt = useCallback(
+    (prompt?: string) => {
+      const flagged =
+        flaggedExcerptsRef.current.length > 0 || callActiveRef.current
+          ? formatFlaggedContext()
+          : undefined;
+      void api.captureAndAsk(prompt, flagged).catch((err) => {
+        notify(`Ask failed: ${String(err)}`);
+      });
+    },
+    [formatFlaggedContext, notify]
+  );
+
+  const handleSubmitPrompt = useCallback(
+    async (text?: string, contextOverride?: ContextOverride | null) => {
+      try {
+        const flagged =
+          flaggedExcerptsRef.current.length > 0 || callActiveRef.current
+            ? formatFlaggedContext()
+            : undefined;
+        if (contextOverride) {
+          await api.captureAndAsk(text, flagged, contextOverride);
+        } else {
+          await api.captureAndAsk(text, flagged);
+        }
+      } catch (err) {
+        notify(`Ask failed: ${String(err)}`);
+        throw err;
+      }
+    },
+    [formatFlaggedContext, notify]
+  );
+
+  const handleCopyAgentBrief = useCallback(
+    async (text?: string, contextOverride?: ContextOverride | null) => {
+      try {
+        const flagged =
+          flaggedExcerptsRef.current.length > 0 || callActiveRef.current
+            ? formatFlaggedContext()
+            : undefined;
+        const summary = await api.copyAgentBrief({
+          prompt: text,
+          flaggedExcerpts: flagged,
+          contextOverride: contextOverride ?? null,
+        });
+        const parts: string[] = [];
+        if (summary?.decision?.windowLabel) {
+          parts.push(summary.decision.windowLabel);
+        }
+        if (summary?.screenshotPath) {
+          parts.push("Snap");
+        }
+        if (summary?.decision?.transcript === "flagged") {
+          parts.push("Flagged");
+        } else if (
+          summary?.decision?.transcript === "recent" ||
+          summary?.decision?.transcript === "full"
+        ) {
+          parts.push("Transcript");
+        }
+        notify(
+          parts.length > 0
+            ? `Copied agent brief (${parts.join(" · ")})`
+            : "Copied agent brief to clipboard"
+        );
+      } catch (err) {
+        notify(`Copy brief failed: ${String(err)}`);
+      }
+    },
+    [formatFlaggedContext, notify]
+  );
+
+  const handleCancelStream = useCallback(() => {
+    void api.cancelActiveStream().catch((err) => {
+      notify(`Failed to stop stream: ${String(err)}`);
+    });
+  }, [notify]);
+
+  const handleDismissCard = useCallback(
+    (id: string) => {
+      void api.dismissCard(id).catch((err) => {
+        notify(`Failed to remove entry: ${String(err)}`);
+      });
+    },
+    [notify]
+  );
+
+  const handleFixTranscript = useCallback(
+    async (args: {
+      cardId: string;
+      clipId?: string | null;
+      rawText: string;
+      correctedText: string;
+    }) => {
+      try {
+        await api.submitVoiceCorrection(args);
+        notify("Correction saved to your voice profile");
+      } catch (err) {
+        notify(`Failed to save fix: ${String(err)}`);
+      }
+    },
+    [notify]
+  );
+
+  const compactFlagInFlightRef = useRef(false);
+
+  const handleFlagDictationDrop = useCallback(
+    async (args: { cardId: string; expectedNote?: string | null }) => {
+      if (compactFlagInFlightRef.current) return;
+      compactFlagInFlightRef.current = true;
+      try {
+        const res = await api.flagDictationDrop(args);
+        triggerCompactFlagSaved();
+        const audioLabel =
+          res.audioSeconds > 0 ? ` (${res.audioSeconds.toFixed(1)}s audio + log)` : " (log)";
+        notify(
+          voiceStateRef.current === "listening"
+            ? `Saved clip${audioLabel} — started fresh episode`
+            : `Saved dictation clip${audioLabel}`
+        );
+      } catch (err) {
+        notify(`Failed to save clip: ${String(err)}`);
+      } finally {
+        compactFlagInFlightRef.current = false;
+      }
+    },
+    [notify]
+  );
+
+  const handleOpenDictationReprosFolder = useCallback(() => {
+    void api.openDictationReprosFolder().catch((err) => {
+      notify(`Failed to open repros folder: ${String(err)}`);
+    });
+  }, [notify]);
+
+  const handleClearCards = useCallback(() => {
+    void api.clearCards("all").catch((err) => {
+      notify(`Failed to clear log: ${String(err)}`);
+    });
+  }, [notify]);
+
+  const handleCopyText = useCallback(
+    (txt: string) => {
+      void api.copyToClipboard(txt).catch((err) => {
+        notify(`Copy failed: ${String(err)}`);
+      });
+    },
+    [notify]
+  );
+
+  const handleRequestPermission = useCallback(
+    async (kind: string) => {
+      try {
+        const updated = await api.requestPermission(kind);
+        setPermissions(updated);
+      } catch (err) {
+        notify(`Permission check failed: ${String(err)}`);
+      }
+    },
+    [notify]
+  );
+
+  const handleRestartApp = useCallback(() => {
+    void api.restartApp().catch((err) => {
+      notify(`Restart failed: ${String(err)}`);
+    });
+  }, [notify]);
+
+  const handleSelectPreset = useCallback(
+    async (presetId: string) => {
+      const current = settingsRef.current;
+      if (!current) return;
+      try {
+        const saved = await api.updateSettings({
+          ...current,
+          activePresetId: presetId,
+        });
+        setSettings(saved);
+      } catch (err) {
+        notify(`Failed to update style: ${String(err)}`);
+      }
+    },
+    [notify]
+  );
+
+  const handlePrivacyChange = useCallback((redacted: boolean) => {
+    setPausedForPrivacy((prev) => (prev === redacted ? prev : redacted));
+  }, []);
+
+  const handleTogglePreview = useCallback(() => {
+    setShowPreview((v) => !v);
+  }, []);
+
+  const handleRefreshOcr = useCallback(() => {
+    void handleCapturePreview(true);
+  }, [handleCapturePreview]);
+
+  const cachedLensesBySegment = useMemo(() => {
+    const map = new Map<string, Set<CallInspectLens>>();
+    for (const [key, cid] of Object.entries(inspectCache)) {
+      if (!validInspectCardIds.has(cid)) continue;
+      const splitIdx = key.lastIndexOf(":");
+      if (splitIdx > 0) {
+        const segId = key.slice(0, splitIdx);
+        const lens = key.slice(splitIdx + 1) as CallInspectLens;
+        const existing = map.get(segId);
+        if (existing) {
+          existing.add(lens);
+        } else {
+          map.set(segId, new Set([lens]));
+        }
+      }
+    }
+    return map;
+  }, [inspectCache, validInspectCardIds]);
+
+  const exploredSegmentIds = useMemo(() => {
+    return new Set<string>(cachedLensesBySegment.keys());
+  }, [cachedLensesBySegment]);
+
+  const activeInspectCachedLenses = useMemo(() => {
+    const lenses = new Set<CallInspectLens>();
+    if (!activeInspect) return lenses;
+    const prefix = `${activeInspect.segmentId}:`;
+    for (const [key, cid] of Object.entries(inspectCache)) {
+      if (key.startsWith(prefix) && validInspectCardIds.has(cid)) {
+        const lens = key.slice(prefix.length) as CallInspectLens;
+        lenses.add(lens);
+      }
+    }
+    return lenses;
+  }, [activeInspect, inspectCache, validInspectCardIds]);
+
+  const runTranscriptInspect = useCallback(
+    async (
+      target: {
+        segmentId: string;
+        excerpt: string;
+        speaker: "user" | "system";
+        speakerId?: string | null;
+        speakerLabel?: string | null;
+        speakerColor?: number | null;
+        timestamp?: string;
+        isPhrase?: boolean;
+      },
+      lens: CallInspectLens,
+      opts?: { force?: boolean; customQuestion?: string | null }
+    ) => {
+      const isInterim = target.segmentId.startsWith("interim-");
+      const cacheKey = `${target.segmentId}:${lens}`;
+      if (!opts?.force && lens !== "custom" && !isInterim) {
+        const cachedCardId = inspectCacheRef.current[cacheKey];
+        const cachedCard = cachedCardId
+          ? inspectCardsRef.current[cachedCardId]
+          : undefined;
+        if (
+          cachedCard &&
+          cachedCard.status === "done" &&
+          cachedCard.markdown.trim().length > 0
+        ) {
+          inspectReqIdRef.current += 1;
+          setActiveInspect({
+            ...target,
+            lens,
+            cardId: cachedCardId,
+            customQuestion: null,
+            error: null,
+          });
+          return;
+        }
+      }
+
+      const reqId = ++inspectReqIdRef.current;
+      setActiveInspect({
+        ...target,
+        lens,
+        cardId: null,
+        customQuestion: opts?.customQuestion ?? null,
+        error: null,
+      });
+
+      try {
+        const cardId = await api.inspectCallTranscript({
+          segmentId: target.segmentId,
+          excerpt: target.excerpt,
+          speaker: target.speakerLabel?.trim() || target.speaker,
+          lens,
+          customQuestion: opts?.customQuestion ?? null,
+        });
+        if (reqId !== inspectReqIdRef.current) {
+          return;
+        }
+        if (lens !== "custom" && !isInterim) {
+          setInspectCache((prev) => ({ ...prev, [cacheKey]: cardId }));
+        }
+        setActiveInspect((prev) => {
+          if (
+            !prev ||
+            prev.segmentId !== target.segmentId ||
+            prev.lens !== lens
+          ) {
+            return prev;
+          }
+          return { ...prev, cardId, error: null };
+        });
+      } catch (err) {
+        if (reqId !== inspectReqIdRef.current) {
+          return;
+        }
+        const msg = String(err);
+        setActiveInspect((prev) => {
+          if (
+            !prev ||
+            prev.segmentId !== target.segmentId ||
+            prev.lens !== lens
+          ) {
+            return prev;
+          }
+          return { ...prev, cardId: null, error: msg };
+        });
+        notify(`Deep dive failed: ${msg}`);
+      }
+    },
+    [notify]
+  );
+
+  const handleDismissPermissions = useCallback(() => {
+    setPermissionsDismissed(true);
+  }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    setShowSettings(false);
+  }, []);
+
+  const handleSelectInspectLens = useCallback(
+    (lens: CallInspectLens) => {
+      const current = activeInspectRef.current;
+      if (!current) return;
+      void runTranscriptInspect(current, lens);
+    },
+    [runTranscriptInspect]
+  );
+
+  const handleRegenerateInspect = useCallback(() => {
+    const current = activeInspectRef.current;
+    if (!current) return;
+    void runTranscriptInspect(current, current.lens, {
+      force: true,
+      customQuestion: current.customQuestion ?? null,
+    });
+  }, [runTranscriptInspect]);
+
+  const handleAskCustomInspect = useCallback(
+    (question: string) => {
+      const current = activeInspectRef.current;
+      if (!current) return;
+      void runTranscriptInspect(current, "custom", {
+        force: true,
+        customQuestion: question,
+      });
+    },
+    [runTranscriptInspect]
+  );
+
+  const handleCancelInspectStream = useCallback(() => {
+    void api.cancelCallInspect().catch(() => {});
+  }, []);
+
+  const handleInspectSegment = useCallback(
+    (
+      seg: TranscriptSegment,
+      opts?: {
+        lens?: CallInspectLens;
+        customQuestion?: string | null;
+        force?: boolean;
+      }
+    ) => {
+      const customQuestion = opts?.customQuestion?.trim() || null;
+      const lens: CallInspectLens = customQuestion
+        ? "custom"
+        : (opts?.lens ?? "explain");
+      const force = opts?.force ?? Boolean(customQuestion);
+      void runTranscriptInspect(
+        {
+          segmentId: seg.id,
+          excerpt: seg.text,
+          speaker: seg.speaker,
+          speakerId: seg.speakerId ?? null,
+          speakerLabel: seg.speakerLabel ?? null,
+          speakerColor: seg.speakerColor ?? null,
+          timestamp: seg.timestamp,
+          isPhrase: false,
+        },
+        lens,
+        { force, customQuestion }
+      );
+    },
+    [runTranscriptInspect]
+  );
+
+  const handleInspectPhrase = useCallback(
+    (args: {
+      segmentId: string;
+      excerpt: string;
+      speaker: "user" | "system";
+      speakerId?: string | null;
+      speakerLabel?: string | null;
+      speakerColor?: number | null;
+      timestamp?: string;
+      isPhrase?: boolean;
+      force?: boolean;
+      lens?: CallInspectLens;
+      customQuestion?: string | null;
+    }) => {
+      const isPhrase = args.isPhrase ?? true;
+      const customQuestion = args.customQuestion?.trim() || null;
+      const lens: CallInspectLens = customQuestion
+        ? "custom"
+        : (args.lens ?? "explain");
+      const force = args.force ?? (isPhrase || Boolean(customQuestion));
+      void runTranscriptInspect(
+        {
+          segmentId: args.segmentId,
+          excerpt: args.excerpt,
+          speaker: args.speaker,
+          speakerId: args.speakerId ?? null,
+          speakerLabel: args.speakerLabel ?? null,
+          speakerColor: args.speakerColor ?? null,
+          timestamp: args.timestamp,
+          isPhrase,
+        },
+        lens,
+        { force, customQuestion }
+      );
+    },
+    [runTranscriptInspect]
+  );
+
+  const handleToggleCompact = async () => {
+    const next = !compact;
+    setCompact(next);
+    if (next) {
+      setShowSettings(false);
+      return;
+    }
+    await api.setCompactMode(false);
+  };
+
+  const handleSelectTarget = useCallback(
+    async (kind: AgentTargetKind, session?: DiscoveredSession) => {
+      if (!settings) return;
+      const reqId = ++modeReqIdRef.current;
+      const prevSettings = settings;
+      const nextTarget = {
+        ...settings.activeTarget,
+        kind,
+        orcaTerminalHandle:
+          kind === "orcaTerminal"
+            ? session?.id || settings.activeTarget.orcaTerminalHandle
+            : settings.activeTarget.orcaTerminalHandle,
+        orcaTerminalLabel:
+          kind === "orcaTerminal"
+            ? session?.label || settings.activeTarget.orcaTerminalLabel
+            : settings.activeTarget.orcaTerminalLabel,
+        tmuxTarget:
+          kind === "tmuxPane"
+            ? session?.id || settings.activeTarget.tmuxTarget
+            : settings.activeTarget.tmuxTarget,
+        terminalAppName:
+          kind === "activeTerminal"
+            ? session?.id || settings.activeTarget.terminalAppName
+            : settings.activeTarget.terminalAppName,
+      };
+
+      const nextSettings: AppSettings = {
+        ...settings,
+        activeTarget: nextTarget,
+      };
+      setSettings(nextSettings);
+      const targetLabel =
+        session?.label ||
+        (kind === "directVlm"
+          ? `Ask (${settings.primaryModel.model})`
+          : kind === "focusedAppPaste"
+            ? "Voice Type & Screenshot"
+            : kind === "focusedAppAiDraft"
+              ? "AI Draft to App"
+              : kind);
+      try {
+        const saved = await api.updateSettings(nextSettings);
+        if (reqId !== modeReqIdRef.current) return;
+        setSettings(saved);
+        notify(`Mode: ${targetLabel}`);
+      } catch (err) {
+        if (reqId !== modeReqIdRef.current) return;
+        console.error("[handleSelectTarget] updateSettings failed:", err);
+        setSettings(prevSettings);
+        api
+          .getBootstrapState()
+          .then((boot) => {
+            if (reqId !== modeReqIdRef.current) return;
+            setSettings(boot.settings);
+            callActiveRef.current = Boolean(boot.callActive);
+            setCallActive(Boolean(boot.callActive));
+          })
+          .catch(() => {});
+        notify(`Failed to save mode: ${String(err)}`, 7000);
+      }
+    },
+    [settings, notify]
+  );
+
+  const handleCardAction = useCallback(
+    async (card: HudCard, action: HudCardAction) => {
+      if (action.kind === "copy") {
+        // Clipboard write already ran in HudCardItem; notify backend/MCP listeners silently.
+        void api.triggerCardAction(card.id, action.id).catch(() => {});
+        return;
+      }
+      if (action.kind === "replyByVoice") {
+        void api.triggerCardAction(card.id, action.id).catch(() => {});
+        await handleToggleVoice();
+        return;
+      }
+      try {
+        const msg = await api.triggerCardAction(card.id, action.id);
+        if (msg && msg !== "Handled in UI") {
+          notify(msg);
+        }
+      } catch (err) {
+        notify(String(err));
+      }
+    },
+    [handleToggleVoice, notify]
+  );
+
+  const handleCopyAllLogs = async () => {
+    if (visibleCards.length === 0) return;
+    const formatted = [...visibleCards]
+      .reverse()
+      .map((c) => {
+        const ts = formatShortTime(c.createdAt);
+        const meta = c.metadata;
+        if (callActive) {
+          const question = c.subtitle?.trim();
+          const qLine =
+            question && question !== "Using visible screen context"
+              ? `Q: ${question}\n`
+              : "";
+          return `[${ts}] ${c.title}\n${qLine}${c.markdown.trim()}`;
+        }
+        if (c.source === "context-switch") {
+          const detail = meta?.clickedElement
+            ? ` (Clicked "${meta.clickedElement}")`
+            : c.subtitle
+              ? ` (${c.subtitle})`
+              : "";
+          return `[${ts}] ${c.markdown.trim()}${detail}`;
+        }
+        const subCtx = meta?.contextLabel || meta?.windowTitle;
+        const appPart = meta?.appName
+          ? subCtx && subCtx !== meta.appName
+            ? `${meta.appName} · ${subCtx}`
+            : meta.appName
+          : null;
+        const toPart =
+          meta?.talkingTo &&
+          meta.talkingTo !== meta.appName &&
+          meta.talkingTo !== `${meta.appName} — ${meta.windowTitle}` &&
+          meta.talkingTo !== `${meta.appName} · ${meta.contextLabel}`
+            ? `→ ${meta.talkingTo}`
+            : null;
+        const contextStr = [appPart, toPart].filter(Boolean).join(" ");
+        return `[${ts}] ${c.title}${contextStr ? ` · ${contextStr}` : ""}\n${c.markdown.trim()}`;
+      })
+      .join("\n\n---\n\n");
+    try {
+      await api.copyToClipboard(formatted);
+      triggerCopiedAll();
+      notify(
+        `Copied ${visibleCards.length} log ${visibleCards.length === 1 ? "entry" : "entries"}`
+      );
+    } catch (err) {
+      notify(`Copy failed: ${String(err)}`);
+    }
+  };
+
+  const livePreviewActive = Boolean(
+    showPreview && !compact && !showSettings && permissions?.screenRecording
+  );
+
+  const dictateArmed = useMemo(() => {
+    if (
+      toolOverrides.dictate !== undefined &&
+      toolOverrides.dictate !== null
+    ) {
+      return toolOverrides.dictate;
+    }
+    if (toolRoute) {
+      return toolRoute.dictateReady;
+    }
+    return !callActive && settings?.activeTarget.kind === "focusedAppPaste";
+  }, [toolOverrides.dictate, toolRoute, callActive, settings?.activeTarget.kind]);
+
+  const transcriptOpen = useMemo(() => {
+    if (
+      toolOverrides.transcriptDrawer !== undefined &&
+      toolOverrides.transcriptDrawer !== null
+    ) {
+      return toolOverrides.transcriptDrawer;
+    }
+    if (callActive) {
+      return true;
+    }
+    if (toolRoute) {
+      return toolRoute.transcriptRecommended;
+    }
+    return false;
+  }, [toolOverrides.transcriptDrawer, toolRoute, callActive]);
+
+  const shortcutBadgesVisible = showShortcutHints || altHeld;
+
+  const handleToggleDashcamPause = useCallback(async () => {
+    const currentlyPaused = Boolean(
+      dashcamStatus?.paused ?? settingsRef.current?.dashcam?.paused ?? false
+    );
+    try {
+      const nextStatus = await api.setDashcamPaused(!currentlyPaused);
+      if (nextStatus) {
+        setDashcamStatus(nextStatus);
+      }
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              dashcam: {
+                enabled: prev.dashcam?.enabled ?? true,
+                autoSystemAudio: prev.dashcam?.autoSystemAudio ?? true,
+                retentionHours: prev.dashcam?.retentionHours ?? 4,
+                maxDiskMb: prev.dashcam?.maxDiskMb ?? 500,
+                ignoredAudioApps: prev.dashcam?.ignoredAudioApps ?? [],
+                clipsDir: prev.dashcam?.clipsDir ?? null,
+                saveRawAudioInClips: prev.dashcam?.saveRawAudioInClips ?? false,
+                paused: !currentlyPaused,
+              },
+            }
+          : prev
+      );
+      notify(
+        !currentlyPaused
+          ? "Dashcam paused — screen & audio memory halted"
+          : "Dashcam resumed — rolling memory live"
+      );
+    } catch (err) {
+      notify(`Failed to toggle Dashcam: ${String(err)}`);
+    }
+  }, [dashcamStatus?.paused, notify]);
+
+  const handleToggleDictateVoice = useCallback(async () => {
+    setShowSettings(false);
+    if (voiceStateRef.current === "listening") {
+      await handleToggleVoice();
+      return;
+    }
+    if (toolOverridesRef.current.dictate === false) {
+      const nextOverrides: ToolOverrides = {
+        ...toolOverridesRef.current,
+        dictate: null,
+      };
+      setToolOverrides(nextOverrides);
+      try {
+        const route = await api.setToolOverrides(nextOverrides);
+        if (route) setToolRoute(route);
+      } catch {
+        // best-effort; backend start_voice_recording also clears dictate pause
+      }
+    }
+    await handleToggleVoice();
+  }, [handleToggleVoice]);
+
+  const handleToggleFocusedAppVoiceAction = useCallback(async () => {
+    const appName = focusedWindow?.appName?.trim();
+    if (!appName) return;
+    const nextAction: "type" | "ask" = dictateArmed ? "ask" : "type";
+    const clearedOverrides: ToolOverrides = {
+      ...toolOverridesRef.current,
+      dictate: null,
+    };
+    setToolOverrides(clearedOverrides);
+    try {
+      const route = await api.setVoiceAppAction(appName, nextAction);
+      if (route) {
+        setToolRoute(route);
+      }
+      notify(
+        nextAction === "type"
+          ? `${appName} → Voice will type into app`
+          : `${appName} → Voice will ask HUD with live page context`
+      );
+    } catch (err) {
+      notify(String(err));
+    }
+  }, [dictateArmed, focusedWindow?.appName, notify]);
+
+  const handleToggleDictateTool = useCallback(() => {
+    const next = !dictateArmed;
+    setShowSettings(false);
+    const nextOverrides: ToolOverrides = {
+      ...toolOverridesRef.current,
+      dictate: next,
+    };
+    setToolOverrides(nextOverrides);
+    void api
+      .setToolOverrides(nextOverrides)
+      .then((route) => {
+        if (route) setToolRoute(route);
+      })
+      .catch(() => {});
+    const current = settingsRef.current;
+    if (current) {
+      const desiredTarget: AgentTargetKind = next
+        ? "focusedAppPaste"
+        : current.activeTarget.kind === "focusedAppPaste"
+          ? "directVlm"
+          : current.activeTarget.kind;
+      if (desiredTarget !== current.activeTarget.kind) {
+        const updated: AppSettings = {
+          ...current,
+          activeTarget: { ...current.activeTarget, kind: desiredTarget },
+        };
+        setSettings(updated);
+        void api.updateSettings(updated).catch(() => {});
+      }
+    }
+  }, [dictateArmed]);
+
+  const handleToggleTranscriptTool = useCallback(() => {
+    const next = !transcriptOpen;
+    setShowSettings(false);
+    const nextOverrides: ToolOverrides = {
+      ...toolOverridesRef.current,
+      transcriptDrawer: next,
+    };
+    setToolOverrides(nextOverrides);
+    void api
+      .setToolOverrides(nextOverrides)
+      .then((route) => {
+        if (route) setToolRoute(route);
+      })
+      .catch(() => {});
+    if (next) {
+      setShowPreview(false);
+      if (!callActiveRef.current) {
+        void api
+          .setCallMode(true)
+          .then((active) => {
+            callActiveRef.current = Boolean(active);
+            setCallActive(Boolean(active));
+          })
+          .catch(() => {});
+      }
+    } else {
+      handleCloseInspect();
+      if (callActiveRef.current) {
+        void api
+          .setCallMode(false)
+          .then((active) => {
+            callActiveRef.current = Boolean(active);
+            setCallActive(Boolean(active));
+          })
+          .catch(() => {});
+      }
+    }
+  }, [handleCloseInspect, transcriptOpen]);
+
+  const handleSaveRetroactiveClip = useCallback(
+    async (lastMinutes: number) => {
+      try {
+        const flagged = formatFlaggedContext();
+        const clip = await api.saveDashcamClip({
+          lastMinutes,
+          title: focusedWindow?.appName
+            ? `${focusedWindow.appName} (last ${lastMinutes}m)`
+            : `Dashcam Clip (last ${lastMinutes}m)`,
+          flaggedExcerpts: flagged.length > 0 ? flagged : null,
+        });
+        if (clip) {
+          setLastSavedClip(clip);
+          notify(
+            `Saved last ${lastMinutes}m (${clip.snapshotCount} snaps · ${clip.transcriptCount} lines)`
+          );
+        }
+      } catch (err) {
+        notify(`Save clip failed: ${String(err)}`);
+      }
+    },
+    [focusedWindow?.appName, formatFlaggedContext, notify]
+  );
+
+  const handleStartDashcamSession = useCallback(async () => {
+    try {
+      const title = focusedWindow?.appName
+        ? [focusedWindow.appName, focusedWindow.windowTitle]
+            .filter(Boolean)
+            .join(" — ")
+        : "Pinned Session";
+      const status = await api.startDashcamSession(title);
+      if (status) {
+        setDashcamStatus(status);
+      }
+      notify("Started pinned Dashcam session");
+    } catch (err) {
+      notify(`Failed to start session: ${String(err)}`);
+    }
+  }, [focusedWindow?.appName, focusedWindow?.windowTitle, notify]);
+
+  const handleStopDashcamSession = useCallback(async () => {
+    try {
+      const flagged = formatFlaggedContext();
+      const clip = await api.stopDashcamSession(
+        flagged.length > 0 ? flagged : null
+      );
+      if (clip) {
+        setLastSavedClip(clip);
+        notify(
+          `Saved session "${clip.title}" (${clip.snapshotCount} snaps · ${clip.transcriptCount} lines)`
+        );
+      } else {
+        notify("Stopped Dashcam session");
+      }
+      const status = await api.getDashcamStatus().catch(() => null);
+      if (status) {
+        setDashcamStatus(status);
+      }
+    } catch (err) {
+      notify(`Failed to stop session: ${String(err)}`);
+    }
+  }, [formatFlaggedContext, notify]);
+
+  const errorToastActive = isErrorMessage(toast);
+  const bannerMessage = errorToastActive ? toast : voiceMessage || toast;
+
+  const focusedAppName = focusedWindow?.appName?.trim() || "";
+  const focusedWindowTitle = focusedWindow?.windowTitle?.trim() || "";
+  const focusedContextLabel = focusedWindow?.contextLabel?.trim() || "";
+  const focusedContextKey = focusedWindow?.contextKey?.trim() || "";
+  const focusedContextPalette = getContextPalette(
+    focusedContextKey || focusedContextLabel || focusedAppName
+  );
+  const focusedSubContext =
+    focusedContextLabel && focusedContextLabel !== focusedAppName
+      ? focusedContextLabel
+      : focusedWindowTitle && focusedWindowTitle !== focusedAppName
+        ? focusedWindowTitle
+        : "";
+  const showContextSwitchesInActivityLog = Boolean(
+    settings?.showContextSwitchesInActivityLog
+  );
+
+  // Unified HUD feed: all conversation, Ask, and dictation cards live together
+  // without mode walls (only optional context-switch noise stays gated by setting).
+  const modeCards = useMemo(
+    () =>
+      cards.filter(
+        (card) =>
+          showContextSwitchesInActivityLog || card.source !== "context-switch"
+      ),
+    [cards, showContextSwitchesInActivityLog]
+  );
+
+  const visibleCards = useMemo(() => {
+    if (
+      transcriptOpen ||
+      feedContextFilter !== "current" ||
+      (!focusedContextKey && !focusedAppName)
+    ) {
+      return modeCards;
+    }
+    return modeCards.filter((card) => {
+      const ck = card.metadata?.contextKey?.trim();
+      if (focusedContextKey && ck) {
+        return ck === focusedContextKey;
+      }
+      const app = card.metadata?.appName?.trim();
+      return Boolean(focusedAppName && app && app.toLowerCase() === focusedAppName.toLowerCase());
+    });
+  }, [modeCards, transcriptOpen, feedContextFilter, focusedContextKey, focusedAppName]);
+
+  const latestDictationCard = useMemo(
+    () =>
+      cards.find(
+        (c) =>
+          c.source === "live-dictation" ||
+          c.title.toLowerCase().includes("dictat") ||
+          c.metadata?.targetMode === "focusedAppPaste"
+      ) ?? null,
+    [cards]
+  );
+
+  const compactDictationHasAlert = Boolean(
+    latestDictationCard?.metadata?.dictationDroppedWords?.length ||
+      latestDictationCard?.metadata?.dictationAnomalies?.some((a) =>
+        a.startsWith("failed_injections:")
+      )
+  );
+
+  const handleFixFromCompact = useCallback(async () => {
+    if (!latestDictationCard) return;
+    setAutoEditCardId(latestDictationCard.id);
+    if (compact) {
+      setCompact(false);
+      await api.setCompactMode(false);
+    }
+  }, [compact, latestDictationCard]);
+
+  const compactDisplayText =
+    voiceState === "listening" || voiceState === "transcribing"
+      ? compactLiveText
+      : compactDictationLinger || "";
+
+  const showCompactDictationStrip = Boolean(
+    compact &&
+      (voiceState === "listening" ||
+        voiceState === "transcribing" ||
+        Boolean(compactDictationLinger))
+  );
+
+  useEffect(() => {
+    if (!compact) return;
+    void api.setCompactMode(true, showCompactDictationStrip ? 144 : 88);
+  }, [compact, showCompactDictationStrip]);
+
+  useEffect(() => {
+    if (!showCompactDictationStrip) return;
+    const el = compactLiveScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [showCompactDictationStrip, compactDisplayText]);
+
+  return (
+    <div
+      className={`flex h-full w-full p-1.5 select-none ${
+        compact ? "flex-col" : "flex-row gap-1.5"
+      }`}
+    >
+      {/* Floating Vertical Tool Boxes on the left of the entire HUD box */}
+      {!compact && (
+        <DashcamToolRail
+          dashcamStatus={dashcamStatus}
+          toolRoute={toolRoute}
+          voiceState={voiceState}
+          dictateArmed={dictateArmed}
+          transcriptOpen={transcriptOpen}
+          callSpeechActive={Boolean(
+            callInterim.system.trim() || callInterim.user.trim()
+          )}
+          shortcutBadgesVisible={shortcutBadgesVisible}
+          hotkeyLabels={hotkeyLabels}
+          onToggleDictateTool={() => void handleToggleDictateVoice()}
+          onToggleTranscriptTool={handleToggleTranscriptTool}
+          onSaveRetroactiveClip={handleSaveRetroactiveClip}
+          onStartDashcamSession={handleStartDashcamSession}
+          onStopDashcamSession={handleStopDashcamSession}
+        />
+      )}
+
+      <div
+        className={`relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border bg-[#0c0f16]/[0.97] shadow-2xl transition-colors ${
+          voiceState === "listening"
+            ? "border-rose-400/55"
+            : settings?.excludeFromCapture
+              ? "border-purple-400/40"
+              : callActive
+                ? "border-emerald-400/35"
+                : "border-white/14"
+        }`}
+      >
+        {/* Slim Uncluttered Top Bar (Dashcam status + Ghost mode + Utilities) */}
+        <DashcamHeader
+          settings={settings}
+          dashcamStatus={dashcamStatus}
+          voiceState={voiceState}
+          dictateArmed={dictateArmed}
+          compact={compact}
+          showPreview={showPreview}
+          showSettings={showSettings}
+          shortcutBadgesVisible={shortcutBadgesVisible}
+          hotkeyLabels={hotkeyLabels}
+          onToggleDashcamPause={handleToggleDashcamPause}
+          onToggleVoice={handleToggleVoice}
+          onCompactPrimaryAction={() =>
+            dictateArmed ? handlePasteContext() : handleQuickPrompt()
+          }
+          onToggleShortcutHints={() => setShowShortcutHints((v) => !v)}
+          onTogglePreview={handleTogglePreview}
+          onToggleStealth={handleToggleStealth}
+          onToggleSettings={() => {
+            setShowSettings((v) => !v);
+          }}
+          onToggleCompact={handleToggleCompact}
+        />
+
+        {/* Focused App Band — always makes the currently targeted / focused app crystal clear */}
+        <div
+          className={`flex shrink-0 items-center justify-between gap-2 px-3 transition-colors ${
+            compact ? "py-1 text-[10.5px]" : "border-b py-1.5 text-[11px]"
+          } ${
+            focusedWindowRedacted
+              ? "border-amber-400/25 bg-amber-950/35 text-amber-100"
+              : dictateArmed
+                ? "border-amber-400/15 bg-amber-500/[0.06] text-slate-200"
+                : transcriptOpen
+                  ? "border-emerald-400/15 bg-emerald-500/[0.05] text-slate-200"
+                  : "border-white/8 bg-[#111622] text-slate-200"
+          }`}
+          title={
+            focusedWindow
+              ? [focusedAppName, focusedSubContext, focusedWindow.url]
+                  .filter(Boolean)
+                  .join(" · ")
+              : "Detecting focused app..."
+          }
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            {focusedWindowRedacted ? (
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+            ) : focusedSubContext ? (
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${focusedContextPalette.dot}`}
+              />
+            ) : (
+              <AppWindow
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  dictateArmed
+                    ? "text-amber-300"
+                    : transcriptOpen
+                      ? "text-emerald-300"
+                      : "text-sky-300"
+                }`}
+              />
+            )}
+
+            <span
+              className={`shrink-0 text-[10px] font-medium uppercase tracking-wide ${
+                focusedWindowRedacted
+                  ? "text-amber-300"
+                  : dictateArmed
+                    ? "text-amber-200/90"
+                    : transcriptOpen
+                      ? "text-emerald-200/85"
+                      : "text-slate-400"
+              }`}
+            >
+              {focusedWindowRedacted
+                ? "Private"
+                : dictateArmed
+                  ? "Typing into"
+                  : settings?.activeTarget.kind === "focusedAppAiDraft"
+                    ? "Drafting to"
+                    : !transcriptOpen && focusedAppName
+                      ? "Ask about"
+                      : "Focused"}
+            </span>
+
+            <span className="shrink-0 font-semibold text-white">
+              {focusedAppName || "No app detected"}
+            </span>
+
+            {focusedSubContext && (
+              <>
+                <span className="shrink-0 text-slate-600">·</span>
+                <span
+                  className={`min-w-0 truncate rounded px-1.5 py-[1px] text-[10.5px] font-medium ${
+                    focusedContextLabel
+                      ? `border ${focusedContextPalette.pill}`
+                      : "text-slate-300"
+                  }`}
+                >
+                  {focusedSubContext}
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {!focusedWindowRedacted &&
+              focusedAppName &&
+              !isBackgroundTerminalTarget && (
+                <button
+                  type="button"
+                  data-testid="voice-app-action-toggle"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void handleToggleFocusedAppVoiceAction()}
+                  title={
+                    dictateArmed
+                      ? `Voice types into ${focusedAppName}. Click to switch ${focusedAppName} to Ask HUD (with live page context).`
+                      : `Voice asks HUD about ${focusedAppName} using live page context. Click to switch ${focusedAppName} to Type.`
+                  }
+                  className={`shrink-0 rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium transition ${
+                    dictateArmed
+                      ? "border-amber-400/40 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
+                      : "border-sky-400/40 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25"
+                  }`}
+                >
+                  {dictateArmed ? "⌨ Type" : "✦ Ask HUD"}
+                </button>
+              )}
+
+            {toolRoute &&
+              toolRoute.scenario !== "general" &&
+              !focusedWindowRedacted && (
+                <span
+                  data-testid="scenario-badge"
+                  title={toolRoute.reason}
+                  className={`shrink-0 rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium capitalize ${
+                    toolRoute.scenario === "interview"
+                      ? "border-purple-400/35 bg-purple-500/15 text-purple-200"
+                      : toolRoute.scenario === "meeting"
+                        ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                        : "border-amber-400/35 bg-amber-500/15 text-amber-200"
+                  }`}
+                >
+                  {toolRoute.scenario}
+                </span>
+              )}
+
+            {focusedWindowRedacted ? (
+              <span
+                className="shrink-0 rounded-full border border-amber-400/35 bg-amber-500/15 px-1.5 py-[1px] text-[9.5px] font-medium text-amber-200"
+                title={
+                  focusedWindowRedactionReason || "Capture paused for privacy"
+                }
+              >
+                Paused
+              </span>
+            ) : (
+              isBackgroundTerminalTarget &&
+              !(
+                focusedAppName &&
+                (activeTargetBadge
+                  .toLowerCase()
+                  .includes(focusedAppName.toLowerCase()) ||
+                  (focusedSubContext &&
+                    activeTargetBadge
+                      .toLowerCase()
+                      .includes(focusedSubContext.toLowerCase())))
+              ) && (
+                <span
+                  className="max-w-[115px] shrink-0 truncate rounded-full border border-emerald-400/30 bg-emerald-500/12 px-1.5 py-[1px] text-[9.5px] font-medium text-emerald-200"
+                  title={`Routing output to ${activeTargetBadge}`}
+                >
+                  → {activeTargetBadge}
+                </span>
+              )
+            )}
+          </div>
+        </div>
+
+        {/* Compact Live Dictation Strip — shows live speech when HUD is collapsed */}
+        {showCompactDictationStrip && (
+          <div
+            className={`flex items-center gap-2 border-t px-3 py-1.5 transition-colors ${
+              voiceState === "listening"
+                ? "border-rose-400/25 bg-rose-950/35 text-rose-50"
+                : voiceState === "transcribing"
+                  ? "border-amber-400/25 bg-amber-950/30 text-amber-50"
+                  : "border-emerald-400/25 bg-emerald-950/25 text-emerald-50"
+            }`}
+          >
+            <div className="shrink-0">
+              {voiceState === "listening" ? (
+                <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-rose-500/20 text-rose-300">
+                  <Mic className="h-3 w-3 animate-pulse" />
+                </span>
+              ) : voiceState === "transcribing" ? (
+                <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-amber-500/20 text-amber-300">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                </span>
+              ) : (
+                <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-300">
+                  <Check className="h-3 w-3" />
+                </span>
+              )}
+            </div>
+            <div
+              ref={compactLiveScrollRef}
+              className="max-h-[36px] min-w-0 flex-1 overflow-y-auto text-[12px] leading-[1.35] select-text"
+            >
+              {compactDisplayText ? (
+                <span className="whitespace-pre-wrap break-words font-medium text-white">
+                  {compactDisplayText}
+                </span>
+              ) : (
+                <span className="italic text-slate-400">
+                  {voiceState === "listening"
+                    ? "Listening…"
+                    : voiceState === "transcribing"
+                      ? "Finishing…"
+                      : ""}
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {voiceState === "idle" &&
+                latestDictationCard &&
+                latestDictationCard.status !== "streaming" &&
+                latestDictationCard.status !== "error" &&
+                Boolean(latestDictationCard.markdown.trim()) && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleFixFromCompact()}
+                    className="inline-flex items-center gap-1 rounded-md border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-100 transition hover:bg-emerald-500/30"
+                    title="Fix a misheard word & teach your voice dictionary"
+                  >
+                    <Pencil className="h-2.5 w-2.5" />
+                    <span>Fix</span>
+                  </button>
+                )}
+              {latestDictationCard && (
+                <button
+                  type="button"
+                  disabled={compactFlagSaved}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() =>
+                    void handleFlagDictationDrop({
+                      cardId: latestDictationCard.id,
+                      expectedNote: null,
+                    })
+                  }
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                    compactFlagSaved ||
+                    latestDictationCard.metadata?.dictationFlaggedPath
+                      ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                      : compactDictationHasAlert
+                        ? "border-amber-400/40 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                        : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-amber-400/35 hover:bg-amber-500/15 hover:text-amber-100"
+                  }`}
+                  title={
+                    compactFlagSaved
+                      ? "Clip saved — ready for next dictation episode"
+                      : compactDictationHasAlert
+                        ? latestDictationCard.metadata?.dictationDroppedWords?.length
+                          ? `Possible missed word: ${latestDictationCard.metadata.dictationDroppedWords.join(", ")} — click to save clip (up to 30s audio + log)`
+                          : "Dictation hiccup detected — click to save clip (up to 30s audio + log)"
+                        : "Flag missed or misheard word (saves clip & starts fresh episode)"
+                  }
+                >
+                  {compactFlagSaved ||
+                  latestDictationCard.metadata?.dictationFlaggedPath ? (
+                    <>
+                      <Check className="h-2.5 w-2.5" />
+                      <span>Saved</span>
+                    </>
+                  ) : compactDictationHasAlert ? (
+                    <>
+                      <AlertTriangle className="h-2.5 w-2.5" />
+                      <span>Missed word?</span>
+                    </>
+                  ) : (
+                    <Flag className="h-2.5 w-2.5" />
+                  )}
+                </button>
+              )}
+              {voiceState === "listening" && (
+                <>
+                  <AudioLevelBars
+                    channel="voice"
+                    scales={COMMAND_DECK_VOICE_SCALES}
+                    gain={2.2}
+                    barClassName="w-[2px] rounded-full bg-rose-400 transition-transform duration-75"
+                  />
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleToggleVoice}
+                    className="rounded-md border border-rose-400/35 bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-100 transition hover:bg-rose-500/35"
+                    title="Stop dictation"
+                  >
+                    Stop
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Orca-style Floating Shortcut Keycap Legend Strip (toggled by ⌥/ or holding ⌥) */}
+        {shortcutBadgesVisible && !compact && !showSettings && (
+          <div className="border-b border-amber-400/20 bg-[#121622] px-3 pb-2 pt-3">
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleToggleDictateTool}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-400/25 bg-amber-500/10 px-1.5 py-0.5 text-amber-100 transition hover:bg-amber-500/20"
+              >
+                <kbd className="font-mono font-semibold text-amber-200">
+                  {hotkeyLabels.modeInput}
+                </kbd>
+                <span>Voice Type</span>
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleToggleTranscriptTool}
+                className="inline-flex items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-100 transition hover:bg-emerald-500/20"
+              >
+                <kbd className="font-mono font-semibold text-emerald-200">
+                  {hotkeyLabels.modeCall}
+                </kbd>
+                <span>Transcript</span>
+              </button>
+              <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-slate-200">
+                <kbd className="font-mono font-semibold text-rose-200">
+                  {hotkeyLabels.ptt}
+                </kbd>
+                <span>Voice</span>
+              </span>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handlePasteContext()}
+                className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-slate-200 transition hover:bg-amber-500/15"
+              >
+                <kbd className="font-mono font-semibold text-amber-200">
+                  {hotkeyLabels.screenshot}
+                </kbd>
+                <span>Context</span>
+              </button>
+              <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-slate-300">
+                <kbd className="font-mono font-semibold text-slate-100">
+                  {hotkeyLabels.captureAsk}
+                </kbd>
+                <span>Ask Screen</span>
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-slate-300">
+                <kbd className="font-mono font-semibold text-slate-100">
+                  {hotkeyLabels.toggleHud}
+                </kbd>
+                <span>Hide</span>
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Click-through hint */}
+        {settings?.clickThrough && (
+          <div className="bg-purple-500/20 px-3 py-1 text-center text-[10px] font-medium text-purple-200">
+            Click-through active · {hotkeyLabels.clickThrough}
+          </div>
+        )}
+
+        {/* Saved Dashcam Clip Banner */}
+        {lastSavedClip && !compact && (
+          <div
+            data-testid="saved-dashcam-clip-banner"
+            className="flex items-center justify-between gap-2 border-b border-sky-400/25 bg-sky-950/45 px-3 py-1.5 text-[10.5px] text-sky-100"
+          >
+            <span
+              className="inline-flex min-w-0 flex-1 items-center gap-1.5 truncate"
+              title={lastSavedClip.markdownPath}
+            >
+              <Bookmark className="h-3 w-3 shrink-0 text-sky-300" />
+              <span className="truncate font-medium">
+                Saved clip: {lastSavedClip.title}
+              </span>
+              <span className="shrink-0 text-sky-300/80">
+                · {lastSavedClip.snapshotCount} snaps ·{" "}
+                {lastSavedClip.transcriptCount} lines
+              </span>
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  void api.openDashcamClip(lastSavedClip.markdownPath, false)
+                }
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-sky-100 transition hover:bg-white/10"
+              >
+                <ExternalLink className="h-2.5 w-2.5" />
+                <span>Open Clip</span>
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  void api.openDashcamClip(lastSavedClip.folderPath, true)
+                }
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-sky-100 transition hover:bg-white/10"
+              >
+                <FolderOpen className="h-2.5 w-2.5" />
+                <span>Reveal</span>
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setLastSavedClip(null)}
+                aria-label="Dismiss saved clip banner"
+                className="rounded p-0.5 text-sky-200/70 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Quiet Toast / Voice Error Strip (prioritizes errors over transient voice status) */}
+        {lastSavedRecording && !callActive && !compact && (
+          <div className="flex items-center justify-between gap-2 border-b border-emerald-400/25 bg-emerald-950/45 px-3 py-1.5 text-[10.5px] text-emerald-100">
+            <span
+              className="min-w-0 flex-1 truncate"
+              title={lastSavedRecording.path}
+            >
+              Saved {lastSavedRecording.fileName}
+              {lastSavedRecording.pageContextCount > 0 && (
+                <span className="text-emerald-300/80">
+                  {" "}
+                  · {lastSavedRecording.pageContextCount}{" "}
+                  {lastSavedRecording.pageContextCount === 1 ? "page" : "pages"}
+                </span>
+              )}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  void api.openSavedTranscript({
+                    fileName: lastSavedRecording.fileName,
+                    reveal: false,
+                  })
+                }
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-emerald-100 transition hover:bg-white/10"
+              >
+                <ExternalLink className="h-2.5 w-2.5" />
+                <span>Open</span>
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  void api.openSavedTranscript({
+                    fileName: lastSavedRecording.fileName,
+                    reveal: true,
+                  })
+                }
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-emerald-100 transition hover:bg-white/10"
+              >
+                <FolderOpen className="h-2.5 w-2.5" />
+                <span>Folder</span>
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setLastSavedRecording(null)}
+                aria-label="Dismiss saved recording banner"
+                className="rounded p-0.5 text-emerald-200/70 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {bannerMessage && !compact && (
+          <div
+            className={`flex items-start justify-between gap-2 border-b border-white/8 px-3 py-1.5 text-[11px] ${
+              errorToastActive || voiceState === "error"
+                ? "bg-rose-500/18 text-rose-100"
+                : voiceState === "listening"
+                  ? "bg-rose-500/15 text-rose-100"
+                  : "bg-sky-500/10 text-sky-200"
+            }`}
+          >
+            <span className="min-w-0 flex-1 break-words leading-snug">
+              {bannerMessage}
+            </span>
+            {(toast || (voiceMessage && voiceState !== "listening")) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setToast(null);
+                  if (voiceMessage && voiceState !== "listening") {
+                    setVoiceMessage(null);
+                    if (voiceState === "error") {
+                      setVoiceState("idle");
+                    }
+                  }
+                }}
+                aria-label="Clear status message"
+                className="shrink-0 rounded p-0.5 hover:bg-white/10"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {!compact && (
+          <>
+            {permissions && (
+              <PermissionsBanner
+                permissions={permissions}
+                dismissed={permissionsDismissed}
+                onDismiss={handleDismissPermissions}
+                onRequest={handleRequestPermission}
+                onRestart={handleRestartApp}
+              />
+            )}
+
+            {!showSettings && mcpSuggestion && (
+              <div
+                data-testid="mcp-setup-banner"
+                className="flex items-center justify-between gap-2 border-b border-sky-400/20 bg-sky-500/[0.08] px-3 py-2 text-[11px]"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 font-semibold text-sky-100">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                    <span className="truncate">
+                      {mcpSuggestion.kind === "update"
+                        ? `Update Computer HUD MCP for ${mcpSuggestion.client.name}`
+                        : "Connect your coding agents via MCP"}
+                    </span>
+                  </div>
+                  <p className="truncate text-[10px] text-slate-300">
+                    {mcpSuggestion.kind === "update"
+                      ? `Refresh ${mcpSuggestion.client.name}’s MCP binary path & port`
+                      : `Let your agents pull live screen & timeline context · Detected: ${mcpSuggestion.detectedClients
+                          .map((c) => c.name)
+                          .join(", ")}`}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {mcpSuggestion.kind === "update" ? (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      disabled={wiringMcpClientId === mcpSuggestion.client.id}
+                      onClick={() =>
+                        void handleInstallMcpClient(mcpSuggestion.client.id)
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-400/45 bg-sky-500/25 px-2.5 py-1 text-[10.5px] font-semibold text-sky-50 transition hover:bg-sky-500/35 disabled:opacity-60"
+                    >
+                      {wiringMcpClientId === mcpSuggestion.client.id ? (
+                        <>
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          <span>Updating...</span>
+                        </>
+                      ) : (
+                        <span>Update MCP</span>
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={handleOpenAgentsSettings}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-400/45 bg-sky-500/25 px-2.5 py-1 text-[10.5px] font-semibold text-sky-50 transition hover:bg-sky-500/35"
+                    >
+                      <span>Configure Agents</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() =>
+                      handleDismissMcpBanner(mcpSuggestion.dismissKey)
+                    }
+                    aria-label="Dismiss MCP awareness banner"
+                    className="rounded p-1 text-slate-400 transition hover:bg-white/10 hover:text-slate-100"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {showSettings && settings ? (
+              <Suspense
+                fallback={
+                  <div className="flex flex-1 items-center justify-center gap-2 text-[11px] text-slate-400">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                    <span>Loading settings...</span>
+                  </div>
+                }
+              >
+                <LazySettingsDrawer
+                  settings={settings}
+                  initialTab={settingsInitialTab}
+                  dashcamStatus={dashcamStatus}
+                  permissions={permissions}
+                  secretStatus={secretStatus}
+                  sessions={sessions}
+                  mcpEndpoint={mcpEndpoint}
+                  mcpTokenPath={mcpTokenPath}
+                  systemAudioBackend={systemAudioBackend}
+                  onSaveSettings={handleSaveSettings}
+                  onSaveSecret={handleSaveSecret}
+                  onRefreshSessions={refreshSessions}
+                  onRequestPermission={handleRequestPermission}
+                  onClose={handleCloseSettings}
+                />
+              </Suspense>
+            ) : (
+              <div className="relative flex min-h-0 flex-1 flex-col">
+                {/* Optional Slide-Down Live Screen Preview (toggled by Monitor icon) */}
+                {showPreview && (
+                  <Suspense fallback={null}>
+                    <LazyScreenPreviewPanel
+                      snapshot={latestSnapshot}
+                      isLive={livePreviewActive}
+                      pausedForPrivacy={
+                        pausedForPrivacy || focusedWindowRedacted
+                      }
+                      expanded={showPreview}
+                      refreshingOcr={refreshingPreview}
+                      onPrivacyChange={handlePrivacyChange}
+                      onToggleExpand={handleTogglePreview}
+                      onRefreshOcr={handleRefreshOcr}
+                    />
+                  </Suspense>
+                )}
+
+                {/* Live Transcript Drawer (composable tool, toggled via Tool Dock or auto-opened in Meeting/Interview) */}
+                <TranscriptDrawer
+                  active={transcriptOpen}
+                  expandToFill={
+                    transcriptOpen &&
+                    modeCards.length === 0 &&
+                    !primaryNeedsApiKey
+                  }
+                  micActive={callMicActive}
+                  autoAnswer={callAutoAnswer}
+                  message={callMessage}
+                  recordingContext={
+                    focusedWindow && !focusedWindowRedacted
+                      ? [focusedWindow.appName, focusedWindow.windowTitle]
+                          .map((part) => part?.trim())
+                          .filter(Boolean)
+                          .join(" — ") || null
+                      : null
+                  }
+                  transcripts={transcripts}
+                  interimSystem={callInterim.system}
+                  interimSystemAt={callInterim.systemAt}
+                  interimUser={callInterim.user}
+                  interimUserAt={callInterim.userAt}
+                  latencyMs={callLatencyMs}
+                  isStreaming={isStreaming}
+                  activeInspectSegmentId={activeInspect?.segmentId ?? null}
+                  exploredSegmentIds={exploredSegmentIds}
+                  cachedLensesBySegment={cachedLensesBySegment}
+                  flaggedExcerpts={flaggedExcerpts}
+                  onToggleMic={handleToggleCallMic}
+                  onToggleAutoAnswer={handleToggleCallAutoAnswer}
+                  onAsk={handleAskCallCopilot}
+                  onInspectSegment={handleInspectSegment}
+                  onInspectPhrase={handleInspectPhrase}
+                  onToggleFlagSegment={handleToggleFlagSegment}
+                  onFlagPhrase={handleFlagPhrase}
+                  onRemoveFlag={handleRemoveFlag}
+                  onClearFlags={handleClearFlags}
+                  onClearTranscripts={handleClearTranscripts}
+                  onTimedRecordingSaved={handleTimedRecordingSaved}
+                />
+
+                {/* Main Activity Log / Answer Feed (collapsed when Transcript expands to fill empty feed) */}
+                {!(
+                  transcriptOpen &&
+                  modeCards.length === 0 &&
+                  !primaryNeedsApiKey
+                ) && (
+                  <div className="hud-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 py-3 select-text">
+                  {modeCards.length === 0 ? (
+                    <div className="flex h-full flex-col items-center justify-center px-4 text-center">
+                      {primaryNeedsApiKey ? (
+                        <div className="w-full rounded-2xl border border-white/10 bg-[#141923] p-4 text-left">
+                          <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
+                            <Sparkles className="h-4 w-4 text-sky-400" />
+                            <span>Connect an AI model or agent</span>
+                          </div>
+                          <p className="mt-1.5 text-[12px] leading-relaxed text-slate-300">
+                            Add an API key for direct answers, or use Input mode
+                            for local dictation &amp; screenshots.
+                          </p>
+                          <div className="mt-3 flex flex-col gap-1.5">
+                            {!callActive && orcaSessions.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleSelectTarget(
+                                    "orcaTerminal",
+                                    orcaSessions[0]
+                                  )
+                                }
+                                className="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-3 py-2 text-[11.5px] font-medium text-emerald-100 hover:bg-emerald-500/25"
+                              >
+                                <Terminal className="h-3.5 w-3.5" />
+                                <span className="truncate">
+                                  Use {orcaSessions[0].label}
+                                </span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setShowSettings(true)}
+                              className="flex items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/5 px-3 py-1.5 text-[11.5px] font-medium text-slate-200 hover:bg-white/10"
+                            >
+                              <KeyRound className="h-3.5 w-3.5 text-sky-300" />
+                              <span>Add API Key</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : transcriptOpen ? (
+                        <div className="max-w-[290px] space-y-1.5">
+                          <Headphones className="mx-auto h-6 w-6 text-emerald-400/80" />
+                          <p className="text-[13px] font-medium text-slate-100">
+                            Recording transcript is live
+                          </p>
+                          <p className="text-[12px] leading-relaxed text-slate-400">
+                            AI stays quiet until you ask. Flag lines or
+                            highlight phrases above, or ask any question below
+                            against the transcript and Dashcam memory.
+                          </p>
+                        </div>
+                      ) : dictateArmed ? (
+                        <div className="max-w-[290px] space-y-1.5">
+                          <p className="text-[13px] font-medium text-slate-200">
+                            Dashcam &amp; Voice Type ready
+                          </p>
+                          <p className="text-[12px] leading-relaxed text-slate-400">
+                            Everything you say types straight into your focused
+                            app, while Dashcam remembers your screen &amp; audio
+                            for queries below.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="max-w-[300px] space-y-3">
+                          <div className="space-y-1">
+                            <MessageSquare className="mx-auto h-5 w-5 text-sky-400/85" />
+                            <p className="text-[13px] font-medium text-slate-100">
+                              Ask about your screen or Dashcam memory
+                            </p>
+                            <p className="text-[11.5px] text-slate-400">
+                              <kbd className="rounded border border-white/15 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+                                {hotkeyLabels.ptt}
+                              </kbd>{" "}
+                              speak ·{" "}
+                              <kbd className="rounded border border-white/15 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+                                {hotkeyLabels.screenshot}
+                              </kbd>{" "}
+                              attach context
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap justify-center gap-1.5">
+                            {QUICK_PROMPTS.map((q) => (
+                              <button
+                                type="button"
+                                key={q}
+                                onClick={() => handleQuickPrompt(q)}
+                                className="rounded-full border border-white/12 bg-white/[0.05] px-3 py-1 text-[11px] text-slate-200 transition hover:border-sky-400/40 hover:bg-sky-500/15 hover:text-sky-100"
+                              >
+                                {q}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between px-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">
+                            {transcriptOpen
+                              ? "Conversation"
+                              : dictateArmed
+                                ? "Activity Log"
+                                : "Feed"}
+                          </span>
+                          <span className="rounded-full bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                            {!transcriptOpen && feedContextFilter === "current"
+                              ? `${visibleCards.length}/${modeCards.length}`
+                              : modeCards.length}
+                          </span>
+                          {!transcriptOpen && focusedAppName && !focusedWindowRedacted && (
+                            <div className="inline-flex items-center rounded-md border border-white/10 bg-white/[0.03] p-0.5 text-[9.5px]">
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => setFeedContextFilter("all")}
+                                className={`rounded px-1.5 py-0.5 font-medium transition ${
+                                  feedContextFilter === "all"
+                                    ? "bg-white/12 text-white"
+                                    : "text-slate-400 hover:text-slate-200"
+                                }`}
+                              >
+                                All
+                              </button>
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => setFeedContextFilter("current")}
+                                title={`Show only entries for ${
+                                  focusedSubContext
+                                    ? `${focusedAppName} · ${focusedSubContext}`
+                                    : focusedAppName
+                                }`}
+                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition ${
+                                  feedContextFilter === "current"
+                                    ? "bg-white/12 text-white"
+                                    : "text-slate-400 hover:text-slate-200"
+                                }`}
+                              >
+                                <span
+                                  className={`h-1.5 w-1.5 rounded-full ${focusedContextPalette.dot}`}
+                                />
+                                <span>This context</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={handleCopyAllLogs}
+                            aria-label="Copy all log entries"
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-slate-400 transition hover:bg-white/8 hover:text-slate-100"
+                            title="Copy entire log to clipboard"
+                          >
+                            {copiedAll ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-400" />
+                                <span className="text-emerald-300">Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>Copy all</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleClearCards}
+                            aria-label="Clear log"
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-slate-500 transition hover:bg-white/8 hover:text-slate-200"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>Clear</span>
+                          </button>
+                        </div>
+                      </div>
+                      {visibleCards.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-white/10 bg-white/[0.02] px-3 py-5 text-center">
+                          <p className="text-[11.5px] font-medium text-slate-300">
+                            No entries in{" "}
+                            <span className="text-white">
+                              {focusedSubContext || focusedAppName}
+                            </span>{" "}
+                            yet
+                          </p>
+                          <p className="mt-1 text-[10.5px] text-slate-500">
+                            Dictate here to start a new thread, or{" "}
+                            <button
+                              type="button"
+                              onClick={() => setFeedContextFilter("all")}
+                              className="text-sky-300 underline-offset-2 hover:underline"
+                            >
+                              view all {modeCards.length} entries
+                            </button>
+                            .
+                          </p>
+                        </div>
+                      ) : (
+                        visibleCards.map((card) => {
+                          const meta = card.metadata;
+                          const cardKey = meta?.contextKey?.trim();
+                          const cardApp = meta?.appName?.trim();
+                          const cardLabel = meta?.contextLabel?.trim();
+                          const matchesFocused =
+                            Boolean(focusedAppName && !focusedWindowRedacted) &&
+                            (focusedContextKey && cardKey
+                              ? cardKey === focusedContextKey
+                              : focusedContextLabel && cardLabel
+                                ? cardLabel.toLowerCase() ===
+                                    focusedContextLabel.toLowerCase() &&
+                                  (!cardApp ||
+                                    cardApp.toLowerCase() ===
+                                      focusedAppName.toLowerCase())
+                                : Boolean(
+                                    cardApp &&
+                                      cardApp.toLowerCase() ===
+                                        focusedAppName.toLowerCase()
+                                  ));
+                          return (
+                            <HudCardItem
+                              key={card.id}
+                              card={card}
+                              activeTargetKind={
+                                callActive ? "directVlm" : settings?.activeTarget.kind
+                              }
+                              hideContextBadge={
+                                (!transcriptOpen && feedContextFilter === "current") ||
+                                matchesFocused
+                              }
+                              onDismiss={handleDismissCard}
+                              onCopy={handleCopyText}
+                              onAction={handleCardAction}
+                              onFixTranscript={handleFixTranscript}
+                              onFlagDrop={handleFlagDictationDrop}
+                              onOpenReprosFolder={handleOpenDictationReprosFolder}
+                              autoEdit={autoEditCardId === card.id}
+                              onAutoEditConsumed={() => setAutoEditCardId(null)}
+                            />
+                          );
+                        })
+                      )}
+                    </>
+                  )}
+                </div>
+                )}
+
+                {/* Universal Bottom Prompt Bar — always available across all composable tools */}
+                <PromptBar
+                  voiceState={voiceState}
+                  callActive={transcriptOpen}
+                  flaggedCount={flaggedExcerpts.length}
+                  activeTargetKind={settings?.activeTarget.kind}
+                  isStreaming={isStreaming}
+                  pttHotkeyLabel={hotkeyLabels.ptt}
+                  captureAskHotkeyLabel={hotkeyLabels.captureAsk}
+                  codePresets={codePresets}
+                  activePresetId={settings?.activePresetId}
+                  onToggleVoice={handleToggleVoice}
+                  onSubmitPrompt={handleSubmitPrompt}
+                  onCopyAgentBrief={handleCopyAgentBrief}
+                  onCancelStream={handleCancelStream}
+                  onSelectPreset={handleSelectPreset}
+                  onClearFlags={handleClearFlags}
+                />
+
+                {/* Dedicated Deep-Dive Reader Pop-Up Section for Clicked Transcript Parts */}
+                {activeInspect && (
+                  <Suspense fallback={null}>
+                    <LazyTranscriptInspector
+                      inspect={activeInspect}
+                      card={
+                        activeInspect.cardId
+                          ? inspectCards[activeInspect.cardId] ?? null
+                          : null
+                      }
+                      cachedLenses={activeInspectCachedLenses}
+                      callAgentStreaming={isStreaming}
+                      latestLiveLine={
+                        callInterim.system ||
+                        callInterim.user ||
+                        (transcripts.length > 0
+                          ? transcripts[transcripts.length - 1].text
+                          : null)
+                      }
+                      onSelectLens={handleSelectInspectLens}
+                      onRegenerate={handleRegenerateInspect}
+                      onAskCustom={handleAskCustomInspect}
+                      onCancelStream={handleCancelInspectStream}
+                      onCopy={handleCopyText}
+                      onClose={handleCloseInspect}
+                    />
+                  </Suspense>
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

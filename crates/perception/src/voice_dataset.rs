@@ -1,0 +1,835 @@
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use shared_types::VoiceDatasetStats;
+use uuid::Uuid;
+
+const SAMPLE_RATE_16K: u32 = 16_000;
+const MIN_CLIP_SAMPLES: usize = 8_000; // 500ms
+const MAX_CLIP_SAMPLES: usize = 480_000; // 30s
+const MAX_LEARNED_VOCAB_ENTRIES: usize = 200;
+const MAX_CORRECTION_EXAMPLES: usize = 20;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceLabelQuality {
+    PseudoLargeModel,
+    SilverLlmPolish,
+    GoldUserEdit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceSyncStatus {
+    LocalOnly,
+    Queued,
+    Uploaded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceClipRecord {
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    pub audio_path: String,
+    pub duration_ms: u64,
+    pub sample_rate: u32,
+    pub speaker_id: String,
+    pub language: String,
+    pub streaming_model: Option<String>,
+    pub final_model: String,
+    pub beam_size: u8,
+    pub raw_streaming_text: Option<String>,
+    pub raw_final_text: String,
+    pub polished_text: Option<String>,
+    pub user_corrected_text: Option<String>,
+    pub label_quality: VoiceLabelQuality,
+    pub avg_token_prob: Option<f32>,
+    pub min_token_prob: Option<f32>,
+    pub initial_prompt_used: Option<String>,
+    pub app_category: String,
+    pub sync_status: VoiceSyncStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewVoiceClipInput {
+    pub pcm_16k: Vec<f32>,
+    pub speaker_id: String,
+    pub language: String,
+    pub streaming_model: Option<String>,
+    pub final_model: String,
+    pub beam_size: u8,
+    pub raw_streaming_text: Option<String>,
+    pub raw_final_text: String,
+    pub polished_text: Option<String>,
+    pub avg_token_prob: Option<f32>,
+    pub min_token_prob: Option<f32>,
+    pub initial_prompt_used: Option<String>,
+    pub app_category: String,
+    pub max_storage_mb: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LearnedVocabEntry {
+    pub term: String,
+    pub count: u32,
+    pub last_seen: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceCorrectionExample {
+    pub heard: String,
+    pub intended: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct LearnedVoiceProfile {
+    #[serde(default)]
+    vocab: Vec<LearnedVocabEntry>,
+    #[serde(default)]
+    corrections: Vec<VoiceCorrectionExample>,
+}
+
+/// Manages the local personal voice profile (`learned-vocab.json`) and optional ML-ready
+/// voice dataset (`manifest.jsonl` + `clips/YYYY-MM/<uuid>.wav`) with `0600` permissions
+/// and bounded rolling storage.
+pub struct VoiceDatasetStore {
+    root_dir: PathBuf,
+    io_lock: Mutex<()>,
+    profile_cache: Mutex<LearnedVoiceProfile>,
+}
+
+impl Default for VoiceDatasetStore {
+    fn default() -> Self {
+        Self::new(default_voice_dataset_dir())
+    }
+}
+
+pub fn default_voice_dataset_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("computer-hud")
+        .join("voice-dataset")
+}
+
+fn write_bytes_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+    }
+    let tmp_path = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file"),
+        Uuid::new_v4()
+    ));
+
+    let res: Result<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(windows)]
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("failed to rename {} -> {}", tmp_path.display(), path.display()))?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn append_line_private(path: &Path, line: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("failed to open manifest {}", path.display()))?;
+    writeln!(f, "{line}")?;
+    f.flush()?;
+    Ok(())
+}
+
+fn write_wav_16khz_mono_private(path: &Path, pcm_16k: &[f32]) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create clip dir {}", parent.display()))?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("failed to create clip WAV {}", path.display()))?;
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE_16K,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(std::io::BufWriter::new(file), spec)
+        .context("failed to initialize WAV writer")?;
+    for &sample in pcm_16k {
+        let clamped = sample.clamp(-1.0, 1.0);
+        let s16 = (clamped * i16::MAX as f32).round() as i16;
+        writer.write_sample(s16)?;
+    }
+    writer.finalize().context("failed to finalize WAV clip")?;
+    let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok(len)
+}
+
+fn vocab_rank_score(entry: &LearnedVocabEntry, now: DateTime<Utc>) -> f64 {
+    let age_days = (now - entry.last_seen).num_hours().max(0) as f64 / 24.0;
+    // Gentle 30-day half-life decay so active project jargon stays near the top.
+    let recency = 0.5_f64.powf(age_days / 30.0);
+    (entry.count as f64) * recency
+}
+
+impl VoiceDatasetStore {
+    pub fn new(root_dir: PathBuf) -> Self {
+        let profile_path = root_dir.join("learned-vocab.json");
+        let loaded = fs::read_to_string(&profile_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<LearnedVoiceProfile>(&s).ok())
+            .unwrap_or_default();
+        Self {
+            root_dir,
+            io_lock: Mutex::new(()),
+            profile_cache: Mutex::new(loaded),
+        }
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    fn manifest_path(&self) -> PathBuf {
+        self.root_dir.join("manifest.jsonl")
+    }
+
+    fn profile_path(&self) -> PathBuf {
+        self.root_dir.join("learned-vocab.json")
+    }
+
+    fn clips_dir(&self) -> PathBuf {
+        self.root_dir.join("clips")
+    }
+
+    fn persist_profile_locked(&self, profile: &LearnedVoiceProfile) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(profile)?;
+        write_bytes_atomic_private(&self.profile_path(), &bytes)
+    }
+
+    fn read_manifest_locked(&self) -> Vec<VoiceClipRecord> {
+        let path = self.manifest_path();
+        let Ok(file) = fs::File::open(&path) else {
+            return Vec::new();
+        };
+        let reader = BufReader::new(file);
+        reader
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<VoiceClipRecord>(&l).ok())
+            .collect()
+    }
+
+    fn write_manifest_locked(&self, records: &[VoiceClipRecord]) -> Result<()> {
+        let mut buf = String::new();
+        for rec in records {
+            if let Ok(line) = serde_json::to_string(rec) {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        }
+        write_bytes_atomic_private(&self.manifest_path(), buf.as_bytes())
+    }
+
+    /// Minimum observation count before an auto-learned term is injected into Whisper's
+    /// `initial_prompt`. Explicit user Fix corrections start at count `3` so they promote
+    /// immediately, while one-off passively heard words (`count == 1..2`) do not trigger a
+    /// non-empty `initial_prompt` on every subsequent pass (which ~2x slows down `large-v3-turbo`
+    /// and shifts its decoder prior on unrelated words).
+    const MIN_PROMPT_LEARNED_COUNT: u32 = 3;
+
+    /// Returns the top frequency/recency-ranked learned terms for Whisper `initial_prompt`.
+    pub fn top_learned_terms(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let now = Utc::now();
+        let profile = self.profile_cache.lock();
+        let mut ranked: Vec<(&LearnedVocabEntry, f64)> = profile
+            .vocab
+            .iter()
+            .filter(|e| e.count >= Self::MIN_PROMPT_LEARNED_COUNT)
+            .map(|e| (e, vocab_rank_score(e, now)))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.term.cmp(&b.0.term))
+        });
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(e, _)| e.term.clone())
+            .collect()
+    }
+
+    /// Returns the most recent `(heard, intended)` correction pairs for few-shot LLM accent polish.
+    pub fn recent_correction_examples(&self, limit: usize) -> Vec<VoiceCorrectionExample> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let profile = self.profile_cache.lock();
+        profile
+            .corrections
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// Bumps counts for rare/technical/proper terms observed in a high-confidence transcript.
+    pub fn record_learned_terms(&self, terms: &[String], weight: u32) -> Result<()> {
+        if terms.is_empty() || weight == 0 {
+            return Ok(());
+        }
+        let _io = self.io_lock.lock();
+        let now = Utc::now();
+        let mut profile = self.profile_cache.lock();
+        let mut changed = false;
+
+        for raw in terms {
+            let trimmed = raw.trim();
+            if trimmed.len() < 2 || trimmed.len() > 40 {
+                continue;
+            }
+            if let Some(existing) = profile
+                .vocab
+                .iter_mut()
+                .find(|e| e.term.eq_ignore_ascii_case(trimmed))
+            {
+                existing.count = existing.count.saturating_add(weight);
+                existing.last_seen = now;
+                // Prefer mixed/uppercase casing when seen later (e.g. "tauri" -> "Tauri").
+                if trimmed.chars().any(|c| c.is_ascii_uppercase())
+                    && !existing.term.chars().any(|c| c.is_ascii_uppercase())
+                {
+                    existing.term = trimmed.to_string();
+                }
+                changed = true;
+            } else {
+                profile.vocab.push(LearnedVocabEntry {
+                    term: trimmed.to_string(),
+                    count: weight,
+                    last_seen: now,
+                });
+                changed = true;
+            }
+        }
+
+        if profile.vocab.len() > MAX_LEARNED_VOCAB_ENTRIES {
+            profile.vocab.sort_by(|a, b| {
+                vocab_rank_score(b, now)
+                    .partial_cmp(&vocab_rank_score(a, now))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            profile.vocab.truncate(MAX_LEARNED_VOCAB_ENTRIES);
+        }
+
+        if changed {
+            self.persist_profile_locked(&profile)?;
+        }
+        Ok(())
+    }
+
+    /// Records a user's inline Fix edit into both the few-shot correction memory and learned vocabulary,
+    /// and upgrades the matching WAV clip in `manifest.jsonl` to `gold_user_edit` if present.
+    pub fn record_user_correction(
+        &self,
+        clip_id: Option<&str>,
+        raw_text: &str,
+        corrected_text: &str,
+        new_terms: &[String],
+    ) -> Result<bool> {
+        let heard = raw_text.trim();
+        let intended = corrected_text.trim();
+        if intended.is_empty() {
+            return Ok(false);
+        }
+
+        let _io = self.io_lock.lock();
+        let now = Utc::now();
+
+        // 1. Update learned-vocab.json (few-shot correction examples + boosted vocabulary terms).
+        {
+            let mut profile = self.profile_cache.lock();
+            if !heard.is_empty() && !heard.eq_ignore_ascii_case(intended) {
+                profile
+                    .corrections
+                    .retain(|c| !c.heard.eq_ignore_ascii_case(heard));
+                profile.corrections.push(VoiceCorrectionExample {
+                    heard: heard.chars().take(160).collect(),
+                    intended: intended.chars().take(160).collect(),
+                    timestamp: now,
+                });
+                if profile.corrections.len() > MAX_CORRECTION_EXAMPLES {
+                    let drop_n = profile.corrections.len() - MAX_CORRECTION_EXAMPLES;
+                    profile.corrections.drain(0..drop_n);
+                }
+            }
+
+            for raw in new_terms {
+                let trimmed = raw.trim();
+                if trimmed.len() < 2 || trimmed.len() > 40 {
+                    continue;
+                }
+                if let Some(existing) = profile
+                    .vocab
+                    .iter_mut()
+                    .find(|e| e.term.eq_ignore_ascii_case(trimmed))
+                {
+                    existing.count = existing.count.saturating_add(3);
+                    existing.last_seen = now;
+                    existing.term = trimmed.to_string();
+                } else {
+                    profile.vocab.push(LearnedVocabEntry {
+                        term: trimmed.to_string(),
+                        count: 3,
+                        last_seen: now,
+                    });
+                }
+            }
+
+            if profile.vocab.len() > MAX_LEARNED_VOCAB_ENTRIES {
+                profile.vocab.sort_by(|a, b| {
+                    vocab_rank_score(b, now)
+                        .partial_cmp(&vocab_rank_score(a, now))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                profile.vocab.truncate(MAX_LEARNED_VOCAB_ENTRIES);
+            }
+            self.persist_profile_locked(&profile)?;
+        }
+
+        // 2. If this dictation has a saved audio clip in manifest.jsonl, mark it as gold_user_edit.
+        let mut updated_clip = false;
+        if let Some(cid) = clip_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut records = self.read_manifest_locked();
+            if let Some(rec) = records.iter_mut().find(|r| r.id == cid) {
+                rec.user_corrected_text = Some(intended.to_string());
+                rec.label_quality = VoiceLabelQuality::GoldUserEdit;
+                updated_clip = true;
+            }
+            if updated_clip {
+                self.write_manifest_locked(&records)?;
+            }
+        }
+
+        Ok(updated_clip)
+    }
+
+    /// Saves a single 16 kHz mono WAV clip + appends its metadata record to `manifest.jsonl`,
+    /// enforcing the rolling `max_storage_mb` budget. Returns `Ok(Some(clip_id))` when saved.
+    pub fn save_clip(&self, input: NewVoiceClipInput) -> Result<Option<String>> {
+        if input.pcm_16k.len() < MIN_CLIP_SAMPLES || input.pcm_16k.len() > MAX_CLIP_SAMPLES {
+            return Ok(None);
+        }
+        let raw_final = input.raw_final_text.trim();
+        if raw_final.is_empty() {
+            return Ok(None);
+        }
+
+        let _io = self.io_lock.lock();
+        let now = Utc::now();
+        let id = Uuid::new_v4().to_string();
+        let month_dir = now.format("%Y-%m").to_string();
+        let rel_path = format!("clips/{month_dir}/{id}.wav");
+        let full_path = self.root_dir.join(&rel_path);
+
+        write_wav_16khz_mono_private(&full_path, &input.pcm_16k)?;
+
+        let duration_ms = ((input.pcm_16k.len() as u64) * 1000) / (SAMPLE_RATE_16K as u64);
+        let label_quality = if input
+            .polished_text
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|p| !p.is_empty() && p != raw_final)
+        {
+            VoiceLabelQuality::SilverLlmPolish
+        } else {
+            VoiceLabelQuality::PseudoLargeModel
+        };
+
+        let record = VoiceClipRecord {
+            id: id.clone(),
+            timestamp: now,
+            audio_path: rel_path,
+            duration_ms,
+            sample_rate: SAMPLE_RATE_16K,
+            speaker_id: input.speaker_id,
+            language: input.language,
+            streaming_model: input.streaming_model,
+            final_model: input.final_model,
+            beam_size: input.beam_size,
+            raw_streaming_text: input
+                .raw_streaming_text
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            raw_final_text: raw_final.to_string(),
+            polished_text: input
+                .polished_text
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            user_corrected_text: None,
+            label_quality,
+            avg_token_prob: input.avg_token_prob,
+            min_token_prob: input.min_token_prob,
+            initial_prompt_used: input.initial_prompt_used,
+            app_category: input.app_category,
+            sync_status: VoiceSyncStatus::LocalOnly,
+        };
+
+        let line = serde_json::to_string(&record)?;
+        append_line_private(&self.manifest_path(), &line)?;
+
+        let max_bytes = (input.max_storage_mb.max(10) as u64) * 1024 * 1024;
+        self.prune_to_budget_locked(max_bytes)?;
+
+        Ok(Some(id))
+    }
+
+    fn prune_to_budget_locked(&self, max_bytes: u64) -> Result<()> {
+        let records = self.read_manifest_locked();
+        if records.is_empty() {
+            return Ok(());
+        }
+
+        let mut total_bytes: u64 = 0;
+        let mut sizes: Vec<u64> = Vec::with_capacity(records.len());
+        for rec in &records {
+            let sz = fs::metadata(self.root_dir.join(&rec.audio_path))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            total_bytes = total_bytes.saturating_add(sz);
+            sizes.push(sz);
+        }
+
+        if total_bytes <= max_bytes {
+            return Ok(());
+        }
+
+        // Eviction priority: lower priority number gets pruned FIRST.
+        // 0 = high-confidence pseudo_large_model (least informative)
+        // 1 = low-confidence pseudo_large_model (useful hard examples)
+        // 2 = silver_llm_polish
+        // 3 = gold_user_edit (preserve longest!)
+        let mut indices: Vec<usize> = (0..records.len()).collect();
+        indices.sort_by_key(|&i| {
+            let r = &records[i];
+            let tier: u8 = match r.label_quality {
+                VoiceLabelQuality::PseudoLargeModel => {
+                    if r.avg_token_prob.is_some_and(|p| p < 0.70) {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                VoiceLabelQuality::SilverLlmPolish => 2,
+                VoiceLabelQuality::GoldUserEdit => 3,
+            };
+            (tier, r.timestamp)
+        });
+
+        let mut removed = vec![false; records.len()];
+        for idx in indices {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            let clip_path = self.root_dir.join(&records[idx].audio_path);
+            let _ = fs::remove_file(&clip_path);
+            total_bytes = total_bytes.saturating_sub(sizes[idx]);
+            removed[idx] = true;
+        }
+
+        let kept: Vec<VoiceClipRecord> = records
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, r)| if removed[i] { None } else { Some(r) })
+            .collect();
+        self.write_manifest_locked(&kept)
+    }
+
+    pub fn stats(&self) -> VoiceDatasetStats {
+        let _io = self.io_lock.lock();
+        let records = self.read_manifest_locked();
+        let mut total_bytes: u64 = 0;
+        let mut total_duration_ms: u64 = 0;
+        let mut gold_count: usize = 0;
+        for rec in &records {
+            total_duration_ms = total_duration_ms.saturating_add(rec.duration_ms);
+            if rec.label_quality == VoiceLabelQuality::GoldUserEdit {
+                gold_count += 1;
+            }
+            if let Ok(meta) = fs::metadata(self.root_dir.join(&rec.audio_path)) {
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+        if let Ok(meta) = fs::metadata(self.manifest_path()) {
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+        let profile = self.profile_cache.lock();
+        VoiceDatasetStats {
+            clip_count: records.len(),
+            gold_count,
+            total_duration_secs: total_duration_ms as f64 / 1000.0,
+            total_bytes,
+            dataset_dir: self.root_dir.to_string_lossy().into_owned(),
+            learned_vocab_count: profile.vocab.len(),
+            correction_example_count: profile.corrections.len(),
+        }
+    }
+
+    /// Deletes all saved audio clips and `manifest.jsonl` (preserves learned vocabulary).
+    pub fn clear_dataset(&self) -> Result<()> {
+        let _io = self.io_lock.lock();
+        let clips = self.clips_dir();
+        if clips.exists() {
+            fs::remove_dir_all(&clips)
+                .with_context(|| format!("failed to delete clips dir {}", clips.display()))?;
+        }
+        let manifest = self.manifest_path();
+        if manifest.exists() {
+            fs::remove_file(&manifest)
+                .with_context(|| format!("failed to delete manifest {}", manifest.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Clears auto-learned vocabulary and few-shot correction examples.
+    pub fn clear_learned_profile(&self) -> Result<()> {
+        let _io = self.io_lock.lock();
+        let mut profile = self.profile_cache.lock();
+        *profile = LearnedVoiceProfile::default();
+        let path = self.profile_path();
+        if path.exists() {
+            fs::remove_file(&path)
+                .with_context(|| format!("failed to delete learned profile {}", path.display()))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> (PathBuf, VoiceDatasetStore) {
+        let dir = std::env::temp_dir().join(format!("hud-voice-dataset-test-{}", Uuid::new_v4()));
+        let store = VoiceDatasetStore::new(dir.clone());
+        (dir, store)
+    }
+
+    #[test]
+    fn saves_wav_manifest_and_upgrades_to_gold_on_correction() {
+        let (dir, store) = temp_store();
+        let pcm = vec![0.1f32; 16_000]; // 1.0s
+
+        let clip_id = store
+            .save_clip(NewVoiceClipInput {
+                pcm_16k: pcm,
+                speaker_id: "speaker-1".to_string(),
+                language: "en".to_string(),
+                streaming_model: Some("base.en".to_string()),
+                final_model: "large-v3-turbo-q5_0".to_string(),
+                beam_size: 3,
+                raw_streaming_text: Some("cube cuddle".to_string()),
+                raw_final_text: "update cube cuddle".to_string(),
+                polished_text: None,
+                avg_token_prob: Some(0.55),
+                min_token_prob: Some(0.22),
+                initial_prompt_used: Some("Context terms: Tauri.".to_string()),
+                app_category: "code".to_string(),
+                max_storage_mb: 500,
+            })
+            .unwrap()
+            .expect("clip should be saved");
+
+        let stats = store.stats();
+        assert_eq!(stats.clip_count, 1);
+        assert_eq!(stats.gold_count, 0);
+        assert!(stats.total_bytes > 32_000);
+
+        let updated = store
+            .record_user_correction(
+                Some(&clip_id),
+                "update cube cuddle",
+                "update kubectl",
+                &["kubectl".to_string()],
+            )
+            .unwrap();
+        assert!(updated);
+
+        let stats2 = store.stats();
+        assert_eq!(stats2.gold_count, 1);
+        assert_eq!(stats2.learned_vocab_count, 1);
+        assert_eq!(stats2.correction_example_count, 1);
+        assert_eq!(store.top_learned_terms(5), vec!["kubectl".to_string()]);
+        assert_eq!(store.recent_correction_examples(5)[0].intended, "update kubectl");
+
+        store.clear_dataset().unwrap();
+        assert_eq!(store.stats().clip_count, 0);
+        // Learned vocabulary survives clear_dataset until explicitly cleared.
+        assert_eq!(store.stats().learned_vocab_count, 1);
+        store.clear_learned_profile().unwrap();
+        assert_eq!(store.stats().learned_vocab_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_too_short_clips_and_prunes_pseudo_before_gold() {
+        let (dir, store) = temp_store();
+        // Too short (< 500ms) -> skipped
+        let short = store
+            .save_clip(NewVoiceClipInput {
+                pcm_16k: vec![0.1f32; 2_000],
+                speaker_id: "s".to_string(),
+                language: "en".to_string(),
+                streaming_model: None,
+                final_model: "base.en".to_string(),
+                beam_size: 1,
+                raw_streaming_text: None,
+                raw_final_text: "hi".to_string(),
+                polished_text: None,
+                avg_token_prob: Some(0.9),
+                min_token_prob: Some(0.9),
+                initial_prompt_used: None,
+                app_category: "other".to_string(),
+                max_storage_mb: 500,
+            })
+            .unwrap();
+        assert!(short.is_none());
+
+        // Save 1 gold clip + 1 pseudo clip, then prune to tiny budget forcing 1 eviction.
+        let gold_id = store
+            .save_clip(NewVoiceClipInput {
+                pcm_16k: vec![0.1f32; 16_000],
+                speaker_id: "s".to_string(),
+                language: "en".to_string(),
+                streaming_model: None,
+                final_model: "large-v3-turbo-q5_0".to_string(),
+                beam_size: 3,
+                raw_streaming_text: None,
+                raw_final_text: "cash layer".to_string(),
+                polished_text: None,
+                avg_token_prob: Some(0.92),
+                min_token_prob: Some(0.85),
+                initial_prompt_used: None,
+                app_category: "code".to_string(),
+                max_storage_mb: 500,
+            })
+            .unwrap()
+            .unwrap();
+        store
+            .record_user_correction(Some(&gold_id), "cash layer", "cache layer", &[])
+            .unwrap();
+
+        let _pseudo_id = store
+            .save_clip(NewVoiceClipInput {
+                pcm_16k: vec![0.1f32; 16_000],
+                speaker_id: "s".to_string(),
+                language: "en".to_string(),
+                streaming_model: None,
+                final_model: "large-v3-turbo-q5_0".to_string(),
+                beam_size: 3,
+                raw_streaming_text: None,
+                raw_final_text: "ordinary sentence".to_string(),
+                polished_text: None,
+                avg_token_prob: Some(0.95),
+                min_token_prob: Some(0.90),
+                initial_prompt_used: None,
+                app_category: "chat".to_string(),
+                max_storage_mb: 500,
+            })
+            .unwrap()
+            .unwrap();
+
+        // Force budget to ~40 KB (fits 1 WAV ~32KB, not 2 ~64KB) -> pseudo evicted, gold kept!
+        {
+            let _io = store.io_lock.lock();
+            store.prune_to_budget_locked(40_000).unwrap();
+        }
+        let stats = store.stats();
+        assert_eq!(stats.clip_count, 1);
+        assert_eq!(stats.gold_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_off_passive_terms_do_not_pollute_whisper_initial_prompt() {
+        let (dir, store) = temp_store();
+        // Seen once or twice passively -> stored in profile, but NOT injected into initial_prompt.
+        store.record_learned_terms(&["X16".to_string(), "Signify".to_string()], 1).unwrap();
+        store.record_learned_terms(&["Signify".to_string()], 1).unwrap();
+        assert!(store.top_learned_terms(8).is_empty());
+
+        // Reaching 3 sightings promotes recurring vocabulary.
+        store.record_learned_terms(&["Signify".to_string()], 1).unwrap();
+        assert_eq!(store.top_learned_terms(8), vec!["Signify".to_string()]);
+
+        // Explicit user Fix corrections start at count 3 and promote immediately.
+        store
+            .record_user_correction(None, "cube cuddle", "kubectl", &["kubectl".to_string()])
+            .unwrap();
+        let top = store.top_learned_terms(8);
+        assert!(top.iter().any(|t| t == "kubectl"));
+        assert!(top.iter().any(|t| t == "Signify"));
+        assert!(!top.iter().any(|t| t == "X16"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

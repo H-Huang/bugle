@@ -1,0 +1,3664 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Check,
+  Copy,
+  Cpu,
+  Database,
+  Download,
+  Flag,
+  FolderOpen,
+  KeyRound,
+  Keyboard,
+  Loader2,
+  Maximize2,
+  Mic,
+  Minimize2,
+  Plus,
+  RefreshCw,
+  Search,
+  Shield,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import { useTransientFlag } from "../lib/hooks";
+import { api } from "../lib/ipc";
+import { detectIsMac, formatHotkey, pasteShortcutLabel } from "../lib/platform";
+import type {
+  AgentTargetKind,
+  AppSettings,
+  AudioInputDeviceInfo,
+  DashcamSettings,
+  DashcamStatus,
+  DevRecorderStats,
+  DiscoveredSession,
+  HotkeyConfig,
+  McpClientStatus,
+  PermissionStatus,
+  ProviderKind,
+  SecretKeyStatus,
+  StealthVerification,
+  SttProviderKind,
+  TriggerRule,
+  VoiceDataCollectionMode,
+  VoiceDatasetStats,
+  WhisperModelInfo,
+} from "../types";
+import {
+  ChipInput,
+  CollapsibleSection,
+  PathPickerRow,
+  PersonalDictionaryInput,
+  SegmentedControl,
+  SettingCard,
+  SettingRow,
+  ShortcutRecorder,
+  ToggleSwitch,
+} from "./controls";
+import {
+  searchSettingsIndex,
+  type SettingsSearchEntry,
+  type SettingsTabKey,
+} from "./settingsIndex";
+
+const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
+  enabled: true,
+  paused: false,
+  autoSystemAudio: true,
+  retentionHours: 4,
+  maxDiskMb: 500,
+  ignoredAudioApps: ["Spotify", "Music", "Apple Music", "Tidal"],
+  clipsDir: null,
+  saveRawAudioInClips: false,
+};
+
+const DEFAULT_AUDIO_APP_SUGGESTIONS = [
+  "Spotify",
+  "Music",
+  "Apple Music",
+  "Tidal",
+  "Podcasts",
+  "VLC",
+  "QuickTime Player",
+  "YouTube Music",
+];
+
+const DEFAULT_BLOCKED_APP_SUGGESTIONS = [
+  "1Password",
+  "Keychain Access",
+  "Bitwarden",
+  "Passwords",
+  "Signal",
+  "Messages",
+  "Proton Pass",
+];
+
+const PRIMARY_MODEL_PRESETS: Record<ProviderKind, string[]> = {
+  openAi: ["gpt-4o", "gpt-4.1", "gpt-4o-mini"],
+  anthropic: ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"],
+  gemini: ["gemini-2.5-flash", "gemini-2.5-pro"],
+  ollama: ["qwen2.5vl:7b", "llama3.2-vision:11b"],
+  openAiCompatible: ["gpt-4o"],
+};
+
+const SHORTCUT_DEFINITIONS: Array<{
+  key: keyof HotkeyConfig;
+  label: string;
+  description: string;
+  defaultValue: string;
+}> = [
+  {
+    key: "pushToTalk",
+    label: "Voice Type (Tap / Hold)",
+    description: "Stream your voice straight into the focused input box",
+    defaultValue: "Alt+Space",
+  },
+  {
+    key: "pasteScreenshot",
+    label: "Attach Context",
+    description: "Attach smart HUD context or screenshot after speaking",
+    defaultValue: "Alt+S",
+  },
+  {
+    key: "captureAndAsk",
+    label: "Capture & Ask",
+    description: "Capture active screen and prompt the HUD assistant",
+    defaultValue: "CommandOrControl+Shift+A",
+  },
+  {
+    key: "toggleHud",
+    label: "Toggle HUD",
+    description: "Show or hide the floating Computer HUD window",
+    defaultValue: "CommandOrControl+Shift+Space",
+  },
+  {
+    key: "toggleStealth",
+    label: "Toggle Stealth Mode",
+    description: "Hide HUD, popups, Dock, and tray from screen share",
+    defaultValue: "CommandOrControl+Alt+Shift+G",
+  },
+  {
+    key: "flagIssue",
+    label: "Flag Issue (Last 60s)",
+    description: "Freeze last 60s of raw + processed audio & logs",
+    defaultValue: "CommandOrControl+Alt+Shift+F",
+  },
+  {
+    key: "modeInput",
+    label: "Input Mode",
+    description: "Focus dictation & context attachment",
+    defaultValue: "Alt+1",
+  },
+  {
+    key: "modeAsk",
+    label: "Ask Mode",
+    description: "Focus screen Q&A prompt",
+    defaultValue: "Alt+2",
+  },
+  {
+    key: "modeCall",
+    label: "Record Mode",
+    description: "Toggle live call/meeting transcript drawer",
+    defaultValue: "Alt+3",
+  },
+  {
+    key: "toggleShortcutHints",
+    label: "Show Shortcut Badges",
+    description: "Reveal keyboard shortcut hints across the HUD",
+    defaultValue: "Alt+Slash",
+  },
+];
+
+const NAV_ITEMS: Array<{
+  id: SettingsTabKey;
+  label: string;
+  shortLabel: string;
+  icon: typeof Database;
+}> = [
+  { id: "dashcam", label: "Dashcam", shortLabel: "Dashcam", icon: Database },
+  { id: "voice", label: "Voice & Dictation", shortLabel: "Voice", icon: Mic },
+  { id: "agents", label: "Agents & MCP", shortLabel: "Agents", icon: Terminal },
+  { id: "models", label: "Models & Keys", shortLabel: "Models", icon: Cpu },
+  { id: "shortcuts", label: "Shortcuts", shortLabel: "Shortcuts", icon: Keyboard },
+  { id: "privacy", label: "Privacy & Rules", shortLabel: "Privacy", icon: Shield },
+  { id: "developer", label: "Developer", shortLabel: "Dev", icon: Wrench },
+];
+
+const API_KEY_PROVIDERS = [
+  { id: "openai", name: "OpenAI", placeholder: "sk-..." },
+  { id: "anthropic", name: "Anthropic", placeholder: "sk-ant-..." },
+  { id: "gemini", name: "Google Gemini", placeholder: "AIza..." },
+  { id: "deepgram", name: "Deepgram", placeholder: "Token..." },
+  { id: "openai_compatible", name: "OpenAI-Compatible", placeholder: "Bearer key..." },
+] as const;
+
+interface Props {
+  settings: AppSettings;
+  initialTab?: SettingsTabKey;
+  dashcamStatus?: DashcamStatus | null;
+  permissions: PermissionStatus | null;
+  secretStatus: SecretKeyStatus;
+  sessions: DiscoveredSession[];
+  mcpEndpoint: string;
+  mcpTokenPath: string;
+  systemAudioBackend: string;
+  onSaveSettings: (
+    next: AppSettings,
+    opts?: { close?: boolean; silent?: boolean }
+  ) => Promise<void>;
+  onSaveSecret: (provider: string, key: string) => Promise<void>;
+  onRefreshSessions: () => Promise<void>;
+  onRequestPermission: (kind: string) => Promise<void>;
+  onClose: () => void;
+}
+
+export const SettingsDrawer = memo(function SettingsDrawer({
+  settings,
+  initialTab = "dashcam",
+  dashcamStatus,
+  permissions,
+  secretStatus,
+  sessions,
+  mcpEndpoint,
+  mcpTokenPath,
+  systemAudioBackend,
+  onSaveSettings,
+  onSaveSecret,
+  onRefreshSessions,
+  onRequestPermission,
+  onClose,
+}: Props) {
+  const [tab, setTab] = useState<SettingsTabKey>(initialTab);
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [highlightedSettingId, setHighlightedSettingId] = useState<string | null>(
+    null
+  );
+  const [expandedWindow, setExpandedWindow] = useState(false);
+  const [isWideLayout, setIsWideLayout] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const scrollPaneRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const [draft, setDraft] = useState<AppSettings>(() => ({
+    ...settings,
+    dashcam: {
+      ...DEFAULT_DASHCAM_SETTINGS,
+      ...(settings.dashcam ?? {}),
+    },
+  }));
+  const [retentionHoursText, setRetentionHoursText] = useState(
+    String(
+      settings.dashcam?.retentionHours ?? DEFAULT_DASHCAM_SETTINGS.retentionHours
+    )
+  );
+  const [maxDiskMbText, setMaxDiskMbText] = useState(
+    String(settings.dashcam?.maxDiskMb ?? DEFAULT_DASHCAM_SETTINGS.maxDiskMb)
+  );
+
+  // Auto-save state
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">(
+    "idle"
+  );
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const latestDraftRef = useRef<AppSettings>(draft);
+  const latestSettingsRef = useRef<AppSettings>(settings);
+  const saveTimerRef = useRef<number | null>(null);
+  const savedBadgeTimerRef = useRef<number | null>(null);
+  const saveSeqRef = useRef(0);
+  const pendingDebouncedRef = useRef(false);
+
+  // Auxiliary data
+  const [recentAppNames, setRecentAppNames] = useState<string[]>([]);
+  const [voiceDatasetStats, setVoiceDatasetStats] =
+    useState<VoiceDatasetStats | null>(null);
+  const [clearingDataset, setClearingDataset] = useState(false);
+  const [clearingLearnedVocab, setClearingLearnedVocab] = useState(false);
+  const [devRecorderStats, setDevRecorderStats] =
+    useState<DevRecorderStats | null>(null);
+  const [flaggingDevIssue, setFlaggingDevIssue] = useState(false);
+  const [clearingDevClips, setClearingDevClips] = useState(false);
+  const [devFlagFeedback, setDevFlagFeedback] = useState<string | null>(null);
+  const [mcpClients, setMcpClients] = useState<McpClientStatus[]>([]);
+  const [wiringClientId, setWiringClientId] = useState<string | null>(null);
+  const [mcpWireFeedback, setMcpWireFeedback] = useState<string | null>(null);
+  const [editingKeyProvider, setEditingKeyProvider] = useState<string | null>(
+    null
+  );
+  const [keyInput, setKeyInput] = useState("");
+  const [savingKey, setSavingKey] = useState(false);
+  const [keySavedToast, setKeySavedToast] = useState<{
+    text: string;
+    isError: boolean;
+  } | null>(null);
+  const keyToastTimerRef = useRef<number | null>(null);
+  const [mcpSnippet, setMcpSnippet] = useState("");
+  const [copiedSnippet, triggerCopiedSnippet] = useTransientFlag(1600);
+  const [whisperModels, setWhisperModels] = useState<WhisperModelInfo[]>([]);
+  const [audioInputDevices, setAudioInputDevices] = useState<
+    AudioInputDeviceInfo[]
+  >([]);
+  const [refreshingMics, setRefreshingMics] = useState(false);
+  const [downloadingModelId, setDownloadingModelId] = useState<string | null>(
+    null
+  );
+  const [downloadProgress, setDownloadProgress] = useState<{
+    modelId: string;
+    downloadedBytes: number;
+    totalBytes?: number | null;
+  } | null>(null);
+  const [whisperError, setWhisperError] = useState<string | null>(null);
+  const [stealthCheck, setStealthCheck] = useState<StealthVerification | null>(
+    null
+  );
+  const [verifyingStealth, setVerifyingStealth] = useState(false);
+  const refreshedModelDoneRef = useRef<string | null>(null);
+
+  const isMac = detectIsMac(permissions?.platform);
+  const pasteKey = pasteShortcutLabel(isMac);
+
+  useEffect(() => {
+    latestSettingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    latestDraftRef.current = draft;
+  }, [draft]);
+
+  // Responsive sidebar layout when window width >= 620px
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const updateWidth = () => {
+      setIsWideLayout(el.clientWidth >= 620);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Fetch recent app names once for chip suggestions
+  useEffect(() => {
+    let disposed = false;
+    api
+      .getRecentWindows()
+      .then((wins) => {
+        if (disposed || !Array.isArray(wins)) return;
+        const unique = Array.from(
+          new Set(
+            wins
+              .map((w) => w.window?.appName?.trim())
+              .filter(
+                (name): name is string =>
+                  Boolean(name) && name !== "Computer HUD"
+              )
+          )
+        );
+        setRecentAppNames(unique);
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  // Keep toolbar-toggled Stealth flag synced in draft if changed externally
+  useEffect(() => {
+    setDraft((prev) =>
+      prev.excludeFromCapture === settings.excludeFromCapture
+        ? prev
+        : { ...prev, excludeFromCapture: settings.excludeFromCapture }
+    );
+    setStealthCheck(null);
+  }, [settings.excludeFromCapture]);
+
+  const persistNormalized = useCallback(
+    async (candidate: AppSettings) => {
+      const seq = ++saveSeqRef.current;
+      pendingDebouncedRef.current = false;
+      setSaveState("saving");
+      setSaveError(null);
+      const live = latestSettingsRef.current;
+      const payload: AppSettings = {
+        ...candidate,
+        watchingEnabled: live.watchingEnabled,
+        clickThrough: live.clickThrough,
+        dashcam: {
+          ...DEFAULT_DASHCAM_SETTINGS,
+          ...(candidate.dashcam ?? {}),
+          paused: live.dashcam?.paused ?? candidate.dashcam?.paused ?? false,
+          retentionHours: Math.max(
+            1,
+            Math.min(
+              48,
+              Math.round(
+                candidate.dashcam?.retentionHours ||
+                  DEFAULT_DASHCAM_SETTINGS.retentionHours
+              )
+            )
+          ),
+          maxDiskMb: Math.max(
+            50,
+            Math.min(
+              8192,
+              Math.round(
+                candidate.dashcam?.maxDiskMb ||
+                  DEFAULT_DASHCAM_SETTINGS.maxDiskMb
+              )
+            )
+          ),
+          clipsDir: candidate.dashcam?.clipsDir?.trim() || null,
+        },
+      };
+      try {
+        await onSaveSettings(payload, { close: false, silent: true });
+        if (seq === saveSeqRef.current) {
+          setSaveState("saved");
+          if (savedBadgeTimerRef.current !== null) {
+            window.clearTimeout(savedBadgeTimerRef.current);
+          }
+          savedBadgeTimerRef.current = window.setTimeout(() => {
+            savedBadgeTimerRef.current = null;
+            setSaveState((cur) => (cur === "saved" ? "idle" : cur));
+          }, 1800);
+        }
+      } catch (err) {
+        if (seq === saveSeqRef.current) {
+          setSaveState("error");
+          setSaveError(String(err));
+        }
+      }
+    },
+    [onSaveSettings]
+  );
+
+  const commitDraft = useCallback(
+    (
+      updater: (prev: AppSettings) => AppSettings,
+      mode: "immediate" | "debounced" = "immediate"
+    ) => {
+      const next = updater(latestDraftRef.current);
+      latestDraftRef.current = next;
+      setDraft(next);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (mode === "immediate") {
+        void persistNormalized(next);
+      } else {
+        pendingDebouncedRef.current = true;
+        saveTimerRef.current = window.setTimeout(() => {
+          saveTimerRef.current = null;
+          void persistNormalized(latestDraftRef.current);
+        }, 420);
+      }
+    },
+    [persistNormalized]
+  );
+
+  const flushPendingSave = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (pendingDebouncedRef.current) {
+      void persistNormalized(latestDraftRef.current);
+    }
+  }, [persistNormalized]);
+
+  // Cleanup timers + restore expanded window size on unmount
+  useEffect(() => {
+    return () => {
+      if (keyToastTimerRef.current !== null) {
+        window.clearTimeout(keyToastTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      if (savedBadgeTimerRef.current !== null) {
+        window.clearTimeout(savedBadgeTimerRef.current);
+      }
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (pendingDebouncedRef.current) {
+        void persistNormalized(latestDraftRef.current);
+      }
+      void api.setSettingsWindowExpanded(false);
+    };
+  }, [persistNormalized]);
+
+  // Lazy-fetch tab-specific backend data
+  useEffect(() => {
+    let disposed = false;
+    if (tab === "agents" || tab === "developer") {
+      api
+        .getMcpConfigSnippet()
+        .then((snippet) => {
+          if (!disposed) setMcpSnippet(snippet);
+        })
+        .catch(() => {});
+      api
+        .getMcpClientsStatus()
+        .then((clients) => {
+          if (!disposed && Array.isArray(clients)) setMcpClients(clients);
+        })
+        .catch(() => {});
+    }
+    if (tab === "voice" || tab === "developer") {
+      api
+        .listWhisperModels()
+        .then((models) => {
+          if (!disposed) setWhisperModels(models);
+        })
+        .catch(() => {});
+      api
+        .listAudioInputDevices()
+        .then((devices) => {
+          if (!disposed) setAudioInputDevices(devices);
+        })
+        .catch(() => {});
+      api
+        .getVoiceDatasetStats()
+        .then((stats) => {
+          if (!disposed) setVoiceDatasetStats(stats);
+        })
+        .catch(() => {});
+      api
+        .getDevRecorderStats()
+        .then((stats) => {
+          if (!disposed) setDevRecorderStats(stats);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+    };
+  }, [tab]);
+
+  // Whisper download progress events
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    api
+      .onHudEvent((evt) => {
+        if (disposed) return;
+        if (evt.type === "whisperDownloadProgress") {
+          const d = evt.data;
+          if (d.error) {
+            setWhisperError(d.error);
+            setDownloadingModelId(null);
+            setDownloadProgress(null);
+          } else if (d.done) {
+            setDownloadingModelId(null);
+            setDownloadProgress(null);
+            refreshedModelDoneRef.current = d.modelId;
+            api.listWhisperModels().then(setWhisperModels).catch(() => {});
+          } else {
+            setDownloadingModelId(d.modelId);
+            setDownloadProgress({
+              modelId: d.modelId,
+              downloadedBytes: d.downloadedBytes,
+              totalBytes: d.totalBytes,
+            });
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const handleToggleExpand = async () => {
+    const next = !expandedWindow;
+    setExpandedWindow(next);
+    await api.setSettingsWindowExpanded(next);
+  };
+
+  const handleClose = () => {
+    flushPendingSave();
+    onClose();
+  };
+
+  const searchResults = useMemo(
+    () => searchSettingsIndex(searchQuery),
+    [searchQuery]
+  );
+
+  const jumpToSearchResult = useCallback((entry: SettingsSearchEntry) => {
+    setTab(entry.tab);
+    setHighlightedSettingId(entry.id);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedSettingId(null);
+    }, 2000);
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const target = scrollPaneRef.current?.querySelector(
+          `[data-setting-id="${entry.id}"]`
+        );
+        if (target && typeof target.scrollIntoView === "function") {
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      });
+    });
+  }, []);
+
+  // Shortcut duplicate conflict map
+  const shortcutConflicts = useMemo(() => {
+    const seen = new Map<string, string[]>();
+    for (const def of SHORTCUT_DEFINITIONS) {
+      const raw = (draft.hotkeys[def.key] || def.defaultValue).trim().toLowerCase();
+      if (!raw) continue;
+      const list = seen.get(raw) ?? [];
+      list.push(def.label);
+      seen.set(raw, list);
+    }
+    const conflicts: Partial<Record<keyof HotkeyConfig, string>> = {};
+    for (const def of SHORTCUT_DEFINITIONS) {
+      const raw = (draft.hotkeys[def.key] || def.defaultValue).trim().toLowerCase();
+      const labels = seen.get(raw);
+      if (labels && labels.length > 1) {
+        const other = labels.find((l) => l !== def.label);
+        if (other) conflicts[def.key] = other;
+      }
+    }
+    return conflicts;
+  }, [draft.hotkeys]);
+
+  const audioAppSuggestions = useMemo(
+    () => [...DEFAULT_AUDIO_APP_SUGGESTIONS, ...recentAppNames],
+    [recentAppNames]
+  );
+
+  const blockedAppSuggestions = useMemo(
+    () => [...DEFAULT_BLOCKED_APP_SUGGESTIONS, ...recentAppNames],
+    [recentAppNames]
+  );
+
+  const handleVerifyStealth = async () => {
+    setVerifyingStealth(true);
+    try {
+      const res = await api.verifyStealth();
+      setStealthCheck(res);
+    } catch (err) {
+      setStealthCheck({
+        enabled: draft.excludeFromCapture,
+        verified: false,
+        windowServerHidden: false,
+        screenCaptureKitChecked: false,
+        screenCaptureKitHidden: false,
+        dockAndMenuHidden: false,
+        trayHidden: false,
+        unprotectedWindowCount: 1,
+        summary: `Verification failed: ${String(err)}`,
+      });
+    } finally {
+      setVerifyingStealth(false);
+    }
+  };
+
+  const handleRefreshAudioDevices = async () => {
+    setRefreshingMics(true);
+    try {
+      const devices = await api.listAudioInputDevices();
+      setAudioInputDevices(devices);
+    } catch {
+      // Ignore transient audio device enumeration errors
+    } finally {
+      setRefreshingMics(false);
+    }
+  };
+
+  const handleDownloadWhisperModel = async (modelId: string) => {
+    setWhisperError(null);
+    setDownloadingModelId(modelId);
+    refreshedModelDoneRef.current = null;
+    try {
+      await api.downloadWhisperModel(modelId);
+      if (refreshedModelDoneRef.current !== modelId) {
+        const updated = await api.listWhisperModels();
+        setWhisperModels(updated);
+      }
+    } catch (err) {
+      setWhisperError(String(err));
+    } finally {
+      setDownloadingModelId(null);
+      setDownloadProgress(null);
+    }
+  };
+
+  const handleDeleteWhisperModel = async (modelId: string) => {
+    setWhisperError(null);
+    try {
+      const updated = await api.deleteWhisperModel(modelId);
+      setWhisperModels(updated);
+    } catch (err) {
+      setWhisperError(String(err));
+    }
+  };
+
+  const handleClearVoiceDataset = async () => {
+    setClearingDataset(true);
+    try {
+      const stats = await api.clearVoiceDataset();
+      setVoiceDatasetStats(stats);
+    } catch (err) {
+      setWhisperError(String(err));
+    } finally {
+      setClearingDataset(false);
+    }
+  };
+
+  const handleClearLearnedVocab = async () => {
+    setClearingLearnedVocab(true);
+    try {
+      const stats = await api.clearLearnedVocabulary();
+      setVoiceDatasetStats(stats);
+    } catch (err) {
+      setWhisperError(String(err));
+    } finally {
+      setClearingLearnedVocab(false);
+    }
+  };
+
+  const handleFlagDevIssue = async () => {
+    setFlaggingDevIssue(true);
+    setDevFlagFeedback(null);
+    try {
+      const res = await api.flagDevIssue({ seconds: 60 });
+      setDevFlagFeedback(
+        `Saved ${res.id} (${res.audioSeconds.toFixed(1)}s raw + processed WAV)`
+      );
+      api.getDevRecorderStats().then(setDevRecorderStats).catch(() => {});
+    } catch (err) {
+      setWhisperError(String(err));
+    } finally {
+      setFlaggingDevIssue(false);
+    }
+  };
+
+  const handleClearDevRecorderClips = async () => {
+    setClearingDevClips(true);
+    try {
+      const stats = await api.clearDevRecorderClips();
+      setDevRecorderStats(stats);
+    } catch (err) {
+      setWhisperError(String(err));
+    } finally {
+      setClearingDevClips(false);
+    }
+  };
+
+  const showKeyToast = (text: string, isError: boolean, durationMs: number) => {
+    if (keyToastTimerRef.current !== null) {
+      window.clearTimeout(keyToastTimerRef.current);
+    }
+    setKeySavedToast({ text, isError });
+    keyToastTimerRef.current = window.setTimeout(() => {
+      keyToastTimerRef.current = null;
+      setKeySavedToast(null);
+    }, durationMs);
+  };
+
+  const handleSaveKeyForProvider = async (providerId: string) => {
+    const trimmed = keyInput.trim();
+    if (!trimmed || savingKey) return;
+    setSavingKey(true);
+    try {
+      await onSaveSecret(providerId, trimmed);
+      setKeyInput("");
+      setEditingKeyProvider(null);
+      showKeyToast(`Stored ${providerId} API key in OS Keychain`, false, 2600);
+    } catch (err) {
+      showKeyToast(`Failed to store key: ${String(err)}`, true, 4000);
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleCopySnippet = async () => {
+    if (!mcpSnippet) return;
+    try {
+      await api.copyToClipboard(mcpSnippet);
+      triggerCopiedSnippet();
+    } catch {
+      // Clipboard write can fail outside native runtime
+    }
+  };
+
+  const addTriggerRule = () => {
+    const id =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? `rule-${crypto.randomUUID()}`
+        : `rule-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    commitDraft((prev) => {
+      const newRule: TriggerRule = {
+        id,
+        name: "Custom Screen Trigger",
+        enabled: true,
+        appPattern: null,
+        titlePattern: null,
+        urlPattern: null,
+        textRegex: "",
+        useWatcherLlm: false,
+        watcherPrompt: null,
+        actionPrompt: "Summarize what just popped up and suggest the next step.",
+        presetId: prev.activePresetId,
+        targetOverride: null,
+        webhookUrl: null,
+        cooldownSecs: 45,
+      };
+      return { ...prev, triggerRules: [...prev.triggerRules, newRule] };
+    }, "immediate");
+  };
+
+  const inputClass =
+    "w-full select-text rounded-lg border border-white/12 bg-slate-950/80 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder-slate-500 focus:border-sky-400/60 focus:outline-none";
+  const labelClass =
+    "block text-[10px] font-medium uppercase tracking-wider text-slate-400 mb-1";
+
+  const showSidebar = isWideLayout || expandedWindow;
+
+  const secretPresentMap: Record<string, boolean> = {
+    openai: secretStatus.openai,
+    anthropic: secretStatus.anthropic,
+    gemini: secretStatus.gemini,
+    deepgram: secretStatus.deepgram,
+    openai_compatible: secretStatus.openaiCompatible,
+  };
+
+  const renderSearchBox = (compact?: boolean) => (
+    <div className="relative">
+      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
+      <input
+        ref={searchInputRef}
+        type="text"
+        aria-label="Search settings"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && searchQuery) {
+            e.preventDefault();
+            e.stopPropagation();
+            setSearchQuery("");
+          } else if (e.key === "Enter" && searchResults.length > 0) {
+            e.preventDefault();
+            jumpToSearchResult(searchResults[0]);
+          }
+        }}
+        placeholder="Search settings…"
+        className={`w-full select-text rounded-lg border border-white/10 bg-slate-900/80 pl-7 pr-6 text-[11px] text-slate-100 placeholder-slate-500 focus:border-sky-400/55 focus:outline-none ${
+          compact ? "py-1" : "py-1.5"
+        }`}
+      />
+      {searchQuery && (
+        <button
+          type="button"
+          aria-label="Clear settings search"
+          onClick={() => setSearchQuery("")}
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-slate-100"
+        >
+          <X className="h-3 w-3" />
+        </button>
+      )}
+    </div>
+  );
+
+  const renderSearchResultsList = () => {
+    if (!searchQuery.trim()) return null;
+    return (
+      <div className="space-y-1">
+        {searchResults.length === 0 ? (
+          <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 text-[10.5px] text-slate-500">
+            No settings match &ldquo;{searchQuery.trim()}&rdquo;
+          </div>
+        ) : (
+          searchResults.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              onClick={() => jumpToSearchResult(entry)}
+              className={`flex w-full flex-col rounded-lg border px-2.5 py-1.5 text-left transition ${
+                highlightedSettingId === entry.id
+                  ? "border-sky-400/45 bg-sky-500/15"
+                  : "border-white/[0.06] bg-white/[0.025] hover:border-white/15 hover:bg-white/[0.05]"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-[11px] font-medium text-slate-100">
+                  {entry.title}
+                </span>
+                <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                  {entry.tabLabel}
+                </span>
+              </div>
+              <span className="truncate text-[9.5px] text-slate-400">
+                {entry.description}
+              </span>
+            </button>
+          ))
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className="flex flex-1 flex-col overflow-hidden border-t border-white/10 bg-slate-950/94"
+    >
+      {/* Top Settings Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="text-[12px] font-semibold tracking-tight text-slate-100">
+            Settings
+          </span>
+          {saveState === "saving" && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[9.5px] text-slate-300">
+              <Loader2 className="h-2.5 w-2.5 animate-spin text-sky-400" />
+              Saving…
+            </span>
+          )}
+          {saveState === "saved" && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9.5px] font-medium text-emerald-200">
+              <Check className="h-2.5 w-2.5" />
+              Saved
+            </span>
+          )}
+          {saveState === "error" && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/35 bg-rose-500/15 px-2 py-0.5 text-[9.5px] font-medium text-rose-200">
+              Save failed
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => void handleToggleExpand()}
+            title={
+              expandedWindow
+                ? "Restore compact HUD size"
+                : "Expand into spacious Preferences layout"
+            }
+            aria-label={
+              expandedWindow ? "Compact settings view" : "Expand settings view"
+            }
+            className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-1 text-[10px] text-slate-300 transition hover:bg-white/10 hover:text-slate-100"
+          >
+            {expandedWindow ? (
+              <>
+                <Minimize2 className="h-3 w-3" />
+                <span>Compact</span>
+              </>
+            ) : (
+              <>
+                <Maximize2 className="h-3 w-3" />
+                <span>Expand</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="Close settings"
+            className="rounded-md p-1 text-slate-400 transition hover:bg-white/10 hover:text-slate-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Compact Top Navigation (when HUD width < 620px) */}
+      {!showSidebar && (
+        <div className="space-y-2 border-b border-white/[0.08] px-3 py-2">
+          {renderSearchBox(true)}
+          {searchQuery.trim() ? (
+            <div className="max-h-40 overflow-y-auto pr-0.5">
+              {renderSearchResultsList()}
+            </div>
+          ) : (
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+              {NAV_ITEMS.map(({ id, shortLabel, icon: Icon }) => {
+                const active = tab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setTab(id)}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-medium transition ${
+                      active
+                        ? "border border-sky-400/35 bg-sky-500/20 text-sky-100"
+                        : "border border-transparent text-slate-400 hover:bg-white/[0.05] hover:text-slate-200"
+                    }`}
+                  >
+                    <Icon className="h-3 w-3" />
+                    <span>{shortLabel}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Split Body */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Orca-Style Left Sidebar (when expanded / wide) */}
+        {showSidebar && (
+          <aside className="flex w-[184px] shrink-0 flex-col gap-2 border-r border-white/[0.08] bg-slate-950/60 p-2.5">
+            {renderSearchBox(false)}
+            <div className="hud-scroll flex-1 space-y-0.5 overflow-y-auto">
+              {searchQuery.trim() ? (
+                renderSearchResultsList()
+              ) : (
+                NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+                  const active = tab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setTab(id)}
+                      className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium transition ${
+                        active
+                          ? "bg-sky-500/18 text-sky-100 ring-1 ring-sky-400/35"
+                          : "text-slate-400 hover:bg-white/[0.05] hover:text-slate-100"
+                      }`}
+                    >
+                      <Icon
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          active ? "text-sky-300" : "text-slate-500"
+                        }`}
+                      />
+                      <span className="truncate">{label}</span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* Right Scrollable Settings Content */}
+        <div
+          ref={scrollPaneRef}
+          className="hud-scroll flex-1 space-y-3 overflow-y-auto p-3 text-[11px]"
+        >
+          {/* ===================== DASHCAM ===================== */}
+          {tab === "dashcam" && (
+            <>
+              <SettingCard
+                title="Always-On Dashcam Ring Buffer"
+                description="Continuously indexes screen changes, active windows, and spoken system audio into a bounded local SQLite FTS5 ring buffer."
+                icon={<Database className="h-3.5 w-3.5 text-emerald-400" />}
+                right={
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[9.5px] font-medium ${
+                      dashcamStatus?.paused
+                        ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
+                        : "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                    }`}
+                  >
+                    {dashcamStatus?.paused ? "Paused" : "Live"}
+                  </span>
+                }
+              >
+                {dashcamStatus && (
+                  <div className="py-2.5">
+                    <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-white/[0.07] bg-slate-950/60 p-2 text-[10px]">
+                      <div>
+                        <div className="text-slate-500">Snapshots</div>
+                        <div className="font-mono font-semibold text-slate-100">
+                          {dashcamStatus.snapshotCount}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Transcript lines</div>
+                        <div className="font-mono font-semibold text-slate-100">
+                          {dashcamStatus.transcriptCount}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Disk used</div>
+                        <div className="font-mono font-semibold text-slate-100">
+                          {(dashcamStatus.diskBytes / (1024 * 1024)).toFixed(1)}{" "}
+                          / {dashcamStatus.maxDiskMb} MB
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <SettingRow
+                  settingId="dashcam-enabled"
+                  highlighted={highlightedSettingId === "dashcam-enabled"}
+                  title="Enable always-on screen & context ring buffer"
+                  description="Powers instant HUD Ask recall and MCP timeline queries."
+                >
+                  <ToggleSwitch
+                    tone="emerald"
+                    ariaLabel="Enable always-on screen & context ring buffer"
+                    checked={draft.dashcam?.enabled ?? true}
+                    onChange={(enabled) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        dashcam: {
+                          ...DEFAULT_DASHCAM_SETTINGS,
+                          ...(prev.dashcam ?? {}),
+                          enabled,
+                        },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  settingId="dashcam-auto-audio"
+                  highlighted={highlightedSettingId === "dashcam-auto-audio"}
+                  title="Auto-capture system audio when speech plays"
+                  description="Speech-gated locally. Microphone stays strictly on-demand (no permanent OS mic dot)."
+                >
+                  <ToggleSwitch
+                    tone="emerald"
+                    ariaLabel="Auto-capture system audio when speech plays"
+                    checked={draft.dashcam?.autoSystemAudio ?? true}
+                    onChange={(autoSystemAudio) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        dashcam: {
+                          ...DEFAULT_DASHCAM_SETTINGS,
+                          ...(prev.dashcam ?? {}),
+                          autoSystemAudio,
+                        },
+                      }))
+                    }
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="Retention, Ignored Apps & Clips"
+                description="Control rolling storage limits and exclude music or media players from auto-transcription."
+              >
+                <SettingRow
+                  settingId="dashcam-retention"
+                  highlighted={highlightedSettingId === "dashcam-retention"}
+                  title="Retention & Disk Cap"
+                  description="Pick a preset or enter a custom limit."
+                  vertical
+                >
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="dashcam-retention-hours"
+                          className="text-[10px] font-medium uppercase tracking-wider text-slate-400"
+                        >
+                          Retention (hours)
+                        </label>
+                        <div className="flex gap-1">
+                          {[2, 4, 8, 24].map((hrs) => {
+                            const active =
+                              (draft.dashcam?.retentionHours ?? 4) === hrs;
+                            return (
+                              <button
+                                key={hrs}
+                                type="button"
+                                onClick={() => {
+                                  setRetentionHoursText(String(hrs));
+                                  commitDraft((prev) => ({
+                                    ...prev,
+                                    dashcam: {
+                                      ...DEFAULT_DASHCAM_SETTINGS,
+                                      ...(prev.dashcam ?? {}),
+                                      retentionHours: hrs,
+                                    },
+                                  }));
+                                }}
+                                className={`rounded px-1.5 py-0.5 text-[9.5px] font-medium transition ${
+                                  active
+                                    ? "bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40"
+                                    : "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200"
+                                }`}
+                              >
+                                {hrs}h
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <input
+                        id="dashcam-retention-hours"
+                        type="number"
+                        min={1}
+                        max={48}
+                        value={retentionHoursText}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setRetentionHoursText(raw);
+                          const parsed = Number(raw);
+                          if (Number.isFinite(parsed) && parsed >= 1) {
+                            commitDraft(
+                              (prev) => ({
+                                ...prev,
+                                dashcam: {
+                                  ...DEFAULT_DASHCAM_SETTINGS,
+                                  ...(prev.dashcam ?? {}),
+                                  retentionHours: Math.max(
+                                    1,
+                                    Math.min(48, Math.round(parsed))
+                                  ),
+                                },
+                              }),
+                              "debounced"
+                            );
+                          }
+                        }}
+                        onBlur={flushPendingSave}
+                        className={inputClass}
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="dashcam-max-disk-mb"
+                          className="text-[10px] font-medium uppercase tracking-wider text-slate-400"
+                        >
+                          Disk cap (MB)
+                        </label>
+                        <div className="flex gap-1">
+                          {[250, 500, 1024].map((mb) => {
+                            const active =
+                              (draft.dashcam?.maxDiskMb ?? 500) === mb;
+                            return (
+                              <button
+                                key={mb}
+                                type="button"
+                                onClick={() => {
+                                  setMaxDiskMbText(String(mb));
+                                  commitDraft((prev) => ({
+                                    ...prev,
+                                    dashcam: {
+                                      ...DEFAULT_DASHCAM_SETTINGS,
+                                      ...(prev.dashcam ?? {}),
+                                      maxDiskMb: mb,
+                                    },
+                                  }));
+                                }}
+                                className={`rounded px-1.5 py-0.5 text-[9.5px] font-medium transition ${
+                                  active
+                                    ? "bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40"
+                                    : "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200"
+                                }`}
+                              >
+                                {mb >= 1024 ? "1 GB" : `${mb}`}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <input
+                        id="dashcam-max-disk-mb"
+                        type="number"
+                        min={50}
+                        max={8192}
+                        step={50}
+                        value={maxDiskMbText}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setMaxDiskMbText(raw);
+                          const parsed = Number(raw);
+                          if (Number.isFinite(parsed) && parsed >= 50) {
+                            commitDraft(
+                              (prev) => ({
+                                ...prev,
+                                dashcam: {
+                                  ...DEFAULT_DASHCAM_SETTINGS,
+                                  ...(prev.dashcam ?? {}),
+                                  maxDiskMb: Math.max(
+                                    50,
+                                    Math.min(8192, Math.round(parsed))
+                                  ),
+                                },
+                              }),
+                              "debounced"
+                            );
+                          }
+                        }}
+                        onBlur={flushPendingSave}
+                        className={inputClass}
+                      />
+                    </div>
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  settingId="dashcam-ignored-apps"
+                  highlighted={highlightedSettingId === "dashcam-ignored-apps"}
+                  htmlFor="dashcam-ignored-apps"
+                  title="Ignored audio apps"
+                  description="Skip automatic system-audio transcription when these apps are active. Press Enter or comma to add."
+                  vertical
+                >
+                  <ChipInput
+                    id="dashcam-ignored-apps"
+                    ariaLabel="Ignored audio apps"
+                    values={
+                      draft.dashcam?.ignoredAudioApps ??
+                      DEFAULT_DASHCAM_SETTINGS.ignoredAudioApps
+                    }
+                    onChange={(ignoredAudioApps) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        dashcam: {
+                          ...DEFAULT_DASHCAM_SETTINGS,
+                          ...(prev.dashcam ?? {}),
+                          ignoredAudioApps,
+                        },
+                      }))
+                    }
+                    placeholder="Type app name (e.g. Spotify, Podcasts)…"
+                    suggestions={audioAppSuggestions}
+                    suggestionsLabel="Quick add"
+                    emptyHint="No ignored audio apps — all system speech will be captured."
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  settingId="dashcam-clips-dir"
+                  highlighted={highlightedSettingId === "dashcam-clips-dir"}
+                  htmlFor="dashcam-clips-dir"
+                  title="Saved clips folder"
+                  description="Leave blank for default: ~/Documents/Computer HUD/Clips"
+                  vertical
+                >
+                  <PathPickerRow
+                    id="dashcam-clips-dir"
+                    kind="directory"
+                    prompt="Choose folder for exported Dashcam clips"
+                    value={draft.dashcam?.clipsDir ?? ""}
+                    placeholder="~/Documents/Computer HUD/Clips (default)"
+                    onChange={(nextPath) =>
+                      commitDraft(
+                        (prev) => ({
+                          ...prev,
+                          dashcam: {
+                            ...DEFAULT_DASHCAM_SETTINGS,
+                            ...(prev.dashcam ?? {}),
+                            clipsDir: nextPath.trim() || null,
+                          },
+                        }),
+                        "immediate"
+                      )
+                    }
+                    onPick={api.pickLocalPath}
+                    onReveal={api.revealLocalPath}
+                  />
+                </SettingRow>
+              </SettingCard>
+            </>
+          )}
+
+          {/* ===================== VOICE & DICTATION ===================== */}
+          {tab === "voice" && (
+            <>
+              <SettingCard
+                title="Microphone & Speech-to-Text"
+                description={`Push-to-Talk hotkey: ${formatHotkey(
+                  draft.hotkeys.pushToTalk,
+                  "Alt+Space",
+                  isMac
+                )}`}
+                icon={<Mic className="h-3.5 w-3.5 text-sky-300" />}
+                right={
+                  <button
+                    type="button"
+                    onClick={handleRefreshAudioDevices}
+                    disabled={refreshingMics}
+                    className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-300 transition hover:bg-white/10 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-2.5 w-2.5 ${refreshingMics ? "animate-spin" : ""}`}
+                    />
+                    Refresh Mics
+                  </button>
+                }
+              >
+                <SettingRow
+                  settingId="voice-mic"
+                  highlighted={highlightedSettingId === "voice-mic"}
+                  title="Microphone Input"
+                  description="Used for Push-to-Talk, Hands-Free VAD, and your voice in Record Mode."
+                  vertical
+                >
+                  {(() => {
+                    const defaultMic = audioInputDevices.find((d) => d.isDefault);
+                    const selectedMic = draft.stt.inputDevice || "";
+                    const selectedMissing =
+                      selectedMic !== "" &&
+                      !audioInputDevices.some((d) => d.name === selectedMic);
+                    return (
+                      <select
+                        aria-label="Microphone Input"
+                        className={inputClass}
+                        value={selectedMic}
+                        onChange={(e) =>
+                          commitDraft((prev) => ({
+                            ...prev,
+                            stt: {
+                              ...prev.stt,
+                              inputDevice: e.target.value || null,
+                            },
+                          }))
+                        }
+                      >
+                        <option value="">
+                          {defaultMic
+                            ? `System Default (${defaultMic.name})`
+                            : "System Default"}
+                        </option>
+                        {selectedMissing && (
+                          <option value={selectedMic}>
+                            {selectedMic} (Disconnected — uses System Default)
+                          </option>
+                        )}
+                        {audioInputDevices.map((dev) => (
+                          <option key={dev.name} value={dev.name}>
+                            {dev.name}
+                            {dev.isDefault ? " (System Default)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    );
+                  })()}
+                </SettingRow>
+
+                <SettingRow
+                  settingId="voice-stt-provider"
+                  highlighted={highlightedSettingId === "voice-stt-provider"}
+                  title="Speech-to-Text Engine"
+                  description="Local Whisper runs embedded in-process on Metal/CPU with no API key."
+                  vertical
+                >
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className={labelClass}>Provider</label>
+                        <select
+                          className={inputClass}
+                          value={draft.stt.provider}
+                          onChange={(e) => {
+                            const provider = e.target.value as SttProviderKind;
+                            commitDraft((prev) => ({
+                              ...prev,
+                              stt: {
+                                ...prev.stt,
+                                provider,
+                                model:
+                                  provider === "localWhisper"
+                                    ? "base.en"
+                                    : provider === "appleSpeech"
+                                      ? "on-device"
+                                      : provider === "deepgram"
+                                        ? "nova-2"
+                                        : provider === "localWhisperCli"
+                                          ? "ggml-base.en"
+                                          : "whisper-1",
+                              },
+                            }));
+                          }}
+                        >
+                          <option value="localWhisper">
+                            Local Whisper (Built-in, Offline)
+                          </option>
+                          <option value="openAiCompatible">
+                            OpenAI / Groq / Whisper HTTP
+                          </option>
+                          <option value="deepgram">Deepgram Nova</option>
+                          <option value="localWhisperCli">
+                            External whisper-cli
+                          </option>
+                          <option value="appleSpeech">
+                            Apple Speech (macOS Dictation)
+                          </option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className={labelClass}>
+                          {draft.stt.provider === "appleSpeech"
+                            ? "Locale"
+                            : draft.stt.provider === "localWhisper"
+                              ? "Language"
+                              : "Model / Language"}
+                        </label>
+                        <div className="flex gap-1.5">
+                          {draft.stt.provider !== "appleSpeech" &&
+                            draft.stt.provider !== "localWhisper" && (
+                              <input
+                                className={inputClass}
+                                value={draft.stt.model}
+                                onChange={(e) =>
+                                  commitDraft(
+                                    (prev) => ({
+                                      ...prev,
+                                      stt: { ...prev.stt, model: e.target.value },
+                                    }),
+                                    "debounced"
+                                  )
+                                }
+                                onBlur={flushPendingSave}
+                              />
+                            )}
+                          <input
+                            className={
+                              draft.stt.provider === "appleSpeech" ||
+                              draft.stt.provider === "localWhisper"
+                                ? inputClass
+                                : "w-16 rounded-lg border border-white/12 bg-slate-950/80 px-2 py-1.5 text-[11px] text-slate-100"
+                            }
+                            value={draft.stt.language}
+                            placeholder={
+                              draft.stt.provider === "appleSpeech"
+                                ? "en-US"
+                                : "en"
+                            }
+                            onChange={(e) =>
+                              commitDraft(
+                                (prev) => ({
+                                  ...prev,
+                                  stt: { ...prev.stt, language: e.target.value },
+                                }),
+                                "debounced"
+                              )
+                            }
+                            onBlur={flushPendingSave}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {draft.stt.provider === "localWhisper" ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                            Built-in Whisper Models
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              api
+                                .listWhisperModels()
+                                .then(setWhisperModels)
+                                .catch(() => {})
+                            }
+                            className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200"
+                          >
+                            <RefreshCw className="h-2.5 w-2.5" />
+                            Refresh
+                          </button>
+                        </div>
+
+                        <div className="space-y-1">
+                          {whisperModels.map((m) => {
+                            const isSelected = draft.stt.model === m.id;
+                            const isDownloading = downloadingModelId === m.id;
+                            const pct =
+                              isDownloading &&
+                              downloadProgress?.modelId === m.id &&
+                              downloadProgress.totalBytes &&
+                              downloadProgress.totalBytes > 0
+                                ? Math.min(
+                                    100,
+                                    Math.round(
+                                      (downloadProgress.downloadedBytes /
+                                        downloadProgress.totalBytes) *
+                                        100
+                                    )
+                                  )
+                                : null;
+                            return (
+                              <div
+                                key={m.id}
+                                className={`rounded-lg border px-2.5 py-1.5 text-[10.5px] transition ${
+                                  isSelected
+                                    ? "border-sky-400/45 bg-sky-500/12"
+                                    : "border-white/[0.07] bg-slate-950/60 hover:border-white/15"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                                    <input
+                                      type="radio"
+                                      name="whisperModel"
+                                      checked={isSelected}
+                                      onChange={() =>
+                                        commitDraft((prev) => ({
+                                          ...prev,
+                                          stt: {
+                                            ...prev.stt,
+                                            model: m.id,
+                                            whisperModelPath: null,
+                                          },
+                                        }))
+                                      }
+                                      className="accent-sky-400"
+                                    />
+                                    <span className="truncate font-medium text-slate-100">
+                                      {m.label}
+                                    </span>
+                                    <span className="shrink-0 text-[10px] text-slate-400">
+                                      {m.sizeMb} MB
+                                    </span>
+                                  </label>
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    {m.downloaded ? (
+                                      <>
+                                        <span className="inline-flex items-center gap-0.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] text-emerald-200">
+                                          <Check className="h-2.5 w-2.5" />
+                                          Ready
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleDeleteWhisperModel(m.id)
+                                          }
+                                          title="Delete downloaded model"
+                                          className="rounded p-0.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-200"
+                                        >
+                                          <Trash2 className="h-3 w-3" />
+                                        </button>
+                                      </>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={downloadingModelId !== null}
+                                        onClick={() =>
+                                          handleDownloadWhisperModel(m.id)
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-100 hover:bg-sky-500/25 disabled:opacity-50"
+                                      >
+                                        <Download className="h-2.5 w-2.5" />
+                                        {isDownloading
+                                          ? pct !== null
+                                            ? `${pct}%`
+                                            : "…"
+                                          : "Download"}
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                                {isDownloading && (
+                                  <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-white/10">
+                                    <div
+                                      className="h-full bg-sky-400 transition-all"
+                                      style={{ width: `${pct ?? 15}%` }}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {whisperError && (
+                          <div className="rounded-lg border border-rose-400/30 bg-rose-500/15 p-1.5 text-[10px] text-rose-200">
+                            {whisperError}
+                          </div>
+                        )}
+
+                        <div className="space-y-1 rounded-lg border border-sky-400/20 bg-sky-500/[0.06] p-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10.5px] font-medium text-sky-100">
+                              Live Streaming Model (Dual-Model)
+                            </span>
+                            <span className="rounded-full border border-sky-400/30 bg-sky-500/15 px-1.5 py-[1px] text-[9px] text-sky-200">
+                              Low Latency
+                            </span>
+                          </div>
+                          <select
+                            className={inputClass}
+                            value={draft.stt.streamingModel || "auto"}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              commitDraft((prev) => ({
+                                ...prev,
+                                stt: {
+                                  ...prev.stt,
+                                  streamingModel: val === "auto" ? null : val,
+                                },
+                              }));
+                            }}
+                          >
+                            <option value="auto">
+                              Auto Dual-Model (base.en live ~30ms → primary final)
+                            </option>
+                            <option value="tiny.en">
+                              Tiny English (tiny.en) — Ultra-Fast Live
+                            </option>
+                            <option value="base.en">
+                              Base English (base.en) — Ultra-Fast Live (~70ms)
+                            </option>
+                            <option value="small.en-q5_1">
+                              Small Q5 English (small.en-q5_1) — Fast &amp; Accurate
+                            </option>
+                            <option value="base">
+                              Base Multilingual (base) — Multilingual Live
+                            </option>
+                            <option value="same">
+                              Same as Primary Model (Single-Model)
+                            </option>
+                          </select>
+                        </div>
+
+                        <CollapsibleSection
+                          title="Custom GGML Model Override"
+                          badge={
+                            draft.stt.whisperModelPath ? (
+                              <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] text-sky-200">
+                                Custom
+                              </span>
+                            ) : (
+                              <span className="text-[9.5px] text-slate-500">
+                                Optional
+                              </span>
+                            )
+                          }
+                        >
+                          <PathPickerRow
+                            kind="file"
+                            prompt="Select custom GGML Whisper model (.bin)"
+                            value={draft.stt.whisperModelPath || ""}
+                            placeholder="Leave blank to use selected built-in model"
+                            onChange={(nextPath) =>
+                              commitDraft((prev) => ({
+                                ...prev,
+                                stt: {
+                                  ...prev.stt,
+                                  whisperModelPath: nextPath.trim() || null,
+                                },
+                              }))
+                            }
+                            onPick={api.pickLocalPath}
+                            onReveal={api.revealLocalPath}
+                          />
+                        </CollapsibleSection>
+                      </div>
+                    ) : draft.stt.provider === "appleSpeech" ? (
+                      <div className="rounded-lg border border-amber-400/20 bg-amber-500/10 p-2 text-[10px] text-amber-200">
+                        Uses macOS Speech Recognition. Enable Dictation or Siri in
+                        System Settings → Keyboard → Dictation.
+                      </div>
+                    ) : draft.stt.provider === "localWhisperCli" ? (
+                      <div className="space-y-2">
+                        <div>
+                          <label className={labelClass}>
+                            whisper-cli Binary Path
+                          </label>
+                          <PathPickerRow
+                            kind="file"
+                            prompt="Select whisper-cli binary"
+                            value={draft.stt.whisperBinPath || ""}
+                            placeholder="/opt/homebrew/bin/whisper-cli"
+                            onChange={(nextPath) =>
+                              commitDraft((prev) => ({
+                                ...prev,
+                                stt: {
+                                  ...prev.stt,
+                                  whisperBinPath: nextPath.trim() || null,
+                                },
+                              }))
+                            }
+                            onPick={api.pickLocalPath}
+                            onReveal={api.revealLocalPath}
+                          />
+                        </div>
+                        <div>
+                          <label className={labelClass}>GGML Model Path</label>
+                          <PathPickerRow
+                            kind="file"
+                            prompt="Select GGML model file"
+                            value={draft.stt.whisperModelPath || ""}
+                            placeholder="~/.cache/computer-hud/models/ggml-base.en.bin"
+                            onChange={(nextPath) =>
+                              commitDraft((prev) => ({
+                                ...prev,
+                                stt: {
+                                  ...prev.stt,
+                                  whisperModelPath: nextPath.trim() || null,
+                                },
+                              }))
+                            }
+                            onPick={api.pickLocalPath}
+                            onReveal={api.revealLocalPath}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <label className={labelClass}>STT Base URL</label>
+                        <input
+                          className={inputClass}
+                          placeholder="https://api.openai.com/v1"
+                          value={draft.stt.baseUrl || ""}
+                          onChange={(e) =>
+                            commitDraft(
+                              (prev) => ({
+                                ...prev,
+                                stt: {
+                                  ...prev.stt,
+                                  baseUrl: e.target.value || null,
+                                },
+                              }),
+                              "debounced"
+                            )
+                          }
+                          onBlur={flushPendingSave}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="Noise Gate & Hands-Free VAD"
+                description="Suppress sub-100 Hz fan/AC rumble and room noise below the gate threshold."
+              >
+                <SettingRow
+                  settingId="voice-noise-gate"
+                  highlighted={highlightedSettingId === "voice-noise-gate"}
+                  title="Mic Noise Gate Threshold"
+                  badge={
+                    <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+                      {draft.stt.vadThreshold.toFixed(3)}
+                    </span>
+                  }
+                  vertical
+                >
+                  <div className="space-y-2">
+                    <input
+                      type="range"
+                      min={0.008}
+                      max={0.12}
+                      step={0.002}
+                      value={draft.stt.vadThreshold}
+                      onChange={(e) =>
+                        commitDraft(
+                          (prev) => ({
+                            ...prev,
+                            stt: {
+                              ...prev.stt,
+                              vadThreshold: parseFloat(e.target.value),
+                            },
+                          }),
+                          "debounced"
+                        )
+                      }
+                      onMouseUp={flushPendingSave}
+                      className="w-full accent-rose-400"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        {[
+                          { label: "Quiet room", value: 0.015 },
+                          { label: "Balanced", value: 0.028 },
+                          { label: "Noisy room", value: 0.05 },
+                        ].map((preset) => {
+                          const active =
+                            Math.abs(draft.stt.vadThreshold - preset.value) <
+                            0.003;
+                          return (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() =>
+                                commitDraft((prev) => ({
+                                  ...prev,
+                                  stt: { ...prev.stt, vadThreshold: preset.value },
+                                }))
+                              }
+                              className={`rounded-md border px-2 py-0.5 text-[10px] transition ${
+                                active
+                                  ? "border-rose-400/50 bg-rose-500/20 text-rose-200"
+                                  : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.08]"
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <span className="text-[9.5px] text-slate-500">
+                        Tip: macOS Menu Bar → Voice Isolation
+                      </span>
+                    </div>
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  title="Hands-Free Voice Activity Detection (VAD)"
+                  description="Listen continuously with a 0.5s pre-roll buffer and auto-transcribe completed utterances."
+                >
+                  <ToggleSwitch
+                    tone="rose"
+                    ariaLabel="Hands-Free Voice Activity Detection"
+                    checked={draft.stt.enableVad}
+                    onChange={(enableVad) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        stt: { ...prev.stt, enableVad },
+                      }))
+                    }
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="Personalization & Accent Accuracy"
+                description="Teach custom spelling, heard-as aliases, and decoding accuracy."
+                icon={<Sparkles className="h-3.5 w-3.5 text-sky-300" />}
+              >
+                <SettingRow
+                  settingId="voice-dictionary"
+                  highlighted={highlightedSettingId === "voice-dictionary"}
+                  title="Personal Dictionary"
+                  description="Fixes spelling & aliases in <1 ms on every live pass and biases Whisper’s prompt."
+                  vertical
+                >
+                  <PersonalDictionaryInput
+                    values={draft.stt.customVocabulary ?? []}
+                    onChange={(customVocabulary) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        stt: { ...prev.stt, customVocabulary },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="Final Pass Decoding"
+                  description="Higher beam search improves accent accuracy on final polish."
+                >
+                  <SegmentedControl
+                    size="xs"
+                    ariaLabel="Final Pass Decoding"
+                    value={String(draft.stt.finalPassBeamSize ?? 3)}
+                    options={[
+                      { value: "1", label: "Fast" },
+                      { value: "3", label: "Balanced" },
+                      { value: "5", label: "Max" },
+                    ]}
+                    onChange={(val) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        stt: {
+                          ...prev.stt,
+                          finalPassBeamSize: parseInt(val, 10) || 3,
+                        },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="Remove filler words"
+                  description="Instantly strips “um”, “uh”, and “er” while preserving acronyms & punctuation."
+                >
+                  <ToggleSwitch
+                    ariaLabel="Remove filler words"
+                    checked={draft.stt.removeFillerWords ?? true}
+                    onChange={(removeFillerWords) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        stt: { ...prev.stt, removeFillerWords },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="Bias Whisper with active screen terms"
+                  description="Reads visible code symbols and window titles to improve proper nouns."
+                >
+                  <ToggleSwitch
+                    ariaLabel="Bias Whisper with active screen terms"
+                    checked={draft.stt.useScreenContextPrompt ?? true}
+                    onChange={(useScreenContextPrompt) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        stt: { ...prev.stt, useScreenContextPrompt },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="Auto-learn frequent vocabulary"
+                  description={
+                    <span>
+                      Learns technical terms as you dictate ·{" "}
+                      <strong className="text-slate-200">
+                        {voiceDatasetStats?.learnedVocabCount ?? 0}
+                      </strong>{" "}
+                      terms,{" "}
+                      <strong className="text-slate-200">
+                        {voiceDatasetStats?.correctionExampleCount ?? 0}
+                      </strong>{" "}
+                      fixes
+                      {((voiceDatasetStats?.learnedVocabCount ?? 0) > 0 ||
+                        (voiceDatasetStats?.correctionExampleCount ?? 0) > 0) && (
+                        <button
+                          type="button"
+                          disabled={clearingLearnedVocab}
+                          onClick={handleClearLearnedVocab}
+                          className="ml-2 text-rose-300 underline-offset-2 hover:text-rose-200 hover:underline disabled:opacity-50"
+                        >
+                          Clear learned
+                        </button>
+                      )}
+                    </span>
+                  }
+                >
+                  <ToggleSwitch
+                    ariaLabel="Auto-learn frequent vocabulary"
+                    checked={draft.stt.autoLearnVocabulary ?? true}
+                    onChange={(autoLearnVocabulary) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        stt: { ...prev.stt, autoLearnVocabulary },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="Smart Accent Polish"
+                  description="Only runs on low-confidence utterances using screen context & past edits via your configured LLM."
+                >
+                  <ToggleSwitch
+                    ariaLabel="Smart Accent Polish"
+                    checked={draft.stt.smartPolish ?? false}
+                    onChange={(smartPolish) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        stt: { ...prev.stt, smartPolish },
+                      }))
+                    }
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="Per-App Voice Routing (Type vs Ask HUD)"
+                description="Choose which apps receive live voice typing and which apps route your voice to Ask HUD with automatic screenshot & page context."
+                icon={<Keyboard className="h-3.5 w-3.5 text-amber-300" />}
+              >
+                <SettingRow
+                  settingId="voice-app-routing"
+                  highlighted={highlightedSettingId === "voice-app-routing"}
+                  title="Default voice action"
+                  description="Coding apps types into Orca, editors, & terminals while asking HUD about Chrome/web pages."
+                >
+                  <SegmentedControl
+                    size="xs"
+                    ariaLabel="Default voice action"
+                    value={draft.voiceAppRouting?.mode ?? "codingApps"}
+                    options={[
+                      { value: "codingApps", label: "Coding apps" },
+                      { value: "allApps", label: "All apps" },
+                      { value: "selectedAppsOnly", label: "Selected only" },
+                    ]}
+                    onChange={(mode) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        voiceAppRouting: {
+                          mode,
+                          typeApps: prev.voiceAppRouting?.typeApps ?? [],
+                          askApps: prev.voiceAppRouting?.askApps ?? [],
+                        },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  stacked
+                  title="Always Type into these apps"
+                  description="Voice live-types straight into the focused input in these apps (overrides default)."
+                >
+                  <ChipInput
+                    ariaLabel="Always Type into these apps"
+                    tone="emerald"
+                    values={draft.voiceAppRouting?.typeApps ?? []}
+                    placeholder="Add app name (e.g. Orca, Slack, Notion)…"
+                    suggestions={[
+                      "Orca",
+                      "Cursor",
+                      "Visual Studio Code",
+                      "Ghostty",
+                      "Warp",
+                      "Slack",
+                      "Notion",
+                    ]}
+                    emptyHint="No custom Type overrides yet — Coding apps auto-type into Orca, IDEs, and terminals."
+                    onChange={(typeApps) => {
+                      const lowerSet = new Set(
+                        typeApps.map((a) => a.trim().toLowerCase())
+                      );
+                      commitDraft((prev) => ({
+                        ...prev,
+                        voiceAppRouting: {
+                          mode: prev.voiceAppRouting?.mode ?? "codingApps",
+                          typeApps,
+                          askApps: (prev.voiceAppRouting?.askApps ?? []).filter(
+                            (a) => !lowerSet.has(a.trim().toLowerCase())
+                          ),
+                        },
+                      }));
+                    }}
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  stacked
+                  title="Always Ask HUD in these apps"
+                  description="Voice asks the HUD AI using a fresh screenshot, URL, and OCR of the page instead of typing."
+                >
+                  <ChipInput
+                    ariaLabel="Always Ask HUD in these apps"
+                    tone="slate"
+                    values={draft.voiceAppRouting?.askApps ?? []}
+                    placeholder="Add app name (e.g. Google Chrome, Safari, Preview)…"
+                    suggestions={[
+                      "Google Chrome",
+                      "Safari",
+                      "Arc",
+                      "Firefox",
+                      "Preview",
+                      "Finder",
+                    ]}
+                    emptyHint="No custom Ask overrides yet — under Coding apps default, browsers & readers already Ask HUD."
+                    onChange={(askApps) => {
+                      const lowerSet = new Set(
+                        askApps.map((a) => a.trim().toLowerCase())
+                      );
+                      commitDraft((prev) => ({
+                        ...prev,
+                        voiceAppRouting: {
+                          mode: prev.voiceAppRouting?.mode ?? "codingApps",
+                          typeApps: (prev.voiceAppRouting?.typeApps ?? []).filter(
+                            (a) => !lowerSet.has(a.trim().toLowerCase())
+                          ),
+                          askApps,
+                        },
+                      }));
+                    }}
+                  />
+                </SettingRow>
+              </SettingCard>
+            </>
+          )}
+
+          {/* ===================== AGENTS & MCP ===================== */}
+          {tab === "agents" && (
+            <>
+              <SettingCard
+                title="Coding Agent Integrations (MCP + Auto-Rule)"
+                description="Enable MCP to wire Computer HUD’s live screen & memory tools into an agent, and Auto-Rule so it proactively checks what you’re seeing."
+                icon={<Terminal className="h-3.5 w-3.5 text-sky-400" />}
+              >
+                <div
+                  data-setting-id="agents-mcp"
+                  className={`space-y-2 py-2.5 transition-all duration-300 ${
+                    highlightedSettingId === "agents-mcp"
+                      ? "-mx-2 rounded-lg bg-sky-500/12 px-2 ring-1 ring-sky-400/55"
+                      : ""
+                  }`}
+                >
+                  {mcpClients.length === 0 ? (
+                    <div className="text-[10.5px] text-slate-400">
+                      Detecting installed coding agents…
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {mcpClients.map((client) => {
+                        const busy = wiringClientId === client.id;
+                        return (
+                          <div
+                            key={client.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-slate-950/60 px-2.5 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-100">
+                                <span>{client.name}</span>
+                                {client.configured && !client.needsUpdate ? (
+                                  <span className="rounded-full border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.2 text-[9px] text-emerald-200">
+                                    Connected
+                                  </span>
+                                ) : client.needsUpdate ? (
+                                  <span className="rounded-full border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.2 text-[9px] text-amber-200">
+                                    Update needed
+                                  </span>
+                                ) : client.detected ? (
+                                  <span className="rounded-full border border-white/10 bg-white/[0.06] px-1.5 py-0.2 text-[9px] text-slate-300">
+                                    Detected
+                                  </span>
+                                ) : (
+                                  <span className="rounded-full border border-white/5 bg-white/[0.03] px-1.5 py-0.2 text-[9px] text-slate-500">
+                                    Not detected
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className="truncate font-mono text-[9.5px] text-slate-500"
+                                title={client.configPath}
+                              >
+                                {client.configPath}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-2">
+                              {client.rulePath && (
+                                <div
+                                  className="flex items-center gap-1.5"
+                                  title={
+                                    client.ruleInstalled
+                                      ? `Auto-context rule active at ${client.rulePath}`
+                                      : `Install always-on auto-context rule at ${client.rulePath}`
+                                  }
+                                >
+                                  <span className="text-[9.5px] text-slate-400">
+                                    Rule
+                                  </span>
+                                  <ToggleSwitch
+                                    tone="emerald"
+                                    disabled={busy}
+                                    ariaLabel={`Toggle auto-context rule for ${client.name}`}
+                                    checked={client.ruleInstalled}
+                                    onChange={async (nextEnabled) => {
+                                      setWiringClientId(client.id);
+                                      setMcpWireFeedback(null);
+                                      try {
+                                        const res =
+                                          await api.setMcpRuleEnabled(
+                                            client.id,
+                                            nextEnabled
+                                          );
+                                        setMcpClients((prev) =>
+                                          prev.map((c) =>
+                                            c.id === res.client.id
+                                              ? res.client
+                                              : c
+                                          )
+                                        );
+                                        setMcpWireFeedback(res.message);
+                                      } catch (err) {
+                                        setMcpWireFeedback(
+                                          `Failed to toggle rule for ${client.name}: ${String(err)}`
+                                        );
+                                      } finally {
+                                        setWiringClientId(null);
+                                      }
+                                    }}
+                                  />
+                                </div>
+                              )}
+
+                              {client.needsUpdate ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setWiringClientId(client.id);
+                                    setMcpWireFeedback(null);
+                                    try {
+                                      const res = await api.installMcpClient(
+                                        client.id,
+                                        client.ruleInstalled
+                                      );
+                                      setMcpClients((prev) =>
+                                        prev.map((c) =>
+                                          c.id === res.client.id
+                                            ? res.client
+                                            : c
+                                        )
+                                      );
+                                      setMcpWireFeedback(res.message);
+                                    } catch (err) {
+                                      setMcpWireFeedback(
+                                        `Failed to update ${client.name}: ${String(err)}`
+                                      );
+                                    } finally {
+                                      setWiringClientId(null);
+                                    }
+                                  }}
+                                  className="rounded-md border border-amber-400/45 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+                                >
+                                  {busy ? "Updating…" : "Update MCP"}
+                                </button>
+                              ) : (
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-[9.5px] text-slate-400">
+                                    MCP
+                                  </span>
+                                  <ToggleSwitch
+                                    tone="sky"
+                                    disabled={busy}
+                                    ariaLabel={`Toggle MCP for ${client.name}`}
+                                    checked={client.configured}
+                                    onChange={async (enable) => {
+                                      setWiringClientId(client.id);
+                                      setMcpWireFeedback(null);
+                                      try {
+                                        const res = enable
+                                          ? await api.installMcpClient(
+                                              client.id,
+                                              Boolean(client.rulePath)
+                                            )
+                                          : await api.uninstallMcpClient(
+                                              client.id
+                                            );
+                                        setMcpClients((prev) =>
+                                          prev.map((c) =>
+                                            c.id === res.client.id
+                                              ? res.client
+                                              : c
+                                          )
+                                        );
+                                        setMcpWireFeedback(res.message);
+                                      } catch (err) {
+                                        setMcpWireFeedback(
+                                          `Failed to update ${client.name}: ${String(err)}`
+                                        );
+                                      } finally {
+                                        setWiringClientId(null);
+                                      }
+                                    }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {mcpWireFeedback && (
+                    <p className="text-[10px] text-emerald-300">
+                      {mcpWireFeedback}
+                    </p>
+                  )}
+                </div>
+
+                <SettingRow
+                  settingId="agents-input-context"
+                  highlighted={highlightedSettingId === "agents-input-context"}
+                  title="Automatic Post-Dictation Context"
+                  description="Append smart [HUD Context | …] trailer when dictating into coding apps."
+                >
+                  <SegmentedControl
+                    size="xs"
+                    ariaLabel="Automatic Post-Dictation Context"
+                    value={draft.inputContextMode ?? "codingApps"}
+                    options={[
+                      { value: "codingApps", label: "Coding apps" },
+                      { value: "always", label: "All apps" },
+                      { value: "off", label: "Off" },
+                    ]}
+                    onChange={(inputContextMode) =>
+                      commitDraft((prev) => ({ ...prev, inputContextMode }))
+                    }
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="Live Agent Target Routing"
+                description="Choose how dictation and Ask actions deliver output."
+                right={
+                  <button
+                    type="button"
+                    onClick={onRefreshSessions}
+                    className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-white/10"
+                  >
+                    <RefreshCw className="h-2.5 w-2.5" />
+                    Refresh Sessions
+                  </button>
+                }
+              >
+                <SettingRow
+                  settingId="agents-routing"
+                  highlighted={highlightedSettingId === "agents-routing"}
+                  title="Target Mode"
+                  vertical
+                >
+                  <div className="space-y-2">
+                    <select
+                      className={inputClass}
+                      value={draft.activeTarget.kind}
+                      onChange={(e) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          activeTarget: {
+                            ...prev.activeTarget,
+                            kind: e.target.value as AgentTargetKind,
+                          },
+                        }))
+                      }
+                    >
+                      <option value="directVlm">
+                        Direct Streaming VLM (HUD Q&amp;A / Interviews)
+                      </option>
+                      <option value="focusedAppPaste">
+                        Focused Input — Live Dictation &amp; Context Paste (
+                        {isMac ? "⌥Space / ⌥S" : "Alt+Space / Alt+S"})
+                      </option>
+                      <option value="focusedAppAiDraft">
+                        Focused Input — AI Draft → Paste (AI → {pasteKey})
+                      </option>
+                      <option value="orcaTerminal">
+                        Live Orca Agent Terminal (agy / Claude / Codex)
+                      </option>
+                      <option value="tmuxPane">Live tmux Pane</option>
+                      <option value="activeTerminal">
+                        {isMac
+                          ? "macOS Terminal App Paste"
+                          : "Active Terminal App Paste"}
+                      </option>
+                      <option value="managedAntigravity">
+                        Managed Antigravity Agent (SDK)
+                      </option>
+                    </select>
+
+                    {draft.activeTarget.kind === "orcaTerminal" &&
+                      (() => {
+                        const orcaOnly = sessions.filter(
+                          (s) => s.kind === "orcaTerminal"
+                        );
+                        const selectedHandle =
+                          draft.activeTarget.orcaTerminalHandle || "";
+                        const selectedMissing =
+                          selectedHandle !== "" &&
+                          !orcaOnly.some((s) => s.id === selectedHandle);
+                        return (
+                          <div>
+                            <label className={labelClass}>
+                              Live Orca Terminal
+                            </label>
+                            <select
+                              className={inputClass}
+                              value={selectedHandle}
+                              onChange={(e) => {
+                                const handle = e.target.value;
+                                const match = orcaOnly.find(
+                                  (s) => s.id === handle
+                                );
+                                commitDraft((prev) => ({
+                                  ...prev,
+                                  activeTarget: {
+                                    ...prev.activeTarget,
+                                    orcaTerminalHandle: handle || null,
+                                    orcaTerminalLabel:
+                                      match?.label ||
+                                      (handle === selectedHandle
+                                        ? prev.activeTarget.orcaTerminalLabel
+                                        : null),
+                                  },
+                                }));
+                              }}
+                            >
+                              <option value="">
+                                -- Choose an Orca terminal --
+                              </option>
+                              {selectedMissing && (
+                                <option value={selectedHandle}>
+                                  {draft.activeTarget.orcaTerminalLabel ||
+                                    selectedHandle}{" "}
+                                  (Disconnected)
+                                </option>
+                              )}
+                              {orcaOnly.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })()}
+
+                    {draft.activeTarget.kind === "tmuxPane" && (
+                      <div>
+                        <label className={labelClass}>tmux Target Pane</label>
+                        <input
+                          className={inputClass}
+                          placeholder="main:0.0"
+                          value={draft.activeTarget.tmuxTarget || ""}
+                          onChange={(e) =>
+                            commitDraft(
+                              (prev) => ({
+                                ...prev,
+                                activeTarget: {
+                                  ...prev.activeTarget,
+                                  tmuxTarget: e.target.value || null,
+                                },
+                              }),
+                              "debounced"
+                            )
+                          }
+                          onBlur={flushPendingSave}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  title="Attach screenshot path"
+                  description="Include the saved screenshot path when sending to a terminal or agent."
+                >
+                  <ToggleSwitch
+                    ariaLabel="Attach screenshot path"
+                    checked={draft.activeTarget.includeScreenshotPath}
+                    onChange={(includeScreenshotPath) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        activeTarget: {
+                          ...prev.activeTarget,
+                          includeScreenshotPath,
+                        },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="Auto-submit (Enter)"
+                  description="Press Enter automatically after pasting into a target agent."
+                >
+                  <ToggleSwitch
+                    ariaLabel="Auto-submit Enter"
+                    checked={draft.activeTarget.autoSubmit}
+                    onChange={(autoSubmit) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        activeTarget: { ...prev.activeTarget, autoSubmit },
+                      }))
+                    }
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <CollapsibleSection
+                title="Manual MCP JSON & Endpoint Details"
+                badge={
+                  <span className="font-mono text-[9.5px] text-sky-300/80">
+                    {mcpEndpoint}
+                  </span>
+                }
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="select-text truncate text-[10px] text-slate-400">
+                      Token: <code className="text-slate-300">{mcpTokenPath}</code>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleCopySnippet}
+                      disabled={!mcpSnippet}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                    >
+                      {copiedSnippet ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-400" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          Copy JSON
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <pre className="max-h-36 select-text overflow-auto rounded-lg border border-white/10 bg-slate-950 p-2 font-mono text-[10px] text-sky-200">
+                    {mcpSnippet || "Loading MCP config…"}
+                  </pre>
+                </div>
+              </CollapsibleSection>
+            </>
+          )}
+
+          {/* ===================== MODELS & KEYS ===================== */}
+          {tab === "models" && (
+            <>
+              <SettingCard
+                title="Primary Streaming Model (Tier 2)"
+                description="Used for HUD Ask, Record copilot answers, and Smart Accent Polish."
+                icon={<Cpu className="h-3.5 w-3.5 text-sky-400" />}
+              >
+                <SettingRow
+                  settingId="models-primary"
+                  highlighted={highlightedSettingId === "models-primary"}
+                  title="Provider & Model"
+                  vertical
+                >
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className={labelClass}>Provider</label>
+                        <select
+                          className={inputClass}
+                          value={draft.primaryModel.provider}
+                          onChange={(e) => {
+                            const provider = e.target.value as ProviderKind;
+                            const defaultModel =
+                              PRIMARY_MODEL_PRESETS[provider][0];
+                            const defaultBase =
+                              provider === "ollama"
+                                ? "http://127.0.0.1:11434"
+                                : null;
+                            commitDraft((prev) => ({
+                              ...prev,
+                              primaryModel: {
+                                ...prev.primaryModel,
+                                provider,
+                                model: defaultModel,
+                                baseUrl: defaultBase,
+                              },
+                            }));
+                          }}
+                        >
+                          <option value="openAi">OpenAI</option>
+                          <option value="anthropic">Anthropic</option>
+                          <option value="gemini">Google Gemini</option>
+                          <option value="ollama">Ollama (Local)</option>
+                          <option value="openAiCompatible">
+                            OpenAI-Compatible
+                          </option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className={labelClass}>Model ID</label>
+                        <input
+                          className={inputClass}
+                          value={draft.primaryModel.model}
+                          onChange={(e) =>
+                            commitDraft(
+                              (prev) => ({
+                                ...prev,
+                                primaryModel: {
+                                  ...prev.primaryModel,
+                                  model: e.target.value,
+                                },
+                              }),
+                              "debounced"
+                            )
+                          }
+                          onBlur={flushPendingSave}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="text-[9.5px] text-slate-500">
+                        Presets:
+                      </span>
+                      {PRIMARY_MODEL_PRESETS[draft.primaryModel.provider].map(
+                        (preset) => {
+                          const active = draft.primaryModel.model === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() =>
+                                commitDraft((prev) => ({
+                                  ...prev,
+                                  primaryModel: {
+                                    ...prev.primaryModel,
+                                    model: preset,
+                                  },
+                                }))
+                              }
+                              className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] transition ${
+                                active
+                                  ? "border-sky-400/45 bg-sky-500/20 text-sky-100"
+                                  : "border-white/10 bg-white/[0.03] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200"
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          );
+                        }
+                      )}
+                    </div>
+
+                    <div>
+                      <label className={labelClass}>
+                        Custom Base URL (optional)
+                      </label>
+                      <input
+                        className={inputClass}
+                        placeholder="http://127.0.0.1:11434 or https://api.openai.com/v1"
+                        value={draft.primaryModel.baseUrl || ""}
+                        onChange={(e) =>
+                          commitDraft(
+                            (prev) => ({
+                              ...prev,
+                              primaryModel: {
+                                ...prev.primaryModel,
+                                baseUrl: e.target.value || null,
+                              },
+                            }),
+                            "debounced"
+                          )
+                        }
+                        onBlur={flushPendingSave}
+                      />
+                    </div>
+                  </div>
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="API Keys (OS Keychain / Env Fallback)"
+                description="Stored encrypted in your OS Keychain. Never written to settings.json."
+                icon={<KeyRound className="h-3.5 w-3.5 text-sky-400" />}
+              >
+                <div
+                  data-setting-id="models-keys"
+                  className={`space-y-1.5 py-2.5 transition-all duration-300 ${
+                    highlightedSettingId === "models-keys"
+                      ? "-mx-2 rounded-lg bg-sky-500/12 px-2 ring-1 ring-sky-400/55"
+                      : ""
+                  }`}
+                >
+                  {API_KEY_PROVIDERS.map((prov) => {
+                    const configured = Boolean(secretPresentMap[prov.id]);
+                    const isEditing = editingKeyProvider === prov.id;
+                    return (
+                      <div
+                        key={prov.id}
+                        className="rounded-lg border border-white/[0.07] bg-slate-950/60 px-2.5 py-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] font-medium text-slate-100">
+                              {prov.name}
+                            </span>
+                            <span
+                              className={`rounded-full border px-1.5 py-0.2 text-[9px] ${
+                                configured
+                                  ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                                  : "border-white/10 bg-white/[0.04] text-slate-500"
+                              }`}
+                            >
+                              {configured ? "Configured" : "Not set"}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditing) {
+                                setEditingKeyProvider(null);
+                                setKeyInput("");
+                              } else {
+                                setEditingKeyProvider(prov.id);
+                                setKeyInput("");
+                              }
+                            }}
+                            className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-slate-200 transition hover:bg-white/10"
+                          >
+                            {isEditing
+                              ? "Cancel"
+                              : configured
+                                ? "Update"
+                                : "Set Key"}
+                          </button>
+                        </div>
+
+                        {isEditing && (
+                          <div className="mt-2 flex items-center gap-1.5">
+                            <input
+                              type="password"
+                              autoFocus
+                              aria-label={`${prov.name} API key`}
+                              className={inputClass}
+                              placeholder={prov.placeholder}
+                              value={keyInput}
+                              onChange={(e) => setKeyInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void handleSaveKeyForProvider(prov.id);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              disabled={savingKey || !keyInput.trim()}
+                              onClick={() =>
+                                void handleSaveKeyForProvider(prov.id)
+                              }
+                              className="shrink-0 rounded-lg border border-sky-400/40 bg-sky-500/20 px-2.5 py-1.5 text-[10.5px] font-medium text-sky-100 hover:bg-sky-500/30 disabled:opacity-45"
+                            >
+                              {savingKey ? "Saving…" : "Store"}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {keySavedToast && (
+                    <p
+                      className={`pt-0.5 text-[10px] break-words ${
+                        keySavedToast.isError
+                          ? "text-rose-300"
+                          : "text-emerald-300"
+                      }`}
+                    >
+                      {keySavedToast.text}
+                    </p>
+                  )}
+                </div>
+              </SettingCard>
+
+              <SettingCard
+                title="Watcher Classifier Model (Tier 1)"
+                description="Optional lightweight model for proactive screen trigger classification."
+                right={
+                  <ToggleSwitch
+                    ariaLabel="Enable LLM Watcher"
+                    checked={draft.useWatcherModel}
+                    onChange={(useWatcherModel) =>
+                      commitDraft((prev) => ({ ...prev, useWatcherModel }))
+                    }
+                  />
+                }
+              >
+                {draft.useWatcherModel && (
+                  <SettingRow
+                    settingId="models-watcher"
+                    highlighted={highlightedSettingId === "models-watcher"}
+                    title="Watcher Configuration"
+                    vertical
+                  >
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className={labelClass}>Watcher Provider</label>
+                          <select
+                            className={inputClass}
+                            value={draft.watcherModel.provider}
+                            onChange={(e) => {
+                              const provider = e.target.value as ProviderKind;
+                              const defaultModel =
+                                provider === "anthropic"
+                                  ? "claude-3-5-haiku-latest"
+                                  : provider === "gemini"
+                                    ? "gemini-2.5-flash"
+                                    : provider === "ollama"
+                                      ? "qwen2.5vl:3b"
+                                      : "gpt-4o-mini";
+                              const defaultBase =
+                                provider === "ollama"
+                                  ? "http://127.0.0.1:11434"
+                                  : null;
+                              commitDraft((prev) => ({
+                                ...prev,
+                                watcherModel: {
+                                  ...prev.watcherModel,
+                                  provider,
+                                  model: defaultModel,
+                                  baseUrl: defaultBase,
+                                },
+                              }));
+                            }}
+                          >
+                            <option value="ollama">Ollama (Local)</option>
+                            <option value="gemini">Google Gemini</option>
+                            <option value="openAi">OpenAI</option>
+                            <option value="anthropic">Anthropic</option>
+                            <option value="openAiCompatible">
+                              OpenAI-Compatible
+                            </option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className={labelClass}>Watcher Model</label>
+                          <input
+                            className={inputClass}
+                            value={draft.watcherModel.model}
+                            onChange={(e) =>
+                              commitDraft(
+                                (prev) => ({
+                                  ...prev,
+                                  watcherModel: {
+                                    ...prev.watcherModel,
+                                    model: e.target.value,
+                                  },
+                                }),
+                                "debounced"
+                              )
+                            }
+                            onBlur={flushPendingSave}
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className={labelClass}>Watcher Base URL</label>
+                        <input
+                          className={inputClass}
+                          placeholder="http://127.0.0.1:11434"
+                          value={draft.watcherModel.baseUrl || ""}
+                          onChange={(e) =>
+                            commitDraft(
+                              (prev) => ({
+                                ...prev,
+                                watcherModel: {
+                                  ...prev.watcherModel,
+                                  baseUrl: e.target.value || null,
+                                },
+                              }),
+                              "debounced"
+                            )
+                          }
+                          onBlur={flushPendingSave}
+                        />
+                      </div>
+                    </div>
+                  </SettingRow>
+                )}
+              </SettingCard>
+            </>
+          )}
+
+          {/* ===================== SHORTCUTS ===================== */}
+          {tab === "shortcuts" && (
+            <SettingCard
+              title="Global Keyboard Shortcuts"
+              description="Click any keycap to record a new shortcut (Esc to cancel). Changes apply immediately."
+              icon={<Keyboard className="h-3.5 w-3.5 text-sky-300" />}
+            >
+              <div
+                data-setting-id="shortcuts-global"
+                className={`divide-y divide-white/[0.05] transition-all duration-300 ${
+                  highlightedSettingId === "shortcuts-global"
+                    ? "-mx-2 rounded-lg bg-sky-500/12 px-2 ring-1 ring-sky-400/55"
+                    : ""
+                }`}
+              >
+                {SHORTCUT_DEFINITIONS.map((def) => (
+                  <SettingRow
+                    key={def.key}
+                    title={def.label}
+                    description={def.description}
+                  >
+                    <ShortcutRecorder
+                      label={def.label}
+                      value={draft.hotkeys[def.key] ?? def.defaultValue}
+                      defaultValue={def.defaultValue}
+                      isMac={isMac}
+                      conflictWith={shortcutConflicts[def.key]}
+                      onChange={(nextCombo) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          hotkeys: {
+                            ...prev.hotkeys,
+                            [def.key]: nextCombo,
+                          },
+                        }))
+                      }
+                    />
+                  </SettingRow>
+                ))}
+              </div>
+            </SettingCard>
+          )}
+
+          {/* ===================== PRIVACY & RULES ===================== */}
+          {tab === "privacy" && (
+            <>
+              <SettingCard
+                title="Stealth Mode & Privacy Guard"
+                description="Control screen-share invisibility and apps that are never captured or indexed."
+                icon={<Shield className="h-3.5 w-3.5 text-emerald-400" />}
+                right={
+                  <button
+                    type="button"
+                    onClick={handleVerifyStealth}
+                    disabled={verifyingStealth}
+                    className="inline-flex items-center gap-1 rounded-md border border-purple-400/30 bg-purple-500/15 px-2 py-0.5 text-[10px] font-medium text-purple-200 transition hover:bg-purple-500/25 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-2.5 w-2.5 ${verifyingStealth ? "animate-spin" : ""}`}
+                    />
+                    {verifyingStealth ? "Verifying…" : "Verify Stealth"}
+                  </button>
+                }
+              >
+                <SettingRow
+                  settingId="privacy-stealth"
+                  highlighted={highlightedSettingId === "privacy-stealth"}
+                  title="Stealth Mode (Hide from Screen Share)"
+                  description={
+                    <span>
+                      Hides HUD, popups, Dock &amp; menu bar icon. Toggle anytime
+                      with{" "}
+                      <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[9.5px] text-purple-200">
+                        {formatHotkey(
+                          draft.hotkeys.toggleStealth,
+                          "CommandOrControl+Alt+Shift+G",
+                          isMac
+                        )}
+                      </kbd>
+                      .
+                    </span>
+                  }
+                >
+                  <ToggleSwitch
+                    tone="purple"
+                    ariaLabel="Stealth Mode"
+                    checked={draft.excludeFromCapture}
+                    onChange={(excludeFromCapture) =>
+                      commitDraft((prev) => ({ ...prev, excludeFromCapture }))
+                    }
+                  />
+                </SettingRow>
+
+                {stealthCheck && (
+                  <div className="py-2">
+                    <div
+                      className={`rounded-lg border px-2.5 py-2 text-[10px] leading-relaxed ${
+                        stealthCheck.verified
+                          ? "border-emerald-400/25 bg-emerald-500/10 text-emerald-200"
+                          : stealthCheck.enabled
+                            ? "border-amber-400/30 bg-amber-500/10 text-amber-200"
+                            : "border-white/10 bg-white/[0.03] text-slate-300"
+                      }`}
+                    >
+                      <div className="font-medium">{stealthCheck.summary}</div>
+                      {stealthCheck.enabled && (
+                        <div className="mt-1 flex flex-wrap gap-2 text-[9.5px] opacity-90">
+                          <span>
+                            WindowServer:{" "}
+                            {stealthCheck.windowServerHidden
+                              ? "✓ hidden"
+                              : "✗ visible"}
+                          </span>
+                          <span>
+                            ScreenCaptureKit:{" "}
+                            {!stealthCheck.screenCaptureKitChecked
+                              ? "— unchecked"
+                              : stealthCheck.screenCaptureKitHidden
+                                ? "✓ hidden"
+                                : "✗ visible"}
+                          </span>
+                          <span>
+                            Dock/Menu:{" "}
+                            {stealthCheck.dockAndMenuHidden
+                              ? "✓ hidden"
+                              : "✗ visible"}
+                          </span>
+                          <span>
+                            Tray:{" "}
+                            {stealthCheck.trayHidden ? "✓ hidden" : "✗ visible"}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <SettingRow
+                  settingId="privacy-blocked-apps"
+                  highlighted={highlightedSettingId === "privacy-blocked-apps"}
+                  htmlFor="privacy-blocked-apps-input"
+                  title="Blocked Apps"
+                  description="Screen capture, OCR, and flight recording pause automatically whenever these apps are focused."
+                  vertical
+                >
+                  <ChipInput
+                    id="privacy-blocked-apps-input"
+                    ariaLabel="Blocked Apps"
+                    tone="rose"
+                    values={draft.privacy.blockedApps}
+                    onChange={(blockedApps) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        privacy: { ...prev.privacy, blockedApps },
+                      }))
+                    }
+                    placeholder="Add sensitive app (e.g. 1Password, Keychain Access)…"
+                    suggestions={blockedAppSuggestions}
+                    suggestionsLabel="Presets & recent"
+                    emptyHint="No blocked apps configured."
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="Pause on Incognito / Private windows"
+                  description="Automatically redact browser windows in Private or Incognito mode."
+                >
+                  <ToggleSwitch
+                    tone="emerald"
+                    ariaLabel="Pause on Incognito or Private windows"
+                    checked={draft.privacy.pauseOnIncognito}
+                    onChange={(pauseOnIncognito) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        privacy: { ...prev.privacy, pauseOnIncognito },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={
+                    isMac
+                      ? "On-device OCR (Apple Vision)"
+                      : "On-device OCR (Tesseract CLI)"
+                  }
+                  description="Extracts searchable screen text locally without sending images to the cloud."
+                >
+                  <ToggleSwitch
+                    ariaLabel="On-device OCR"
+                    checked={draft.enableOcr}
+                    onChange={(enableOcr) =>
+                      commitDraft((prev) => ({ ...prev, enableOcr }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="Show window switches in Activity Log"
+                  description="Switches are always logged in the trajectory ring even when hidden from the HUD list."
+                >
+                  <ToggleSwitch
+                    ariaLabel="Show window switches in Activity Log"
+                    checked={Boolean(draft.showContextSwitchesInActivityLog)}
+                    onChange={(showContextSwitchesInActivityLog) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        showContextSwitchesInActivityLog,
+                      }))
+                    }
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="Proactive Screen Trigger Rules"
+                description="Run automated prompts whenever an active URL or on-screen text matches a pattern."
+                right={
+                  <button
+                    type="button"
+                    onClick={addTriggerRule}
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add Rule
+                  </button>
+                }
+              >
+                <div
+                  data-setting-id="privacy-triggers"
+                  className={`space-y-2 py-2.5 transition-all duration-300 ${
+                    highlightedSettingId === "privacy-triggers"
+                      ? "-mx-2 rounded-lg bg-sky-500/12 px-2 ring-1 ring-sky-400/55"
+                      : ""
+                  }`}
+                >
+                  {draft.triggerRules.length === 0 ? (
+                    <div className="text-[10.5px] text-slate-500">
+                      No screen trigger rules configured.
+                    </div>
+                  ) : (
+                    draft.triggerRules.map((rule) => (
+                      <div
+                        key={rule.id}
+                        className="space-y-1.5 rounded-lg border border-white/[0.08] bg-slate-950/60 p-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <ToggleSwitch
+                              tone="emerald"
+                              ariaLabel={`Toggle rule ${rule.name}`}
+                              checked={rule.enabled}
+                              onChange={(enabled) =>
+                                commitDraft((prev) => ({
+                                  ...prev,
+                                  triggerRules: prev.triggerRules.map((r) =>
+                                    r.id === rule.id ? { ...r, enabled } : r
+                                  ),
+                                }))
+                              }
+                            />
+                            <input
+                              className="min-w-0 flex-1 select-text bg-transparent text-[11px] font-medium text-slate-100 focus:outline-none"
+                              value={rule.name}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                commitDraft(
+                                  (prev) => ({
+                                    ...prev,
+                                    triggerRules: prev.triggerRules.map((r) =>
+                                      r.id === rule.id ? { ...r, name: val } : r
+                                    ),
+                                  }),
+                                  "debounced"
+                                );
+                              }}
+                              onBlur={flushPendingSave}
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            aria-label={`Delete rule ${rule.name}`}
+                            onClick={() =>
+                              commitDraft((prev) => ({
+                                ...prev,
+                                triggerRules: prev.triggerRules.filter(
+                                  (r) => r.id !== rule.id
+                                ),
+                              }))
+                            }
+                            className="rounded p-1 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <input
+                            className={inputClass}
+                            placeholder="URL pattern (regex)"
+                            value={rule.urlPattern || ""}
+                            onChange={(e) => {
+                              const val = e.target.value || null;
+                              commitDraft(
+                                (prev) => ({
+                                  ...prev,
+                                  triggerRules: prev.triggerRules.map((r) =>
+                                    r.id === rule.id
+                                      ? { ...r, urlPattern: val }
+                                      : r
+                                  ),
+                                }),
+                                "debounced"
+                              );
+                            }}
+                            onBlur={flushPendingSave}
+                          />
+                          <input
+                            className={inputClass}
+                            placeholder="Text regex"
+                            value={rule.textRegex || ""}
+                            onChange={(e) => {
+                              const val = e.target.value || null;
+                              commitDraft(
+                                (prev) => ({
+                                  ...prev,
+                                  triggerRules: prev.triggerRules.map((r) =>
+                                    r.id === rule.id
+                                      ? { ...r, textRegex: val }
+                                      : r
+                                  ),
+                                }),
+                                "debounced"
+                              );
+                            }}
+                            onBlur={flushPendingSave}
+                          />
+                        </div>
+                        <input
+                          className={inputClass}
+                          placeholder="Prompt sent when triggered"
+                          value={rule.actionPrompt}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            commitDraft(
+                              (prev) => ({
+                                ...prev,
+                                triggerRules: prev.triggerRules.map((r) =>
+                                  r.id === rule.id
+                                    ? { ...r, actionPrompt: val }
+                                    : r
+                                ),
+                              }),
+                              "debounced"
+                            );
+                          }}
+                          onBlur={flushPendingSave}
+                        />
+                      </div>
+                    ))
+                  )}
+                </div>
+              </SettingCard>
+
+              {permissions && permissions.platform === "macos" && (
+                <SettingCard title="macOS Permissions">
+                  <div
+                    data-setting-id="privacy-permissions"
+                    className={`space-y-1.5 py-2.5 text-[10.5px] transition-all duration-300 ${
+                      highlightedSettingId === "privacy-permissions"
+                        ? "-mx-2 rounded-lg bg-sky-500/12 px-2 ring-1 ring-sky-400/55"
+                        : ""
+                    }`}
+                  >
+                    {[
+                      {
+                        key: "screenRecording",
+                        label: "Screen Recording (Required for screen view)",
+                        granted: permissions.screenRecording,
+                      },
+                      {
+                        key: "microphone",
+                        label: "Microphone (Required for voice)",
+                        granted: permissions.microphone,
+                      },
+                      {
+                        key: "accessibility",
+                        label: "Accessibility (Deeper window text & typing)",
+                        granted: permissions.accessibility,
+                      },
+                    ].map((item) => (
+                      <div
+                        key={item.key}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-slate-950/60 px-2.5 py-1.5"
+                      >
+                        <span className="text-slate-300">{item.label}</span>
+                        {item.granted ? (
+                          <span className="rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9.5px] text-emerald-200">
+                            Granted
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onRequestPermission(item.key)}
+                            className="rounded-md border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/25"
+                          >
+                            Open Settings
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {draft.stt.provider === "appleSpeech" && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-slate-950/60 px-2.5 py-1.5">
+                        <span className="text-slate-300">
+                          Speech Recognition (Apple Speech STT)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onRequestPermission("speechRecognition")}
+                          className="rounded-md border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:bg-white/10"
+                        >
+                          Open Settings
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </SettingCard>
+              )}
+            </>
+          )}
+
+          {/* ===================== DEVELOPER ===================== */}
+          {tab === "developer" && (
+            <>
+              <SettingCard
+                title="Dev Flight Recorder"
+                description="5-min raw pre-DSP audio ring in RAM, rolling utterance clips, and searchable daily JSONL timeline for diagnosing voice issues."
+                icon={<Flag className="h-3.5 w-3.5 text-amber-300" />}
+                right={
+                  <ToggleSwitch
+                    tone="amber"
+                    ariaLabel="Enable Dev Flight Recorder"
+                    checked={draft.devRecorder?.enabled ?? false}
+                    onChange={(enabled) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        devRecorder: {
+                          enabled,
+                          clipRetentionMins:
+                            prev.devRecorder?.clipRetentionMins ?? 30,
+                          maxClipStorageMb:
+                            prev.devRecorder?.maxClipStorageMb ?? 120,
+                        },
+                      }))
+                    }
+                  />
+                }
+              >
+                <SettingRow
+                  settingId="dev-flight-recorder"
+                  highlighted={highlightedSettingId === "dev-flight-recorder"}
+                  title="Recorder Status & Actions"
+                  description={
+                    devRecorderStats ? (
+                      <span>
+                        Ring:{" "}
+                        <strong className="text-slate-200">
+                          {devRecorderStats.ringActive
+                            ? `${devRecorderStats.ringSeconds.toFixed(0)}s`
+                            : "off"}
+                        </strong>
+                        {devRecorderStats.privacyPaused && " (privacy paused)"}
+                        {" · "}Clips:{" "}
+                        <strong className="text-slate-200">
+                          {devRecorderStats.clipCount}
+                        </strong>{" "}
+                        (
+                        {(
+                          devRecorderStats.totalClipBytes /
+                          (1024 * 1024)
+                        ).toFixed(1)}{" "}
+                        MB) · Flags:{" "}
+                        <strong className="text-amber-200">
+                          {devRecorderStats.flagCount}
+                        </strong>
+                      </span>
+                    ) : (
+                      "Loading recorder stats…"
+                    )
+                  }
+                  vertical
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <select
+                      className="rounded-md border border-white/10 bg-slate-900/90 px-2 py-1 text-[10px] text-slate-200 outline-none"
+                      value={String(draft.devRecorder?.clipRetentionMins ?? 30)}
+                      onChange={(e) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          devRecorder: {
+                            enabled: prev.devRecorder?.enabled ?? false,
+                            clipRetentionMins: Number(e.target.value),
+                            maxClipStorageMb:
+                              prev.devRecorder?.maxClipStorageMb ?? 120,
+                          },
+                        }))
+                      }
+                    >
+                      <option value="15">Keep: 15 min</option>
+                      <option value="30">Keep: 30 min</option>
+                      <option value="60">Keep: 60 min</option>
+                      <option value="120">Keep: 2 hr</option>
+                    </select>
+                    <select
+                      className="rounded-md border border-white/10 bg-slate-900/90 px-2 py-1 text-[10px] text-slate-200 outline-none"
+                      value={String(draft.devRecorder?.maxClipStorageMb ?? 120)}
+                      onChange={(e) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          devRecorder: {
+                            enabled: prev.devRecorder?.enabled ?? false,
+                            clipRetentionMins:
+                              prev.devRecorder?.clipRetentionMins ?? 30,
+                            maxClipStorageMb: Number(e.target.value),
+                          },
+                        }))
+                      }
+                    >
+                      <option value="60">Cap: 60 MB</option>
+                      <option value="120">Cap: 120 MB</option>
+                      <option value="250">Cap: 250 MB</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={flaggingDevIssue}
+                      onClick={handleFlagDevIssue}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                    >
+                      <Flag className="h-3 w-3" />
+                      {flaggingDevIssue ? "Saving…" : "Flag Last 60s"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void api.openDevRecorderFolder()}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      Folder
+                    </button>
+                    {(devRecorderStats?.clipCount ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        disabled={clearingDevClips}
+                        onClick={handleClearDevRecorderClips}
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        {clearingDevClips ? "Clearing…" : "Clear Clips"}
+                      </button>
+                    )}
+                  </div>
+                  {devFlagFeedback && (
+                    <div className="mt-1.5 text-[10px] text-emerald-300">
+                      {devFlagFeedback}
+                    </div>
+                  )}
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="Local Voice Dataset (Model Improvement)"
+                description="Saves 16 kHz WAV clips + manifest.jsonl strictly on this device for fine-tuning. Blocked & incognito apps are always skipped."
+                icon={<Database className="h-3.5 w-3.5 text-emerald-300" />}
+                right={
+                  <SegmentedControl
+                    size="xs"
+                    ariaLabel="Local Voice Dataset Mode"
+                    value={draft.stt.dataCollection?.mode ?? "off"}
+                    options={[
+                      { value: "off", label: "Off" },
+                      { value: "localOnly", label: "Save Locally" },
+                    ]}
+                    onChange={(mode: VoiceDataCollectionMode) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        stt: {
+                          ...prev.stt,
+                          dataCollection: {
+                            mode,
+                            maxStorageMb:
+                              prev.stt.dataCollection?.maxStorageMb ?? 500,
+                            speakerId: prev.stt.dataCollection?.speakerId ?? "",
+                          },
+                        },
+                      }))
+                    }
+                  />
+                }
+              >
+                <SettingRow
+                  settingId="dev-dataset"
+                  highlighted={highlightedSettingId === "dev-dataset"}
+                  title="Dataset Storage"
+                  description={
+                    <span>
+                      <strong className="text-slate-100">
+                        {voiceDatasetStats?.clipCount ?? 0}
+                      </strong>{" "}
+                      clips ·{" "}
+                      <strong className="text-slate-100">
+                        {((voiceDatasetStats?.totalDurationSecs ?? 0) / 60).toFixed(
+                          1
+                        )}
+                      </strong>{" "}
+                      min ·{" "}
+                      <strong className="text-slate-100">
+                        {(
+                          (voiceDatasetStats?.totalBytes ?? 0) /
+                          (1024 * 1024)
+                        ).toFixed(1)}
+                      </strong>{" "}
+                      MB
+                      {(voiceDatasetStats?.goldCount ?? 0) > 0 && (
+                        <>
+                          {" · "}
+                          <strong className="text-emerald-300">
+                            {voiceDatasetStats?.goldCount} fixed
+                          </strong>
+                        </>
+                      )}
+                    </span>
+                  }
+                  vertical
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <select
+                      title="Max local dataset storage"
+                      className="rounded-md border border-white/10 bg-slate-900 px-2 py-1 text-[10px] text-slate-300 focus:outline-none"
+                      value={String(draft.stt.dataCollection?.maxStorageMb ?? 500)}
+                      onChange={(e) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          stt: {
+                            ...prev.stt,
+                            dataCollection: {
+                              mode: prev.stt.dataCollection?.mode ?? "off",
+                              maxStorageMb: parseInt(e.target.value, 10) || 500,
+                              speakerId:
+                                prev.stt.dataCollection?.speakerId ?? "",
+                            },
+                          },
+                        }))
+                      }
+                    >
+                      <option value="250">Cap: 250 MB</option>
+                      <option value="500">Cap: 500 MB</option>
+                      <option value="1000">Cap: 1 GB</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => void api.openVoiceDatasetFolder()}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      Folder
+                    </button>
+                    {(voiceDatasetStats?.clipCount ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        disabled={clearingDataset}
+                        onClick={handleClearVoiceDataset}
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        {clearingDataset ? "Deleting…" : "Delete All"}
+                      </button>
+                    )}
+                  </div>
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard title="Runtime Diagnostics">
+                <SettingRow title="System Audio Backend">
+                  <span className="font-mono text-[10px] text-slate-300">
+                    {systemAudioBackend}
+                  </span>
+                </SettingRow>
+                <SettingRow title="Local MCP Endpoint">
+                  <span className="select-text font-mono text-[10px] text-sky-300">
+                    {mcpEndpoint}
+                  </span>
+                </SettingRow>
+              </SettingCard>
+            </>
+          )}
+        </div>
+      </div>
+
+      {saveError && (
+        <div className="border-t border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[10px] text-rose-200 break-words">
+          Failed to save settings: {saveError}
+        </div>
+      )}
+    </div>
+  );
+});
+
+export default SettingsDrawer;

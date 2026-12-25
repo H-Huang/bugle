@@ -1,0 +1,1026 @@
+//! Zero-latency (<1 ms) deterministic text post-processing for live & finalized dictation:
+//!
+//! 1. Smart filler-word removal (`um`, `uh`, `er`, `erm`, `ah`, `hmm`, etc.) that preserves
+//!    sentence capitalization, trailing punctuation, and ALL-CAPS acronyms (`ER`, `UM`).
+//! 2. Personal dictionary spelling normalization with:
+//!    - explicit `"heard as"` aliases (`Antigravity = anti gravity | anti-gravity`)
+//!    - exact case-insensitive canonical casing (`tauri` -> `Tauri`, `whisper.cpp` -> `whisper.cpp`)
+//!    - exact two-word compound joins (`type script` -> `TypeScript` when `TypeScript` is in the dictionary)
+//!    - conservative phonetic + edit-distance near-miss matching (terms >= 5 ASCII letters,
+//!      guarded by a common-English-word protection filter so ordinary words are never rewritten).
+
+/// Parsed personal vocabulary entry (`"Term"` or `"Term = alias 1 | alias 2"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabEntry {
+    pub term: String,
+    pub heard_as: Vec<String>,
+}
+
+/// Parses a single user vocabulary string.
+///
+/// Supported formats:
+/// - `"Tauri"` -> `VocabEntry { term: "Tauri", heard_as: [] }`
+/// - `"Tauri = Tory | Towery"` -> `VocabEntry { term: "Tauri", heard_as: ["Tory", "Towery"] }`
+pub fn parse_vocabulary_entry(raw: &str) -> Option<VocabEntry> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((left, right)) = trimmed.split_once('=') {
+        let term = left.trim();
+        if term.chars().count() < 2 {
+            return None;
+        }
+        let heard_as: Vec<String> = right
+            .split('|')
+            .map(|s| s.trim())
+            .filter(|s| s.chars().count() >= 2 && !s.eq_ignore_ascii_case(term))
+            .map(ToString::to_string)
+            .collect();
+        Some(VocabEntry {
+            term: term.to_string(),
+            heard_as,
+        })
+    } else if trimmed.chars().count() >= 2 {
+        Some(VocabEntry {
+            term: trimmed.to_string(),
+            heard_as: Vec::new(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Extracts clean canonical terms (stripping any `= alias1 | alias2` suffix) for Whisper's `initial_prompt`.
+pub fn extract_canonical_terms(raw_entries: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in raw_entries {
+        if let Some(entry) = parse_vocabulary_entry(raw) {
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&entry.term))
+            {
+                out.push(entry.term);
+            }
+        }
+    }
+    out
+}
+
+/// Configuration for the deterministic dictation text pipeline.
+#[derive(Debug, Clone)]
+pub struct DictationTextPipeline {
+    pub remove_fillers: bool,
+    entries: Vec<CompiledEntry>,
+    aliases: Vec<CompiledAlias>,
+    single_word_terms: Vec<CompiledNearMissTerm>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledEntry {
+    term: String,
+    lower_tokens: Vec<String>,
+    lower_joined: String,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledAlias {
+    alias_tokens: Vec<String>,
+    term: String,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledNearMissTerm {
+    term: String,
+    lower: String,
+    sound: String,
+}
+
+impl DictationTextPipeline {
+    pub fn new(remove_fillers: bool, raw_vocabulary: &[String]) -> Self {
+        let mut entries = Vec::new();
+        let mut aliases = Vec::new();
+        let mut single_word_terms = Vec::new();
+
+        for raw in raw_vocabulary {
+            let Some(parsed) = parse_vocabulary_entry(raw) else {
+                continue;
+            };
+            let lower_tokens = split_match_tokens(&parsed.term);
+            if lower_tokens.is_empty() {
+                continue;
+            }
+            let lower_joined = lower_tokens.concat();
+
+            for alias in &parsed.heard_as {
+                let alias_tokens = split_match_tokens(alias);
+                if !alias_tokens.is_empty() {
+                    aliases.push(CompiledAlias {
+                        alias_tokens,
+                        term: parsed.term.clone(),
+                    });
+                }
+            }
+
+            if lower_tokens.len() == 1
+                && parsed.term.len() >= 5
+                && parsed.term.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                let lower = parsed.term.to_ascii_lowercase();
+                if !is_common_english_word(&lower) {
+                    let sound = sound_key(&lower);
+                    single_word_terms.push(CompiledNearMissTerm {
+                        term: parsed.term.clone(),
+                        lower,
+                        sound,
+                    });
+                }
+            }
+
+            entries.push(CompiledEntry {
+                term: parsed.term,
+                lower_tokens,
+                lower_joined,
+            });
+        }
+
+        // Longest multi-word aliases and terms first so multi-word matches win over sub-words.
+        aliases.sort_by(|a, b| {
+            b.alias_tokens
+                .len()
+                .cmp(&a.alias_tokens.len())
+                .then_with(|| b.term.len().cmp(&a.term.len()))
+        });
+        entries.sort_by(|a, b| {
+            b.lower_tokens
+                .len()
+                .cmp(&a.lower_tokens.len())
+                .then_with(|| b.term.len().cmp(&a.term.len()))
+        });
+
+        Self {
+            remove_fillers,
+            entries,
+            aliases,
+            single_word_terms,
+        }
+    }
+
+    pub fn is_noop(&self) -> bool {
+        !self.remove_fillers && self.entries.is_empty()
+    }
+
+    /// Applies filler removal followed by dictionary normalization in <1 ms.
+    pub fn apply(&self, text: &str) -> String {
+        if text.trim().is_empty() || self.is_noop() {
+            return text.to_string();
+        }
+        let step1 = if self.remove_fillers {
+            remove_filler_words(text)
+        } else {
+            text.to_string()
+        };
+        if step1.trim().is_empty() || self.entries.is_empty() {
+            return step1;
+        }
+        self.apply_dictionary(&step1)
+    }
+
+    fn apply_dictionary(&self, text: &str) -> String {
+        let spans = scan_word_spans(text);
+        if spans.is_empty() {
+            return text.to_string();
+        }
+
+        let mut out = String::with_capacity(text.len() + 16);
+        let mut byte_cursor = 0usize;
+        let mut i = 0usize;
+
+        while i < spans.len() {
+            // 1. Explicit `heard_as` aliases (longest token sequence first)
+            if let Some((consumed, replacement)) = self.match_alias_at(text, &spans, i) {
+                let start = spans[i].start;
+                let end = spans[i + consumed - 1].end;
+                out.push_str(&text[byte_cursor..start]);
+                out.push_str(replacement);
+                byte_cursor = end;
+                i += consumed;
+                continue;
+            }
+
+            // 2. Exact case-insensitive canonical term (multi-word or single-word, including `whisper.cpp`)
+            if let Some((consumed, replacement)) = self.match_exact_term_at(text, &spans, i) {
+                let start = spans[i].start;
+                let end = spans[i + consumed - 1].end;
+                out.push_str(&text[byte_cursor..start]);
+                out.push_str(replacement);
+                byte_cursor = end;
+                i += consumed;
+                continue;
+            }
+
+            // 3. Exact 2-word compound join for single-word terms len >= 6 (e.g. "type script" -> "TypeScript")
+            if i + 1 < spans.len() && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start]) {
+                let joined = format!("{}{}", spans[i].lower, spans[i + 1].lower);
+                if joined.len() >= 6 {
+                    if let Some(entry) = self
+                        .entries
+                        .iter()
+                        .find(|e| e.lower_tokens.len() == 1 && e.lower_joined == joined)
+                    {
+                        out.push_str(&text[byte_cursor..spans[i].start]);
+                        out.push_str(&entry.term);
+                        byte_cursor = spans[i + 1].end;
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+
+            // 4. Conservative phonetic near-miss matching for single ASCII words >= 4 chars
+            if let Some(replacement) = self.match_near_miss(&spans[i].lower) {
+                out.push_str(&text[byte_cursor..spans[i].start]);
+                out.push_str(replacement);
+                byte_cursor = spans[i].end;
+                i += 1;
+                continue;
+            }
+
+            i += 1;
+        }
+
+        out.push_str(&text[byte_cursor..]);
+        out
+    }
+
+    fn match_alias_at<'a>(
+        &'a self,
+        text: &str,
+        spans: &[WordSpan],
+        idx: usize,
+    ) -> Option<(usize, &'a str)> {
+        for alias in &self.aliases {
+            let n = alias.alias_tokens.len();
+            if idx + n > spans.len() {
+                continue;
+            }
+            let mut matched = true;
+            for k in 0..n {
+                if spans[idx + k].lower != alias.alias_tokens[k] {
+                    matched = false;
+                    break;
+                }
+                if k + 1 < n && !is_simple_word_gap(&text[spans[idx + k].end..spans[idx + k + 1].start]) {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some((n, &alias.term));
+            }
+        }
+        None
+    }
+
+    fn match_exact_term_at<'a>(
+        &'a self,
+        text: &str,
+        spans: &[WordSpan],
+        idx: usize,
+    ) -> Option<(usize, &'a str)> {
+        for entry in &self.entries {
+            let n = entry.lower_tokens.len();
+            if idx + n > spans.len() {
+                continue;
+            }
+            let mut matched = true;
+            for k in 0..n {
+                if spans[idx + k].lower != entry.lower_tokens[k] {
+                    matched = false;
+                    break;
+                }
+                if k + 1 < n && !is_simple_word_gap(&text[spans[idx + k].end..spans[idx + k + 1].start]) {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some((n, &entry.term));
+            }
+        }
+        None
+    }
+
+    fn match_near_miss(&self, word_lower: &str) -> Option<&str> {
+        if self.single_word_terms.is_empty()
+            || word_lower.len() < 4
+            || !word_lower.bytes().all(|b| b.is_ascii_alphabetic())
+            || is_common_english_word(word_lower)
+        {
+            return None;
+        }
+        // Never near-miss rewrite a word that is already an exact dictionary term.
+        if self
+            .entries
+            .iter()
+            .any(|e| e.lower_tokens.len() == 1 && e.lower_tokens[0] == word_lower)
+        {
+            return None;
+        }
+
+        let word_sound = sound_key(word_lower);
+        let mut best: Option<(&str, usize)> = None;
+
+        for candidate in &self.single_word_terms {
+            let len_diff = word_lower.len().abs_diff(candidate.lower.len());
+            if len_diff > 2 {
+                continue;
+            }
+            let dist = levenshtein_ascii(word_lower, &candidate.lower);
+            let max_phonetic_dist = if candidate.lower.len() >= 8 { 3 } else { 2 };
+            let phonetic_match = !word_sound.is_empty()
+                && word_sound == candidate.sound
+                && dist <= max_phonetic_dist;
+            let strict_typo_match = candidate.lower.len() >= 7
+                && dist == 1
+                && word_lower.as_bytes().first() == candidate.lower.as_bytes().first();
+
+            if phonetic_match || strict_typo_match {
+                match best {
+                    None => best = Some((&candidate.term, dist)),
+                    Some((_, prev_dist)) if dist < prev_dist => {
+                        best = Some((&candidate.term, dist));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        best.map(|(term, _)| term)
+    }
+}
+
+/// Drops standalone non-lexical filler sounds (`um`, `uh`, `er`, `erm`, `ah`, `hmm`, etc.)
+/// while preserving sentence capitalization, trailing periods/question marks, and ALL-CAPS acronyms.
+pub fn remove_filler_words(text: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+
+    let spans = scan_word_spans(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+
+    let caseless = !text.chars().any(|c| c.is_lowercase());
+    let mut has_any_filler = false;
+    let mut is_filler_span = vec![false; spans.len()];
+
+    for (idx, span) in spans.iter().enumerate() {
+        let raw = &text[span.start..span.end];
+        if is_filler_token(&span.lower) {
+            // Preserve ALL-CAPS acronyms like "ER" or "UM" in normal mixed-case text.
+            let is_all_caps = raw.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+            if !caseless && is_all_caps && raw.len() >= 2 {
+                continue;
+            }
+            // Don't strip if glued to a hyphenated compound (e.g. "um-hmm" or "er-diagram").
+            let prev_char = text[..span.start].chars().next_back();
+            let next_char = text[span.end..].chars().next();
+            if matches!(prev_char, Some('-' | '_' | '/' | '.'))
+                || matches!(next_char, Some('-' | '_' | '/'))
+            {
+                continue;
+            }
+            is_filler_span[idx] = true;
+            has_any_filler = true;
+        }
+    }
+
+    if !has_any_filler {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut capitalize_next = false;
+
+    for (idx, span) in spans.iter().enumerate() {
+        if !is_filler_span[idx] {
+            continue;
+        }
+
+        // Append everything before this filler span.
+        let before_chunk = &text[cursor..span.start];
+        append_with_optional_cap(&mut out, before_chunk, &mut capitalize_next);
+
+        // Determine if we are at the start of the whole string or right after sentence-ending punctuation.
+        let trimmed_before = out.trim_end();
+        let at_sentence_start = trimmed_before.is_empty()
+            || matches!(trimmed_before.chars().last(), Some('.' | '?' | '!' | '\n'));
+
+        // Inspect punctuation immediately following the filler (e.g. ", " or "... " or ".").
+        let rest = &text[span.end..];
+        let (after_len, trailing_ends_sentence) =
+            consume_filler_trailing_punct(rest, at_sentence_start);
+        let trailing = &rest[..after_len];
+
+        // Clean up leading pause punctuation right before the filler (e.g. "we should, um, check" -> "we should check",
+        // "we should, um." -> "we should.").
+        if !at_sentence_start {
+            let trimmed_len = out.trim_end().len();
+            if trimmed_len > 0 && out[..trimmed_len].ends_with(',') {
+                out.truncate(trimmed_len - 1);
+            }
+        }
+
+        // Preserve sentence-ending punctuation when mid-sentence ("we should, um." -> "we should.").
+        if !at_sentence_start && trailing_ends_sentence {
+            let trimmed_len = out.trim_end().len();
+            out.truncate(trimmed_len);
+            if let Some(end_ch) = trailing.chars().find(|c| matches!(c, '.' | '?' | '!')) {
+                out.push(end_ch);
+            }
+            capitalize_next = true;
+        } else if at_sentence_start {
+            capitalize_next = true;
+        }
+
+        // Advance cursor past the filler + its consumed trailing punctuation + horizontal spaces.
+        let mut next_cursor = span.end + after_len;
+        while next_cursor < text.len() {
+            let ch = text[next_cursor..].chars().next().unwrap();
+            if ch == ' ' || ch == '\t' {
+                next_cursor += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        // Ensure a single space remains when joining two words across a mid-sentence removed filler.
+        if next_cursor < text.len() {
+            let next_ch = text[next_cursor..].chars().next().unwrap();
+            if !out.is_empty()
+                && !out.ends_with(|c: char| c.is_whitespace())
+                && !matches!(next_ch, '.' | ',' | '?' | '!' | ';' | ':' | ')' | ']')
+            {
+                out.push(' ');
+            }
+        }
+
+        cursor = next_cursor;
+    }
+
+    if cursor < text.len() {
+        append_with_optional_cap(&mut out, &text[cursor..], &mut capitalize_next);
+    }
+
+    normalize_cleaned_spacing(&out)
+}
+
+fn append_with_optional_cap(out: &mut String, chunk: &str, capitalize_next: &mut bool) {
+    if !*capitalize_next {
+        out.push_str(chunk);
+        return;
+    }
+    // Find the first alphabetic character in `chunk`; capitalize it if it's lowercase.
+    for (byte_idx, ch) in chunk.char_indices() {
+        if ch.is_alphabetic() {
+            out.push_str(&chunk[..byte_idx]);
+            if ch.is_lowercase() {
+                for upper in ch.to_uppercase() {
+                    out.push(upper);
+                }
+            } else {
+                out.push(ch);
+            }
+            out.push_str(&chunk[byte_idx + ch.len_utf8()..]);
+            *capitalize_next = false;
+            return;
+        }
+    }
+    out.push_str(chunk);
+}
+
+fn consume_filler_trailing_punct(rest: &str, at_sentence_start: bool) -> (usize, bool) {
+    let mut bytes = 0usize;
+    let mut saw_sentence_end = false;
+    for ch in rest.chars() {
+        if ch == ',' || ch == ';' || ch == '—' || ch == '–' {
+            if saw_sentence_end {
+                break;
+            }
+            bytes += ch.len_utf8();
+        } else if ch == '.' || ch == '?' || ch == '!' {
+            saw_sentence_end = true;
+            bytes += ch.len_utf8();
+            // Consume ellipsis "..." if present, otherwise stop after single terminal punctuation.
+            if ch != '.' {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    // If mid-sentence and followed by "..." (hesitation pause like "we should um... check"),
+    // treat ellipsis as pause punctuation rather than sentence termination.
+    if !at_sentence_start && rest[..bytes].contains("..") {
+        return (bytes, false);
+    }
+    (bytes, saw_sentence_end)
+}
+
+fn normalize_cleaned_spacing(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.trim().chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            if prev_space && matches!(ch, '.' | ',' | '?' | '!' | ';' | ':') && out.ends_with(' ') {
+                out.pop();
+            }
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn is_filler_token(lower: &str) -> bool {
+    matches!(
+        lower,
+        "um" | "umm" | "ummm" | "uh" | "uhh" | "uhhh" | "er" | "erm" | "ah" | "ahh" | "hmm" | "hm"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct WordSpan {
+    start: usize,
+    end: usize,
+    lower: String,
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '\'' || ch == '’'
+}
+
+/// Scans word tokens (allowing internal dots/plus like `whisper.cpp` or `c++` when glued).
+fn scan_word_spans(text: &str) -> Vec<WordSpan> {
+    let mut spans = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if !is_word_char(chars[i].1) {
+            i += 1;
+            continue;
+        }
+        let start = chars[i].0;
+        let mut end = start + chars[i].1.len_utf8();
+        i += 1;
+        while i < chars.len() {
+            let (b, ch) = chars[i];
+            if is_word_char(ch) {
+                end = b + ch.len_utf8();
+                i += 1;
+            } else if ch == '.' && i + 1 < chars.len() && chars[i + 1].1.is_alphanumeric() {
+                // Keep dotted technical identifiers together (`whisper.cpp`, `node.js`).
+                end = b + ch.len_utf8();
+                i += 1;
+            } else if ch == '+' && i + 1 < chars.len() && chars[i + 1].1 == '+' {
+                // Keep `C++` together.
+                end = chars[i + 1].0 + '+'.len_utf8();
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        let raw = &text[start..end];
+        spans.push(WordSpan {
+            start,
+            end,
+            lower: raw.to_lowercase(),
+        });
+    }
+
+    spans
+}
+
+fn split_match_tokens(s: &str) -> Vec<String> {
+    scan_word_spans(s).into_iter().map(|w| w.lower).collect()
+}
+
+fn is_simple_word_gap(gap: &str) -> bool {
+    !gap.is_empty() && gap.chars().all(|c| c.is_whitespace() || c == '-')
+}
+
+/// Rough English phonetic sound key (inspired by Orca's `dictation-near-miss.ts`):
+/// normalizes common equivalent consonant spellings (`ph->f`, `c(e/i/y)->s`, `c/q->k`, `x->ks`,
+/// `z->s`, non-rhotic trailing `r`), collapses vowels to `a`, and deduplicates repeated letters.
+pub fn sound_key(lower_ascii: &str) -> String {
+    let bytes = lower_ascii.as_bytes();
+    let mut step1 = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'p' && i + 1 < bytes.len() && bytes[i + 1] == b'h' {
+            step1.push('f');
+            i += 2;
+        } else if b == b'c' {
+            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'e' | b'i' | b'y') {
+                step1.push('s');
+            } else {
+                step1.push('k');
+            }
+            i += 1;
+        } else if b == b'q' {
+            step1.push('k');
+            i += 1;
+        } else if b == b'x' {
+            step1.push_str("ks");
+            i += 1;
+        } else if b == b'z' {
+            step1.push('s');
+            i += 1;
+        } else {
+            step1.push(b as char);
+            i += 1;
+        }
+    }
+
+    // Drop non-rhotic `r` after vowel when not followed by another vowel.
+    let s1 = step1.as_bytes();
+    let mut step2 = String::with_capacity(s1.len());
+    for idx in 0..s1.len() {
+        let cur = s1[idx];
+        if cur == b'r'
+            && idx > 0
+            && is_ascii_vowel(s1[idx - 1])
+            && (idx + 1 >= s1.len() || !is_ascii_vowel(s1[idx + 1]))
+        {
+            continue;
+        }
+        step2.push(cur as char);
+    }
+
+    // Collapse vowel runs to 'a' and deduplicate consecutive characters.
+    let mut out = String::with_capacity(step2.len());
+    let mut prev: Option<char> = None;
+    for ch in step2.chars() {
+        let mapped = if is_ascii_vowel(ch as u8) { 'a' } else { ch };
+        if prev != Some(mapped) {
+            out.push(mapped);
+            prev = Some(mapped);
+        }
+    }
+    out
+}
+
+fn is_ascii_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+}
+
+fn levenshtein_ascii(a: &str, b: &str) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab == bb {
+        return 0;
+    }
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut curr = vec![0usize; bb.len() + 1];
+    for (i, &ca) in ab.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bb.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bb.len()]
+}
+
+/// Curated set of common English words that phonetic near-miss matching must NEVER rewrite.
+/// Explicit `heard_as` aliases still override if the user intentionally asks for them.
+fn is_common_english_word(word: &str) -> bool {
+    COMMON_ENGLISH_WORDS.binary_search(&word).is_ok()
+}
+
+// Keep strictly sorted for O(log N) binary_search!
+const COMMON_ENGLISH_WORDS: &[&str] = &[
+    "able", "about", "above", "accept", "access", "account", "across", "action", "active",
+    "actual", "actually", "added", "address", "after", "again", "against", "agent", "agree",
+    "ahead", "allow", "almost", "alone", "along", "already", "also", "always", "among", "amount",
+    "analysis", "another", "answer", "anyone", "anything", "appear", "apple", "apply", "approach",
+    "around", "array", "arrive", "article", "asked", "asking", "assert", "asset", "assign",
+    "assist", "assume", "async", "attach", "attack", "attempt", "audio", "audit", "author",
+    "auto", "available", "average", "avoid", "await", "aware", "back", "backup", "balance",
+    "banner", "base", "based", "basic", "batch", "bear", "beat", "became", "because", "become",
+    "before", "begin", "behind", "being", "believe", "below", "bench", "berry", "best", "better",
+    "between", "beyond", "bill", "binary", "bind", "black", "blank", "block", "blue", "board",
+    "body", "book", "boot", "border", "both", "bottom", "bound", "branch", "break", "brief",
+    "bring", "broken", "browse", "browser", "budget", "buffer", "build", "built", "bundle",
+    "button", "cache", "call", "called", "calling", "came", "cancel", "cannot", "capture", "card",
+    "care", "cargo", "carry", "case", "catch", "cause", "center", "certain", "chain", "chance",
+    "change", "changed", "channel", "char", "charge", "chart", "chat", "check", "checked",
+    "child", "choice", "choose", "chunk", "circle", "claim", "class", "clean", "clear", "click",
+    "client", "clip", "clock", "clone", "close", "closed", "cloud", "cluster", "code", "coding",
+    "coffee", "cold", "collect", "color", "column", "come", "coming", "command", "comment",
+    "commit", "common", "compare", "compile", "complete", "compute", "config", "confirm",
+    "connect", "console", "const", "contact", "contain", "content", "context", "continue",
+    "control", "convert", "cool", "copy", "core", "corner", "correct", "cost", "could", "count",
+    "counter", "country", "couple", "course", "cover", "crash", "create", "created", "credit",
+    "cross", "current", "cursor", "custom", "cycle", "daily", "dark", "data", "database", "date",
+    "dead", "deal", "debug", "decide", "decode", "default", "define", "delay", "delete",
+    "deliver", "delta", "demo", "depend", "deploy", "depth", "derive", "describe", "design",
+    "desk", "desktop", "detail", "detect", "device", "dialog", "dictate", "diff", "differ",
+    "direct", "dirty", "disable", "disk", "dismiss", "display", "distance", "divide", "docker",
+    "docs", "document", "does", "doing", "domain", "done", "door", "double", "doubt", "down",
+    "download", "draft", "drag", "draw", "drawer", "drive", "driver", "drop", "dropped", "dual",
+    "during", "each", "early", "earth", "easier", "easily", "east", "easy", "echo", "edge",
+    "edit", "edited", "editor", "effect", "effort", "eight", "either", "element", "else", "email",
+    "embed", "emit", "empty", "enable", "enabled", "encode", "ended", "ending", "energy",
+    "engine", "enough", "ensure", "enter", "entire", "entity", "entry", "equal", "error",
+    "escape", "even", "event", "ever", "every", "exact", "example", "except", "exec", "execute",
+    "exist", "exists", "exit", "expand", "expect", "explain", "export", "expose", "express",
+    "extend", "extra", "face", "fact", "factor", "fail", "failed", "failure", "fair", "fall",
+    "fallback", "false", "family", "fast", "faster", "feature", "feed", "feedback", "feel",
+    "ferry", "fetch", "field", "file", "files", "fill", "filler", "filter", "final", "find",
+    "fine", "finish", "finished", "fire", "first", "five", "fixed", "flag", "flash", "flat",
+    "float", "floor", "flow", "flush", "focus", "focused", "folder", "follow", "font", "food",
+    "foot", "force", "form", "format", "former", "forward", "found", "four", "frame", "free",
+    "fresh", "friend", "from", "front", "full", "fully", "function", "future", "gain", "game",
+    "gate", "gather", "gave", "general", "generate", "generic", "getting", "give", "given",
+    "glass", "global", "goal", "goes", "going", "gold", "gone", "good", "google", "grace",
+    "grade", "grant", "graph", "gray", "great", "green", "grid", "group", "grow", "guard",
+    "guess", "guest", "guide", "half", "hand", "handle", "handler", "hang", "happen", "happy",
+    "hard", "hash", "have", "having", "head", "header", "health", "hear", "heard", "heart",
+    "heavy", "height", "held", "hello", "help", "helper", "here", "hidden", "hide", "high",
+    "higher", "hint", "history", "hold", "home", "honey", "hook", "hope", "host", "hotkey",
+    "hour", "house", "hover", "however", "http", "human", "icon", "idea", "ideal", "idle",
+    "ignore", "image", "impact", "import", "improve", "inbox", "include", "index", "info",
+    "init", "initial", "inject", "inline", "inner", "input", "insert", "inside", "inspect",
+    "install", "instance", "instead", "intent", "internal", "into", "invalid", "invoke", "issue",
+    "item", "items", "itself", "join", "joined", "json", "jump", "just", "keep", "keeping",
+    "kept", "kernel", "keys", "keyword", "kill", "kind", "knew", "know", "known", "label",
+    "lack", "land", "language", "large", "larger", "last", "late", "latency", "later", "latest",
+    "launch", "layer", "layout", "lazy", "lead", "leader", "leaf", "leak", "learn", "learned",
+    "least", "leave", "left", "length", "less", "letter", "level", "library", "license", "life",
+    "lift", "light", "like", "likely", "limit", "line", "linear", "lines", "link", "linked",
+    "linux", "list", "listen", "little", "live", "load", "loaded", "loader", "loading", "local",
+    "locale", "locate", "location", "lock", "locked", "logger", "logging", "logic", "login",
+    "logo", "logs", "long", "longer", "look", "looked", "looking", "lookup", "loop", "lose",
+    "loss", "lost", "loud", "love", "lower", "machine", "macro", "made", "mail", "main", "major",
+    "make", "making", "manage", "manager", "manual", "many", "mapped", "mapping", "margin",
+    "mark", "marker", "market", "marry", "mask", "mass", "master", "match", "matched", "matrix",
+    "matter", "maybe", "mean", "meaning", "means", "measure", "media", "medium", "meet",
+    "meeting", "member", "memory", "menu", "merge", "merged", "merry", "mesh", "message", "meta",
+    "metal", "meter", "method", "metric", "micro", "middle", "might", "migrate", "mild", "mile",
+    "mind", "mine", "mini", "minimal", "minimum", "minor", "minus", "minute", "mirror", "miss",
+    "missed", "missing", "mixed", "mobile", "mock", "modal", "mode", "model", "models", "modern",
+    "modify", "module", "moment", "money", "monitor", "mono", "month", "more", "morning", "most",
+    "mostly", "motion", "mount", "mouse", "move", "moved", "moving", "much", "multi", "music",
+    "must", "mute", "muted", "name", "named", "names", "narrow", "native", "natural", "nature",
+    "near", "nearly", "need", "needed", "needs", "neither", "nested", "network", "neural",
+    "never", "newer", "newest", "news", "next", "nice", "night", "nine", "node", "noise",
+    "noisy", "none", "normal", "north", "note", "notes", "nothing", "notice", "notify", "null",
+    "number", "object", "observe", "obtain", "occur", "offer", "office", "offline", "offset",
+    "often", "okay", "older", "oldest", "once", "online", "only", "onto", "open", "opened",
+    "opening", "opera", "operate", "option", "options", "orange", "order", "origin", "other",
+    "others", "ought", "outer", "output", "outside", "over", "overall", "overlap", "overlay",
+    "override", "owner", "pack", "package", "packed", "packet", "padding", "page", "pages",
+    "paid", "pain", "paint", "pair", "paired", "pane", "panel", "paper", "param", "params",
+    "parent", "parse", "parsed", "parser", "part", "partial", "parts", "party", "pass", "passed",
+    "passing", "passive", "past", "paste", "patch", "path", "paths", "pattern", "pause",
+    "paused", "payload", "peak", "peer", "pending", "people", "percent", "perfect", "perform",
+    "period", "permit", "perry", "persist", "person", "phase", "phone", "photo", "phrase",
+    "pick", "picked", "picker", "picture", "piece", "pill", "pilot", "ping", "pinned", "pipe",
+    "pipeline", "pitch", "pixel", "place", "placed", "plain", "plan", "plane", "planet",
+    "planned", "plant", "plate", "platform", "play", "playback", "player", "playing", "please",
+    "plenty", "plot", "plug", "plugin", "plus", "pocket", "point", "pointer", "points", "policy",
+    "polish", "poll", "poller", "polling", "pool", "poor", "popup", "port", "portal", "position",
+    "positive", "possible", "post", "posted", "power", "practice", "prefer", "prefix", "preload",
+    "prepare", "present", "preserve", "preset", "press", "pressed", "pretty", "prevent",
+    "preview", "previous", "price", "primary", "prime", "print", "printer", "prior", "priority",
+    "privacy", "private", "probably", "probe", "problem", "proceed", "process", "produce",
+    "product", "profile", "program", "progress", "project", "promise", "promote", "prompt",
+    "proof", "proper", "property", "propose", "protect", "protocol", "provide", "provider",
+    "proxy", "prune", "public", "publish", "pull", "pulse", "pure", "purple", "purpose", "push",
+    "pushed", "python", "quality", "query", "queue", "queued", "quick", "quickly", "quiet",
+    "quit", "quite", "quote", "race", "radio", "radius", "rail", "rain", "raise", "random",
+    "range", "rank", "rapid", "rare", "rate", "rather", "ratio", "reach", "react", "read",
+    "reader", "reading", "reads", "ready", "real", "really", "reason", "reboot", "rebuild",
+    "recall", "receive", "recent", "record", "recorded", "recorder", "recover", "recovery",
+    "redirect", "reduce", "refer", "refresh", "refuse", "regex", "region", "register", "regular",
+    "reject", "relate", "related", "relative", "relay", "release", "relevant", "reliable",
+    "reload", "remain", "remark", "remember", "remind", "remote", "remove", "removed", "rename",
+    "render", "renderer", "repair", "repeat", "replace", "replay", "reply", "repo", "report",
+    "repro", "request", "require", "required", "rescue", "research", "reserve", "reset",
+    "resize", "resolve", "resolved", "resolver", "resource", "respect", "respond", "response",
+    "rest", "restart", "restore", "result", "results", "resume", "retain", "retry", "return",
+    "returned", "reuse", "reveal", "reverse", "review", "revise", "revised", "revision", "revive",
+    "rich", "ride", "right", "ring", "rise", "risk", "road", "rock", "role", "roll", "rollback",
+    "rolling", "rollout", "rollover", "room", "root", "roster", "rotate", "rough", "round",
+    "route", "router", "routing", "rows", "rule", "rules", "runner", "running", "runtime", "rust",
+    "safe", "safely", "safety", "said", "sake", "sale", "same", "sample", "sampled", "samples",
+    "sandbox", "save", "saved", "saving", "scale", "scan", "scanner", "scene", "schedule",
+    "schema", "scheme", "school", "scope", "scoped", "score", "scored", "scratch", "screen",
+    "script", "scroll", "scrub", "search", "season", "seat", "second", "seconds", "secret",
+    "section", "sector", "secure", "security", "seed", "seek", "seem", "seems", "seen", "segment",
+    "select", "selected", "self", "sell", "semantic", "send", "sender", "sending", "sense",
+    "sent", "sentence", "separate", "sequence", "serial", "series", "serious", "serve", "server",
+    "service", "session", "setting", "settings", "settle", "seven", "several", "severe",
+    "shadow", "shake", "shall", "shape", "share", "shared", "sharp", "sheet", "shell", "shift",
+    "ship", "short", "shortcut", "shorter", "shot", "should", "show", "showing", "shown",
+    "shrink", "shut", "shutdown", "side", "sidecar", "sign", "signal", "signed", "silence",
+    "silent", "silver", "similar", "simple", "simply", "since", "single", "sink", "site", "size",
+    "sized", "skill", "skip", "skipped", "slack", "slash", "sleep", "slice", "slide", "slight",
+    "slim", "slip", "slot", "slow", "slower", "slowly", "small", "smaller", "smart", "smell",
+    "smile", "smoke", "smooth", "snap", "snapshot", "snippet", "snow", "socket", "soft",
+    "software", "solid", "solve", "some", "somebody", "somehow", "someone", "somewhat", "song",
+    "soon", "sorry", "sort", "sorted", "sound", "sounds", "source", "south", "space", "spaced",
+    "spacing", "span", "spans", "spare", "spark", "spawn", "speak", "speaker", "speaking",
+    "spec", "special", "specific", "speech", "speed", "spell", "spelling", "spend", "spent",
+    "spin", "spinner", "split", "spoke", "spoken", "spot", "spread", "spring", "square",
+    "stable", "stack", "stage", "staged", "stale", "stall", "stalled", "stand", "standard",
+    "standing", "star", "start", "started", "starter", "starting", "startup", "stat", "state",
+    "static", "station", "stats", "status", "stay", "stays", "steady", "steal", "steel", "steer",
+    "step", "steps", "stereo", "stick", "sticky", "still", "stock", "stone", "stood", "stop",
+    "stopped", "stopping", "storage", "store", "stored", "stories", "storm", "story", "straight",
+    "strategy", "stream", "street", "strength", "stress", "stretch", "strict", "stride",
+    "strike", "string", "strip", "stripped", "strong", "struck", "struct", "studio", "study",
+    "stuff", "style", "styled", "subject", "submit", "subtitle", "subtle", "succeed", "success",
+    "such", "sudden", "suffix", "suggest", "suit", "suite", "summary", "summer", "super",
+    "supply", "support", "suppose", "suppress", "sure", "surface", "surge", "survive", "suspect",
+    "suspend", "swap", "swarm", "sweet", "swift", "swim", "swing", "switch", "switched",
+    "symbol", "sync", "synced", "syntax", "system", "table", "tabs", "tabular", "tagged", "tags",
+    "tail", "take", "taken", "taking", "talk", "talking", "tall", "tank", "tape", "target",
+    "tarry", "task", "tasks", "taste", "taught", "teach", "team", "teammate", "tear", "tech",
+    "tell", "telling", "temp", "template", "temporal", "temporary", "tend", "tensor", "term",
+    "terminal", "terms", "terry", "test", "tested", "testing", "tests", "text", "than", "thank",
+    "thanks", "that", "their", "them", "theme", "then", "theory", "there", "these", "they",
+    "thick", "thin", "thing", "things", "think", "thinking", "third", "this", "thorough",
+    "those", "though", "thought", "thousand", "thread", "threads", "threat", "three", "thresh",
+    "threw", "throat", "throttle", "through", "throw", "thrown", "thumb", "thus", "tick",
+    "ticket", "tidy", "tied", "tier", "tight", "tile", "till", "time", "timed", "timeline",
+    "timeout", "timer", "times", "timing", "tiny", "tips", "title", "today", "together",
+    "toggle", "toggled", "token", "tokens", "told", "tone", "took", "tool", "toolbar", "tools",
+    "tooltip", "topic", "total", "touch", "touched", "tough", "tour", "toward", "towards",
+    "tower", "town", "trace", "tracer", "traces", "track", "tracker", "tracking", "trade",
+    "traffic", "trail", "trailing", "train", "trained", "transfer", "transit", "translate",
+    "transmit", "transport", "trap", "trash", "travel", "tray", "treat", "tree", "trend",
+    "triage", "trial", "trick", "tricky", "tried", "trigger", "trim", "trimmed", "trip",
+    "triple", "trivial", "trouble", "truck", "true", "truly", "truncate", "trust", "truth",
+    "trying", "tube", "tuesday", "tune", "tuned", "tuning", "tunnel", "turbo", "turn", "turned",
+    "turning", "turns", "twice", "twin", "twist", "type", "typed", "types", "typical", "typing",
+    "ugly", "ultimate", "ultra", "unable", "unblock", "unbound", "unclear", "under", "undo",
+    "unfold", "unify", "union", "unique", "unit", "units", "unity", "unix", "unknown", "unless",
+    "unlike", "unload", "unlock", "unmuted", "unpack", "unplug", "unread", "unsafe", "unset",
+    "unsigned", "unstable", "until", "unused", "unwrap", "update", "updated", "updates",
+    "updating", "upgrade", "upload", "upon", "upper", "upsert", "upstream", "usage", "used",
+    "useful", "user", "users", "uses", "using", "usual", "usually", "utility", "valid",
+    "validate", "value", "values", "valve", "vanilla", "variable", "variant", "various", "vary",
+    "vast", "vector", "vendor", "verb", "verbose", "verdict", "verify", "version", "versus",
+    "vertical", "very", "video", "view", "viewer", "views", "virtual", "visible", "vision",
+    "visit", "visitor", "visual", "vital", "vocab", "voice", "void", "volume", "vote", "wait",
+    "waited", "waiting", "wake", "wakeup", "walk", "wall", "want", "wanted", "wants", "warm",
+    "warmup", "warn", "warning", "warnings", "wash", "waste", "wasted", "watch", "watcher",
+    "watching", "water", "wave", "ways", "weak", "wear", "weather", "web", "webhook", "website",
+    "webview", "week", "weekend", "weekly", "weight", "weights", "weird", "welcome", "well",
+    "went", "were", "west", "what", "whatever", "wheel", "when", "whenever", "where", "whereas",
+    "whether", "which", "while", "whisper", "white", "whole", "whom", "whose", "wide", "wider",
+    "widget", "width", "wife", "wild", "will", "willing", "wind", "window", "windowed",
+    "windows", "wine", "wing", "winner", "winter", "wipe", "wire", "wired", "wireless", "wise",
+    "wish", "with", "withdraw", "within", "without", "wizard", "woke", "woman", "women", "wonder",
+    "wood", "word", "wording", "words", "work", "worked", "worker", "workers", "working",
+    "workload", "works", "workshop", "worktree", "world", "worry", "worse", "worst", "worth",
+    "would", "wrap", "wrapped", "wrapper", "write", "writer", "writes", "writing", "written",
+    "wrong", "wrote", "yard", "yeah", "year", "years", "yellow", "yesterday", "yield", "young",
+    "your", "yours", "yourself", "youtube", "zero", "zombie", "zone", "zoom",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_english_words_table_is_strictly_sorted() {
+        for pair in COMMON_ENGLISH_WORDS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "COMMON_ENGLISH_WORDS out of order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn smart_filler_removal_preserves_capitalization_periods_and_acronyms() {
+        assert_eq!(remove_filler_words("Um, we should check."), "We should check.");
+        assert_eq!(remove_filler_words("Uh... let's go!"), "Let's go!");
+        assert_eq!(remove_filler_words("We should, um, check this."), "We should check this.");
+        assert_eq!(remove_filler_words("We should um check this."), "We should check this.");
+        assert_eq!(remove_filler_words("We should, um."), "We should.");
+        assert_eq!(remove_filler_words("We should uh?"), "We should?");
+        assert_eq!(remove_filler_words("Um."), "");
+        assert_eq!(remove_filler_words("Uh..."), "");
+        assert_eq!(remove_filler_words("Done. Um, next step."), "Done. Next step.");
+        // Preserves ALL-CAPS acronyms in mixed-case text
+        assert_eq!(remove_filler_words("Go to the ER right now."), "Go to the ER right now.");
+        assert_eq!(remove_filler_words("The UM metric spiked."), "The UM metric spiked.");
+        // Preserves semantic words ("like", "so", "well", "actually")
+        assert_eq!(
+            remove_filler_words("I like Rust, so well done actually."),
+            "I like Rust, so well done actually."
+        );
+        // Preserves hyphenated compounds
+        assert_eq!(remove_filler_words("Check the er-diagram."), "Check the er-diagram.");
+    }
+
+    #[test]
+    fn parses_vocabulary_entries_and_extracts_canonical_terms() {
+        assert_eq!(
+            parse_vocabulary_entry("Antigravity = anti gravity | anti-gravity"),
+            Some(VocabEntry {
+                term: "Antigravity".into(),
+                heard_as: vec!["anti gravity".into(), "anti-gravity".into()],
+            })
+        );
+        assert_eq!(
+            parse_vocabulary_entry("  Tauri  "),
+            Some(VocabEntry {
+                term: "Tauri".into(),
+                heard_as: vec![],
+            })
+        );
+        let raw = vec![
+            "Antigravity = anti gravity | anti-gravity".to_string(),
+            "Tauri = Tory".to_string(),
+            "kubectl".to_string(),
+        ];
+        assert_eq!(
+            extract_canonical_terms(&raw),
+            vec!["Antigravity", "Tauri", "kubectl"]
+        );
+    }
+
+    #[test]
+    fn dictionary_applies_aliases_casing_compound_joins_and_safe_phonetic_near_misses() {
+        let vocab = vec![
+            "Antigravity = anti gravity | anti-gravity".to_string(),
+            "Tauri = Tory | Towery".to_string(),
+            "TypeScript".to_string(),
+            "whisper.cpp".to_string(),
+            "Vite".to_string(),
+            "Kubernetes".to_string(),
+        ];
+        let pipe = DictationTextPipeline::new(true, &vocab);
+
+        // 1. Filler + explicit multi-word alias + exact dotted casing
+        assert_eq!(
+            pipe.apply("Um, open anti gravity with whisper.cpp and Tory."),
+            "Open Antigravity with whisper.cpp and Tauri."
+        );
+
+        // 2. Two-word compound join for single-word dictionary term
+        assert_eq!(
+            pipe.apply("Check the type script config."),
+            "Check the TypeScript config."
+        );
+
+        // 3. Phonetic near-miss on non-common word ("Kuberneetees" / "Kubernetis" -> "Kubernetes")
+        assert_eq!(
+            pipe.apply("Deploy it to Kubernetis today."),
+            "Deploy it to Kubernetes today."
+        );
+
+        // 4. Common English words are NEVER falsely rewritten ("vote" != "Vite", "story" != "Tauri")
+        assert_eq!(
+            pipe.apply("We should vote on the story today."),
+            "We should vote on the story today."
+        );
+
+        // 5. Short term (< 5 chars like "Vite") still gets exact case normalization without fuzzy risk
+        assert_eq!(pipe.apply("Start the vite dev server."), "Start the Vite dev server.");
+    }
+
+    #[test]
+    fn remove_filler_words_treats_mid_sentence_ellipsis_as_pause_not_period() {
+        assert_eq!(
+            remove_filler_words("we should um... check this"),
+            "we should check this"
+        );
+        assert_eq!(
+            remove_filler_words("we should, uh... check this"),
+            "we should check this"
+        );
+        assert_eq!(
+            remove_filler_words("we should, um. Next sentence"),
+            "we should. Next sentence"
+        );
+    }
+}

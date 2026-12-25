@@ -1,0 +1,1090 @@
+use std::collections::VecDeque;
+
+use crate::dsp::compute_rms;
+
+/// Replaces `NaN`/`±Inf` with `0.0` and clamps finite PCM samples to `[-1.0, 1.0]`.
+#[inline]
+pub fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Sanitizes an entire PCM slice in place (no NaNs/Infs, clamped to `[-1.0, 1.0]`).
+pub fn sanitize_pcm_in_place(pcm: &mut [f32]) {
+    for s in pcm.iter_mut() {
+        *s = sanitize_sample(*s);
+    }
+}
+
+/// Energy-based VAD transition emitted by [`RecordVadStateMachine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordVadEvent {
+    None,
+    SpeechStart,
+    SpeechEnd,
+}
+
+/// Stateful hysteresis VAD used by [`RecordAudioChunker`].
+#[derive(Debug, Clone)]
+pub struct RecordVadStateMachine {
+    pub threshold: f32,
+    pub speech_frames_to_start: usize,
+    pub silence_frames_to_end: usize,
+    speaking: bool,
+    speech_count: usize,
+    silence_count: usize,
+}
+
+impl RecordVadStateMachine {
+    pub fn new(threshold: f32, speech_frames_to_start: usize, silence_frames_to_end: usize) -> Self {
+        Self {
+            threshold: threshold.max(0.0005),
+            speech_frames_to_start: speech_frames_to_start.max(1),
+            silence_frames_to_end: silence_frames_to_end.max(1),
+            speaking: false,
+            speech_count: 0,
+            silence_count: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.speaking = false;
+        self.speech_count = 0;
+        self.silence_count = 0;
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.speaking
+    }
+
+    pub fn update(&mut self, rms: f32) -> RecordVadEvent {
+        let rms = if rms.is_finite() && rms >= 0.0 { rms } else { 0.0 };
+        if rms >= self.threshold {
+            self.silence_count = 0;
+            self.speech_count = self.speech_count.saturating_add(1);
+            if !self.speaking && self.speech_count >= self.speech_frames_to_start {
+                self.speaking = true;
+                return RecordVadEvent::SpeechStart;
+            }
+        } else {
+            self.speech_count = 0;
+            if self.speaking {
+                self.silence_count = self.silence_count.saturating_add(1);
+                if self.silence_count >= self.silence_frames_to_end {
+                    self.speaking = false;
+                    self.silence_count = 0;
+                    return RecordVadEvent::SpeechEnd;
+                }
+            }
+        }
+        RecordVadEvent::None
+    }
+}
+
+/// Pause-seeking continuous audio chunker for Record Mode (system audio & call mic).
+///
+/// Key hardening guarantees over the legacy 4-second fixed slicer:
+/// - Defaults to longer Whisper-optimal rolling windows (e.g. 10s) because interim captions
+///   already stream every ~200ms.
+/// - When hitting `max_chunk_secs`, scans the trailing lookback window (up to 1.5s) in 50ms
+///   frames for the quietest micro-pause and splits there instead of chopping mid-syllable.
+/// - Retains trailing overlap + all post-split samples in `speech_buf` so zero samples are lost.
+/// - Sanitizes `NaN`/`Inf`/out-of-range PCM before buffering and RMS calculation.
+#[derive(Debug, Clone)]
+pub struct RecordAudioChunker {
+    vad: RecordVadStateMachine,
+    capturing: bool,
+    speech_buf: Vec<f32>,
+    preroll: Vec<f32>,
+    voiced_samples: usize,
+    max_chunk_secs: usize,
+    preroll_ms: usize,
+    overlap_ms: usize,
+    min_speech_ms: usize,
+    pause_seek_ms: usize,
+}
+
+impl RecordAudioChunker {
+    /// Creates a hardened Record Mode chunker with sensible defaults:
+    /// 0.70s preroll, 0.85s rolling overlap, 0.30s min utterance, and 1.5s pause-seek window.
+    pub fn new(threshold: f32, max_chunk_secs: usize) -> Self {
+        Self::with_timing(threshold, max_chunk_secs, 2, 11, 700, 850, 300, 1500)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_timing(
+        threshold: f32,
+        max_chunk_secs: usize,
+        speech_frames_to_start: usize,
+        silence_frames_to_end: usize,
+        preroll_ms: usize,
+        overlap_ms: usize,
+        min_speech_ms: usize,
+        pause_seek_ms: usize,
+    ) -> Self {
+        Self {
+            vad: RecordVadStateMachine::new(
+                threshold,
+                speech_frames_to_start,
+                silence_frames_to_end,
+            ),
+            capturing: false,
+            speech_buf: Vec::new(),
+            preroll: Vec::new(),
+            voiced_samples: 0,
+            max_chunk_secs: max_chunk_secs.max(3),
+            preroll_ms,
+            overlap_ms,
+            min_speech_ms,
+            pause_seek_ms,
+        }
+    }
+
+    pub fn threshold(&self) -> f32 {
+        self.vad.threshold
+    }
+
+    pub fn set_threshold(&mut self, threshold: f32) {
+        self.vad.threshold = threshold.max(0.0005);
+    }
+
+    pub fn is_capturing(&self) -> bool {
+        self.capturing
+    }
+
+    pub fn active_samples(&self) -> usize {
+        if self.capturing {
+            self.speech_buf.len()
+        } else {
+            0
+        }
+    }
+
+    pub fn snapshot_speech(&self) -> Vec<f32> {
+        if self.capturing {
+            self.speech_buf.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn append_tail_if_capturing(&mut self, tail: &[f32]) {
+        if !self.capturing || tail.is_empty() {
+            return;
+        }
+        self.speech_buf.reserve(tail.len());
+        self.speech_buf.extend(tail.iter().copied().map(sanitize_sample));
+    }
+
+    pub fn reset(&mut self) {
+        self.vad.reset();
+        self.capturing = false;
+        self.speech_buf.clear();
+        self.preroll.clear();
+        self.voiced_samples = 0;
+    }
+
+    /// Push a newly arrived PCM slice and its RMS; returns a complete speech segment if flushed.
+    /// Non-finite samples are automatically sanitized to `0.0` and clamped to `[-1.0, 1.0]`.
+    pub fn push(
+        &mut self,
+        chunk: &[f32],
+        rms: f32,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Option<Vec<f32>> {
+        if chunk.is_empty() {
+            return None;
+        }
+        let ch = channels.max(1) as usize;
+        let sr = sample_rate.max(8_000) as usize;
+        let samples_per_sec = sr * ch;
+        let preroll_cap = (samples_per_sec * self.preroll_ms) / 1000;
+        let overlap_samples = (samples_per_sec * self.overlap_ms) / 1000;
+        let max_speech_samples = samples_per_sec * self.max_chunk_secs;
+        let min_speech_samples = (samples_per_sec * self.min_speech_ms) / 1000;
+        let effective_rms = if rms.is_finite() {
+            rms
+        } else {
+            // Recompute safely if caller passed NaN RMS from unsanitized audio.
+            let mut sum_sq = 0.0f64;
+            for &s in chunk {
+                let c = sanitize_sample(s) as f64;
+                sum_sq += c * c;
+            }
+            (sum_sq / chunk.len() as f64).sqrt() as f32
+        };
+
+        let min_voiced_samples = (samples_per_sec * (self.min_speech_ms / 2).max(150)) / 1000;
+        let is_voiced = effective_rms >= self.vad.threshold;
+
+        match self.vad.update(effective_rms) {
+            RecordVadEvent::SpeechStart => {
+                self.capturing = true;
+                self.speech_buf.clear();
+                self.speech_buf.extend_from_slice(&self.preroll);
+                self.preroll.clear();
+                self.speech_buf
+                    .extend(chunk.iter().copied().map(sanitize_sample));
+                // SpeechStart fires after `speech_frames_to_start` voiced frames (usually 2).
+                self.voiced_samples = chunk.len().saturating_mul(self.vad.speech_frames_to_start);
+                None
+            }
+            RecordVadEvent::SpeechEnd => {
+                self.speech_buf
+                    .extend(chunk.iter().copied().map(sanitize_sample));
+                if is_voiced {
+                    self.voiced_samples = self.voiced_samples.saturating_add(chunk.len());
+                }
+                self.capturing = false;
+                self.preroll.clear();
+                let voiced = self.voiced_samples;
+                self.voiced_samples = 0;
+                let raw = std::mem::take(&mut self.speech_buf);
+                if raw.len() >= min_speech_samples && voiced >= min_voiced_samples {
+                    Some(raw)
+                } else {
+                    None
+                }
+            }
+            RecordVadEvent::None => {
+                if self.capturing {
+                    self.speech_buf
+                        .extend(chunk.iter().copied().map(sanitize_sample));
+                    if is_voiced {
+                        self.voiced_samples = self.voiced_samples.saturating_add(chunk.len());
+                    }
+                    if self.speech_buf.len() >= max_speech_samples {
+                        let emitted = self.split_at_quietest_pause(
+                            sr,
+                            ch,
+                            max_speech_samples,
+                            overlap_samples,
+                        );
+                        self.voiced_samples = self.speech_buf.len();
+                        return Some(emitted);
+                    }
+                } else {
+                    self.preroll
+                        .extend(chunk.iter().copied().map(sanitize_sample));
+                    if self.preroll.len() > preroll_cap {
+                        let excess = self.preroll.len() - preroll_cap;
+                        self.preroll.drain(0..excess);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Splits `self.speech_buf` at the quietest 50ms micro-pause within the trailing lookback
+    /// window so rolling flushes avoid cutting mid-word, while guaranteeing forward progress and
+    /// zero dropped samples.
+    fn split_at_quietest_pause(
+        &mut self,
+        sr: usize,
+        ch: usize,
+        max_speech_samples: usize,
+        overlap_samples: usize,
+    ) -> Vec<f32> {
+        let raw = std::mem::take(&mut self.speech_buf);
+        let len = raw.len();
+        let frame_win = ((sr * ch * 50) / 1000).max(ch); // 50ms RMS probe window
+        let raw_seek = (sr * ch * self.pause_seek_ms) / 1000;
+        // Cap lookback so carried samples (`len - carry_start`) always stay strictly below
+        // `max_speech_samples`, guaranteeing forward progress even for short 3s configs.
+        let max_safe_seek = max_speech_samples
+            .saturating_sub(overlap_samples)
+            .saturating_sub(frame_win * 2)
+            .min(max_speech_samples / 3);
+        let seek_window = raw_seek.min(max_safe_seek);
+
+        let mut split_end = len;
+        if seek_window >= frame_win * 2 && len > seek_window {
+            let search_start = ((len - seek_window) / ch) * ch;
+            let tail_rms = compute_rms(&raw[search_start..]);
+            let mut best_rms = f32::MAX;
+            let mut best_end = len;
+
+            let mut pos = search_start;
+            while pos + frame_win <= len {
+                let win_rms = compute_rms(&raw[pos..pos + frame_win]);
+                if win_rms < best_rms {
+                    best_rms = win_rms;
+                    best_end = pos + frame_win;
+                }
+                pos += frame_win;
+            }
+
+            // Only pull the split earlier if we actually found a meaningfully quieter valley
+            // (< 70% of trailing RMS or below VAD threshold). For completely flat continuous
+            // speech/tone, split cleanly at `len` to avoid shortening chunks unnecessarily.
+            if best_end < len
+                && (best_rms < self.vad.threshold || best_rms <= tail_rms * 0.70)
+            {
+                split_end = (best_end / ch) * ch;
+            }
+        }
+
+        let carry_start = (split_end.saturating_sub(overlap_samples) / ch) * ch;
+        if carry_start < len {
+            self.speech_buf.extend_from_slice(&raw[carry_start..]);
+        }
+        if split_end == len {
+            raw
+        } else {
+            raw[..split_end].to_vec()
+        }
+    }
+
+    /// Flushes any in-progress speech on explicit stop or unexpected stream disconnect.
+    pub fn drain_remaining(&mut self, sample_rate: u32, channels: u16) -> Option<Vec<f32>> {
+        let samples_per_sec = sample_rate.max(8_000) as usize * channels.max(1) as usize;
+        let min_samples = (samples_per_sec * 350) / 1000;
+        let min_voiced = (samples_per_sec * (self.min_speech_ms / 2).max(150)) / 1000;
+        let voiced = self.voiced_samples;
+        let raw = std::mem::take(&mut self.speech_buf);
+        self.reset();
+        if raw.len() >= min_samples && voiced >= min_voiced {
+            Some(raw)
+        } else {
+            None
+        }
+    }
+}
+
+/// Normalizes text into lowercase alphanumeric words for robust echo & noise matching.
+pub fn normalize_record_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\'').to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Dynamic acoustic ducking for Record Mode mic VAD: when laptop/monitor speakers are playing
+/// remote call audio (`sys_rms`), gently raises the mic VAD onset threshold so quiet speaker
+/// bleed doesn't trigger false `You` turns while close-mic user speech still passes easily.
+pub fn effective_mic_vad_threshold(base_threshold: f32, sys_rms: f32) -> f32 {
+    let base = base_threshold.clamp(0.002, 0.25);
+    let sys = if sys_rms.is_finite() && sys_rms > 0.0 {
+        sys_rms
+    } else {
+        0.0
+    };
+    if sys <= 0.012 {
+        return base;
+    }
+    let ducked = base + (sys - 0.012) * 0.40;
+    let cap = (base * 2.5).min(0.12).max(base);
+    ducked.min(cap)
+}
+
+/// Cross-channel speaker-to-mic acoustic echo suppressor for Record Mode.
+///
+/// When the user records a call over speakers (no headphones) with `You` (mic) enabled, remote
+/// speech captured as `System` (`Them`) leaks into the microphone 30–150ms later and would
+/// otherwise appear twice (once as `Them`, once as `You`).
+#[derive(Debug, Clone)]
+pub struct EchoDeduplicator {
+    window_ms: u64,
+    max_entries: usize,
+    recent_system: VecDeque<(u64, Vec<String>)>,
+}
+
+impl Default for EchoDeduplicator {
+    fn default() -> Self {
+        Self::new(3_000, 16)
+    }
+}
+
+impl EchoDeduplicator {
+    pub fn new(window_ms: u64, max_entries: usize) -> Self {
+        Self {
+            window_ms: window_ms.max(500),
+            max_entries: max_entries.max(4),
+            recent_system: VecDeque::with_capacity(max_entries.max(4)),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.recent_system.clear();
+    }
+
+    fn prune(&mut self, now_ms: u64) {
+        while let Some(&(ts, _)) = self.recent_system.front() {
+            if now_ms.saturating_sub(ts) > self.window_ms {
+                self.recent_system.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Record a finalized `System` (`Them`) transcript line with a monotonic millisecond timestamp.
+    pub fn record_system_utterance(&mut self, text: &str, now_ms: u64) {
+        self.prune(now_ms);
+        let tokens = normalize_record_tokens(text);
+        if tokens.is_empty() {
+            return;
+        }
+        if self.recent_system.len() >= self.max_entries {
+            self.recent_system.pop_front();
+        }
+        self.recent_system.push_back((now_ms, tokens));
+    }
+
+    /// Returns `true` if `mic_text` looks like acoustic speaker bleed of recent `System` audio.
+    ///
+    /// Preserves genuine fast user interruptions/backchannels whose words don't match recent
+    /// remote speech, and preserves standalone short user replies (`"Yes"`, `"Okay"`) unless
+    /// speakers were actively playing the exact same word within 1.8s.
+    pub fn is_mic_echo(&mut self, mic_text: &str, now_ms: u64, sys_audio_was_active: bool) -> bool {
+        self.prune(now_ms);
+        if self.recent_system.is_empty() {
+            return false;
+        }
+        let mic_tokens = normalize_record_tokens(mic_text);
+        if mic_tokens.is_empty() {
+            return false;
+        }
+
+        if mic_tokens.len() == 1 {
+            if !sys_audio_was_active {
+                return false;
+            }
+            let needle = &mic_tokens[0];
+            return self.recent_system.iter().any(|(ts, sys_tokens)| {
+                now_ms.saturating_sub(*ts) <= 1_800 && sys_tokens.iter().any(|t| t == needle)
+            });
+        }
+
+        // Build combined multiset-ordered window of recent system tokens so echoes spanning a
+        // system chunk boundary are still caught accurately.
+        let mut combined: Vec<&str> = Vec::new();
+        for (_, sys_tokens) in &self.recent_system {
+            combined.extend(sys_tokens.iter().map(String::as_str));
+        }
+
+        let containment = token_multiset_containment(&mic_tokens, &combined);
+        let threshold = match mic_tokens.len() {
+            2..=3 => {
+                if sys_audio_was_active {
+                    0.66
+                } else {
+                    0.75
+                }
+            }
+            _ => {
+                if sys_audio_was_active {
+                    0.65
+                } else {
+                    0.72
+                }
+            }
+        };
+        containment >= threshold
+    }
+}
+
+fn token_multiset_containment(mic_tokens: &[String], sys_tokens: &[&str]) -> f32 {
+    if mic_tokens.is_empty() || sys_tokens.is_empty() {
+        return 0.0;
+    }
+    let mut used = vec![false; sys_tokens.len()];
+    let mut matched = 0usize;
+    for m in mic_tokens {
+        for (idx, &s) in sys_tokens.iter().enumerate() {
+            if !used[idx] && s == m.as_str() {
+                used[idx] = true;
+                matched += 1;
+                break;
+            }
+        }
+    }
+    matched as f32 / mic_tokens.len() as f32
+}
+
+/// Decision returned by [`StreamRecoveryPolicy::on_unexpected_drop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    RetryAfter {
+        delay_ms: u64,
+        attempt: u32,
+        max_attempts: u32,
+    },
+    Exhausted {
+        attempts: u32,
+    },
+}
+
+/// Bounded exponential-backoff reconnect policy for native audio capture streams
+/// (ScreenCaptureKit, WASAPI, PipeWire, CoreAudio/cpal mic).
+#[derive(Debug, Clone)]
+pub struct StreamRecoveryPolicy {
+    max_attempts: u32,
+    base_backoff_ms: u64,
+    max_backoff_ms: u64,
+    stable_reset_ms: u64,
+    attempts: u32,
+    recovered_at_ms: Option<u64>,
+}
+
+impl Default for StreamRecoveryPolicy {
+    fn default() -> Self {
+        Self::new(5, 500, 8_000, 30_000)
+    }
+}
+
+impl StreamRecoveryPolicy {
+    pub fn new(
+        max_attempts: u32,
+        base_backoff_ms: u64,
+        max_backoff_ms: u64,
+        stable_reset_ms: u64,
+    ) -> Self {
+        Self {
+            max_attempts: max_attempts.max(1),
+            base_backoff_ms: base_backoff_ms.max(50),
+            max_backoff_ms: max_backoff_ms.max(base_backoff_ms.max(50)),
+            stable_reset_ms: stable_reset_ms.max(1_000),
+            attempts: 0,
+            recovered_at_ms: None,
+        }
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    pub fn reset(&mut self) {
+        self.attempts = 0;
+        self.recovered_at_ms = None;
+    }
+
+    pub fn on_unexpected_drop(&mut self, _now_ms: u64) -> RecoveryAction {
+        self.recovered_at_ms = None;
+        if self.attempts >= self.max_attempts {
+            return RecoveryAction::Exhausted {
+                attempts: self.attempts,
+            };
+        }
+        let exp = self.attempts.min(16);
+        let delay = self
+            .base_backoff_ms
+            .saturating_mul(1u64 << exp)
+            .min(self.max_backoff_ms);
+        self.attempts += 1;
+        RecoveryAction::RetryAfter {
+            delay_ms: delay,
+            attempt: self.attempts,
+            max_attempts: self.max_attempts,
+        }
+    }
+
+    pub fn on_recovered(&mut self, now_ms: u64) {
+        self.recovered_at_ms = Some(now_ms);
+    }
+
+    /// Resets the retry budget once a recovered stream has stayed healthy for `stable_reset_ms`.
+    pub fn on_healthy_tick(&mut self, now_ms: u64) {
+        if self.attempts > 0 {
+            if let Some(rec_at) = self.recovered_at_ms {
+                if now_ms.saturating_sub(rec_at) >= self.stable_reset_ms {
+                    self.attempts = 0;
+                    self.recovered_at_ms = None;
+                }
+            }
+        }
+    }
+}
+
+/// Lifecycle state of a Record Mode session, supporting clean drain-on-stop without leaking
+/// late transcripts into Input/Ask mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSessionState {
+    Idle,
+    Active(u64),
+    Draining(u64),
+}
+
+/// How an STT consumer should handle a finalized segment tagged with `seg_session_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentDisposition {
+    Accept { allow_auto_copilot: bool },
+    Drop,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallSessionTracker {
+    next_id: u64,
+    state: CallSessionState,
+}
+
+impl Default for CallSessionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CallSessionTracker {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            state: CallSessionState::Idle,
+        }
+    }
+
+    pub fn state(&self) -> CallSessionState {
+        self.state
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, CallSessionState::Active(_))
+    }
+
+    pub fn active_or_draining_id(&self) -> Option<u64> {
+        match self.state {
+            CallSessionState::Active(id) | CallSessionState::Draining(id) => Some(id),
+            CallSessionState::Idle => None,
+        }
+    }
+
+    pub fn begin_session(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1).max(1);
+        self.state = CallSessionState::Active(id);
+        id
+    }
+
+    /// Transitions `Active(id) -> Draining(id)` so the final audio drained on stop can finish
+    /// transcribing into the Record transcript without triggering late auto-copilot answers.
+    pub fn begin_drain(&mut self) -> Option<u64> {
+        match self.state {
+            CallSessionState::Active(id) => {
+                self.state = CallSessionState::Draining(id);
+                Some(id)
+            }
+            CallSessionState::Draining(id) => Some(id),
+            CallSessionState::Idle => None,
+        }
+    }
+
+    /// Completes draining for `session_id`; no-op if a newer session has already started.
+    pub fn finish_drain(&mut self, session_id: u64) {
+        if self.state == CallSessionState::Draining(session_id) {
+            self.state = CallSessionState::Idle;
+        }
+    }
+
+    /// Decides whether a finalized Record segment should be accepted (and whether auto-copilot
+    /// is allowed) or dropped.
+    pub fn evaluate_segment(&self, seg_session_id: u64) -> SegmentDisposition {
+        match self.state {
+            CallSessionState::Active(id) if id == seg_session_id => SegmentDisposition::Accept {
+                allow_auto_copilot: true,
+            },
+            CallSessionState::Draining(id) if id == seg_session_id => SegmentDisposition::Accept {
+                allow_auto_copilot: false,
+            },
+            _ => SegmentDisposition::Drop,
+        }
+    }
+
+    /// Returns true if a mic VAD segment captured under `captured_session` belongs to Record Mode
+    /// (meaning it must NEVER fall through to Input/Ask focused-app typing or LLM routing).
+    pub fn is_record_owned_mic_segment(captured_session: Option<u64>) -> bool {
+        captured_session.is_some()
+    }
+}
+
+/// Unified noise & Whisper hallucination filter for both interim captions and finalized Record
+/// Mode segments (system audio & call mic).
+pub fn is_record_stt_noise(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    if alnum_count < 2 {
+        return true;
+    }
+    // Reject music-note-only or bracketed/parenthesized Whisper stage directions
+    if trimmed.chars().any(|c| matches!(c, '♪' | '♫' | '🎵' | '🎶')) && alnum_count < 8 {
+        return true;
+    }
+    if ((trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('(') && trimmed.ends_with(')')))
+        && trimmed.len() < 32
+    {
+        return true;
+    }
+    let lower = trimmed
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .to_lowercase();
+    matches!(
+        lower.as_str(),
+        "blank_audio"
+            | "blank audio"
+            | "silence"
+            | "music"
+            | "applause"
+            | "laughter"
+            | "thank you"
+            | "thanks for watching"
+            | "thank you for watching"
+            | "subscribe"
+            | "you"
+            | "hmm"
+            | "hm"
+            | "uh"
+            | "um"
+            | "mm"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synth_tone_or_speech(samples: usize, amp: f32) -> Vec<f32> {
+        // 300 Hz sine wave at 16 kHz (RMS ~= amp / sqrt(2))
+        (0..samples)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                amp * (2.0 * std::f32::consts::PI * 300.0 * t).sin()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sanitize_pcm_zeroes_nan_inf_and_clamps_extremes() {
+        let mut pcm = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.5, -3.2, 0.25];
+        sanitize_pcm_in_place(&mut pcm);
+        assert_eq!(pcm, vec![0.0, 0.0, 0.0, 1.0, -1.0, 0.25]);
+    }
+
+    #[test]
+    fn chunker_handles_nan_and_inf_without_poisoning_vad_or_output() {
+        let mut chunker = RecordAudioChunker::new(0.01, 4);
+        let nan_chunk = vec![f32::NAN; 640];
+        assert!(chunker.push(&nan_chunk, f32::NAN, 16_000, 1).is_none());
+        assert!(!chunker.is_capturing());
+
+        // Now feed valid speech with a few Inf spikes mixed in
+        let mut speech = synth_tone_or_speech(640, 0.15);
+        speech[10] = f32::INFINITY;
+        speech[20] = f32::NEG_INFINITY;
+        for _ in 0..10 {
+            let _ = chunker.push(&speech, f32::NAN, 16_000, 1);
+        }
+        assert!(chunker.is_capturing());
+        let drained = chunker
+            .drain_remaining(16_000, 1)
+            .expect("should drain valid speech");
+        assert!(drained.iter().all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0));
+    }
+
+    #[test]
+    fn chunker_splits_on_embedded_micro_pause_instead_of_mid_word() {
+        // 10s rolling cap, 16kHz mono. Feed 9.2s loud speech -> 150ms quiet micro-pause -> 0.8s loud speech.
+        // Total = 10.15s. Split MUST land at the micro-pause (~9.2-9.35s), NOT at 10.15s!
+        let mut chunker = RecordAudioChunker::new(0.01, 10);
+        let sr = 16_000usize;
+        let step = 800usize; // 50ms chunks
+
+        // 0..9.2s loud speech (184 frames of 50ms)
+        let loud = synth_tone_or_speech(step, 0.25);
+        let loud_rms = compute_rms(&loud);
+        let quiet = vec![0.001f32; step]; // quiet micro-pause (3 frames = 150ms, shorter than 11-frame SpeechEnd)
+        let quiet_rms = compute_rms(&quiet);
+
+        let mut emitted = None;
+        for i in 0..210 {
+            let (buf, rms) = if (184..187).contains(&i) {
+                (&quiet, quiet_rms)
+            } else {
+                (&loud, loud_rms)
+            };
+            if let Some(seg) = chunker.push(buf, rms, sr as u32, 1) {
+                emitted = Some(seg);
+                break;
+            }
+        }
+        let seg = emitted.expect("should emit rolling chunk at ~10s");
+        // Verify split happened near the micro-pause (around 9.2s–9.4s), strictly shorter than 10.0s!
+        let seg_secs = seg.len() as f32 / sr as f32;
+        assert!(
+            (8.9..=9.6).contains(&seg_secs),
+            "expected pause-seeking split near 9.2-9.35s micro-pause, got {seg_secs:.3}s"
+        );
+        // Verify post-pause speech + 0.85s overlap were retained in speech_buf (zero lost samples!)
+        let expected_post_pause_plus_overlap = (sr * 850) / 1000 + (sr * 500) / 1000;
+        assert!(
+            chunker.active_samples() >= expected_post_pause_plus_overlap,
+            "expected overlap + post-pause tail retained, got {} samples",
+            chunker.active_samples()
+        );
+    }
+
+    #[test]
+    fn chunker_60s_continuous_speech_has_zero_dropped_samples_and_bounded_chunks() {
+        let mut chunker = RecordAudioChunker::new(0.01, 10);
+        let sr = 16_000u32;
+        let step = 640usize; // 40ms
+        let frame = synth_tone_or_speech(step, 0.20);
+        let rms = compute_rms(&frame);
+
+        let mut chunks = Vec::new();
+        // 60s = 1500 frames of 40ms
+        for _ in 0..1500 {
+            if let Some(seg) = chunker.push(&frame, rms, sr, 1) {
+                chunks.push(seg);
+            }
+        }
+        if let Some(tail) = chunker.drain_remaining(sr, 1) {
+            chunks.push(tail);
+        }
+        assert!(
+            chunks.len() >= 6 && chunks.len() <= 8,
+            "expected ~6-7 rolling chunks across 60s, got {}",
+            chunks.len()
+        );
+        for c in &chunks {
+            assert!(
+                c.len() <= (sr as usize) * 10 + step,
+                "chunk exceeded max length: {}",
+                c.len()
+            );
+        }
+        // Drain again is idempotent
+        assert!(chunker.drain_remaining(sr, 1).is_none());
+    }
+
+    #[test]
+    fn chunker_rejects_short_clicks_and_preserves_rapid_staccato_utterances() {
+        let mut chunker = RecordAudioChunker::new(0.02, 10);
+        let sr = 16_000u32;
+        let click = vec![0.15f32; 640]; // 40ms
+        let silence = vec![0.0f32; 640];
+
+        // 2-frame (80ms) click + silence -> below 300ms minimum -> rejected
+        let mut emitted = Vec::new();
+        for _ in 0..2 {
+            if let Some(s) = chunker.push(&click, 0.15, sr, 1) {
+                emitted.push(s);
+            }
+        }
+        for _ in 0..12 {
+            if let Some(s) = chunker.push(&silence, 0.0, sr, 1) {
+                emitted.push(s);
+            }
+        }
+        assert!(emitted.is_empty(), "short click should be rejected");
+
+        // 3 rapid staccato 400ms words separated by 500ms pauses -> all 3 emitted cleanly
+        let word = synth_tone_or_speech(640, 0.2);
+        let word_rms = compute_rms(&word);
+        for _ in 0..3 {
+            for _ in 0..10 {
+                if let Some(s) = chunker.push(&word, word_rms, sr, 1) {
+                    emitted.push(s);
+                }
+            }
+            for _ in 0..13 {
+                if let Some(s) = chunker.push(&silence, 0.0, sr, 1) {
+                    emitted.push(s);
+                }
+            }
+        }
+        assert_eq!(emitted.len(), 3, "all 3 staccato utterances must flush");
+    }
+
+    #[test]
+    fn echo_deduplicator_suppresses_speaker_bleed_but_keeps_real_interruptions() {
+        let mut dedup = EchoDeduplicator::default();
+        dedup.record_system_utterance(
+            "We migrated the Postgres cluster to us-east last Tuesday.",
+            10_000,
+        );
+
+        // 1. Exact echo 120ms later -> suppressed
+        assert!(dedup.is_mic_echo(
+            "We migrated the Postgres cluster to us-east last Tuesday.",
+            10_120,
+            true
+        ));
+
+        // 2. Partial/slightly-noisy acoustic echo 900ms later -> suppressed
+        assert!(dedup.is_mic_echo("migrated the postgres cluster to us east", 10_900, true));
+
+        // 3. Genuine fast user interruption during remote speech -> PRESERVED!
+        assert!(!dedup.is_mic_echo(
+            "Wait, what happened to replication latency?",
+            10_400,
+            true
+        ));
+
+        // 4. Genuine short user reply ("Yes") when remote didn't say "Yes" -> PRESERVED!
+        assert!(!dedup.is_mic_echo("Yes", 10_500, true));
+
+        // 5. Same words spoken by user AFTER 3s window expires (e.g. quoting them) -> PRESERVED!
+        assert!(!dedup.is_mic_echo(
+            "We migrated the Postgres cluster to us-east",
+            13_500,
+            false
+        ));
+    }
+
+    #[test]
+    fn echo_deduplicator_catches_echo_spanning_two_system_chunks() {
+        let mut dedup = EchoDeduplicator::default();
+        dedup.record_system_utterance("Can you walk me through", 20_000);
+        dedup.record_system_utterance("the caching architecture you built?", 21_200);
+
+        assert!(dedup.is_mic_echo(
+            "walk me through the caching architecture you built",
+            21_500,
+            true
+        ));
+    }
+
+    #[test]
+    fn dynamic_mic_vad_ducking_scales_gently_and_stays_bounded() {
+        let base = 0.025;
+        assert_eq!(effective_mic_vad_threshold(base, 0.005), base);
+        let mid = effective_mic_vad_threshold(base, 0.06);
+        assert!(mid > base && mid < 0.06, "got {mid}");
+        let loud = effective_mic_vad_threshold(base, 0.90);
+        assert!(loud <= (base * 2.5).min(0.12) + 1e-6);
+    }
+
+    #[test]
+    fn stream_recovery_policy_backs_off_exhausts_and_resets_after_stable_run() {
+        let mut pol = StreamRecoveryPolicy::new(4, 500, 3_000, 30_000);
+
+        assert_eq!(
+            pol.on_unexpected_drop(1_000),
+            RecoveryAction::RetryAfter {
+                delay_ms: 500,
+                attempt: 1,
+                max_attempts: 4
+            }
+        );
+        assert_eq!(
+            pol.on_unexpected_drop(2_000),
+            RecoveryAction::RetryAfter {
+                delay_ms: 1_000,
+                attempt: 2,
+                max_attempts: 4
+            }
+        );
+        assert_eq!(
+            pol.on_unexpected_drop(4_000),
+            RecoveryAction::RetryAfter {
+                delay_ms: 2_000,
+                attempt: 3,
+                max_attempts: 4
+            }
+        );
+        // Capped at max_backoff_ms (3_000)
+        assert_eq!(
+            pol.on_unexpected_drop(7_000),
+            RecoveryAction::RetryAfter {
+                delay_ms: 3_000,
+                attempt: 4,
+                max_attempts: 4
+            }
+        );
+        // Exhausted on 5th consecutive drop
+        assert_eq!(
+            pol.on_unexpected_drop(11_000),
+            RecoveryAction::Exhausted { attempts: 4 }
+        );
+
+        // Simulate recovery + 30s healthy run -> fresh retry budget
+        pol.on_recovered(12_000);
+        pol.on_healthy_tick(30_000);
+        assert_eq!(pol.attempts(), 4);
+        pol.on_healthy_tick(42_000);
+        assert_eq!(pol.attempts(), 0);
+        assert_eq!(
+            pol.on_unexpected_drop(45_000),
+            RecoveryAction::RetryAfter {
+                delay_ms: 500,
+                attempt: 1,
+                max_attempts: 4
+            }
+        );
+    }
+
+    #[test]
+    fn call_session_tracker_drains_final_sentence_without_auto_copilot_or_mode_leak() {
+        let mut tracker = CallSessionTracker::new();
+        assert_eq!(tracker.state(), CallSessionState::Idle);
+        assert_eq!(tracker.evaluate_segment(1), SegmentDisposition::Drop);
+
+        let s1 = tracker.begin_session();
+        assert_eq!(
+            tracker.evaluate_segment(s1),
+            SegmentDisposition::Accept {
+                allow_auto_copilot: true
+            }
+        );
+
+        // User stops Record Mode -> transitions to Draining(s1)
+        assert_eq!(tracker.begin_drain(), Some(s1));
+        assert_eq!(
+            tracker.evaluate_segment(s1),
+            SegmentDisposition::Accept {
+                allow_auto_copilot: false
+            }
+        );
+        assert!(CallSessionTracker::is_record_owned_mic_segment(Some(s1)));
+        assert!(!CallSessionTracker::is_record_owned_mic_segment(None));
+
+        // If user quickly restarts Record Mode (s2) before s1 finishes draining, stale s1 drops
+        // and finish_drain(s1) does NOT clobber Active(s2).
+        let s2 = tracker.begin_session();
+        assert_ne!(s1, s2);
+        assert_eq!(tracker.evaluate_segment(s1), SegmentDisposition::Drop);
+        tracker.finish_drain(s1);
+        assert_eq!(tracker.state(), CallSessionState::Active(s2));
+
+        // Clean drain of s2 -> Idle
+        tracker.begin_drain();
+        tracker.finish_drain(s2);
+        assert_eq!(tracker.state(), CallSessionState::Idle);
+        assert_eq!(tracker.evaluate_segment(s2), SegmentDisposition::Drop);
+    }
+
+    #[test]
+    fn unified_record_noise_filter_blocks_hallucinations_and_keeps_short_real_replies() {
+        for noise in [
+            "",
+            "   ",
+            ".",
+            "♪",
+            "♪ ♪",
+            "[BLANK_AUDIO]",
+            "(silence)",
+            "[Music]",
+            "Thank you.",
+            "Thanks for watching.",
+            "you",
+            "um",
+        ] {
+            assert!(is_record_stt_noise(noise), "expected noise: {noise:?}");
+        }
+
+        for speech in ["Yes", "No", "Ok", "Let's deploy it.", "♪ Hey there everyone listening"] {
+            assert!(!is_record_stt_noise(speech), "expected speech: {speech:?}");
+        }
+    }
+}

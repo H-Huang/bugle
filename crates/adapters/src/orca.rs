@@ -1,0 +1,1118 @@
+use crate::{run_cmd_with_timeout, SessionAdapter};
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use perception::{
+    normalize_context_key_part, truncate_context_label, AxFocusedContext, ContextEnricher,
+};
+use shared_types::{
+    ActiveWindowInfo, AgentTargetConfig, AgentTargetKind, DiscoveredSession,
+};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+// ============================================================================
+// 1. Orca Context Enricher (`perception::ContextEnricher`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrcaActiveWorktree {
+    worktree_id: String,
+    repo: String,
+    display_name: String,
+    active_pane_key: Option<String>,
+    active_pane_title: Option<String>,
+}
+
+struct OrcaCache {
+    last_refresh: Option<Instant>,
+    value: Option<OrcaActiveWorktree>,
+}
+
+fn orca_cache_state() -> (
+    &'static parking_lot::Mutex<OrcaCache>,
+    &'static AtomicBool,
+    &'static AtomicBool,
+) {
+    static CACHE: OnceLock<parking_lot::Mutex<OrcaCache>> = OnceLock::new();
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static REFRESH_NEEDED: AtomicBool = AtomicBool::new(false);
+    let mutex = CACHE.get_or_init(|| {
+        parking_lot::Mutex::new(OrcaCache {
+            last_refresh: None,
+            value: None,
+        })
+    });
+    (mutex, &IN_FLIGHT, &REFRESH_NEEDED)
+}
+
+pub fn is_orca_app(info: &ActiveWindowInfo) -> bool {
+    info.app_name.trim().eq_ignore_ascii_case("orca")
+        || info
+            .bundle_id
+            .as_deref()
+            .map(|b| b.to_lowercase().contains("orca"))
+            .unwrap_or(false)
+}
+
+fn merge_orca_cache_update(
+    prev: Option<&OrcaActiveWorktree>,
+    mut fetched: OrcaActiveWorktree,
+) -> OrcaActiveWorktree {
+    if fetched.active_pane_key.is_none() {
+        if let Some(prev) = prev {
+            if !fetched.worktree_id.is_empty()
+                && prev.worktree_id == fetched.worktree_id
+                && prev.active_pane_key.is_some()
+            {
+                fetched.active_pane_key = prev.active_pane_key.clone();
+                if fetched.active_pane_title.is_none() {
+                    fetched.active_pane_title = prev.active_pane_title.clone();
+                }
+            }
+        }
+    }
+    fetched
+}
+
+fn spawn_orca_cache_refresh(
+    mutex: &'static parking_lot::Mutex<OrcaCache>,
+    in_flight: &'static AtomicBool,
+    refresh_needed: &'static AtomicBool,
+) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        std::thread::spawn(move || {
+            loop {
+                refresh_needed.store(false, Ordering::Release);
+                let fetched = fetch_orca_active_worktree();
+                {
+                    let mut guard = mutex.lock();
+                    guard.last_refresh = Some(Instant::now());
+                    if let Some(next) = fetched {
+                        let merged = merge_orca_cache_update(guard.value.as_ref(), next);
+                        guard.value = Some(merged);
+                    }
+                }
+                if !refresh_needed.swap(false, Ordering::AcqRel) {
+                    in_flight.store(false, Ordering::Release);
+                    // Handle an invalidation that landed right before clearing `in_flight`.
+                    if refresh_needed.load(Ordering::Acquire)
+                        && in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// Immediately invalidates the cached Orca active worktree/tab and kicks off a non-blocking
+/// refresh so clicking a different worktree or agent tab in Orca updates context in ~350–500ms
+/// instead of waiting for the 1.2s cache TTL (even if a stale refresh was already in flight).
+pub fn invalidate_orca_worktree_cache() {
+    let (mutex, in_flight, refresh_needed) = orca_cache_state();
+    {
+        let mut guard = mutex.lock();
+        guard.last_refresh = None;
+    }
+    refresh_needed.store(true, Ordering::Release);
+    spawn_orca_cache_refresh(mutex, in_flight, refresh_needed);
+}
+
+/// Non-blocking cached query of Orca's active UI worktree + active agent tab/pane.
+/// Returns the latest cached context immediately and kicks off a background refresh
+/// at most once every 1.2s so the focused-window poller never stalls on CLI startup.
+fn cached_orca_active_worktree() -> Option<OrcaActiveWorktree> {
+    let (mutex, in_flight, refresh_needed) = orca_cache_state();
+
+    let (cached, should_refresh) = {
+        let guard = mutex.lock();
+        let stale = guard
+            .last_refresh
+            .map(|t| t.elapsed() >= Duration::from_millis(1200))
+            .unwrap_or(true);
+        (guard.value.clone(), stale)
+    };
+
+    if should_refresh {
+        spawn_orca_cache_refresh(mutex, in_flight, refresh_needed);
+    }
+
+    cached
+}
+
+fn run_orca_cli_stdout(cli: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(cli)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // Drain stdout concurrently on a helper thread BEFORE waiting on the child.
+    // With dozens/hundreds of worktrees, `orca worktree ps --json` outputs >600 KB,
+    // which exceeds macOS's 64 KB pipe buffer and deadlocks if waited on before reading.
+    let stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = stdout_pipe;
+        let mut buf = String::new();
+        let _ = out.read_to_string(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+
+    let stdout_buf = reader.join().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(stdout_buf)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrcaActivePane {
+    tab_id: String,
+    leaf_id: String,
+    tab_title: String,
+    leaf_title: String,
+}
+
+impl OrcaActivePane {
+    fn pane_key(&self) -> Option<String> {
+        let tab = self.tab_id.trim();
+        let leaf = self.leaf_id.trim();
+        if !tab.is_empty() && !leaf.is_empty() {
+            Some(format!("{tab}:{leaf}"))
+        } else if !tab.is_empty() {
+            Some(tab.to_string())
+        } else if !leaf.is_empty() {
+            Some(leaf.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+fn find_leaf_title_in_pane_tree(node: &serde_json::Value, target_leaf_id: &str) -> Option<String> {
+    let obj = node.as_object()?;
+    if let Some(leaf_id) = obj.get("leafId").and_then(|v| v.as_str()) {
+        if target_leaf_id.is_empty() || leaf_id == target_leaf_id {
+            return obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+    }
+    for key in ["first", "second"] {
+        if let Some(child) = obj.get(key) {
+            if let Some(found) = find_leaf_title_in_pane_tree(child, target_leaf_id) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
+        for child in children {
+            if let Some(found) = find_leaf_title_in_pane_tree(child, target_leaf_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_active_leaf_in_pane_tree(node: &serde_json::Value) -> Option<(String, String)> {
+    let obj = node.as_object()?;
+    if obj.get("active").and_then(|v| v.as_bool()) == Some(true) {
+        if let Some(leaf_id) = obj.get("leafId").and_then(|v| v.as_str()) {
+            let title = obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            return Some((leaf_id.trim().to_string(), title));
+        }
+    }
+    for key in ["first", "second"] {
+        if let Some(child) = obj.get(key) {
+            if let Some(found) = find_active_leaf_in_pane_tree(child) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
+        for child in children {
+            if let Some(found) = find_active_leaf_in_pane_tree(child) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn layout_node_has_explicit_focus(node: &serde_json::Value) -> bool {
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    if obj.get("focused").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    let node_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if node_type == "group" {
+        if obj.get("active").and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+        if let Some(tabs) = obj.get("tabs").and_then(|v| v.as_array()) {
+            let active_tab_id = obj
+                .get("activeTabId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let active_tab = tabs
+                .iter()
+                .find(|t| {
+                    !active_tab_id.is_empty()
+                        && t.get("tabId").and_then(|v| v.as_str()).map(str::trim)
+                            == Some(active_tab_id)
+                })
+                .or_else(|| tabs.first());
+            if let Some(tab) = active_tab {
+                if tab.get("focused").and_then(|v| v.as_bool()) == Some(true) {
+                    return true;
+                }
+                if let Some(panes) = tab.get("panes") {
+                    if layout_node_has_explicit_focus(panes) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    for key in ["first", "second", "panes"] {
+        if let Some(child) = obj.get(key) {
+            if layout_node_has_explicit_focus(child) {
+                return true;
+            }
+        }
+    }
+    if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
+        for child in children {
+            if layout_node_has_explicit_focus(child) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_active_pane_from_layout_node(node: &serde_json::Value) -> Option<OrcaActivePane> {
+    let obj = node.as_object()?;
+    let node_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if node_type == "group" {
+        let active_tab_id = obj
+            .get("activeTabId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let tabs = obj.get("tabs").and_then(|v| v.as_array())?;
+        let active_tab = tabs
+            .iter()
+            .find(|t| {
+                !active_tab_id.is_empty()
+                    && t.get("tabId").and_then(|v| v.as_str()).map(str::trim)
+                        == Some(active_tab_id)
+            })
+            .or_else(|| tabs.first())?;
+        let tab_id = active_tab
+            .get("tabId")
+            .and_then(|v| v.as_str())
+            .unwrap_or(active_tab_id)
+            .trim()
+            .to_string();
+        let tab_title = active_tab
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut leaf_id = active_tab
+            .get("activeLeafId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut leaf_title = String::new();
+        if let Some(panes) = active_tab.get("panes") {
+            if leaf_id.is_empty() {
+                if let Some((active_leaf, active_title)) = find_active_leaf_in_pane_tree(panes) {
+                    leaf_id = active_leaf;
+                    leaf_title = active_title;
+                }
+            } else if let Some(found) = find_leaf_title_in_pane_tree(panes, &leaf_id) {
+                leaf_title = found;
+            }
+        }
+        if !tab_id.is_empty() || !leaf_id.is_empty() {
+            return Some(OrcaActivePane {
+                tab_id,
+                leaf_id,
+                tab_title,
+                leaf_title,
+            });
+        }
+        return None;
+    }
+
+    // Split/container layout: prefer any branch with explicit focus/active group, else active leaf, else first hit.
+    let mut fallback: Option<OrcaActivePane> = None;
+    let mut active_leaf_fallback: Option<OrcaActivePane> = None;
+    let mut candidates: Vec<&serde_json::Value> = Vec::new();
+    for key in ["first", "second"] {
+        if let Some(child) = obj.get(key) {
+            candidates.push(child);
+        }
+    }
+    if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
+        candidates.extend(children.iter());
+    }
+    for child in candidates {
+        let is_explicitly_focused = layout_node_has_explicit_focus(child);
+        let has_active_leaf = find_active_leaf_in_pane_tree(child).is_some();
+        if let Some(found) = extract_active_pane_from_layout_node(child) {
+            if is_explicitly_focused {
+                return Some(found);
+            }
+            if has_active_leaf && active_leaf_fallback.is_none() {
+                active_leaf_fallback = Some(found.clone());
+            }
+            if fallback.is_none() {
+                fallback = Some(found);
+            }
+        }
+    }
+    active_leaf_fallback.or(fallback)
+}
+
+/// Parses `orca terminal list --worktree active --include-visual-layouts --json` to extract
+/// the currently focused tab/leaf inside `expected_worktree_id`.
+fn parse_orca_active_pane_from_visual_layouts(
+    json_str: &str,
+    expected_worktree_id: &str,
+) -> Option<OrcaActivePane> {
+    let parsed: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let layouts = parsed
+        .get("result")
+        .and_then(|r| r.get("visualLayouts"))
+        .and_then(|v| v.as_array())?;
+    let layout = if !expected_worktree_id.is_empty() {
+        layouts.iter().find(|l| {
+            l.get("worktreeId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                == Some(expected_worktree_id)
+        })?
+    } else if layouts.len() == 1 {
+        layouts.first()?
+    } else {
+        return None;
+    };
+    let root = layout.get("root")?;
+    extract_active_pane_from_layout_node(root)
+}
+
+fn is_generic_orca_pane_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "" | "orca" | "agy-neon" | "agy" | "claude" | "codex" | "zsh" | "bash" | "fish" | "sh"
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrcaPsAgentActivity {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrcaPsAgent {
+    #[serde(default)]
+    pane_key: Option<String>,
+    #[serde(default)]
+    agent_type: Option<String>,
+    #[serde(default)]
+    conversation_name: Option<String>,
+    #[serde(default)]
+    task_title: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    activity: Option<OrcaPsAgentActivity>,
+}
+
+fn match_orca_agent_for_pane<'a>(
+    agents: &'a [OrcaPsAgent],
+    pane: &OrcaActivePane,
+    pane_key: Option<&str>,
+) -> Option<&'a OrcaPsAgent> {
+    let pk = pane_key?.trim();
+    if pk.is_empty() {
+        return None;
+    }
+    // Prefer an exact `<tabId>:<leafId>` match first so split panes within the same tab
+    // never resolve to a sibling agent's title.
+    if let Some(exact) = agents
+        .iter()
+        .find(|a| a.pane_key.as_deref().map(str::trim) == Some(pk))
+    {
+        return Some(exact);
+    }
+    let tab_id = pane.tab_id.trim();
+    if tab_id.is_empty() {
+        return None;
+    }
+    let tab_prefix = format!("{tab_id}:");
+    agents.iter().find(|a| {
+        a.pane_key
+            .as_deref()
+            .map(|k| k.trim().starts_with(&tab_prefix))
+            .unwrap_or(false)
+    })
+}
+
+fn fetch_orca_active_worktree() -> Option<OrcaActiveWorktree> {
+    #[derive(serde::Deserialize)]
+    struct PsResp {
+        ok: bool,
+        result: Option<PsResult>,
+    }
+    #[derive(serde::Deserialize)]
+    struct PsResult {
+        worktrees: Vec<PsWorktree>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PsWorktree {
+        #[serde(default)]
+        worktree_id: String,
+        #[serde(default)]
+        repo: String,
+        #[serde(default)]
+        display_name: String,
+        #[serde(default)]
+        is_active: bool,
+        #[serde(default)]
+        agents: Vec<OrcaPsAgent>,
+    }
+
+    let cli = std::env::var("ORCA_CLI_COMMAND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| find_orca_bin().map(|p| p.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "orca".to_string());
+
+    // Fetch active worktree metadata and active visual tab/pane layout in parallel (~350ms total).
+    let cli_for_layout = cli.clone();
+    let layout_thread = std::thread::spawn(move || {
+        run_orca_cli_stdout(
+            &cli_for_layout,
+            &[
+                "terminal",
+                "list",
+                "--worktree",
+                "active",
+                "--include-visual-layouts",
+                "--json",
+            ],
+            Duration::from_millis(2500),
+        )
+    });
+
+    let ps_stdout = run_orca_cli_stdout(
+        &cli,
+        &["worktree", "ps", "--json"],
+        Duration::from_millis(2500),
+    );
+    let layout_stdout = layout_thread.join().ok().flatten();
+
+    let stdout_buf = ps_stdout?;
+    let parsed: PsResp = serde_json::from_str(&stdout_buf).ok()?;
+    if !parsed.ok {
+        return None;
+    }
+    let active = parsed
+        .result?
+        .worktrees
+        .into_iter()
+        .find(|w| w.is_active)?;
+    if active.worktree_id.is_empty() && active.repo.is_empty() {
+        return None;
+    }
+
+    let active_pane = layout_stdout
+        .as_deref()
+        .and_then(|json| parse_orca_active_pane_from_visual_layouts(json, &active.worktree_id));
+
+    let (active_pane_key, active_pane_title) = if let Some(pane) = active_pane {
+        let pane_key = pane.pane_key();
+        let matched_agent = match_orca_agent_for_pane(&active.agents, &pane, pane_key.as_deref());
+        let agent_rich_title = matched_agent.and_then(|a| {
+            [
+                a.conversation_name.as_deref(),
+                a.task_title.as_deref(),
+                a.display_name.as_deref(),
+                a.activity.as_ref().and_then(|act| act.title.as_deref()),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|t| !is_generic_orca_pane_title(t))
+            .map(str::to_string)
+        });
+        let best_title = agent_rich_title
+            .or_else(|| {
+                let t = pane.tab_title.trim();
+                if !t.is_empty() && !t.eq_ignore_ascii_case("orca") {
+                    Some(t.to_string())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let t = pane.leaf_title.trim();
+                if !t.is_empty() {
+                    Some(t.to_string())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                matched_agent
+                    .and_then(|a| a.agent_type.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        (pane_key, best_title)
+    } else {
+        (None, None)
+    };
+
+    Some(OrcaActiveWorktree {
+        worktree_id: active.worktree_id,
+        repo: active.repo,
+        display_name: active.display_name,
+        active_pane_key,
+        active_pane_title,
+    })
+}
+
+fn format_orca_context(
+    wt: &OrcaActiveWorktree,
+    ax: Option<&AxFocusedContext>,
+) -> (String, String) {
+    let base = if !wt.repo.is_empty() && !wt.display_name.is_empty() {
+        format!("{} / {}", wt.repo, wt.display_name)
+    } else if !wt.repo.is_empty() {
+        wt.repo.clone()
+    } else {
+        wt.display_name.clone()
+    };
+    let pane_title = wt
+        .active_pane_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| {
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("orca")
+                && !t.eq_ignore_ascii_case(&wt.repo)
+                && !t.eq_ignore_ascii_case(&wt.display_name)
+        });
+    let ax_tab = ax
+        .and_then(|a| a.tab_title.as_deref())
+        .map(str::trim)
+        .filter(|t| {
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("orca")
+                && !t.eq_ignore_ascii_case(&wt.repo)
+                && !t.eq_ignore_ascii_case(&wt.display_name)
+        });
+    let extra_label = pane_title.or(ax_tab);
+    let label = match extra_label {
+        Some(tab) => truncate_context_label(&format!("{base} · {tab}"), 72),
+        None => truncate_context_label(&base, 64),
+    };
+    let key = if let Some(pane_key) = wt
+        .active_pane_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        format!(
+            "orca:{}|pane:{}",
+            wt.worktree_id,
+            normalize_context_key_part(pane_key)
+        )
+    } else if let Some(tab) = ax_tab {
+        format!("orca:{}|{}", wt.worktree_id, normalize_context_key_part(tab))
+    } else {
+        format!("orca:{}", wt.worktree_id)
+    };
+    (label, key)
+}
+
+#[derive(Default)]
+pub struct OrcaContextEnricher;
+
+impl OrcaContextEnricher {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ContextEnricher for OrcaContextEnricher {
+    fn id(&self) -> &'static str {
+        "orca"
+    }
+
+    fn matches(&self, info: &ActiveWindowInfo) -> bool {
+        is_orca_app(info)
+    }
+
+    fn enrich(
+        &self,
+        _info: &ActiveWindowInfo,
+        ax: Option<&AxFocusedContext>,
+    ) -> Option<(String, String)> {
+        let wt = cached_orca_active_worktree()?;
+        Some(format_orca_context(&wt, ax))
+    }
+
+    fn invalidate_cache(&self) {
+        invalidate_orca_worktree_cache();
+    }
+}
+
+// ============================================================================
+// 2. Orca Terminal Session Adapter (`SessionAdapter`)
+// ============================================================================
+
+fn find_orca_bin() -> Option<PathBuf> {
+    if let Ok(env_cli) = std::env::var("ORCA_CLI_COMMAND") {
+        let trimmed = env_cli.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    for candidate in [
+        "/Applications/Orca.app/Contents/Resources/bin/orca",
+        "/usr/local/bin/orca",
+        "/opt/homebrew/bin/orca",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    Some(PathBuf::from("orca"))
+}
+
+pub struct OrcaTerminalAdapter;
+
+#[async_trait]
+impl SessionAdapter for OrcaTerminalAdapter {
+    fn id(&self) -> &'static str {
+        "orca"
+    }
+
+    fn handles(&self, kind: &AgentTargetKind) -> bool {
+        *kind == AgentTargetKind::OrcaTerminal
+    }
+
+    async fn discover(&self) -> Result<Vec<DiscoveredSession>> {
+        let bin = find_orca_bin().ok_or_else(|| anyhow!("orca not found"))?;
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(["terminal", "list", "--limit", "40", "--json"]);
+        let output =
+            run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca terminal list`").await?;
+
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+
+        let val: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let terminals = val
+            .pointer("/result/terminals")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut out = Vec::new();
+        for t in terminals {
+            let connected = t.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+            let writable = t.get("writable").and_then(|v| v.as_bool()).unwrap_or(false);
+            let orphaned = t.get("orphaned").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !connected || !writable || orphaned {
+                continue;
+            }
+            let Some(handle) = t.get("handle").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let title = t
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Terminal");
+            let worktree_path = t
+                .get("worktreePath")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let repo_name = worktree_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace");
+            let branch = t
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .map(|b| b.trim_start_matches("refs/heads/").to_string());
+            let agent_identity = t
+                .get("agentIdentity")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+
+            let badge = agent_identity
+                .as_deref()
+                .map(|a| format!("[{a}] "))
+                .unwrap_or_default();
+            let label = format!("{badge}{repo_name} · {title}");
+
+            out.push(DiscoveredSession {
+                id: handle.to_string(),
+                kind: AgentTargetKind::OrcaTerminal,
+                label,
+                worktree_path,
+                branch,
+                agent_identity,
+                connected,
+            });
+        }
+
+        // Prioritize terminals recognized as live AI agents (antigravity/claude/codex) first
+        out.sort_by_key(|s| if s.agent_identity.is_some() { 0 } else { 1 });
+        Ok(out)
+    }
+
+    async fn dispatch(&self, config: &AgentTargetConfig, payload: &str) -> Result<String> {
+        let handle = config
+            .orca_terminal_handle
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("no Orca terminal selected in HUD target picker"))?;
+        let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI not found"))?;
+        let mut cmd = tokio::process::Command::new(bin);
+        // Use `--flag=value` syntax so payloads starting with `-` are never parsed as flags.
+        cmd.args([
+            "terminal",
+            "send",
+            &format!("--terminal={handle}"),
+            &format!("--text={payload}"),
+        ]);
+        if config.auto_submit {
+            cmd.args(["--enter", "--wait-submit", "5"]);
+        }
+        cmd.arg("--json");
+
+        let output =
+            run_cmd_with_timeout(cmd, Duration::from_secs(15), "`orca terminal send`").await?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() {
+            return Err(anyhow!("orca terminal send failed: {stderr} {stdout}"));
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
+            if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                return Err(anyhow!("orca terminal send rejected: {stdout}"));
+            }
+        }
+        Ok(format!(
+            "Delivered prompt to Orca session ({})",
+            config.orca_terminal_label.as_deref().unwrap_or(handle)
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_orca_context_formats_worktree_and_distinguishes_agents_within_same_worktree() {
+        let base_wt = OrcaActiveWorktree {
+            worktree_id: "repo1::/code/computer-hud".into(),
+            repo: "computer-hud".into(),
+            display_name: "main".into(),
+            active_pane_key: None,
+            active_pane_title: None,
+        };
+        let (lbl, key) = format_orca_context(&base_wt, None);
+        assert_eq!(lbl, "computer-hud / main");
+        assert_eq!(key, "orca:repo1::/code/computer-hud");
+
+        let agent_a = OrcaActiveWorktree {
+            worktree_id: "repo1::/code/computer-hud".into(),
+            repo: "computer-hud".into(),
+            display_name: "main".into(),
+            active_pane_key: Some("tab-aaa:leaf-111".into()),
+            active_pane_title: Some("Screen-Aware Floating Agent Widget".into()),
+        };
+        let agent_b = OrcaActiveWorktree {
+            worktree_id: "repo1::/code/computer-hud".into(),
+            repo: "computer-hud".into(),
+            display_name: "main".into(),
+            active_pane_key: Some("tab-bbb:leaf-222".into()),
+            active_pane_title: Some("Improving Text-to-Speech Latency".into()),
+        };
+        let (lbl_a, key_a) = format_orca_context(&agent_a, None);
+        let (lbl_b, key_b) = format_orca_context(&agent_b, None);
+        assert_eq!(
+            lbl_a,
+            "computer-hud / main · Screen-Aware Floating Agent Widget"
+        );
+        assert_eq!(
+            lbl_b,
+            "computer-hud / main · Improving Text-to-Speech Latency"
+        );
+        assert_ne!(key_a, key_b);
+        assert_eq!(
+            key_a,
+            "orca:repo1::/code/computer-hud|pane:tab-aaa:leaf-111"
+        );
+        assert_eq!(
+            key_b,
+            "orca:repo1::/code/computer-hud|pane:tab-bbb:leaf-222"
+        );
+
+        // Auto-renaming an existing conversation in the SAME tab/leaf must keep context_key
+        // identical so live dictation never splits mid-conversation.
+        let agent_a_renamed = OrcaActiveWorktree {
+            active_pane_title: Some("New Conversation Title".into()),
+            ..agent_a
+        };
+        let (lbl_renamed, key_renamed) = format_orca_context(&agent_a_renamed, None);
+        assert_eq!(lbl_renamed, "computer-hud / main · New Conversation Title");
+        assert_eq!(key_renamed, key_a);
+    }
+
+    #[test]
+    fn parse_orca_visual_layout_extracts_active_tab_and_rejects_mismatched_worktree() {
+        let json = r#"{
+            "ok": true,
+            "result": {
+                "visualLayouts": [
+                    {
+                        "worktreeId": "wt-1::/code/computer-hud",
+                        "root": {
+                            "type": "group",
+                            "groupId": "g1",
+                            "activeTabId": "tab-2",
+                            "tabs": [
+                                {
+                                    "tabId": "tab-1",
+                                    "title": "First Agent",
+                                    "activeLeafId": "leaf-1",
+                                    "panes": { "type": "terminal", "leafId": "leaf-1", "title": "agy-neon", "active": false }
+                                },
+                                {
+                                    "tabId": "tab-2",
+                                    "title": "Second Agent",
+                                    "activeLeafId": "leaf-2",
+                                    "panes": { "type": "terminal", "leafId": "leaf-2", "title": "agy-neon", "active": true }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let pane = parse_orca_active_pane_from_visual_layouts(json, "wt-1::/code/computer-hud")
+            .expect("should parse active tab from group layout");
+        assert_eq!(pane.tab_id, "tab-2");
+        assert_eq!(pane.leaf_id, "leaf-2");
+        assert_eq!(pane.tab_title, "Second Agent");
+        assert_eq!(pane.leaf_title, "agy-neon");
+        assert_eq!(pane.pane_key().as_deref(), Some("tab-2:leaf-2"));
+
+        // Mismatched worktreeId must return None so a concurrent switch never mixes tabs across worktrees.
+        assert!(parse_orca_active_pane_from_visual_layouts(json, "wt-other::/code/foo").is_none());
+    }
+
+    #[test]
+    fn merge_orca_cache_update_preserves_pane_on_transient_layout_timeout() {
+        let prev = OrcaActiveWorktree {
+            worktree_id: "wt-1".into(),
+            repo: "computer-hud".into(),
+            display_name: "main".into(),
+            active_pane_key: Some("tab-1:leaf-1".into()),
+            active_pane_title: Some("Agent A".into()),
+        };
+        let transient_miss_same_wt = OrcaActiveWorktree {
+            worktree_id: "wt-1".into(),
+            repo: "computer-hud".into(),
+            display_name: "main".into(),
+            active_pane_key: None,
+            active_pane_title: None,
+        };
+        let merged = merge_orca_cache_update(Some(&prev), transient_miss_same_wt);
+        assert_eq!(merged.active_pane_key.as_deref(), Some("tab-1:leaf-1"));
+        assert_eq!(merged.active_pane_title.as_deref(), Some("Agent A"));
+
+        // Different worktree must NOT inherit the old worktree's pane.
+        let switched_wt = OrcaActiveWorktree {
+            worktree_id: "wt-2".into(),
+            repo: "computer-hud".into(),
+            display_name: "feat".into(),
+            active_pane_key: None,
+            active_pane_title: None,
+        };
+        let merged_other = merge_orca_cache_update(Some(&prev), switched_wt);
+        assert!(merged_other.active_pane_key.is_none());
+        assert!(merged_other.active_pane_title.is_none());
+    }
+
+    #[test]
+    fn match_orca_agent_for_pane_prefers_exact_leaf_over_sibling_in_same_tab() {
+        let agents = vec![
+            OrcaPsAgent {
+                pane_key: Some("tab-1:leaf-1".into()),
+                agent_type: Some("agy".into()),
+                conversation_name: Some("Left Split Agent".into()),
+                task_title: None,
+                display_name: None,
+                activity: None,
+            },
+            OrcaPsAgent {
+                pane_key: Some("tab-1:leaf-2".into()),
+                agent_type: Some("agy".into()),
+                conversation_name: Some("Right Split Agent".into()),
+                task_title: None,
+                display_name: None,
+                activity: None,
+            },
+        ];
+        let right_pane = OrcaActivePane {
+            tab_id: "tab-1".into(),
+            leaf_id: "leaf-2".into(),
+            tab_title: "Split Tab".into(),
+            leaf_title: "agy-neon".into(),
+        };
+        let matched =
+            match_orca_agent_for_pane(&agents, &right_pane, right_pane.pane_key().as_deref())
+                .expect("should match exact leaf");
+        assert_eq!(
+            matched.conversation_name.as_deref(),
+            Some("Right Split Agent")
+        );
+
+        // Unknown leaf in the same tab still falls back to tab prefix.
+        let fallback_pane = OrcaActivePane {
+            tab_id: "tab-1".into(),
+            leaf_id: "leaf-99".into(),
+            tab_title: "Split Tab".into(),
+            leaf_title: "agy-neon".into(),
+        };
+        let fallback = match_orca_agent_for_pane(
+            &agents,
+            &fallback_pane,
+            fallback_pane.pane_key().as_deref(),
+        )
+        .expect("should fall back to tab prefix");
+        assert_eq!(fallback.conversation_name.as_deref(), Some("Left Split Agent"));
+    }
+
+    #[test]
+    fn parse_orca_visual_layout_selects_focused_second_group_in_split() {
+        let json = r#"{
+            "ok": true,
+            "result": {
+                "visualLayouts": [
+                    {
+                        "worktreeId": "wt-1",
+                        "root": {
+                            "type": "split",
+                            "first": {
+                                "type": "group",
+                                "activeTabId": "tab-left",
+                                "tabs": [
+                                    {
+                                        "tabId": "tab-left",
+                                        "title": "Left Group Agent",
+                                        "activeLeafId": "leaf-left",
+                                        "panes": { "type": "terminal", "leafId": "leaf-left", "title": "agy-neon", "active": true }
+                                    }
+                                ]
+                            },
+                            "second": {
+                                "type": "group",
+                                "activeTabId": "tab-right",
+                                "tabs": [
+                                    {
+                                        "tabId": "tab-right",
+                                        "title": "Right Group Agent",
+                                        "activeLeafId": "leaf-right",
+                                        "panes": { "type": "terminal", "leafId": "leaf-right", "title": "agy-neon", "active": true, "focused": true }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let pane = parse_orca_active_pane_from_visual_layouts(json, "wt-1")
+            .expect("should pick focused second group");
+        assert_eq!(pane.tab_id, "tab-right");
+        assert_eq!(pane.leaf_id, "leaf-right");
+        assert_eq!(pane.tab_title, "Right Group Agent");
+    }
+}

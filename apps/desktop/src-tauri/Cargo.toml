@@ -1,0 +1,46 @@
+[package]
+name = "computer-hud-desktop"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "computer_hud_desktop_lib"
+# Desktop-only app: avoid archiving unused ~600 MB staticlib (.a) and cdylib (.dylib)
+# on every `tauri dev` and `cargo test` rebuild.
+crate-type = ["rlib"]
+
+[[bin]]
+name = "computer-hud-desktop"
+path = "src/main.rs"
+test = false
+
+[features]
+default = []
+cuda = ["perception/cuda"]
+vulkan = ["perception/vulkan"]
+hipblas = ["perception/hipblas"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+adapters = { path = "../../../crates/adapters" }
+agent-bus = { path = "../../../crates/agent-bus" }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+context-engine = { path = "../../../crates/context-engine" }
+dictation-core = { path = "../../../crates/dictation-core" }
+dirs = { workspace = true }
+parking_lot = { workspace = true }
+perception = { path = "../../../crates/perception" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shared-types = { path = "../../../crates/shared-types" }
+tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-opener = "2"
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }

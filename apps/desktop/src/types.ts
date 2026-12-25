@@ -1,0 +1,708 @@
+export type ProviderKind =
+  | "openAi"
+  | "anthropic"
+  | "gemini"
+  | "ollama"
+  | "openAiCompatible";
+
+export type SttProviderKind =
+  | "localWhisper"
+  | "appleSpeech"
+  | "localWhisperCli"
+  | "openAiCompatible"
+  | "deepgram";
+
+export interface WhisperModelInfo {
+  id: string;
+  label: string;
+  filename: string;
+  sizeMb: number;
+  multilingual: boolean;
+  recommended: boolean;
+  downloaded: boolean;
+  path: string;
+}
+
+export type AgentTargetKind =
+  | "directVlm"
+  | "focusedAppPaste"
+  | "focusedAppAiDraft"
+  | "orcaTerminal"
+  | "tmuxPane"
+  | "activeTerminal"
+  | "managedAntigravity";
+
+export type HudCardStatus = "streaming" | "done" | "error" | "info";
+export type HudActionStyle = "primary" | "secondary" | "danger";
+export type HudActionKind =
+  | "copy"
+  | "sendToAgent"
+  | "runWebhook"
+  | "replyByVoice"
+  | "dismiss";
+
+export type VoiceState = "idle" | "listening" | "transcribing" | "error";
+
+export interface PermissionStatus {
+  screenRecording: boolean;
+  accessibility: boolean;
+  microphone: boolean;
+  platform: string;
+}
+
+export interface ActiveWindowInfo {
+  appName: string;
+  bundleId?: string | null;
+  windowTitle: string;
+  url?: string | null;
+  pid?: number | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  contextLabel?: string | null;
+  contextKey?: string | null;
+}
+
+export interface TranscriptSegment {
+  id: string;
+  timestamp: string;
+  speaker: "user" | "system";
+  source: "pushToTalk" | "vad" | "systemAudio";
+  text: string;
+  speakerId?: string | null;
+  speakerLabel?: string | null;
+  speakerColor?: number | null;
+}
+
+export interface ContextSnapshot {
+  id: string;
+  timestamp: string;
+  window: ActiveWindowInfo;
+  axText?: string | null;
+  ocrText?: string | null;
+  combinedText: string;
+  imageHash?: number | null;
+  screenshotPath?: string | null;
+  screenshotThumbBase64?: string | null;
+  screenshotMime?: string | null;
+  screenshotWidth?: number | null;
+  screenshotHeight?: number | null;
+  recentTranscripts: TranscriptSegment[];
+  redacted: boolean;
+  redactionReason?: string | null;
+  watcherSummary?: string | null;
+}
+
+export interface ModelConfig {
+  provider: ProviderKind;
+  model: string;
+  baseUrl?: string | null;
+  temperature: number;
+  maxTokens: number;
+}
+
+export interface AudioInputDeviceInfo {
+  name: string;
+  isDefault: boolean;
+}
+
+export type VoiceDataCollectionMode = "off" | "localOnly";
+
+export interface VoiceDataCollectionConfig {
+  mode: VoiceDataCollectionMode;
+  maxStorageMb: number;
+  speakerId: string;
+}
+
+export interface VoiceDatasetStats {
+  clipCount: number;
+  goldCount: number;
+  totalDurationSecs: number;
+  totalBytes: number;
+  datasetDir: string;
+  learnedVocabCount: number;
+  correctionExampleCount: number;
+}
+
+export interface SttConfig {
+  provider: SttProviderKind;
+  model: string;
+  streamingModel?: string | null;
+  baseUrl?: string | null;
+  whisperBinPath?: string | null;
+  whisperModelPath?: string | null;
+  language: string;
+  inputDevice?: string | null;
+  enableVad: boolean;
+  vadThreshold: number;
+  customVocabulary?: string[];
+  removeFillerWords?: boolean;
+  useScreenContextPrompt?: boolean;
+  autoLearnVocabulary?: boolean;
+  finalPassBeamSize?: number;
+  smartPolish?: boolean;
+  callMicDefaultOn?: boolean;
+  dataCollection?: VoiceDataCollectionConfig;
+}
+
+export interface AgentTargetConfig {
+  kind: AgentTargetKind;
+  orcaTerminalHandle?: string | null;
+  orcaTerminalLabel?: string | null;
+  tmuxTarget?: string | null;
+  terminalAppName?: string | null;
+  antigravityProjectId?: string | null;
+  includeScreenshotPath: boolean;
+  autoSubmit: boolean;
+}
+
+export interface DiscoveredSession {
+  id: string;
+  kind: AgentTargetKind;
+  label: string;
+  worktreePath?: string | null;
+  branch?: string | null;
+  agentIdentity?: string | null;
+  connected: boolean;
+}
+
+export interface PromptPreset {
+  id: string;
+  name: string;
+  systemPrompt: string;
+  defaultUserPrompt: string;
+}
+
+export interface TriggerRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  appPattern?: string | null;
+  titlePattern?: string | null;
+  urlPattern?: string | null;
+  textRegex?: string | null;
+  useWatcherLlm: boolean;
+  watcherPrompt?: string | null;
+  actionPrompt: string;
+  presetId?: string | null;
+  targetOverride?: AgentTargetKind | null;
+  webhookUrl?: string | null;
+  cooldownSecs: number;
+}
+
+export interface PrivacyConfig {
+  blockedApps: string[];
+  blockedUrlPatterns: string[];
+  pauseOnIncognito: boolean;
+}
+
+export interface DevRecorderConfig {
+  enabled: boolean;
+  clipRetentionMins: number;
+  maxClipStorageMb: number;
+}
+
+export interface DashcamSettings {
+  enabled: boolean;
+  paused: boolean;
+  autoSystemAudio: boolean;
+  retentionHours: number;
+  maxDiskMb: number;
+  ignoredAudioApps: string[];
+  clipsDir?: string | null;
+  saveRawAudioInClips: boolean;
+}
+
+export interface DashcamStatus {
+  enabled: boolean;
+  paused: boolean;
+  autoSystemAudio: boolean;
+  systemAudioActive: boolean;
+  activeSessionId?: string | null;
+  activeSessionTitle?: string | null;
+  activeSessionStartedAt?: string | null;
+  snapshotCount: number;
+  transcriptCount: number;
+  oldestTs?: string | null;
+  newestTs?: string | null;
+  diskBytes: number;
+  retentionHours: number;
+  maxDiskMb: number;
+}
+
+export interface MemorySearchHit {
+  kind: string;
+  id: string;
+  timestamp: string;
+  appName?: string | null;
+  windowTitle?: string | null;
+  url?: string | null;
+  speakerLabel?: string | null;
+  snippet: string;
+  score: number;
+  screenshotPath?: string | null;
+}
+
+export type TimelineItem =
+  | {
+      kind: "screen";
+      id: string;
+      timestamp: string;
+      appName: string;
+      windowTitle: string;
+      url?: string | null;
+      contextLabel?: string | null;
+      excerpt: string;
+      screenshotPath?: string | null;
+      redacted: boolean;
+    }
+  | {
+      kind: "transcript";
+      id: string;
+      timestamp: string;
+      speaker: "user" | "system";
+      speakerLabel: string;
+      text: string;
+    };
+
+export interface SavedDashcamClip {
+  id: string;
+  title: string;
+  kind: string;
+  startedAt: string;
+  endedAt: string;
+  folderPath: string;
+  markdownPath: string;
+  snapshotCount: number;
+  transcriptCount: number;
+  frameCount: number;
+}
+
+export type HudScenario = "general" | "coding" | "meeting" | "interview";
+
+export type VoiceHotkeyAction =
+  | "dictateApp"
+  | "dictateHud"
+  | "toggleMeetingMic";
+
+export interface ToolOverrides {
+  dictate?: boolean | null;
+  transcriptDrawer?: boolean | null;
+  meetingMic?: boolean | null;
+}
+
+export interface ToolRouteState {
+  scenario: HudScenario;
+  dictateReady: boolean;
+  transcriptRecommended: boolean;
+  meetingMicRecommended: boolean;
+  briefReady: boolean;
+  voiceHotkeyAction: VoiceHotkeyAction;
+  reason: string;
+}
+
+export interface DevRecorderStats {
+  enabled: boolean;
+  envOverride: boolean;
+  ringActive: boolean;
+  ringSeconds: number;
+  privacyPaused: boolean;
+  clipCount: number;
+  flagCount: number;
+  totalClipBytes: number;
+  recorderDir: string;
+  todayTimelinePath: string;
+}
+
+export interface DevFlagSummary {
+  id: string;
+  flagDir: string;
+  manifestPath: string;
+  rawWavPath?: string | null;
+  processedWavPath?: string | null;
+  audioSeconds: number;
+  timelinePath: string;
+}
+
+export interface HotkeyConfig {
+  toggleHud: string;
+  captureAndAsk: string;
+  pushToTalk: string;
+  pasteScreenshot: string;
+  modeInput: string;
+  modeAsk: string;
+  modeCall: string;
+  toggleShortcutHints: string;
+  toggleClickThrough: string;
+  toggleWatching: string;
+  flagIssue?: string;
+  toggleStealth?: string;
+}
+
+export interface StealthVerification {
+  enabled: boolean;
+  verified: boolean;
+  windowServerHidden: boolean;
+  screenCaptureKitChecked: boolean;
+  screenCaptureKitHidden: boolean;
+  dockAndMenuHidden: boolean;
+  trayHidden: boolean;
+  unprotectedWindowCount: number;
+  summary: string;
+}
+
+export interface HudCardAction {
+  id: string;
+  label: string;
+  style: HudActionStyle;
+  kind: HudActionKind;
+  payload?: string | null;
+}
+
+export interface HudCardContextMetadata {
+  appName?: string | null;
+  windowTitle?: string | null;
+  contextLabel?: string | null;
+  contextKey?: string | null;
+  triggerAction?: string | null;
+  clickedElement?: string | null;
+  previousContext?: string | null;
+  bundleId?: string | null;
+  url?: string | null;
+  pid?: number | null;
+  targetMode?: string | null;
+  talkingTo?: string | null;
+  clipId?: string | null;
+  rawTranscript?: string | null;
+  corrected?: boolean | null;
+  dictationAnomalies?: string[] | null;
+  dictationDroppedWords?: string[] | null;
+  dictationFlaggedPath?: string | null;
+  dictationFlaggedNote?: string | null;
+  dictationFlaggedAudioSecs?: number | null;
+}
+
+export interface DictationReproSummary {
+  jsonPath: string;
+  wavPath?: string | null;
+  audioSeconds: number;
+  passCount: number;
+  reprosDir: string;
+}
+
+export interface HudCard {
+  id: string;
+  title: string;
+  subtitle?: string | null;
+  markdown: string;
+  source: string;
+  status: HudCardStatus;
+  createdAt: string;
+  updatedAt: string;
+  actions: HudCardAction[];
+  metadata?: HudCardContextMetadata | null;
+}
+
+export type InputContextMode = "codingApps" | "always" | "off";
+
+export type VoiceRoutingMode = "codingApps" | "allApps" | "selectedAppsOnly";
+
+export interface VoiceAppRoutingConfig {
+  mode: VoiceRoutingMode;
+  typeApps: string[];
+  askApps: string[];
+}
+
+export interface AppSettings {
+  settingsVersion?: number;
+  primaryModel: ModelConfig;
+  watcherModel: ModelConfig;
+  useWatcherModel: boolean;
+  stt: SttConfig;
+  activeTarget: AgentTargetConfig;
+  privacy: PrivacyConfig;
+  presets: PromptPreset[];
+  activePresetId: string;
+  triggerRules: TriggerRule[];
+  watchIntervalMs: number;
+  watchingEnabled: boolean;
+  enableOcr: boolean;
+  excludeFromCapture: boolean;
+  clickThrough: boolean;
+  mcpPort: number;
+  mcpEnabled: boolean;
+  hotkeys: HotkeyConfig;
+  devRecorder?: DevRecorderConfig;
+  dashcam?: DashcamSettings;
+  voiceAppRouting?: VoiceAppRoutingConfig;
+  inputContextMode?: InputContextMode;
+  showContextSwitchesInActivityLog?: boolean;
+  lastHudMode?: "input" | "ask" | "call" | null;
+}
+
+export interface SecretKeyStatus {
+  openai: boolean;
+  anthropic: boolean;
+  gemini: boolean;
+  deepgram: boolean;
+  openaiCompatible: boolean;
+}
+
+export interface FastPreviewFrame {
+  window: ActiveWindowInfo;
+  thumbBase64?: string | null;
+  width?: number | null;
+  height?: number | null;
+  redacted: boolean;
+  redactionReason?: string | null;
+}
+
+export type CallInspectLens =
+  | "define"
+  | "explain"
+  | "critique"
+  | "reply"
+  | "questions"
+  | "risks"
+  | "custom";
+
+export type RecordAssistMode = "answer" | "questions" | "summary" | "flagged";
+
+export interface FlaggedExcerpt {
+  id: string;
+  segmentId: string;
+  text: string;
+  speaker: "user" | "system";
+  speakerId?: string | null;
+  speakerLabel?: string | null;
+  speakerColor?: number | null;
+  timestamp?: string;
+  isPhrase: boolean;
+}
+
+export interface RecentWindowEntry {
+  id: string;
+  key: string;
+  label: string;
+  window: ActiveWindowInfo;
+  lastSeenMs: number;
+}
+
+export type ContextWindowChoice =
+  | { kind: "none" }
+  | { kind: "focused" }
+  | { kind: "hud" }
+  | { kind: "recent"; windowId: string };
+
+export type TranscriptAttachment = "none" | "flagged" | "recent" | "full";
+
+export type ContextRoutingSource = "userOverride" | "localRules" | "localOllama";
+
+export interface ContextOverride {
+  mode: string;
+  forceScreenshot?: boolean | null;
+}
+
+export interface ContextDecision {
+  window: ContextWindowChoice;
+  windowLabel?: string | null;
+  attachPageHeader: boolean;
+  attachScreenshot: boolean;
+  attachContextJson: boolean;
+  transcript: TranscriptAttachment;
+  suggestedSession?: string | null;
+  confidence: number;
+  ambiguous: boolean;
+  reason: string;
+  source: ContextRoutingSource;
+}
+
+export interface AgentBriefSummary {
+  brief: string;
+  decision: ContextDecision;
+  screenshotPath?: string | null;
+}
+
+export interface BootstrapState {
+  settings: AppSettings;
+  permissions: PermissionStatus;
+  secretStatus: SecretKeyStatus;
+  cards: HudCard[];
+  latestSnapshot?: ContextSnapshot | null;
+  focusedWindow?: ActiveWindowInfo | null;
+  focusedWindowRedacted?: boolean;
+  focusedWindowRedactionReason?: string | null;
+  recentTranscripts: TranscriptSegment[];
+  callActive: boolean;
+  callMicActive: boolean;
+  callAutoAnswer: boolean;
+  mcpEndpoint: string;
+  mcpTokenPath: string;
+  systemAudioBackend: string;
+  systemAudioSupported: boolean;
+  dashcamStatus?: DashcamStatus | null;
+  toolRoute?: ToolRouteState | null;
+}
+
+export interface SaveTranscriptSectionInput {
+  speakerLabel: string;
+  timestamp?: string | null;
+  text: string;
+}
+
+export interface SaveTranscriptFlagInput {
+  speakerLabel: string;
+  text: string;
+  isPhrase?: boolean;
+}
+
+export interface SaveTranscriptContextInput {
+  appName: string;
+  windowTitle: string;
+  url?: string | null;
+  capturedAt?: string | null;
+  text: string;
+}
+
+export interface SavedTranscriptSummary {
+  fileName: string;
+  path: string;
+  sectionCount: number;
+  flagCount: number;
+  pageContextCount: number;
+}
+
+export interface McpClientStatus {
+  id: string;
+  name: string;
+  configPath: string;
+  detected: boolean;
+  configured: boolean;
+  needsUpdate: boolean;
+  rulePath?: string | null;
+  ruleInstalled: boolean;
+  binaryPath: string;
+  binaryAvailable: boolean;
+  restartHint: string;
+}
+
+export interface McpInstallResult {
+  client: McpClientStatus;
+  message: string;
+}
+
+export type HudEvent =
+  | { type: "contextChanged"; data: ContextSnapshot }
+  | {
+      type: "voiceStateChanged";
+      data: { state: VoiceState; level: number; message?: string | null };
+    }
+  | { type: "voiceTranscribed"; data: TranscriptSegment }
+  | {
+      type: "triggerFired";
+      data: {
+        ruleId: string;
+        ruleName: string;
+        snapshotId: string;
+        reason: string;
+      };
+    }
+  | { type: "cardUpserted"; data: HudCard }
+  | { type: "cardTokenDelta"; data: { cardId: string; delta: string } }
+  | { type: "cardDismissed"; data: { cardId: string } }
+  | {
+      type: "cardActionClicked";
+      data: {
+        cardId: string;
+        actionId: string;
+        actionKind: HudActionKind;
+        payload?: string | null;
+      };
+    }
+  | {
+      type: "watcherStateChanged";
+      data: {
+        watching: boolean;
+        clickThrough: boolean;
+        pausedForPrivacy: boolean;
+      };
+    }
+  | {
+      type: "callStateChanged";
+      data: {
+        active: boolean;
+        micActive: boolean;
+        autoAnswer: boolean;
+        level: number;
+        message?: string | null;
+      };
+    }
+  | {
+      type: "callTranscriptInterim";
+      data: {
+        speaker: "user" | "system";
+        text: string;
+        latencyMs?: number | null;
+      };
+    }
+  | {
+      type: "speakerRenamed";
+      data: {
+        speakerId: string;
+        label: string;
+      };
+    }
+  | {
+      type: "speakersMerged";
+      data: {
+        sourceId: string;
+        targetId: string;
+        targetLabel: string;
+        targetColor?: number | null;
+      };
+    }
+  | {
+      type: "whisperDownloadProgress";
+      data: {
+        modelId: string;
+        downloadedBytes: number;
+        totalBytes?: number | null;
+        done: boolean;
+        error?: string | null;
+      };
+    }
+  | {
+      type: "modeSwitched";
+      data: {
+        mode: "input" | "ask" | "call";
+        settings: AppSettings;
+      };
+    }
+  | {
+      type: "shortcutHintsToggled";
+    }
+  | {
+      type: "focusedWindowChanged";
+      data: {
+        window: ActiveWindowInfo;
+        redacted: boolean;
+        redactionReason?: string | null;
+      };
+    }
+  | {
+      type: "settingsUpdated";
+      data: AppSettings;
+    }
+  | {
+      type: "devFlagSaved";
+      data: DevFlagSummary;
+    }
+  | {
+      type: "dashcamStatusChanged";
+      data: DashcamStatus;
+    }
+  | {
+      type: "dashcamClipSaved";
+      data: SavedDashcamClip;
+    };
