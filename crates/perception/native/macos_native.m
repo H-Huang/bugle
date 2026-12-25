@@ -1,0 +1,3915 @@
+#import <Accelerate/Accelerate.h>
+#import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreAudio/CoreAudio.h>
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
+#endif
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreML/CoreML.h>
+#import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <Speech/Speech.h>
+#import <Vision/Vision.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+void hud_free_string(char *ptr) {
+    if (ptr != NULL) {
+        free(ptr);
+    }
+}
+
+void hud_free_bytes(uint8_t *ptr) {
+    if (ptr != NULL) {
+        free(ptr);
+    }
+}
+
+static _Atomic bool g_hud_stealth_active = false;
+static bool g_hud_stealth_observers_installed = false;
+static NSImage *g_hud_saved_app_icon = nil;
+
+void hud_set_macos_dock_icon_png(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL || len == 0) {
+        return;
+    }
+    NSData *data = [NSData dataWithBytes:bytes length:len];
+    void (^applyIcon)(void) = ^{
+        NSImage *img = [[NSImage alloc] initWithData:data];
+        if (img != nil) {
+            g_hud_saved_app_icon = img;
+            if ([NSApp activationPolicy] == NSApplicationActivationPolicyRegular) {
+                [NSApp setApplicationIconImage:img];
+                [[NSApp dockTile] display];
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        applyIcon();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), applyIcon);
+    }
+}
+
+static void hud_apply_sharing_type_to_window(NSWindow *window, BOOL exclude) {
+    if (!window) return;
+    NSWindowSharingType target = exclude ? NSWindowSharingNone : NSWindowSharingReadOnly;
+    if ([window sharingType] != target) {
+        [window setSharingType:target];
+    }
+    for (NSWindow *child in [window childWindows]) {
+        if ([child sharingType] != target) {
+            [child setSharingType:target];
+        }
+    }
+}
+
+static void hud_apply_sharing_type_to_all_windows(BOOL exclude) {
+    for (NSWindow *w in [NSApp windows]) {
+        hud_apply_sharing_type_to_window(w, exclude);
+    }
+}
+
+static void hud_ensure_stealth_observers_on_main(void) {
+    if (g_hud_stealth_observers_installed) {
+        return;
+    }
+    g_hud_stealth_observers_installed = true;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSArray<NSNotificationName> *names = @[
+        NSWindowDidBecomeKeyNotification,
+        NSWindowDidExposeNotification,
+        NSWindowDidUpdateNotification,
+        NSWindowDidChangeOcclusionStateNotification,
+    ];
+    for (NSNotificationName name in names) {
+        [nc addObserverForName:name
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        if (!atomic_load(&g_hud_stealth_active)) {
+                            return;
+                        }
+                        if ([note.object isKindOfClass:[NSWindow class]]) {
+                            hud_apply_sharing_type_to_window((NSWindow *)note.object, YES);
+                        }
+                        hud_apply_sharing_type_to_all_windows(YES);
+                    }];
+    }
+}
+
+void hud_configure_macos_window(void *ns_window_ptr, bool exclude_from_capture, bool all_spaces) {
+    if (ns_window_ptr == NULL) {
+        return;
+    }
+
+    void (^applyConfig)(void) = ^{
+        NSWindow *window = (__bridge NSWindow *)ns_window_ptr;
+        if (!window) return;
+
+        atomic_store(&g_hud_stealth_active, exclude_from_capture);
+        hud_ensure_stealth_observers_on_main();
+
+        BOOL wasVisible = [window isVisible];
+
+        // Float cleanly above normal and fullscreen windows while keeping
+        // native menus, popups, tooltips, and accessibility working normally.
+        [window setLevel:NSFloatingWindowLevel];
+        [window setHidesOnDeactivate:NO];
+        [window setCanHide:NO];
+        [window setHasShadow:YES];
+        [window setOpaque:NO];
+        [window setBackgroundColor:[NSColor clearColor]];
+
+        if (all_spaces) {
+            NSWindowCollectionBehavior behavior =
+                NSWindowCollectionBehaviorCanJoinAllSpaces |
+                NSWindowCollectionBehaviorFullScreenAuxiliary;
+            [window setCollectionBehavior:behavior];
+        }
+
+        // Hide Dock icon, Cmd+Tab switcher entry, and top-left macOS app menu while Stealth is ON.
+        // Snapshot the current app icon before switching to Accessory so restoring Regular
+        // in unbundled dev builds (`tauri dev`) never falls back to macOS's generic `exec` icon.
+        if (g_hud_saved_app_icon == nil && [NSApp activationPolicy] == NSApplicationActivationPolicyRegular) {
+            NSImage *cur = [NSApp applicationIconImage];
+            if (cur != nil) {
+                g_hud_saved_app_icon = [cur copy];
+            }
+        }
+        NSApplicationActivationPolicy desiredPolicy = exclude_from_capture
+            ? NSApplicationActivationPolicyAccessory
+            : NSApplicationActivationPolicyRegular;
+        if ([NSApp activationPolicy] != desiredPolicy) {
+            [NSApp setActivationPolicy:desiredPolicy];
+            if (desiredPolicy == NSApplicationActivationPolicyRegular && g_hud_saved_app_icon != nil) {
+                [NSApp setApplicationIconImage:g_hud_saved_app_icon];
+                [[NSApp dockTile] display];
+            }
+        }
+
+        // Protect both the main HUD window AND every app/child/popup window.
+        hud_apply_sharing_type_to_window(window, exclude_from_capture ? YES : NO);
+        hud_apply_sharing_type_to_all_windows(exclude_from_capture ? YES : NO);
+
+        if (wasVisible && exclude_from_capture) {
+            [window orderFrontRegardless];
+            hud_apply_sharing_type_to_window(window, YES);
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        applyConfig();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), applyConfig);
+    }
+}
+
+typedef struct {
+    bool main_window_sharing_none;
+    bool all_app_windows_sharing_none;
+    bool dock_and_menu_hidden;
+    uint32_t cg_onscreen_window_count;
+    uint32_t cg_unprotected_window_count;
+    bool sck_checked;
+    bool sck_hidden;
+} HudMacosStealthReport;
+
+void hud_verify_macos_stealth(void *ns_window_ptr, HudMacosStealthReport *out_report) {
+    if (out_report == NULL) {
+        return;
+    }
+    memset(out_report, 0, sizeof(HudMacosStealthReport));
+
+    __block bool main_sharing_none = false;
+    __block bool all_sharing_none = true;
+    __block bool dock_hidden = false;
+    __block CGWindowID main_wid = 0;
+
+    void (^readAppKit)(void) = ^{
+        NSWindow *mainWin = (__bridge NSWindow *)ns_window_ptr;
+        if (mainWin != nil) {
+            main_sharing_none = ([mainWin sharingType] == NSWindowSharingNone);
+            main_wid = (CGWindowID)[mainWin windowNumber];
+        }
+        for (NSWindow *w in [NSApp windows]) {
+            if ([w isVisible] && [w sharingType] != NSWindowSharingNone) {
+                all_sharing_none = false;
+                break;
+            }
+        }
+        dock_hidden = ([NSApp activationPolicy] == NSApplicationActivationPolicyAccessory);
+    };
+
+    if ([NSThread isMainThread]) {
+        readAppKit();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), readAppKit);
+    }
+
+    out_report->main_window_sharing_none = main_sharing_none;
+    out_report->all_app_windows_sharing_none = all_sharing_none;
+    out_report->dock_and_menu_hidden = dock_hidden;
+
+    // 1. Verify directly against macOS WindowServer (`CGWindowListCopyWindowInfo`).
+    pid_t selfPid = getpid();
+    uint32_t onscreen_count = 0;
+    uint32_t unprotected_count = 0;
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+        if (list != NULL) {
+            NSArray *windows = (__bridge NSArray *)list;
+            for (NSDictionary *info in windows) {
+                NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
+                if (!pidNum || [pidNum intValue] != (int)selfPid) {
+                    continue;
+                }
+                CGRect bounds = CGRectZero;
+                NSDictionary *boundsDict = info[(id)kCGWindowBounds];
+                if (boundsDict) {
+                    CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds);
+                }
+                CGWindowID wid = (CGWindowID)[info[(id)kCGWindowNumber] unsignedIntValue];
+                if (wid != main_wid && (bounds.size.width <= 1.0 || bounds.size.height <= 1.0)) {
+                    continue;
+                }
+                onscreen_count += 1;
+                NSNumber *sharingNum = info[(id)kCGWindowSharingState];
+                int sharing = sharingNum ? [sharingNum intValue] : -1;
+                if (sharing != kCGWindowSharingNone) {
+                    unprotected_count += 1;
+                }
+            }
+            CFRelease(list);
+        }
+    }
+    out_report->cg_onscreen_window_count = onscreen_count;
+    out_report->cg_unprotected_window_count = unprotected_count;
+
+    // 2. Verify directly against ScreenCaptureKit (`SCShareableContent`), the exact API used by
+    //    Zoom, Google Meet/Chrome, Slack, Teams, Loom, and OBS on modern macOS.
+    if (@available(macOS 12.3, *)) {
+        if (CGPreflightScreenCaptureAccess()) {
+            __block bool sck_checked = false;
+            __block bool sck_found_visible = false;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:YES
+                                                         completionHandler:^(SCShareableContent *content, NSError *error) {
+                if (error == nil && content != nil) {
+                    sck_checked = true;
+                    for (SCWindow *sw in content.windows) {
+                        if (sw.owningApplication != nil && sw.owningApplication.processID == selfPid) {
+                            if (sw.windowID == main_wid ||
+                                (sw.isOnScreen && sw.frame.size.width > 1.0 && sw.frame.size.height > 1.0)) {
+                                sck_found_visible = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC));
+            if (dispatch_semaphore_wait(sem, timeout) == 0 && sck_checked) {
+                out_report->sck_checked = true;
+                out_report->sck_hidden = !sck_found_visible;
+            }
+        }
+    }
+}
+
+bool hud_check_screen_recording_permission(void) {
+    if (@available(macOS 10.15, *)) {
+        return CGPreflightScreenCaptureAccess();
+    }
+    return true;
+}
+
+bool hud_request_screen_recording_permission(void) {
+    if (@available(macOS 10.15, *)) {
+        return CGRequestScreenCaptureAccess();
+    }
+    return true;
+}
+
+bool hud_check_accessibility_permission(void) {
+    return AXIsProcessTrusted();
+}
+
+bool hud_request_accessibility_permission(void) {
+    @autoreleasepool {
+        NSDictionary *options = @{(__bridge id)kAXTrustedCheckOptionPrompt : @YES};
+        return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    }
+}
+
+bool hud_check_microphone_permission(void) {
+    if (@available(macOS 10.14, *)) {
+        @autoreleasepool {
+            AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+            return status == AVAuthorizationStatusAuthorized;
+        }
+    }
+    return true;
+}
+
+void hud_request_microphone_permission(void) {
+    if (@available(macOS 10.14, *)) {
+        @autoreleasepool {
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+                (void)granted;
+            }];
+        }
+    }
+}
+
+char *hud_vision_ocr_image_bytes(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL || len == 0) {
+        return NULL;
+    }
+
+    if (@available(macOS 10.15, *)) {
+        @autoreleasepool {
+            NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
+            if (!data) {
+                return NULL;
+            }
+
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithData:data options:@{}];
+            if (!handler) {
+                return NULL;
+            }
+
+            NSMutableArray<VNRecognizedTextObservation *> *observations = [NSMutableArray array];
+            VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *req, NSError *err) {
+                if (err != nil) {
+                    return;
+                }
+                for (VNRecognizedTextObservation *obs in req.results) {
+                    [observations addObject:obs];
+                }
+            }];
+
+            // Accurate neural model avoids Fast-mode gibberish on dark-mode code & UI text.
+            request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            request.usesLanguageCorrection = YES;
+            request.minimumTextHeight = 0.008f;
+            if (@available(macOS 13.0, *)) {
+                request.automaticallyDetectsLanguage = YES;
+            } else {
+                request.recognitionLanguages = @[@"en-US"];
+            }
+
+            NSError *performError = nil;
+            [handler performRequests:@[request] error:&performError];
+            if (performError != nil || observations.count == 0) {
+                return NULL;
+            }
+
+            // Filter low-confidence icon/status-bar noise and sort in natural reading order
+            // (Vision origin is bottom-left: higher midY = higher on screen).
+            NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+            for (VNRecognizedTextObservation *obs in observations) {
+                VNRecognizedText *candidate = [[obs topCandidates:1] firstObject];
+                if (!candidate || candidate.confidence < 0.50f) {
+                    continue;
+                }
+                NSString *trimmed = [candidate.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trimmed.length == 0) {
+                    continue;
+                }
+                // Skip pure-symbol icon/status-bar fragments (e.g. "•", "=", "×", "—")
+                if ([trimmed rangeOfCharacterFromSet:[NSCharacterSet alphanumericCharacterSet]].location == NSNotFound) {
+                    continue;
+                }
+                CGRect box = obs.boundingBox;
+                CGFloat midY = box.origin.y + (box.size.height * 0.5);
+                [items addObject:@{
+                    @"text": trimmed,
+                    @"x": @(box.origin.x),
+                    @"midY": @(midY),
+                    @"h": @(box.size.height)
+                }];
+            }
+
+            if (items.count == 0) {
+                return NULL;
+            }
+
+            // Strict weak ordering: sort strictly by midY descending first, then group
+            // sequentially into visual rows and sort each row strictly by x ascending.
+            [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                double ya = [a[@"midY"] doubleValue];
+                double yb = [b[@"midY"] doubleValue];
+                if (ya > yb) return NSOrderedAscending;
+                if (ya < yb) return NSOrderedDescending;
+                double xa = [a[@"x"] doubleValue];
+                double xb = [b[@"x"] doubleValue];
+                if (xa < xb) return NSOrderedAscending;
+                if (xa > xb) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+
+            NSMutableArray<NSMutableArray<NSDictionary *> *> *groupedRows = [NSMutableArray array];
+            NSMutableArray<NSDictionary *> *currentRow = [NSMutableArray array];
+            double currentY = -1.0;
+            double currentH = 0.012;
+
+            for (NSDictionary *item in items) {
+                double y = [item[@"midY"] doubleValue];
+                double h = [item[@"h"] doubleValue];
+                double tol = MAX(0.010, MIN(currentH, h) * 0.65);
+
+                if (currentRow.count == 0 || fabs(y - currentY) <= tol) {
+                    [currentRow addObject:item];
+                    if (currentRow.count == 1) {
+                        currentY = y;
+                        currentH = h;
+                    }
+                } else {
+                    [groupedRows addObject:currentRow];
+                    currentRow = [NSMutableArray arrayWithObject:item];
+                    currentY = y;
+                    currentH = h;
+                }
+            }
+            if (currentRow.count > 0) {
+                [groupedRows addObject:currentRow];
+            }
+
+            NSMutableArray<NSString *> *rows = [NSMutableArray arrayWithCapacity:groupedRows.count];
+            for (NSMutableArray<NSDictionary *> *rowItems in groupedRows) {
+                [rowItems sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                    double xa = [a[@"x"] doubleValue];
+                    double xb = [b[@"x"] doubleValue];
+                    if (xa < xb) return NSOrderedAscending;
+                    if (xa > xb) return NSOrderedDescending;
+                    return NSOrderedSame;
+                }];
+                NSMutableArray<NSString *> *rowTexts = [NSMutableArray arrayWithCapacity:rowItems.count];
+                for (NSDictionary *it in rowItems) {
+                    [rowTexts addObject:it[@"text"]];
+                }
+                [rows addObject:[rowTexts componentsJoinedByString:@"  "]];
+            }
+
+            NSString *joined = [rows componentsJoinedByString:@"\n"];
+            const char *utf8 = [joined UTF8String];
+            return utf8 ? strdup(utf8) : NULL;
+        }
+    }
+    return NULL;
+}
+
+// Helper to serialize a CGWindowList window entry into JSON with real NSRunningApplication.bundleIdentifier.
+static char *hud_serialize_window_entry(
+    NSString *ownerName,
+    NSString *winTitle,
+    int32_t pid,
+    int x,
+    int y,
+    int w,
+    int h
+) {
+    NSRunningApplication *runningApp =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+    NSString *bundleId = runningApp.bundleIdentifier ?: @"";
+    NSString *effectiveAppName = (ownerName.length > 0)
+        ? ownerName
+        : (runningApp.localizedName ?: @"");
+
+    NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"appName": effectiveAppName,
+        @"windowTitle": winTitle ?: @"",
+        @"pid": @(pid),
+        @"x": @(x),
+        @"y": @(y),
+        @"width": @(w),
+        @"height": @(h)
+    }];
+    if (bundleId.length > 0) {
+        payload[@"bundleId"] = bundleId;
+    }
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!jsonData) {
+        return NULL;
+    }
+    NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    const char *utf8 = [jsonStr UTF8String];
+    return utf8 ? strdup(utf8) : NULL;
+}
+
+static bool hud_is_system_overlay_owner(NSString *ownerName) {
+    if (ownerName.length == 0) {
+        return true;
+    }
+    return [ownerName isEqualToString:@"Window Server"] ||
+           [ownerName isEqualToString:@"WindowManager"] ||
+           [ownerName isEqualToString:@"Control Center"] ||
+           [ownerName isEqualToString:@"Notification Center"] ||
+           [ownerName isEqualToString:@"Dock"] ||
+           [ownerName isEqualToString:@"Wallpaper"] ||
+           [ownerName isEqualToString:@"SystemUIServer"] ||
+           [ownerName isEqualToString:@"ScreenSaverEngine"] ||
+           [ownerName isEqualToString:@"loginwindow"] ||
+           [ownerName isEqualToString:@"CoreServicesUIAgent"] ||
+           [ownerName isEqualToString:@"UniversalControl"];
+}
+
+// Single-pass null-safe focused window lookup on macOS:
+// - Runs entirely inside @autoreleasepool (no ObjC leaks on background poll threads).
+// - Uses real NSRunningApplication.bundleIdentifier instead of bundleURL.path.
+// - Falls back to the topmost normal window belonging to another app in the SAME CGWindowList
+//   pass when Computer HUD itself is frontmost (eliminates double CGWindowList IPC).
+char *hud_macos_focused_window(int32_t self_pid) {
+    @autoreleasepool {
+        NSRunningApplication *frontApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        int32_t frontPid = frontApp ? (int32_t)frontApp.processIdentifier : 0;
+        NSString *frontName = frontApp.localizedName ?: @"";
+        bool hudIsFront = (frontPid <= 0 || frontPid == self_pid || hud_is_system_overlay_owner(frontName));
+
+        CFArrayRef windowList = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        NSDictionary *frontMatch = nil;
+        NSDictionary *otherMatch = nil;
+
+        if (windowList != NULL) {
+            NSArray *windows = (__bridge_transfer NSArray *)windowList;
+            for (NSDictionary *win in windows) {
+                NSNumber *layer = win[(id)kCGWindowLayer];
+                if (!layer || [layer intValue] != 0) {
+                    continue;
+                }
+                NSNumber *ownerPidNum = win[(id)kCGWindowOwnerPID];
+                if (!ownerPidNum) {
+                    continue;
+                }
+                int32_t pid = [ownerPidNum intValue];
+                if (pid <= 0 || pid == self_pid) {
+                    continue;
+                }
+                NSNumber *alpha = win[(id)kCGWindowAlpha];
+                if (alpha && [alpha doubleValue] <= 0.01) {
+                    continue;
+                }
+                NSDictionary *bounds = win[(id)kCGWindowBounds];
+                double w = [bounds[@"Width"] doubleValue];
+                double h = [bounds[@"Height"] doubleValue];
+                if (w < 120.0 || h < 80.0) {
+                    continue;
+                }
+                NSString *ownerName = win[(id)kCGWindowOwnerName] ?: @"";
+                if (hud_is_system_overlay_owner(ownerName)) {
+                    continue;
+                }
+
+                if (!hudIsFront && pid == frontPid && frontMatch == nil) {
+                    frontMatch = win;
+                    break;
+                }
+                if (otherMatch == nil) {
+                    otherMatch = win;
+                    if (hudIsFront) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        NSDictionary *chosen = frontMatch ?: otherMatch;
+        if (chosen != nil) {
+            NSDictionary *bounds = chosen[(id)kCGWindowBounds];
+            int32_t pid = [chosen[(id)kCGWindowOwnerPID] intValue];
+            NSString *ownerName = chosen[(id)kCGWindowOwnerName] ?: @"";
+            NSString *winTitle = chosen[(id)kCGWindowName] ?: @"";
+            return hud_serialize_window_entry(
+                ownerName,
+                winTitle,
+                pid,
+                (int)[bounds[@"X"] doubleValue],
+                (int)[bounds[@"Y"] doubleValue],
+                (int)[bounds[@"Width"] doubleValue],
+                (int)[bounds[@"Height"] doubleValue]
+            );
+        }
+
+        if (!hudIsFront && frontApp != nil) {
+            return hud_serialize_window_entry(
+                frontApp.localizedName ?: @"",
+                @"",
+                frontPid,
+                0,
+                0,
+                0,
+                0
+            );
+        }
+
+        return NULL;
+    }
+}
+
+// Zero-copy display framebuffer capture via ScreenCaptureKit SCScreenshotManager (macOS 14+).
+// When max_dim > 0, WindowServer scales the display on the GPU before transfer (e.g., 5K -> 440px
+// transfers 436KB instead of 59MB — >100x less memory traffic and zero CPU BGRA->RGBA swap).
+typedef struct {
+    const uint8_t *data;
+    size_t data_len;
+    uint32_t width;
+    uint32_t height;
+    uint32_t orig_width;
+    uint32_t orig_height;
+    size_t bytes_per_row;
+    bool is_bgra;
+    const void *cf_data;
+} HudMacosRawFrame;
+
+@interface HUDOneShotGate : NSObject {
+@public
+    _Atomic bool finished;
+}
+@end
+
+@implementation HUDOneShotGate
+@end
+
+bool hud_macos_capture_display_bgra(
+    bool has_point,
+    double cx,
+    double cy,
+    uint32_t max_dim,
+    HudMacosRawFrame *out_frame
+) {
+    if (out_frame == NULL) {
+        return false;
+    }
+    memset(out_frame, 0, sizeof(HudMacosRawFrame));
+
+    if (@available(macOS 14.0, *)) {
+        @autoreleasepool {
+            CGDirectDisplayID targetDisplayId = CGMainDisplayID();
+            if (has_point) {
+                CGDirectDisplayID matched = 0;
+                uint32_t count = 0;
+                if (CGGetDisplaysWithPoint(CGPointMake(cx, cy), 1, &matched, &count) == kCGErrorSuccess && count > 0) {
+                    targetDisplayId = matched;
+                }
+            }
+
+            HUDOneShotGate *contentGate = [[HUDOneShotGate alloc] init];
+            __block SCDisplay *chosenDisplay = nil;
+            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:YES
+                                                         completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                if (error == nil && content != nil && content.displays.count > 0) {
+                    SCDisplay *found = nil;
+                    for (SCDisplay *d in content.displays) {
+                        if (d.displayID == targetDisplayId) {
+                            found = d;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        found = content.displays.firstObject;
+                    }
+                    if (!atomic_exchange(&contentGate->finished, true)) {
+                        chosenDisplay = found;
+                        dispatch_semaphore_signal(contentSem);
+                    }
+                } else {
+                    if (!atomic_exchange(&contentGate->finished, true)) {
+                        dispatch_semaphore_signal(contentSem);
+                    }
+                }
+            }];
+
+            if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) != 0) {
+                atomic_store(&contentGate->finished, true);
+                return false;
+            }
+            if (chosenDisplay == nil) {
+                return false;
+            }
+
+            size_t nativeW = (size_t)chosenDisplay.width;
+            size_t nativeH = (size_t)chosenDisplay.height;
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(chosenDisplay.displayID);
+            if (mode != NULL) {
+                size_t pw = CGDisplayModeGetPixelWidth(mode);
+                size_t ph = CGDisplayModeGetPixelHeight(mode);
+                if (pw > 0 && ph > 0) {
+                    nativeW = pw;
+                    nativeH = ph;
+                }
+                CGDisplayModeRelease(mode);
+            }
+            if (nativeW == 0 || nativeH == 0) {
+                return false;
+            }
+
+            size_t targetW = nativeW;
+            size_t targetH = nativeH;
+            if (max_dim > 0 && (nativeW > (size_t)max_dim || nativeH > (size_t)max_dim)) {
+                if (nativeW >= nativeH) {
+                    targetW = (size_t)max_dim;
+                    targetH = (size_t)((nativeH * (size_t)max_dim + nativeW / 2) / nativeW);
+                } else {
+                    targetH = (size_t)max_dim;
+                    targetW = (size_t)((nativeW * (size_t)max_dim + nativeH / 2) / nativeH);
+                }
+                if (targetW < 1) targetW = 1;
+                if (targetH < 1) targetH = 1;
+            }
+
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:chosenDisplay excludingWindows:@[]];
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            cfg.width = targetW;
+            cfg.height = targetH;
+            cfg.showsCursor = NO;
+
+            HUDOneShotGate *capGate = [[HUDOneShotGate alloc] init];
+            __block CGImageRef capturedImage = NULL;
+            dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+            [SCScreenshotManager captureImageWithFilter:filter
+                                          configuration:cfg
+                                      completionHandler:^(CGImageRef _Nullable img, NSError * _Nullable error) {
+                bool shouldSignal = false;
+                @synchronized (capGate) {
+                    if (!capGate->finished) {
+                        capGate->finished = true;
+                        if (error == nil && img != NULL) {
+                            CGImageRetain(img);
+                            capturedImage = img;
+                        }
+                        shouldSignal = true;
+                    }
+                }
+                if (shouldSignal) {
+                    dispatch_semaphore_signal(capSem);
+                }
+            }];
+
+            if (dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) != 0) {
+                CGImageRef timedOutImage = NULL;
+                @synchronized (capGate) {
+                    if (!capGate->finished) {
+                        capGate->finished = true;
+                    } else {
+                        timedOutImage = capturedImage;
+                        capturedImage = NULL;
+                    }
+                }
+                if (timedOutImage != NULL) {
+                    CGImageRelease(timedOutImage);
+                }
+                return false;
+            }
+
+            CGImageRef image = NULL;
+            @synchronized (capGate) {
+                image = capturedImage;
+                capturedImage = NULL;
+            }
+            if (image == NULL) {
+                return false;
+            }
+
+            size_t bpc = CGImageGetBitsPerComponent(image);
+            size_t bpp = CGImageGetBitsPerPixel(image);
+            CGBitmapInfo bi = CGImageGetBitmapInfo(image);
+            CGBitmapInfo byteOrder = bi & kCGBitmapByteOrderMask;
+            CGImageAlphaInfo alphaInfo = bi & kCGBitmapAlphaInfoMask;
+
+            if (bpc != 8 || bpp != 32 || (bi & kCGBitmapFloatComponents) != 0) {
+                CGImageRelease(image);
+                return false;
+            }
+
+            bool isBgra = false;
+            if (byteOrder == kCGBitmapByteOrder32Little &&
+                (alphaInfo == kCGImageAlphaPremultipliedFirst ||
+                 alphaInfo == kCGImageAlphaFirst ||
+                 alphaInfo == kCGImageAlphaNoneSkipFirst)) {
+                isBgra = true;
+            } else if ((byteOrder == kCGBitmapByteOrder32Big || byteOrder == kCGBitmapByteOrderDefault) &&
+                       (alphaInfo == kCGImageAlphaPremultipliedLast ||
+                        alphaInfo == kCGImageAlphaLast ||
+                        alphaInfo == kCGImageAlphaNoneSkipLast)) {
+                isBgra = false;
+            } else {
+                CGImageRelease(image);
+                return false;
+            }
+
+            size_t w = CGImageGetWidth(image);
+            size_t h = CGImageGetHeight(image);
+            size_t bpr = CGImageGetBytesPerRow(image);
+            if (w == 0 || h == 0 || w > UINT32_MAX || h > UINT32_MAX || bpr < w * 4) {
+                CGImageRelease(image);
+                return false;
+            }
+
+            CGDataProviderRef provider = CGImageGetDataProvider(image);
+            CFDataRef cfData = provider ? CGDataProviderCopyData(provider) : NULL;
+            CGImageRelease(image);
+            if (cfData == NULL) {
+                return false;
+            }
+
+            CFIndex len = CFDataGetLength(cfData);
+            if (len <= 0 || (size_t)len < bpr * h) {
+                CFRelease(cfData);
+                return false;
+            }
+
+            out_frame->data = CFDataGetBytePtr(cfData);
+            out_frame->data_len = (size_t)len;
+            out_frame->width = (uint32_t)w;
+            out_frame->height = (uint32_t)h;
+            out_frame->orig_width = (uint32_t)MIN(nativeW, (size_t)UINT32_MAX);
+            out_frame->orig_height = (uint32_t)MIN(nativeH, (size_t)UINT32_MAX);
+            out_frame->bytes_per_row = bpr;
+            out_frame->is_bgra = isBgra;
+            out_frame->cf_data = (const void *)cfData;
+            return true;
+        }
+    }
+    return false;
+}
+
+void hud_macos_free_bgra_frame(const void *cf_data) {
+    if (cf_data != NULL) {
+        CFRelease((CFDataRef)cf_data);
+    }
+}
+
+// Hardware-accelerated JPEG encoding via Apple ImageIO (CGImageDestination).
+uint8_t *hud_macos_encode_rgb_jpeg(
+    const uint8_t *rgb,
+    uint32_t width,
+    uint32_t height,
+    float quality,
+    size_t *out_len
+) {
+    if (rgb == NULL || width == 0 || height == 0 || out_len == NULL) {
+        return NULL;
+    }
+    *out_len = 0;
+
+    @autoreleasepool {
+        size_t rowBytes = (size_t)width * 3;
+        size_t totalBytes = rowBytes * (size_t)height;
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, rgb, totalBytes, NULL);
+        if (provider == NULL) {
+            return NULL;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (cs == NULL) {
+            CGDataProviderRelease(provider);
+            return NULL;
+        }
+
+        CGImageRef img = CGImageCreate(
+            (size_t)width,
+            (size_t)height,
+            8,
+            24,
+            rowBytes,
+            cs,
+            kCGBitmapByteOrderDefault | kCGImageAlphaNone,
+            provider,
+            NULL,
+            false,
+            kCGRenderingIntentDefault
+        );
+        CGColorSpaceRelease(cs);
+        CGDataProviderRelease(provider);
+        if (img == NULL) {
+            return NULL;
+        }
+
+        CFMutableDataRef outData = CFDataCreateMutable(kCFAllocatorDefault, 0);
+        if (outData == NULL) {
+            CGImageRelease(img);
+            return NULL;
+        }
+
+        CGImageDestinationRef dest =
+            CGImageDestinationCreateWithData(outData, CFSTR("public.jpeg"), 1, NULL);
+        if (dest == NULL) {
+            CFRelease(outData);
+            CGImageRelease(img);
+            return NULL;
+        }
+
+        float clampedQ = fmaxf(0.1f, fminf(1.0f, quality));
+        NSDictionary *opts = @{
+            (__bridge id)kCGImageDestinationLossyCompressionQuality : @(clampedQ)
+        };
+        CGImageDestinationAddImage(dest, img, (__bridge CFDictionaryRef)opts);
+        bool ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+        CGImageRelease(img);
+
+        if (!ok) {
+            CFRelease(outData);
+            return NULL;
+        }
+
+        CFIndex len = CFDataGetLength(outData);
+        if (len <= 0) {
+            CFRelease(outData);
+            return NULL;
+        }
+
+        uint8_t *buf = (uint8_t *)malloc((size_t)len);
+        if (buf == NULL) {
+            CFRelease(outData);
+            return NULL;
+        }
+        memcpy(buf, CFDataGetBytePtr(outData), (size_t)len);
+        CFRelease(outData);
+        *out_len = (size_t)len;
+        return buf;
+    }
+}
+
+static NSString *axValueToNSString(CFTypeRef value) {
+    if (value == NULL) {
+        return nil;
+    }
+    CFTypeID tid = CFGetTypeID(value);
+    if (tid == CFStringGetTypeID()) {
+        return [(__bridge NSString *)value copy];
+    }
+    if (tid == CFURLGetTypeID()) {
+        return [[(__bridge NSURL *)value absoluteString] copy];
+    }
+    return nil;
+}
+
+static NSString *copyAXStringAttr(AXUIElementRef element, CFStringRef attr) {
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(element, attr, &value) == kAXErrorSuccess && value != NULL) {
+        NSString *result = axValueToNSString(value);
+        CFRelease(value);
+        return result;
+    }
+    return nil;
+}
+
+static void walkAXElement(
+    AXUIElementRef element,
+    NSMutableArray<NSString *> *chunks,
+    NSMutableSet<NSString *> *seen,
+    NSString *__strong *foundUrl,
+    int depth,
+    int maxDepth,
+    int *visitedNodes,
+    int maxNodes,
+    NSUInteger *totalChars,
+    NSUInteger maxChars,
+    CFAbsoluteTime deadline
+) {
+    if (!element || CFGetTypeID(element) != AXUIElementGetTypeID() ||
+        depth > maxDepth || *visitedNodes >= maxNodes || *totalChars >= maxChars) {
+        return;
+    }
+    double remaining = deadline - CFAbsoluteTimeGetCurrent();
+    if (remaining <= 0.0) {
+        return;
+    }
+    // AXUIElementSetMessagingTimeout is per-element (not inherited by children), so bound
+    // every child node to the remaining walk budget instead of macOS's 6.0s default.
+    AXUIElementSetMessagingTimeout(element, (float)fmax(0.05, fmin(0.25, remaining)));
+    (*visitedNodes)++;
+
+    // Batch 4-6 attribute lookups into a single Mach IPC round-trip per node (~5x faster).
+    static CFArrayRef s_attrsWithUrl = NULL;
+    static CFArrayRef s_attrsWithoutUrl = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        CFStringRef withUrl[6] = {
+            kAXValueAttribute,
+            kAXTitleAttribute,
+            kAXDescriptionAttribute,
+            kAXChildrenAttribute,
+            kAXDocumentAttribute,
+            CFSTR("AXURL")
+        };
+        CFStringRef withoutUrl[4] = {
+            kAXValueAttribute,
+            kAXTitleAttribute,
+            kAXDescriptionAttribute,
+            kAXChildrenAttribute
+        };
+        s_attrsWithUrl = CFArrayCreate(kCFAllocatorDefault, (const void **)withUrl, 6, &kCFTypeArrayCallBacks);
+        s_attrsWithoutUrl = CFArrayCreate(kCFAllocatorDefault, (const void **)withoutUrl, 4, &kCFTypeArrayCallBacks);
+    });
+
+    bool needUrl = (*foundUrl == nil);
+    CFArrayRef queryAttrs = needUrl ? s_attrsWithUrl : s_attrsWithoutUrl;
+    CFArrayRef values = NULL;
+    AXError err = AXUIElementCopyMultipleAttributeValues(element, queryAttrs, 0, &values);
+    if (err != kAXErrorSuccess || values == NULL) {
+        return;
+    }
+
+    CFIndex count = CFArrayGetCount(values);
+    if (needUrl && count >= 6) {
+        NSString *doc = axValueToNSString(CFArrayGetValueAtIndex(values, 4));
+        if (doc.length > 0 && ([doc hasPrefix:@"http://"] || [doc hasPrefix:@"https://"])) {
+            *foundUrl = doc;
+        } else {
+            NSString *urlAttr = axValueToNSString(CFArrayGetValueAtIndex(values, 5));
+            if (urlAttr.length > 0 && ([urlAttr hasPrefix:@"http://"] || [urlAttr hasPrefix:@"https://"])) {
+                *foundUrl = urlAttr;
+            }
+        }
+    }
+
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (CFIndex i = 0; i < 3 && i < count; i++) {
+        if (*totalChars >= maxChars) break;
+        NSString *val = axValueToNSString(CFArrayGetValueAtIndex(values, i));
+        if (val.length > 0) {
+            NSString *trimmed = [val stringByTrimmingCharactersInSet:ws];
+            if (trimmed.length >= 2 && trimmed.length <= 2000 && ![seen containsObject:trimmed]) {
+                if (*foundUrl == nil && ([trimmed hasPrefix:@"http://"] || [trimmed hasPrefix:@"https://"])) {
+                    *foundUrl = trimmed;
+                }
+                [seen addObject:trimmed];
+                [chunks addObject:trimmed];
+                *totalChars += trimmed.length + 1;
+            }
+        }
+    }
+
+    if (count >= 4) {
+        CFTypeRef childrenRef = CFArrayGetValueAtIndex(values, 3);
+        if (childrenRef != NULL && CFGetTypeID(childrenRef) == CFArrayGetTypeID()) {
+            CFArrayRef children = (CFArrayRef)childrenRef;
+            CFIndex childCount = CFArrayGetCount(children);
+            for (CFIndex idx = 0; idx < childCount; idx++) {
+                if (*visitedNodes >= maxNodes || *totalChars >= maxChars) break;
+                if (CFAbsoluteTimeGetCurrent() >= deadline) break;
+                CFTypeRef childRef = CFArrayGetValueAtIndex(children, idx);
+                if (childRef == NULL || CFGetTypeID(childRef) != AXUIElementGetTypeID()) {
+                    continue;
+                }
+                AXUIElementRef child = (AXUIElementRef)childRef;
+                walkAXElement(
+                    child,
+                    chunks,
+                    seen,
+                    foundUrl,
+                    depth + 1,
+                    maxDepth,
+                    visitedNodes,
+                    maxNodes,
+                    totalChars,
+                    maxChars,
+                    deadline
+                );
+            }
+        }
+    }
+
+    CFRelease(values);
+}
+
+char *hud_ax_extract_focused_window(int32_t pid, int max_nodes, int max_chars) {
+    // Never inspect our own process via AXUIElement on a background thread:
+    // macOS dispatches in-process AX queries synchronously into WKWebView, which asserts main-thread-only.
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
+        return NULL;
+    }
+
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) {
+            return NULL;
+        }
+        // Bound every Mach AX IPC to 250ms so a hung Electron/IDE app can never stall workers for minutes.
+        AXUIElementSetMessagingTimeout(app, 0.25f);
+
+        CFTypeRef windowRef = NULL;
+        AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &windowRef);
+        if (err != kAXErrorSuccess || windowRef == NULL) {
+            CFRelease(app);
+            return NULL;
+        }
+
+        AXUIElementRef win = (AXUIElementRef)windowRef;
+        AXUIElementSetMessagingTimeout(win, 0.25f);
+        NSString *title = copyAXStringAttr(win, kAXTitleAttribute) ?: @"";
+        NSString *url = nil;
+        NSMutableArray<NSString *> *chunks = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        int visited = 0;
+        NSUInteger totalChars = 0;
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.20;
+
+        walkAXElement(
+            win,
+            chunks,
+            seen,
+            &url,
+            0,
+            10,
+            &visited,
+            max_nodes > 0 ? max_nodes : 250,
+            &totalChars,
+            max_chars > 0 ? (NSUInteger)max_chars : 6000,
+            deadline
+        );
+
+        CFRelease(windowRef);
+        CFRelease(app);
+
+        NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+        payload[@"title"] = title;
+        if (url != nil) {
+            payload[@"url"] = url;
+        }
+        payload[@"text"] = [chunks componentsJoinedByString:@"\n"];
+
+        NSError *jsonError = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
+        if (!jsonData || jsonError) {
+            return NULL;
+        }
+
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
+    }
+}
+
+static NSString *trimConciseAX(NSString *raw) {
+    if (raw == nil) return nil;
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length < 2 || trimmed.length > 160) return nil;
+    // Collapse internal newlines so single-line badges stay tidy.
+    NSRange nl = [trimmed rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]];
+    if (nl.location != NSNotFound) {
+        trimmed = [[trimmed substringToIndex:nl.location]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    return trimmed.length >= 2 ? trimmed : nil;
+}
+
+static NSString *findSelectedTabTitle(AXUIElementRef tabGroup) {
+    CFTypeRef tabsRef = NULL;
+    if (AXUIElementCopyAttributeValue(tabGroup, kAXTabsAttribute, &tabsRef) != kAXErrorSuccess || tabsRef == NULL) {
+        if (AXUIElementCopyAttributeValue(tabGroup, kAXChildrenAttribute, &tabsRef) != kAXErrorSuccess || tabsRef == NULL) {
+            return nil;
+        }
+    }
+    NSString *result = nil;
+    if (CFGetTypeID(tabsRef) == CFArrayGetTypeID()) {
+        CFArrayRef arr = (CFArrayRef)tabsRef;
+        CFIndex count = MIN(CFArrayGetCount(arr), 24);
+        for (CFIndex i = 0; i < count; i++) {
+            CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
+            if (!item || CFGetTypeID(item) != AXUIElementGetTypeID()) continue;
+            AXUIElementRef tab = (AXUIElementRef)item;
+            AXUIElementSetMessagingTimeout(tab, 0.04f);
+            CFTypeRef valRef = NULL;
+            BOOL selected = NO;
+            if (AXUIElementCopyAttributeValue(tab, kAXValueAttribute, &valRef) == kAXErrorSuccess && valRef != NULL) {
+                if (CFGetTypeID(valRef) == CFNumberGetTypeID()) {
+                    int n = 0;
+                    if (CFNumberGetValue((CFNumberRef)valRef, kCFNumberIntType, &n) && n == 1) {
+                        selected = YES;
+                    }
+                } else if (CFGetTypeID(valRef) == CFBooleanGetTypeID() && valRef == kCFBooleanTrue) {
+                    selected = YES;
+                }
+                CFRelease(valRef);
+            }
+            if (!selected) {
+                CFTypeRef selRef = NULL;
+                if (AXUIElementCopyAttributeValue(tab, kAXSelectedAttribute, &selRef) == kAXErrorSuccess && selRef != NULL) {
+                    if (CFGetTypeID(selRef) == CFBooleanGetTypeID() && selRef == kCFBooleanTrue) {
+                        selected = YES;
+                    }
+                    CFRelease(selRef);
+                }
+            }
+            if (selected) {
+                NSString *t = trimConciseAX(copyAXStringAttr(tab, kAXTitleAttribute));
+                if (!t) t = trimConciseAX(copyAXStringAttr(tab, kAXDescriptionAttribute));
+                if (t) {
+                    result = t;
+                    break;
+                }
+            }
+        }
+    }
+    CFRelease(tabsRef);
+    return result;
+}
+
+// Fast (<2ms) focused-element + ancestor landmark/tab/document inspection for granular
+// conversation/context detection across ANY macOS app (Slack, Chrome, VS Code, Orca, Terminal, etc.).
+char *hud_ax_focused_context(int32_t pid) {
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
+        return NULL;
+    }
+
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) {
+            return NULL;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.08f);
+
+        NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+
+        // 1. Focused window title + document path/URL (fast native context for IDEs, Terminal, Finder, etc.)
+        CFTypeRef winRef = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &winRef) == kAXErrorSuccess && winRef != NULL) {
+            AXUIElementRef win = (AXUIElementRef)winRef;
+            AXUIElementSetMessagingTimeout(win, 0.06f);
+            NSString *wTitle = trimConciseAX(copyAXStringAttr(win, kAXTitleAttribute));
+            if (wTitle) payload[@"windowTitle"] = wTitle;
+            NSString *wDoc = trimConciseAX(copyAXStringAttr(win, kAXDocumentAttribute));
+            if (wDoc) payload[@"windowDocument"] = wDoc;
+            CFRelease(winRef);
+        }
+
+        // 2. Focused UI element + up to 12 ancestor hops for tab/landmark/web-area context.
+        static CFArrayRef s_ctxAttrs = NULL;
+        static dispatch_once_t ctxOnce;
+        dispatch_once(&ctxOnce, ^{
+            CFStringRef attrs[9] = {
+                kAXRoleAttribute,
+                kAXTitleAttribute,
+                kAXDescriptionAttribute,
+                kAXPlaceholderValueAttribute,
+                kAXIdentifierAttribute,
+                CFSTR("AXDOMIdentifier"),
+                CFSTR("AXURL"),
+                kAXDocumentAttribute,
+                kAXParentAttribute
+            };
+            s_ctxAttrs = CFArrayCreate(kCFAllocatorDefault, (const void **)attrs, 9, &kCFTypeArrayCallBacks);
+        });
+
+        CFTypeRef focusedRef = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef) == kAXErrorSuccess && focusedRef != NULL) {
+            AXUIElementRef cur = (AXUIElementRef)CFRetain(focusedRef);
+            CFRelease(focusedRef);
+
+            NSString *tabTitle = nil;
+            NSString *landmark = nil;
+            NSString *webTitle = nil;
+            NSString *webUrl = nil;
+            CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.06;
+
+            for (int depth = 0; depth < 12 && cur != NULL; depth++) {
+                if (CFAbsoluteTimeGetCurrent() >= deadline) break;
+                AXUIElementSetMessagingTimeout(cur, 0.04f);
+                CFArrayRef values = NULL;
+                AXError err = AXUIElementCopyMultipleAttributeValues(cur, s_ctxAttrs, 0, &values);
+                if (err != kAXErrorSuccess || values == NULL) {
+                    break;
+                }
+                CFIndex count = CFArrayGetCount(values);
+                NSString *role = count > 0 ? axValueToNSString(CFArrayGetValueAtIndex(values, 0)) : nil;
+                NSString *title = count > 1 ? trimConciseAX(axValueToNSString(CFArrayGetValueAtIndex(values, 1))) : nil;
+                NSString *desc = count > 2 ? trimConciseAX(axValueToNSString(CFArrayGetValueAtIndex(values, 2))) : nil;
+                NSString *placeholder = count > 3 ? trimConciseAX(axValueToNSString(CFArrayGetValueAtIndex(values, 3))) : nil;
+                NSString *ident = count > 4 ? trimConciseAX(axValueToNSString(CFArrayGetValueAtIndex(values, 4))) : nil;
+                NSString *domId = count > 5 ? trimConciseAX(axValueToNSString(CFArrayGetValueAtIndex(values, 5))) : nil;
+                NSString *axUrl = count > 6 ? trimConciseAX(axValueToNSString(CFArrayGetValueAtIndex(values, 6))) : nil;
+                NSString *doc = count > 7 ? trimConciseAX(axValueToNSString(CFArrayGetValueAtIndex(values, 7))) : nil;
+
+                if (depth == 0) {
+                    if (role.length > 0) payload[@"focusedRole"] = role;
+                    NSString *fLabel = placeholder ?: (desc ?: title);
+                    if (fLabel) payload[@"focusedLabel"] = fLabel;
+                    NSString *fId = domId ?: ident;
+                    if (fId) payload[@"focusedId"] = fId;
+                } else {
+                    if (tabTitle == nil && [role isEqualToString:@"AXTabGroup"]) {
+                        tabTitle = findSelectedTabTitle(cur);
+                    }
+                    if ([role isEqualToString:@"AXWebArea"]) {
+                        if (webTitle == nil && (title || desc)) {
+                            webTitle = title ?: desc;
+                        }
+                        if (webUrl == nil && axUrl && ([axUrl hasPrefix:@"http://"] || [axUrl hasPrefix:@"https://"])) {
+                            webUrl = axUrl;
+                        }
+                    }
+                    if (payload[@"windowDocument"] == nil && doc) {
+                        payload[@"windowDocument"] = doc;
+                    }
+                    if (landmark == nil &&
+                        ([role isEqualToString:@"AXGroup"] ||
+                         [role isEqualToString:@"AXScrollArea"] ||
+                         [role isEqualToString:@"AXSplitGroup"] ||
+                         [role isEqualToString:@"AXSheet"] ||
+                         [role isEqualToString:@"AXTabGroup"])) {
+                        NSString *cand = desc ?: title;
+                        if (cand) {
+                            NSString *low = [cand lowercaseString];
+                            if (![low isEqualToString:@"main"] &&
+                                ![low isEqualToString:@"content"] &&
+                                ![low isEqualToString:@"application"] &&
+                                ![low isEqualToString:@"window"] &&
+                                ![low isEqualToString:@"document"]) {
+                                landmark = cand;
+                            }
+                        }
+                    }
+                }
+
+                AXUIElementRef nextParent = NULL;
+                if (count > 8) {
+                    CFTypeRef pRef = CFArrayGetValueAtIndex(values, 8);
+                    if (pRef != NULL && CFGetTypeID(pRef) == AXUIElementGetTypeID()) {
+                        nextParent = (AXUIElementRef)CFRetain(pRef);
+                    }
+                }
+                CFRelease(values);
+                CFRelease(cur);
+                cur = nextParent;
+            }
+            if (cur != NULL) {
+                CFRelease(cur);
+            }
+
+            if (tabTitle) payload[@"tabTitle"] = tabTitle;
+            if (landmark) payload[@"landmark"] = landmark;
+            if (webTitle) payload[@"webTitle"] = webTitle;
+            if (webUrl) payload[@"webUrl"] = webUrl;
+        }
+
+        CFRelease(app);
+
+        if (payload.count == 0) {
+            return NULL;
+        }
+        NSError *jsonError = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
+        if (!jsonData || jsonError) {
+            return NULL;
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
+    }
+}
+
+// On-device macOS Speech Recognition (Speech.framework) over a recorded WAV file.
+// Returns JSON: {"ok": true, "text": "..."} or {"ok": false, "error": "..."}.
+char *hud_macos_speech_transcribe_wav(const char *wav_path, const char *locale_id) {
+    if (wav_path == NULL) {
+        return strdup("{\"ok\":false,\"error\":\"missing audio file path\"}");
+    }
+
+    if (@available(macOS 10.15, *)) {
+        @autoreleasepool {
+            __block SFSpeechRecognizerAuthorizationStatus authStatus = [SFSpeechRecognizer authorizationStatus];
+            if (authStatus == SFSpeechRecognizerAuthorizationStatusNotDetermined) {
+                dispatch_semaphore_t authSem = dispatch_semaphore_create(0);
+                [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
+                    authStatus = status;
+                    dispatch_semaphore_signal(authSem);
+                }];
+                if (dispatch_semaphore_wait(authSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC))) != 0) {
+                    return strdup("{\"ok\":false,\"error\":\"Speech Recognition permission prompt timed out\"}");
+                }
+            }
+
+            if (authStatus != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+                return strdup("{\"ok\":false,\"error\":\"Speech Recognition permission denied. Allow Computer HUD in System Settings -> Privacy & Security -> Speech Recognition.\"}");
+            }
+
+            NSString *locStr = (locale_id != NULL && strlen(locale_id) > 0)
+                ? [NSString stringWithUTF8String:locale_id]
+                : @"en-US";
+            NSLocale *locale = [NSLocale localeWithLocaleIdentifier:locStr];
+            SFSpeechRecognizer *recognizer = [[SFSpeechRecognizer alloc] initWithLocale:locale];
+            if (!recognizer || !recognizer.isAvailable) {
+                recognizer = [[SFSpeechRecognizer alloc] init];
+            }
+            if (!recognizer || !recognizer.isAvailable) {
+                return strdup("{\"ok\":false,\"error\":\"macOS Speech Recognizer is currently unavailable\"}");
+            }
+
+            NSString *pathStr = [NSString stringWithUTF8String:wav_path];
+            NSURL *fileUrl = [NSURL fileURLWithPath:pathStr];
+            SFSpeechURLRecognitionRequest *request = [[SFSpeechURLRecognitionRequest alloc] initWithURL:fileUrl];
+            request.shouldReportPartialResults = NO;
+            if (recognizer.supportsOnDeviceRecognition) {
+                request.requiresOnDeviceRecognition = YES;
+            }
+
+            HUDOneShotGate *speechGate = [[HUDOneShotGate alloc] init];
+            __block NSString *finalText = nil;
+            __block NSString *errMsg = nil;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+            SFSpeechRecognitionTask *task = [recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult * _Nullable result, NSError * _Nullable error) {
+                bool shouldSignal = false;
+                @synchronized (speechGate) {
+                    if (speechGate->finished) {
+                        return;
+                    }
+                    if (error != nil) {
+                        speechGate->finished = true;
+                        errMsg = error.localizedDescription ?: @"Speech recognition error";
+                        shouldSignal = true;
+                    } else if (result != nil && result.isFinal) {
+                        speechGate->finished = true;
+                        finalText = result.bestTranscription.formattedString ?: @"";
+                        shouldSignal = true;
+                    }
+                }
+                if (shouldSignal) {
+                    dispatch_semaphore_signal(sem);
+                }
+            }];
+            if (task == nil) {
+                return strdup("{\"ok\":false,\"error\":\"Failed to start macOS Speech Recognition task\"}");
+            }
+
+            long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)));
+            if (timedOut != 0) {
+                @synchronized (speechGate) {
+                    speechGate->finished = true;
+                }
+                [task cancel];
+                return strdup("{\"ok\":false,\"error\":\"macOS Speech Recognition timed out\"}");
+            }
+
+            NSString *resolvedText = nil;
+            NSString *resolvedErr = nil;
+            @synchronized (speechGate) {
+                resolvedText = finalText;
+                resolvedErr = errMsg;
+            }
+
+            NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+            if (resolvedErr != nil && (resolvedText == nil || resolvedText.length == 0)) {
+                payload[@"ok"] = @NO;
+                payload[@"error"] = resolvedErr;
+            } else {
+                payload[@"ok"] = @YES;
+                payload[@"text"] = resolvedText ?: @"";
+            }
+
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            if (!jsonData) {
+                return strdup("{\"ok\":false,\"error\":\"failed to serialize transcription result\"}");
+            }
+            NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+            const char *utf8 = [jsonStr UTF8String];
+            return utf8 ? strdup(utf8) : NULL;
+        }
+    }
+
+    return strdup("{\"ok\":false,\"error\":\"macOS 10.15+ required for Speech.framework\"}");
+}
+
+// Activates the given target app PID (if > 0 and not our own process) so keyboard focus returns
+// to its focused input box (e.g. when the user clicks the Dictate button inside the HUD).
+bool hud_macos_activate_pid(int32_t target_pid) {
+    if (target_pid <= 0 || target_pid == (int32_t)getpid()) {
+        return false;
+    }
+    @autoreleasepool {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
+        if (app == nil) {
+            return false;
+        }
+        if (app.isActive) {
+            return true;
+        }
+        __block BOOL activated = NO;
+        dispatch_block_t activateBlock = ^{
+            activated = [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        };
+        if ([NSThread isMainThread]) {
+            activateBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), activateBlock);
+        }
+        return activated ? true : false;
+    }
+}
+
+// Activates the given target app PID (if > 0) and posts Cmd+V (+ optional Enter) into its focused field.
+// Requires Accessibility permission (AXIsProcessTrusted); returns false if permission is missing.
+bool hud_macos_paste_to_pid(int32_t target_pid, bool press_enter) {
+    if (!AXIsProcessTrusted()) {
+        return false;
+    }
+
+    @autoreleasepool {
+        if (target_pid > 0 && target_pid != (int32_t)getpid()) {
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
+            if (app != nil && !app.isActive) {
+                dispatch_block_t activateBlock = ^{
+                    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                };
+                if ([NSThread isMainThread]) {
+                    activateBlock();
+                } else {
+                    dispatch_sync(dispatch_get_main_queue(), activateBlock);
+                }
+                usleep(130000); // 130ms for window activation & focus handoff
+            }
+        }
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!source) {
+            return false;
+        }
+
+        // Keycode 9 = 'V' on US ANSI layout
+        CGEventRef vDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)9, true);
+        CGEventRef vUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)9, false);
+        if (!vDown || !vUp) {
+            if (vDown) CFRelease(vDown);
+            if (vUp) CFRelease(vUp);
+            CFRelease(source);
+            return false;
+        }
+        CGEventSetFlags(vDown, kCGEventFlagMaskCommand);
+        CGEventSetFlags(vUp, kCGEventFlagMaskCommand);
+        CGEventPost(kCGHIDEventTap, vDown);
+        CGEventPost(kCGHIDEventTap, vUp);
+        CFRelease(vDown);
+        CFRelease(vUp);
+
+        if (press_enter) {
+            usleep(90000); // 90ms so app completes paste before Enter
+            // Keycode 36 = Return
+            CGEventRef retDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)36, true);
+            CGEventRef retUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)36, false);
+            if (retDown && retUp) {
+                CGEventPost(kCGHIDEventTap, retDown);
+                CGEventPost(kCGHIDEventTap, retUp);
+            }
+            if (retDown) CFRelease(retDown);
+            if (retUp) CFRelease(retUp);
+        }
+
+        CFRelease(source);
+        return true;
+    }
+}
+
+// Activates target_pid (if not already active), optionally sends `backspace_count` Backspace
+// keystrokes (kVK_Delete = 51) to replace a revised live-dictation suffix, and types UTF-8 text
+// directly via CGEventKeyboardSetUnicodeString using a private event source so currently held
+// physical modifiers (such as Option during Push-to-Talk) do not corrupt injected events.
+// Does NOT touch the user's clipboard. Returns false if Accessibility permission is missing.
+bool hud_macos_replace_tail_to_pid(int32_t target_pid, uint32_t backspace_count, const char *utf8_text) {
+    if (!AXIsProcessTrusted()) {
+        return false;
+    }
+    bool hasText = (utf8_text != NULL && utf8_text[0] != '\0');
+    if (backspace_count == 0 && !hasText) {
+        return true;
+    }
+
+    @autoreleasepool {
+        NSString *text = hasText ? [NSString stringWithUTF8String:utf8_text] : @"";
+        if (hasText && text == nil) {
+            return false;
+        }
+
+        if (target_pid > 0 && target_pid != (int32_t)getpid()) {
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
+            if (app != nil && !app.isActive) {
+                dispatch_block_t activateBlock = ^{
+                    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                };
+                if ([NSThread isMainThread]) {
+                    activateBlock();
+                } else {
+                    dispatch_sync(dispatch_get_main_queue(), activateBlock);
+                }
+                usleep(120000); // 120ms for window activation & focus handoff
+            }
+        }
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!source) {
+            return false;
+        }
+
+        // 1. Delete divergent suffix characters (only characters typed by this dictation session).
+        // Keycode 51 = kVK_Delete (Backspace) on macOS.
+        // Use 4ms per backspace + 16ms (one 60Hz Chromium/Electron frame) settle pause before
+        // typing replacement text so Orca/Chrome/VS Code/Slack never reorder Backspace vs Unicode CGEvents.
+        for (uint32_t i = 0; i < backspace_count; i++) {
+            CGEventRef delDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)51, true);
+            CGEventRef delUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)51, false);
+            if (delDown && delUp) {
+                CGEventSetFlags(delDown, 0);
+                CGEventSetFlags(delUp, 0);
+                CGEventPost(kCGHIDEventTap, delDown);
+                CGEventPost(kCGHIDEventTap, delUp);
+            }
+            if (delDown) CFRelease(delDown);
+            if (delUp) CFRelease(delUp);
+            usleep(4000);
+        }
+
+        if (backspace_count > 0 && text.length > 0) {
+            usleep(16000);
+        }
+
+        // 2. Type replacement / appended UTF-8 text in small chunks.
+        NSUInteger len = text.length;
+        NSUInteger idx = 0;
+        enum { kChunkSize = 8 };
+        UniChar buf[kChunkSize];
+
+        while (idx < len) {
+            unichar ch = [text characterAtIndex:idx];
+            if (ch == '\n' || ch == '\r') {
+                CGEventRef retDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)36, true);
+                CGEventRef retUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)36, false);
+                if (retDown && retUp) {
+                    CGEventSetFlags(retDown, 0);
+                    CGEventSetFlags(retUp, 0);
+                    CGEventPost(kCGHIDEventTap, retDown);
+                    CGEventPost(kCGHIDEventTap, retUp);
+                }
+                if (retDown) CFRelease(retDown);
+                if (retUp) CFRelease(retUp);
+                // Treat CRLF (\r\n) as a single Return keystroke.
+                if (ch == '\r' && idx + 1 < len && [text characterAtIndex:(idx + 1)] == '\n') {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                usleep(2000);
+                continue;
+            }
+
+            NSUInteger count = 0;
+            while (idx + count < len && count < kChunkSize) {
+                unichar nextCh = [text characterAtIndex:(idx + count)];
+                if (nextCh == '\n' || nextCh == '\r') {
+                    break;
+                }
+                // Do not split a UTF-16 surrogate pair across chunk boundaries.
+                if (count == kChunkSize - 1 && nextCh >= 0xD800 && nextCh <= 0xDBFF) {
+                    break;
+                }
+                buf[count] = nextCh;
+                count += 1;
+            }
+
+            if (count == 0) {
+                idx += 1;
+                continue;
+            }
+
+            CGEventRef keyDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)0, true);
+            CGEventRef keyUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)0, false);
+            if (keyDown && keyUp) {
+                CGEventSetFlags(keyDown, 0);
+                CGEventSetFlags(keyUp, 0);
+                CGEventKeyboardSetUnicodeString(keyDown, (UniCharCount)count, buf);
+                CGEventPost(kCGHIDEventTap, keyDown);
+                CGEventPost(kCGHIDEventTap, keyUp);
+            }
+            if (keyDown) CFRelease(keyDown);
+            if (keyUp) CFRelease(keyUp);
+
+            idx += count;
+            if (idx < len) {
+                usleep(1500);
+            }
+        }
+
+        CFRelease(source);
+        return true;
+    }
+}
+
+bool hud_macos_type_text_to_pid(int32_t target_pid, const char *utf8_text) {
+    if (utf8_text == NULL || utf8_text[0] == '\0') {
+        return false;
+    }
+    return hud_macos_replace_tail_to_pid(target_pid, 0, utf8_text);
+}
+
+// Returns seconds elapsed since the most recent physical keyboard or mouse click HID event.
+// Used by live-dictation pause polish to detect if the user pressed Enter, Backspace, or clicked
+// elsewhere after our last injected keystroke so pause-polish never clobbers manual user input.
+double hud_macos_seconds_since_last_user_input(void) {
+    CFTimeInterval keyDown = CGEventSourceSecondsSinceLastEventType(
+        kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
+    CFTimeInterval leftClick = CGEventSourceSecondsSinceLastEventType(
+        kCGEventSourceStateHIDSystemState, kCGEventLeftMouseDown);
+    CFTimeInterval rightClick = CGEventSourceSecondsSinceLastEventType(
+        kCGEventSourceStateHIDSystemState, kCGEventRightMouseDown);
+    CFTimeInterval minIdle = keyDown;
+    if (leftClick < minIdle) {
+        minIdle = leftClick;
+    }
+    if (rightClick < minIdle) {
+        minIdle = rightClick;
+    }
+    return (double)minIdle;
+}
+
+// Copies UTF-8 text directly onto the macOS general pasteboard (~0.1ms vs ~20ms spawning pbcopy).
+bool hud_macos_copy_text_to_clipboard(const uint8_t *utf8_bytes, size_t len) {
+    if (utf8_bytes == NULL && len > 0) {
+        return false;
+    }
+
+    @autoreleasepool {
+        NSString *str = len == 0
+            ? @""
+            : [[NSString alloc] initWithBytes:utf8_bytes length:len encoding:NSUTF8StringEncoding];
+        if (str == nil) {
+            return false;
+        }
+
+        __block BOOL ok = NO;
+        dispatch_block_t copyBlock = ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            ok = [pb setString:str forType:NSPasteboardTypeString];
+        };
+
+        if ([NSThread isMainThread]) {
+            copyBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), copyBlock);
+        }
+        return ok ? true : false;
+    }
+}
+
+// Copies raw PNG image bytes onto the macOS general pasteboard (NSPasteboardTypePNG)
+// so Cmd+V pastes the screenshot directly into Orca, browsers, Slack, IDEs, etc.
+bool hud_macos_copy_png_to_clipboard(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL || len == 0) {
+        return false;
+    }
+
+    @autoreleasepool {
+        NSData *pngData = [NSData dataWithBytes:bytes length:len];
+        if (pngData == nil || pngData.length == 0) {
+            return false;
+        }
+
+        __block BOOL ok = NO;
+        dispatch_block_t copyBlock = ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            ok = [pb setData:pngData forType:NSPasteboardTypePNG];
+        };
+
+        if ([NSThread isMainThread]) {
+            copyBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), copyBlock);
+        }
+        return ok ? true : false;
+    }
+}
+
+// --- Native macOS System / Call Audio Capture ---
+// Uses CoreAudio Process Tap (`AudioHardwareCreateProcessTap`, macOS 14.2+) by default so Record
+// mode captures system audio with ZERO ScreenCaptureKit stream (no purple screen-recording pill
+// in the menu bar, no dummy video frames, no monthly Screen Recording re-prompts).
+// Automatically falls back to ScreenCaptureKit (`SCStream`) on macOS 13.0–14.1 or if tap setup fails.
+
+typedef void (*hud_audio_pcm_cb)(
+    const float *samples,
+    size_t count,
+    uint32_t sample_rate,
+    uint16_t channels,
+    void *ctx
+);
+
+typedef struct {
+    AudioObjectID tapID;
+    AudioObjectID aggDevID;
+    AudioDeviceIOProcID ioProcID;
+    _Atomic uint32_t sampleRate;
+    uint16_t channels;
+    bool isFloat;
+    bool isSignedInt;
+    UInt32 bitsPerChannel;
+    hud_audio_pcm_cb callback;
+    void *userCtx;
+} HUDCoreAudioTapState;
+
+API_AVAILABLE(macos(13.0))
+@interface HUDSystemAudioDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
+@property (nonatomic, assign) hud_audio_pcm_cb callback;
+@property (nonatomic, assign) void *userCtx;
+@end
+
+static NSLock *g_sys_audio_lock = nil;
+static id g_sys_audio_stream = nil;
+static id g_sys_audio_delegate = nil;
+static HUDCoreAudioTapState *g_sys_audio_tap = NULL;
+static AudioObjectPropertyListenerBlock g_sys_audio_tap_alive_listener = nil;
+static AudioObjectPropertyListenerBlock g_sys_audio_tap_rate_listener = nil;
+static NSString *g_sys_audio_last_error = nil;
+static dispatch_queue_t g_sys_audio_queue = nil;
+static _Atomic bool g_sys_audio_running = false;
+static _Atomic bool g_sys_audio_using_tap = false;
+
+static void hud_sys_audio_init_sync(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_sys_audio_lock = [[NSLock alloc] init];
+        g_sys_audio_queue = dispatch_queue_create("com.computerhud.system-audio", DISPATCH_QUEUE_SERIAL);
+    });
+}
+
+@implementation HUDSystemAudioDelegate
+
+- (void)stream:(SCStream *)stream
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        ofType:(SCStreamOutputType)type API_AVAILABLE(macos(13.0)) {
+    (void)stream;
+    if (type != SCStreamOutputTypeAudio || !sampleBuffer) {
+        return;
+    }
+    if (!CMSampleBufferIsValid(sampleBuffer) || !CMSampleBufferDataIsReady(sampleBuffer)) {
+        return;
+    }
+
+    hud_sys_audio_init_sync();
+    // Quick unlocked check before allocating buffers; re-verified under lock before invoking callback.
+    if (!atomic_load(&g_sys_audio_running)) {
+        return;
+    }
+
+    CMFormatDescriptionRef fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmtDesc) {
+        return;
+    }
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc);
+    if (!asbd || asbd->mSampleRate <= 0) {
+        return;
+    }
+
+    uint32_t sampleRate = (uint32_t)asbd->mSampleRate;
+    uint16_t channels = (uint16_t)(asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 1);
+    bool isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    bool isSignedInt = (asbd->mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0;
+    bool isNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    UInt32 bitsPerChannel = asbd->mBitsPerChannel;
+
+    size_t ablSize = 0;
+    OSStatus szStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        &ablSize,
+        NULL,
+        0,
+        NULL,
+        NULL,
+        0,
+        NULL
+    );
+    if (szStatus != noErr || ablSize == 0) {
+        return;
+    }
+
+    // Use stack storage for typical 1-8 channel AudioBufferLists & <=4096-frame callbacks
+    // so the real-time ScreenCaptureKit audio queue avoids malloc/calloc/free 100-200x/sec.
+    uint8_t ablStack[256] __attribute__((aligned(16)));
+    AudioBufferList *abl = (ablSize <= sizeof(ablStack))
+        ? (AudioBufferList *)ablStack
+        : (AudioBufferList *)malloc(ablSize);
+    bool ablHeap = (ablSize > sizeof(ablStack));
+    if (!abl) {
+        return;
+    }
+
+    CMBlockBufferRef blockBuffer = NULL;
+    OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        NULL,
+        abl,
+        ablSize,
+        NULL,
+        NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        &blockBuffer
+    );
+
+    if (status == noErr && abl->mNumberBuffers > 0) {
+        float scratchStack[4096];
+        if (isFloat && bitsPerChannel == 32) {
+            if (isNonInterleaved && abl->mNumberBuffers > 1) {
+                size_t frames = abl->mBuffers[0].mDataByteSize / sizeof(float);
+                if (frames > 0 && frames <= 65536) {
+                    bool monoHeap = (frames > 4096);
+                    float *mono = monoHeap
+                        ? (float *)calloc(frames, sizeof(float))
+                        : (memset(scratchStack, 0, frames * sizeof(float)), scratchStack);
+                    if (mono) {
+                        UInt32 bufs = abl->mNumberBuffers;
+                        for (UInt32 b = 0; b < bufs; b++) {
+                            const float *chData = (const float *)abl->mBuffers[b].mData;
+                            if (!chData) continue;
+                            size_t n = MIN(frames, abl->mBuffers[b].mDataByteSize / sizeof(float));
+                            for (size_t i = 0; i < n; i++) {
+                                mono[i] += chData[i];
+                            }
+                        }
+                        float inv = 1.0f / (float)bufs;
+                        for (size_t i = 0; i < frames; i++) {
+                            mono[i] *= inv;
+                        }
+                        [g_sys_audio_lock lock];
+                        if (self.callback != NULL) {
+                            self.callback(mono, frames, sampleRate, 1, self.userCtx);
+                        }
+                        [g_sys_audio_lock unlock];
+                        if (monoHeap) {
+                            free(mono);
+                        }
+                    }
+                }
+            } else {
+                const float *data = (const float *)abl->mBuffers[0].mData;
+                size_t count = abl->mBuffers[0].mDataByteSize / sizeof(float);
+                if (data && count > 0) {
+                    uint16_t effChannels = isNonInterleaved ? 1 : channels;
+                    [g_sys_audio_lock lock];
+                    if (self.callback != NULL) {
+                        self.callback(data, count, sampleRate, effChannels, self.userCtx);
+                    }
+                    [g_sys_audio_lock unlock];
+                }
+            }
+        } else if (!isFloat && bitsPerChannel == 16) {
+            if (isNonInterleaved && abl->mNumberBuffers > 1) {
+                size_t frames = abl->mBuffers[0].mDataByteSize / sizeof(int16_t);
+                if (frames > 0 && frames <= 65536) {
+                    bool monoHeap = (frames > 4096);
+                    float *mono = monoHeap
+                        ? (float *)calloc(frames, sizeof(float))
+                        : (memset(scratchStack, 0, frames * sizeof(float)), scratchStack);
+                    if (mono) {
+                        UInt32 bufs = abl->mNumberBuffers;
+                        for (UInt32 b = 0; b < bufs; b++) {
+                            const int16_t *chData = (const int16_t *)abl->mBuffers[b].mData;
+                            if (!chData) continue;
+                            size_t n = MIN(frames, abl->mBuffers[b].mDataByteSize / sizeof(int16_t));
+                            for (size_t i = 0; i < n; i++) {
+                                mono[i] += (float)chData[i] / 32768.0f;
+                            }
+                        }
+                        float inv = 1.0f / (float)bufs;
+                        for (size_t i = 0; i < frames; i++) {
+                            mono[i] *= inv;
+                        }
+                        [g_sys_audio_lock lock];
+                        if (self.callback != NULL) {
+                            self.callback(mono, frames, sampleRate, 1, self.userCtx);
+                        }
+                        [g_sys_audio_lock unlock];
+                        if (monoHeap) {
+                            free(mono);
+                        }
+                    }
+                }
+            } else {
+                const int16_t *data = (const int16_t *)abl->mBuffers[0].mData;
+                size_t count = abl->mBuffers[0].mDataByteSize / sizeof(int16_t);
+                if (data && count > 0 && count <= 131072) {
+                    bool convHeap = (count > 4096);
+                    float *converted = convHeap
+                        ? (float *)malloc(count * sizeof(float))
+                        : scratchStack;
+                    if (converted) {
+                        for (size_t i = 0; i < count; i++) {
+                            converted[i] = (float)data[i] / 32768.0f;
+                        }
+                        uint16_t effChannels = isNonInterleaved ? 1 : channels;
+                        [g_sys_audio_lock lock];
+                        if (self.callback != NULL) {
+                            self.callback(converted, count, sampleRate, effChannels, self.userCtx);
+                        }
+                        [g_sys_audio_lock unlock];
+                        if (convHeap) {
+                            free(converted);
+                        }
+                    }
+                }
+            }
+        } else if (!isFloat && isSignedInt && bitsPerChannel == 32) {
+            if (isNonInterleaved && abl->mNumberBuffers > 1) {
+                size_t frames = abl->mBuffers[0].mDataByteSize / sizeof(int32_t);
+                if (frames > 0 && frames <= 65536) {
+                    bool monoHeap = (frames > 4096);
+                    float *mono = monoHeap
+                        ? (float *)calloc(frames, sizeof(float))
+                        : (memset(scratchStack, 0, frames * sizeof(float)), scratchStack);
+                    if (mono) {
+                        UInt32 bufs = abl->mNumberBuffers;
+                        for (UInt32 b = 0; b < bufs; b++) {
+                            const int32_t *chData = (const int32_t *)abl->mBuffers[b].mData;
+                            if (!chData) continue;
+                            size_t n = MIN(frames, abl->mBuffers[b].mDataByteSize / sizeof(int32_t));
+                            for (size_t i = 0; i < n; i++) {
+                                mono[i] += (float)((double)chData[i] / 2147483648.0);
+                            }
+                        }
+                        float inv = 1.0f / (float)bufs;
+                        for (size_t i = 0; i < frames; i++) {
+                            mono[i] *= inv;
+                        }
+                        [g_sys_audio_lock lock];
+                        if (self.callback != NULL) {
+                            self.callback(mono, frames, sampleRate, 1, self.userCtx);
+                        }
+                        [g_sys_audio_lock unlock];
+                        if (monoHeap) {
+                            free(mono);
+                        }
+                    }
+                }
+            } else {
+                const int32_t *data = (const int32_t *)abl->mBuffers[0].mData;
+                size_t count = abl->mBuffers[0].mDataByteSize / sizeof(int32_t);
+                if (data && count > 0 && count <= 131072) {
+                    bool convHeap = (count > 4096);
+                    float *converted = convHeap
+                        ? (float *)malloc(count * sizeof(float))
+                        : scratchStack;
+                    if (converted) {
+                        for (size_t i = 0; i < count; i++) {
+                            converted[i] = (float)((double)data[i] / 2147483648.0);
+                        }
+                        uint16_t effChannels = isNonInterleaved ? 1 : channels;
+                        [g_sys_audio_lock lock];
+                        if (self.callback != NULL) {
+                            self.callback(converted, count, sampleRate, effChannels, self.userCtx);
+                        }
+                        [g_sys_audio_lock unlock];
+                        if (convHeap) {
+                            free(converted);
+                        }
+                    }
+                }
+            }
+        } else if (!isFloat && isSignedInt && bitsPerChannel == 24) {
+            if (isNonInterleaved && abl->mNumberBuffers > 1) {
+                size_t frames = abl->mBuffers[0].mDataByteSize / 3;
+                if (frames > 0 && frames <= 65536) {
+                    bool monoHeap = (frames > 4096);
+                    float *mono = monoHeap
+                        ? (float *)calloc(frames, sizeof(float))
+                        : (memset(scratchStack, 0, frames * sizeof(float)), scratchStack);
+                    if (mono) {
+                        UInt32 bufs = abl->mNumberBuffers;
+                        for (UInt32 b = 0; b < bufs; b++) {
+                            const uint8_t *chData = (const uint8_t *)abl->mBuffers[b].mData;
+                            if (!chData) continue;
+                            size_t n = MIN(frames, abl->mBuffers[b].mDataByteSize / 3);
+                            for (size_t i = 0; i < n; i++) {
+                                size_t off = i * 3;
+                                int32_t v = (int32_t)chData[off]
+                                    | ((int32_t)chData[off + 1] << 8)
+                                    | ((int32_t)(int8_t)chData[off + 2] << 16);
+                                mono[i] += (float)v / 8388608.0f;
+                            }
+                        }
+                        float inv = 1.0f / (float)bufs;
+                        for (size_t i = 0; i < frames; i++) {
+                            mono[i] *= inv;
+                        }
+                        [g_sys_audio_lock lock];
+                        if (self.callback != NULL) {
+                            self.callback(mono, frames, sampleRate, 1, self.userCtx);
+                        }
+                        [g_sys_audio_lock unlock];
+                        if (monoHeap) {
+                            free(mono);
+                        }
+                    }
+                }
+            } else {
+                const uint8_t *data = (const uint8_t *)abl->mBuffers[0].mData;
+                size_t count = abl->mBuffers[0].mDataByteSize / 3;
+                if (data && count > 0 && count <= 131072) {
+                    bool convHeap = (count > 4096);
+                    float *converted = convHeap
+                        ? (float *)malloc(count * sizeof(float))
+                        : scratchStack;
+                    if (converted) {
+                        for (size_t i = 0; i < count; i++) {
+                            size_t off = i * 3;
+                            int32_t v = (int32_t)data[off]
+                                | ((int32_t)data[off + 1] << 8)
+                                | ((int32_t)(int8_t)data[off + 2] << 16);
+                            converted[i] = (float)v / 8388608.0f;
+                        }
+                        uint16_t effChannels = isNonInterleaved ? 1 : channels;
+                        [g_sys_audio_lock lock];
+                        if (self.callback != NULL) {
+                            self.callback(converted, count, sampleRate, effChannels, self.userCtx);
+                        }
+                        [g_sys_audio_lock unlock];
+                        if (convHeap) {
+                            free(converted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (blockBuffer) {
+        CFRelease(blockBuffer);
+    }
+    if (ablHeap) {
+        free(abl);
+    }
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error API_AVAILABLE(macos(13.0)) {
+    hud_sys_audio_init_sync();
+    [g_sys_audio_lock lock];
+    self.callback = NULL;
+    self.userCtx = NULL;
+    if (error != nil) {
+        NSString *desc = error.localizedDescription;
+        if (desc.length > 0) {
+            g_sys_audio_last_error = [NSString stringWithFormat:@"%@ (code %ld)", desc, (long)error.code];
+        } else {
+            g_sys_audio_last_error = [NSString stringWithFormat:@"ScreenCaptureKit stream stopped (code %ld)", (long)error.code];
+        }
+    }
+    if (g_sys_audio_stream == stream) {
+        g_sys_audio_stream = nil;
+        g_sys_audio_delegate = nil;
+        atomic_store(&g_sys_audio_running, false);
+    }
+    [g_sys_audio_lock unlock];
+}
+
+@end
+
+bool hud_macos_system_audio_is_running(void) {
+    return atomic_load(&g_sys_audio_running);
+}
+
+const char *hud_macos_system_audio_backend_name(void) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+    if (atomic_load(&g_sys_audio_running)) {
+        return atomic_load(&g_sys_audio_using_tap)
+            ? "CoreAudio Process Tap (macOS)"
+            : "ScreenCaptureKit Audio (macOS)";
+    }
+    if (@available(macOS 14.2, *)) {
+        return "CoreAudio Process Tap (macOS)";
+    }
+#endif
+    return "ScreenCaptureKit Audio (macOS)";
+}
+
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+static OSStatus hud_tap_io_proc(
+    AudioObjectID inDevice,
+    const AudioTimeStamp *inNow,
+    const AudioBufferList *inInputData,
+    const AudioTimeStamp *inInputTime,
+    AudioBufferList *outOutputData,
+    const AudioTimeStamp *inOutputTime,
+    void *inClientData
+) {
+    (void)inDevice;
+    (void)inNow;
+    (void)inInputTime;
+    (void)outOutputData;
+    (void)inOutputTime;
+
+    if (!inInputData || inInputData->mNumberBuffers == 0 || !inClientData) {
+        return noErr;
+    }
+    if (!atomic_load_explicit(&g_sys_audio_running, memory_order_acquire)) {
+        return noErr;
+    }
+
+    HUDCoreAudioTapState *st = (HUDCoreAudioTapState *)inClientData;
+    if (st->callback == NULL) {
+        return noErr;
+    }
+
+    uint32_t sampleRate = atomic_load_explicit(&st->sampleRate, memory_order_relaxed);
+    if (sampleRate == 0) {
+        sampleRate = 48000;
+    }
+
+    float scratchStack[4096];
+    if (st->isFloat && st->bitsPerChannel == 32) {
+        if (inInputData->mNumberBuffers > 1) {
+            size_t frames = inInputData->mBuffers[0].mDataByteSize / sizeof(float);
+            if (frames > 0 && frames <= 65536) {
+                bool monoHeap = (frames > 4096);
+                float *mono = monoHeap
+                    ? (float *)calloc(frames, sizeof(float))
+                    : (memset(scratchStack, 0, frames * sizeof(float)), scratchStack);
+                if (mono) {
+                    UInt32 bufs = inInputData->mNumberBuffers;
+                    for (UInt32 b = 0; b < bufs; b++) {
+                        const float *chData = (const float *)inInputData->mBuffers[b].mData;
+                        if (!chData) continue;
+                        size_t n = MIN(frames, inInputData->mBuffers[b].mDataByteSize / sizeof(float));
+                        for (size_t i = 0; i < n; i++) {
+                            mono[i] += chData[i];
+                        }
+                    }
+                    float inv = 1.0f / (float)bufs;
+                    for (size_t i = 0; i < frames; i++) {
+                        mono[i] *= inv;
+                    }
+                    st->callback(mono, frames, sampleRate, 1, st->userCtx);
+                    if (monoHeap) {
+                        free(mono);
+                    }
+                }
+            }
+        } else {
+            const float *data = (const float *)inInputData->mBuffers[0].mData;
+            size_t count = inInputData->mBuffers[0].mDataByteSize / sizeof(float);
+            if (data && count > 0) {
+                uint16_t effCh = (uint16_t)(inInputData->mBuffers[0].mNumberChannels > 0
+                    ? inInputData->mBuffers[0].mNumberChannels
+                    : st->channels);
+                if (effCh == 0) effCh = 1;
+                st->callback(data, count, sampleRate, effCh, st->userCtx);
+            }
+        }
+    } else if (!st->isFloat && st->bitsPerChannel == 16) {
+        if (inInputData->mNumberBuffers > 1) {
+            size_t frames = inInputData->mBuffers[0].mDataByteSize / sizeof(int16_t);
+            if (frames > 0 && frames <= 65536) {
+                bool monoHeap = (frames > 4096);
+                float *mono = monoHeap
+                    ? (float *)calloc(frames, sizeof(float))
+                    : (memset(scratchStack, 0, frames * sizeof(float)), scratchStack);
+                if (mono) {
+                    UInt32 bufs = inInputData->mNumberBuffers;
+                    for (UInt32 b = 0; b < bufs; b++) {
+                        const int16_t *chData = (const int16_t *)inInputData->mBuffers[b].mData;
+                        if (!chData) continue;
+                        size_t n = MIN(frames, inInputData->mBuffers[b].mDataByteSize / sizeof(int16_t));
+                        for (size_t i = 0; i < n; i++) {
+                            mono[i] += (float)chData[i] / 32768.0f;
+                        }
+                    }
+                    float inv = 1.0f / (float)bufs;
+                    for (size_t i = 0; i < frames; i++) {
+                        mono[i] *= inv;
+                    }
+                    st->callback(mono, frames, sampleRate, 1, st->userCtx);
+                    if (monoHeap) {
+                        free(mono);
+                    }
+                }
+            }
+        } else {
+            const int16_t *data = (const int16_t *)inInputData->mBuffers[0].mData;
+            size_t count = inInputData->mBuffers[0].mDataByteSize / sizeof(int16_t);
+            if (data && count > 0 && count <= 131072) {
+                bool convHeap = (count > 4096);
+                float *converted = convHeap ? (float *)malloc(count * sizeof(float)) : scratchStack;
+                if (converted) {
+                    for (size_t i = 0; i < count; i++) {
+                        converted[i] = (float)data[i] / 32768.0f;
+                    }
+                    uint16_t effCh = (uint16_t)(inInputData->mBuffers[0].mNumberChannels > 0
+                        ? inInputData->mBuffers[0].mNumberChannels
+                        : st->channels);
+                    if (effCh == 0) effCh = 1;
+                    st->callback(converted, count, sampleRate, effCh, st->userCtx);
+                    if (convHeap) {
+                        free(converted);
+                    }
+                }
+            }
+        }
+    } else if (!st->isFloat && st->isSignedInt && st->bitsPerChannel == 32) {
+        if (inInputData->mNumberBuffers > 1) {
+            size_t frames = inInputData->mBuffers[0].mDataByteSize / sizeof(int32_t);
+            if (frames > 0 && frames <= 65536) {
+                bool monoHeap = (frames > 4096);
+                float *mono = monoHeap
+                    ? (float *)calloc(frames, sizeof(float))
+                    : (memset(scratchStack, 0, frames * sizeof(float)), scratchStack);
+                if (mono) {
+                    UInt32 bufs = inInputData->mNumberBuffers;
+                    for (UInt32 b = 0; b < bufs; b++) {
+                        const int32_t *chData = (const int32_t *)inInputData->mBuffers[b].mData;
+                        if (!chData) continue;
+                        size_t n = MIN(frames, inInputData->mBuffers[b].mDataByteSize / sizeof(int32_t));
+                        for (size_t i = 0; i < n; i++) {
+                            mono[i] += (float)((double)chData[i] / 2147483648.0);
+                        }
+                    }
+                    float inv = 1.0f / (float)bufs;
+                    for (size_t i = 0; i < frames; i++) {
+                        mono[i] *= inv;
+                    }
+                    st->callback(mono, frames, sampleRate, 1, st->userCtx);
+                    if (monoHeap) {
+                        free(mono);
+                    }
+                }
+            }
+        } else {
+            const int32_t *data = (const int32_t *)inInputData->mBuffers[0].mData;
+            size_t count = inInputData->mBuffers[0].mDataByteSize / sizeof(int32_t);
+            if (data && count > 0 && count <= 131072) {
+                bool convHeap = (count > 4096);
+                float *converted = convHeap ? (float *)malloc(count * sizeof(float)) : scratchStack;
+                if (converted) {
+                    for (size_t i = 0; i < count; i++) {
+                        converted[i] = (float)((double)data[i] / 2147483648.0);
+                    }
+                    uint16_t effCh = (uint16_t)(inInputData->mBuffers[0].mNumberChannels > 0
+                        ? inInputData->mBuffers[0].mNumberChannels
+                        : st->channels);
+                    if (effCh == 0) effCh = 1;
+                    st->callback(converted, count, sampleRate, effCh, st->userCtx);
+                    if (convHeap) {
+                        free(converted);
+                    }
+                }
+            }
+        }
+    }
+
+    return noErr;
+}
+
+static void hud_macos_tap_destroy(
+    HUDCoreAudioTapState *tap,
+    AudioObjectPropertyListenerBlock aliveBlock,
+    AudioObjectPropertyListenerBlock rateBlock
+) API_AVAILABLE(macos(14.2)) {
+    if (!tap) {
+        return;
+    }
+    if (tap->aggDevID != kAudioObjectUnknown) {
+        if (aliveBlock != nil) {
+            AudioObjectPropertyAddress aliveAddr = {
+                kAudioDevicePropertyDeviceIsAlive,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            AudioObjectRemovePropertyListenerBlock(tap->aggDevID, &aliveAddr, g_sys_audio_queue, aliveBlock);
+        }
+        if (rateBlock != nil) {
+            AudioObjectPropertyAddress rateAddr = {
+                kAudioDevicePropertyNominalSampleRate,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            AudioObjectRemovePropertyListenerBlock(tap->aggDevID, &rateAddr, g_sys_audio_queue, rateBlock);
+        }
+        if (tap->ioProcID != NULL) {
+            // AudioDeviceStop blocks until any in-flight IOProc finishes, making subsequent free safe.
+            AudioDeviceStop(tap->aggDevID, tap->ioProcID);
+            AudioDeviceDestroyIOProcID(tap->aggDevID, tap->ioProcID);
+            tap->ioProcID = NULL;
+        }
+        AudioHardwareDestroyAggregateDevice(tap->aggDevID);
+        tap->aggDevID = kAudioObjectUnknown;
+    }
+    if (tap->tapID != kAudioObjectUnknown) {
+        AudioHardwareDestroyProcessTap(tap->tapID);
+        tap->tapID = kAudioObjectUnknown;
+    }
+    free(tap);
+}
+
+static BOOL hud_macos_tap_audio_start(
+    hud_audio_pcm_cb cb,
+    void *ctx,
+    NSString **outError
+) API_AVAILABLE(macos(14.2)) {
+    // 1. Exclude our own process from the global audio tap so Computer HUD never captures itself.
+    NSMutableArray<NSNumber *> *excludedProcesses = [NSMutableArray array];
+    pid_t selfPid = getpid();
+    AudioObjectID selfProcessObj = kAudioObjectUnknown;
+    AudioObjectPropertyAddress pidAddr = {
+        kAudioHardwarePropertyTranslatePIDToProcessObject,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 outSize = sizeof(AudioObjectID);
+    OSStatus pidErr = AudioObjectGetPropertyData(
+        kAudioObjectSystemObject,
+        &pidAddr,
+        sizeof(pid_t),
+        &selfPid,
+        &outSize,
+        &selfProcessObj
+    );
+    if (pidErr == noErr && selfProcessObj != kAudioObjectUnknown) {
+        [excludedProcesses addObject:@(selfProcessObj)];
+    }
+
+    // 2. Create a private, unmuted stereo global process tap (macOS 14.2+).
+    CATapDescription *tapDesc = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excludedProcesses];
+    if (!tapDesc) {
+        if (outError) *outError = @"Failed to create CATapDescription";
+        return NO;
+    }
+    NSUUID *tapUUID = [NSUUID UUID];
+    tapDesc.name = @"Computer HUD System Audio";
+    tapDesc.UUID = tapUUID;
+    tapDesc.privateTap = YES;
+    tapDesc.muteBehavior = CATapUnmuted;
+
+    AudioObjectID tapID = kAudioObjectUnknown;
+    OSStatus tapStatus = AudioHardwareCreateProcessTap(tapDesc, &tapID);
+    if (tapStatus != noErr || tapID == kAudioObjectUnknown) {
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"AudioHardwareCreateProcessTap failed (OSStatus %d)", (int)tapStatus];
+        }
+        return NO;
+    }
+
+    // 3. Query tap UID and native audio stream format.
+    NSString *tapUID = tapUUID.UUIDString;
+    CFStringRef cfTapUID = NULL;
+    UInt32 uidSize = sizeof(CFStringRef);
+    AudioObjectPropertyAddress uidAddr = {
+        kAudioTapPropertyUID,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(tapID, &uidAddr, 0, NULL, &uidSize, &cfTapUID) == noErr && cfTapUID != NULL) {
+        tapUID = (__bridge_transfer NSString *)cfTapUID;
+    }
+
+    AudioStreamBasicDescription tapAsbd;
+    memset(&tapAsbd, 0, sizeof(tapAsbd));
+    UInt32 fmtSize = sizeof(AudioStreamBasicDescription);
+    AudioObjectPropertyAddress fmtAddr = {
+        kAudioTapPropertyFormat,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectGetPropertyData(tapID, &fmtAddr, 0, NULL, &fmtSize, &tapAsbd);
+
+    // 4. Create a private tap-only aggregate device with a fresh UID per session so async teardown
+    //    from a prior session never collides and Bluetooth headsets never drop out of A2DP mode.
+    NSString *aggUID = [NSString stringWithFormat:@"com.computerhud.tap.%@", [NSUUID UUID].UUIDString];
+    NSDictionary *aggDesc = @{
+        @kAudioAggregateDeviceNameKey: @"Computer HUD System Audio Tap",
+        @kAudioAggregateDeviceUIDKey: aggUID,
+        @kAudioAggregateDeviceIsPrivateKey: @YES,
+        @kAudioAggregateDeviceIsStackedKey: @NO,
+        @kAudioAggregateDeviceSubDeviceListKey: @[],
+        @kAudioAggregateDeviceTapListKey: @[
+            @{
+                @kAudioSubTapUIDKey: tapUID,
+                @kAudioSubTapDriftCompensationKey: @YES,
+            }
+        ],
+    };
+
+    AudioObjectID aggDevID = kAudioObjectUnknown;
+    OSStatus aggStatus = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggDesc, &aggDevID);
+    if (aggStatus != noErr || aggDevID == kAudioObjectUnknown) {
+        AudioHardwareDestroyProcessTap(tapID);
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"AudioHardwareCreateAggregateDevice failed (OSStatus %d)", (int)aggStatus];
+        }
+        return NO;
+    }
+
+    // Fallback: query stream format from the aggregate device input scope if tap format was unset.
+    if (tapAsbd.mSampleRate <= 0.0 || tapAsbd.mBitsPerChannel == 0) {
+        AudioStreamBasicDescription devAsbd;
+        memset(&devAsbd, 0, sizeof(devAsbd));
+        UInt32 devFmtSize = sizeof(AudioStreamBasicDescription);
+        AudioObjectPropertyAddress devFmtAddr = {
+            kAudioDevicePropertyStreamFormat,
+            kAudioObjectPropertyScopeInput,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(aggDevID, &devFmtAddr, 0, NULL, &devFmtSize, &devAsbd) == noErr
+            && devAsbd.mSampleRate > 0.0) {
+            tapAsbd = devAsbd;
+        }
+    }
+
+    HUDCoreAudioTapState *tapState = (HUDCoreAudioTapState *)calloc(1, sizeof(HUDCoreAudioTapState));
+    if (!tapState) {
+        AudioHardwareDestroyAggregateDevice(aggDevID);
+        AudioHardwareDestroyProcessTap(tapID);
+        if (outError) *outError = @"Out of memory allocating CoreAudio tap state";
+        return NO;
+    }
+    tapState->tapID = tapID;
+    tapState->aggDevID = aggDevID;
+    tapState->ioProcID = NULL;
+    uint32_t sampleRate = (tapAsbd.mSampleRate > 0.0) ? (uint32_t)llround(tapAsbd.mSampleRate) : 48000;
+    atomic_store(&tapState->sampleRate, sampleRate);
+    tapState->channels = (uint16_t)(tapAsbd.mChannelsPerFrame > 0 ? tapAsbd.mChannelsPerFrame : 2);
+    if (tapAsbd.mBitsPerChannel > 0) {
+        tapState->isFloat = (tapAsbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+        tapState->isSignedInt = (tapAsbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0;
+        tapState->bitsPerChannel = tapAsbd.mBitsPerChannel;
+    } else {
+        tapState->isFloat = true;
+        tapState->isSignedInt = false;
+        tapState->bitsPerChannel = 32;
+    }
+    tapState->callback = cb;
+    tapState->userCtx = ctx;
+
+    OSStatus ioProcStatus = AudioDeviceCreateIOProcID(aggDevID, hud_tap_io_proc, tapState, &tapState->ioProcID);
+    if (ioProcStatus != noErr || tapState->ioProcID == NULL) {
+        hud_macos_tap_destroy(tapState, nil, nil);
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"AudioDeviceCreateIOProcID failed (OSStatus %d)", (int)ioProcStatus];
+        }
+        return NO;
+    }
+
+    // 5. Listen for device death or sample rate shifts (e.g. AirPods A2DP <-> HFP) so Rust's
+    //    StreamRecoveryPolicy can rebuild the tap cleanly at the new rate.
+    AudioObjectID monitoredDevID = aggDevID;
+    AudioObjectPropertyListenerBlock aliveBlock = ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+        (void)inNumberAddresses;
+        (void)inAddresses;
+        UInt32 isAlive = 1;
+        UInt32 sz = sizeof(isAlive);
+        AudioObjectPropertyAddress addr = {
+            kAudioDevicePropertyDeviceIsAlive,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(monitoredDevID, &addr, 0, NULL, &sz, &isAlive) != noErr || isAlive == 0) {
+            [g_sys_audio_lock lock];
+            if (g_sys_audio_tap != NULL && g_sys_audio_tap->aggDevID == monitoredDevID) {
+                g_sys_audio_last_error = @"CoreAudio process tap device disconnected";
+                atomic_store(&g_sys_audio_running, false);
+            }
+            [g_sys_audio_lock unlock];
+        }
+    };
+    AudioObjectPropertyListenerBlock rateBlock = ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+        (void)inNumberAddresses;
+        (void)inAddresses;
+        Float64 newRate = 0.0;
+        UInt32 sz = sizeof(newRate);
+        AudioObjectPropertyAddress addr = {
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(monitoredDevID, &addr, 0, NULL, &sz, &newRate) == noErr && newRate > 0.0) {
+            uint32_t rounded = (uint32_t)llround(newRate);
+            [g_sys_audio_lock lock];
+            if (g_sys_audio_tap != NULL && g_sys_audio_tap->aggDevID == monitoredDevID) {
+                uint32_t prevRate = atomic_load(&g_sys_audio_tap->sampleRate);
+                if (rounded != prevRate) {
+                    g_sys_audio_last_error = [NSString stringWithFormat:@"Audio sample rate changed (%u -> %u Hz); reconnecting tap", prevRate, rounded];
+                    atomic_store(&g_sys_audio_running, false);
+                }
+            }
+            [g_sys_audio_lock unlock];
+        }
+    };
+
+    AudioObjectPropertyAddress aliveAddr = {
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectPropertyAddress rateAddr = {
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectAddPropertyListenerBlock(aggDevID, &aliveAddr, g_sys_audio_queue, aliveBlock);
+    AudioObjectAddPropertyListenerBlock(aggDevID, &rateAddr, g_sys_audio_queue, rateBlock);
+
+    // Start the IOProc BEFORE publishing tapState globally so a concurrent stop
+    // cannot free tapState or destroy aggDevID while AudioDeviceStart is running.
+    // Early IOProc callbacks safely no-op until g_sys_audio_running is published true.
+    OSStatus startStatus = AudioDeviceStart(aggDevID, tapState->ioProcID);
+    if (startStatus != noErr) {
+        hud_macos_tap_destroy(tapState, aliveBlock, rateBlock);
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"AudioDeviceStart failed on process tap (OSStatus %d)", (int)startStatus];
+        }
+        return NO;
+    }
+
+    [g_sys_audio_lock lock];
+    if (g_sys_audio_tap != NULL || g_sys_audio_stream != nil) {
+        [g_sys_audio_lock unlock];
+        hud_macos_tap_destroy(tapState, aliveBlock, rateBlock);
+        return YES;
+    }
+    g_sys_audio_last_error = nil;
+    g_sys_audio_tap = tapState;
+    g_sys_audio_tap_alive_listener = aliveBlock;
+    g_sys_audio_tap_rate_listener = rateBlock;
+    atomic_store(&g_sys_audio_using_tap, true);
+    atomic_store_explicit(&g_sys_audio_running, true, memory_order_release);
+    [g_sys_audio_lock unlock];
+
+    return YES;
+}
+#endif
+
+char *hud_macos_system_audio_last_error(void) {
+    if (@available(macOS 13.0, *)) {
+        hud_sys_audio_init_sync();
+        @autoreleasepool {
+            [g_sys_audio_lock lock];
+            NSString *err = g_sys_audio_last_error;
+            [g_sys_audio_lock unlock];
+            if (err != nil && err.length > 0) {
+                return strdup([err UTF8String]);
+            }
+        }
+    }
+    return NULL;
+}
+
+char *hud_macos_system_audio_start(hud_audio_pcm_cb cb, void *ctx) {
+    if (cb == NULL) {
+        return strdup("missing audio callback");
+    }
+
+    if (@available(macOS 13.0, *)) {
+        hud_sys_audio_init_sync();
+        @autoreleasepool {
+            [g_sys_audio_lock lock];
+            BOOL alreadyRunning = (g_sys_audio_stream != nil || g_sys_audio_tap != NULL);
+            [g_sys_audio_lock unlock];
+            if (alreadyRunning) {
+                return NULL; // Already running
+            }
+
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+            // Prefer CoreAudio Process Tap on macOS 14.2+ (no ScreenCaptureKit purple pill,
+            // no dummy video frames, no monthly Screen Recording re-prompts).
+            if (@available(macOS 14.2, *)) {
+                NSString *tapErr = nil;
+                if (hud_macos_tap_audio_start(cb, ctx, &tapErr)) {
+                    return NULL;
+                }
+                // Log/remember failure only if ScreenCaptureKit fallback also fails.
+                (void)tapErr;
+            }
+#endif
+
+            __block SCDisplay *primaryDisplay = nil;
+            __block NSString *errStr = nil;
+            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+
+            [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                if (error != nil || content == nil || content.displays.count == 0) {
+                    errStr = error.localizedDescription ?: @"No displays available for ScreenCaptureKit audio";
+                } else {
+                    primaryDisplay = content.displays.firstObject;
+                }
+                dispatch_semaphore_signal(contentSem);
+            }];
+
+            if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) != 0) {
+                return strdup("Timed out querying ScreenCaptureKit displays");
+            }
+            if (errStr != nil || primaryDisplay == nil) {
+                return strdup([errStr ?: @"ScreenCaptureKit audio unavailable" UTF8String]);
+            }
+
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:primaryDisplay excludingWindows:@[]];
+            SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+            config.capturesAudio = YES;
+            config.excludesCurrentProcessAudio = YES;
+            // Use ScreenCaptureKit's native 48kHz stereo format (Rust resamples cleanly to 16kHz mono).
+            config.sampleRate = 48000;
+            config.channelCount = 2;
+            // Small valid video footprint (some macOS builds stall audio if screen output isn't attached).
+            config.width = 64;
+            config.height = 64;
+            config.minimumFrameInterval = CMTimeMake(5, 1);
+            config.queueDepth = 2;
+
+            HUDSystemAudioDelegate *delegate = [[HUDSystemAudioDelegate alloc] init];
+            delegate.callback = cb;
+            delegate.userCtx = ctx;
+
+            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate];
+            if (!stream) {
+                return strdup("Failed to initialize ScreenCaptureKit audio stream");
+            }
+
+            NSError *screenErr = nil;
+            [stream addStreamOutput:delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:g_sys_audio_queue error:&screenErr];
+
+            NSError *addErr = nil;
+            BOOL added = [stream addStreamOutput:delegate type:SCStreamOutputTypeAudio sampleHandlerQueue:g_sys_audio_queue error:&addErr];
+            if (!added || addErr != nil) {
+                return strdup([(addErr.localizedDescription ?: @"Failed to attach system audio output") UTF8String]);
+            }
+
+            // Set running before startCapture so initial audio callbacks aren't dropped while start completes.
+            [g_sys_audio_lock lock];
+            if (g_sys_audio_stream != nil || g_sys_audio_tap != NULL) {
+                [g_sys_audio_lock unlock];
+                return NULL;
+            }
+            g_sys_audio_last_error = nil;
+            g_sys_audio_delegate = delegate;
+            g_sys_audio_stream = stream;
+            atomic_store(&g_sys_audio_using_tap, false);
+            atomic_store(&g_sys_audio_running, true);
+            [g_sys_audio_lock unlock];
+
+            __block NSString *startErrStr = nil;
+            dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+            [stream startCaptureWithCompletionHandler:^(NSError * _Nullable error) {
+                if (error != nil) {
+                    startErrStr = error.localizedDescription ?: @"Failed to start system audio capture";
+                }
+                dispatch_semaphore_signal(startSem);
+            }];
+
+            if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) != 0) {
+                [g_sys_audio_lock lock];
+                delegate.callback = NULL;
+                delegate.userCtx = NULL;
+                if (g_sys_audio_stream == stream) {
+                    g_sys_audio_stream = nil;
+                    g_sys_audio_delegate = nil;
+                    atomic_store(&g_sys_audio_running, false);
+                }
+                [g_sys_audio_lock unlock];
+                [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable ignored) {
+                    (void)ignored;
+                }];
+                return strdup("Timed out starting ScreenCaptureKit system audio");
+            }
+            if (startErrStr != nil) {
+                [g_sys_audio_lock lock];
+                delegate.callback = NULL;
+                delegate.userCtx = NULL;
+                if (g_sys_audio_stream == stream) {
+                    g_sys_audio_stream = nil;
+                    g_sys_audio_delegate = nil;
+                    atomic_store(&g_sys_audio_running, false);
+                }
+                [g_sys_audio_lock unlock];
+                return strdup([startErrStr UTF8String]);
+            }
+
+            // Guard against didStopWithError racing during startCapture completion.
+            [g_sys_audio_lock lock];
+            BOOL stillActive = (g_sys_audio_stream == stream && delegate.callback != NULL);
+            [g_sys_audio_lock unlock];
+            if (!stillActive) {
+                return strdup("ScreenCaptureKit system audio stream stopped immediately after start");
+            }
+            return NULL;
+        }
+    }
+
+    return strdup("macOS 13.0+ required for system audio capture");
+}
+
+void hud_macos_system_audio_stop(void) {
+    atomic_store(&g_sys_audio_running, false);
+    atomic_store(&g_sys_audio_using_tap, false);
+    if (@available(macOS 13.0, *)) {
+        hud_sys_audio_init_sync();
+        @autoreleasepool {
+            [g_sys_audio_lock lock];
+            SCStream *stream = (SCStream *)g_sys_audio_stream;
+            HUDSystemAudioDelegate *delegate = (HUDSystemAudioDelegate *)g_sys_audio_delegate;
+            HUDCoreAudioTapState *tap = g_sys_audio_tap;
+            AudioObjectPropertyListenerBlock aliveBlock = g_sys_audio_tap_alive_listener;
+            AudioObjectPropertyListenerBlock rateBlock = g_sys_audio_tap_rate_listener;
+            g_sys_audio_stream = nil;
+            g_sys_audio_delegate = nil;
+            g_sys_audio_tap = NULL;
+            g_sys_audio_tap_alive_listener = nil;
+            g_sys_audio_tap_rate_listener = nil;
+            if (delegate != nil) {
+                delegate.callback = NULL;
+                delegate.userCtx = NULL;
+            }
+            [g_sys_audio_lock unlock];
+
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
+            if (@available(macOS 14.2, *)) {
+                hud_macos_tap_destroy(tap, aliveBlock, rateBlock);
+            }
+#else
+            (void)tap;
+            (void)aliveBlock;
+            (void)rateBlock;
+#endif
+
+            if (stream != nil) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable error) {
+                    (void)error;
+                    dispatch_semaphore_signal(sem);
+                }];
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+            }
+        }
+    }
+}
+
+// Fast (<2ms) Accessibility lookup of the UI element under a screen click point `(ax_x, ax_y)`.
+// Never inspects our own HUD PID, macOS system overlays, or password/text-entry field values.
+char *hud_ax_element_at_position(double ax_x, double ax_y, int32_t self_pid) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            return NULL;
+        }
+        AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+        if (!sysWide) {
+            return NULL;
+        }
+        AXUIElementSetMessagingTimeout(sysWide, 0.05f);
+        AXUIElementRef hit = NULL;
+        AXError err = AXUIElementCopyElementAtPosition(sysWide, (float)ax_x, (float)ax_y, &hit);
+        CFRelease(sysWide);
+        if (err != kAXErrorSuccess || !hit) {
+            if (hit) CFRelease(hit);
+            return NULL;
+        }
+
+        pid_t elemPid = 0;
+        if (AXUIElementGetPid(hit, &elemPid) != kAXErrorSuccess || elemPid <= 0 || (int32_t)elemPid == self_pid) {
+            CFRelease(hit);
+            return NULL;
+        }
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:elemPid];
+        if (app && hud_is_system_overlay_owner(app.localizedName ?: @"")) {
+            CFRelease(hit);
+            return NULL;
+        }
+
+        NSString *bestRole = nil;
+        NSString *bestLabel = nil;
+        AXUIElementRef cur = hit;
+        CFRetain(cur);
+        for (int depth = 0; depth < 4 && cur != NULL; depth++) {
+            AXUIElementSetMessagingTimeout(cur, 0.04f);
+            NSString *role = trimConciseAX(copyAXStringAttr(cur, kAXRoleAttribute));
+            if ([role isEqualToString:@"AXSecureTextField"]) {
+                CFRelease(cur);
+                CFRelease(hit);
+                return NULL;
+            }
+            NSString *title = trimConciseAX(copyAXStringAttr(cur, kAXTitleAttribute));
+            NSString *desc = trimConciseAX(copyAXStringAttr(cur, kAXDescriptionAttribute));
+            NSString *val = nil;
+            if ([role isEqualToString:@"AXStaticText"]) {
+                val = trimConciseAX(copyAXStringAttr(cur, kAXValueAttribute));
+            }
+            NSString *cand = title ?: (desc ?: val);
+            if (!bestLabel && cand.length > 0 && cand.length <= 80) {
+                bestLabel = cand;
+            }
+            bool isInteractive =
+                [role isEqualToString:@"AXButton"] ||
+                [role isEqualToString:@"AXTab"] ||
+                [role isEqualToString:@"AXRadioButton"] ||
+                [role isEqualToString:@"AXMenuItem"] ||
+                [role isEqualToString:@"AXLink"] ||
+                [role isEqualToString:@"AXRow"] ||
+                [role isEqualToString:@"AXOutlineRow"] ||
+                [role isEqualToString:@"AXCell"];
+            if (isInteractive) {
+                bestRole = role;
+                if (cand.length > 0 && cand.length <= 80) {
+                    bestLabel = cand;
+                }
+                if (bestLabel.length > 0) {
+                    CFRelease(cur);
+                    cur = NULL;
+                    break;
+                }
+            } else if (!bestRole && role.length > 0) {
+                bestRole = role;
+            }
+
+            CFTypeRef parentVal = NULL;
+            if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentVal) == kAXErrorSuccess && parentVal != NULL) {
+                if (CFGetTypeID(parentVal) == AXUIElementGetTypeID()) {
+                    AXUIElementRef next = (AXUIElementRef)parentVal;
+                    CFRelease(cur);
+                    cur = next;
+                } else {
+                    CFRelease(parentVal);
+                    CFRelease(cur);
+                    cur = NULL;
+                }
+            } else {
+                CFRelease(cur);
+                cur = NULL;
+            }
+        }
+        if (cur != NULL) {
+            CFRelease(cur);
+            cur = NULL;
+        }
+        CFRelease(hit);
+
+        NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"pid": @((int32_t)elemPid)
+        }];
+        if (bestRole.length > 0) payload[@"role"] = bestRole;
+        if (bestLabel.length > 0) payload[@"label"] = bestLabel;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (!jsonData) return NULL;
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
+    }
+}
+
+typedef void (*HudInteractionCb)(uint32_t kind, double x, double y);
+
+static _Atomic bool g_interaction_monitor_started = false;
+static id g_workspace_activate_observer = nil;
+static id g_mouse_click_monitor = nil;
+static id g_shortcut_key_monitor = nil;
+
+// Starts lightweight, privacy-safe global interaction wakeups on the main queue:
+// - kind 1: NSWorkspace app activation (⌘Tab, Dock, clicking another app)
+// - kind 2: Global left mouse click (passes top-left AX coordinates for clicked-element lookup)
+// - kind 3: Navigation/shortcut key wakeup (ONLY if Input Monitoring is already granted; never prompts
+//           and never reads typed character strings).
+void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) {
+    if (cb == NULL) {
+        return;
+    }
+    if (atomic_exchange(&g_interaction_monitor_started, true)) {
+        return;
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            g_workspace_activate_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+                addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *note) {
+                            NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+                            if (app) {
+                                int32_t pid = (int32_t)app.processIdentifier;
+                                if (pid <= 0 || pid == self_pid || hud_is_system_overlay_owner(app.localizedName ?: @"")) {
+                                    return;
+                                }
+                            }
+                            cb(1, 0.0, 0.0);
+                        }];
+
+            g_mouse_click_monitor = [NSEvent
+                addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
+                                              handler:^(NSEvent * _Nonnull event) {
+                                                  (void)event;
+                                                  NSPoint loc = [NSEvent mouseLocation];
+                                                  double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+                                                  double axX = (double)loc.x;
+                                                  double axY = primaryH - (double)loc.y;
+                                                  cb(2, axX, axY);
+                                              }];
+
+            // Prompt-free shortcut wakeup: only attach if Input Monitoring is already granted.
+            // Never reads `event.characters` — only checks modifier/navigation keycodes.
+            if (CGPreflightListenEventAccess()) {
+                g_shortcut_key_monitor = [NSEvent
+                    addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                  handler:^(NSEvent * _Nonnull event) {
+                                                      NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+                                                      unsigned short kc = event.keyCode;
+                                                      bool hasNavMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
+                                                      bool isNavKey = (kc == 48 || kc == 36 || kc == 76 || kc == 53); // Tab, Return, Enter, Esc
+                                                      if (hasNavMod || isNavKey) {
+                                                          cb(3, 0.0, 0.0);
+                                                      }
+                                                  }];
+            }
+        }
+    });
+}
+
+// ============================================================================
+// Native macOS CoreML (Apple Neural Engine) Speaker Embedding Runtime
+// Runs any cached 16 kHz waveform -> speaker embedding `.mlmodelc` / `.mlpackage`
+// directly on Apple Neural Engine / Metal / CPU via CoreML.framework with zero
+// third-party ML runtime dependencies.
+// ============================================================================
+static NSLock *g_coreml_spk_lock = nil;
+static NSLock *g_coreml_spk_infer_lock = nil;
+static MLModel *g_coreml_spk_model = nil;
+static NSString *g_coreml_spk_input_name = nil;
+static NSString *g_coreml_spk_output_name = nil;
+static NSInteger g_coreml_spk_input_rank = 2; // 3 -> [1, T, B], 2 -> [1, N], 1 -> [N]
+static NSInteger g_coreml_spk_fixed_len = 0;  // For rank 3: fixed T frames (e.g. 300/500); for rank 1/2: fixed PCM samples
+static NSInteger g_coreml_spk_min_len = 0;    // Ranged input lower bound (0 = unconstrained)
+static NSInteger g_coreml_spk_max_len = 0;    // Ranged input upper bound (0 = unconstrained)
+static NSInteger g_coreml_spk_feature_bins = 0; // For rank 3: feature bins (e.g. 80)
+static MLMultiArrayDataType g_coreml_spk_input_dtype = MLMultiArrayDataTypeFloat32;
+static NSInteger g_coreml_spk_output_dim = 0;
+static MLMultiArrayDataType g_coreml_spk_output_dtype = MLMultiArrayDataTypeFloat16;
+static _Atomic bool g_coreml_spk_loaded = false;
+
+// Reusable zero-allocation inference buffers (guarded by g_coreml_spk_infer_lock).
+static MLMultiArray *g_coreml_spk_cached_in = nil;
+static MLDictionaryFeatureProvider *g_coreml_spk_cached_provider = nil;
+static size_t g_coreml_spk_cached_frames = 0;
+static size_t g_coreml_spk_cached_bins = 0;
+static MLMultiArray *g_coreml_spk_cached_out = nil;
+static MLPredictionOptions *g_coreml_spk_cached_opts = nil;
+static float *g_coreml_spk_scratch_fbank = NULL;
+static size_t g_coreml_spk_scratch_cap = 0;
+static float *g_coreml_spk_scratch_clean = NULL;
+static double *g_coreml_spk_scratch_prefix = NULL;
+static size_t g_coreml_spk_scratch_pcm_cap = 0;
+static float *g_coreml_spk_scratch_rms = NULL;
+static size_t *g_coreml_spk_scratch_starts = NULL;
+static size_t g_coreml_spk_scratch_frames_cap = 0;
+
+static void hud_vdsp_fbank_init_tables(void);
+
+static void hud_coreml_spk_init_lock(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_coreml_spk_lock = [[NSLock alloc] init];
+        g_coreml_spk_infer_lock = [[NSLock alloc] init];
+    });
+}
+
+static void hud_coreml_spk_clear_cache_locked(void) {
+    g_coreml_spk_cached_in = nil;
+    g_coreml_spk_cached_provider = nil;
+    g_coreml_spk_cached_frames = 0;
+    g_coreml_spk_cached_bins = 0;
+    g_coreml_spk_cached_out = nil;
+    g_coreml_spk_cached_opts = nil;
+}
+
+bool hud_macos_coreml_speaker_is_loaded(void) {
+    return atomic_load(&g_coreml_spk_loaded);
+}
+
+void hud_macos_coreml_speaker_input_spec(int32_t *out_rank, int32_t *out_frames, int32_t *out_bins) {
+    hud_coreml_spk_init_lock();
+    [g_coreml_spk_lock lock];
+    if (out_rank) *out_rank = (int32_t)g_coreml_spk_input_rank;
+    if (out_frames) *out_frames = (int32_t)g_coreml_spk_fixed_len;
+    if (out_bins) *out_bins = (int32_t)g_coreml_spk_feature_bins;
+    [g_coreml_spk_lock unlock];
+}
+
+static BOOL hud_coreml_mil_has_ane_stall_op(NSURL *compiledUrl) {
+    // Unoptimized CAM++ .mlmodelc bundles contain 52 `avg_pool(kernel=100, ceil_mode=true)` ops
+    // that trigger a multi-minute ANECompilerService AOT stall. Detect them and route those legacy
+    // bundles to CPU+GPU while running ANE-clean bundles on Apple Neural Engine (`MLComputeUnitsAll`).
+    NSURL *milUrl = [compiledUrl URLByAppendingPathComponent:@"model.mil"];
+    NSData *data = [NSData dataWithContentsOfURL:milUrl options:NSDataReadingMappedIfSafe error:nil];
+    if (!data || data.length == 0) {
+        return NO;
+    }
+    const char *needle = "avg_pool(";
+    return memmem(data.bytes, data.length, needle, strlen(needle)) != NULL;
+}
+
+char *hud_macos_coreml_speaker_load(const char *model_path) {
+    if (model_path == NULL || model_path[0] == '\0') {
+        return strdup("empty CoreML speaker model path");
+    }
+    if (@available(macOS 12.0, *)) {
+        hud_coreml_spk_init_lock();
+        @autoreleasepool {
+            NSString *path = [NSString stringWithUTF8String:model_path];
+            if (path.length == 0) {
+                return strdup("invalid UTF-8 CoreML speaker model path");
+            }
+            NSURL *url = [NSURL fileURLWithPath:path];
+            BOOL isDir = NO;
+            if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir]) {
+                return strdup("CoreML speaker model path does not exist");
+            }
+
+            NSURL *compiledUrl = url;
+            BOOL compiledTemp = NO;
+            NSError *err = nil;
+            NSString *ext = path.pathExtension.lowercaseString;
+            if (![ext isEqualToString:@"mlmodelc"]) {
+                err = nil;
+                compiledUrl = [MLModel compileModelAtURL:url error:&err];
+                if (compiledUrl == nil) {
+                    NSString *msg = err.localizedDescription ?: @"failed to compile CoreML speaker model";
+                    return strdup([msg UTF8String]);
+                }
+                compiledTemp = YES;
+            }
+
+            MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
+            if (hud_coreml_mil_has_ane_stall_op(compiledUrl)) {
+                cfg.computeUnits = MLComputeUnitsCPUAndGPU;
+            } else {
+                // ANE-optimized graph: runs in ~0.6ms on Apple Neural Engine (M-series) with ~60ms cached load.
+                cfg.computeUnits = MLComputeUnitsAll;
+            }
+            err = nil;
+            MLModel *model = [MLModel modelWithContentsOfURL:compiledUrl configuration:cfg error:&err];
+            if (model == nil && cfg.computeUnits == MLComputeUnitsAll) {
+                // Graceful fallback to CPU+GPU if ANE compilation fails on an unusual host.
+                cfg.computeUnits = MLComputeUnitsCPUAndGPU;
+                err = nil;
+                model = [MLModel modelWithContentsOfURL:compiledUrl configuration:cfg error:&err];
+            }
+            if (compiledTemp && compiledUrl != nil) {
+                [[NSFileManager defaultManager] removeItemAtURL:compiledUrl error:nil];
+            }
+            if (model == nil) {
+                NSString *msg = err.localizedDescription ?: @"failed to load CoreML speaker model";
+                return strdup([msg UTF8String]);
+            }
+
+            // Discover first MLMultiArray input and output features.
+            NSString *inputName = nil;
+            NSInteger inputRank = 2;
+            NSInteger fixedLen = 0;
+            NSInteger minLen = 0;
+            NSInteger maxLen = 0;
+            NSInteger featureBins = 0;
+            MLMultiArrayDataType inputDtype = MLMultiArrayDataTypeFloat32;
+            NSDictionary<NSString *, MLFeatureDescription *> *inputs = model.modelDescription.inputDescriptionsByName;
+            for (NSString *key in inputs) {
+                MLFeatureDescription *desc = inputs[key];
+                if (desc.type == MLFeatureTypeMultiArray) {
+                    inputName = key;
+                    MLMultiArrayConstraint *constraint = desc.multiArrayConstraint;
+                    if (constraint != nil) {
+                        inputDtype = constraint.dataType;
+                    }
+                    if (constraint != nil && constraint.shape.count > 0) {
+                        inputRank = (NSInteger)constraint.shape.count;
+                        BOOL hasRange = (constraint.shapeConstraint != nil &&
+                            constraint.shapeConstraint.type == MLMultiArrayShapeConstraintTypeRange);
+                        if (inputRank == 3) {
+                            // Shape [1, T, B] (e.g. CAM++ [1, 300, 80] or [1, 500, 80])
+                            NSInteger dimT = constraint.shape[1].integerValue;
+                            NSInteger dimB = constraint.shape[2].integerValue;
+                            featureBins = dimB > 0 ? dimB : 80;
+                            if (!hasRange && dimT > 0) {
+                                fixedLen = dimT;
+                            } else if (hasRange && constraint.shapeConstraint.sizeRangeForDimension.count >= 2) {
+                                NSRange r = constraint.shapeConstraint.sizeRangeForDimension[1].rangeValue;
+                                if (r.location > 0) minLen = (NSInteger)r.location;
+                                if (r.length > 0 && r.length < (NSUInteger)NSIntegerMax) {
+                                    maxLen = (NSInteger)(r.location + r.length - 1);
+                                }
+                            }
+                        } else {
+                            NSInteger lastDim = constraint.shape.lastObject.integerValue;
+                            if (!hasRange && lastDim > 0) {
+                                fixedLen = lastDim;
+                            } else if (hasRange && constraint.shapeConstraint.sizeRangeForDimension.count > 0) {
+                                NSRange r = constraint.shapeConstraint.sizeRangeForDimension.lastObject.rangeValue;
+                                if (r.location > 0) minLen = (NSInteger)r.location;
+                                if (r.length > 0 && r.length < (NSUInteger)NSIntegerMax) {
+                                    maxLen = (NSInteger)(r.location + r.length - 1);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+
+            NSString *outputName = nil;
+            NSInteger outputDim = 0;
+            MLMultiArrayDataType outputDtype = MLMultiArrayDataTypeFloat16;
+            NSDictionary<NSString *, MLFeatureDescription *> *outputs = model.modelDescription.outputDescriptionsByName;
+            for (NSString *key in outputs) {
+                MLFeatureDescription *desc = outputs[key];
+                if (desc.type == MLFeatureTypeMultiArray) {
+                    outputName = key;
+                    MLMultiArrayConstraint *oc = desc.multiArrayConstraint;
+                    if (oc != nil) {
+                        outputDtype = oc.dataType;
+                        if (oc.shape.count > 0) {
+                            outputDim = oc.shape.lastObject.integerValue;
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if (inputName == nil || outputName == nil) {
+                return strdup("CoreML speaker model missing MLMultiArray input/output");
+            }
+
+            [g_coreml_spk_infer_lock lock];
+            hud_coreml_spk_clear_cache_locked();
+            [g_coreml_spk_lock lock];
+            g_coreml_spk_model = model;
+            g_coreml_spk_input_name = inputName;
+            g_coreml_spk_output_name = outputName;
+            g_coreml_spk_input_rank = inputRank;
+            g_coreml_spk_fixed_len = fixedLen;
+            g_coreml_spk_min_len = minLen;
+            g_coreml_spk_max_len = maxLen;
+            g_coreml_spk_feature_bins = featureBins;
+            g_coreml_spk_input_dtype = inputDtype;
+            g_coreml_spk_output_dim = outputDim;
+            g_coreml_spk_output_dtype = outputDtype;
+            atomic_store(&g_coreml_spk_loaded, true);
+            [g_coreml_spk_lock unlock];
+
+            // Pre-allocate reusable input/output MLMultiArrays & vDSP tables at load time so
+            // even the very first `embed()` call performs zero CoreML/DSP allocations.
+            hud_vdsp_fbank_init_tables();
+            if (inputRank == 3 && fixedLen > 0 && featureBins > 0) {
+                MLMultiArrayDataType allocType =
+                    (inputDtype == MLMultiArrayDataTypeFloat16)
+                        ? MLMultiArrayDataTypeFloat16
+                        : MLMultiArrayDataTypeFloat32;
+                err = nil;
+                MLMultiArray *inArr = [[MLMultiArray alloc]
+                    initWithShape:@[ @1, @(fixedLen), @(featureBins) ]
+                         dataType:allocType
+                            error:&err];
+                if (inArr != nil) {
+                    MLFeatureValue *iv = [MLFeatureValue featureValueWithMultiArray:inArr];
+                    err = nil;
+                    MLDictionaryFeatureProvider *prov = [[MLDictionaryFeatureProvider alloc]
+                        initWithDictionary:@{ inputName: iv }
+                                     error:&err];
+                    if (prov != nil) {
+                        g_coreml_spk_cached_in = inArr;
+                        g_coreml_spk_cached_provider = prov;
+                        g_coreml_spk_cached_frames = (size_t)fixedLen;
+                        g_coreml_spk_cached_bins = (size_t)featureBins;
+                    }
+                }
+            }
+            if (outputDim > 0) {
+                MLMultiArrayDataType outAlloc =
+                    (outputDtype == MLMultiArrayDataTypeFloat16 || outputDtype == MLMultiArrayDataTypeFloat32)
+                        ? outputDtype
+                        : MLMultiArrayDataTypeFloat32;
+                err = nil;
+                MLMultiArray *outArr = [[MLMultiArray alloc]
+                    initWithShape:@[ @1, @(outputDim) ]
+                         dataType:outAlloc
+                            error:&err];
+                if (outArr != nil) {
+                    MLPredictionOptions *opts = [[MLPredictionOptions alloc] init];
+                    opts.outputBackings = @{ outputName: outArr };
+                    g_coreml_spk_cached_out = outArr;
+                    g_coreml_spk_cached_opts = opts;
+                }
+            }
+            [g_coreml_spk_infer_lock unlock];
+            return NULL;
+        }
+    }
+    return strdup("macOS 12.0+ required for CoreML speaker embeddings");
+}
+
+static BOOL hud_coreml_array_is_packed_1d_or_2d(MLMultiArray *arr) {
+    NSArray<NSNumber *> *strides = arr.strides;
+    if (strides.count == 0) return NO;
+    if (strides.lastObject.integerValue != 1) return NO;
+    if (strides.count == 2 && arr.shape[0].integerValue == 1) return YES;
+    return strides.count == 1;
+}
+
+static BOOL hud_coreml_array_is_packed_3d(MLMultiArray *arr, size_t bins) {
+    NSArray<NSNumber *> *strides = arr.strides;
+    if (strides.count != 3) return NO;
+    return strides[2].integerValue == 1 && (size_t)strides[1].integerValue == bins;
+}
+
+static int32_t hud_coreml_copy_output_array(MLMultiArray *outArr, float *out_emb, size_t max_out_len) {
+    if (outArr == nil || outArr.count <= 0) {
+        return -7;
+    }
+    size_t count = (size_t)outArr.count;
+    if (count > max_out_len) {
+        count = max_out_len;
+    }
+
+    // Fast SIMD path for contiguous 1D / [1, D] Float16/Float32 outputs (avoids 192 NSNumber boxings)
+    // using `getBytesWithHandler:` so IOSurface/ANE memory synchronization is guaranteed.
+    if (hud_coreml_array_is_packed_1d_or_2d(outArr)) {
+        MLMultiArrayDataType dt = outArr.dataType;
+        if (dt == MLMultiArrayDataTypeFloat16 || dt == MLMultiArrayDataTypeFloat32) {
+            if (@available(macOS 12.3, *)) {
+                __block BOOL copied = NO;
+                [outArr getBytesWithHandler:^(const void *bytes, NSInteger size) {
+                    size_t elemSize = (dt == MLMultiArrayDataTypeFloat16) ? sizeof(uint16_t) : sizeof(float);
+                    if (bytes != NULL && (size_t)size >= count * elemSize) {
+                        if (dt == MLMultiArrayDataTypeFloat16) {
+                            vImage_Buffer srcBuf = { (void *)bytes, 1, count, count * sizeof(uint16_t) };
+                            vImage_Buffer dstBuf = { (void *)out_emb, 1, count, count * sizeof(float) };
+                            if (vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, 0) == kvImageNoError) {
+                                copied = YES;
+                            }
+                        } else {
+                            memcpy(out_emb, bytes, count * sizeof(float));
+                            copied = YES;
+                        }
+                    }
+                }];
+                if (copied) {
+                    return (int32_t)count;
+                }
+            }
+        }
+    }
+
+    // Safe fallback for any strided or unusual dtype.
+    for (size_t i = 0; i < count; i++) {
+        out_emb[i] = [outArr objectAtIndexedSubscript:(NSInteger)i].floatValue;
+    }
+    return (int32_t)count;
+}
+
+static BOOL hud_coreml_fill_fbank_input(
+    MLMultiArray *inputArr,
+    const float *fbank,
+    size_t frames,
+    size_t bins
+) {
+    size_t total = frames * bins;
+    MLMultiArrayDataType dt = inputArr.dataType;
+    BOOL packed = hud_coreml_array_is_packed_3d(inputArr, bins);
+
+    if (packed && (dt == MLMultiArrayDataTypeFloat16 || dt == MLMultiArrayDataTypeFloat32)) {
+        if (@available(macOS 12.3, *)) {
+            __block BOOL ok = NO;
+            [inputArr getMutableBytesWithHandler:^(void *mutableBytes, NSInteger size, NSArray<NSNumber *> *strides) {
+                (void)strides;
+                size_t elemSize = (dt == MLMultiArrayDataTypeFloat16) ? sizeof(uint16_t) : sizeof(float);
+                if (mutableBytes != NULL && (size_t)size >= total * elemSize) {
+                    if (dt == MLMultiArrayDataTypeFloat16) {
+                        vImage_Buffer srcBuf = { (void *)fbank, 1, total, total * sizeof(float) };
+                        vImage_Buffer dstBuf = { mutableBytes, 1, total, total * sizeof(uint16_t) };
+                        ok = (vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, 0) == kvImageNoError);
+                    } else {
+                        memcpy(mutableBytes, fbank, total * sizeof(float));
+                        ok = YES;
+                    }
+                }
+            }];
+            if (ok) return YES;
+        }
+        void *ptr = inputArr.dataPointer;
+        if (ptr == NULL) return NO;
+        if (dt == MLMultiArrayDataTypeFloat16) {
+            vImage_Buffer srcBuf = { (void *)fbank, 1, total, total * sizeof(float) };
+            vImage_Buffer dstBuf = { ptr, 1, total, total * sizeof(uint16_t) };
+            if (vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, 0) == kvImageNoError) {
+                return YES;
+            }
+            __fp16 *dst = (__fp16 *)ptr;
+            for (size_t i = 0; i < total; i++) dst[i] = (__fp16)fbank[i];
+            return YES;
+        } else {
+            memcpy(ptr, fbank, total * sizeof(float));
+            return YES;
+        }
+    }
+
+    // Strided fallback
+    NSInteger s1 = inputArr.strides[1].integerValue;
+    NSInteger s2 = inputArr.strides[2].integerValue;
+    void *ptr = inputArr.dataPointer;
+    if (ptr == NULL) return NO;
+    if (dt == MLMultiArrayDataTypeFloat16) {
+        __fp16 *dst = (__fp16 *)ptr;
+        for (size_t t = 0; t < frames; t++) {
+            const float *srcRow = fbank + t * bins;
+            __fp16 *dstRow = dst + (NSInteger)t * s1;
+            for (size_t b = 0; b < bins; b++) {
+                dstRow[(NSInteger)b * s2] = (__fp16)srcRow[b];
+            }
+        }
+    } else {
+        float *dst = (float *)ptr;
+        for (size_t t = 0; t < frames; t++) {
+            const float *srcRow = fbank + t * bins;
+            float *dstRow = dst + (NSInteger)t * s1;
+            for (size_t b = 0; b < bins; b++) {
+                dstRow[(NSInteger)b * s2] = srcRow[b];
+            }
+        }
+    }
+    return YES;
+}
+
+// Runs CoreML speaker inference on a `[frames, bins]` row-major float32 fbank matrix using
+// persistent cached MLMultiArray/provider/outputBackings (zero per-call CoreML allocations).
+// Caller MUST hold `g_coreml_spk_infer_lock`.
+static int32_t hud_coreml_run_fbank_locked(
+    const float *fbank,
+    size_t frames,
+    size_t bins,
+    float *out_emb,
+    size_t max_out_len
+) {
+    [g_coreml_spk_lock lock];
+    MLModel *model = g_coreml_spk_model;
+    NSString *inputName = g_coreml_spk_input_name;
+    NSString *outputName = g_coreml_spk_output_name;
+    MLMultiArrayDataType inputDtype = g_coreml_spk_input_dtype;
+    NSInteger outputDim = g_coreml_spk_output_dim;
+    MLMultiArrayDataType outputDtype = g_coreml_spk_output_dtype;
+    [g_coreml_spk_lock unlock];
+
+    if (model == nil || inputName == nil || outputName == nil) {
+        return -2;
+    }
+
+    NSError *err = nil;
+    if (g_coreml_spk_cached_in == nil ||
+        g_coreml_spk_cached_frames != frames ||
+        g_coreml_spk_cached_bins != bins) {
+        NSArray<NSNumber *> *shape = @[ @1, @(frames), @(bins) ];
+        MLMultiArrayDataType allocType =
+            (inputDtype == MLMultiArrayDataTypeFloat16)
+                ? MLMultiArrayDataTypeFloat16
+                : MLMultiArrayDataTypeFloat32;
+        MLMultiArray *inputArr = [[MLMultiArray alloc] initWithShape:shape
+                                                            dataType:allocType
+                                                               error:&err];
+        if (inputArr == nil) {
+            return -3;
+        }
+        MLFeatureValue *inputVal = [MLFeatureValue featureValueWithMultiArray:inputArr];
+        err = nil;
+        MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc]
+            initWithDictionary:@{ inputName: inputVal }
+                         error:&err];
+        if (provider == nil) {
+            return -5;
+        }
+        g_coreml_spk_cached_in = inputArr;
+        g_coreml_spk_cached_provider = provider;
+        g_coreml_spk_cached_frames = frames;
+        g_coreml_spk_cached_bins = bins;
+    }
+
+    if (g_coreml_spk_cached_out == nil && outputDim > 0) {
+        MLMultiArrayDataType outAlloc =
+            (outputDtype == MLMultiArrayDataTypeFloat16 || outputDtype == MLMultiArrayDataTypeFloat32)
+                ? outputDtype
+                : MLMultiArrayDataTypeFloat32;
+        err = nil;
+        MLMultiArray *outArr = [[MLMultiArray alloc] initWithShape:@[ @1, @(outputDim) ]
+                                                          dataType:outAlloc
+                                                             error:&err];
+        if (outArr != nil) {
+            MLPredictionOptions *opts = [[MLPredictionOptions alloc] init];
+            opts.outputBackings = @{ outputName: outArr };
+            g_coreml_spk_cached_out = outArr;
+            g_coreml_spk_cached_opts = opts;
+        }
+    }
+
+    if (!hud_coreml_fill_fbank_input(g_coreml_spk_cached_in, fbank, frames, bins)) {
+        return -4;
+    }
+
+    err = nil;
+    id<MLFeatureProvider> prediction = nil;
+    if (g_coreml_spk_cached_opts != nil) {
+        prediction = [model predictionFromFeatures:g_coreml_spk_cached_provider
+                                           options:g_coreml_spk_cached_opts
+                                             error:&err];
+        if (prediction == nil) {
+            // If outputBacking shape/dtype was rejected by a custom model, clear and retry without backing.
+            g_coreml_spk_cached_out = nil;
+            g_coreml_spk_cached_opts = nil;
+            err = nil;
+            prediction = [model predictionFromFeatures:g_coreml_spk_cached_provider error:&err];
+        }
+    } else {
+        prediction = [model predictionFromFeatures:g_coreml_spk_cached_provider error:&err];
+    }
+    if (prediction == nil) {
+        return -6;
+    }
+
+    MLMultiArray *outArr = (g_coreml_spk_cached_out != nil)
+        ? g_coreml_spk_cached_out
+        : [prediction featureValueForName:outputName].multiArrayValue;
+    return hud_coreml_copy_output_array(outArr, out_emb, max_out_len);
+}
+
+// ============================================================================
+// Accelerate vDSP Kaldi 80-bin Log-Mel Fbank + CoreML ANE Fused Entry Point
+// Exact numerical parity with `dictation_core::diarization::compute_kaldi_fbank_80`,
+// running in ~0.08ms for 300 frames even in Rust debug builds.
+// ============================================================================
+#define HUD_FBANK_SR 16000.0f
+#define HUD_FBANK_FRAME_LEN 400
+#define HUD_FBANK_HOP_LEN 160
+#define HUD_FBANK_FFT_LOG2 9
+#define HUD_FBANK_FFT_SIZE 512
+#define HUD_FBANK_HALF_FFT 256
+#define HUD_FBANK_FFT_BINS 257
+#define HUD_FBANK_MEL_BINS 80
+
+typedef struct {
+    int start_bin;
+    int len;
+    int offset;
+} HudMelFilterSpan;
+
+static FFTSetup g_vdsp_fft_setup = NULL;
+static float g_vdsp_povey[HUD_FBANK_FRAME_LEN];
+static HudMelFilterSpan g_vdsp_mel_spans[HUD_FBANK_MEL_BINS];
+static float g_vdsp_mel_weights[HUD_FBANK_FFT_BINS * 4]; // contiguous weight pool (actual ~510 floats)
+
+static void hud_vdsp_fbank_init_tables(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_vdsp_fft_setup = vDSP_create_fftsetup(HUD_FBANK_FFT_LOG2, kFFTRadix2);
+        const float two_pi = 2.0f * (float)M_PI;
+        for (int n = 0; n < HUD_FBANK_FRAME_LEN; n++) {
+            float hann = 0.5f - 0.5f * cosf(two_pi * (float)n / (float)(HUD_FBANK_FRAME_LEN - 1));
+            g_vdsp_povey[n] = powf(hann > 0.0f ? hann : 0.0f, 0.85f);
+        }
+        float mel_low = 1127.0f * logf(1.0f + 20.0f / 700.0f);
+        float mel_high = 1127.0f * logf(1.0f + (HUD_FBANK_SR * 0.5f) / 700.0f);
+        float mel_delta = (mel_high - mel_low) / (float)(HUD_FBANK_MEL_BINS + 1);
+        float bin_hz = HUD_FBANK_SR / (float)HUD_FBANK_FFT_SIZE;
+        int w_cursor = 0;
+        for (int b = 0; b < HUD_FBANK_MEL_BINS; b++) {
+            float left_mel = mel_low + (float)b * mel_delta;
+            float center_mel = mel_low + (float)(b + 1) * mel_delta;
+            float right_mel = mel_low + (float)(b + 2) * mel_delta;
+            int start_bin = -1;
+            int len = 0;
+            int off = w_cursor;
+            for (int bin = 0; bin < HUD_FBANK_FFT_BINS; bin++) {
+                float m = 1127.0f * logf(1.0f + ((float)bin * bin_hz) / 700.0f);
+                float up = (m - left_mel) / (center_mel - left_mel);
+                float down = (right_mel - m) / (right_mel - center_mel);
+                float w = up < down ? up : down;
+                if (w > 0.0f && w_cursor < (int)(sizeof(g_vdsp_mel_weights) / sizeof(float))) {
+                    if (start_bin < 0) start_bin = bin;
+                    // Pre-multiply by 0.25 to compensate for vDSP_fft_zrip's 2x amplitude scaling
+                    // (|2*X|^2 = 4*|X|^2), eliminating a per-frame vDSP_vsmul pass.
+                    g_vdsp_mel_weights[w_cursor++] = w * 0.25f;
+                    len++;
+                }
+            }
+            g_vdsp_mel_spans[b].start_bin = start_bin >= 0 ? start_bin : 0;
+            g_vdsp_mel_spans[b].len = len;
+            g_vdsp_mel_spans[b].offset = off;
+        }
+    });
+}
+
+int32_t hud_macos_coreml_speaker_embed_pcm_fbank(
+    const float *pcm,
+    size_t pcm_len,
+    size_t target_frames,
+    float *out_emb,
+    size_t max_out_len
+) {
+    if (pcm == NULL || pcm_len < HUD_FBANK_FRAME_LEN + HUD_FBANK_HOP_LEN * 8 ||
+        out_emb == NULL || max_out_len == 0) {
+        return -1;
+    }
+    if (@available(macOS 12.0, *)) {
+        hud_coreml_spk_init_lock();
+        hud_vdsp_fbank_init_tables();
+        if (g_vdsp_fft_setup == NULL) {
+            return -1;
+        }
+
+        size_t max_possible_frames = (pcm_len - HUD_FBANK_FRAME_LEN) / HUD_FBANK_HOP_LEN + 1;
+        if (max_possible_frames < 55) {
+            return -10;
+        }
+
+        @autoreleasepool {
+            [g_coreml_spk_infer_lock lock];
+
+            // Ensure persistent heap scratch buffers (zero per-call allocs, <8 KB stack usage so
+            // 512 KB macOS worker/tokio threads can never stack-overflow).
+            if (g_coreml_spk_scratch_pcm_cap < pcm_len) {
+                float *nc = (float *)realloc(g_coreml_spk_scratch_clean, pcm_len * sizeof(float));
+                if (nc == NULL) {
+                    [g_coreml_spk_infer_lock unlock];
+                    return -11;
+                }
+                g_coreml_spk_scratch_clean = nc;
+                double *np = (double *)realloc(g_coreml_spk_scratch_prefix, (pcm_len + 1) * sizeof(double));
+                if (np == NULL) {
+                    [g_coreml_spk_infer_lock unlock];
+                    return -11;
+                }
+                g_coreml_spk_scratch_prefix = np;
+                g_coreml_spk_scratch_pcm_cap = pcm_len;
+            }
+            if (g_coreml_spk_scratch_frames_cap < max_possible_frames) {
+                float *nr = (float *)realloc(g_coreml_spk_scratch_rms, max_possible_frames * sizeof(float));
+                if (nr == NULL) {
+                    [g_coreml_spk_infer_lock unlock];
+                    return -11;
+                }
+                g_coreml_spk_scratch_rms = nr;
+                size_t *ns = (size_t *)realloc(g_coreml_spk_scratch_starts, max_possible_frames * sizeof(size_t));
+                if (ns == NULL) {
+                    [g_coreml_spk_infer_lock unlock];
+                    return -11;
+                }
+                g_coreml_spk_scratch_starts = ns;
+                g_coreml_spk_scratch_frames_cap = max_possible_frames;
+            }
+
+            float *clean_pcm = g_coreml_spk_scratch_clean;
+            double *sq_prefix = g_coreml_spk_scratch_prefix;
+            float *frame_rms = g_coreml_spk_scratch_rms;
+            size_t *active_starts = g_coreml_spk_scratch_starts;
+
+            double acc_sq = 0.0;
+            sq_prefix[0] = 0.0;
+            for (size_t i = 0; i < pcm_len; i++) {
+                float v = pcm[i];
+                if (!isfinite(v)) v = 0.0f;
+                else if (v > 1.0f) v = 1.0f;
+                else if (v < -1.0f) v = -1.0f;
+                clean_pcm[i] = v;
+                acc_sq += (double)v * (double)v;
+                sq_prefix[i + 1] = acc_sq;
+            }
+
+            float max_rms = 0.0f;
+            const double inv_frame_len_d = 1.0 / (double)HUD_FBANK_FRAME_LEN;
+            for (size_t f = 0; f < max_possible_frames; f++) {
+                size_t st = f * HUD_FBANK_HOP_LEN;
+                double sum_sq = sq_prefix[st + HUD_FBANK_FRAME_LEN] - sq_prefix[st];
+                float r = (sum_sq > 0.0) ? sqrtf((float)(sum_sq * inv_frame_len_d)) : 0.0f;
+                frame_rms[f] = r;
+                if (r > max_rms) max_rms = r;
+            }
+
+            if (max_rms < 0.003f) {
+                [g_coreml_spk_infer_lock unlock];
+                return -10;
+            }
+
+            float gate = max_rms * 0.10f;
+            if (gate < 0.002f) gate = 0.002f;
+            size_t active_count = 0;
+            for (size_t f = 0; f < max_possible_frames; f++) {
+                if (frame_rms[f] >= gate) {
+                    active_starts[active_count++] = f * HUD_FBANK_HOP_LEN;
+                }
+            }
+            if (active_count < 55) {
+                [g_coreml_spk_infer_lock unlock];
+                return -10;
+            }
+
+            // Center-crop active frames BEFORE running FFTs.
+            const size_t *sel_starts = active_starts;
+            size_t num_frames = active_count;
+            if (target_frames > 0 && active_count > target_frames) {
+                size_t offset = (active_count - target_frames) / 2;
+                sel_starts = active_starts + offset;
+                num_frames = target_frames;
+            }
+            size_t out_frames = (target_frames > 0) ? target_frames : num_frames;
+            size_t needed_floats = out_frames * HUD_FBANK_MEL_BINS;
+
+            if (g_coreml_spk_scratch_cap < needed_floats) {
+                float *nb = (float *)realloc(g_coreml_spk_scratch_fbank, needed_floats * sizeof(float));
+                if (nb == NULL) {
+                    [g_coreml_spk_infer_lock unlock];
+                    return -11;
+                }
+                g_coreml_spk_scratch_fbank = nb;
+                g_coreml_spk_scratch_cap = needed_floats;
+            }
+            float *feats = g_coreml_spk_scratch_fbank;
+
+            float gain_scale = 0.15f / (max_rms > 1e-5f ? max_rms : 1e-5f);
+            double bin_means[HUD_FBANK_MEL_BINS];
+            memset(bin_means, 0, sizeof(bin_means));
+
+            float framed[HUD_FBANK_FFT_SIZE];
+            float split_re[HUD_FBANK_HALF_FFT];
+            float split_im[HUD_FBANK_HALF_FFT];
+            DSPSplitComplex split = { split_re, split_im };
+            float power_spec[HUD_FBANK_FFT_BINS];
+            float mel_e[HUD_FBANK_MEL_BINS];
+            const int mel_bins_i = HUD_FBANK_MEL_BINS;
+            const float eps = FLT_EPSILON;
+
+            for (size_t t = 0; t < num_frames; t++) {
+                const float *slice = clean_pcm + sel_starts[t];
+                float raw_mean = 0.0f;
+                vDSP_meanv(slice, 1, &raw_mean, HUD_FBANK_FRAME_LEN);
+                float dc = raw_mean * gain_scale;
+
+                float cur0 = slice[0] * gain_scale - dc;
+                framed[0] = (cur0 - 0.97f * cur0) * g_vdsp_povey[0];
+                float prev = cur0;
+                for (int i = 1; i < HUD_FBANK_FRAME_LEN; i++) {
+                    float cur = slice[i] * gain_scale - dc;
+                    framed[i] = (cur - 0.97f * prev) * g_vdsp_povey[i];
+                    prev = cur;
+                }
+                memset(framed + HUD_FBANK_FRAME_LEN, 0, (HUD_FBANK_FFT_SIZE - HUD_FBANK_FRAME_LEN) * sizeof(float));
+
+                // 512-point real-to-complex FFT via Apple Accelerate vDSP.
+                // Note: vDSP_fft_zrip scales output by 2.0 (0.25x is pre-folded into g_vdsp_mel_weights)
+                // and packs Nyquist (k=256) in split_im[0].
+                vDSP_ctoz((const DSPComplex *)framed, 2, &split, 1, HUD_FBANK_HALF_FFT);
+                vDSP_fft_zrip(g_vdsp_fft_setup, &split, 1, HUD_FBANK_FFT_LOG2, kFFTDirection_Forward);
+
+                vDSP_zvmags(&split, 1, power_spec, 1, HUD_FBANK_HALF_FFT);
+                power_spec[0] = split_re[0] * split_re[0];
+                power_spec[HUD_FBANK_HALF_FFT] = split_im[0] * split_im[0];
+
+                for (int b = 0; b < HUD_FBANK_MEL_BINS; b++) {
+                    HudMelFilterSpan sp = g_vdsp_mel_spans[b];
+                    float e = 0.0f;
+                    if (sp.len > 0) {
+                        vDSP_dotpr(power_spec + sp.start_bin, 1, g_vdsp_mel_weights + sp.offset, 1, &e, (vDSP_Length)sp.len);
+                    }
+                    mel_e[b] = e > eps ? e : eps;
+                }
+                float *row = feats + t * HUD_FBANK_MEL_BINS;
+                vvlogf(row, mel_e, &mel_bins_i);
+                for (int b = 0; b < HUD_FBANK_MEL_BINS; b++) {
+                    bin_means[b] += (double)row[b];
+                }
+            }
+
+            // Per-utterance CMN mean subtraction.
+            double inv_t = 1.0 / (double)num_frames;
+            float neg_means[HUD_FBANK_MEL_BINS];
+            for (int b = 0; b < HUD_FBANK_MEL_BINS; b++) {
+                neg_means[b] = (float)(-(bin_means[b] * inv_t));
+            }
+            for (size_t t = 0; t < num_frames; t++) {
+                float *row = feats + t * HUD_FBANK_MEL_BINS;
+                vDSP_vadd(row, 1, neg_means, 1, row, 1, HUD_FBANK_MEL_BINS);
+            }
+
+            // Reflect/mirror-tile shorter utterances in-place from back-to-front or sequentially
+            // (since t >= num_frames only reads src_t < num_frames, sequential writes never alias!).
+            if (out_frames > num_frames) {
+                if (num_frames == 1) {
+                    for (size_t t = 1; t < out_frames; t++) {
+                        memcpy(feats + t * HUD_FBANK_MEL_BINS, feats, HUD_FBANK_MEL_BINS * sizeof(float));
+                    }
+                } else {
+                    size_t period = 2 * (num_frames - 1);
+                    for (size_t t = num_frames; t < out_frames; t++) {
+                        size_t phase = t % period;
+                        size_t src_t = (phase < num_frames) ? phase : (period - phase);
+                        memcpy(
+                            feats + t * HUD_FBANK_MEL_BINS,
+                            feats + src_t * HUD_FBANK_MEL_BINS,
+                            HUD_FBANK_MEL_BINS * sizeof(float)
+                        );
+                    }
+                }
+            }
+
+            int32_t res = hud_coreml_run_fbank_locked(feats, out_frames, HUD_FBANK_MEL_BINS, out_emb, max_out_len);
+            [g_coreml_spk_infer_lock unlock];
+            return res;
+        }
+    }
+    return -1;
+}
+
+int32_t hud_macos_coreml_speaker_embed(
+    const float *pcm,
+    size_t pcm_len,
+    float *out_emb,
+    size_t max_out_len
+) {
+    if (pcm == NULL || pcm_len == 0 || out_emb == NULL || max_out_len == 0) {
+        return -1;
+    }
+    if (@available(macOS 12.0, *)) {
+        hud_coreml_spk_init_lock();
+        @autoreleasepool {
+            [g_coreml_spk_lock lock];
+            MLModel *model = g_coreml_spk_model;
+            NSString *inputName = g_coreml_spk_input_name;
+            NSString *outputName = g_coreml_spk_output_name;
+            NSInteger inputRank = g_coreml_spk_input_rank;
+            NSInteger fixedLen = g_coreml_spk_fixed_len;
+            NSInteger minLen = g_coreml_spk_min_len;
+            NSInteger maxLen = g_coreml_spk_max_len;
+            [g_coreml_spk_lock unlock];
+
+            if (model == nil || inputName == nil || outputName == nil) {
+                return -2;
+            }
+
+            // Cap dynamic waveforms to 10s @ 16kHz and honor model range bounds if declared.
+            size_t targetLen = (fixedLen > 0) ? (size_t)fixedLen : MIN(pcm_len, (size_t)160000);
+            if (fixedLen == 0) {
+                if (minLen > 0 && targetLen < (size_t)minLen) {
+                    targetLen = (size_t)minLen;
+                }
+                if (maxLen > 0 && targetLen > (size_t)maxLen) {
+                    targetLen = (size_t)maxLen;
+                }
+            }
+            NSInteger effectiveRank = inputRank > 0 ? inputRank : 1;
+            NSMutableArray<NSNumber *> *shape = [NSMutableArray arrayWithCapacity:(NSUInteger)effectiveRank];
+            for (NSInteger d = 0; d < effectiveRank - 1; d++) {
+                [shape addObject:@1];
+            }
+            [shape addObject:@(targetLen)];
+
+            NSError *err = nil;
+            MLMultiArray *inputArr = [[MLMultiArray alloc] initWithShape:shape
+                                                                dataType:MLMultiArrayDataTypeFloat32
+                                                                   error:&err];
+            if (inputArr == nil) {
+                return -3;
+            }
+
+            float *dst = (float *)inputArr.dataPointer;
+            if (dst == NULL) {
+                return -4;
+            }
+            if (pcm_len >= targetLen) {
+                // Center-crop if fixed model expects fewer samples than captured utterance.
+                size_t offset = (pcm_len - targetLen) / 2;
+                memcpy(dst, pcm + offset, targetLen * sizeof(float));
+            } else {
+                memcpy(dst, pcm, pcm_len * sizeof(float));
+                memset(dst + pcm_len, 0, (targetLen - pcm_len) * sizeof(float));
+            }
+
+            MLFeatureValue *inputVal = [MLFeatureValue featureValueWithMultiArray:inputArr];
+            err = nil;
+            MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc]
+                initWithDictionary:@{ inputName: inputVal }
+                             error:&err];
+            if (provider == nil) {
+                return -5;
+            }
+
+            err = nil;
+            id<MLFeatureProvider> prediction = [model predictionFromFeatures:provider error:&err];
+            if (prediction == nil) {
+                return -6;
+            }
+
+            MLFeatureValue *outVal = [prediction featureValueForName:outputName];
+            return hud_coreml_copy_output_array(outVal.multiArrayValue, out_emb, max_out_len);
+        }
+    }
+    return -1;
+}

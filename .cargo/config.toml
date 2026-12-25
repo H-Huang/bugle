@@ -1,0 +1,13 @@
+[alias]
+# Ultra-fast inner-loop unit tests for pure-Rust dictation engine + audio DSP (<0.5s rebuild + run).
+t-core = "test -p dictation-core --lib"
+# Fast inner-loop unit tests across all crates (skips empty doc-tests, bin harnesses, and integration E2E).
+t-unit = "test --workspace --lib"
+# Fast default workspace test suite including mock/Silero integration tests (skips empty doc-tests & bin harnesses).
+t = "test --workspace --lib --tests"
+# Full suite including slow OS/ML integration tests (Apple Vision OCR, full Whisper GPU E2E, etc.).
+t-all = "test --workspace --lib --tests -- --include-ignored"
+# Fast typecheck & Clippy loops (avoids RUSTFLAGS="-D warnings" which busts the whisper-rs-sys C++ dep cache).
+chk = "check --workspace --lib --tests"
+cl = "clippy --workspace --lib -- -D warnings"
+cl-all = "clippy --workspace --all-targets -- -D warnings"

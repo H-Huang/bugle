@@ -1,0 +1,125 @@
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  normalizeCodeLanguage,
+  tokenizeCode,
+} from "../lib/codeHighlight";
+
+const mockApi = vi.hoisted(() => ({
+  copyToClipboard: vi.fn(),
+}));
+
+vi.mock("../lib/ipc", () => ({
+  api: mockApi,
+}));
+
+import MarkdownContent from "../cards/MarkdownContent";
+
+describe("codeHighlight tokenizer", () => {
+  it("normalizes common language aliases cleanly", () => {
+    expect(normalizeCodeLanguage("py")).toEqual({ id: "python", label: "Python" });
+    expect(normalizeCodeLanguage("language-tsx")).toEqual({
+      id: "typescript",
+      label: "TSX",
+    });
+    expect(normalizeCodeLanguage("rs")).toEqual({ id: "rust", label: "Rust" });
+    expect(normalizeCodeLanguage("postgresql")).toEqual({ id: "sql", label: "SQL" });
+    expect(normalizeCodeLanguage("")).toEqual({ id: "plain", label: "Code" });
+  });
+
+  it("tokenizes Python with decorators, keywords, strings, comments, and functions without losing text", () => {
+    const src = `@lru_cache(maxsize=128)\ndef two_sum(nums: list[int], target: int) -> list[int]:\n    # O(n) hash map\n    seen = {}\n    return [0, 1]`;
+    const tokens = tokenizeCode(src, "python");
+    expect(tokens.map((t) => t.text).join("")).toBe(src);
+    expect(tokens).toContainEqual({ kind: "decorator", text: "@lru_cache" });
+    expect(tokens).toContainEqual({ kind: "keyword", text: "def" });
+    expect(tokens).toContainEqual({ kind: "function", text: "two_sum" });
+    expect(tokens).toContainEqual({ kind: "type", text: "list" });
+    expect(tokens).toContainEqual({ kind: "comment", text: "# O(n) hash map" });
+    expect(tokens).toContainEqual({ kind: "number", text: "128" });
+  });
+
+  it("tokenizes Rust attributes, lifetimes, macros, and types cleanly", () => {
+    const src = `#[derive(Debug)]\nfn first<'a>(items: &'a Vec<usize>) -> Option<usize> {\n    println!("len={}", items.len());\n    items.first().copied()\n}`;
+    const tokens = tokenizeCode(src, "rust");
+    expect(tokens.map((t) => t.text).join("")).toBe(src);
+    expect(tokens).toContainEqual({ kind: "decorator", text: "#[derive(Debug)]" });
+    expect(tokens).toContainEqual({ kind: "type", text: "'a" });
+    expect(tokens).toContainEqual({ kind: "type", text: "Vec" });
+    expect(tokens).toContainEqual({ kind: "function", text: "println!" });
+    expect(tokens).toContainEqual({ kind: "string", text: '"len={}"' });
+  });
+
+  it("tokenizes SQL case-insensitively and JSON keys as properties", () => {
+    const sql = "SELECT user_id, COUNT(*) FROM orders -- active\nWHERE total > 100;";
+    const sqlTokens = tokenizeCode(sql, "sql");
+    expect(sqlTokens.map((t) => t.text).join("")).toBe(sql);
+    expect(sqlTokens).toContainEqual({ kind: "keyword", text: "SELECT" });
+    expect(sqlTokens).toContainEqual({ kind: "comment", text: "-- active" });
+    expect(sqlTokens).toContainEqual({ kind: "number", text: "100" });
+
+    const json = '{"p99_ms": 42, "ok": true}';
+    const jsonTokens = tokenizeCode(json, "json");
+    expect(jsonTokens.map((t) => t.text).join("")).toBe(json);
+    expect(jsonTokens).toContainEqual({ kind: "property", text: '"p99_ms"' });
+    expect(jsonTokens).toContainEqual({ kind: "number", text: "42" });
+    expect(jsonTokens).toContainEqual({ kind: "keyword", text: "true" });
+  });
+
+  it("handles incomplete streaming code gracefully", () => {
+    const partial = 'def solve(x):\n    return "unterminated';
+    const tokens = tokenizeCode(partial, "python");
+    expect(tokens.map((t) => t.text).join("")).toBe(partial);
+    expect(tokens).toContainEqual({ kind: "string", text: '"unterminated' });
+  });
+});
+
+describe("MarkdownContent rich code blocks", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockApi.copyToClipboard.mockResolvedValue(undefined);
+  });
+
+  it("renders a language header, syntax spans, line count, and working Copy button while keeping inline code inline", async () => {
+    const user = userEvent.setup();
+    const md = [
+      "Use `O(n)` space with a hash map:",
+      "",
+      "```python",
+      "def two_sum(nums, target):",
+      "    seen = {}",
+      "    for i, n in enumerate(nums):",
+      "        if target - n in seen:",
+      "            return [seen[target - n], i]",
+      "        seen[n] = i",
+      "```",
+    ].join("\n");
+
+    const { container } = render(<MarkdownContent markdown={md} />);
+
+    // Inline code stays plain inline <code>, NOT wrapped in a code block header
+    expect(screen.getByText("O(n)").tagName).toBe("CODE");
+
+    // Rich code block renders normalized language badge + line count + highlighted tokens
+    expect(screen.getByText("Python")).toBeInTheDocument();
+    expect(screen.getByText("6 lines")).toBeInTheDocument();
+    expect(container.querySelector(".hud-tok-kw")?.textContent).toBe("def");
+    expect(container.querySelector(".hud-tok-fn")?.textContent).toBe("two_sum");
+
+    // Clicking Copy copies exact raw code without trailing markdown newline
+    const copyBtn = screen.getByRole("button", { name: "Copy Python code" });
+    await user.click(copyBtn);
+    expect(mockApi.copyToClipboard).toHaveBeenCalledWith(
+      [
+        "def two_sum(nums, target):",
+        "    seen = {}",
+        "    for i, n in enumerate(nums):",
+        "        if target - n in seen:",
+        "            return [seen[target - n], i]",
+        "        seen[n] = i",
+      ].join("\n")
+    );
+    expect(await screen.findByText("Copied")).toBeInTheDocument();
+  });
+});

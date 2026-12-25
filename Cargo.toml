@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shared-types",
+    "crates/dictation-core",
+    "crates/perception",
+    "crates/adapters",
+    "crates/context-engine",
+    "crates/agent-bus",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Computer HUD Contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "json"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+cpal = "0.15"
+dirs = "6"
+futures-util = "0.3"
+hound = "3.5"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+parking_lot = "0.12"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+xcap = "0.9"
+active-win-pos-rs = "0.9"
+cc = "1"
+
+# Keep file+line backtraces in workspace crates while dropping bulky DWARF from
+# third-party dependencies to speed up dev/test linking and shrink target/.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.image]
+opt-level = 2
+
+# Optimize pure-Rust audio DSP / FFT / Kaldi 80-Mel filterbank loops in dev/test builds
+# without touching third-party dep caches (~10x faster fbank & diarization in `tauri dev` + tests).
+[profile.dev.package.dictation-core]
+opt-level = 2
+
+# Compile whisper.cpp (whisper-rs-sys) in true Release mode (-O3, no -DWHISPER_DEBUG) even during
+# `pnpm dev` / `cargo test`, saving ~200-250ms per live Whisper pass in dev builds.
+[profile.dev.build-override]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.whisper-rs-sys]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.whisper-rs]
+opt-level = 3
+debug-assertions = false

@@ -1,0 +1,966 @@
+use anyhow::Result;
+#[cfg(target_os = "macos")]
+use serde::Deserialize;
+use shared_types::ActiveWindowInfo;
+
+#[derive(Debug, Clone, Default)]
+pub struct WindowContext {
+    pub info: ActiveWindowInfo,
+    pub ax_text: Option<String>,
+}
+
+pub trait WindowInspector: Send + Sync {
+    fn inspect_active_window(&self) -> Result<WindowContext>;
+
+    /// Inspects the active window while evaluating `is_blocked(&info)` BEFORE expensive
+    /// Accessibility tree traversal so private/blocked apps (1Password, Keychain, Incognito)
+    /// never have their UI text dumped.
+    fn inspect_active_window_guarded(
+        &self,
+        need_url_for_privacy: bool,
+        is_blocked: &dyn Fn(&ActiveWindowInfo) -> Option<String>,
+    ) -> Result<(WindowContext, Option<String>)> {
+        let _ = need_url_for_privacy;
+        let ctx = self.inspect_active_window()?;
+        let reason = is_blocked(&ctx.info);
+        Ok((ctx, reason))
+    }
+}
+
+#[derive(Default)]
+pub struct DefaultWindowInspector;
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Deserialize)]
+struct AxPayload {
+    title: Option<String>,
+    url: Option<String>,
+    text: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxFocusedContext {
+    pub window_title: Option<String>,
+    pub window_document: Option<String>,
+    pub focused_role: Option<String>,
+    pub focused_label: Option<String>,
+    pub focused_id: Option<String>,
+    pub tab_title: Option<String>,
+    pub landmark: Option<String>,
+    pub web_title: Option<String>,
+    pub web_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionKind {
+    AppSwitch,
+    Click,
+    Shortcut,
+}
+
+impl InteractionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InteractionKind::AppSwitch => "app_switch",
+            InteractionKind::Click => "click",
+            InteractionKind::Shortcut => "shortcut",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InteractionEvent {
+    pub kind: InteractionKind,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClickedElementInfo {
+    pub pid: u32,
+    pub role: Option<String>,
+    pub label: Option<String>,
+}
+
+/// Fast (<2ms) lookup of the UI element under a screen click coordinate `(ax_x, ax_y)`.
+/// Returns `None` on non-macOS platforms, for our own HUD window, password fields, or overlays.
+pub fn inspect_clicked_element(ax_x: f64, ax_y: f64) -> Option<ClickedElementInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        let self_pid = std::process::id();
+        let json = crate::macos_ffi::ax_element_at_position(ax_x, ax_y, self_pid)?;
+        let mut parsed: ClickedElementInfo = serde_json::from_str(&json).ok()?;
+        parsed.label = parsed
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !is_generic_input_label(l))
+            .map(|l| truncate_context_label(l, 48));
+        Some(parsed)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ax_x, ax_y);
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+static INTERACTION_TX: std::sync::OnceLock<tokio::sync::mpsc::Sender<InteractionEvent>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_macos_interaction(kind: u32, x: f64, y: f64) {
+    let mapped = match kind {
+        1 => InteractionKind::AppSwitch,
+        2 => InteractionKind::Click,
+        3 => InteractionKind::Shortcut,
+        _ => return,
+    };
+    if let Some(tx) = INTERACTION_TX.get() {
+        let _ = tx.try_send(InteractionEvent {
+            kind: mapped,
+            x,
+            y,
+        });
+    }
+}
+
+/// Starts the lightweight OS interaction monitor (app activation, left mouse clicks, and
+/// prompt-free navigation shortcuts when Input Monitoring is already enabled) and returns a
+/// bounded receiver that wakes the context tracker immediately on user interaction.
+pub fn start_interaction_monitor() -> tokio::sync::mpsc::Receiver<InteractionEvent> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    #[cfg(target_os = "macos")]
+    {
+        if INTERACTION_TX.set(tx).is_ok() {
+            crate::macos_ffi::start_macos_interaction_monitor(
+                std::process::id(),
+                on_macos_interaction,
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = tx;
+    }
+    rx
+}
+
+/// Pluggable app-specific granular context enricher (e.g. an external workspace/tab adapter
+/// registered from `crates/adapters` at app startup) so core `perception::window` stays free
+/// of third-party app CLI polling and layout parsing.
+pub trait ContextEnricher: Send + Sync {
+    /// Stable adapter identifier (e.g. `"orca"`).
+    fn id(&self) -> &'static str;
+
+    /// Returns `true` when this enricher handles the given focused window.
+    fn matches(&self, info: &ActiveWindowInfo) -> bool;
+
+    /// Returns `Some((context_label, context_key))` when this enricher can provide a richer
+    /// sub-context than generic Accessibility / window-title inspection.
+    fn enrich(
+        &self,
+        info: &ActiveWindowInfo,
+        ax: Option<&AxFocusedContext>,
+    ) -> Option<(String, String)>;
+
+    /// Invalidates any cached external metadata and kicks off a non-blocking background refresh.
+    fn invalidate_cache(&self) {}
+}
+
+fn context_enrichers() -> &'static parking_lot::RwLock<Vec<std::sync::Arc<dyn ContextEnricher>>> {
+    static ENRICHERS: std::sync::OnceLock<
+        parking_lot::RwLock<Vec<std::sync::Arc<dyn ContextEnricher>>>,
+    > = std::sync::OnceLock::new();
+    ENRICHERS.get_or_init(|| parking_lot::RwLock::new(Vec::new()))
+}
+
+/// Registers an app-specific `ContextEnricher` (idempotent per `enricher.id()`).
+pub fn register_context_enricher(enricher: std::sync::Arc<dyn ContextEnricher>) {
+    let mut guard = context_enrichers().write();
+    if let Some(existing) = guard.iter_mut().find(|e| e.id() == enricher.id()) {
+        *existing = enricher;
+    } else {
+        guard.push(enricher);
+    }
+}
+
+/// Returns the registered enricher ID matching `info`, if any.
+pub fn matched_context_enricher_id(info: &ActiveWindowInfo) -> Option<&'static str> {
+    let guard = context_enrichers().read();
+    guard.iter().find(|e| e.matches(info)).map(|e| e.id())
+}
+
+/// Invalidates cached state for any registered enricher matching `info`.
+/// Returns `true` if a matching enricher was found and invalidated.
+pub fn invalidate_context_enricher_for(info: &ActiveWindowInfo) -> bool {
+    let matched: Vec<std::sync::Arc<dyn ContextEnricher>> = {
+        let guard = context_enrichers().read();
+        guard
+            .iter()
+            .filter(|e| e.matches(info))
+            .cloned()
+            .collect()
+    };
+    if matched.is_empty() {
+        return false;
+    }
+    for enricher in matched {
+        enricher.invalidate_cache();
+    }
+    true
+}
+
+fn run_registered_context_enricher(
+    info: &ActiveWindowInfo,
+    ax: Option<&AxFocusedContext>,
+) -> Option<(String, String)> {
+    let matched: Vec<std::sync::Arc<dyn ContextEnricher>> = {
+        let guard = context_enrichers().read();
+        guard
+            .iter()
+            .filter(|e| e.matches(info))
+            .cloned()
+            .collect()
+    };
+    for enricher in matched {
+        if let Some(res) = enricher.enrich(info, ax) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TopOtherWindowPayload {
+    app_name: String,
+    window_title: String,
+    #[serde(default)]
+    bundle_id: Option<String>,
+    pid: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+/// Pure helper for non-macOS platforms: when the OS reports our own HUD PID as active,
+/// preserve the last known external window (or Z-order underneath window) so clicking HUD
+/// buttons never loses the target app.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn resolve_non_self_window(
+    current: ActiveWindowInfo,
+    self_pid: u32,
+    underneath_fallback: impl FnOnce() -> Option<ActiveWindowInfo>,
+    cached_last: &mut Option<ActiveWindowInfo>,
+) -> ActiveWindowInfo {
+    let is_self = current.pid == Some(self_pid);
+    if !is_self && (!current.app_name.is_empty() || !current.window_title.is_empty()) {
+        *cached_last = Some(current.clone());
+        return current;
+    }
+    if is_self {
+        if let Some(win) = underneath_fallback() {
+            *cached_last = Some(win.clone());
+            return win;
+        }
+        if let Some(prev) = cached_last.clone() {
+            return prev;
+        }
+    }
+    current
+}
+
+#[cfg(not(target_os = "macos"))]
+fn last_non_hud_window() -> &'static parking_lot::Mutex<Option<ActiveWindowInfo>> {
+    static LAST: std::sync::OnceLock<parking_lot::Mutex<Option<ActiveWindowInfo>>> =
+        std::sync::OnceLock::new();
+    LAST.get_or_init(|| parking_lot::Mutex::new(None))
+}
+
+/// Lightweight lookup of the currently focused (or underneath-HUD) application window.
+/// Does NOT run Accessibility tree extraction, AppleScript, screenshot capture, or OCR.
+pub fn inspect_focused_window_basic() -> ActiveWindowInfo {
+    let mut info = ActiveWindowInfo::default();
+
+    #[cfg(target_os = "macos")]
+    {
+        // Use our null-checked, @autoreleasepool-wrapped single-pass CGWindowList helper so
+        // polling never leaks ObjC objects, never derefs a NULL window list during sleep/lock,
+        // and populates real NSRunningApplication.bundleIdentifier instead of bundleURL.path.
+        let self_pid = std::process::id();
+        if let Some(json_str) = crate::macos_ffi::macos_focused_window(self_pid) {
+            if let Ok(win) = serde_json::from_str::<TopOtherWindowPayload>(&json_str) {
+                info.app_name = win.app_name;
+                info.window_title = win.window_title;
+                info.pid = Some(win.pid);
+                info.x = win.x;
+                info.y = win.y;
+                info.width = win.width;
+                info.height = win.height;
+                info.bundle_id = win.bundle_id;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(active) = active_win_pos_rs::get_active_window() {
+            info.app_name = active.app_name;
+            info.window_title = active.title;
+            info.pid = Some(active.process_id as u32);
+            info.x = active.position.x as i32;
+            info.y = active.position.y as i32;
+            info.width = active.position.width.max(0.0) as u32;
+            info.height = active.position.height.max(0.0) as u32;
+            if !active.process_path.as_os_str().is_empty() {
+                info.bundle_id = Some(active.process_path.to_string_lossy().into_owned());
+            }
+        }
+        let self_pid = std::process::id();
+        let mut guard = last_non_hud_window().lock();
+        info = resolve_non_self_window(
+            info,
+            self_pid,
+            || {
+                #[cfg(target_os = "windows")]
+                {
+                    crate::platform_window::find_top_other_window_windows(self_pid)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    None
+                }
+            },
+            &mut guard,
+        );
+    }
+
+    info
+}
+
+/// Fast focused-window inspection for privacy guards & live previews (skips expensive 240-node
+/// Accessibility text extraction, and only queries cached browser URL when `need_url` is true).
+#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+pub fn inspect_focused_window_for_privacy(need_url: bool) -> ActiveWindowInfo {
+    let mut info = inspect_focused_window_basic();
+    #[cfg(target_os = "macos")]
+    if need_url && info.url.is_none() && info.pid != Some(std::process::id()) {
+        info.url = fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = need_url;
+    info
+}
+
+fn is_generic_input_label(label: &str) -> bool {
+    let low = label
+        .trim()
+        .trim_end_matches(['.', '…', ':', ' '])
+        .to_lowercase();
+    low.len() < 2
+        || matches!(
+            low.as_str(),
+            "search"
+                | "find"
+                | "filter"
+                | "input"
+                | "prompt"
+                | "message"
+                | "chat"
+                | "text"
+                | "editor"
+                | "terminal"
+                | "type a message"
+                | "write a message"
+                | "send a message"
+                | "ask anything"
+                | "ask a follow-up"
+                | "ask a question"
+                | "enter message"
+                | "new message"
+        )
+}
+
+fn clean_window_title_for_app(app_name: &str, raw_title: &str) -> Option<String> {
+    let mut t = raw_title.trim().to_string();
+    if t.is_empty() {
+        return None;
+    }
+    let app = app_name.trim();
+    if !app.is_empty() {
+        for sep in [" — ", " - ", " – ", " | ", " · "] {
+            let suffix = format!("{sep}{app}");
+            if t.len() > suffix.len() {
+                let split = t.len() - suffix.len();
+                if t.is_char_boundary(split) && t[split..].eq_ignore_ascii_case(&suffix) {
+                    t.truncate(split);
+                    t = t.trim().to_string();
+                }
+            }
+        }
+        if t.eq_ignore_ascii_case(app) {
+            return None;
+        }
+    }
+    if t.is_empty() {
+        None
+    } else {
+        Some(truncate_context_label(&t, 64))
+    }
+}
+
+pub fn truncate_context_label(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+pub fn normalize_context_key_part(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_url_host(raw_url: &str) -> Option<String> {
+    let without_scheme = raw_url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw_url.trim().strip_prefix("http://"))?;
+    let host_port = without_scheme.split(['/', '?', '#']).next()?.trim();
+    let host = host_port.split(':').next()?.trim();
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_lowercase())
+    }
+}
+
+fn format_document_label(raw_doc: &str) -> Option<String> {
+    let trimmed = raw_doc.trim();
+    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return None;
+    }
+    let path_str = trimmed
+        .strip_prefix("file://")
+        .unwrap_or(trimmed)
+        .replace("%20", " ");
+    let parts: Vec<&str> = path_str
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [] => None,
+        [only] => Some(truncate_context_label(only, 56)),
+        [.., parent, leaf] => Some(truncate_context_label(&format!("{parent} / {leaf}"), 56)),
+    }
+}
+
+fn derive_granular_context(
+    info: &ActiveWindowInfo,
+    ax: Option<&AxFocusedContext>,
+) -> (Option<String>, Option<String>) {
+    let app = info.app_name.trim();
+    let app_norm = normalize_context_key_part(app);
+
+    // 1. Browser URL + tab title (works for Chrome, Arc, Safari, Brave, Edge, Firefox, etc.).
+    let effective_url = info
+        .url
+        .as_deref()
+        .or_else(|| ax.and_then(|a| a.web_url.as_deref()));
+    if let Some(host) = effective_url.and_then(extract_url_host) {
+        let tab = clean_window_title_for_app(app, &info.window_title)
+            .or_else(|| {
+                ax.and_then(|a| a.web_title.as_deref())
+                    .and_then(|t| clean_window_title_for_app(app, t))
+            });
+        let label = match tab.as_deref() {
+            Some(t) if !t.to_lowercase().contains(&host) => {
+                truncate_context_label(&format!("{host} · {t}"), 64)
+            }
+            Some(t) => truncate_context_label(t, 64),
+            None => host.clone(),
+        };
+        let key = format!(
+            "web:{host}|{}",
+            normalize_context_key_part(tab.as_deref().unwrap_or(""))
+        );
+        return (Some(label), Some(key));
+    }
+
+    // 3. Universal AX selected tab (Terminal tabs, Xcode tabs, multi-tab native & Electron apps).
+    if let Some(tab) = ax
+        .and_then(|a| a.tab_title.as_deref())
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case(app))
+    {
+        let label = truncate_context_label(tab, 64);
+        let key = format!("app:{app_norm}|tab:{}", normalize_context_key_part(&label));
+        return (Some(label), Some(key));
+    }
+
+    // 4. Native AXDocument path (Xcode, Terminal, TextEdit, Finder, Preview, etc.).
+    if let Some(doc_label) = ax
+        .and_then(|a| a.window_document.as_deref())
+        .and_then(format_document_label)
+    {
+        let key = format!(
+            "app:{app_norm}|doc:{}",
+            normalize_context_key_part(&doc_label)
+        );
+        return (Some(doc_label), Some(key));
+    }
+
+    // 5. Specific conversation/channel input label (e.g. Slack "Message #engineering", Discord "Message #general").
+    let specific_input = ax
+        .and_then(|a| a.focused_label.as_deref())
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_generic_input_label(l))
+        .and_then(|l| {
+            let low = l.to_lowercase();
+            if low.starts_with("message ") || low.starts_with("reply to ") || low.starts_with("chat with ") {
+                Some(truncate_context_label(l, 56))
+            } else {
+                None
+            }
+        });
+    if let Some(input_ctx) = specific_input {
+        let key = format!(
+            "app:{app_norm}|chat:{}",
+            normalize_context_key_part(&input_ctx)
+        );
+        return (Some(input_ctx), Some(key));
+    }
+
+    // 6. Meaningful cleaned window title (VS Code/Cursor file+project, Slack channel, Linear issue, Notion page).
+    let effective_title = if !info.window_title.trim().is_empty() {
+        info.window_title.as_str()
+    } else {
+        ax.and_then(|a| a.window_title.as_deref()).unwrap_or("")
+    };
+    if let Some(clean_title) = clean_window_title_for_app(app, effective_title) {
+        let key = format!(
+            "app:{app_norm}|win:{}",
+            normalize_context_key_part(&clean_title)
+        );
+        return (Some(clean_title), Some(key));
+    }
+
+    // 7. AX ancestor landmark or non-generic focused element label (for Electron/web apps with static window titles).
+    let ax_sub = ax
+        .and_then(|a| {
+            a.landmark
+                .as_deref()
+                .or(a.web_title.as_deref())
+                .or(a.focused_label.as_deref())
+        })
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && !s.eq_ignore_ascii_case(app) && !is_generic_input_label(s)
+        });
+    if let Some(sub) = ax_sub {
+        let label = truncate_context_label(sub, 64);
+        let key = format!("app:{app_norm}|ax:{}", normalize_context_key_part(&label));
+        return (Some(label), Some(key));
+    }
+
+    if app_norm.is_empty() {
+        (None, None)
+    } else {
+        (None, Some(format!("app:{app_norm}")))
+    }
+}
+
+/// Enriches a non-redacted `ActiveWindowInfo` with granular conversation/workspace sub-context
+/// (`context_label` & `context_key`) using fast universal Accessibility inspection across all apps
+/// plus any registered app-specific `ContextEnricher` adapters.
+pub fn enrich_granular_context(info: &mut ActiveWindowInfo) {
+    if info.app_name.trim().is_empty() && info.window_title.trim().is_empty() {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    let ax_ctx: Option<AxFocusedContext> = {
+        let self_pid = std::process::id();
+        info.pid
+            .filter(|&p| p != self_pid)
+            .and_then(|pid| crate::macos_ffi::ax_focused_context(pid as i32))
+            .and_then(|json| serde_json::from_str::<AxFocusedContext>(&json).ok())
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ax_ctx: Option<AxFocusedContext> = None;
+
+    if let Some(ref ax) = ax_ctx {
+        if info.window_title.trim().is_empty() {
+            if let Some(ref t) = ax.window_title {
+                info.window_title = t.clone();
+            }
+        }
+        if info.url.is_none() {
+            if let Some(ref u) = ax.web_url {
+                info.url = Some(u.clone());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if info.url.is_none() && info.pid != Some(std::process::id()) {
+        info.url = fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+    }
+
+    let (label, key) = run_registered_context_enricher(info, ax_ctx.as_ref())
+        .map(|(l, k)| (Some(l), Some(k)))
+        .unwrap_or_else(|| derive_granular_context(info, ax_ctx.as_ref()));
+    info.context_label = label;
+    info.context_key = key;
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+fn enrich_window_with_ax_and_url(mut info: ActiveWindowInfo) -> WindowContext {
+    let mut ax_text = None;
+
+    #[cfg(target_os = "macos")]
+    {
+        let self_pid = std::process::id();
+
+        if let Some(pid) = info.pid.filter(|&p| p != self_pid) {
+            if let Some(json_str) =
+                crate::macos_ffi::ax_extract_focused_window(pid as i32, 240, 6000)
+            {
+                if let Ok(parsed) = serde_json::from_str::<AxPayload>(&json_str) {
+                    if let Some(t) = parsed.title {
+                        if !t.is_empty() && info.window_title.is_empty() {
+                            info.window_title = t;
+                        }
+                    }
+                    if parsed.url.is_some() {
+                        info.url = parsed.url;
+                    }
+                    if let Some(txt) = parsed.text {
+                        if !txt.trim().is_empty() {
+                            ax_text = Some(txt);
+                        }
+                    }
+                }
+            }
+        }
+
+        if info.url.is_none() && info.pid != Some(self_pid) {
+            info.url =
+                fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+        }
+    }
+
+    WindowContext { info, ax_text }
+}
+
+impl WindowInspector for DefaultWindowInspector {
+    fn inspect_active_window(&self) -> Result<WindowContext> {
+        let info = inspect_focused_window_basic();
+        Ok(enrich_window_with_ax_and_url(info))
+    }
+
+    fn inspect_active_window_guarded(
+        &self,
+        need_url_for_privacy: bool,
+        is_blocked: &dyn Fn(&ActiveWindowInfo) -> Option<String>,
+    ) -> Result<(WindowContext, Option<String>)> {
+        let info = inspect_focused_window_for_privacy(need_url_for_privacy);
+        if let Some(reason) = is_blocked(&info) {
+            return Ok((
+                WindowContext {
+                    info,
+                    ax_text: None,
+                },
+                Some(reason),
+            ));
+        }
+        let ctx = enrich_window_with_ax_and_url(info);
+        // Re-check after AX/URL enrichment in case a browser URL was discovered via AX.
+        let reason = is_blocked(&ctx.info);
+        if reason.is_some() {
+            return Ok((
+                WindowContext {
+                    info: ctx.info,
+                    ax_text: None,
+                },
+                reason,
+            ));
+        }
+        Ok((ctx, None))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_browser_url_script(app_name: &str) -> Option<&'static str> {
+    match app_name.trim().to_lowercase().as_str() {
+        "google chrome" => Some(
+            "tell application \"Google Chrome\" to if (count of windows) > 0 then get URL of active tab of front window",
+        ),
+        "google chrome canary" => Some(
+            "tell application \"Google Chrome Canary\" to if (count of windows) > 0 then get URL of active tab of front window",
+        ),
+        "brave browser" => Some(
+            "tell application \"Brave Browser\" to if (count of windows) > 0 then get URL of active tab of front window",
+        ),
+        "microsoft edge" => Some(
+            "tell application \"Microsoft Edge\" to if (count of windows) > 0 then get URL of active tab of front window",
+        ),
+        "chromium" => Some(
+            "tell application \"Chromium\" to if (count of windows) > 0 then get URL of active tab of front window",
+        ),
+        "vivaldi" => Some(
+            "tell application \"Vivaldi\" to if (count of windows) > 0 then get URL of active tab of front window",
+        ),
+        "arc" => Some(
+            "tell application \"Arc\" to if (count of windows) > 0 then get URL of active tab of front window",
+        ),
+        "safari" => Some(
+            "tell application \"Safari\" to if (count of windows) > 0 then get URL of front document",
+        ),
+        "safari technology preview" => Some(
+            "tell application \"Safari Technology Preview\" to if (count of windows) > 0 then get URL of front document",
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct CachedBrowserUrl {
+    pid: Option<u32>,
+    app_name: String,
+    window_title: String,
+    url: Option<String>,
+    fetched_at: std::time::Instant,
+}
+
+#[cfg(target_os = "macos")]
+fn fetch_macos_browser_url_cached(
+    pid: Option<u32>,
+    app_name: &str,
+    window_title: &str,
+) -> Option<String> {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    macos_browser_url_script(app_name)?;
+
+    static CACHE: OnceLock<Mutex<Option<CachedBrowserUrl>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock();
+        if let Some(entry) = guard.as_ref() {
+            let ttl = if entry.url.is_some() {
+                Duration::from_secs(5)
+            } else {
+                // Negative-cache failed osascript calls (e.g. Automation permission denied)
+                // for 60s so we don't respawn osascript every 5s.
+                Duration::from_secs(60)
+            };
+            // For negative cache entries (e.g. Automation permission denied), match by (pid, app_name)
+            // alone so switching browser tabs does not defeat the 60s negative cache.
+            if entry.pid == pid
+                && entry.app_name == app_name
+                && (entry.url.is_none() || entry.window_title == window_title)
+                && entry.fetched_at.elapsed() < ttl
+            {
+                return entry.url.clone();
+            }
+        }
+    }
+
+    let url = fetch_macos_browser_url(app_name);
+    *cache.lock() = Some(CachedBrowserUrl {
+        pid,
+        app_name: app_name.to_string(),
+        window_title: window_title.to_string(),
+        url: url.clone(),
+        fetched_at: Instant::now(),
+    });
+    url
+}
+
+#[cfg(target_os = "macos")]
+fn fetch_macos_browser_url(app_name: &str) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let script = macos_browser_url_script(app_name)?;
+    let mut child = std::process::Command::new("osascript")
+        .args(["-e", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    if !status.success() {
+        return None;
+    }
+    let mut stdout_buf = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout_buf);
+    }
+    let url = stdout_buf.trim().to_string();
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn browser_url_script_does_not_match_non_browsers_containing_arc_or_edge() {
+        assert!(macos_browser_url_script("Archive Utility").is_none());
+        assert!(macos_browser_url_script("Knowledge Base").is_none());
+        assert!(macos_browser_url_script("Arc").is_some());
+        assert!(macos_browser_url_script("Google Chrome").is_some());
+        assert!(macos_browser_url_script("Safari").is_some());
+    }
+
+    #[test]
+    fn resolve_non_self_window_preserves_target_when_hud_is_focused() {
+        let mut cache = None;
+        let editor = ActiveWindowInfo {
+            app_name: "Code".to_string(),
+            window_title: "App.tsx".to_string(),
+            pid: Some(200),
+            ..Default::default()
+        };
+        let first = resolve_non_self_window(editor.clone(), 100, || None, &mut cache);
+        assert_eq!(first.pid, Some(200));
+
+        // When HUD (pid 100) becomes active, fall back to cached non-HUD window if Z-order returns None.
+        let hud = ActiveWindowInfo {
+            app_name: "Computer HUD".to_string(),
+            window_title: "Computer HUD".to_string(),
+            pid: Some(100),
+            ..Default::default()
+        };
+        let kept = resolve_non_self_window(hud.clone(), 100, || None, &mut cache);
+        assert_eq!(kept.pid, Some(200));
+        assert_eq!(kept.app_name, "Code");
+
+        // When Z-order underneath lookup finds a newer app (pid 300), prefer it and update cache.
+        let browser = ActiveWindowInfo {
+            app_name: "Chrome".to_string(),
+            window_title: "Docs".to_string(),
+            pid: Some(300),
+            ..Default::default()
+        };
+        let updated = resolve_non_self_window(hud, 100, || Some(browser), &mut cache);
+        assert_eq!(updated.pid, Some(300));
+        assert_eq!(cache.as_ref().and_then(|w| w.pid), Some(300));
+    }
+
+    #[test]
+    fn derive_granular_context_handles_slack_browser_ide_and_generic_ax() {
+        // 1. Slack channel via AX focused placeholder
+        let slack_win = ActiveWindowInfo {
+            app_name: "Slack".into(),
+            window_title: "Acme - Slack".into(),
+            ..Default::default()
+        };
+        let slack_ax = AxFocusedContext {
+            focused_label: Some("Message #engineering".into()),
+            ..Default::default()
+        };
+        let (lbl, key) = derive_granular_context(&slack_win, Some(&slack_ax));
+        assert_eq!(lbl.as_deref(), Some("Message #engineering"));
+        assert_eq!(key.as_deref(), Some("app:slack|chat:message #engineering"));
+
+        // 2. Browser tab with URL
+        let chrome_win = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "PR #42 Fix mic - Google Chrome".into(),
+            url: Some("https://www.github.com/org/repo/pull/42".into()),
+            ..Default::default()
+        };
+        let (lbl, key) = derive_granular_context(&chrome_win, None);
+        assert_eq!(lbl.as_deref(), Some("github.com · PR #42 Fix mic"));
+        assert_eq!(key.as_deref(), Some("web:github.com|pr #42 fix mic"));
+
+        // 3. Native app with AXDocument path (Xcode / Terminal / TextEdit)
+        let term_win = ActiveWindowInfo {
+            app_name: "Terminal".into(),
+            window_title: "zsh".into(),
+            ..Default::default()
+        };
+        let term_ax = AxFocusedContext {
+            window_document: Some("file:///Users/dev/mycode/computer-hud/".into()),
+            ..Default::default()
+        };
+        let (lbl, key) = derive_granular_context(&term_win, Some(&term_ax));
+        assert_eq!(lbl.as_deref(), Some("mycode / computer-hud"));
+        assert_eq!(key.as_deref(), Some("app:terminal|doc:mycode / computer-hud"));
+
+        // 4. Generic Electron app with static title + AX landmark (ignores generic input placeholders)
+        let generic_win = ActiveWindowInfo {
+            app_name: "Linear".into(),
+            window_title: "Linear".into(),
+            ..Default::default()
+        };
+        let generic_ax = AxFocusedContext {
+            focused_label: Some("Type a message...".into()),
+            landmark: Some("ENG-335 Voice Latency".into()),
+            ..Default::default()
+        };
+        let (lbl, key) = derive_granular_context(&generic_win, Some(&generic_ax));
+        assert_eq!(lbl.as_deref(), Some("ENG-335 Voice Latency"));
+        assert_eq!(key.as_deref(), Some("app:linear|ax:eng-335 voice latency"));
+    }
+
+    #[test]
+    fn clean_window_title_handles_multibyte_utf8_prefix_without_panicking() {
+        // Repro: '●' is 3 UTF-8 bytes; when `t.len() - suffix.len()` landed inside byte 1..2,
+        // slicing `&t[split..]` panicked a tokio worker thread.
+        assert_eq!(
+            clean_window_title_for_app("Cursor", "● a.rs — Cursor").as_deref(),
+            Some("● a.rs")
+        );
+        // Exact length where `t.len() - suffix.len() == 1` inside '●' (bytes 0..3):
+        // " — " (5 bytes) + "App" (3 bytes) = 8 bytes; "●123456" = 9 bytes -> split = 1!
+        assert_eq!(
+            clean_window_title_for_app("App", "●123456").as_deref(),
+            Some("●123456")
+        );
+    }
+}

@@ -1,0 +1,277 @@
+import { memo, useEffect, useRef, useState } from "react";
+import {
+  Camera,
+  Check,
+  ClipboardCopy,
+  Flag,
+  Loader2,
+  Mic,
+  MicOff,
+  Send,
+  Square,
+  X,
+} from "lucide-react";
+import { AudioLevelBars } from "./AudioLevelBars";
+import type { AgentTargetKind, PromptPreset, VoiceState } from "../types";
+
+const PROMPT_VOICE_SCALES = [0.5, 1.0, 0.7] as const;
+
+interface Props {
+  voiceState: VoiceState;
+  callActive: boolean;
+  flaggedCount?: number;
+  activeTargetKind?: AgentTargetKind;
+  isStreaming: boolean;
+  pttHotkeyLabel: string;
+  captureAskHotkeyLabel: string;
+  codePresets: PromptPreset[];
+  activePresetId?: string;
+  onToggleVoice: () => void;
+  onSubmitPrompt: (text?: string) => Promise<void>;
+  onCopyAgentBrief?: (text?: string) => Promise<void>;
+  onCancelStream: () => void;
+  onSelectPreset: (presetId: string) => void;
+  onClearFlags?: () => void;
+}
+
+/**
+ * Isolated bottom prompt composer so keystrokes never re-render App or the card feed.
+ */
+export const PromptBar = memo(function PromptBar({
+  voiceState,
+  callActive,
+  flaggedCount = 0,
+  activeTargetKind,
+  isStreaming,
+  pttHotkeyLabel,
+  captureAskHotkeyLabel,
+  codePresets,
+  activePresetId,
+  onToggleVoice,
+  onSubmitPrompt,
+  onCopyAgentBrief,
+  onCancelStream,
+  onSelectPreset,
+  onClearFlags,
+}: Props) {
+  const [promptInput, setPromptInput] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [copyingBrief, setCopyingBrief] = useState(false);
+  const [copiedBrief, setCopiedBrief] = useState(false);
+  const copiedBriefTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedBriefTimerRef.current !== null) {
+        window.clearTimeout(copiedBriefTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    const text = promptInput.trim();
+    setPromptInput("");
+    setSubmitting(true);
+    try {
+      await onSubmitPrompt(text || undefined);
+    } catch {
+      // Restore draft if IPC request fails
+      if (text) {
+        setPromptInput(text);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCopyBrief = async () => {
+    if (!onCopyAgentBrief || copyingBrief) return;
+    setCopyingBrief(true);
+    try {
+      await onCopyAgentBrief(promptInput.trim() || undefined);
+      setCopiedBrief(true);
+      if (copiedBriefTimerRef.current !== null) {
+        window.clearTimeout(copiedBriefTimerRef.current);
+      }
+      copiedBriefTimerRef.current = window.setTimeout(() => {
+        copiedBriefTimerRef.current = null;
+        setCopiedBrief(false);
+      }, 1600);
+    } finally {
+      setCopyingBrief(false);
+    }
+  };
+
+  const selectedPresetId = codePresets.some((p) => p.id === activePresetId)
+    ? activePresetId
+    : codePresets[0]?.id ?? "";
+
+  return (
+    <div className="shrink-0 border-t border-white/10 bg-[#10141e] px-3 py-2.5">
+      {flaggedCount > 0 && (
+        <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg border border-amber-400/25 bg-amber-500/[0.08] px-2 py-1 text-[10px] text-amber-100/90">
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <Flag className="h-2.5 w-2.5 shrink-0 fill-amber-400/35 text-amber-300" />
+            <span className="truncate">
+              {flaggedCount} flagged{" "}
+              {flaggedCount === 1 ? "excerpt" : "excerpts"} attached to your
+              next question
+            </span>
+          </span>
+          {onClearFlags && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onClearFlags}
+              aria-label="Clear flagged excerpts"
+              title="Clear flagged excerpts"
+              className="rounded p-0.5 text-amber-200/70 transition hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      )}
+
+      <form
+        onSubmit={handleSubmit}
+        className={`flex items-center gap-1.5 rounded-xl border bg-[#161c28] px-2.5 py-1.5 transition ${
+          voiceState === "listening"
+            ? "border-rose-400/55"
+            : "border-white/12 focus-within:border-sky-400/50"
+        }`}
+      >
+        {!callActive && (
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onToggleVoice}
+            disabled={voiceState === "transcribing"}
+            aria-label={
+              voiceState === "listening"
+                ? "Stop recording and send"
+                : "Speak to HUD"
+            }
+            title={`Speak (${pttHotkeyLabel})`}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition disabled:opacity-60 ${
+              voiceState === "listening"
+                ? "bg-rose-500/25 text-rose-100"
+                : voiceState === "transcribing"
+                  ? "bg-amber-500/20 text-amber-200"
+                  : "text-slate-300 hover:bg-white/10 hover:text-white"
+            }`}
+          >
+            {voiceState === "listening" ? (
+              <>
+                <MicOff className="h-3.5 w-3.5 text-rose-300" />
+                <AudioLevelBars
+                  channel="voice"
+                  scales={PROMPT_VOICE_SCALES}
+                  gain={3.2}
+                  minRatio={0.22}
+                  className="flex h-3 items-end gap-[2px]"
+                  barClassName="w-[2px] rounded-full bg-rose-300 transition-transform duration-75"
+                />
+              </>
+            ) : voiceState === "transcribing" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Mic className="h-3.5 w-3.5 text-rose-300/90" />
+            )}
+          </button>
+        )}
+
+        <input
+          aria-label="Prompt input"
+          className="min-w-0 flex-1 bg-transparent px-1 text-[12.5px] text-slate-100 placeholder-slate-400 focus:outline-none select-text"
+          placeholder={
+            voiceState === "listening"
+              ? `Listening... tap ${pttHotkeyLabel} to stop`
+              : flaggedCount > 0
+                ? "Ask about your flagged phrases or transcript..."
+                : callActive
+                  ? "Ask a question against the transcript or Dashcam memory..."
+                  : activeTargetKind === "focusedAppAiDraft"
+                    ? "Describe what AI should draft & paste..."
+                    : "Ask about your screen or Dashcam memory..."
+          }
+          value={promptInput}
+          onChange={(e) => setPromptInput(e.target.value)}
+        />
+
+        {onCopyAgentBrief && !isStreaming && (
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleCopyBrief()}
+            disabled={copyingBrief}
+            aria-label="Copy agent brief"
+            title="Copy slim agent brief + screenshot path to clipboard"
+            className="shrink-0 rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white disabled:opacity-50"
+          >
+            {copyingBrief ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : copiedBrief ? (
+              <Check className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <ClipboardCopy className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+
+        {isStreaming ? (
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onCancelStream}
+            aria-label="Stop streaming"
+            className="shrink-0 rounded-lg bg-rose-500/20 p-1.5 text-rose-200 hover:bg-rose-500/30"
+            title="Stop"
+          >
+            <Square className="h-3.5 w-3.5 fill-current" />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={submitting}
+            aria-label="Send prompt with screen"
+            className="shrink-0 rounded-lg bg-sky-500/25 p-1.5 text-sky-100 transition hover:bg-sky-500/35 disabled:opacity-50"
+            title={`Capture screen & ask (${captureAskHotkeyLabel})`}
+          >
+            {promptInput.trim() ? (
+              <Send className="h-3.5 w-3.5" />
+            ) : (
+              <Camera className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+      </form>
+
+      {!callActive &&
+        codePresets.length > 0 &&
+        activeTargetKind === "directVlm" && (
+          <div className="mt-1.5 flex items-center justify-between px-0.5 text-[10.5px] text-slate-400">
+            <span>Style</span>
+            <select
+              aria-label="Assistant style"
+              value={selectedPresetId}
+              onChange={(e) => onSelectPreset(e.target.value)}
+              className="shrink-0 rounded-md bg-transparent px-1 py-0.5 text-right text-[10.5px] text-slate-300 transition hover:bg-white/8 hover:text-white focus:outline-none"
+            >
+              {codePresets.map((p) => (
+                <option
+                  key={p.id}
+                  value={p.id}
+                  className="bg-slate-900 text-slate-100"
+                >
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+    </div>
+  );
+});

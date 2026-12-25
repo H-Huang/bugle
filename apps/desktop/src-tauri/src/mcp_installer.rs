@@ -1,0 +1,1012 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+
+const RULE_MARKER_START: &str = "<!-- computer-hud-mcp:start -->";
+const RULE_MARKER_END: &str = "<!-- computer-hud-mcp:end -->";
+
+const TOML_MARKER_START: &str = "# >>> computer-hud-mcp >>>";
+const TOML_MARKER_END: &str = "# <<< computer-hud-mcp <<<";
+
+const CORE_AUTO_CONTEXT_RULE_BODY: &str = "\
+You have access to the `computer-hud` MCP server, which observes the user's live desktop screen, recent app/browser transitions, and diarized voice/call transcripts (always respecting Privacy Guard).
+Whenever the user refers to what they are currently seeing, watching, reading, or hearing (\"this page\", \"this video\", \"this bug\", \"look at this\", \"what I was just looking at\", \"my call\", or a `[HUD Context | ...]` pointer), proactively call `computer-hud` MCP tools before asking them to paste context:
+- `get_current_context` — active app, title, URL, extracted Accessibility/OCR text, recent transcripts, and latest screenshot path.
+- `capture_screen` — take a fresh screenshot right now when visual layout/pixels matter.
+- `get_timeline` — chronological recent app/tab switches and spoken turns.
+- `search_memory` — full-text search across past screens and diarized transcripts.
+- `get_transcript_window` — recent spoken/meeting quotes.";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpClientStatus {
+    pub id: String,
+    pub name: String,
+    pub config_path: String,
+    pub detected: bool,
+    pub configured: bool,
+    pub needs_update: bool,
+    pub rule_path: Option<String>,
+    pub rule_installed: bool,
+    pub binary_path: String,
+    pub binary_available: bool,
+    pub restart_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpInstallResult {
+    pub client: McpClientStatus,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigFormat {
+    JsonMcpServers,
+    CodexToml,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleKind {
+    AntigravityRuleFile,
+    CursorMdcFile,
+    FencedMarkdownBlock,
+}
+
+struct ClientSpec {
+    id: &'static str,
+    name: &'static str,
+    config_path: PathBuf,
+    config_format: ConfigFormat,
+    detect_dir: PathBuf,
+    rule_spec: Option<(PathBuf, RuleKind)>,
+    restart_hint: &'static str,
+}
+
+fn mcp_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "computer-hud-mcp.exe"
+    } else {
+        "computer-hud-mcp"
+    }
+}
+
+/// Resolves the best path to the `computer-hud-mcp` stdio proxy binary and whether it exists on disk.
+pub fn resolve_mcp_binary_path() -> (String, bool) {
+    let bin_name = mcp_binary_name();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(bin_name));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join(bin_name));
+                if let Some(target_root) = parent.parent() {
+                    candidates.push(target_root.join("debug").join(bin_name));
+                    candidates.push(target_root.join("release").join(bin_name));
+                }
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join(bin_name));
+        }
+    }
+
+    for candidate in candidates {
+        if candidate.is_file() {
+            return (candidate.to_string_lossy().into_owned(), true);
+        }
+    }
+
+    (bin_name.to_string(), false)
+}
+
+fn known_clients() -> Vec<ClientSpec> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+
+    let claude_desktop_dir = if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("Claude")
+    } else if cfg!(target_os = "windows") {
+        dirs::config_dir()
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Claude")
+    } else {
+        dirs::config_dir()
+            .unwrap_or_else(|| home.join(".config"))
+            .join("Claude")
+    };
+
+    vec![
+        ClientSpec {
+            id: "antigravity",
+            name: "Antigravity",
+            config_path: home
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json"),
+            config_format: ConfigFormat::JsonMcpServers,
+            detect_dir: home.join(".gemini").join("config"),
+            rule_spec: Some((
+                home.join(".gemini")
+                    .join("config")
+                    .join("rules")
+                    .join("computer-hud.md"),
+                RuleKind::AntigravityRuleFile,
+            )),
+            restart_hint: "Antigravity hot-reloads MCP automatically; start a new chat to pick up rule changes.",
+        },
+        ClientSpec {
+            id: "claude-code",
+            name: "Claude Code",
+            config_path: home.join(".claude.json"),
+            config_format: ConfigFormat::JsonMcpServers,
+            detect_dir: home.join(".claude"),
+            rule_spec: Some((
+                home.join(".claude").join("CLAUDE.md"),
+                RuleKind::FencedMarkdownBlock,
+            )),
+            restart_hint: "Start a new Claude Code session (or run /mcp) to activate.",
+        },
+        ClientSpec {
+            id: "codex",
+            name: "Codex",
+            config_path: home.join(".codex").join("config.toml"),
+            config_format: ConfigFormat::CodexToml,
+            detect_dir: home.join(".codex"),
+            rule_spec: Some((
+                home.join(".codex").join("AGENTS.md"),
+                RuleKind::FencedMarkdownBlock,
+            )),
+            restart_hint: "Start a new Codex session to activate.",
+        },
+        ClientSpec {
+            id: "cursor",
+            name: "Cursor",
+            config_path: home.join(".cursor").join("mcp.json"),
+            config_format: ConfigFormat::JsonMcpServers,
+            detect_dir: home.join(".cursor"),
+            rule_spec: Some((
+                home.join(".cursor").join("rules").join("computer-hud.mdc"),
+                RuleKind::CursorMdcFile,
+            )),
+            restart_hint: "Reload MCP servers in Cursor Settings → MCP to activate.",
+        },
+        ClientSpec {
+            id: "claude-desktop",
+            name: "Claude Desktop",
+            config_path: claude_desktop_dir.join("claude_desktop_config.json"),
+            config_format: ConfigFormat::JsonMcpServers,
+            detect_dir: claude_desktop_dir,
+            rule_spec: None,
+            restart_hint: "Restart Claude Desktop to activate.",
+        },
+    ]
+}
+
+fn atomic_write_file(
+    target_path: &Path,
+    contents: &[u8],
+    existing_perms: Option<std::fs::Permissions>,
+) -> Result<(), String> {
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+    }
+
+    let tmp_name = format!(
+        ".{}.computer-hud.tmp.{}.{}",
+        target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cfg"),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = target_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+
+    std::fs::write(&tmp_path, contents)
+        .map_err(|e| format!("Failed to write temp file {}: {e}", tmp_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(perms) = existing_perms {
+            let _ = std::fs::set_permissions(&tmp_path, perms);
+        } else {
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = existing_perms;
+
+    std::fs::rename(&tmp_path, target_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to atomically replace {}: {e}", target_path.display())
+    })
+}
+
+fn inspect_client_spec(
+    spec: &ClientSpec,
+    port: u16,
+    binary_path: &str,
+    binary_available: bool,
+) -> McpClientStatus {
+    let detected = spec.config_path.is_file() || spec.detect_dir.is_dir();
+    let (configured, needs_update) = match spec.config_format {
+        ConfigFormat::JsonMcpServers => {
+            inspect_existing_json_mcp_entry(&spec.config_path, port, binary_path, binary_available)
+        }
+        ConfigFormat::CodexToml => {
+            inspect_existing_codex_toml_entry(&spec.config_path, port, binary_path, binary_available)
+        }
+    };
+
+    let (rule_path, rule_installed) = match spec.rule_spec.as_ref() {
+        Some((path, kind)) => (
+            Some(path.to_string_lossy().into_owned()),
+            inspect_rule_installed(path, *kind),
+        ),
+        None => (None, false),
+    };
+
+    McpClientStatus {
+        id: spec.id.to_string(),
+        name: spec.name.to_string(),
+        config_path: spec.config_path.to_string_lossy().into_owned(),
+        detected,
+        configured,
+        needs_update,
+        rule_path,
+        rule_installed,
+        binary_path: binary_path.to_string(),
+        binary_available,
+        restart_hint: spec.restart_hint.to_string(),
+    }
+}
+
+fn inspect_existing_json_mcp_entry(
+    config_path: &Path,
+    port: u16,
+    expected_binary_path: &str,
+    binary_available: bool,
+) -> (bool, bool) {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return (false, false);
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return (false, false);
+    };
+    let Some(entry) = parsed
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("computer-hud"))
+        .and_then(Value::as_object)
+    else {
+        return (false, false);
+    };
+
+    let cmd = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let url = entry
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if cmd.is_empty() && url.is_empty() {
+        return (false, false);
+    }
+
+    let expected_port = port.to_string();
+    let configured_port = entry
+        .get("env")
+        .and_then(Value::as_object)
+        .and_then(|e| e.get("COMPUTER_HUD_PORT"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let port_mismatch = !cmd.is_empty() && configured_port != expected_port;
+    let cmd_missing_on_disk = !cmd.is_empty()
+        && binary_available
+        && cmd != expected_binary_path
+        && !Path::new(cmd).is_file();
+
+    (true, port_mismatch || cmd_missing_on_disk)
+}
+
+/// Strips a trailing `# ...` TOML comment while respecting single/double quoted strings
+/// and backslash escapes inside double-quoted strings.
+fn strip_toml_inline_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return line[..idx].trim_end(),
+                _ => {}
+            }
+        }
+    }
+    line.trim_end()
+}
+
+fn strip_codex_computer_hud_sections(raw: &str) -> String {
+    // 1. Strip fenced block if present
+    let mut cleaned = raw.to_string();
+    if let (Some(start), Some(end)) = (
+        cleaned.find(TOML_MARKER_START),
+        cleaned.find(TOML_MARKER_END),
+    ) {
+        if end >= start {
+            let after_end = end + TOML_MARKER_END.len();
+            let before = cleaned[..start].trim_end_matches('\n');
+            let after = cleaned[after_end..].trim_start_matches('\n');
+            cleaned = match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => format!("{after}\n"),
+                (false, true) => format!("{before}\n"),
+                (false, false) => format!("{before}\n\n{after}\n"),
+            };
+        }
+    }
+
+    // 2. Also strip any unfenced `[mcp_servers.computer-hud]` / `[mcp_servers.computer-hud.env]` tables
+    let mut out_lines: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for line in cleaned.lines() {
+        let code = strip_toml_inline_comment(line).trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            let header = code.trim_matches(|c| c == '[' || c == ']').trim();
+            skipping = header == "mcp_servers.computer-hud"
+                || header == "mcp_servers.\"computer-hud\""
+                || header.starts_with("mcp_servers.computer-hud.")
+                || header.starts_with("mcp_servers.\"computer-hud\".");
+        }
+        if !skipping {
+            out_lines.push(line);
+        }
+    }
+
+    let joined = out_lines.join("\n");
+    let trimmed = joined.trim_end();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
+fn inspect_existing_codex_toml_entry(
+    config_path: &Path,
+    port: u16,
+    expected_binary_path: &str,
+    binary_available: bool,
+) -> (bool, bool) {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return (false, false);
+    };
+
+    let mut in_main = false;
+    let mut in_env = false;
+    let mut found_section = false;
+    let mut cmd = String::new();
+    let mut configured_port = String::new();
+
+    for line in raw.lines() {
+        let code = strip_toml_inline_comment(line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with('[') && code.ends_with(']') {
+            let header = code.trim_matches(|c| c == '[' || c == ']').trim();
+            in_main = header == "mcp_servers.computer-hud"
+                || header == "mcp_servers.\"computer-hud\"";
+            in_env = header == "mcp_servers.computer-hud.env"
+                || header == "mcp_servers.\"computer-hud\".env";
+            if in_main {
+                found_section = true;
+            }
+            continue;
+        }
+        if let Some((k, v)) = code.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if in_main && key == "command" {
+                cmd = val.to_string();
+            } else if in_env && key == "COMPUTER_HUD_PORT" {
+                configured_port = val.to_string();
+            }
+        }
+    }
+
+    if !found_section || cmd.is_empty() {
+        return (false, false);
+    }
+
+    let expected_port = port.to_string();
+    let port_mismatch = configured_port != expected_port;
+    let cmd_missing = binary_available
+        && cmd != expected_binary_path
+        && !Path::new(&cmd).is_file();
+    (true, port_mismatch || cmd_missing)
+}
+
+fn toml_escape_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Atomically merges `[mcp_servers.computer-hud]` into Codex's `config.toml`.
+pub fn upsert_codex_toml_mcp_entry(
+    config_path: &Path,
+    binary_path: &str,
+    port: u16,
+) -> Result<(), String> {
+    let existing_perms = std::fs::metadata(config_path).ok().map(|m| m.permissions());
+    let existing = if config_path.is_file() {
+        std::fs::read_to_string(config_path)
+            .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?
+    } else {
+        String::new()
+    };
+
+    let base = strip_codex_computer_hud_sections(&existing);
+    let block = format!(
+        "{TOML_MARKER_START}\n[mcp_servers.computer-hud]\ncommand = \"{}\"\n\n[mcp_servers.computer-hud.env]\nCOMPUTER_HUD_PORT = \"{port}\"\n{TOML_MARKER_END}\n",
+        toml_escape_string(binary_path)
+    );
+    let next = if base.trim().is_empty() {
+        block
+    } else {
+        format!("{}\n{block}", base.trim_end_matches('\n'))
+    };
+
+    atomic_write_file(config_path, next.as_bytes(), existing_perms)
+}
+
+/// Atomically removes ONLY `[mcp_servers.computer-hud]` from Codex's `config.toml`.
+pub fn remove_codex_toml_mcp_entry(config_path: &Path) -> Result<(), String> {
+    if !config_path.is_file() {
+        return Ok(());
+    }
+    let existing_perms = std::fs::metadata(config_path).ok().map(|m| m.permissions());
+    let existing = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
+    let next = strip_codex_computer_hud_sections(&existing);
+    atomic_write_file(config_path, next.as_bytes(), existing_perms)
+}
+
+/// Atomically merges `mcpServers["computer-hud"]` into a client's JSON config file while
+/// preserving every other key, server entry, and Unix file permission mode.
+pub fn upsert_mcp_entry_in_file(
+    config_path: &Path,
+    binary_path: &str,
+    port: u16,
+) -> Result<(), String> {
+    let existing_perms = std::fs::metadata(config_path).ok().map(|m| m.permissions());
+
+    let mut root: Value = if config_path.is_file() {
+        let raw = std::fs::read_to_string(config_path)
+            .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str::<Value>(&raw).map_err(|e| {
+                format!(
+                    "Existing config {} is not valid JSON (left untouched): {e}",
+                    config_path.display()
+                )
+            })?
+        }
+    } else {
+        json!({})
+    };
+
+    let root_obj = root.as_object_mut().ok_or_else(|| {
+        format!(
+            "Existing config {} root must be a JSON object (left untouched)",
+            config_path.display()
+        )
+    })?;
+
+    if !root_obj.contains_key("mcpServers") {
+        root_obj.insert("mcpServers".to_string(), Value::Object(Map::new()));
+    }
+    let servers_obj = root_obj
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            format!(
+                "Existing config {} has a non-object `mcpServers` field (left untouched)",
+                config_path.display()
+            )
+        })?;
+
+    servers_obj.insert(
+        "computer-hud".to_string(),
+        json!({
+            "command": binary_path,
+            "env": {
+                "COMPUTER_HUD_PORT": port.to_string()
+            }
+        }),
+    );
+
+    let serialized = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Failed to serialize MCP config JSON: {e}"))?
+        + "\n";
+
+    atomic_write_file(config_path, serialized.as_bytes(), existing_perms)
+}
+
+/// Atomically removes ONLY `mcpServers["computer-hud"]` from a client's JSON config file.
+pub fn remove_mcp_entry_from_file(config_path: &Path) -> Result<(), String> {
+    if !config_path.is_file() {
+        return Ok(());
+    }
+    let existing_perms = std::fs::metadata(config_path).ok().map(|m| m.permissions());
+    let raw = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    let mut root = serde_json::from_str::<Value>(&raw).map_err(|e| {
+        format!(
+            "Existing config {} is not valid JSON (left untouched): {e}",
+            config_path.display()
+        )
+    })?;
+    let Some(servers_obj) = root
+        .as_object_mut()
+        .and_then(|o| o.get_mut("mcpServers"))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    if servers_obj.remove("computer-hud").is_none() {
+        return Ok(());
+    }
+
+    let serialized = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Failed to serialize MCP config JSON: {e}"))?
+        + "\n";
+    atomic_write_file(config_path, serialized.as_bytes(), existing_perms)
+}
+
+fn inspect_rule_installed(rule_path: &Path, kind: RuleKind) -> bool {
+    match kind {
+        RuleKind::AntigravityRuleFile | RuleKind::CursorMdcFile => rule_path.is_file(),
+        RuleKind::FencedMarkdownBlock => std::fs::read_to_string(rule_path)
+            .map(|raw| raw.contains(RULE_MARKER_START) && raw.contains(RULE_MARKER_END))
+            .unwrap_or(false),
+    }
+}
+
+fn strip_fenced_markdown_block(raw: &str) -> String {
+    let Some(start) = raw.find(RULE_MARKER_START) else {
+        return raw.to_string();
+    };
+    let Some(end) = raw.find(RULE_MARKER_END) else {
+        return raw.to_string();
+    };
+    if end < start {
+        return raw.to_string();
+    }
+    let after_end = end + RULE_MARKER_END.len();
+    let before = raw[..start].trim_end_matches('\n');
+    let after = raw[after_end..].trim_start_matches('\n');
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!("{after}\n"),
+        (false, true) => format!("{before}\n"),
+        (false, false) => format!("{before}\n\n{after}\n"),
+    }
+}
+
+fn apply_rule_for_path(rule_path: &Path, kind: RuleKind, enabled: bool) -> Result<(), String> {
+    match kind {
+        RuleKind::AntigravityRuleFile => {
+            if enabled {
+                let content = format!(
+                    "---\ntrigger: always_on\n---\n\n# Computer HUD Live Screen & Audio Context\n\n{CORE_AUTO_CONTEXT_RULE_BODY}\n"
+                );
+                let existing_perms = std::fs::metadata(rule_path).ok().map(|m| m.permissions());
+                atomic_write_file(rule_path, content.as_bytes(), existing_perms)
+            } else if rule_path.is_file() {
+                std::fs::remove_file(rule_path)
+                    .map_err(|e| format!("Failed to remove rule {}: {e}", rule_path.display()))
+            } else {
+                Ok(())
+            }
+        }
+        RuleKind::CursorMdcFile => {
+            if enabled {
+                let content = format!(
+                    "---\ndescription: Pull live screen, recent window, and audio context from Computer HUD MCP\nalwaysApply: true\n---\n\n{CORE_AUTO_CONTEXT_RULE_BODY}\n"
+                );
+                let existing_perms = std::fs::metadata(rule_path).ok().map(|m| m.permissions());
+                atomic_write_file(rule_path, content.as_bytes(), existing_perms)
+            } else if rule_path.is_file() {
+                std::fs::remove_file(rule_path)
+                    .map_err(|e| format!("Failed to remove rule {}: {e}", rule_path.display()))
+            } else {
+                Ok(())
+            }
+        }
+        RuleKind::FencedMarkdownBlock => {
+            let existing_perms = std::fs::metadata(rule_path).ok().map(|m| m.permissions());
+            let existing = if rule_path.is_file() {
+                std::fs::read_to_string(rule_path)
+                    .map_err(|e| format!("Failed to read {}: {e}", rule_path.display()))?
+            } else {
+                String::new()
+            };
+            let cleaned = strip_fenced_markdown_block(&existing);
+            if !enabled {
+                if existing == cleaned {
+                    return Ok(());
+                }
+                return atomic_write_file(rule_path, cleaned.as_bytes(), existing_perms);
+            }
+            let block = format!(
+                "{RULE_MARKER_START}\n## Computer HUD Live Context (MCP)\n\n{CORE_AUTO_CONTEXT_RULE_BODY}\n{RULE_MARKER_END}\n"
+            );
+            let next = if cleaned.trim().is_empty() {
+                block
+            } else {
+                format!("{}\n\n{block}", cleaned.trim_end_matches('\n'))
+            };
+            atomic_write_file(rule_path, next.as_bytes(), existing_perms)
+        }
+    }
+}
+
+/// Inspects all supported local coding agents and reports whether Computer HUD MCP & auto-query
+/// rules are wired in.
+pub fn inspect_mcp_clients(port: u16) -> Vec<McpClientStatus> {
+    let (binary_path, binary_available) = resolve_mcp_binary_path();
+    known_clients()
+        .iter()
+        .map(|spec| inspect_client_spec(spec, port, &binary_path, binary_available))
+        .collect()
+}
+
+/// Wires Computer HUD MCP (and optionally its always-on auto-query rule) into a supported agent.
+pub fn install_mcp_for_client(
+    client_id: &str,
+    port: u16,
+    include_rule: bool,
+) -> Result<McpInstallResult, String> {
+    let clients = known_clients();
+    let spec = clients
+        .iter()
+        .find(|c| c.id == client_id)
+        .ok_or_else(|| format!("Unknown MCP client '{client_id}'"))?;
+
+    let (binary_path, binary_available) = resolve_mcp_binary_path();
+    match spec.config_format {
+        ConfigFormat::JsonMcpServers => {
+            upsert_mcp_entry_in_file(&spec.config_path, &binary_path, port)?;
+        }
+        ConfigFormat::CodexToml => {
+            upsert_codex_toml_mcp_entry(&spec.config_path, &binary_path, port)?;
+        }
+    }
+
+    let mut rule_wired = false;
+    if include_rule {
+        if let Some((rule_path, kind)) = spec.rule_spec.as_ref() {
+            apply_rule_for_path(rule_path, *kind, true)?;
+            rule_wired = true;
+        }
+    }
+
+    let status = inspect_client_spec(spec, port, &binary_path, binary_available);
+    let message = if binary_available {
+        if rule_wired {
+            format!(
+                "Enabled Computer HUD MCP + auto-context rule for {}. {}",
+                spec.name, spec.restart_hint
+            )
+        } else {
+            format!(
+                "Wired Computer HUD MCP into {}. {}",
+                spec.name, spec.restart_hint
+            )
+        }
+    } else {
+        format!(
+            "Wrote Computer HUD MCP config for {} (build `computer-hud-mcp` binary first). {}",
+            spec.name, spec.restart_hint
+        )
+    };
+
+    Ok(McpInstallResult {
+        client: status,
+        message,
+    })
+}
+
+/// Cleanly removes ONLY `computer-hud` from a supported coding agent's MCP config.
+pub fn uninstall_mcp_for_client(client_id: &str, port: u16) -> Result<McpInstallResult, String> {
+    let clients = known_clients();
+    let spec = clients
+        .iter()
+        .find(|c| c.id == client_id)
+        .ok_or_else(|| format!("Unknown MCP client '{client_id}'"))?;
+
+    match spec.config_format {
+        ConfigFormat::JsonMcpServers => remove_mcp_entry_from_file(&spec.config_path)?,
+        ConfigFormat::CodexToml => remove_codex_toml_mcp_entry(&spec.config_path)?,
+    }
+
+    let (binary_path, binary_available) = resolve_mcp_binary_path();
+    let status = inspect_client_spec(spec, port, &binary_path, binary_available);
+    Ok(McpInstallResult {
+        client: status,
+        message: format!("Removed Computer HUD MCP from {}.", spec.name),
+    })
+}
+
+/// Enables or cleanly removes the always-on auto-context agent rule for a supported coding agent.
+pub fn set_mcp_rule_for_client(
+    client_id: &str,
+    port: u16,
+    enabled: bool,
+) -> Result<McpInstallResult, String> {
+    let clients = known_clients();
+    let spec = clients
+        .iter()
+        .find(|c| c.id == client_id)
+        .ok_or_else(|| format!("Unknown MCP client '{client_id}'"))?;
+
+    let (rule_path, kind) = spec
+        .rule_spec
+        .as_ref()
+        .ok_or_else(|| format!("{} uses built-in MCP instructions (no local rule file).", spec.name))?;
+
+    apply_rule_for_path(rule_path, *kind, enabled)?;
+
+    let (binary_path, binary_available) = resolve_mcp_binary_path();
+    let status = inspect_client_spec(spec, port, &binary_path, binary_available);
+    let message = if enabled {
+        format!(
+            "Enabled always-on auto-context rule for {} ({}).",
+            spec.name,
+            rule_path.display()
+        )
+    } else {
+        format!("Disabled auto-context rule for {}.", spec.name)
+    };
+
+    Ok(McpInstallResult {
+        client: status,
+        message,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_and_remove_json_preserves_existing_keys_and_other_mcp_servers() {
+        let dir = std::env::temp_dir().join(format!(
+            "computer-hud-mcp-inst-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("claude.json");
+
+        std::fs::write(
+            &cfg,
+            r#"{
+  "numStartups": 42,
+  "projects": { "/tmp/demo": { "allowedTools": ["Read"] } },
+  "mcpServers": {
+    "linear": { "url": "https://mcp.linear.app/mcp" }
+  }
+}"#,
+        )
+        .unwrap();
+
+        upsert_mcp_entry_in_file(&cfg, "/usr/local/bin/computer-hud-mcp", 38421).unwrap();
+
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed["numStartups"], 42);
+        assert_eq!(parsed["projects"]["/tmp/demo"]["allowedTools"][0], "Read");
+        assert_eq!(
+            parsed["mcpServers"]["linear"]["url"],
+            "https://mcp.linear.app/mcp"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["computer-hud"]["command"],
+            "/usr/local/bin/computer-hud-mcp"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["computer-hud"]["env"]["COMPUTER_HUD_PORT"],
+            "38421"
+        );
+
+        let (configured, needs_update) =
+            inspect_existing_json_mcp_entry(&cfg, 38421, "/usr/local/bin/computer-hud-mcp", false);
+        assert!(configured);
+        assert!(!needs_update);
+
+        let (configured_port, needs_update_port) =
+            inspect_existing_json_mcp_entry(&cfg, 49999, "/usr/local/bin/computer-hud-mcp", false);
+        assert!(configured_port);
+        assert!(needs_update_port);
+
+        // Removing cleanly strips only computer-hud and keeps everything else intact
+        remove_mcp_entry_from_file(&cfg).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(after["numStartups"], 42);
+        assert_eq!(after["mcpServers"]["linear"]["url"], "https://mcp.linear.app/mcp");
+        assert!(after["mcpServers"].get("computer-hud").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_and_remove_codex_toml_preserves_other_sections() {
+        let dir = std::env::temp_dir().join(format!(
+            "computer-hud-codex-toml-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+
+        std::fs::write(
+            &cfg,
+            "model = \"gpt-5\"\n\n[mcp_servers.linear]\nurl = \"https://mcp.linear.app/mcp\"\n",
+        )
+        .unwrap();
+
+        upsert_codex_toml_mcp_entry(&cfg, "/usr/local/bin/computer-hud-mcp", 38421).unwrap();
+        let (configured, needs_update) =
+            inspect_existing_codex_toml_entry(&cfg, 38421, "/usr/local/bin/computer-hud-mcp", false);
+        assert!(configured);
+        assert!(!needs_update);
+
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("model = \"gpt-5\""));
+        assert!(text.contains("[mcp_servers.linear]"));
+        assert!(text.contains("[mcp_servers.computer-hud]"));
+
+        remove_codex_toml_mcp_entry(&cfg).unwrap();
+        let cleaned = std::fs::read_to_string(&cfg).unwrap();
+        assert!(cleaned.contains("model = \"gpt-5\""));
+        assert!(cleaned.contains("[mcp_servers.linear]"));
+        assert!(!cleaned.contains("computer-hud"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_files_and_fenced_markdown_blocks_install_and_uninstall_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "computer-hud-rules-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Dedicated Antigravity rule file
+        let agy_rule = dir.join("rules").join("computer-hud.md");
+        assert!(!inspect_rule_installed(&agy_rule, RuleKind::AntigravityRuleFile));
+        apply_rule_for_path(&agy_rule, RuleKind::AntigravityRuleFile, true).unwrap();
+        assert!(inspect_rule_installed(&agy_rule, RuleKind::AntigravityRuleFile));
+        let agy_text = std::fs::read_to_string(&agy_rule).unwrap();
+        assert!(agy_text.contains("trigger: always_on"));
+        assert!(agy_text.contains("get_current_context"));
+        apply_rule_for_path(&agy_rule, RuleKind::AntigravityRuleFile, false).unwrap();
+        assert!(!agy_rule.exists());
+
+        // Fenced Markdown block inside existing CLAUDE.md
+        let claude_md = dir.join("CLAUDE.md");
+        std::fs::write(&claude_md, "# Personal Rules\n\nAlways use ripgrep.\n").unwrap();
+        apply_rule_for_path(&claude_md, RuleKind::FencedMarkdownBlock, true).unwrap();
+        assert!(inspect_rule_installed(&claude_md, RuleKind::FencedMarkdownBlock));
+        let with_rule = std::fs::read_to_string(&claude_md).unwrap();
+        assert!(with_rule.contains("Always use ripgrep."));
+        assert!(with_rule.contains(RULE_MARKER_START));
+
+        // Disabling cleanly restores only user's original content
+        apply_rule_for_path(&claude_md, RuleKind::FencedMarkdownBlock, false).unwrap();
+        assert!(!inspect_rule_installed(&claude_md, RuleKind::FencedMarkdownBlock));
+        let restored = std::fs::read_to_string(&claude_md).unwrap();
+        assert!(restored.contains("Always use ripgrep."));
+        assert!(!restored.contains(RULE_MARKER_START));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_refuses_to_clobber_invalid_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "computer-hud-mcp-bad-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("broken.json");
+        std::fs::write(&cfg, "{ not valid json").unwrap();
+
+        let err = upsert_mcp_entry_in_file(&cfg, "/bin/computer-hud-mcp", 38421)
+            .expect_err("should refuse malformed JSON");
+        assert!(err.contains("left untouched"));
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{ not valid json");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_toml_handles_inline_comments_and_commented_headers() {
+        let dir = std::env::temp_dir().join(format!(
+            "computer-hud-codex-comments-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+# [mcp_servers.computer-hud]
+# command = "/old/commented"
+
+[mcp_servers.computer-hud] # live section
+command = "/usr/local/bin/computer-hud-mcp" # binary path
+
+[mcp_servers.computer-hud.env] # env vars
+COMPUTER_HUD_PORT = "38421" # local port
+
+[mcp_servers.other] # keep this section!
+command = "/usr/local/bin/other"
+"#,
+        )
+        .unwrap();
+
+        let (configured, needs_update) = inspect_existing_codex_toml_entry(
+            &cfg,
+            38421,
+            "/usr/local/bin/computer-hud-mcp",
+            false,
+        );
+        assert!(configured);
+        assert!(!needs_update);
+
+        let stripped = strip_codex_computer_hud_sections(&std::fs::read_to_string(&cfg).unwrap());
+        assert!(stripped.contains("[mcp_servers.other]"));
+        assert!(stripped.contains("command = \"/usr/local/bin/other\""));
+        assert!(!stripped.contains("[mcp_servers.computer-hud] # live section"));
+        assert!(!stripped.contains("COMPUTER_HUD_PORT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

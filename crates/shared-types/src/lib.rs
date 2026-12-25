@@ -1,0 +1,1348 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionStatus {
+    pub screen_recording: bool,
+    pub accessibility: bool,
+    pub microphone: bool,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWindowInfo {
+    pub app_name: String,
+    pub bundle_id: Option<String>,
+    pub window_title: String,
+    pub url: Option<String>,
+    pub pid: Option<u32>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Granular sub-context inside the focused app (e.g., Orca worktree `computer-hud / main`,
+    /// Slack channel `#engineering`, Chrome tab/host, VS Code file, or focused AX tab/input label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_label: Option<String>,
+    /// Stable canonical identifier for the current conversation/workspace/tab context.
+    /// Changes whenever the user switches apps, windows, tabs, channels, or worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TranscriptSpeaker {
+    User,
+    System,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TranscriptSource {
+    PushToTalk,
+    Vad,
+    SystemAudio,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSegment {
+    pub id: Uuid,
+    pub timestamp: DateTime<Utc>,
+    pub speaker: TranscriptSpeaker,
+    pub source: TranscriptSource,
+    pub text: String,
+    /// Stable speaker cluster / voiceprint ID within the call (e.g. `"you"`, `"spk_1"`, `"spk_2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<String>,
+    /// Display name for this speaker (e.g. `"You"`, `"Speaker 1"`, `"Sarah"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
+    /// Palette index (`0..6`) for distinct colored badges on remote speakers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_color: Option<u8>,
+}
+
+impl TranscriptSegment {
+    pub fn new(speaker: TranscriptSpeaker, source: TranscriptSource, text: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            speaker,
+            source,
+            text: text.into(),
+            speaker_id: None,
+            speaker_label: None,
+            speaker_color: None,
+        }
+    }
+
+    pub fn with_speaker_identity(
+        mut self,
+        speaker_id: impl Into<String>,
+        speaker_label: impl Into<String>,
+        speaker_color: Option<u8>,
+    ) -> Self {
+        self.speaker_id = Some(speaker_id.into());
+        self.speaker_label = Some(speaker_label.into());
+        self.speaker_color = speaker_color;
+        self
+    }
+
+    /// Returns the human-readable speaker label for prompts, copy-transcript, and UI fallbacks.
+    pub fn display_speaker(&self) -> &str {
+        if let Some(ref label) = self.speaker_label {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        match self.speaker {
+            TranscriptSpeaker::User => "You",
+            TranscriptSpeaker::System => "Them",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSnapshot {
+    pub id: Uuid,
+    pub timestamp: DateTime<Utc>,
+    pub window: ActiveWindowInfo,
+    pub ax_text: Option<String>,
+    pub ocr_text: Option<String>,
+    pub combined_text: String,
+    pub image_hash: Option<u64>,
+    pub screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_thumb_base64: Option<String>,
+    pub screenshot_mime: Option<String>,
+    pub screenshot_width: Option<u32>,
+    pub screenshot_height: Option<u32>,
+    #[serde(default)]
+    pub recent_transcripts: Vec<TranscriptSegment>,
+    pub redacted: bool,
+    pub redaction_reason: Option<String>,
+    pub watcher_summary: Option<String>,
+}
+
+pub const MAX_HUD_CARDS: usize = 60;
+
+impl ContextSnapshot {
+    pub fn redacted(mut window: ActiveWindowInfo, reason: impl Into<String>) -> Self {
+        window.window_title.clear();
+        window.url = None;
+        window.context_label = None;
+        window.context_key = None;
+        Self {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            window,
+            ax_text: None,
+            ocr_text: None,
+            combined_text: String::new(),
+            image_hash: None,
+            screenshot_path: None,
+            screenshot_thumb_base64: None,
+            screenshot_mime: None,
+            screenshot_width: None,
+            screenshot_height: None,
+            recent_transcripts: Vec::new(),
+            redacted: true,
+            redaction_reason: Some(reason.into()),
+            watcher_summary: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderKind {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Ollama,
+    OpenAiCompatible,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelConfig {
+    pub provider: ProviderKind,
+    pub model: String,
+    pub base_url: Option<String>,
+    pub temperature: f32,
+    pub max_tokens: u32,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::OpenAi,
+            model: "gpt-4o-mini".to_string(),
+            base_url: None,
+            temperature: 0.3,
+            max_tokens: 1200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SttProviderKind {
+    LocalWhisper,
+    AppleSpeech,
+    LocalWhisperCli,
+    OpenAiCompatible,
+    Deepgram,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhisperModelInfo {
+    pub id: String,
+    pub label: String,
+    pub filename: String,
+    pub size_mb: u64,
+    pub multilingual: bool,
+    pub recommended: bool,
+    pub downloaded: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioInputDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceDataCollectionMode {
+    #[default]
+    Off,
+    LocalOnly,
+}
+
+fn default_max_voice_storage_mb() -> u32 {
+    500
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_final_pass_beam_size() -> u8 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceDataCollectionConfig {
+    #[serde(default)]
+    pub mode: VoiceDataCollectionMode,
+    #[serde(default = "default_max_voice_storage_mb")]
+    pub max_storage_mb: u32,
+    #[serde(default)]
+    pub speaker_id: String,
+}
+
+impl Default for VoiceDataCollectionConfig {
+    fn default() -> Self {
+        Self {
+            mode: VoiceDataCollectionMode::Off,
+            max_storage_mb: default_max_voice_storage_mb(),
+            speaker_id: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceDatasetStats {
+    pub clip_count: usize,
+    pub gold_count: usize,
+    pub total_duration_secs: f64,
+    pub total_bytes: u64,
+    pub dataset_dir: String,
+    pub learned_vocab_count: usize,
+    pub correction_example_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SttConfig {
+    pub provider: SttProviderKind,
+    pub model: String,
+    /// Optional fast streaming model for Dual-Model mode (`None` = Auto `base.en`/`base` when primary is heavier,
+    /// `"same"` = Single-Model mode using `model` for both streaming and finalization, or an explicit model ID like `"tiny.en"`).
+    #[serde(default)]
+    pub streaming_model: Option<String>,
+    pub base_url: Option<String>,
+    pub whisper_bin_path: Option<String>,
+    pub whisper_model_path: Option<String>,
+    pub language: String,
+    #[serde(default)]
+    pub input_device: Option<String>,
+    pub enable_vad: bool,
+    pub vad_threshold: f32,
+    /// User-pinned personal vocabulary (names, acronyms, jargon, or `"Term = alias1 | alias2"`)
+    /// used both for Whisper's `initial_prompt` and the zero-latency deterministic post-pass.
+    #[serde(default)]
+    pub custom_vocabulary: Vec<String>,
+    /// Strip standalone spoken hesitation fillers (`um`, `uh`, `er`, `erm`, `hmm`) in <1 ms
+    /// while preserving capitalization, sentence punctuation, and ALL-CAPS acronyms.
+    #[serde(default = "default_true")]
+    pub remove_filler_words: bool,
+    /// Bias Whisper with high-signal terms extracted from the active `ContextSnapshot`.
+    #[serde(default = "default_true")]
+    pub use_screen_context_prompt: bool,
+    /// Automatically harvest high-confidence rare/technical terms from finalized dictations.
+    #[serde(default = "default_true")]
+    pub auto_learn_vocabulary: bool,
+    /// Beam size for finalization passes (`1` = greedy, `3` = balanced beam search). Live streaming always uses greedy.
+    #[serde(default = "default_final_pass_beam_size")]
+    pub final_pass_beam_size: u8,
+    /// Opt-in confidence-gated LLM polish using screen context and past user Fix examples on low-confidence passes.
+    #[serde(default)]
+    pub smart_polish: bool,
+    /// Automatically enable the user's microphone ("You") when entering Record Mode so both sides
+    /// of a call are captured and attributed by default (persisted when toggled).
+    #[serde(default = "default_true")]
+    pub call_mic_default_on: bool,
+    /// Local ML-ready voice dataset collection settings (defaults to Off).
+    #[serde(default)]
+    pub data_collection: VoiceDataCollectionConfig,
+}
+
+impl Default for SttConfig {
+    fn default() -> Self {
+        Self {
+            provider: SttProviderKind::LocalWhisper,
+            model: "base.en".to_string(),
+            streaming_model: None,
+            base_url: None,
+            whisper_bin_path: None,
+            whisper_model_path: None,
+            language: "en".to_string(),
+            input_device: None,
+            enable_vad: false,
+            vad_threshold: 0.025,
+            custom_vocabulary: Vec::new(),
+            remove_filler_words: true,
+            use_screen_context_prompt: true,
+            auto_learn_vocabulary: true,
+            final_pass_beam_size: default_final_pass_beam_size(),
+            smart_polish: false,
+            call_mic_default_on: true,
+            data_collection: VoiceDataCollectionConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentTargetKind {
+    DirectVlm,
+    FocusedAppPaste,
+    FocusedAppAiDraft,
+    OrcaTerminal,
+    TmuxPane,
+    ActiveTerminal,
+    ManagedAntigravity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTargetConfig {
+    pub kind: AgentTargetKind,
+    pub orca_terminal_handle: Option<String>,
+    pub orca_terminal_label: Option<String>,
+    pub tmux_target: Option<String>,
+    pub terminal_app_name: Option<String>,
+    pub antigravity_project_id: Option<String>,
+    pub include_screenshot_path: bool,
+    pub auto_submit: bool,
+}
+
+impl Default for AgentTargetConfig {
+    fn default() -> Self {
+        Self {
+            kind: AgentTargetKind::DirectVlm,
+            orca_terminal_handle: None,
+            orca_terminal_label: None,
+            tmux_target: None,
+            terminal_app_name: Some("Terminal".to_string()),
+            antigravity_project_id: None,
+            include_screenshot_path: true,
+            auto_submit: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredSession {
+    pub id: String,
+    pub kind: AgentTargetKind,
+    pub label: String,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub agent_identity: Option<String>,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptPreset {
+    pub id: String,
+    pub name: String,
+    pub system_prompt: String,
+    pub default_user_prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub app_pattern: Option<String>,
+    pub title_pattern: Option<String>,
+    pub url_pattern: Option<String>,
+    pub text_regex: Option<String>,
+    pub use_watcher_llm: bool,
+    pub watcher_prompt: Option<String>,
+    pub action_prompt: String,
+    pub preset_id: Option<String>,
+    pub target_override: Option<AgentTargetKind>,
+    pub webhook_url: Option<String>,
+    pub cooldown_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyConfig {
+    pub blocked_apps: Vec<String>,
+    pub blocked_url_patterns: Vec<String>,
+    pub pause_on_incognito: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            blocked_apps: vec![
+                "1Password".to_string(),
+                "Keychain Access".to_string(),
+                "Bitwarden".to_string(),
+                "KeePassXC".to_string(),
+                "Passwords".to_string(),
+            ],
+            blocked_url_patterns: vec![
+                "chase.com".to_string(),
+                "bankofamerica.com".to_string(),
+                "wellsfargo.com".to_string(),
+                "accounts.google.com/signin".to_string(),
+            ],
+            pause_on_incognito: true,
+        }
+    }
+}
+
+fn default_paste_screenshot_hotkey() -> String {
+    "Alt+S".to_string()
+}
+
+fn default_mode_input_hotkey() -> String {
+    "Alt+1".to_string()
+}
+
+fn default_mode_ask_hotkey() -> String {
+    "Alt+2".to_string()
+}
+
+fn default_mode_call_hotkey() -> String {
+    "Alt+3".to_string()
+}
+
+fn default_toggle_shortcut_hints_hotkey() -> String {
+    "Alt+Slash".to_string()
+}
+
+fn default_flag_issue_hotkey() -> String {
+    "CommandOrControl+Alt+Shift+F".to_string()
+}
+
+fn default_toggle_stealth_hotkey() -> String {
+    "CommandOrControl+Alt+Shift+G".to_string()
+}
+
+fn default_dev_recorder_enabled() -> bool {
+    cfg!(debug_assertions)
+}
+
+fn default_dev_recorder_clip_retention_mins() -> u32 {
+    30
+}
+
+fn default_dev_recorder_max_clip_storage_mb() -> u32 {
+    120
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevRecorderConfig {
+    /// Enable always-on rolling 5-minute RAM audio ring, FIFO unflagged clip pool,
+    /// and searchable daily JSONL timeline for dogfooding & agent investigation.
+    /// Defaults to `true` in debug/dev builds (`pnpm dev`) and `false` in release builds.
+    /// Can also be forced via `COMPUTER_HUD_DEV_RECORDER=1` or `=0`.
+    #[serde(default = "default_dev_recorder_enabled")]
+    pub enabled: bool,
+    /// Rolling retention window (minutes) for unflagged FIFO utterance clips (default: 30).
+    /// Flagged bundles are never auto-pruned.
+    #[serde(default = "default_dev_recorder_clip_retention_mins")]
+    pub clip_retention_mins: u32,
+    /// Disk cap (MB) for unflagged FIFO utterance clips (default: 120 MB).
+    #[serde(default = "default_dev_recorder_max_clip_storage_mb")]
+    pub max_clip_storage_mb: u32,
+}
+
+impl Default for DevRecorderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_dev_recorder_enabled(),
+            clip_retention_mins: default_dev_recorder_clip_retention_mins(),
+            max_clip_storage_mb: default_dev_recorder_max_clip_storage_mb(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DevRecorderStats {
+    pub enabled: bool,
+    pub env_override: bool,
+    pub ring_active: bool,
+    pub ring_seconds: f32,
+    pub privacy_paused: bool,
+    pub clip_count: usize,
+    pub flag_count: usize,
+    pub total_clip_bytes: u64,
+    pub recorder_dir: String,
+    pub today_timeline_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevFlagSummary {
+    pub id: String,
+    pub flag_dir: String,
+    pub manifest_path: String,
+    pub raw_wav_path: Option<String>,
+    pub processed_wav_path: Option<String>,
+    pub audio_seconds: f32,
+    pub timeline_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyConfig {
+    pub toggle_hud: String,
+    pub capture_and_ask: String,
+    pub push_to_talk: String,
+    #[serde(default = "default_paste_screenshot_hotkey")]
+    pub paste_screenshot: String,
+    #[serde(default = "default_mode_input_hotkey")]
+    pub mode_input: String,
+    #[serde(default = "default_mode_ask_hotkey")]
+    pub mode_ask: String,
+    #[serde(default = "default_mode_call_hotkey")]
+    pub mode_call: String,
+    #[serde(default = "default_toggle_shortcut_hints_hotkey")]
+    pub toggle_shortcut_hints: String,
+    pub toggle_click_through: String,
+    pub toggle_watching: String,
+    #[serde(default = "default_flag_issue_hotkey")]
+    pub flag_issue: String,
+    #[serde(default = "default_toggle_stealth_hotkey")]
+    pub toggle_stealth: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            toggle_hud: "CommandOrControl+Shift+Space".to_string(),
+            capture_and_ask: "CommandOrControl+Shift+A".to_string(),
+            push_to_talk: "Alt+Space".to_string(),
+            paste_screenshot: default_paste_screenshot_hotkey(),
+            mode_input: default_mode_input_hotkey(),
+            mode_ask: default_mode_ask_hotkey(),
+            mode_call: default_mode_call_hotkey(),
+            toggle_shortcut_hints: default_toggle_shortcut_hints_hotkey(),
+            toggle_click_through: "CommandOrControl+Alt+Shift+T".to_string(),
+            toggle_watching: "CommandOrControl+Alt+Shift+W".to_string(),
+            flag_issue: default_flag_issue_hotkey(),
+            toggle_stealth: default_toggle_stealth_hotkey(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StealthVerification {
+    pub enabled: bool,
+    pub verified: bool,
+    pub window_server_hidden: bool,
+    pub screen_capture_kit_checked: bool,
+    pub screen_capture_kit_hidden: bool,
+    pub dock_and_menu_hidden: bool,
+    pub tray_hidden: bool,
+    pub unprotected_window_count: u32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HudCardStatus {
+    Streaming,
+    Done,
+    Error,
+    Info,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HudActionStyle {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HudActionKind {
+    Copy,
+    SendToAgent,
+    RunWebhook,
+    ReplyByVoice,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HudCardAction {
+    pub id: String,
+    pub label: String,
+    pub style: HudActionStyle,
+    pub kind: HudActionKind,
+    pub payload: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HudCard {
+    pub id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub markdown: String,
+    pub source: String,
+    pub status: HudCardStatus,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub actions: Vec<HudCardAction>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+}
+
+impl HudCard {
+    pub fn new(
+        title: impl Into<String>,
+        subtitle: Option<String>,
+        markdown: impl Into<String>,
+        source: impl Into<String>,
+        status: HudCardStatus,
+    ) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            subtitle,
+            markdown: markdown.into(),
+            source: source.into(),
+            status,
+            created_at: now,
+            updated_at: now,
+            actions: vec![
+                HudCardAction {
+                    id: "copy".to_string(),
+                    label: "Copy".to_string(),
+                    style: HudActionStyle::Secondary,
+                    kind: HudActionKind::Copy,
+                    payload: None,
+                },
+                HudCardAction {
+                    id: "send_to_agent".to_string(),
+                    label: "Send to Agent".to_string(),
+                    style: HudActionStyle::Primary,
+                    kind: HudActionKind::SendToAgent,
+                    payload: None,
+                },
+            ],
+            metadata: serde_json::Value::Null,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceState {
+    Idle,
+    Listening,
+    Transcribing,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "data",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum HudEvent {
+    ContextChanged(Box<ContextSnapshot>),
+    VoiceStateChanged {
+        state: VoiceState,
+        level: f32,
+        message: Option<String>,
+    },
+    VoiceTranscribed(TranscriptSegment),
+    TriggerFired {
+        rule_id: String,
+        rule_name: String,
+        snapshot_id: Uuid,
+        reason: String,
+    },
+    CardUpserted(Box<HudCard>),
+    CardTokenDelta {
+        card_id: String,
+        delta: String,
+    },
+    CardDismissed {
+        card_id: String,
+    },
+    CardActionClicked {
+        card_id: String,
+        action_id: String,
+        action_kind: HudActionKind,
+        payload: Option<String>,
+    },
+    WatcherStateChanged {
+        watching: bool,
+        click_through: bool,
+        paused_for_privacy: bool,
+    },
+    CallStateChanged {
+        active: bool,
+        mic_active: bool,
+        auto_answer: bool,
+        level: f32,
+        message: Option<String>,
+    },
+    CallTranscriptInterim {
+        speaker: TranscriptSpeaker,
+        text: String,
+        latency_ms: Option<u32>,
+    },
+    SpeakerRenamed {
+        speaker_id: String,
+        label: String,
+    },
+    SpeakersMerged {
+        source_id: String,
+        target_id: String,
+        target_label: String,
+        target_color: Option<u8>,
+    },
+    WhisperDownloadProgress {
+        model_id: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        done: bool,
+        error: Option<String>,
+    },
+    ModeSwitched {
+        mode: String,
+        settings: Box<AppSettings>,
+    },
+    ShortcutHintsToggled,
+    FocusedWindowChanged {
+        window: ActiveWindowInfo,
+        redacted: bool,
+        redaction_reason: Option<String>,
+    },
+    SettingsUpdated(Box<AppSettings>),
+    DevFlagSaved(DevFlagSummary),
+    DashcamStatusChanged(DashcamStatus),
+    DashcamClipSaved(SavedDashcamClip),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DashcamSettings {
+    /// Master switch for always-on visual + speech-gated audio ring buffering.
+    #[serde(default = "default_dashcam_enabled")]
+    pub enabled: bool,
+    /// Temporary 1-click privacy kill-switch in the HUD header.
+    #[serde(default)]
+    pub paused: bool,
+    /// Automatically buffer speech from system audio (gated by Silero VAD & ignored apps).
+    #[serde(default = "default_dashcam_auto_system_audio")]
+    pub auto_system_audio: bool,
+    /// Rolling retention window in hours for unpinned snapshots & transcripts.
+    #[serde(default = "default_dashcam_retention_hours")]
+    pub retention_hours: u32,
+    /// Maximum disk budget (MB) for rolling keyframes & temporary audio in the ring buffer.
+    #[serde(default = "default_dashcam_max_disk_mb")]
+    pub max_disk_mb: u32,
+    /// Music / media apps ignored by automatic system-audio transcription.
+    #[serde(default = "default_ignored_audio_apps")]
+    pub ignored_audio_apps: Vec<String>,
+    /// Whether saved Dashcam clips/sessions also bundle raw audio alongside Markdown + keyframes.
+    #[serde(default)]
+    pub save_raw_audio_in_clips: bool,
+    /// Optional custom directory for saved Dashcam clips/sessions (defaults to `~/Documents/Computer HUD/Clips`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clips_dir: Option<String>,
+}
+
+fn default_dashcam_enabled() -> bool {
+    true
+}
+fn default_dashcam_auto_system_audio() -> bool {
+    true
+}
+fn default_dashcam_retention_hours() -> u32 {
+    4
+}
+fn default_dashcam_max_disk_mb() -> u32 {
+    500
+}
+fn default_ignored_audio_apps() -> Vec<String> {
+    vec![
+        "Spotify".to_string(),
+        "Music".to_string(),
+        "Apple Music".to_string(),
+        "Tidal".to_string(),
+        "Sonos".to_string(),
+    ]
+}
+
+impl Default for DashcamSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_dashcam_enabled(),
+            paused: false,
+            auto_system_audio: default_dashcam_auto_system_audio(),
+            retention_hours: default_dashcam_retention_hours(),
+            max_disk_mb: default_dashcam_max_disk_mb(),
+            ignored_audio_apps: default_ignored_audio_apps(),
+            save_raw_audio_in_clips: false,
+            clips_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DashcamStatus {
+    pub enabled: bool,
+    pub paused: bool,
+    pub auto_system_audio: bool,
+    pub system_audio_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_started_at: Option<DateTime<Utc>>,
+    pub snapshot_count: usize,
+    pub transcript_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_ts: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_ts: Option<DateTime<Utc>>,
+    pub disk_bytes: u64,
+    pub retention_hours: u32,
+    pub max_disk_mb: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySearchHit {
+    /// `"screen"` or `"transcript"`.
+    pub kind: String,
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
+    pub snippet: String,
+    pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TimelineItem {
+    Screen {
+        id: String,
+        timestamp: DateTime<Utc>,
+        app_name: String,
+        window_title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_label: Option<String>,
+        excerpt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screenshot_path: Option<String>,
+        redacted: bool,
+    },
+    Transcript {
+        id: String,
+        timestamp: DateTime<Utc>,
+        speaker: TranscriptSpeaker,
+        speaker_label: String,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedDashcamClip {
+    pub id: String,
+    pub title: String,
+    /// `"retroactive"` or `"session"`.
+    pub kind: String,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub folder_path: String,
+    pub markdown_path: String,
+    pub snapshot_count: usize,
+    pub transcript_count: usize,
+    pub frame_count: usize,
+}
+
+/// Controls when Input mode (`⌥1` live dictation / paste) automatically appends
+/// slim `[HUD Context | ...]` metadata & screenshot paths after dictated text.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum InputContextMode {
+    /// Automatically append relevant context only when dictating into coding editors,
+    /// terminals, or AI agent workspaces (Orca, Antigravity, Cursor, VS Code, Claude, etc.).
+    #[default]
+    CodingApps,
+    /// Allow automatic context attachment in any focused application.
+    Always,
+    /// Never append context in Input mode (pure raw dictation).
+    Off,
+}
+
+/// Default per-app voice action when speaking (`⌥Space` / hands-free VAD) outside a meeting.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceRoutingMode {
+    /// Automatically live-type into coding & agent apps (Orca, Antigravity, Cursor, VS Code,
+    /// terminals, etc.) plus any apps in `type_apps`; Ask HUD with automatic page/screen
+    /// context in browsing & reading apps (Chrome, Safari, PDFs, etc.) plus `ask_apps`.
+    #[default]
+    CodingApps,
+    /// Live-type into all non-meeting apps except those pinned in `ask_apps`.
+    AllApps,
+    /// Only live-type into apps explicitly pinned in `type_apps`; Ask HUD everywhere else.
+    SelectedAppsOnly,
+}
+
+/// Per-app rules determining whether voice input types into the focused app or asks the HUD
+/// about what is currently visible on screen.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceAppRoutingConfig {
+    #[serde(default)]
+    pub mode: VoiceRoutingMode,
+    /// App names (case-insensitive) where voice should always live-type into the focused input.
+    #[serde(default)]
+    pub type_apps: Vec<String>,
+    /// App names (case-insensitive) where voice should always Ask HUD with screen/page context.
+    #[serde(default)]
+    pub ask_apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default)]
+    pub settings_version: u32,
+    pub primary_model: ModelConfig,
+    pub watcher_model: ModelConfig,
+    pub use_watcher_model: bool,
+    pub stt: SttConfig,
+    pub active_target: AgentTargetConfig,
+    pub privacy: PrivacyConfig,
+    pub presets: Vec<PromptPreset>,
+    pub active_preset_id: String,
+    pub trigger_rules: Vec<TriggerRule>,
+    pub watch_interval_ms: u64,
+    pub watching_enabled: bool,
+    pub enable_ocr: bool,
+    pub exclude_from_capture: bool,
+    pub click_through: bool,
+    pub mcp_port: u16,
+    pub mcp_enabled: bool,
+    pub hotkeys: HotkeyConfig,
+    #[serde(default)]
+    pub dev_recorder: DevRecorderConfig,
+    /// Auto-context routing behavior during Input mode (`⌥1` live dictation / paste).
+    #[serde(default)]
+    pub input_context_mode: InputContextMode,
+    /// Show click / window context-switch entries in the HUD Activity Log UI.
+    /// Context switches are always persisted to `activity-log.jsonl` for full workflow trajectory capture.
+    #[serde(default)]
+    pub show_context_switches_in_activity_log: bool,
+    /// Last active top-level HUD feature ("input" | "ask" | "call") so restarts/rebuilds
+    /// restore the exact mode the user was on (including Record / Call Copilot mode).
+    #[serde(default)]
+    pub last_hud_mode: Option<String>,
+    /// Always-on Dashcam ring buffer & clip settings.
+    #[serde(default)]
+    pub dashcam: DashcamSettings,
+    /// Per-app voice routing rules (Type into app vs Ask HUD with page/screen context).
+    #[serde(default)]
+    pub voice_app_routing: VoiceAppRoutingConfig,
+}
+
+impl AppSettings {
+    /// Returns the canonical top-level HUD mode ("input" | "ask" | "call") to restore.
+    /// Falls back to `active_target.kind` for legacy settings files that predate `last_hud_mode`.
+    pub fn effective_hud_mode(&self) -> &'static str {
+        match self.last_hud_mode.as_deref() {
+            Some("call") => "call",
+            Some("ask") => "ask",
+            Some("input") => "input",
+            _ => match self.active_target.kind {
+                AgentTargetKind::DirectVlm => "ask",
+                _ => "input",
+            },
+        }
+    }
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            settings_version: 3,
+            primary_model: ModelConfig {
+                provider: ProviderKind::OpenAi,
+                model: "gpt-4o".to_string(),
+                base_url: None,
+                temperature: 0.3,
+                max_tokens: 1400,
+            },
+            watcher_model: ModelConfig {
+                provider: ProviderKind::Ollama,
+                model: "qwen2.5vl:7b".to_string(),
+                base_url: Some("http://127.0.0.1:11434".to_string()),
+                temperature: 0.1,
+                max_tokens: 256,
+            },
+            use_watcher_model: false,
+            stt: SttConfig::default(),
+            active_target: AgentTargetConfig::default(),
+            privacy: PrivacyConfig::default(),
+            presets: vec![
+                PromptPreset {
+                    id: "interview".to_string(),
+                    name: "Interview Assistant".to_string(),
+                    system_prompt: "You are a concise, real-time technical interview coach. Give direct, structured answers with key talking points, complexity/trade-offs, and crisp code when relevant. Keep answers easy to scan at a glance.".to_string(),
+                    default_user_prompt: "Answer the question or problem currently shown on my screen concisely.".to_string(),
+                },
+                PromptPreset {
+                    id: "debugger".to_string(),
+                    name: "Code & UI Debugger".to_string(),
+                    system_prompt: "You are a senior software engineer watching the user's screen. Identify the exact error, bug, or UI issue visible and propose a minimal, actionable fix.".to_string(),
+                    default_user_prompt: "Inspect what is on my screen and tell me what is wrong or how to improve it.".to_string(),
+                },
+                PromptPreset {
+                    id: "general".to_string(),
+                    name: "General Screen Helper".to_string(),
+                    system_prompt: "You are a fast, helpful on-screen HUD assistant. Be concise, accurate, and directly answer based on the visible screen context.".to_string(),
+                    default_user_prompt: "Summarize what is on my screen and highlight anything actionable.".to_string(),
+                },
+                PromptPreset {
+                    id: "call-copilot".to_string(),
+                    name: "Call Copilot".to_string(),
+                    system_prompt: "You are a real-time silent Call Copilot on the user's HUD. Combine what is being said on the call with what is visible on screen. Give ultra-scannable markdown with:\n### Quick Answer\n- 2-3 crisp talking points the user can say right now\n### Smart Questions to Ask\n- 2-3 sharp follow-up questions or clarifications worth asking\nKeep every bullet short (<= 18 words) so the user can glance and speak naturally.".to_string(),
+                    default_user_prompt: "Help me respond to what is currently being discussed on this call and suggest smart questions to ask.".to_string(),
+                },
+            ],
+            active_preset_id: "interview".to_string(),
+            trigger_rules: vec![
+                TriggerRule {
+                    id: "error-detector".to_string(),
+                    name: "Error / Stack Trace Detector".to_string(),
+                    enabled: false,
+                    app_pattern: None,
+                    title_pattern: None,
+                    url_pattern: None,
+                    text_regex: Some(r"(?i)(Unhandled Runtime Error|Traceback \(most recent call last\)|TypeError:|ReferenceError:|error\[E\d+\])".to_string()),
+                    use_watcher_llm: false,
+                    watcher_prompt: None,
+                    action_prompt: "An error appeared on screen. Explain the root cause and give the quickest fix.".to_string(),
+                    preset_id: Some("debugger".to_string()),
+                    target_override: None,
+                    webhook_url: None,
+                    cooldown_secs: 45,
+                },
+                TriggerRule {
+                    id: "interview-question".to_string(),
+                    name: "Interview Question Watcher".to_string(),
+                    enabled: false,
+                    app_pattern: None,
+                    title_pattern: None,
+                    url_pattern: Some("leetcode|hackerrank|coderpad|codesignal|meet.google|zoom".to_string()),
+                    text_regex: None,
+                    use_watcher_llm: true,
+                    watcher_prompt: Some("Reply YES only if a new technical question, coding prompt, or system design prompt appeared on screen that has not been answered yet; otherwise reply NO.".to_string()),
+                    action_prompt: "Provide a concise, high-signal answer and approach for the prompt on screen.".to_string(),
+                    preset_id: Some("interview".to_string()),
+                    target_override: None,
+                    webhook_url: None,
+                    cooldown_secs: 60,
+                },
+            ],
+            watch_interval_ms: 2000,
+            watching_enabled: false,
+            enable_ocr: true,
+            exclude_from_capture: false,
+            click_through: false,
+            mcp_port: 38421,
+            mcp_enabled: true,
+            hotkeys: HotkeyConfig::default(),
+            dev_recorder: DevRecorderConfig::default(),
+            input_context_mode: InputContextMode::CodingApps,
+            show_context_switches_in_activity_log: false,
+            last_hud_mode: None,
+            dashcam: DashcamSettings::default(),
+            voice_app_routing: VoiceAppRoutingConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretKeyStatus {
+    pub openai: bool,
+    pub anthropic: bool,
+    pub gemini: bool,
+    pub deepgram: bool,
+    pub openai_compatible: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_event_serializes_struct_variant_fields_as_camel_case() {
+        let token_evt = HudEvent::CardTokenDelta {
+            card_id: "card-1".to_string(),
+            delta: "hello".to_string(),
+        };
+        let v = serde_json::to_value(&token_evt).unwrap();
+        assert_eq!(v["type"], "cardTokenDelta");
+        assert_eq!(v["data"]["cardId"], "card-1");
+        assert_eq!(v["data"]["delta"], "hello");
+
+        let call_evt = HudEvent::CallStateChanged {
+            active: true,
+            mic_active: true,
+            auto_answer: false,
+            level: 0.42,
+            message: Some("listening".to_string()),
+        };
+        let v = serde_json::to_value(&call_evt).unwrap();
+        assert_eq!(v["type"], "callStateChanged");
+        assert_eq!(v["data"]["micActive"], true);
+        assert_eq!(v["data"]["autoAnswer"], false);
+
+        let interim_evt = HudEvent::CallTranscriptInterim {
+            speaker: TranscriptSpeaker::System,
+            text: "hi".to_string(),
+            latency_ms: Some(120),
+        };
+        let v = serde_json::to_value(&interim_evt).unwrap();
+        assert_eq!(v["type"], "callTranscriptInterim");
+        assert_eq!(v["data"]["latencyMs"], 120);
+
+        let dl_evt = HudEvent::WhisperDownloadProgress {
+            model_id: "base.en".to_string(),
+            downloaded_bytes: 100,
+            total_bytes: Some(200),
+            done: false,
+            error: None,
+        };
+        let v = serde_json::to_value(&dl_evt).unwrap();
+        assert_eq!(v["type"], "whisperDownloadProgress");
+        assert_eq!(v["data"]["modelId"], "base.en");
+        assert_eq!(v["data"]["downloadedBytes"], 100);
+        assert_eq!(v["data"]["totalBytes"], 200);
+
+        let watcher_evt = HudEvent::WatcherStateChanged {
+            watching: true,
+            click_through: false,
+            paused_for_privacy: true,
+        };
+        let v = serde_json::to_value(&watcher_evt).unwrap();
+        assert_eq!(v["type"], "watcherStateChanged");
+        assert_eq!(v["data"]["clickThrough"], false);
+        assert_eq!(v["data"]["pausedForPrivacy"], true);
+        assert!(
+            std::mem::size_of::<HudEvent>() <= 256,
+            "HudEvent enum grew unexpectedly large: {} bytes",
+            std::mem::size_of::<HudEvent>()
+        );
+    }
+
+    #[test]
+    fn redacted_snapshot_scrubs_window_title_and_url() {
+        let win = ActiveWindowInfo {
+            app_name: "1Password".to_string(),
+            window_title: "Super Secret Bank Password".to_string(),
+            url: Some("https://bank.example.com/login?token=secret".to_string()),
+            ..Default::default()
+        };
+        let snap = ContextSnapshot::redacted(win, "Blocked application: 1Password");
+        assert!(snap.redacted);
+        assert!(snap.window.window_title.is_empty());
+        assert!(snap.window.url.is_none());
+        assert_eq!(snap.window.app_name, "1Password");
+    }
+
+    #[test]
+    fn app_settings_effective_hud_mode_restores_saved_mode_and_falls_back_cleanly() {
+        // Legacy fallback when last_hud_mode is absent
+        let mut s = AppSettings {
+            last_hud_mode: None,
+            ..AppSettings::default()
+        };
+        s.active_target.kind = AgentTargetKind::FocusedAppPaste;
+        assert_eq!(s.effective_hud_mode(), "input");
+
+        s.active_target.kind = AgentTargetKind::DirectVlm;
+        assert_eq!(s.effective_hud_mode(), "ask");
+
+        // Explicit persisted modes take precedence (including Record / "call")
+        s.last_hud_mode = Some("call".to_string());
+        assert_eq!(s.effective_hud_mode(), "call");
+
+        s.last_hud_mode = Some("input".to_string());
+        assert_eq!(s.effective_hud_mode(), "input");
+
+        // Unknown values fall back gracefully to active_target.kind
+        s.last_hud_mode = Some("unknown".to_string());
+        assert_eq!(s.effective_hud_mode(), "ask");
+
+        // Round-trips camelCase in settings.json
+        s.last_hud_mode = Some("call".to_string());
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["lastHudMode"], "call");
+    }
+
+    #[test]
+    fn dashcam_ipc_types_serialize_camel_case_contract() {
+        let now = Utc::now();
+        let status = DashcamStatus {
+            enabled: true,
+            paused: false,
+            auto_system_audio: true,
+            system_audio_active: true,
+            active_session_id: Some("sess-1".to_string()),
+            active_session_title: Some("Standup".to_string()),
+            active_session_started_at: Some(now),
+            snapshot_count: 12,
+            transcript_count: 34,
+            oldest_ts: Some(now),
+            newest_ts: Some(now),
+            disk_bytes: 1_048_576,
+            retention_hours: 24,
+            max_disk_mb: 500,
+        };
+        let sv = serde_json::to_value(&status).unwrap();
+        assert_eq!(sv["activeSessionId"], "sess-1");
+        assert_eq!(sv["activeSessionTitle"], "Standup");
+        assert!(sv.get("activeSessionStartedAt").is_some());
+        assert_eq!(sv["diskBytes"], 1_048_576);
+        assert_eq!(sv["autoSystemAudio"], true);
+
+        let clip = SavedDashcamClip {
+            id: "clip-1".to_string(),
+            title: "Design Sync".to_string(),
+            kind: "retroactive".to_string(),
+            started_at: now,
+            ended_at: now,
+            folder_path: "/tmp/clip-1".to_string(),
+            markdown_path: "/tmp/clip-1/timeline.md".to_string(),
+            snapshot_count: 2,
+            transcript_count: 3,
+            frame_count: 1,
+        };
+        let cv = serde_json::to_value(&clip).unwrap();
+        assert_eq!(cv["folderPath"], "/tmp/clip-1");
+        assert_eq!(cv["markdownPath"], "/tmp/clip-1/timeline.md");
+        assert!(cv.get("startedAt").is_some());
+        assert!(cv.get("endedAt").is_some());
+
+        let screen_item = TimelineItem::Screen {
+            id: "snap-1".to_string(),
+            timestamp: now,
+            app_name: "Orca".to_string(),
+            window_title: "main".to_string(),
+            url: None,
+            context_label: Some("repo".to_string()),
+            excerpt: "hello".to_string(),
+            screenshot_path: Some("/tmp/f.jpg".to_string()),
+            redacted: false,
+        };
+        let tv = serde_json::to_value(&screen_item).unwrap();
+        assert_eq!(tv["kind"], "screen");
+        assert_eq!(tv["appName"], "Orca");
+        assert_eq!(tv["windowTitle"], "main");
+        assert_eq!(tv["contextLabel"], "repo");
+        assert_eq!(tv["screenshotPath"], "/tmp/f.jpg");
+
+        let tr_item = TimelineItem::Transcript {
+            id: "tr-1".to_string(),
+            timestamp: now,
+            speaker: TranscriptSpeaker::System,
+            speaker_label: "Alice".to_string(),
+            text: "hi".to_string(),
+        };
+        let trv = serde_json::to_value(&tr_item).unwrap();
+        assert_eq!(trv["kind"], "transcript");
+        assert_eq!(trv["speakerLabel"], "Alice");
+    }
+}

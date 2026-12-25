@@ -1,0 +1,962 @@
+use anyhow::{anyhow, Context, Result};
+use base64::Engine;
+use image::{DynamicImage, GenericImageView};
+use shared_types::ActiveWindowInfo;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SNAPSHOT_SAVE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub thumb_base64: Option<String>,
+    pub image_hash: u64,
+    pub saved_path: Option<String>,
+}
+
+impl CapturedFrame {
+    pub fn to_base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(&self.bytes)
+    }
+
+    pub fn to_data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime_type, self.to_base64())
+    }
+}
+
+/// Result of a fast Tier-0 screen probe that computes a 64-bit dHash directly on the raw RGBA
+/// buffer (~2µs) before paying for resizing, JPEG encoding, or disk writes.
+#[derive(Debug, Clone)]
+pub enum CaptureProbe {
+    Unchanged {
+        image_hash: u64,
+        width: u32,
+        height: u32,
+    },
+    Captured(CapturedFrame),
+}
+
+pub trait ScreenCapturer: Send + Sync {
+    fn capture_active(&self, active_window: Option<&ActiveWindowInfo>) -> Result<CapturedFrame>;
+
+    /// Fast Tier-0 probe: if `prev_hash` is `Some(h)` and the new frame's dHash is within
+    /// `hash_threshold` bits, skips resizing, JPEG encoding, thumbnail generation, and disk I/O.
+    fn capture_if_changed(
+        &self,
+        active_window: Option<&ActiveWindowInfo>,
+        _prev_hash: Option<u64>,
+        _hash_threshold: u32,
+    ) -> Result<CaptureProbe> {
+        Ok(CaptureProbe::Captured(self.capture_active(active_window)?))
+    }
+}
+
+pub struct DefaultScreenCapturer {
+    pub max_dimension: u32,
+    pub jpeg_quality: u8,
+    pub snapshot_dir: PathBuf,
+    pub max_saved_files: usize,
+}
+
+impl Default for DefaultScreenCapturer {
+    fn default() -> Self {
+        let base = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("computer-hud")
+            .join("snapshots");
+        Self {
+            max_dimension: 2048,
+            jpeg_quality: 90,
+            snapshot_dir: base,
+            max_saved_files: 20,
+        }
+    }
+}
+
+fn select_monitor<'a>(
+    monitors: &'a [xcap::Monitor],
+    active_window: Option<&ActiveWindowInfo>,
+) -> &'a xcap::Monitor {
+    if let Some(win) = active_window {
+        let cx = win.x + (win.width as i32 / 2);
+        let cy = win.y + (win.height as i32 / 2);
+        monitors
+            .iter()
+            .find(|m| {
+                let mx = m.x().unwrap_or(0);
+                let my = m.y().unwrap_or(0);
+                let mw = m.width().unwrap_or(0) as i32;
+                let mh = m.height().unwrap_or(0) as i32;
+                cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
+            })
+            .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
+            .unwrap_or(&monitors[0])
+    } else {
+        monitors
+            .iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+            .unwrap_or(&monitors[0])
+    }
+}
+
+impl DefaultScreenCapturer {
+    pub fn new(snapshot_dir: PathBuf) -> Self {
+        Self {
+            snapshot_dir,
+            ..Self::default()
+        }
+    }
+
+    fn save_snapshot(&self, bytes: &[u8]) -> Option<String> {
+        if let Err(err) = std::fs::create_dir_all(&self.snapshot_dir) {
+            tracing::warn!(%err, "failed to create snapshot directory");
+            return None;
+        }
+        let filename = format!("snap-{}.jpg", chrono::Utc::now().timestamp_millis());
+        let path = self.snapshot_dir.join(filename);
+        if let Err(err) = std::fs::write(&path, bytes) {
+            tracing::warn!(%err, "failed to persist screenshot");
+            return None;
+        }
+        // Atomically update "latest.jpg" pointer via hard-link + rename (50% less disk I/O),
+        // falling back to a temp write on filesystems that don't support hard links.
+        let latest = self.snapshot_dir.join("latest.jpg");
+        let latest_tmp = self
+            .snapshot_dir
+            .join(format!(".latest-{}.jpg.tmp", uuid::Uuid::new_v4()));
+        let linked = std::fs::hard_link(&path, &latest_tmp)
+            .or_else(|_| std::fs::write(&latest_tmp, bytes));
+        if linked.is_ok() && std::fs::rename(&latest_tmp, &latest).is_err() {
+            let _ = std::fs::remove_file(&latest_tmp);
+        }
+        if SNAPSHOT_SAVE_COUNT
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(16)
+        {
+            prune_old_files(&self.snapshot_dir, self.max_saved_files);
+        }
+        Some(path.to_string_lossy().into_owned())
+    }
+
+    fn encode_captured_pixels(
+        &self,
+        pixels: &[u8],
+        orig_w: u32,
+        orig_h: u32,
+        row_stride: usize,
+        is_bgra: bool,
+        image_hash: u64,
+    ) -> Result<CapturedFrame> {
+        let (rgb, width, height) = downsample_strided_pixels_to_rgb(
+            pixels,
+            orig_w,
+            orig_h,
+            4,
+            row_stride,
+            is_bgra,
+            self.max_dimension,
+        );
+        let thumb_base64 = encode_thumbnail_base64_from_rgb(&rgb, width, height, 380, 68);
+        let bytes = encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality)?;
+        let saved_path = self.save_snapshot(&bytes);
+
+        Ok(CapturedFrame {
+            width,
+            height,
+            mime_type: "image/jpeg".to_string(),
+            bytes,
+            thumb_base64,
+            image_hash,
+            saved_path,
+        })
+    }
+
+    /// Capture a single specific window cropped to its bounds (works for focused apps,
+    /// recent background windows like Chrome behind Orca, and Computer HUD itself).
+    pub fn capture_target_window(
+        &self,
+        target_pid: Option<u32>,
+        app_name_hint: Option<&str>,
+        title_hint: Option<&str>,
+    ) -> Result<CapturedFrame> {
+        let windows = xcap::Window::all().context("failed to enumerate windows via xcap")?;
+        let app_hint_lower = app_name_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let title_hint_lower = title_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let mut best: Option<(i64, xcap::Window)> = None;
+        for win in windows {
+            if win.is_minimized().unwrap_or(false) {
+                continue;
+            }
+            let w = win.width().unwrap_or(0);
+            let h = win.height().unwrap_or(0);
+            if w < 80 || h < 80 {
+                continue;
+            }
+
+            let pid_match = target_pid.is_some_and(|p| win.pid().ok() == Some(p));
+            let win_app = win.app_name().unwrap_or_default().to_lowercase();
+            let win_title = win.title().unwrap_or_default().to_lowercase();
+            let app_match = app_hint_lower
+                .as_deref()
+                .is_some_and(|h| !win_app.is_empty() && (win_app == h || win_app.contains(h)));
+
+            if !pid_match && !app_match {
+                continue;
+            }
+
+            let mut score: i64 = 0;
+            if pid_match {
+                score += 1_000_000;
+            }
+            if app_match {
+                score += 500_000;
+            }
+            if let Some(th) = title_hint_lower.as_deref() {
+                if !win_title.is_empty() && (win_title == th || win_title.contains(th)) {
+                    score += 250_000;
+                }
+            }
+            // Prefer the main window over small helper popovers/toolbars of the same app
+            let area = (w as i64).saturating_mul(h as i64).min(200_000);
+            score += area;
+
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, win));
+            }
+        }
+
+        let (_, chosen) = best.ok_or_else(|| anyhow!("target window not found for capture"))?;
+        let rgba = chosen
+            .capture_image()
+            .context("failed to capture target window image")?;
+        let (orig_w, orig_h) = rgba.dimensions();
+        let raw = rgba.as_raw();
+        let stride = orig_w as usize * 4;
+        let image_hash = compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
+        self.encode_captured_pixels(raw, orig_w, orig_h, stride, false, image_hash)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn active_window_center(active_window: Option<&ActiveWindowInfo>) -> Option<(f64, f64)> {
+    active_window.filter(|w| w.width > 0 && w.height > 0).map(|w| {
+        (
+            w.x as f64 + (w.width as f64 * 0.5),
+            w.y as f64 + (w.height as f64 * 0.5),
+        )
+    })
+}
+
+impl ScreenCapturer for DefaultScreenCapturer {
+    fn capture_active(&self, active_window: Option<&ActiveWindowInfo>) -> Result<CapturedFrame> {
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = crate::macos_ffi::macos_capture_display_bgra(
+            active_window_center(active_window),
+            self.max_dimension,
+        ) {
+            let raw = frame.as_bytes();
+            let orig_w = frame.width();
+            let orig_h = frame.height();
+            let stride = frame.bytes_per_row();
+            let is_bgra = frame.is_bgra();
+            let image_hash =
+                compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, is_bgra);
+            return self.encode_captured_pixels(raw, orig_w, orig_h, stride, is_bgra, image_hash);
+        }
+
+        let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;
+        if monitors.is_empty() {
+            return Err(anyhow!("no displays found"));
+        }
+        let chosen = select_monitor(&monitors, active_window);
+        let rgba = chosen
+            .capture_image()
+            .context("failed to capture display image (check Screen Recording permission)")?;
+        let (orig_w, orig_h) = rgba.dimensions();
+        let raw = rgba.as_raw();
+        let stride = orig_w as usize * 4;
+        let image_hash = compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
+        self.encode_captured_pixels(raw, orig_w, orig_h, stride, false, image_hash)
+    }
+
+    fn capture_if_changed(
+        &self,
+        active_window: Option<&ActiveWindowInfo>,
+        prev_hash: Option<u64>,
+        hash_threshold: u32,
+    ) -> Result<CaptureProbe> {
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = crate::macos_ffi::macos_capture_display_bgra(
+            active_window_center(active_window),
+            self.max_dimension,
+        ) {
+            let raw = frame.as_bytes();
+            let w = frame.width();
+            let h = frame.height();
+            let orig_w = frame.orig_width();
+            let orig_h = frame.orig_height();
+            let stride = frame.bytes_per_row();
+            let is_bgra = frame.is_bgra();
+            let image_hash = compute_dhash_strided_pixels(raw, w, h, 4, stride, is_bgra);
+
+            if let Some(prev) = prev_hash {
+                if hamming_distance(prev, image_hash) < hash_threshold {
+                    return Ok(CaptureProbe::Unchanged {
+                        image_hash,
+                        width: orig_w,
+                        height: orig_h,
+                    });
+                }
+            }
+
+            let captured = self.encode_captured_pixels(raw, w, h, stride, is_bgra, image_hash)?;
+            return Ok(CaptureProbe::Captured(captured));
+        }
+
+        let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;
+        if monitors.is_empty() {
+            return Err(anyhow!("no displays found"));
+        }
+        let chosen = select_monitor(&monitors, active_window);
+        let rgba = chosen
+            .capture_image()
+            .context("failed to capture display image (check Screen Recording permission)")?;
+        let (orig_w, orig_h) = rgba.dimensions();
+        let raw = rgba.as_raw();
+        let stride = orig_w as usize * 4;
+        let image_hash = compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
+
+        if let Some(prev) = prev_hash {
+            if hamming_distance(prev, image_hash) < hash_threshold {
+                return Ok(CaptureProbe::Unchanged {
+                    image_hash,
+                    width: orig_w,
+                    height: orig_h,
+                });
+            }
+        }
+
+        let frame = self.encode_captured_pixels(raw, orig_w, orig_h, stride, false, image_hash)?;
+        Ok(CaptureProbe::Captured(frame))
+    }
+}
+
+/// Fast screenshot capture of the active display as PNG bytes for direct clipboard image paste.
+/// Uses single-pass integer BGRA/RGBA->RGB downsampling and fast PNG compression for crisp text.
+pub fn capture_screen_png(
+    active_window: Option<&ActiveWindowInfo>,
+    max_dimension: u32,
+) -> Result<(Vec<u8>, u32, u32, Option<String>)> {
+    #[cfg(target_os = "macos")]
+    let macos_rgb = crate::macos_ffi::macos_capture_display_bgra(
+        active_window_center(active_window),
+        max_dimension,
+    )
+    .map(|frame| {
+        downsample_strided_pixels_to_rgb(
+            frame.as_bytes(),
+            frame.width(),
+            frame.height(),
+            4,
+            frame.bytes_per_row(),
+            frame.is_bgra(),
+            max_dimension,
+        )
+    });
+    #[cfg(not(target_os = "macos"))]
+    let macos_rgb: Option<(Vec<u8>, u32, u32)> = None;
+
+    let (rgb, width, height) = if let Some(res) = macos_rgb {
+        res
+    } else {
+        let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;
+        if monitors.is_empty() {
+            return Err(anyhow!("no displays found"));
+        }
+        let chosen = select_monitor(&monitors, active_window);
+        let rgba = chosen
+            .capture_image()
+            .context("failed to capture display image (check Screen Recording permission)")?;
+        let (orig_w, orig_h) = rgba.dimensions();
+        downsample_pixels_to_rgb(rgba.as_raw(), orig_w, orig_h, 4, max_dimension)
+    };
+
+    let mut png_bytes = Vec::with_capacity((width as usize * height as usize) / 2);
+    {
+        use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+        use image::ImageEncoder;
+        let encoder = PngEncoder::new_with_quality(
+            &mut png_bytes,
+            CompressionType::Fast,
+            PngFilter::Sub,
+        );
+        encoder
+            .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
+            .context("failed to encode screenshot PNG")?;
+    }
+
+    let snapshot_dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("computer-hud")
+        .join("snapshots");
+    let saved_path = if std::fs::create_dir_all(&snapshot_dir).is_ok() {
+        let latest = snapshot_dir.join("latest.png");
+        let latest_tmp = snapshot_dir.join(format!(".latest-{}.png.tmp", uuid::Uuid::new_v4()));
+        if std::fs::write(&latest_tmp, &png_bytes).is_ok()
+            && std::fs::rename(&latest_tmp, &latest).is_ok()
+        {
+            Some(latest.to_string_lossy().into_owned())
+        } else {
+            let _ = std::fs::remove_file(&latest_tmp);
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((png_bytes, width, height, saved_path))
+}
+
+/// Ultra-fast live preview capture: grabs the active display and downsamples directly
+/// BGRA/RGBA->440px RGB via integer bilinear interpolation (zero intermediate full-res copies,
+/// no disk I/O, no full-res encode, no OCR).
+pub fn capture_fast_preview(active_window: Option<&ActiveWindowInfo>) -> Result<(String, u32, u32)> {
+    #[cfg(target_os = "macos")]
+    if let Some(frame) =
+        crate::macos_ffi::macos_capture_display_bgra(active_window_center(active_window), 440)
+    {
+        let orig_w = frame.orig_width();
+        let orig_h = frame.orig_height();
+        let (thumb_rgb, tw, th) = downsample_strided_pixels_to_rgb(
+            frame.as_bytes(),
+            frame.width(),
+            frame.height(),
+            4,
+            frame.bytes_per_row(),
+            frame.is_bgra(),
+            440,
+        );
+        let thumb_b64 = encode_rgb_jpeg_base64(&thumb_rgb, tw, th, 72)
+            .ok_or_else(|| anyhow!("failed to encode preview thumbnail"))?;
+        return Ok((thumb_b64, orig_w, orig_h));
+    }
+
+    let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;
+    if monitors.is_empty() {
+        return Err(anyhow!("no displays found"));
+    }
+
+    let chosen = select_monitor(&monitors, active_window);
+    let rgba = chosen
+        .capture_image()
+        .context("failed to capture display image (check Screen Recording permission)")?;
+    let (orig_w, orig_h) = rgba.dimensions();
+    let (thumb_rgb, tw, th) = downsample_pixels_to_rgb(rgba.as_raw(), orig_w, orig_h, 4, 440);
+    let thumb_b64 = encode_rgb_jpeg_base64(&thumb_rgb, tw, th, 72)
+        .ok_or_else(|| anyhow!("failed to encode preview thumbnail"))?;
+    Ok((thumb_b64, orig_w, orig_h))
+}
+
+fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
+    if w == 0 || h == 0 || rgb.len() < (w as usize) * (h as usize) * 3 {
+        return Err(anyhow!("invalid RGB buffer for JPEG encoding"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(bytes) = crate::macos_ffi::macos_encode_rgb_jpeg(rgb, w, h, quality) {
+        return Ok(bytes);
+    }
+
+    let mut cursor = Cursor::new(Vec::with_capacity((w as usize * h as usize) / 4));
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality);
+    encoder
+        .encode(rgb, w, h, image::ExtendedColorType::Rgb8)
+        .context("failed to encode screenshot JPEG")?;
+    Ok(cursor.into_inner())
+}
+
+fn encode_rgb_jpeg_base64(rgb: &[u8], w: u32, h: u32, quality: u8) -> Option<String> {
+    let bytes = encode_rgb_jpeg(rgb, w, h, quality).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn encode_thumbnail_base64_from_rgb(
+    rgb: &[u8],
+    w: u32,
+    h: u32,
+    max_dim: u32,
+    quality: u8,
+) -> Option<String> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if max_dim == 0 || (w <= max_dim && h <= max_dim) {
+        return encode_rgb_jpeg_base64(rgb, w, h, quality);
+    }
+    let (thumb_rgb, tw, th) = downsample_pixels_to_rgb(rgb, w, h, 3, max_dim);
+    encode_rgb_jpeg_base64(&thumb_rgb, tw, th, quality)
+}
+
+/// Single-pass integer bilinear downsampler converting packed RGB (`bpp=3`) or RGBA (`bpp=4`)
+/// directly into packed RGB24 (`Vec<u8>`) with zero float math and zero intermediate buffers.
+pub fn downsample_pixels_to_rgb(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    bpp: usize,
+    max_dim: u32,
+) -> (Vec<u8>, u32, u32) {
+    downsample_strided_pixels_to_rgb(src, src_w, src_h, bpp, src_w as usize * bpp, false, max_dim)
+}
+
+/// Stride- and channel-order-aware single-pass integer bilinear downsampler supporting both
+/// RGB/RGBA (`is_bgra = false`) and native macOS CGImage BGRA (`is_bgra = true`) with padded rows.
+pub fn downsample_strided_pixels_to_rgb(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    bpp: usize,
+    src_stride: usize,
+    is_bgra: bool,
+    max_dim: u32,
+) -> (Vec<u8>, u32, u32) {
+    if src_w == 0 || src_h == 0 || (bpp != 3 && bpp != 4) {
+        return (Vec::new(), 0, 0);
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let min_row = sw * bpp;
+    if src_stride < min_row {
+        return (Vec::new(), 0, 0);
+    }
+    let required = (sh - 1) * src_stride + min_row;
+    if src.len() < required {
+        return (Vec::new(), 0, 0);
+    }
+
+    let (r_off, g_off, b_off) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
+
+    if max_dim == 0 || (src_w <= max_dim && src_h <= max_dim) {
+        if bpp == 3 && !is_bgra && src_stride == min_row {
+            return (src[..sw * sh * 3].to_vec(), src_w, src_h);
+        }
+        let mut out = Vec::with_capacity(sw * sh * 3);
+        for y in 0..sh {
+            let row = &src[y * src_stride..y * src_stride + min_row];
+            if bpp == 4 {
+                for px in row.as_chunks::<4>().0 {
+                    out.push(px[r_off]);
+                    out.push(px[g_off]);
+                    out.push(px[b_off]);
+                }
+            } else {
+                for px in row.as_chunks::<3>().0 {
+                    out.push(px[r_off]);
+                    out.push(px[g_off]);
+                    out.push(px[b_off]);
+                }
+            }
+        }
+        return (out, src_w, src_h);
+    }
+
+    let (dst_w, dst_h) = if src_w >= src_h {
+        let h = ((src_h as u64 * max_dim as u64 + (src_w as u64 / 2)) / src_w as u64).max(1) as u32;
+        (max_dim, h)
+    } else {
+        let w = ((src_w as u64 * max_dim as u64 + (src_h as u64 / 2)) / src_h as u64).max(1) as u32;
+        (w, max_dim)
+    };
+
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    // Precompute column byte offsets and 8-bit fixed-point horizontal weights [0..=256].
+    let mut x_table: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        // Center-aligned coordinate mapping: ((dx + 0.5) * sw / dw) - 0.5 in 8-bit fixed point.
+        let num = (2 * dx + 1) as u64 * sw as u64 * 128;
+        let scaled = num / dw as u64;
+        let pos_fp = scaled.saturating_sub(128).min(((sw - 1) as u64) * 256);
+        let x0 = (pos_fp >> 8) as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        let fx = (pos_fp & 0xFF) as u32;
+        x_table.push((x0 * bpp, x1 * bpp, fx));
+    }
+
+    let mut out = vec![0u8; dw * dh * 3];
+    for dy in 0..dh {
+        let num = (2 * dy + 1) as u64 * sh as u64 * 128;
+        let scaled = num / dh as u64;
+        let pos_fp = scaled.saturating_sub(128).min(((sh - 1) as u64) * 256);
+        let y0 = (pos_fp >> 8) as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = (pos_fp & 0xFF) as u32;
+        let inv_fy = 256 - fy;
+
+        let row0 = &src[y0 * src_stride..y0 * src_stride + min_row];
+        let row1 = &src[y1 * src_stride..y1 * src_stride + min_row];
+        let dst_row = &mut out[dy * dw * 3..(dy + 1) * dw * 3];
+
+        for (dx, &(ox0, ox1, fx)) in x_table.iter().enumerate() {
+            let inv_fx = 256 - fx;
+            let w00 = inv_fx * inv_fy;
+            let w10 = fx * inv_fy;
+            let w01 = inv_fx * fy;
+            let w11 = fx * fy;
+
+            let r = (row0[ox0 + r_off] as u32 * w00
+                + row0[ox1 + r_off] as u32 * w10
+                + row1[ox0 + r_off] as u32 * w01
+                + row1[ox1 + r_off] as u32 * w11
+                + 32768)
+                >> 16;
+            let g = (row0[ox0 + g_off] as u32 * w00
+                + row0[ox1 + g_off] as u32 * w10
+                + row1[ox0 + g_off] as u32 * w01
+                + row1[ox1 + g_off] as u32 * w11
+                + 32768)
+                >> 16;
+            let b = (row0[ox0 + b_off] as u32 * w00
+                + row0[ox1 + b_off] as u32 * w10
+                + row1[ox0 + b_off] as u32 * w01
+                + row1[ox1 + b_off] as u32 * w11
+                + 32768)
+                >> 16;
+
+            let o = dx * 3;
+            dst_row[o] = r as u8;
+            dst_row[o + 1] = g as u8;
+            dst_row[o + 2] = b as u8;
+        }
+    }
+
+    (out, dst_w, dst_h)
+}
+
+/// Encodes a compact JPEG thumbnail suitable for rendering live "What I See" previews in the HUD.
+pub fn encode_thumbnail_base64(img: &DynamicImage, max_dim: u32, quality: u8) -> Option<String> {
+    let (w, h) = img.dimensions();
+    match img {
+        DynamicImage::ImageRgb8(buf) => {
+            encode_thumbnail_base64_from_rgb(buf.as_raw(), w, h, max_dim, quality)
+        }
+        DynamicImage::ImageRgba8(buf) => {
+            let (rgb, tw, th) = downsample_pixels_to_rgb(buf.as_raw(), w, h, 4, max_dim);
+            encode_rgb_jpeg_base64(&rgb, tw, th, quality)
+        }
+        _ => {
+            let rgb = img.to_rgb8();
+            encode_thumbnail_base64_from_rgb(rgb.as_raw(), w, h, max_dim, quality)
+        }
+    }
+}
+
+/// Computes a 64-bit difference hash (dHash) directly from packed RGB (`bpp=3`) or RGBA (`bpp=4`)
+/// pixel bytes by sampling a 2x2 sub-grid inside each of the 9x8 cells (~2µs on 5K frames,
+/// ~10,000x faster than resizing the full image).
+pub fn compute_dhash_pixels(pixels: &[u8], width: u32, height: u32, bpp: usize) -> u64 {
+    compute_dhash_strided_pixels(pixels, width, height, bpp, width as usize * bpp, false)
+}
+
+/// Stride- and channel-order-aware 64-bit dHash supporting padded BGRA framebuffers directly.
+pub fn compute_dhash_strided_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bpp: usize,
+    row_stride: usize,
+    is_bgra: bool,
+) -> u64 {
+    if width == 0 || height == 0 || (bpp != 3 && bpp != 4) {
+        return 0;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let min_row = w * bpp;
+    if row_stride < min_row {
+        return 0;
+    }
+    let required = (h - 1) * row_stride + min_row;
+    if pixels.len() < required {
+        return 0;
+    }
+
+    let (r_off, g_off, b_off) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
+    let mut grid = [0u16; 9 * 8];
+    for gy in 0..8usize {
+        let y_a = ((gy * 4 + 1) * h / 32).min(h - 1);
+        let y_b = ((gy * 4 + 3) * h / 32).min(h - 1);
+        let row_a = &pixels[y_a * row_stride..y_a * row_stride + min_row];
+        let row_b = &pixels[y_b * row_stride..y_b * row_stride + min_row];
+
+        for gx in 0..9usize {
+            let x_a = ((gx * 4 + 1) * w / 36).min(w - 1) * bpp;
+            let x_b = ((gx * 4 + 3) * w / 36).min(w - 1) * bpp;
+
+            let l0 = (77u32 * row_a[x_a + r_off] as u32
+                + 150u32 * row_a[x_a + g_off] as u32
+                + 29u32 * row_a[x_a + b_off] as u32)
+                >> 8;
+            let l1 = (77u32 * row_a[x_b + r_off] as u32
+                + 150u32 * row_a[x_b + g_off] as u32
+                + 29u32 * row_a[x_b + b_off] as u32)
+                >> 8;
+            let l2 = (77u32 * row_b[x_a + r_off] as u32
+                + 150u32 * row_b[x_a + g_off] as u32
+                + 29u32 * row_b[x_a + b_off] as u32)
+                >> 8;
+            let l3 = (77u32 * row_b[x_b + r_off] as u32
+                + 150u32 * row_b[x_b + g_off] as u32
+                + 29u32 * row_b[x_b + b_off] as u32)
+                >> 8;
+
+            grid[gy * 9 + gx] = ((l0 + l1 + l2 + l3) >> 2) as u16;
+        }
+    }
+
+    let mut hash: u64 = 0;
+    let mut bit = 0;
+    for y in 0..8usize {
+        for x in 0..8usize {
+            if grid[y * 9 + x] > grid[y * 9 + x + 1] {
+                hash |= 1u64 << bit;
+            }
+            bit += 1;
+        }
+    }
+    hash
+}
+
+/// Computes a 64-bit difference hash (dHash) over a 9x8 grayscale downsample.
+/// Fast (~2µs) and robust to minor compression or subpixel jitter.
+pub fn compute_dhash(img: &DynamicImage) -> u64 {
+    let (w, h) = img.dimensions();
+    match img {
+        DynamicImage::ImageRgb8(buf) => compute_dhash_pixels(buf.as_raw(), w, h, 3),
+        DynamicImage::ImageRgba8(buf) => compute_dhash_pixels(buf.as_raw(), w, h, 4),
+        _ => {
+            let rgb = img.to_rgb8();
+            compute_dhash_pixels(rgb.as_raw(), w, h, 3)
+        }
+    }
+}
+
+pub fn hamming_distance(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+fn prune_old_files(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_string_lossy();
+            if !name.starts_with("snap-") || !name.ends_with(".jpg") {
+                return None;
+            }
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((path, modified))
+        })
+        .collect();
+
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by_key(|(_, m)| *m);
+    let to_remove = files.len() - keep;
+    for (path, _) in files.into_iter().take(to_remove) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+
+    #[test]
+    fn dhash_identical_images_have_zero_distance() {
+        let img1 = DynamicImage::ImageRgb8(ImageBuffer::from_fn(64, 64, |x, y| {
+            Rgb([(x * 4) as u8, (y * 4) as u8, 128])
+        }));
+        let img2 = img1.clone();
+        assert_eq!(hamming_distance(compute_dhash(&img1), compute_dhash(&img2)), 0);
+    }
+
+    #[test]
+    fn dhash_inverted_gradient_has_large_distance() {
+        let img1 = DynamicImage::ImageRgb8(ImageBuffer::from_fn(64, 64, |x, _| {
+            Rgb([(x * 4) as u8, (x * 4) as u8, (x * 4) as u8])
+        }));
+        let img2 = DynamicImage::ImageRgb8(ImageBuffer::from_fn(64, 64, |x, _| {
+            let v = 255 - (x * 4) as u8;
+            Rgb([v, v, v])
+        }));
+        assert!(hamming_distance(compute_dhash(&img1), compute_dhash(&img2)) >= 32);
+    }
+
+    #[test]
+    fn thumbnail_encoder_produces_valid_base64_jpeg() {
+        let img = DynamicImage::ImageRgb8(ImageBuffer::from_fn(800, 600, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+        }));
+        let b64 = encode_thumbnail_base64(&img, 380, 68).expect("thumbnail encoded");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .expect("valid base64");
+        assert!(raw.len() > 2 && raw[0] == 0xFF && raw[1] == 0xD8);
+    }
+
+    #[test]
+    fn downsample_rgba_preserves_aspect_and_flat_color() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = 42;
+            px[1] = 128;
+            px[2] = 210;
+            px[3] = 255;
+        }
+        let (rgb, dw, dh) = downsample_pixels_to_rgb(&rgba, w, h, 4, 480);
+        assert_eq!((dw, dh), (480, 270));
+        assert_eq!(rgb.len(), (dw * dh * 3) as usize);
+        assert_eq!(&rgb[0..3], &[42, 128, 210]);
+        assert_eq!(&rgb[rgb.len() - 3..], &[42, 128, 210]);
+    }
+
+    #[test]
+    fn strided_bgra_dhash_and_downsample_match_packed_rgba() {
+        let w = 137u32;
+        let h = 91u32;
+        let row_pad = 32usize;
+        let stride = w as usize * 4 + row_pad;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut bgra = vec![0xAAu8; h as usize * stride];
+
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let r = ((x * 3 + y * 5) % 256) as u8;
+                let g = ((x * 7 + y * 2) % 256) as u8;
+                let b = ((x * 11 + y * 13) % 256) as u8;
+                let ro = (y * w as usize + x) * 4;
+                rgba[ro] = r;
+                rgba[ro + 1] = g;
+                rgba[ro + 2] = b;
+                rgba[ro + 3] = 255;
+
+                let bo = y * stride + x * 4;
+                bgra[bo] = b;
+                bgra[bo + 1] = g;
+                bgra[bo + 2] = r;
+                bgra[bo + 3] = 255;
+            }
+        }
+
+        let h_rgba = compute_dhash_pixels(&rgba, w, h, 4);
+        let h_bgra = compute_dhash_strided_pixels(&bgra, w, h, 4, stride, true);
+        assert_eq!(h_rgba, h_bgra);
+
+        let (rgb_a, wa, ha) = downsample_pixels_to_rgb(&rgba, w, h, 4, 64);
+        let (rgb_b, wb, hb) = downsample_strided_pixels_to_rgb(&bgra, w, h, 4, stride, true, 64);
+        assert_eq!((wa, ha), (wb, hb));
+        assert_eq!(rgb_a, rgb_b);
+
+        // Also test non-downscaled copy path (max_dim > w, h)
+        let (rgb_full_a, wfa, hfa) = downsample_pixels_to_rgb(&rgba, w, h, 4, 0);
+        let (rgb_full_b, wfb, hfb) =
+            downsample_strided_pixels_to_rgb(&bgra, w, h, 4, stride, true, 0);
+        assert_eq!((wfa, hfa), (wfb, hfb));
+        assert_eq!(rgb_full_a, rgb_full_b);
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark"]
+    fn bench_capture_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 5K Retina RGBA frame (5120x2880x4 = ~59 MB)
+        let w = 5120u32;
+        let h = 2880u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (i, chunk) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            chunk[0] = (i % 251) as u8;
+            chunk[1] = ((i / 7) % 251) as u8;
+            chunk[2] = ((i / 13) % 251) as u8;
+            chunk[3] = 255;
+        }
+        let dyn_img = DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(w, h, rgba.clone()).expect("5k rgba"),
+        );
+
+        // 1. dHash: old DynamicImage::resize_exact(9, 8, Triangle) vs new compute_dhash_pixels
+        let old_dhash_iters = 5u32;
+        let t0 = Instant::now();
+        let mut acc_old = 0u64;
+        for _ in 0..old_dhash_iters {
+            let small = dyn_img.resize_exact(9, 8, image::imageops::FilterType::Triangle).to_luma8();
+            let mut hash = 0u64;
+            for y in 0..8 {
+                for x in 0..8 {
+                    if small.get_pixel(x, y)[0] > small.get_pixel(x + 1, y)[0] {
+                        hash |= 1u64 << (y * 8 + x);
+                    }
+                }
+            }
+            acc_old ^= black_box(hash);
+        }
+        let old_dhash_us = t0.elapsed().as_secs_f64() * 1e6 / old_dhash_iters as f64;
+
+        let new_dhash_iters = 10_000u32;
+        let t1 = Instant::now();
+        let mut acc_new = 0u64;
+        for _ in 0..new_dhash_iters {
+            acc_new ^= black_box(compute_dhash_pixels(&rgba, w, h, 4));
+        }
+        let new_dhash_us = t1.elapsed().as_secs_f64() * 1e6 / new_dhash_iters as f64;
+        println!(
+            "BENCH dHash 5K RGBA: old={old_dhash_us:.1}us new={new_dhash_us:.3}us speedup={:.1}x (acc={acc_old:x}/{acc_new:x})",
+            old_dhash_us / new_dhash_us.max(1e-6)
+        );
+
+        // 2. Downsample 5K RGBA -> 1280x720 RGB: old resize(Triangle)+to_rgb8 vs downsample_pixels_to_rgb
+        let ds_iters = 5u32;
+        let t2 = Instant::now();
+        let mut len_old = 0usize;
+        for _ in 0..ds_iters {
+            let resized = dyn_img
+                .resize(1280, 1280, image::imageops::FilterType::Triangle)
+                .to_rgb8();
+            len_old += black_box(resized.as_raw().len());
+        }
+        let old_ds_ms = t2.elapsed().as_secs_f64() * 1e3 / ds_iters as f64;
+
+        let t3 = Instant::now();
+        let mut len_new = 0usize;
+        for _ in 0..ds_iters {
+            let (rgb, _, _) = downsample_pixels_to_rgb(&rgba, w, h, 4, 1280);
+            len_new += black_box(rgb.len());
+        }
+        let new_ds_ms = t3.elapsed().as_secs_f64() * 1e3 / ds_iters as f64;
+        println!(
+            "BENCH Downsample 5K->1280 RGB: old={old_ds_ms:.2}ms new={new_ds_ms:.2}ms speedup={:.1}x (lens={len_old}/{len_new})",
+            old_ds_ms / new_ds_ms.max(1e-6)
+        );
+    }
+}

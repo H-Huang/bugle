@@ -1,0 +1,1526 @@
+use chrono::{DateTime, TimeZone, Utc};
+use parking_lot::{Mutex, RwLock};
+use rusqlite::{params, Connection, OptionalExtension};
+use shared_types::{
+    ContextSnapshot, DashcamSettings, DashcamStatus, MemorySearchHit, SavedDashcamClip,
+    TimelineItem, TranscriptSegment,
+};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+struct ActivePinnedSession {
+    id: String,
+    title: String,
+    started_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub deleted_snapshots: usize,
+    pub deleted_transcripts: usize,
+    pub deleted_frame_files: usize,
+    pub freed_bytes: u64,
+}
+
+pub struct ContextStore {
+    max_snapshots: usize,
+    max_transcripts: usize,
+    snapshots: RwLock<VecDeque<ContextSnapshot>>,
+    transcripts: RwLock<VecDeque<TranscriptSegment>>,
+    db: Mutex<Connection>,
+    frames_dir: PathBuf,
+    latest_json_path: PathBuf,
+    dir_ready: AtomicBool,
+    active_session: RwLock<Option<ActivePinnedSession>>,
+}
+
+impl Default for ContextStore {
+    fn default() -> Self {
+        let base = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("computer-hud")
+            .join("snapshots");
+        Self::new(40, 400, base.join("latest.json"))
+    }
+}
+
+impl ContextStore {
+    /// Creates an in-memory SQLite FTS5-backed store (ideal for tests and isolated instances).
+    pub fn new(max_snapshots: usize, max_transcripts: usize, latest_json_path: PathBuf) -> Self {
+        let conn = Connection::open_in_memory().expect("open in-memory SQLite dashcam DB");
+        init_schema(&conn).expect("init in-memory dashcam schema");
+        let frames_dir = latest_json_path
+            .parent()
+            .map(|p| p.join("frames"))
+            .unwrap_or_else(|| std::env::temp_dir().join("computer-hud-frames"));
+        Self {
+            max_snapshots: max_snapshots.max(1),
+            max_transcripts: max_transcripts.max(1),
+            snapshots: RwLock::new(VecDeque::with_capacity(max_snapshots.max(1))),
+            transcripts: RwLock::new(VecDeque::with_capacity(max_transcripts.max(1))),
+            db: Mutex::new(conn),
+            frames_dir,
+            latest_json_path,
+            dir_ready: AtomicBool::new(false),
+            active_session: RwLock::new(None),
+        }
+    }
+
+    /// Opens the persistent Dashcam SQLite WAL + FTS5 ring buffer at the default app data directory.
+    pub fn open_persistent_default() -> anyhow::Result<Self> {
+        let data_dir = dirs::data_local_dir()
+            .or_else(dirs::config_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("computer-hud")
+            .join("dashcam");
+        let cache_dir = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("computer-hud")
+            .join("snapshots");
+        Self::open_persistent(
+            data_dir.join("memory.db"),
+            data_dir.join("frames"),
+            cache_dir.join("latest.json"),
+        )
+    }
+
+    /// Opens a persistent SQLite WAL + FTS5 store at explicit paths and warms hot RAM caches.
+    pub fn open_persistent(
+        db_path: PathBuf,
+        frames_dir: PathBuf,
+        latest_json_path: PathBuf,
+    ) -> anyhow::Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        std::fs::create_dir_all(&frames_dir)?;
+        let conn = Connection::open(&db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA busy_timeout=5000;",
+        );
+        init_schema(&conn)?;
+
+        let max_snapshots = 40;
+        let max_transcripts = 400;
+        let warm_snaps = load_recent_snapshots_from_db(&conn, max_snapshots);
+        let warm_transcripts = load_recent_transcripts_from_db(&conn, max_transcripts);
+
+        Ok(Self {
+            max_snapshots,
+            max_transcripts,
+            snapshots: RwLock::new(warm_snaps),
+            transcripts: RwLock::new(warm_transcripts),
+            db: Mutex::new(conn),
+            frames_dir,
+            latest_json_path,
+            dir_ready: AtomicBool::new(false),
+            active_session: RwLock::new(None),
+        })
+    }
+
+    pub fn frames_dir(&self) -> &Path {
+        &self.frames_dir
+    }
+
+    pub fn push_snapshot(&self, snapshot: ContextSnapshot) -> PathBuf {
+        let pinned_session_id = self.active_session.read().as_ref().map(|s| s.id.clone());
+        {
+            let mut guard = self.snapshots.write();
+            if guard.len() >= self.max_snapshots {
+                guard.pop_front();
+            }
+            guard.push_back(snapshot.clone());
+        }
+
+        // Persist to SQLite WAL + FTS5 (excluding bulky base64 thumbnail & redacted content)
+        let mut persisted = snapshot;
+        persisted.screenshot_thumb_base64 = None;
+        let frame_bytes = persisted
+            .screenshot_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        if let Ok(json) = serde_json::to_string(&persisted) {
+            {
+                let conn = self.db.lock();
+                let ts_ms = persisted.timestamp.timestamp_millis();
+                let id_str = persisted.id.to_string();
+                let img_hash_i64 = persisted.image_hash.map(|h| h as i64);
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO snapshots (
+                        id, ts_ms, app_name, bundle_id, window_title, url, context_label, context_key,
+                        ax_text, ocr_text, combined_text, image_hash, frame_path, frame_bytes,
+                        redacted, redaction_reason, pinned_session_id, payload_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    params![
+                        id_str,
+                        ts_ms,
+                        persisted.window.app_name,
+                        persisted.window.bundle_id,
+                        persisted.window.window_title,
+                        persisted.window.url,
+                        persisted.window.context_label,
+                        persisted.window.context_key,
+                        persisted.ax_text,
+                        persisted.ocr_text,
+                        persisted.combined_text,
+                        img_hash_i64,
+                        persisted.screenshot_path,
+                        frame_bytes as i64,
+                        if persisted.redacted { 1 } else { 0 },
+                        persisted.redaction_reason,
+                        pinned_session_id,
+                        json,
+                    ],
+                );
+                // PrivacyGuard: NEVER index redacted snapshots in FTS5.
+                let _ = conn.execute(
+                    "DELETE FROM memory_fts WHERE kind = 'screen' AND item_id = ?1",
+                    params![id_str],
+                );
+                if !persisted.redacted {
+                    let _ = conn.execute(
+                        "INSERT INTO memory_fts (kind, item_id, ts_ms, app_name, speaker_label, title, content)
+                         VALUES ('screen', ?1, ?2, ?3, '', ?4, ?5)",
+                        params![
+                            id_str,
+                            ts_ms,
+                            persisted.window.app_name,
+                            persisted.window.window_title,
+                            persisted.combined_text,
+                        ],
+                    );
+                }
+            }
+
+            // Atomic sibling write for latest.json outside the SQLite lock so external MCP
+            // readers stay 100% compatible without blocking DB reads/writes on disk rename I/O.
+            self.write_latest_json(&json);
+        }
+
+        self.latest_json_path.clone()
+    }
+
+    fn write_latest_json(&self, json: &str) {
+        if !self.dir_ready.load(Ordering::Relaxed) {
+            if let Some(parent) = self.latest_json_path.parent() {
+                if std::fs::create_dir_all(parent).is_ok() {
+                    self.dir_ready.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let tmp_path = self.latest_json_path.with_file_name(format!(
+            ".{}.tmp-{}",
+            self.latest_json_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("latest.json"),
+            Uuid::new_v4()
+        ));
+        let write_and_rename = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            std::fs::rename(&tmp_path, &self.latest_json_path)?;
+            Ok(())
+        })();
+        if write_and_rename.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+
+    pub fn latest_snapshot(&self) -> Option<ContextSnapshot> {
+        self.snapshots.read().back().cloned()
+    }
+
+    pub fn list_snapshots(&self, limit: usize) -> Vec<ContextSnapshot> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let hot_len = self.snapshots.read().len();
+        if limit <= hot_len {
+            let guard = self.snapshots.read();
+            return guard.iter().rev().take(limit).cloned().collect();
+        }
+        let conn = self.db.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT payload_json FROM snapshots ORDER BY ts_ms DESC, rowid DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => {
+                let guard = self.snapshots.read();
+                return guard.iter().rev().take(limit).cloned().collect();
+            }
+        };
+        let rows = stmt
+            .query_map(params![limit as i64], |r| r.get::<_, String>(0))
+            .ok();
+        match rows {
+            Some(iter) => iter
+                .filter_map(|r| r.ok())
+                .filter_map(|j| serde_json::from_str::<ContextSnapshot>(&j).ok())
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn get_snapshot_by_id(&self, id: &str) -> Option<ContextSnapshot> {
+        let conn = self.db.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM snapshots WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        json.and_then(|j| serde_json::from_str(&j).ok())
+    }
+
+    pub fn push_transcript(&self, segment: TranscriptSegment) {
+        let pinned_session_id = self.active_session.read().as_ref().map(|s| s.id.clone());
+        {
+            let mut guard = self.transcripts.write();
+            if guard.len() >= self.max_transcripts {
+                guard.pop_front();
+            }
+            guard.push_back(segment.clone());
+        }
+
+        if let Ok(json) = serde_json::to_string(&segment) {
+            let conn = self.db.lock();
+            let id_str = segment.id.to_string();
+            let ts_ms = segment.timestamp.timestamp_millis();
+            let speaker_str = serde_json::to_string(&segment.speaker)
+                .unwrap_or_else(|_| "\"system\"".to_string());
+            let source_str = serde_json::to_string(&segment.source)
+                .unwrap_or_else(|_| "\"systemAudio\"".to_string());
+            let display_speaker = segment.display_speaker().to_string();
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO transcripts (
+                    id, ts_ms, speaker, source, speaker_id, speaker_label, speaker_color,
+                    text, pinned_session_id, payload_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    id_str,
+                    ts_ms,
+                    speaker_str,
+                    source_str,
+                    segment.speaker_id,
+                    segment.speaker_label,
+                    segment.speaker_color.map(i64::from),
+                    segment.text,
+                    pinned_session_id,
+                    json,
+                ],
+            );
+            let _ = conn.execute(
+                "DELETE FROM memory_fts WHERE kind = 'transcript' AND item_id = ?1",
+                params![id_str],
+            );
+            let _ = conn.execute(
+                "INSERT INTO memory_fts (kind, item_id, ts_ms, app_name, speaker_label, title, content)
+                 VALUES ('transcript', ?1, ?2, '', ?3, '', ?4)",
+                params![id_str, ts_ms, display_speaker, segment.text],
+            );
+        }
+    }
+
+    pub fn recent_transcripts(&self, limit: usize) -> Vec<TranscriptSegment> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let guard = self.transcripts.read();
+        guard.iter().rev().take(limit).cloned().collect()
+    }
+
+    pub fn clear_transcripts(&self) {
+        let pinned_ids: std::collections::HashSet<String> = {
+            let conn = self.db.lock();
+            let _ = conn.execute_batch("BEGIN IMMEDIATE;");
+            let _ = conn.execute(
+                "DELETE FROM memory_fts WHERE kind = 'transcript' AND item_id IN (SELECT id FROM transcripts WHERE pinned_session_id IS NULL)",
+                [],
+            );
+            let _ = conn.execute(
+                "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
+                [],
+            );
+            let _ = conn.execute_batch("COMMIT;");
+            conn.prepare("SELECT id FROM transcripts WHERE pinned_session_id IS NOT NULL")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default()
+        };
+        let mut guard = self.transcripts.write();
+        if pinned_ids.is_empty() {
+            guard.clear();
+        } else {
+            guard.retain(|seg| pinned_ids.contains(&seg.id.to_string()));
+        }
+    }
+
+    /// Retroactively updates `speaker_label` on all stored transcripts belonging to `speaker_id`.
+    /// Returns the number of segments updated.
+    pub fn rename_transcript_speaker(&self, speaker_id: &str, new_label: &str) -> usize {
+        let mut hot_count = 0usize;
+        {
+            let mut guard = self.transcripts.write();
+            for seg in guard.iter_mut() {
+                if seg.speaker_id.as_deref() == Some(speaker_id) {
+                    seg.speaker_label = Some(new_label.to_string());
+                    hot_count += 1;
+                }
+            }
+        }
+
+        let conn = self.db.lock();
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT id, payload_json FROM transcripts WHERE speaker_id = ?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![speaker_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .ok()
+                .map(|it| it.filter_map(|x| x.ok()).collect())
+            })
+            .unwrap_or_default();
+
+        let mut db_count = 0usize;
+        for (id_str, payload) in rows {
+            if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
+                seg.speaker_label = Some(new_label.to_string());
+                if let Ok(updated_json) = serde_json::to_string(&seg) {
+                    let _ = conn.execute(
+                        "UPDATE transcripts SET speaker_label = ?1, payload_json = ?2 WHERE id = ?3",
+                        params![new_label, updated_json, id_str],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE memory_fts SET speaker_label = ?1 WHERE kind = 'transcript' AND item_id = ?2",
+                        params![new_label, id_str],
+                    );
+                    db_count += 1;
+                }
+            }
+        }
+
+        db_count.max(hot_count)
+    }
+
+    /// Retroactively reassigns all stored transcripts from `source_id` to `target_id` with its
+    /// display label and color palette index. Returns the number of segments updated.
+    pub fn merge_transcript_speakers(
+        &self,
+        source_id: &str,
+        target_id: &str,
+        target_label: &str,
+        target_color: Option<u8>,
+    ) -> usize {
+        let mut hot_count = 0usize;
+        {
+            let mut guard = self.transcripts.write();
+            for seg in guard.iter_mut() {
+                if seg.speaker_id.as_deref() == Some(source_id) {
+                    seg.speaker_id = Some(target_id.to_string());
+                    seg.speaker_label = Some(target_label.to_string());
+                    seg.speaker_color = target_color;
+                    hot_count += 1;
+                }
+            }
+        }
+
+        let conn = self.db.lock();
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT id, payload_json FROM transcripts WHERE speaker_id = ?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![source_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .ok()
+                .map(|it| it.filter_map(|x| x.ok()).collect())
+            })
+            .unwrap_or_default();
+
+        let mut db_count = 0usize;
+        for (id_str, payload) in rows {
+            if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
+                seg.speaker_id = Some(target_id.to_string());
+                seg.speaker_label = Some(target_label.to_string());
+                seg.speaker_color = target_color;
+                if let Ok(updated_json) = serde_json::to_string(&seg) {
+                    let _ = conn.execute(
+                        "UPDATE transcripts SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3, payload_json = ?4 WHERE id = ?5",
+                        params![
+                            target_id,
+                            target_label,
+                            target_color.map(i64::from),
+                            updated_json,
+                            id_str
+                        ],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE memory_fts SET speaker_label = ?1 WHERE kind = 'transcript' AND item_id = ?2",
+                        params![target_label, id_str],
+                    );
+                    db_count += 1;
+                }
+            }
+        }
+
+        db_count.max(hot_count)
+    }
+
+    pub fn latest_json_path(&self) -> &PathBuf {
+        &self.latest_json_path
+    }
+
+    /// Full-text search across screen snapshots and spoken transcripts using SQLite FTS5 BM25.
+    /// Redacted snapshots are never indexed or returned.
+    pub fn search_memory(
+        &self,
+        query: &str,
+        kind: Option<&str>,
+        since_minutes: Option<u64>,
+        app_name: Option<&str>,
+        limit: usize,
+    ) -> Vec<MemorySearchHit> {
+        let limit = limit.clamp(1, 50);
+        let Some(fts_query) = sanitize_fts_query(query) else {
+            return Vec::new();
+        };
+        let min_ts_ms = since_minutes
+            .map(|m| {
+                let delta_ms = i64::try_from(m)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(60_000);
+                Utc::now().timestamp_millis().saturating_sub(delta_ms)
+            })
+            .unwrap_or(0);
+        let kind_filter = kind
+            .map(str::trim)
+            .filter(|k| matches!(*k, "screen" | "transcript"));
+        let app_filter = app_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        let conn = self.db.lock();
+        let sql = "
+            SELECT
+                f.kind,
+                f.item_id,
+                f.ts_ms,
+                f.app_name,
+                f.speaker_label,
+                f.title,
+                snippet(memory_fts, 6, '', '', '…', 28) AS snip,
+                bm25(memory_fts) AS rank,
+                s.url,
+                s.frame_path,
+                s.redacted
+            FROM memory_fts f
+            LEFT JOIN snapshots s ON f.kind = 'screen' AND s.id = f.item_id
+            WHERE memory_fts MATCH ?1
+              AND f.ts_ms >= ?2
+              AND (?3 IS NULL OR f.kind = ?3)
+              AND (?4 IS NULL OR instr(lower(f.app_name), ?4) > 0)
+              AND (f.kind != 'screen' OR COALESCE(s.redacted, 0) = 0)
+            ORDER BY rank ASC, f.ts_ms DESC
+            LIMIT ?5
+        ";
+
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(
+            params![fts_query, min_ts_ms, kind_filter, app_filter, limit as i64],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, f64>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ))
+            },
+        ) else {
+            return Vec::new();
+        };
+
+        let mut hits = Vec::new();
+        for row in rows.flatten() {
+            let (hit_kind, id, ts_ms, app, speaker, title, snippet, rank, url, frame_path) = row;
+            let timestamp = millis_to_utc(ts_ms);
+            hits.push(MemorySearchHit {
+                kind: hit_kind,
+                id,
+                timestamp,
+                app_name: if app.is_empty() { None } else { Some(app) },
+                window_title: if title.is_empty() { None } else { Some(title) },
+                url,
+                speaker_label: if speaker.is_empty() {
+                    None
+                } else {
+                    Some(speaker)
+                },
+                snippet,
+                // Convert SQLite's lower-is-better negative BM25 into a positive higher-is-better score
+                score: (-rank).max(0.0),
+                screenshot_path: frame_path,
+            });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        hits
+    }
+
+    /// Returns a chronological interleaved stream of screen transitions and diarized transcript turns.
+    pub fn get_timeline(
+        &self,
+        since_minutes: Option<u64>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        limit: usize,
+    ) -> Vec<TimelineItem> {
+        let limit = limit.clamp(1, 500);
+        let now_ms = Utc::now().timestamp_millis();
+        let lo = start_ms.unwrap_or_else(|| {
+            since_minutes
+                .map(|m| {
+                    let delta_ms = i64::try_from(m)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(60_000);
+                    now_ms.saturating_sub(delta_ms)
+                })
+                .unwrap_or(0)
+        });
+        let hi = end_ms.unwrap_or_else(|| now_ms.saturating_add(60_000));
+
+        let snaps = self.get_snapshots_in_range(lo, hi, limit);
+        let transcripts = self.get_transcript_window(None, Some(lo), Some(hi), None, limit);
+
+        let mut items: Vec<(i64, TimelineItem)> = Vec::with_capacity(snaps.len() + transcripts.len());
+        for s in snaps {
+            let ts_ms = s.timestamp.timestamp_millis();
+            let excerpt: String = if s.redacted {
+                "[Redacted by PrivacyGuard]".to_string()
+            } else {
+                s.combined_text.chars().take(240).collect()
+            };
+            items.push((
+                ts_ms,
+                TimelineItem::Screen {
+                    id: s.id.to_string(),
+                    timestamp: s.timestamp,
+                    app_name: s.window.app_name,
+                    window_title: s.window.window_title,
+                    url: s.window.url,
+                    context_label: s.window.context_label,
+                    excerpt,
+                    screenshot_path: if s.redacted { None } else { s.screenshot_path },
+                    redacted: s.redacted,
+                },
+            ));
+        }
+        for t in transcripts {
+            let ts_ms = t.timestamp.timestamp_millis();
+            let speaker_label = t.display_speaker().to_string();
+            items.push((
+                ts_ms,
+                TimelineItem::Transcript {
+                    id: t.id.to_string(),
+                    timestamp: t.timestamp,
+                    speaker: t.speaker,
+                    speaker_label,
+                    text: t.text,
+                },
+            ));
+        }
+
+        items.sort_by_key(|(ts, _)| *ts);
+        if items.len() > limit {
+            items = items.split_off(items.len() - limit);
+        }
+        items.into_iter().map(|(_, item)| item).collect()
+    }
+
+    /// Returns the most recent `limit` snapshots within `[start_ms, end_ms]` in chronological order.
+    pub fn get_snapshots_in_range(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        limit: usize,
+    ) -> Vec<ContextSnapshot> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let conn = self.db.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json FROM snapshots
+             WHERE ts_ms >= ?1 AND ts_ms <= ?2
+             ORDER BY ts_ms DESC, rowid DESC
+             LIMIT ?3",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![start_ms, end_ms, limit as i64], |r| {
+            r.get::<_, String>(0)
+        }) else {
+            return Vec::new();
+        };
+        let mut out: Vec<ContextSnapshot> = rows
+            .flatten()
+            .filter_map(|j| serde_json::from_str::<ContextSnapshot>(&j).ok())
+            .collect();
+        out.reverse();
+        out
+    }
+
+    pub fn get_transcript_window(
+        &self,
+        since_minutes: Option<u64>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        speaker: Option<&str>,
+        limit: usize,
+    ) -> Vec<TranscriptSegment> {
+        let limit = limit.clamp(1, 1000);
+        let now_ms = Utc::now().timestamp_millis();
+        let lo = start_ms.unwrap_or_else(|| {
+            since_minutes
+                .map(|m| {
+                    let delta_ms = i64::try_from(m)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(60_000);
+                    now_ms.saturating_sub(delta_ms)
+                })
+                .unwrap_or(0)
+        });
+        let hi = end_ms.unwrap_or_else(|| now_ms.saturating_add(60_000));
+        let speaker_filter = speaker
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        let conn = self.db.lock();
+        let mut out: Vec<TranscriptSegment> = if speaker_filter.is_none() {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT payload_json FROM transcripts
+                 WHERE ts_ms >= ?1 AND ts_ms <= ?2
+                 ORDER BY ts_ms DESC, rowid DESC
+                 LIMIT ?3",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(params![lo, hi, limit as i64], |r| r.get::<_, String>(0))
+            else {
+                return Vec::new();
+            };
+            rows.flatten()
+                .filter_map(|j| serde_json::from_str::<TranscriptSegment>(&j).ok())
+                .collect()
+        } else {
+            let wanted = speaker_filter.as_deref().unwrap_or("");
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT payload_json FROM transcripts
+                 WHERE ts_ms >= ?1 AND ts_ms <= ?2
+                 ORDER BY ts_ms DESC, rowid DESC",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(params![lo, hi], |r| r.get::<_, String>(0)) else {
+                return Vec::new();
+            };
+            let mut matched = Vec::with_capacity(limit);
+            for j in rows.flatten() {
+                if let Ok(seg) = serde_json::from_str::<TranscriptSegment>(&j) {
+                    if seg.display_speaker().to_ascii_lowercase().contains(wanted) {
+                        matched.push(seg);
+                        if matched.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            matched
+        };
+        out.reverse();
+        out
+    }
+
+    pub fn get_session_items(
+        &self,
+        session_id: &str,
+    ) -> (Vec<ContextSnapshot>, Vec<TranscriptSegment>) {
+        let conn = self.db.lock();
+        let snaps = conn
+            .prepare(
+                "SELECT payload_json FROM snapshots WHERE pinned_session_id = ?1 ORDER BY ts_ms ASC, rowid ASC",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![session_id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|it| {
+                        it.flatten()
+                            .filter_map(|j| serde_json::from_str::<ContextSnapshot>(&j).ok())
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+
+        let transcripts = conn
+            .prepare(
+                "SELECT payload_json FROM transcripts WHERE pinned_session_id = ?1 ORDER BY ts_ms ASC, rowid ASC",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![session_id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|it| {
+                        it.flatten()
+                            .filter_map(|j| serde_json::from_str::<TranscriptSegment>(&j).ok())
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+
+        (snaps, transcripts)
+    }
+
+    pub fn start_pinned_session(&self, title: Option<String>) -> (String, String, DateTime<Utc>) {
+        let started_at = Utc::now();
+        let id = format!("sess-{}", Uuid::new_v4());
+        let clean_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Session {}", started_at.format("%Y-%m-%d %H:%M")));
+        *self.active_session.write() = Some(ActivePinnedSession {
+            id: id.clone(),
+            title: clean_title.clone(),
+            started_at,
+        });
+        (id, clean_title, started_at)
+    }
+
+    pub fn stop_pinned_session(&self) -> Option<(String, String, DateTime<Utc>)> {
+        self.active_session
+            .write()
+            .take()
+            .map(|s| (s.id, s.title, s.started_at))
+    }
+
+    pub fn active_pinned_session(&self) -> Option<(String, String, DateTime<Utc>)> {
+        self.active_session
+            .read()
+            .as_ref()
+            .map(|s| (s.id.clone(), s.title.clone(), s.started_at))
+    }
+
+    /// Evicts unpinned rows older than `retention_hours` and oldest unpinned frame files
+    /// exceeding `max_disk_mb`. Pinned sessions are never evicted.
+    pub fn prune(&self, retention_hours: u32, max_disk_mb: u32) -> PruneReport {
+        let cutoff_ms = Utc::now()
+            .timestamp_millis()
+            .saturating_sub((retention_hours.max(1) as i64).saturating_mul(3_600_000));
+        let max_bytes = (max_disk_mb.max(10) as u64).saturating_mul(1024 * 1024);
+        let mut report = PruneReport::default();
+
+        let mut expired_snap_ids = std::collections::HashSet::<String>::new();
+        let mut expired_transcript_ids = std::collections::HashSet::<String>::new();
+        let mut frame_cleared_snap_ids = std::collections::HashSet::<String>::new();
+        let mut frames_to_delete: Vec<(String, u64)> = Vec::new();
+
+        {
+            let conn = self.db.lock();
+
+            // 1. Collect expired unpinned snapshots & transcripts before mutating in one transaction.
+            let expired_snaps: Vec<(String, Option<String>, i64)> = conn
+                .prepare(
+                    "SELECT id, frame_path, frame_bytes FROM snapshots
+                     WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map(params![cutoff_ms], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .ok()
+                    .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            for (id, frame_path, bytes) in expired_snaps {
+                expired_snap_ids.insert(id);
+                if let Some(p) = frame_path {
+                    frames_to_delete.push((p, bytes.max(0) as u64));
+                }
+            }
+
+            let expired_trs: Vec<String> = conn
+                .prepare(
+                    "SELECT id FROM transcripts
+                     WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map(params![cutoff_ms], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+            for id in expired_trs {
+                expired_transcript_ids.insert(id);
+            }
+
+            // Batch time-based SQL + FTS deletes inside a single transaction.
+            let _ = conn.execute_batch("BEGIN IMMEDIATE;");
+            if !expired_snap_ids.is_empty() {
+                let _ = conn.execute(
+                    "DELETE FROM memory_fts WHERE kind = 'screen' AND item_id IN (
+                        SELECT id FROM snapshots WHERE pinned_session_id IS NULL AND ts_ms < ?1
+                    )",
+                    params![cutoff_ms],
+                );
+                report.deleted_snapshots += conn
+                    .execute(
+                        "DELETE FROM snapshots WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+                        params![cutoff_ms],
+                    )
+                    .unwrap_or(0);
+            }
+
+            if !expired_transcript_ids.is_empty() {
+                let _ = conn.execute(
+                    "DELETE FROM memory_fts WHERE kind = 'transcript' AND item_id IN (
+                        SELECT id FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1
+                    )",
+                    params![cutoff_ms],
+                );
+                report.deleted_transcripts += conn
+                    .execute(
+                        "DELETE FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+                        params![cutoff_ms],
+                    )
+                    .unwrap_or(0);
+            }
+
+            // 3. Disk-budget eviction of oldest unpinned frame files (keeps text metadata, drops bulky images)
+            let mut total_bytes: u64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(frame_bytes), 0) FROM snapshots WHERE frame_path IS NOT NULL",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as u64;
+
+            if total_bytes > max_bytes {
+                let candidates: Vec<(String, String, i64, String)> = conn
+                    .prepare(
+                        "SELECT id, frame_path, frame_bytes, payload_json FROM snapshots
+                         WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0
+                         ORDER BY ts_ms ASC, rowid ASC",
+                    )
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        })
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                    })
+                    .unwrap_or_default();
+
+                for (id, frame_path, bytes, payload_json) in candidates {
+                    if total_bytes <= max_bytes {
+                        break;
+                    }
+                    let b = bytes.max(0) as u64;
+                    frames_to_delete.push((frame_path, b));
+                    frame_cleared_snap_ids.insert(id.clone());
+
+                    let updated_payload =
+                        serde_json::from_str::<ContextSnapshot>(&payload_json)
+                            .ok()
+                            .and_then(|mut snap| {
+                                snap.screenshot_path = None;
+                                serde_json::to_string(&snap).ok()
+                            });
+                    if let Some(new_json) = updated_payload {
+                        let _ = conn.execute(
+                            "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0, payload_json = ?2 WHERE id = ?1",
+                            params![id, new_json],
+                        );
+                    } else {
+                        let _ = conn.execute(
+                            "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0 WHERE id = ?1",
+                            params![id],
+                        );
+                    }
+                    total_bytes = total_bytes.saturating_sub(b);
+                }
+            }
+            let _ = conn.execute_batch("COMMIT;");
+        }
+
+        // Delete evicted frame files outside the SQLite lock.
+        for (path, bytes) in frames_to_delete {
+            if self.delete_if_inside_frames_dir(&path) {
+                report.deleted_frame_files += 1;
+                report.freed_bytes += bytes;
+            }
+        }
+
+        // Synchronize in-memory hot ring buffers so expired snapshots/transcripts and
+        // evicted screenshot_path references never linger in RAM after pruning.
+        if !expired_snap_ids.is_empty() || !frame_cleared_snap_ids.is_empty() {
+            let mut snaps = self.snapshots.write();
+            if !expired_snap_ids.is_empty() {
+                snaps.retain(|s| !expired_snap_ids.contains(&s.id.to_string()));
+            }
+            if !frame_cleared_snap_ids.is_empty() {
+                for s in snaps.iter_mut() {
+                    if frame_cleared_snap_ids.contains(&s.id.to_string()) {
+                        s.screenshot_path = None;
+                    }
+                }
+            }
+        }
+        if !expired_transcript_ids.is_empty() {
+            let mut trs = self.transcripts.write();
+            trs.retain(|t| !expired_transcript_ids.contains(&t.id.to_string()));
+        }
+
+        report
+    }
+
+    fn delete_if_inside_frames_dir(&self, path_str: &str) -> bool {
+        let p = Path::new(path_str);
+        if p.starts_with(&self.frames_dir) {
+            return std::fs::remove_file(p).is_ok();
+        }
+        false
+    }
+
+    pub fn record_saved_clip(&self, clip: &SavedDashcamClip) {
+        let conn = self.db.lock();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO clips (
+                id, title, kind, started_at_ms, ended_at_ms, folder_path, markdown_path,
+                snapshot_count, transcript_count, frame_count, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                clip.id,
+                clip.title,
+                clip.kind,
+                clip.started_at.timestamp_millis(),
+                clip.ended_at.timestamp_millis(),
+                clip.folder_path,
+                clip.markdown_path,
+                clip.snapshot_count as i64,
+                clip.transcript_count as i64,
+                clip.frame_count as i64,
+                Utc::now().timestamp_millis(),
+            ],
+        );
+    }
+
+    pub fn list_saved_clips(&self, limit: usize) -> Vec<SavedDashcamClip> {
+        let conn = self.db.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, title, kind, started_at_ms, ended_at_ms, folder_path, markdown_path,
+                    snapshot_count, transcript_count, frame_count
+             FROM clips ORDER BY created_at_ms DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![limit.clamp(1, 100) as i64], |r| {
+            Ok(SavedDashcamClip {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                kind: r.get(2)?,
+                started_at: millis_to_utc(r.get(3)?),
+                ended_at: millis_to_utc(r.get(4)?),
+                folder_path: r.get(5)?,
+                markdown_path: r.get(6)?,
+                snapshot_count: r.get::<_, i64>(7)?.max(0) as usize,
+                transcript_count: r.get::<_, i64>(8)?.max(0) as usize,
+                frame_count: r.get::<_, i64>(9)?.max(0) as usize,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn dashcam_status(
+        &self,
+        settings: &DashcamSettings,
+        system_audio_active: bool,
+    ) -> DashcamStatus {
+        let active = self.active_session.read().clone();
+        let conn = self.db.lock();
+
+        let (snapshot_count, min_snap, max_snap, disk_bytes): (i64, Option<i64>, Option<i64>, i64) =
+            conn.query_row(
+                "SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms), COALESCE(SUM(frame_bytes), 0) FROM snapshots",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap_or((0, None, None, 0));
+
+        let (transcript_count, min_tr, max_tr): (i64, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM transcripts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, None, None));
+
+        let oldest_ms = match (min_snap, min_tr) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let newest_ms = match (max_snap, max_tr) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+
+        DashcamStatus {
+            enabled: settings.enabled,
+            paused: settings.paused,
+            auto_system_audio: settings.auto_system_audio,
+            system_audio_active,
+            active_session_id: active.as_ref().map(|s| s.id.clone()),
+            active_session_title: active.as_ref().map(|s| s.title.clone()),
+            active_session_started_at: active.as_ref().map(|s| s.started_at),
+            snapshot_count: snapshot_count.max(0) as usize,
+            transcript_count: transcript_count.max(0) as usize,
+            oldest_ts: oldest_ms.map(millis_to_utc),
+            newest_ts: newest_ms.map(millis_to_utc),
+            disk_bytes: disk_bytes.max(0) as u64,
+            retention_hours: settings.retention_hours,
+            max_disk_mb: settings.max_disk_mb,
+        }
+    }
+}
+
+fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS snapshots (
+            id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            app_name TEXT NOT NULL,
+            bundle_id TEXT,
+            window_title TEXT NOT NULL,
+            url TEXT,
+            context_label TEXT,
+            context_key TEXT,
+            ax_text TEXT,
+            ocr_text TEXT,
+            combined_text TEXT NOT NULL,
+            image_hash INTEGER,
+            frame_path TEXT,
+            frame_bytes INTEGER NOT NULL DEFAULT 0,
+            redacted INTEGER NOT NULL DEFAULT 0,
+            redaction_reason TEXT,
+            pinned_session_id TEXT,
+            payload_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_snapshots_ts ON snapshots(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_snapshots_session ON snapshots(pinned_session_id);
+
+        CREATE TABLE IF NOT EXISTS transcripts (
+            id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            speaker TEXT NOT NULL,
+            source TEXT NOT NULL,
+            speaker_id TEXT,
+            speaker_label TEXT,
+            speaker_color INTEGER,
+            text TEXT NOT NULL,
+            pinned_session_id TEXT,
+            payload_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_transcripts_ts ON transcripts(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_transcripts_speaker ON transcripts(speaker_id);
+        CREATE INDEX IF NOT EXISTS idx_transcripts_session ON transcripts(pinned_session_id);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+            kind UNINDEXED,
+            item_id UNINDEXED,
+            ts_ms UNINDEXED,
+            app_name,
+            speaker_label,
+            title,
+            content,
+            tokenize='porter unicode61'
+        );
+
+        CREATE TABLE IF NOT EXISTS clips (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            started_at_ms INTEGER NOT NULL,
+            ended_at_ms INTEGER NOT NULL,
+            folder_path TEXT NOT NULL,
+            markdown_path TEXT NOT NULL,
+            snapshot_count INTEGER NOT NULL,
+            transcript_count INTEGER NOT NULL,
+            frame_count INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );",
+    )
+}
+
+fn load_recent_snapshots_from_db(conn: &Connection, limit: usize) -> VecDeque<ContextSnapshot> {
+    let mut rows: Vec<ContextSnapshot> = conn
+        .prepare("SELECT payload_json FROM snapshots ORDER BY ts_ms DESC, rowid DESC LIMIT ?1")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map(params![limit as i64], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|it| {
+                    it.flatten()
+                        .filter_map(|j| serde_json::from_str::<ContextSnapshot>(&j).ok())
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    rows.reverse(); // chronological oldest -> newest in VecDeque
+    VecDeque::from(rows)
+}
+
+fn load_recent_transcripts_from_db(conn: &Connection, limit: usize) -> VecDeque<TranscriptSegment> {
+    let mut rows: Vec<TranscriptSegment> = conn
+        .prepare("SELECT payload_json FROM transcripts ORDER BY ts_ms DESC, rowid DESC LIMIT ?1")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map(params![limit as i64], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|it| {
+                    it.flatten()
+                        .filter_map(|j| serde_json::from_str::<TranscriptSegment>(&j).ok())
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    rows.reverse();
+    VecDeque::from(rows)
+}
+
+fn millis_to_utc(ms: i64) -> DateTime<Utc> {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .unwrap_or_else(Utc::now)
+}
+
+/// Converts a raw user/agent search string into a safe FTS5 MATCH expression
+/// so special characters (`C++`, `p99`, URLs, punctuation) never fail SQLite parsing.
+pub fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            terms.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        terms.push(cur);
+    }
+    if terms.is_empty() {
+        return None;
+    }
+    let quoted: Vec<String> = terms
+        .into_iter()
+        .take(12)
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect();
+    Some(quoted.join(" OR "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use shared_types::{ActiveWindowInfo, TranscriptSource, TranscriptSpeaker};
+    use uuid::Uuid;
+
+    fn sample_snap(app: &str, title: &str, text: &str, ts: DateTime<Utc>) -> ContextSnapshot {
+        ContextSnapshot {
+            id: Uuid::new_v4(),
+            timestamp: ts,
+            window: ActiveWindowInfo {
+                app_name: app.to_string(),
+                window_title: title.to_string(),
+                ..Default::default()
+            },
+            ax_text: Some(text.to_string()),
+            ocr_text: None,
+            combined_text: text.to_string(),
+            image_hash: Some(42),
+            screenshot_path: None,
+            screenshot_thumb_base64: None,
+            screenshot_mime: None,
+            screenshot_width: None,
+            screenshot_height: None,
+            recent_transcripts: Vec::new(),
+            redacted: false,
+            redaction_reason: None,
+            watcher_summary: None,
+        }
+    }
+
+    #[test]
+    fn ring_buffer_caps_snapshots_and_persists_latest_json() {
+        let tmp = std::env::temp_dir().join(format!("hud-store-test-{}.json", Uuid::new_v4()));
+        let store = ContextStore::new(2, 2, tmp.clone());
+
+        for i in 0..3 {
+            store.push_snapshot(sample_snap(
+                &format!("App-{i}"),
+                "Window",
+                &format!("text-{i}"),
+                Utc::now() + Duration::milliseconds(i),
+            ));
+            store.push_transcript(TranscriptSegment::new(
+                TranscriptSpeaker::User,
+                TranscriptSource::PushToTalk,
+                format!("msg-{i}"),
+            ));
+        }
+
+        // Hot cache caps at 2, while SQLite keeps full history when querying > hot cache
+        assert_eq!(store.list_snapshots(2).len(), 2);
+        assert_eq!(store.latest_snapshot().unwrap().window.app_name, "App-2");
+        assert_eq!(store.recent_transcripts(10).len(), 2);
+        let persisted = std::fs::read_to_string(&tmp).expect("latest.json written");
+        assert!(persisted.contains("App-2"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn rename_and_merge_transcript_speakers_updates_history_and_fts_retroactively() {
+        let tmp = std::env::temp_dir().join(format!("hud-store-spk-{}.json", Uuid::new_v4()));
+        let store = ContextStore::new(4, 16, tmp.clone());
+
+        store.push_transcript(
+            TranscriptSegment::new(
+                TranscriptSpeaker::System,
+                TranscriptSource::SystemAudio,
+                "Let's ship the Redis shard migration Friday.",
+            )
+            .with_speaker_identity("spk_1", "Speaker 1", Some(0)),
+        );
+        store.push_transcript(
+            TranscriptSegment::new(
+                TranscriptSpeaker::System,
+                TranscriptSource::SystemAudio,
+                "Sounds good to me.",
+            )
+            .with_speaker_identity("spk_2", "Speaker 2", Some(1)),
+        );
+
+        assert_eq!(store.rename_transcript_speaker("spk_1", "Sarah"), 1);
+        assert_eq!(
+            store.merge_transcript_speakers("spk_2", "spk_1", "Sarah", Some(0)),
+            1
+        );
+
+        let all = store.recent_transcripts(10);
+        assert_eq!(all.len(), 2);
+        for seg in all {
+            assert_eq!(seg.speaker_id.as_deref(), Some("spk_1"));
+            assert_eq!(seg.display_speaker(), "Sarah");
+            assert_eq!(seg.speaker_color, Some(0));
+        }
+
+        // FTS5 search reflects updated speaker_label
+        let hits = store.search_memory("Sarah Redis", Some("transcript"), None, None, 10);
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].speaker_label.as_deref(), Some("Sarah"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn fts5_search_finds_screen_and_transcripts_and_never_leaks_redacted_content() {
+        let tmp = std::env::temp_dir().join(format!("hud-store-fts-{}.json", Uuid::new_v4()));
+        let store = ContextStore::new(10, 20, tmp.clone());
+
+        let now = Utc::now();
+        store.push_snapshot(sample_snap(
+            "Google Chrome",
+            "Checkout Service Traces",
+            "Error: ECONNRESET on checkout Redis cluster p99=480ms",
+            now - Duration::minutes(8),
+        ));
+
+        // Redacted snapshot must NEVER appear in FTS5 search
+        let mut secret = ContextSnapshot::redacted(
+            ActiveWindowInfo {
+                app_name: "1Password".to_string(),
+                window_title: "Vault".to_string(),
+                ..Default::default()
+            },
+            "Blocked app",
+        );
+        secret.combined_text = "super-secret-master-key ECONNRESET".to_string();
+        store.push_snapshot(secret);
+
+        store.push_transcript(
+            TranscriptSegment::new(
+                TranscriptSpeaker::System,
+                TranscriptSource::SystemAudio,
+                "Did we trace that ECONNRESET spike on Redis?",
+            )
+            .with_speaker_identity("spk_1", "Interviewer", Some(0)),
+        );
+
+        let all_hits = store.search_memory("ECONNRESET Redis", None, Some(30), None, 10);
+        assert_eq!(all_hits.len(), 2);
+        assert!(all_hits.iter().all(|h| h.app_name.as_deref() != Some("1Password")));
+
+        let screen_only = store.search_memory("ECONNRESET", Some("screen"), Some(30), Some("Chrome"), 10);
+        assert_eq!(screen_only.len(), 1);
+        assert_eq!(screen_only[0].app_name.as_deref(), Some("Google Chrome"));
+
+        let timeline = store.get_timeline(Some(30), None, None, 10);
+        assert_eq!(timeline.len(), 3);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn prune_evicts_expired_unpinned_items_while_preserving_pinned_sessions() {
+        let dir = std::env::temp_dir().join(format!("hud-store-prune-{}", Uuid::new_v4()));
+        let db_path = dir.join("memory.db");
+        let frames_dir = dir.join("frames");
+        let latest_json = dir.join("latest.json");
+        let store = ContextStore::open_persistent(db_path, frames_dir.clone(), latest_json)
+            .expect("open persistent store");
+
+        // Create an old unpinned snapshot + frame file (6 hours ago)
+        let old_frame = frames_dir.join("old.jpg");
+        std::fs::write(&old_frame, vec![7u8; 2048]).expect("write old frame");
+        let mut old_snap = sample_snap(
+            "Chrome",
+            "Old Page",
+            "ancient unpinned data",
+            Utc::now() - Duration::hours(6),
+        );
+        old_snap.screenshot_path = Some(old_frame.to_string_lossy().to_string());
+        store.push_snapshot(old_snap);
+
+        // Start a pinned session and push an equally old snapshot (must survive pruning!)
+        let (sess_id, _, _) = store.start_pinned_session(Some("Architecture Interview".into()));
+        let pinned_frame = frames_dir.join("pinned.jpg");
+        std::fs::write(&pinned_frame, vec![9u8; 2048]).expect("write pinned frame");
+        let mut pinned_snap = sample_snap(
+            "Zoom",
+            "Interview",
+            "important pinned diagram",
+            Utc::now() - Duration::hours(6),
+        );
+        pinned_snap.screenshot_path = Some(pinned_frame.to_string_lossy().to_string());
+        store.push_snapshot(pinned_snap);
+        store.stop_pinned_session();
+
+        let report = store.prune(4, 500);
+        assert_eq!(report.deleted_snapshots, 1);
+        assert_eq!(report.deleted_frame_files, 1);
+        assert!(!old_frame.exists(), "expired unpinned frame should be deleted");
+        assert!(pinned_frame.exists(), "pinned session frame must survive pruning");
+
+        let (sess_snaps, _) = store.get_session_items(&sess_id);
+        assert_eq!(sess_snaps.len(), 1);
+        assert_eq!(sess_snaps[0].window.app_name, "Zoom");
+
+        // In-memory hot snapshot cache must also have evicted the expired unpinned snapshot.
+        let hot = store.list_snapshots(10);
+        assert_eq!(hot.len(), 1);
+        assert_eq!(hot[0].window.app_name, "Zoom");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshots_in_range_returns_most_recent_chronologically_and_handles_huge_since_minutes() {
+        let dir = std::env::temp_dir().join(format!("hud-range-test-{}", Uuid::new_v4()));
+        let store = ContextStore::new(16, 16, dir.join("latest.json"));
+        let base = Utc::now() - Duration::minutes(10);
+        for i in 0..5 {
+            store.push_snapshot(sample_snap(
+                "Chrome",
+                &format!("Tab {i}"),
+                &format!("content {i}"),
+                base + Duration::seconds(i * 10),
+            ));
+        }
+
+        let recent_two = store.get_snapshots_in_range(
+            (base - Duration::seconds(5)).timestamp_millis(),
+            (base + Duration::minutes(5)).timestamp_millis(),
+            2,
+        );
+        assert_eq!(recent_two.len(), 2);
+        assert_eq!(recent_two[0].window.window_title, "Tab 3");
+        assert_eq!(recent_two[1].window.window_title, "Tab 4");
+
+        // u64::MAX since_minutes must never overflow or panic.
+        let hits = store.search_memory("content", Some("screen"), Some(u64::MAX), Some("chrome"), 5);
+        assert_eq!(hits.len(), 5);
+        let tl = store.get_timeline(Some(u64::MAX), None, None, 2);
+        assert_eq!(tl.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

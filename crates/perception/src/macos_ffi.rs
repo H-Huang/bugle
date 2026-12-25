@@ -1,0 +1,611 @@
+#[cfg(target_os = "macos")]
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+#[cfg(target_os = "macos")]
+pub type MacosAudioPcmCb = extern "C" fn(
+    samples: *const f32,
+    count: usize,
+    sample_rate: u32,
+    channels: u16,
+    ctx: *mut c_void,
+);
+
+#[cfg(target_os = "macos")]
+pub type MacosInteractionCb = extern "C" fn(kind: u32, x: f64, y: f64);
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct HudMacosRawFrame {
+    data: *const u8,
+    data_len: usize,
+    width: u32,
+    height: u32,
+    orig_width: u32,
+    orig_height: u32,
+    bytes_per_row: usize,
+    is_bgra: bool,
+    cf_data: *const c_void,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HudMacosStealthReport {
+    pub main_window_sharing_none: bool,
+    pub all_app_windows_sharing_none: bool,
+    pub dock_and_menu_hidden: bool,
+    pub cg_onscreen_window_count: u32,
+    pub cg_unprotected_window_count: u32,
+    pub sck_checked: bool,
+    pub sck_hidden: bool,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn hud_free_string(ptr: *mut c_char);
+    fn hud_free_bytes(ptr: *mut u8);
+    fn hud_configure_macos_window(
+        ns_window_ptr: *mut c_void,
+        exclude_from_capture: bool,
+        all_spaces: bool,
+    );
+    fn hud_set_macos_dock_icon_png(bytes: *const u8, len: usize);
+    fn hud_verify_macos_stealth(
+        ns_window_ptr: *mut c_void,
+        out_report: *mut HudMacosStealthReport,
+    );
+    fn hud_check_screen_recording_permission() -> bool;
+    fn hud_request_screen_recording_permission() -> bool;
+    fn hud_check_accessibility_permission() -> bool;
+    fn hud_request_accessibility_permission() -> bool;
+    fn hud_check_microphone_permission() -> bool;
+    fn hud_request_microphone_permission();
+    fn hud_vision_ocr_image_bytes(bytes: *const u8, len: usize) -> *mut c_char;
+    fn hud_macos_focused_window(self_pid: i32) -> *mut c_char;
+    fn hud_macos_capture_display_bgra(
+        has_point: bool,
+        cx: f64,
+        cy: f64,
+        max_dim: u32,
+        out_frame: *mut HudMacosRawFrame,
+    ) -> bool;
+    fn hud_macos_free_bgra_frame(cf_data: *const c_void);
+    fn hud_macos_encode_rgb_jpeg(
+        rgb: *const u8,
+        width: u32,
+        height: u32,
+        quality: f32,
+        out_len: *mut usize,
+    ) -> *mut u8;
+    fn hud_ax_extract_focused_window(pid: i32, max_nodes: c_int, max_chars: c_int) -> *mut c_char;
+    fn hud_ax_focused_context(pid: i32) -> *mut c_char;
+    fn hud_ax_element_at_position(ax_x: f64, ax_y: f64, self_pid: i32) -> *mut c_char;
+    fn hud_macos_start_interaction_monitor(self_pid: i32, cb: MacosInteractionCb);
+    fn hud_macos_speech_transcribe_wav(
+        wav_path: *const c_char,
+        locale_id: *const c_char,
+    ) -> *mut c_char;
+    fn hud_macos_activate_pid(target_pid: i32) -> bool;
+    fn hud_macos_paste_to_pid(target_pid: i32, press_enter: bool) -> bool;
+    fn hud_macos_type_text_to_pid(target_pid: i32, utf8_text: *const c_char) -> bool;
+    fn hud_macos_replace_tail_to_pid(
+        target_pid: i32,
+        backspace_count: u32,
+        utf8_text: *const c_char,
+    ) -> bool;
+    fn hud_macos_seconds_since_last_user_input() -> f64;
+    fn hud_macos_copy_text_to_clipboard(utf8_bytes: *const u8, len: usize) -> bool;
+    fn hud_macos_copy_png_to_clipboard(bytes: *const u8, len: usize) -> bool;
+    fn hud_macos_system_audio_start(cb: MacosAudioPcmCb, ctx: *mut c_void) -> *mut c_char;
+    fn hud_macos_system_audio_stop();
+    fn hud_macos_system_audio_is_running() -> bool;
+    fn hud_macos_system_audio_last_error() -> *mut c_char;
+    fn hud_macos_system_audio_backend_name() -> *const c_char;
+    fn hud_macos_coreml_speaker_load(model_path: *const c_char) -> *mut c_char;
+    fn hud_macos_coreml_speaker_is_loaded() -> bool;
+    fn hud_macos_coreml_speaker_input_spec(
+        out_rank: *mut i32,
+        out_frames: *mut i32,
+        out_bins: *mut i32,
+    );
+    fn hud_macos_coreml_speaker_embed(
+        pcm: *const f32,
+        pcm_len: usize,
+        out_emb: *mut f32,
+        max_out_len: usize,
+    ) -> i32;
+    fn hud_macos_coreml_speaker_embed_pcm_fbank(
+        pcm: *const f32,
+        pcm_len: usize,
+        target_frames: usize,
+        out_emb: *mut f32,
+        max_out_len: usize,
+    ) -> i32;
+}
+
+/// # Safety
+/// `ns_window_ptr` must be a valid pointer to a live `NSWindow` instance (or null).
+#[cfg(target_os = "macos")]
+pub unsafe fn configure_macos_window(
+    ns_window_ptr: *mut c_void,
+    exclude_from_capture: bool,
+    all_spaces: bool,
+) {
+    hud_configure_macos_window(ns_window_ptr, exclude_from_capture, all_spaces);
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_macos_dock_icon_png(png_bytes: &[u8]) {
+    if png_bytes.is_empty() {
+        return;
+    }
+    unsafe {
+        hud_set_macos_dock_icon_png(png_bytes.as_ptr(), png_bytes.len());
+    }
+}
+
+/// # Safety
+/// `ns_window_ptr` must be a valid pointer to a live `NSWindow` instance (or null).
+#[cfg(target_os = "macos")]
+pub unsafe fn verify_macos_stealth(ns_window_ptr: *mut c_void) -> HudMacosStealthReport {
+    let mut report = HudMacosStealthReport::default();
+    hud_verify_macos_stealth(ns_window_ptr, &mut report);
+    report
+}
+
+#[cfg(target_os = "macos")]
+pub fn check_screen_recording() -> bool {
+    unsafe { hud_check_screen_recording_permission() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_screen_recording() -> bool {
+    unsafe { hud_request_screen_recording_permission() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn check_accessibility() -> bool {
+    unsafe { hud_check_accessibility_permission() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_accessibility() -> bool {
+    unsafe { hud_request_accessibility_permission() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn check_microphone() -> bool {
+    unsafe { hud_check_microphone_permission() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_microphone() {
+    unsafe { hud_request_microphone_permission() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn vision_ocr(image_bytes: &[u8]) -> Option<String> {
+    if image_bytes.is_empty() {
+        return None;
+    }
+    unsafe {
+        let ptr = hud_vision_ocr_image_bytes(image_bytes.as_ptr(), image_bytes.len());
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_focused_window(self_pid: u32) -> Option<String> {
+    unsafe {
+        let ptr = hud_macos_focused_window(self_pid as i32);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        Some(result)
+    }
+}
+
+/// Zero-copy owned view over a `CFDataRef` framebuffer returned by `CGDisplayCreateImage`.
+#[cfg(target_os = "macos")]
+pub struct MacosRawDisplayFrame {
+    raw: HudMacosRawFrame,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosRawDisplayFrame {
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.raw.data.is_null() || self.raw.data_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.raw.data, self.raw.data_len) }
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.raw.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.raw.height
+    }
+
+    pub fn orig_width(&self) -> u32 {
+        self.raw.orig_width
+    }
+
+    pub fn orig_height(&self) -> u32 {
+        self.raw.orig_height
+    }
+
+    pub fn bytes_per_row(&self) -> usize {
+        self.raw.bytes_per_row
+    }
+
+    pub fn is_bgra(&self) -> bool {
+        self.raw.is_bgra
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosRawDisplayFrame {
+    fn drop(&mut self) {
+        if !self.raw.cf_data.is_null() {
+            unsafe {
+                hud_macos_free_bgra_frame(self.raw.cf_data);
+            }
+            self.raw.cf_data = std::ptr::null();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_capture_display_bgra(
+    center: Option<(f64, f64)>,
+    max_dim: u32,
+) -> Option<MacosRawDisplayFrame> {
+    let (has_point, cx, cy) = match center {
+        Some((x, y)) => (true, x, y),
+        None => (false, 0.0, 0.0),
+    };
+    let mut raw = HudMacosRawFrame {
+        data: std::ptr::null(),
+        data_len: 0,
+        width: 0,
+        height: 0,
+        orig_width: 0,
+        orig_height: 0,
+        bytes_per_row: 0,
+        is_bgra: false,
+        cf_data: std::ptr::null(),
+    };
+    let ok = unsafe { hud_macos_capture_display_bgra(has_point, cx, cy, max_dim, &mut raw) };
+    if ok && !raw.data.is_null() && !raw.cf_data.is_null() && raw.width > 0 && raw.height > 0 {
+        Some(MacosRawDisplayFrame { raw })
+    } else {
+        if !raw.cf_data.is_null() {
+            unsafe { hud_macos_free_bgra_frame(raw.cf_data) };
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+    if width == 0 || height == 0 || rgb.len() < expected {
+        return None;
+    }
+    let mut out_len: usize = 0;
+    let q = (quality as f32 / 100.0).clamp(0.1, 1.0);
+    unsafe {
+        let ptr = hud_macos_encode_rgb_jpeg(rgb.as_ptr(), width, height, q, &mut out_len);
+        if ptr.is_null() || out_len == 0 {
+            if !ptr.is_null() {
+                hud_free_bytes(ptr);
+            }
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, out_len).to_vec();
+        hud_free_bytes(ptr);
+        Some(bytes)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ax_extract_focused_window(pid: i32, max_nodes: i32, max_chars: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    unsafe {
+        let ptr = hud_ax_extract_focused_window(pid, max_nodes as c_int, max_chars as c_int);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        Some(result)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ax_focused_context(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    unsafe {
+        let ptr = hud_ax_focused_context(pid);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        Some(result)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ax_element_at_position(ax_x: f64, ax_y: f64, self_pid: u32) -> Option<String> {
+    unsafe {
+        let ptr = hud_ax_element_at_position(ax_x, ax_y, self_pid as i32);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_macos_interaction_monitor(self_pid: u32, cb: MacosInteractionCb) {
+    unsafe {
+        hud_macos_start_interaction_monitor(self_pid as i32, cb);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_speech_transcribe_wav(wav_path: &str, locale: &str) -> anyhow::Result<String> {
+    let c_path = CString::new(wav_path)?;
+    let normalized_locale = if locale.trim().is_empty() || locale.eq_ignore_ascii_case("en") {
+        "en-US"
+    } else {
+        locale.trim()
+    };
+    let c_locale = CString::new(normalized_locale)?;
+
+    let raw_json = unsafe {
+        let ptr = hud_macos_speech_transcribe_wav(c_path.as_ptr(), c_locale.as_ptr());
+        if ptr.is_null() {
+            return Err(anyhow::anyhow!(
+                "macOS Speech Recognizer returned an empty response"
+            ));
+        }
+        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        s
+    };
+
+    let parsed: serde_json::Value = serde_json::from_str(&raw_json)
+        .map_err(|e| anyhow::anyhow!("failed to parse Speech Recognizer response: {e}"))?;
+    if parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        Ok(parsed
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string())
+    } else {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("macOS Speech Recognition failed");
+        Err(anyhow::anyhow!("{err}"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_activate_pid(target_pid: i32) -> bool {
+    if target_pid <= 0 {
+        return false;
+    }
+    unsafe { hud_macos_activate_pid(target_pid) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_paste_to_pid(target_pid: i32, press_enter: bool) -> bool {
+    unsafe { hud_macos_paste_to_pid(target_pid, press_enter) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_type_text_to_pid(target_pid: i32, text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let Ok(c_text) = CString::new(text) else {
+        return false;
+    };
+    unsafe { hud_macos_type_text_to_pid(target_pid, c_text.as_ptr()) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_replace_tail_to_pid(target_pid: i32, backspace_count: u32, text: &str) -> bool {
+    if backspace_count == 0 && text.is_empty() {
+        return true;
+    }
+    let Ok(c_text) = CString::new(text) else {
+        return false;
+    };
+    unsafe { hud_macos_replace_tail_to_pid(target_pid, backspace_count, c_text.as_ptr()) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_seconds_since_last_user_input() -> Option<f64> {
+    let secs = unsafe { hud_macos_seconds_since_last_user_input() };
+    if secs.is_finite() && secs >= 0.0 {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_copy_text_to_clipboard(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    unsafe { hud_macos_copy_text_to_clipboard(bytes.as_ptr(), bytes.len()) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
+    if png_bytes.is_empty() {
+        return false;
+    }
+    unsafe { hud_macos_copy_png_to_clipboard(png_bytes.as_ptr(), png_bytes.len()) }
+}
+
+/// # Safety
+/// `ctx` must remain valid until `macos_system_audio_stop()` completes.
+#[cfg(target_os = "macos")]
+pub unsafe fn macos_system_audio_start(
+    cb: MacosAudioPcmCb,
+    ctx: *mut c_void,
+) -> anyhow::Result<()> {
+    let err_ptr = hud_macos_system_audio_start(cb, ctx);
+    if err_ptr.is_null() {
+        Ok(())
+    } else {
+        let msg = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
+        hud_free_string(err_ptr);
+        Err(anyhow::anyhow!("{msg}"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_system_audio_stop() {
+    unsafe {
+        hud_macos_system_audio_stop();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_system_audio_is_running() -> bool {
+    unsafe { hud_macos_system_audio_is_running() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_system_audio_last_error() -> Option<String> {
+    unsafe {
+        let ptr = hud_macos_system_audio_last_error();
+        if ptr.is_null() {
+            None
+        } else {
+            let msg = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            hud_free_string(ptr);
+            Some(msg)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_system_audio_backend_name() -> &'static str {
+    unsafe {
+        let ptr = hud_macos_system_audio_backend_name();
+        if ptr.is_null() {
+            "CoreAudio Process Tap (macOS)"
+        } else {
+            CStr::from_ptr(ptr)
+                .to_str()
+                .unwrap_or("CoreAudio Process Tap (macOS)")
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_coreml_speaker_load(model_path: &str) -> anyhow::Result<()> {
+    let c_path = CString::new(model_path)?;
+    unsafe {
+        let err_ptr = hud_macos_coreml_speaker_load(c_path.as_ptr());
+        if err_ptr.is_null() {
+            Ok(())
+        } else {
+            let msg = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
+            hud_free_string(err_ptr);
+            Err(anyhow::anyhow!("{msg}"))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_coreml_speaker_is_loaded() -> bool {
+    unsafe { hud_macos_coreml_speaker_is_loaded() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_coreml_speaker_input_spec() -> (i32, i32, i32) {
+    let mut rank = 0i32;
+    let mut frames = 0i32;
+    let mut bins = 0i32;
+    unsafe {
+        hud_macos_coreml_speaker_input_spec(&mut rank, &mut frames, &mut bins);
+    }
+    (rank, frames, bins)
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_coreml_speaker_embed_pcm_fbank(
+    pcm_16k: &[f32],
+    target_frames: usize,
+) -> Option<Vec<f32>> {
+    if pcm_16k.is_empty() {
+        return None;
+    }
+    const MAX_DIM: usize = 1024;
+    let mut buf = vec![0.0f32; MAX_DIM];
+    let n = unsafe {
+        hud_macos_coreml_speaker_embed_pcm_fbank(
+            pcm_16k.as_ptr(),
+            pcm_16k.len(),
+            target_frames,
+            buf.as_mut_ptr(),
+            MAX_DIM,
+        )
+    };
+    if n > 0 {
+        buf.truncate(n as usize);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_coreml_speaker_embed(pcm_16k: &[f32]) -> Option<Vec<f32>> {
+    if pcm_16k.is_empty() {
+        return None;
+    }
+    const MAX_DIM: usize = 1024;
+    let mut buf = vec![0.0f32; MAX_DIM];
+    let n = unsafe {
+        hud_macos_coreml_speaker_embed(pcm_16k.as_ptr(), pcm_16k.len(), buf.as_mut_ptr(), MAX_DIM)
+    };
+    if n > 0 {
+        buf.truncate(n as usize);
+        Some(buf)
+    } else {
+        None
+    }
+}

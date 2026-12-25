@@ -1,0 +1,24 @@
+# Dependencies & build artifacts
+node_modules/
+target/
+target-*/
+dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
+# Local runtime data & downloaded models
+.computer-hud/
+*.db
+*.db-wal
+*.db-shm
+*.ggml
+*.bin
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+*.swp
+.vscode/
+.idea/

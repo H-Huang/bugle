@@ -1,0 +1,232 @@
+export type SettingsTabKey =
+  | "dashcam"
+  | "voice"
+  | "agents"
+  | "models"
+  | "shortcuts"
+  | "privacy"
+  | "developer";
+
+export interface SettingsSearchEntry {
+  id: string;
+  tab: SettingsTabKey;
+  tabLabel: string;
+  title: string;
+  description: string;
+  keywords: string[];
+}
+
+export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
+  // Dashcam
+  {
+    id: "dashcam-enabled",
+    tab: "dashcam",
+    tabLabel: "Dashcam",
+    title: "Always-on screen & context ring buffer",
+    description: "Continuously index screen changes and window metadata locally",
+    keywords: ["dashcam", "ring", "buffer", "recording", "screen", "memory", "sqlite"],
+  },
+  {
+    id: "dashcam-auto-audio",
+    tab: "dashcam",
+    tabLabel: "Dashcam",
+    title: "Auto-capture system audio",
+    description: "Speech-gated local transcription without OS mic indicator",
+    keywords: ["system audio", "calls", "speech", "auto", "transcription", "record"],
+  },
+  {
+    id: "dashcam-retention",
+    tab: "dashcam",
+    tabLabel: "Dashcam",
+    title: "Retention & disk cap",
+    description: "Control ring buffer hours and maximum local storage MB",
+    keywords: ["retention", "hours", "disk", "storage", "cap", "mb", "cleanup"],
+  },
+  {
+    id: "dashcam-ignored-apps",
+    tab: "dashcam",
+    tabLabel: "Dashcam",
+    title: "Ignored audio apps",
+    description: "Skip auto-transcription for music or media apps",
+    keywords: ["ignored", "spotify", "music", "apple music", "tidal", "podcasts", "apps", "audio"],
+  },
+  {
+    id: "dashcam-clips-dir",
+    tab: "dashcam",
+    tabLabel: "Dashcam",
+    title: "Saved clips folder",
+    description: "Choose where exported Dashcam clips and raw audio are saved",
+    keywords: ["clips", "folder", "export", "directory", "path", "raw audio"],
+  },
+  // Voice
+  {
+    id: "voice-mic",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Microphone input",
+    description: "Select input device for dictation, VAD, and Record Mode",
+    keywords: ["mic", "microphone", "input", "device", "airpods", "audio"],
+  },
+  {
+    id: "voice-stt-provider",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Speech-to-Text provider & Whisper models",
+    description: "Local embedded Whisper, Deepgram, OpenAI, or Apple Speech",
+    keywords: ["whisper", "stt", "model", "download", "streaming", "dual", "deepgram", "speech"],
+  },
+  {
+    id: "voice-noise-gate",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Mic noise gate & hands-free VAD",
+    description: "Background noise rejection threshold and continuous listening",
+    keywords: ["noise", "gate", "vad", "threshold", "quiet", "noisy", "hands-free", "fan"],
+  },
+  {
+    id: "voice-dictionary",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Personal dictionary & accent accuracy",
+    description: "Custom terms, heard-as aliases, beam search, filler removal",
+    keywords: ["dictionary", "vocabulary", "alias", "accent", "filler", "um", "polish", "beam"],
+  },
+  {
+    id: "voice-app-routing",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Per-app voice routing (Type vs Ask HUD)",
+    description: "Auto-type in coding apps like Orca and ask HUD with page context in Chrome",
+    keywords: ["apps", "routing", "chrome", "orca", "type", "ask", "browser", "coding", "voice"],
+  },
+  // Agents & MCP
+  {
+    id: "agents-mcp",
+    tab: "agents",
+    tabLabel: "Agents & MCP",
+    title: "Coding agent integrations (MCP + Auto-Rule)",
+    description: "Toggle Computer HUD MCP and auto-context rules for Antigravity, Claude Code, Codex, Cursor",
+    keywords: ["mcp", "antigravity", "claude", "codex", "cursor", "rule", "orca", "agent", "wire"],
+  },
+  {
+    id: "agents-routing",
+    tab: "agents",
+    tabLabel: "Agents & MCP",
+    title: "Live agent target routing",
+    description: "Choose where dictation and Ask outputs route (Focused input, Orca terminal, tmux)",
+    keywords: ["target", "routing", "orca", "tmux", "terminal", "paste", "auto-submit"],
+  },
+  {
+    id: "agents-input-context",
+    tab: "agents",
+    tabLabel: "Agents & MCP",
+    title: "Automatic post-dictation context",
+    description: "Attach smart HUD context trailer after dictation in coding apps",
+    keywords: ["post-dictation", "context", "trailer", "coding apps", "screenshot", "auto"],
+  },
+  // Models & Keys
+  {
+    id: "models-primary",
+    tab: "models",
+    tabLabel: "Models & Keys",
+    title: "Primary streaming model",
+    description: "Main vision/language model used for HUD Ask and Record copilot",
+    keywords: ["openai", "anthropic", "claude", "gemini", "ollama", "gpt", "model", "llm", "vlm"],
+  },
+  {
+    id: "models-watcher",
+    tab: "models",
+    tabLabel: "Models & Keys",
+    title: "Watcher classifier model (Tier 1)",
+    description: "Lightweight model for proactive screen trigger classification",
+    keywords: ["watcher", "tier 1", "classifier", "ollama", "local"],
+  },
+  {
+    id: "models-keys",
+    tab: "models",
+    tabLabel: "Models & Keys",
+    title: "API keys (OS Keychain)",
+    description: "Store OpenAI, Anthropic, Gemini, and Deepgram keys securely",
+    keywords: ["api", "key", "secret", "keychain", "token", "openai", "anthropic", "gemini", "deepgram"],
+  },
+  // Shortcuts
+  {
+    id: "shortcuts-global",
+    tab: "shortcuts",
+    tabLabel: "Shortcuts",
+    title: "Global keyboard shortcuts",
+    description: "Record custom hotkeys for Voice Type, Attach Context, Capture & Ask, Stealth, Flag",
+    keywords: ["hotkey", "shortcut", "keybinding", "voice type", "dictate", "attach", "stealth", "toggle", "flag"],
+  },
+  // Privacy & Triggers
+  {
+    id: "privacy-stealth",
+    tab: "privacy",
+    tabLabel: "Privacy",
+    title: "Stealth mode & verification",
+    description: "Hide HUD, popups, Dock, and tray icon from screen sharing",
+    keywords: ["stealth", "screen share", "hide", "zoom", "meet", "verify", "ghost", "capture"],
+  },
+  {
+    id: "privacy-blocked-apps",
+    tab: "privacy",
+    tabLabel: "Privacy",
+    title: "Blocked apps (Privacy Guard)",
+    description: "Automatically redact and pause capture in sensitive apps",
+    keywords: ["blocked", "1password", "bitwarden", "keychain", "incognito", "private", "redact", "ocr"],
+  },
+  {
+    id: "privacy-triggers",
+    tab: "privacy",
+    tabLabel: "Privacy",
+    title: "Proactive screen trigger rules",
+    description: "Run automated prompts when URLs or on-screen text match a regex",
+    keywords: ["trigger", "rule", "regex", "url", "proactive", "automation"],
+  },
+  {
+    id: "privacy-permissions",
+    tab: "privacy",
+    tabLabel: "Privacy",
+    title: "macOS permissions",
+    description: "Screen Recording, Microphone, Accessibility, and Speech Recognition",
+    keywords: ["permission", "macos", "screen recording", "accessibility", "microphone"],
+  },
+  // Developer
+  {
+    id: "dev-dataset",
+    tab: "developer",
+    tabLabel: "Developer",
+    title: "Local voice dataset collection",
+    description: "Save 16 kHz WAV clips + manifest.jsonl on-device for fine-tuning",
+    keywords: ["dataset", "wav", "manifest", "fine-tune", "ml", "training"],
+  },
+  {
+    id: "dev-flight-recorder",
+    tab: "developer",
+    tabLabel: "Developer",
+    title: "Dev flight recorder",
+    description: "5-min pre-DSP RAM ring, rolling clips, and 60s issue flag bundles",
+    keywords: ["flight", "recorder", "flag", "debug", "repro", "dev", "dsp", "logs"],
+  },
+];
+
+export function searchSettingsIndex(query: string): SettingsSearchEntry[] {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return [];
+
+  return SETTINGS_SEARCH_INDEX.filter((entry) => {
+    const haystack = [
+      entry.title,
+      entry.description,
+      entry.tabLabel,
+      ...entry.keywords,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return tokens.every((tok) => haystack.includes(tok));
+  });
+}

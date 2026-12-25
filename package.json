@@ -1,0 +1,20 @@
+{
+  "name": "computer-hud",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "pnpm --filter desktop tauri dev",
+    "build": "pnpm --filter desktop tauri build",
+    "build:debug": "pnpm --filter desktop tauri build --debug",
+    "build:macos": "./scripts/build-macos.sh",
+    "build:macos:release": "./scripts/build-macos.sh --release",
+    "ui:dev": "pnpm --filter desktop dev",
+    "ui:build": "pnpm --filter desktop build",
+    "typecheck": "pnpm --filter desktop typecheck",
+    "test:rust": "cargo test --workspace",
+    "test:dictation": "cargo test -p computer-hud-desktop --test live_dictation_e2e live_whisper_dictation_end_to_end_suite -- --ignored --nocapture",
+    "test:dictation:fast": "HUD_E2E_LIVE=1 HUD_E2E_STREAMING_MODEL=base.en HUD_E2E_MODEL=large-v3-turbo-q5_0 HUD_E2E_STEP_MS=600 cargo test -p computer-hud-desktop --test live_dictation_e2e live_whisper_dictation_end_to_end_suite -- --ignored --nocapture",
+    "test:dictation:live": "HUD_E2E_LIVE=1 cargo test -p computer-hud-desktop --test live_dictation_e2e live_whisper_dictation_end_to_end_suite -- --ignored --nocapture",
+    "check:rust": "cargo check --workspace"
+  }
+}
