@@ -199,7 +199,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     let mut v1: AppSettings =
         serde_json::from_value(v1_json).expect("v1 settings JSON must deserialize cleanly");
     assert!(migrate_settings_in_place(&mut v1, false));
-    assert_eq!(v1.settings_version, 4);
+    assert_eq!(v1.settings_version, 7);
     assert!(!v1.click_through, "click_through must reset on startup");
     assert_eq!(v1.stt.provider, SttProviderKind::LocalWhisper);
     assert_eq!(v1.anchor_pill.local_model.provider, ProviderKind::Embedded);
@@ -214,14 +214,14 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v3_default.anchor_pill.local_model.provider = ProviderKind::Ollama;
     v3_default.anchor_pill.local_model.model = "qwen2.5:3b".to_string();
     assert!(migrate_settings_in_place(&mut v3_default, false));
-    assert_eq!(v3_default.settings_version, 4);
+    assert_eq!(v3_default.settings_version, 7);
     assert_eq!(
         v3_default.anchor_pill.local_model.provider,
         ProviderKind::Embedded
     );
     assert_eq!(v3_default.anchor_pill.local_model.model, "qwen2.5-1.5b-q4");
 
-    // 3. Explicit user Ollama customization (`llama3.2:3b`) is preserved across v3 -> v4 migration.
+    // 3. Explicit user Ollama customization (`llama3.2:3b`) is preserved across v3 -> v7 migration.
     let mut v3_custom = AppSettings {
         settings_version: 3,
         ..Default::default()
@@ -229,15 +229,68 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v3_custom.anchor_pill.local_model.provider = ProviderKind::Ollama;
     v3_custom.anchor_pill.local_model.model = "llama3.2:3b".to_string();
     assert!(migrate_settings_in_place(&mut v3_custom, false));
-    assert_eq!(v3_custom.settings_version, 4);
+    assert_eq!(v3_custom.settings_version, 7);
     assert_eq!(
         v3_custom.anchor_pill.local_model.provider,
         ProviderKind::Ollama
     );
     assert_eq!(v3_custom.anchor_pill.local_model.model, "llama3.2:3b");
 
-    // 4. Migration is idempotent once at v4.
-    assert!(!migrate_settings_in_place(&mut v3_custom, false));
+    // 4. v4 -> v7 clears retired `paste_screenshot`, keeps `toggle_hud` on
+    //    `CommandOrControl+Shift+Space`, and binds `Alt+S` to Show Shortcut Badges.
+    let mut v4_default = AppSettings {
+        settings_version: 4,
+        ..Default::default()
+    };
+    v4_default.hotkeys.toggle_hud = "CommandOrControl+Shift+Space".to_string();
+    v4_default.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
+    v4_default.hotkeys.paste_screenshot = "Alt+S".to_string();
+    assert!(migrate_settings_in_place(&mut v4_default, false));
+    assert_eq!(v4_default.settings_version, 7);
+    assert_eq!(v4_default.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
+    assert_eq!(v4_default.hotkeys.toggle_shortcut_hints, "Alt+S");
+    assert!(v4_default.hotkeys.paste_screenshot.is_empty());
+
+    let mut v4_custom = AppSettings {
+        settings_version: 4,
+        ..Default::default()
+    };
+    v4_custom.hotkeys.toggle_hud = "Alt+H".to_string();
+    v4_custom.hotkeys.toggle_shortcut_hints = "Alt+K".to_string();
+    v4_custom.hotkeys.paste_screenshot = "Alt+S".to_string();
+    assert!(migrate_settings_in_place(&mut v4_custom, false));
+    assert_eq!(v4_custom.settings_version, 7);
+    assert_eq!(v4_custom.hotkeys.toggle_hud, "Alt+H");
+    assert_eq!(v4_custom.hotkeys.toggle_shortcut_hints, "Alt+K");
+    assert!(v4_custom.hotkeys.paste_screenshot.is_empty());
+
+    // 5. v5 -> v7 upgrades old default `"submit, send it"` to `"submit, send, send it"` while
+    //    preserving custom user keywords like `"over"`, and moves `Alt+S` from `toggle_hud`
+    //    onto `toggle_shortcut_hints`.
+    let mut v5_default = AppSettings {
+        settings_version: 5,
+        ..Default::default()
+    };
+    v5_default.stt.ask_send_keyword = "submit, send it".to_string();
+    v5_default.hotkeys.toggle_hud = "Alt+S".to_string();
+    v5_default.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
+    assert!(migrate_settings_in_place(&mut v5_default, false));
+    assert_eq!(v5_default.settings_version, 7);
+    assert_eq!(v5_default.stt.ask_send_keyword, "submit, send, send it");
+    assert_eq!(v5_default.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
+    assert_eq!(v5_default.hotkeys.toggle_shortcut_hints, "Alt+S");
+
+    let mut v5_custom = AppSettings {
+        settings_version: 5,
+        ..Default::default()
+    };
+    v5_custom.stt.ask_send_keyword = "over".to_string();
+    assert!(migrate_settings_in_place(&mut v5_custom, false));
+    assert_eq!(v5_custom.settings_version, 7);
+    assert_eq!(v5_custom.stt.ask_send_keyword, "over");
+
+    // 6. Migration is idempotent once at v7.
+    assert!(!migrate_settings_in_place(&mut v5_custom, false));
 }
 
 #[test]
@@ -353,4 +406,42 @@ fn always_on_voice_type_json_contract_and_legacy_defaults_match_ts() {
     );
     assert_eq!(parsed.stt.always_on_idle_standby_secs, 5);
     assert_eq!(parsed.hotkeys.toggle_voice_mute, "Alt+Shift+M");
+}
+
+#[test]
+fn owner_voiceprint_json_contract_and_legacy_settings_defaults_match_ts() {
+    let status = shared_types::OwnerVoiceprintStatus {
+        enrolled: true,
+        sample_count: 3,
+        backend_id: "coreml-campplus-v1".to_string(),
+        active_backend_id: "coreml-campplus-v1".to_string(),
+        needs_re_enroll: false,
+        neural_ane_ready: true,
+        threshold: 0.38,
+        enabled: true,
+        strict_manual: false,
+        enrollment_clips_saved: 3,
+        dataset_dir: "/tmp/voice-dataset".to_string(),
+    };
+    let val = serde_json::to_value(&status).unwrap();
+    assert_eq!(val["enrolled"], true);
+    assert_eq!(val["sampleCount"], 3);
+    assert_eq!(val["backendId"], "coreml-campplus-v1");
+    assert_eq!(val["activeBackendId"], "coreml-campplus-v1");
+    assert_eq!(val["needsReEnroll"], false);
+    assert_eq!(val["neuralAneReady"], true);
+    assert_eq!(val["enrollmentClipsSaved"], 3);
+    assert_eq!(val["strictManual"], false);
+
+    // Legacy settings.json without ownerVoiceLock* fields deserializes cleanly with defaults.
+    let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+    if let Some(stt) = legacy.get_mut("stt").and_then(|v| v.as_object_mut()) {
+        stt.remove("ownerVoiceLockEnabled");
+        stt.remove("ownerVoiceLockStrictManual");
+        stt.remove("ownerVoiceLockThreshold");
+    }
+    let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+    assert!(!parsed.stt.owner_voice_lock_enabled);
+    assert!(!parsed.stt.owner_voice_lock_strict_manual);
+    assert!((parsed.stt.owner_voice_lock_threshold - 0.38).abs() < 1e-5);
 }

@@ -1495,13 +1495,18 @@ fn audio_thread_loop(
                 // Strip sub-100 Hz fan/AC/desk rumble before VAD energy detection so background
                 // hum doesn't falsely trigger hands-free or call-mode mic capture.
                 vad_hpf.process_in_place(&mut vad_chunk_16k);
-                // Dynamically duck mic VAD onset slightly when speakers are playing system audio.
-                let ext_sys_rms = f32::from_bits(external_sys_rms_bits.load(Ordering::Relaxed));
-                let ducked_threshold =
-                    effective_mic_vad_threshold(base_vad_threshold, ext_sys_rms);
-                vad_chunker.set_threshold(ducked_threshold);
                 // Compute RMS over the full ~40ms resampled chunk so brief syllables aren't missed.
                 let rms = compute_rms(&vad_chunk_16k);
+                // Track ambient room noise floor while idle so low-gain USB/XLR mics (e.g. Fifine)
+                // adapt their standby wake threshold cleanly instead of requiring raw RMS >= 0.025.
+                if !vad_chunker.is_capturing() {
+                    mic_level_tracker.observe_standby_frame(rms);
+                }
+                let adaptive_base = mic_level_tracker.adaptive_vad_threshold(base_vad_threshold);
+                // Dynamically duck mic VAD onset slightly when speakers are playing system audio.
+                let ext_sys_rms = f32::from_bits(external_sys_rms_bits.load(Ordering::Relaxed));
+                let ducked_threshold = effective_mic_vad_threshold(adaptive_base, ext_sys_rms);
+                vad_chunker.set_threshold(ducked_threshold);
                 if let Some(mut pcm_16k) =
                     vad_chunker.push(&vad_chunk_16k, rms, TARGET_SAMPLE_RATE, 1)
                 {

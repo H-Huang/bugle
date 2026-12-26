@@ -830,9 +830,12 @@ fn is_grammatically_attached_single_keyword(
         // Infinitive & prepositions
         "to", "on", "for", "of", "in", "at", "by", "with", "without", "before", "after", "upon",
         "about", "from", "into",
-        // Articles, determiners & possessives
-        "a", "an", "the", "this", "that", "my", "your", "our", "their", "its", "each", "every",
+        // Articles, determiners & possessives (omit "this"/"that" because prompts routinely end
+        // with demonstrative pronouns like "explain this submit" or "support that send")
+        "a", "an", "the", "my", "your", "our", "their", "its", "each", "every",
         "any", "no",
+        // UI action verbs ("click send", "hit submit", "press send")
+        "click", "clicks", "hit", "hits", "press", "presses", "tap", "taps",
         // Modals, auxiliaries, negators & prefixes
         "can", "cannot", "can't", "cant", "could", "couldn't", "will", "won't", "wont", "would",
         "wouldn't", "should", "shouldn't", "must", "may", "might", "do", "don't", "dont", "does",
@@ -1273,9 +1276,9 @@ mod tests {
 
     #[test]
     fn single_word_submit_grammar_guard_avoids_natural_english_false_triggers() {
-        let spec = "submit, send it";
+        let spec = "submit, send, send it";
 
-        // Natural English sentences ending in "submit" must NOT false-trigger
+        // Natural English sentences ending in "submit" or "send" must NOT false-trigger
         for natural in [
             "Click the button to submit.",
             "What happens on submit?",
@@ -1288,11 +1291,25 @@ mod tests {
             "Why didn't it submit?",
             "Does Orca submit?",
             "Please don't submit.",
+            "Click the button to send.",
+            "What happens on send?",
+            "Turn on auto-send.",
+            "Turn on auto send.",
+            "Check the send.",
+            "Press Enter and send.",
+            "Wait until we send.",
+            "Did the email send?",
+            "Why didn't it send?",
+            "Does Slack send?",
+            "Please don't send.",
+            "Wait until I click send.",
+            "Don't hit submit.",
+            "When I press send.",
         ] {
             assert_eq!(
                 match_trailing_send_keyword(natural, spec),
                 None,
-                "natural sentence `{natural}` should NOT trigger submit"
+                "natural sentence `{natural}` should NOT trigger submit/send"
             );
         }
 
@@ -1312,5 +1329,32 @@ mod tests {
 
         let m = match_trailing_send_keyword("Check it submit.", spec).unwrap();
         assert_eq!(m.stripped_prompt, "Check it");
+
+        // Demonstrative pronouns ("this" / "that") commonly end prompts before the keyword
+        let m = match_trailing_send_keyword("Can we support that Submit.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "Can we support that");
+        assert_eq!(m.matched_keyword, "submit");
+
+        let m = match_trailing_send_keyword("Fix this send.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "Fix this");
+        assert_eq!(m.matched_keyword, "send");
+
+        // Intentional trailing "send" and "send it" commands both trigger and strip cleanly
+        let m = match_trailing_send_keyword("Run the unit tests send", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "Run the unit tests");
+        assert_eq!(m.matched_keyword, "send");
+
+        let m = match_trailing_send_keyword("Run the unit tests, send.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "Run the unit tests");
+        assert_eq!(m.matched_keyword, "send");
+
+        let m = match_trailing_send_keyword("What is this error? Send.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "What is this error?");
+        assert_eq!(m.matched_keyword, "send");
+
+        // Multi-word "send it" wins over single-word "send" (longest alias first)
+        let m = match_trailing_send_keyword("Run the unit tests, send it.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "Run the unit tests");
+        assert_eq!(m.matched_keyword, "send it");
     }
 }

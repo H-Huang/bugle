@@ -10,6 +10,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreML/CoreML.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreMediaIO/CoreMediaIO.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -460,8 +461,10 @@ char *hud_vision_ocr_image_bytes(const uint8_t *bytes, size_t len) {
             }];
 
             // Accurate neural model avoids Fast-mode gibberish on dark-mode code & UI text.
+            // Disable dictionary language correction: benchmarked 3.2x faster on 1440px frames
+            // (9.9s -> 3.1s) while preserving code identifiers, file paths, and symbols accurately.
             request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-            request.usesLanguageCorrection = YES;
+            request.usesLanguageCorrection = NO;
             request.minimumTextHeight = 0.008f;
             if (@available(macOS 13.0, *)) {
                 request.automaticallyDetectsLanguage = YES;
@@ -720,6 +723,422 @@ char *hud_macos_focused_window(int32_t self_pid) {
     }
 }
 
+// Lightweight (<1 ms) computer-wide activity snapshot across all displays:
+// Event-driven CoreAudio + CoreMediaIO observer cache for `hud_macos_computer_activity`.
+// Polling CoreAudio per-process properties synchronously stalls 50-200ms whenever coreaudiod
+// is busy mixing live audio, and CoreMediaIO DAL cold-boot takes ~200-400ms on first query.
+// Instead, we attach push-based property listeners ONCE on a low-priority utility serial queue
+// so steady-state `hud_macos_computer_activity` calls perform ZERO CoreAudio/CoreMediaIO IPCs
+// (~1-4ms total, dominated only by `CGWindowListCopyWindowInfo`).
+static NSLock *g_activity_lock = nil;
+static dispatch_queue_t g_activity_queue = nil;
+static NSMutableDictionary<NSString *, NSString *> *g_win_pid_bundle_cache = nil;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *g_ca_proc_state = nil;
+static NSMutableDictionary<NSNumber *, AudioObjectPropertyListenerBlock> *g_ca_proc_listeners = nil;
+static NSMutableDictionary<NSNumber *, NSNumber *> *g_cmio_cam_running = nil;
+static NSMutableDictionary<NSNumber *, CMIOObjectPropertyListenerBlock> *g_cmio_cam_listeners = nil;
+
+static NSString *hud_ca_derive_app_name(pid_t pid, NSString **ioBundleId) {
+    NSString *bundleId = ioBundleId ? *ioBundleId : nil;
+    NSRunningApplication *app =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (bundleId.length == 0 && app.bundleIdentifier.length > 0) {
+        bundleId = app.bundleIdentifier;
+        if (ioBundleId) *ioBundleId = bundleId;
+    }
+    NSString *appName = app.localizedName ?: @"";
+    if (appName.length == 0 && bundleId.length > 0) {
+        // Map helper bundle IDs (e.g. com.google.Chrome.helper) to readable app name.
+        NSArray<NSString *> *parts = [bundleId componentsSeparatedByString:@"."];
+        for (NSInteger pIdx = (NSInteger)parts.count - 1; pIdx >= 0; pIdx--) {
+            NSString *part = parts[(NSUInteger)pIdx];
+            NSString *low = part.lowercaseString;
+            if (![low isEqualToString:@"helper"] && ![low isEqualToString:@"audio"] &&
+                ![low isEqualToString:@"renderer"] && part.length > 0) {
+                appName = part;
+                break;
+            }
+        }
+    }
+    return appName;
+}
+
+static void hud_ca_update_proc_io_on_queue(AudioObjectID obj, pid_t pid, NSString *appName, NSString *bundleId) {
+    UInt32 runningInput = 0;
+    UInt32 sz = sizeof(runningInput);
+    AudioObjectPropertyAddress inAddr = {
+        'piri', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    OSStatus sIn = AudioObjectGetPropertyData(obj, &inAddr, 0, NULL, &sz, &runningInput);
+
+    UInt32 runningOutput = 0;
+    sz = sizeof(runningOutput);
+    AudioObjectPropertyAddress outAddr = {
+        'piro', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    OSStatus sOut = AudioObjectGetPropertyData(obj, &outAddr, 0, NULL, &sz, &runningOutput);
+
+    NSNumber *key = @(obj);
+    [g_activity_lock lock];
+    if (sIn != noErr && sOut != noErr) {
+        [g_ca_proc_state removeObjectForKey:key];
+    } else {
+        NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"appName": appName,
+            @"pid": @(pid),
+            @"isRunningInput": @(runningInput != 0),
+            @"isRunningOutput": @(runningOutput != 0),
+        }];
+        if (bundleId.length > 0) {
+            entry[@"bundleId"] = bundleId;
+        }
+        g_ca_proc_state[key] = entry;
+    }
+    [g_activity_lock unlock];
+}
+
+static void hud_ca_sync_process_list_on_queue(void) {
+    @autoreleasepool {
+        AudioObjectPropertyAddress listAddr = {
+            'prs#', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        UInt32 dataSize = 0;
+        if (!AudioObjectHasProperty(kAudioObjectSystemObject, &listAddr) ||
+            AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &listAddr, 0, NULL, &dataSize) != noErr) {
+            return;
+        }
+
+        NSMutableSet<NSNumber *> *currentIds = [NSMutableSet set];
+        if (dataSize >= sizeof(AudioObjectID)) {
+            UInt32 count = dataSize / sizeof(AudioObjectID);
+            if (count > 256) count = 256;
+            AudioObjectID *procIds = (AudioObjectID *)calloc(count, sizeof(AudioObjectID));
+            if (procIds != NULL) {
+                UInt32 outSize = count * sizeof(AudioObjectID);
+                if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &listAddr, 0, NULL, &outSize, procIds) == noErr) {
+                    UInt32 actual = outSize / sizeof(AudioObjectID);
+                    for (UInt32 i = 0; i < actual; i++) {
+                        [currentIds addObject:@(procIds[i])];
+                    }
+                }
+                free(procIds);
+            }
+        }
+
+        AudioObjectPropertyAddress inAddr = {
+            'piri', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        AudioObjectPropertyAddress outAddr = {
+            'piro', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+
+        // Prune vanished CoreAudio process objects.
+        NSArray<NSNumber *> *tracked = [g_ca_proc_listeners allKeys];
+        for (NSNumber *key in tracked) {
+            if (![currentIds containsObject:key]) {
+                AudioObjectID obj = (AudioObjectID)[key unsignedIntValue];
+                AudioObjectPropertyListenerBlock blk = g_ca_proc_listeners[key];
+                if (blk != nil) {
+                    (void)AudioObjectRemovePropertyListenerBlock(obj, &inAddr, g_activity_queue, blk);
+                    (void)AudioObjectRemovePropertyListenerBlock(obj, &outAddr, g_activity_queue, blk);
+                }
+                [g_ca_proc_listeners removeObjectForKey:key];
+                [g_activity_lock lock];
+                [g_ca_proc_state removeObjectForKey:key];
+                [g_activity_lock unlock];
+            }
+        }
+
+        // Attach listeners and seed initial state for newly registered CoreAudio processes.
+        for (NSNumber *key in currentIds) {
+            if (g_ca_proc_listeners[key] != nil) continue;
+            AudioObjectID obj = (AudioObjectID)[key unsignedIntValue];
+
+            pid_t pid = 0;
+            UInt32 sz = sizeof(pid);
+            AudioObjectPropertyAddress pidAddr = {
+                'ppid', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectGetPropertyData(obj, &pidAddr, 0, NULL, &sz, &pid) != noErr || pid <= 0) {
+                continue;
+            }
+
+            NSString *bundleId = nil;
+            CFStringRef cfBid = NULL;
+            sz = sizeof(cfBid);
+            AudioObjectPropertyAddress bidAddr = {
+                'pbid', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectGetPropertyData(obj, &bidAddr, 0, NULL, &sz, &cfBid) == noErr && cfBid != NULL) {
+                bundleId = (__bridge_transfer NSString *)cfBid;
+            }
+            NSString *appName = hud_ca_derive_app_name(pid, &bundleId);
+            if (appName.length == 0) continue;
+
+            NSString *capturedName = [appName copy];
+            NSString *capturedBid = [bundleId copy] ?: @"";
+            AudioObjectPropertyListenerBlock ioBlk = ^(UInt32 numAddresses, const AudioObjectPropertyAddress *addresses) {
+                (void)numAddresses;
+                (void)addresses;
+                @autoreleasepool {
+                    hud_ca_update_proc_io_on_queue(obj, pid, capturedName, capturedBid);
+                }
+            };
+            (void)AudioObjectAddPropertyListenerBlock(obj, &inAddr, g_activity_queue, ioBlk);
+            (void)AudioObjectAddPropertyListenerBlock(obj, &outAddr, g_activity_queue, ioBlk);
+            g_ca_proc_listeners[key] = ioBlk;
+            hud_ca_update_proc_io_on_queue(obj, pid, capturedName, capturedBid);
+        }
+    }
+}
+
+static void hud_cmio_update_cam_on_queue(CMIODeviceID dev) {
+    CMIOObjectPropertyAddress runAddr = {
+        kCMIODevicePropertyDeviceIsRunningSomewhere,
+        kCMIOObjectPropertyScopeWildcard,
+        kCMIOObjectPropertyElementWildcard
+    };
+    UInt32 isRunning = 0;
+    UInt32 used = 0;
+    OSStatus st = CMIOObjectGetPropertyData(dev, &runAddr, 0, NULL, sizeof(isRunning), &used, &isRunning);
+    [g_activity_lock lock];
+    if (st == kCMIOHardwareNoError) {
+        g_cmio_cam_running[@(dev)] = @(isRunning != 0);
+    } else {
+        [g_cmio_cam_running removeObjectForKey:@(dev)];
+    }
+    [g_activity_lock unlock];
+}
+
+static void hud_cmio_sync_devices_on_queue(void) {
+    @autoreleasepool {
+        CMIOObjectPropertyAddress devAddr = {
+            kCMIOHardwarePropertyDevices,
+            kCMIOObjectPropertyScopeGlobal,
+            kCMIOObjectPropertyElementMain
+        };
+        UInt32 dataSize = 0;
+        UInt32 dataUsed = 0;
+        if (CMIOObjectGetPropertyDataSize(kCMIOObjectSystemObject, &devAddr, 0, NULL, &dataSize) != kCMIOHardwareNoError) {
+            return;
+        }
+        NSMutableSet<NSNumber *> *currentCams = [NSMutableSet set];
+        if (dataSize >= sizeof(CMIODeviceID)) {
+            UInt32 count = dataSize / sizeof(CMIODeviceID);
+            if (count > 32) count = 32;
+            CMIODeviceID *devices = (CMIODeviceID *)calloc(count, sizeof(CMIODeviceID));
+            if (devices != NULL) {
+                if (CMIOObjectGetPropertyData(kCMIOObjectSystemObject, &devAddr, 0, NULL, count * sizeof(CMIODeviceID), &dataUsed, devices) == kCMIOHardwareNoError) {
+                    UInt32 actual = dataUsed / sizeof(CMIODeviceID);
+                    for (UInt32 i = 0; i < actual; i++) {
+                        [currentCams addObject:@(devices[i])];
+                    }
+                }
+                free(devices);
+            }
+        }
+
+        CMIOObjectPropertyAddress runAddr = {
+            kCMIODevicePropertyDeviceIsRunningSomewhere,
+            kCMIOObjectPropertyScopeWildcard,
+            kCMIOObjectPropertyElementWildcard
+        };
+        for (NSNumber *key in [g_cmio_cam_listeners allKeys]) {
+            if (![currentCams containsObject:key]) {
+                CMIODeviceID dev = (CMIODeviceID)[key unsignedIntValue];
+                CMIOObjectPropertyListenerBlock blk = g_cmio_cam_listeners[key];
+                if (blk != nil) {
+                    (void)CMIOObjectRemovePropertyListenerBlock(dev, &runAddr, g_activity_queue, blk);
+                }
+                [g_cmio_cam_listeners removeObjectForKey:key];
+                [g_activity_lock lock];
+                [g_cmio_cam_running removeObjectForKey:key];
+                [g_activity_lock unlock];
+            }
+        }
+
+        for (NSNumber *key in currentCams) {
+            if (g_cmio_cam_listeners[key] != nil) continue;
+            CMIODeviceID dev = (CMIODeviceID)[key unsignedIntValue];
+            if (!CMIOObjectHasProperty(dev, &runAddr)) continue;
+            CMIOObjectPropertyListenerBlock camBlk = ^(UInt32 numAddresses, const CMIOObjectPropertyAddress *addresses) {
+                (void)numAddresses;
+                (void)addresses;
+                @autoreleasepool {
+                    hud_cmio_update_cam_on_queue(dev);
+                }
+            };
+            if (CMIOObjectAddPropertyListenerBlock(dev, &runAddr, g_activity_queue, camBlk) == kCMIOHardwareNoError) {
+                g_cmio_cam_listeners[key] = camBlk;
+                hud_cmio_update_cam_on_queue(dev);
+            }
+        }
+    }
+}
+
+static void hud_ensure_activity_observers_started(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_activity_lock = [[NSLock alloc] init];
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0
+        );
+        g_activity_queue = dispatch_queue_create("com.computerhud.activity.observers", attr);
+        g_win_pid_bundle_cache = [NSMutableDictionary dictionary];
+        g_ca_proc_state = [NSMutableDictionary dictionary];
+        g_ca_proc_listeners = [NSMutableDictionary dictionary];
+        g_cmio_cam_running = [NSMutableDictionary dictionary];
+        g_cmio_cam_listeners = [NSMutableDictionary dictionary];
+
+        dispatch_async(g_activity_queue, ^{
+            @autoreleasepool {
+                AudioObjectPropertyAddress listAddr = {
+                    'prs#', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+                };
+                if (AudioObjectHasProperty(kAudioObjectSystemObject, &listAddr)) {
+                    (void)AudioObjectAddPropertyListenerBlock(
+                        kAudioObjectSystemObject,
+                        &listAddr,
+                        g_activity_queue,
+                        ^(UInt32 numAddresses, const AudioObjectPropertyAddress *addresses) {
+                            (void)numAddresses;
+                            (void)addresses;
+                            hud_ca_sync_process_list_on_queue();
+                        }
+                    );
+                    hud_ca_sync_process_list_on_queue();
+                }
+
+                CMIOObjectPropertyAddress devAddr = {
+                    kCMIOHardwarePropertyDevices,
+                    kCMIOObjectPropertyScopeGlobal,
+                    kCMIOObjectPropertyElementMain
+                };
+                (void)CMIOObjectAddPropertyListenerBlock(
+                    kCMIOObjectSystemObject,
+                    &devAddr,
+                    g_activity_queue,
+                    ^(UInt32 numAddresses, const CMIOObjectPropertyAddress *addresses) {
+                        (void)numAddresses;
+                        (void)addresses;
+                        hud_cmio_sync_devices_on_queue();
+                    }
+                );
+                hud_cmio_sync_devices_on_queue();
+            }
+        });
+    });
+}
+
+// 1. All normal visible on-screen windows (multi-monitor aware, excluding Computer HUD).
+// 2. External (non-self) processes actively using audio input (mic) or output (speakers) via
+//    event-driven CoreAudio kAudioHardwarePropertyProcessObjectList (macOS 14.2+).
+// 3. System camera-in-use flag via event-driven CoreMediaIO
+//    kCMIODevicePropertyDeviceIsRunningSomewhere (pure metadata — never opens the camera).
+char *hud_macos_computer_activity(int32_t self_pid) {
+    @autoreleasepool {
+        hud_ensure_activity_observers_started();
+
+        NSMutableArray *visibleWindows = [NSMutableArray array];
+        NSMutableSet<NSString *> *seenWinKeys = [NSMutableSet set];
+
+        CFArrayRef windowList = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (windowList != NULL) {
+            NSArray *windows = (__bridge_transfer NSArray *)windowList;
+            for (NSDictionary *win in windows) {
+                if (visibleWindows.count >= 24) break;
+                NSNumber *layer = win[(id)kCGWindowLayer];
+                if (!layer || [layer intValue] != 0) continue;
+                NSNumber *ownerPidNum = win[(id)kCGWindowOwnerPID];
+                if (!ownerPidNum) continue;
+                int32_t pid = [ownerPidNum intValue];
+                if (pid <= 0 || pid == self_pid) continue;
+                NSNumber *alpha = win[(id)kCGWindowAlpha];
+                if (alpha && [alpha doubleValue] <= 0.01) continue;
+                NSDictionary *bounds = win[(id)kCGWindowBounds];
+                double w = [bounds[@"Width"] doubleValue];
+                double h = [bounds[@"Height"] doubleValue];
+                if (w < 120.0 || h < 80.0) continue;
+                NSString *ownerName = win[(id)kCGWindowOwnerName] ?: @"";
+                if (ownerName.length == 0 || hud_is_system_overlay_owner(ownerName)) continue;
+                NSString *winTitle = win[(id)kCGWindowName] ?: @"";
+
+                NSString *dedupeKey = [NSString stringWithFormat:@"%d|%@", pid, winTitle];
+                if ([seenWinKeys containsObject:dedupeKey]) continue;
+                [seenWinKeys addObject:dedupeKey];
+
+                // Cache `(pid|ownerName) -> bundleId` so steady-state polls avoid LaunchServices XPCs.
+                NSString *cacheKey = [NSString stringWithFormat:@"%d|%@", pid, ownerName];
+                [g_activity_lock lock];
+                NSString *bundleId = g_win_pid_bundle_cache[cacheKey];
+                [g_activity_lock unlock];
+                if (bundleId == nil) {
+                    NSRunningApplication *app =
+                        [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+                    bundleId = app.bundleIdentifier ?: @"";
+                    [g_activity_lock lock];
+                    if (g_win_pid_bundle_cache.count > 256) {
+                        [g_win_pid_bundle_cache removeAllObjects];
+                    }
+                    g_win_pid_bundle_cache[cacheKey] = bundleId;
+                    [g_activity_lock unlock];
+                }
+
+                NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"appName": ownerName,
+                    @"windowTitle": winTitle,
+                    @"pid": ownerPidNum,
+                }];
+                if (bundleId.length > 0) {
+                    entry[@"bundleId"] = bundleId;
+                }
+                [visibleWindows addObject:entry];
+            }
+        }
+
+        // 2 & 3. Snapshot event-driven CoreAudio active processes & CoreMediaIO camera state
+        //        with ZERO Mach IPCs on the polling hot path.
+        NSMutableArray *activeAudioApps = [NSMutableArray array];
+        BOOL externalMicInUse = NO;
+        BOOL cameraInUse = NO;
+        [g_activity_lock lock];
+        for (NSDictionary *proc in [g_ca_proc_state allValues]) {
+            int32_t pid = [proc[@"pid"] intValue];
+            if (pid <= 0 || pid == self_pid) continue;
+            BOOL rIn = [proc[@"isRunningInput"] boolValue];
+            BOOL rOut = [proc[@"isRunningOutput"] boolValue];
+            if (!rIn && !rOut) continue;
+            if (rIn) externalMicInUse = YES;
+            [activeAudioApps addObject:proc];
+        }
+        for (NSNumber *running in [g_cmio_cam_running allValues]) {
+            if ([running boolValue]) {
+                cameraInUse = YES;
+                break;
+            }
+        }
+        [g_activity_lock unlock];
+
+        NSDictionary *payload = @{
+            @"visibleWindows": visibleWindows,
+            @"activeAudioApps": activeAudioApps,
+            @"externalMicInUse": @(externalMicInUse),
+            @"cameraInUse": @(cameraInUse),
+        };
+        NSError *jsonErr = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonErr];
+        if (!jsonData || jsonErr != nil) {
+            return NULL;
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        if (!jsonStr) return NULL;
+        return strdup([jsonStr UTF8String]);
+    }
+}
+
 // Zero-copy display framebuffer capture via ScreenCaptureKit SCScreenshotManager (macOS 14+).
 // When max_dim > 0, WindowServer scales the display on the GPU before transfer (e.g., 5K -> 440px
 // transfers 436KB instead of 59MB — >100x less memory traffic and zero CPU BGRA->RGBA swap).
@@ -744,6 +1163,37 @@ typedef struct {
 @implementation HUDOneShotGate
 @end
 
+static NSObject *sHudScCacheLock = nil;
+static NSMutableDictionary *sHudScDisplaysById = nil;
+static NSMutableDictionary *sHudScFiltersById = nil;
+
+static void hud_sc_display_reconfig_cb(
+    CGDirectDisplayID display,
+    CGDisplayChangeSummaryFlags flags,
+    void *userInfo
+) {
+    (void)display;
+    (void)flags;
+    (void)userInfo;
+    if (sHudScCacheLock == nil) {
+        return;
+    }
+    @synchronized (sHudScCacheLock) {
+        [sHudScDisplaysById removeAllObjects];
+        [sHudScFiltersById removeAllObjects];
+    }
+}
+
+static void hud_sc_cache_init_once(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sHudScCacheLock = [[NSObject alloc] init];
+        sHudScDisplaysById = [[NSMutableDictionary alloc] init];
+        sHudScFiltersById = [[NSMutableDictionary alloc] init];
+        CGDisplayRegisterReconfigurationCallback(hud_sc_display_reconfig_cb, NULL);
+    });
+}
+
 bool hud_macos_capture_display_bgra(
     bool has_point,
     double cx,
@@ -758,6 +1208,8 @@ bool hud_macos_capture_display_bgra(
 
     if (@available(macOS 14.0, *)) {
         @autoreleasepool {
+            hud_sc_cache_init_once();
+
             CGDirectDisplayID targetDisplayId = CGMainDisplayID();
             if (has_point) {
                 CGDirectDisplayID matched = 0;
@@ -767,120 +1219,164 @@ bool hud_macos_capture_display_bgra(
                 }
             }
 
-            HUDOneShotGate *contentGate = [[HUDOneShotGate alloc] init];
-            __block SCDisplay *chosenDisplay = nil;
-            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
-            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                       onScreenWindowsOnly:YES
-                                                         completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
-                if (error == nil && content != nil && content.displays.count > 0) {
-                    SCDisplay *found = nil;
-                    for (SCDisplay *d in content.displays) {
-                        if (d.displayID == targetDisplayId) {
-                            found = d;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        found = content.displays.firstObject;
-                    }
-                    if (!atomic_exchange(&contentGate->finished, true)) {
-                        chosenDisplay = found;
-                        dispatch_semaphore_signal(contentSem);
-                    }
-                } else {
-                    if (!atomic_exchange(&contentGate->finished, true)) {
-                        dispatch_semaphore_signal(contentSem);
-                    }
-                }
-            }];
-
-            if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) != 0) {
-                atomic_store(&contentGate->finished, true);
-                return false;
-            }
-            if (chosenDisplay == nil) {
-                return false;
-            }
-
-            size_t nativeW = (size_t)chosenDisplay.width;
-            size_t nativeH = (size_t)chosenDisplay.height;
-            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(chosenDisplay.displayID);
-            if (mode != NULL) {
-                size_t pw = CGDisplayModeGetPixelWidth(mode);
-                size_t ph = CGDisplayModeGetPixelHeight(mode);
-                if (pw > 0 && ph > 0) {
-                    nativeW = pw;
-                    nativeH = ph;
-                }
-                CGDisplayModeRelease(mode);
-            }
-            if (nativeW == 0 || nativeH == 0) {
-                return false;
-            }
-
-            size_t targetW = nativeW;
-            size_t targetH = nativeH;
-            if (max_dim > 0 && (nativeW > (size_t)max_dim || nativeH > (size_t)max_dim)) {
-                if (nativeW >= nativeH) {
-                    targetW = (size_t)max_dim;
-                    targetH = (size_t)((nativeH * (size_t)max_dim + nativeW / 2) / nativeW);
-                } else {
-                    targetH = (size_t)max_dim;
-                    targetW = (size_t)((nativeW * (size_t)max_dim + nativeH / 2) / nativeH);
-                }
-                if (targetW < 1) targetW = 1;
-                if (targetH < 1) targetH = 1;
-            }
-
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:chosenDisplay excludingWindows:@[]];
-            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-            cfg.width = targetW;
-            cfg.height = targetH;
-            cfg.showsCursor = NO;
-
-            HUDOneShotGate *capGate = [[HUDOneShotGate alloc] init];
-            __block CGImageRef capturedImage = NULL;
-            dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
-            [SCScreenshotManager captureImageWithFilter:filter
-                                          configuration:cfg
-                                      completionHandler:^(CGImageRef _Nullable img, NSError * _Nullable error) {
-                bool shouldSignal = false;
-                @synchronized (capGate) {
-                    if (!capGate->finished) {
-                        capGate->finished = true;
-                        if (error == nil && img != NULL) {
-                            CGImageRetain(img);
-                            capturedImage = img;
-                        }
-                        shouldSignal = true;
-                    }
-                }
-                if (shouldSignal) {
-                    dispatch_semaphore_signal(capSem);
-                }
-            }];
-
-            if (dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) != 0) {
-                CGImageRef timedOutImage = NULL;
-                @synchronized (capGate) {
-                    if (!capGate->finished) {
-                        capGate->finished = true;
-                    } else {
-                        timedOutImage = capturedImage;
-                        capturedImage = NULL;
-                    }
-                }
-                if (timedOutImage != NULL) {
-                    CGImageRelease(timedOutImage);
-                }
-                return false;
-            }
-
             CGImageRef image = NULL;
-            @synchronized (capGate) {
-                image = capturedImage;
-                capturedImage = NULL;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                SCDisplay *chosenDisplay = nil;
+                SCContentFilter *filter = nil;
+                bool usedCache = false;
+
+                if (attempt == 0) {
+                    @synchronized (sHudScCacheLock) {
+                        chosenDisplay = sHudScDisplaysById[@(targetDisplayId)];
+                        filter = sHudScFiltersById[@(targetDisplayId)];
+                    }
+                    if (chosenDisplay != nil && filter != nil) {
+                        usedCache = true;
+                    }
+                }
+
+                if (!usedCache) {
+                    HUDOneShotGate *contentGate = [[HUDOneShotGate alloc] init];
+                    __block NSArray<SCDisplay *> *allDisplays = nil;
+                    dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+                    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                               onScreenWindowsOnly:YES
+                                                                 completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                        if (error == nil && content != nil && content.displays.count > 0) {
+                            if (!atomic_exchange(&contentGate->finished, true)) {
+                                allDisplays = [content.displays copy];
+                                dispatch_semaphore_signal(contentSem);
+                            }
+                        } else {
+                            if (!atomic_exchange(&contentGate->finished, true)) {
+                                dispatch_semaphore_signal(contentSem);
+                            }
+                        }
+                    }];
+
+                    if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) != 0) {
+                        atomic_store(&contentGate->finished, true);
+                        return false;
+                    }
+                    if (allDisplays == nil || allDisplays.count == 0) {
+                        return false;
+                    }
+
+                    @synchronized (sHudScCacheLock) {
+                        [sHudScDisplaysById removeAllObjects];
+                        [sHudScFiltersById removeAllObjects];
+                        for (SCDisplay *d in allDisplays) {
+                            SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:d excludingWindows:@[]];
+                            if (f != nil) {
+                                sHudScDisplaysById[@(d.displayID)] = d;
+                                sHudScFiltersById[@(d.displayID)] = f;
+                            }
+                            if (d.displayID == targetDisplayId) {
+                                chosenDisplay = d;
+                                filter = f;
+                            }
+                        }
+                        if (chosenDisplay == nil || filter == nil) {
+                            SCDisplay *first = allDisplays.firstObject;
+                            chosenDisplay = first;
+                            filter = sHudScFiltersById[@(first.displayID)];
+                        }
+                    }
+                }
+
+                if (chosenDisplay == nil || filter == nil) {
+                    return false;
+                }
+
+                size_t nativeW = (size_t)chosenDisplay.width;
+                size_t nativeH = (size_t)chosenDisplay.height;
+                CGDisplayModeRef mode = CGDisplayCopyDisplayMode(chosenDisplay.displayID);
+                if (mode != NULL) {
+                    size_t pw = CGDisplayModeGetPixelWidth(mode);
+                    size_t ph = CGDisplayModeGetPixelHeight(mode);
+                    if (pw > 0 && ph > 0) {
+                        nativeW = pw;
+                        nativeH = ph;
+                    }
+                    CGDisplayModeRelease(mode);
+                }
+                if (nativeW == 0 || nativeH == 0) {
+                    return false;
+                }
+
+                size_t targetW = nativeW;
+                size_t targetH = nativeH;
+                if (max_dim > 0 && (nativeW > (size_t)max_dim || nativeH > (size_t)max_dim)) {
+                    if (nativeW >= nativeH) {
+                        targetW = (size_t)max_dim;
+                        targetH = (size_t)((nativeH * (size_t)max_dim + nativeW / 2) / nativeW);
+                    } else {
+                        targetH = (size_t)max_dim;
+                        targetW = (size_t)((nativeW * (size_t)max_dim + nativeH / 2) / nativeH);
+                    }
+                    if (targetW < 1) targetW = 1;
+                    if (targetH < 1) targetH = 1;
+                }
+
+                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                cfg.width = targetW;
+                cfg.height = targetH;
+                cfg.showsCursor = NO;
+
+                HUDOneShotGate *capGate = [[HUDOneShotGate alloc] init];
+                __block CGImageRef capturedImage = NULL;
+                dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:cfg
+                                          completionHandler:^(CGImageRef _Nullable img, NSError * _Nullable error) {
+                    bool shouldSignal = false;
+                    @synchronized (capGate) {
+                        if (!capGate->finished) {
+                            capGate->finished = true;
+                            if (error == nil && img != NULL) {
+                                CGImageRetain(img);
+                                capturedImage = img;
+                            }
+                            shouldSignal = true;
+                        }
+                    }
+                    if (shouldSignal) {
+                        dispatch_semaphore_signal(capSem);
+                    }
+                }];
+
+                if (dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) != 0) {
+                    CGImageRef timedOutImage = NULL;
+                    @synchronized (capGate) {
+                        if (!capGate->finished) {
+                            capGate->finished = true;
+                        } else {
+                            timedOutImage = capturedImage;
+                            capturedImage = NULL;
+                        }
+                    }
+                    if (timedOutImage != NULL) {
+                        CGImageRelease(timedOutImage);
+                    }
+                    return false;
+                }
+
+                @synchronized (capGate) {
+                    image = capturedImage;
+                    capturedImage = NULL;
+                }
+                if (image != NULL) {
+                    break;
+                }
+                if (usedCache) {
+                    // Stale cached SCContentFilter (e.g. after display wake); refresh once.
+                    @synchronized (sHudScCacheLock) {
+                        [sHudScDisplaysById removeAllObjects];
+                        [sHudScFiltersById removeAllObjects];
+                    }
+                    continue;
+                }
+                return false;
             }
             if (image == NULL) {
                 return false;
@@ -1404,33 +1900,73 @@ static int32_t hud_ax_element_editable_state(AXUIElementRef el, NSString *roleOp
         return 1;
     }
 
-    // Rich web editors (Gmail, Notion, Slack web, ChatGPT) sometimes focus an AXStaticText or AXGroup
-    // nested directly inside an editable AXTextArea / contenteditable container. Check immediate parent.
-    if (role && ([role isEqualToString:@"AXStaticText"] || [role isEqualToString:@"AXGroup"])) {
-        CFTypeRef parentRef = NULL;
-        if (AXUIElementCopyAttributeValue(el, kAXParentAttribute, &parentRef) == kAXErrorSuccess && parentRef != NULL) {
-            if (CFGetTypeID(parentRef) == AXUIElementGetTypeID()) {
-                AXUIElementRef parent = (AXUIElementRef)parentRef;
-                AXUIElementSetMessagingTimeout(parent, 0.03f);
-                BOOL pHasEditable = NO;
-                BOOL pEditable = hud_ax_bool_attr(parent, CFSTR("AXEditable"), &pHasEditable);
-                if (pHasEditable && pEditable) {
-                    CFRelease(parentRef);
-                    return 1;
-                }
-                NSString *pRole = copyAXStringAttr(parent, kAXRoleAttribute);
-                if (pRole && ([pRole isEqualToString:@"AXTextArea"] || [pRole isEqualToString:@"AXTextField"])) {
-                    Boolean pSettable = false;
-                    BOOL ok = (AXUIElementIsAttributeSettable(parent, kAXValueAttribute, &pSettable) != kAXErrorSuccess) || pSettable;
-                    CFRelease(parentRef);
-                    return ok ? 1 : 0;
-                }
+    // Rich web & Electron editors (Orca, Claude, ChatGPT, Notion, Slack, Gmail, CodeMirror,
+    // ProseMirror, xterm.js) often focus an AXStaticText/AXGroup/AXGenericElement nested 1-3 hops
+    // inside an editable AXTextArea / contenteditable container. Walk up to 3 ancestors safely.
+    if (role && ([role isEqualToString:@"AXStaticText"] ||
+                 [role isEqualToString:@"AXGroup"] ||
+                 [role isEqualToString:@"AXGenericElement"])) {
+        AXUIElementRef cur = el;
+        CFRetain(cur);
+        for (int hop = 0; hop < 3; hop++) {
+            CFTypeRef parentRef = NULL;
+            if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentRef) != kAXErrorSuccess || parentRef == NULL) {
+                break;
             }
-            CFRelease(parentRef);
+            if (CFGetTypeID(parentRef) != AXUIElementGetTypeID()) {
+                CFRelease(parentRef);
+                break;
+            }
+            AXUIElementRef parent = (AXUIElementRef)parentRef;
+            AXUIElementSetMessagingTimeout(parent, 0.025f);
+            NSString *pRole = copyAXStringAttr(parent, kAXRoleAttribute);
+            if (pRole && ([pRole isEqualToString:@"AXSecureTextField"] ||
+                          [pRole isEqualToString:@"AXPasswordField"])) {
+                CFRelease(parentRef);
+                CFRelease(cur);
+                return 0;
+            }
+            if (pRole && ([pRole isEqualToString:@"AXWebArea"] ||
+                          [pRole isEqualToString:@"AXWindow"] ||
+                          [pRole isEqualToString:@"AXApplication"])) {
+                CFRelease(parentRef);
+                break;
+            }
+            BOOL pHasEditable = NO;
+            BOOL pEditable = hud_ax_bool_attr(parent, CFSTR("AXEditable"), &pHasEditable);
+            if (pHasEditable) {
+                CFRelease(parentRef);
+                CFRelease(cur);
+                return pEditable ? 1 : 0;
+            }
+            if (pRole && ([pRole isEqualToString:@"AXTextArea"] || [pRole isEqualToString:@"AXTextField"])) {
+                Boolean pSettable = false;
+                BOOL ok = (AXUIElementIsAttributeSettable(parent, kAXValueAttribute, &pSettable) != kAXErrorSuccess) || pSettable;
+                CFRelease(parentRef);
+                CFRelease(cur);
+                return ok ? 1 : 0;
+            }
+            CFRelease(cur);
+            cur = parent; // transfers ownership of parentRef
         }
+        CFRelease(cur);
     }
 
     return 0;
+}
+
+static BOOL hud_pid_is_terminal_app(int32_t pid) {
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+    NSString *bid = app.bundleIdentifier;
+    if (!bid) return NO;
+    return [bid isEqualToString:@"com.apple.Terminal"] ||
+           [bid isEqualToString:@"com.googlecode.iterm2"] ||
+           [bid isEqualToString:@"com.mitchellh.ghostty"] ||
+           [bid isEqualToString:@"org.alacritty"] ||
+           [bid isEqualToString:@"net.kovidgoyal.kitty"] ||
+           [bid isEqualToString:@"com.github.wez.wezterm"] ||
+           [bid hasPrefix:@"dev.warp.Warp"] ||
+           [bid isEqualToString:@"co.zeit.hyper"];
 }
 
 // Fast (<2ms) check whether the currently focused element in `pid` accepts editable text input.
@@ -1440,6 +1976,7 @@ int32_t hud_ax_is_focused_element_editable(int32_t pid) {
         return -1;
     }
     @autoreleasepool {
+        BOOL isTerminal = hud_pid_is_terminal_app(pid);
         AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
         if (!app) {
             return -1;
@@ -1448,11 +1985,27 @@ int32_t hud_ax_is_focused_element_editable(int32_t pid) {
         CFTypeRef focusedRef = NULL;
         if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef) != kAXErrorSuccess || focusedRef == NULL) {
             CFRelease(app);
-            return -1;
+            // GPU-rendered terminal emulators (Ghostty/Alacritty/Kitty) often expose no AX focus element.
+            return isTerminal ? 1 : -1;
         }
         AXUIElementRef focused = (AXUIElementRef)focusedRef;
         AXUIElementSetMessagingTimeout(focused, 0.04f);
-        int32_t res = hud_ax_element_editable_state(focused, nil);
+        NSString *role = copyAXStringAttr(focused, kAXRoleAttribute);
+        int32_t res = hud_ax_element_editable_state(focused, role);
+        // Native macOS terminals (Terminal.app, iTerm2, Warp) mark their terminal AXTextArea as
+        // read-only (AXValue not settable) even though the terminal accepts keyboard typing.
+        if (res == 0 && isTerminal && role &&
+            !([role isEqualToString:@"AXSecureTextField"] ||
+              [role isEqualToString:@"AXPasswordField"] ||
+              [role isEqualToString:@"AXButton"] ||
+              [role isEqualToString:@"AXMenuItem"] ||
+              [role isEqualToString:@"AXPopUpButton"] ||
+              [role isEqualToString:@"AXSheet"])) {
+            NSString *subrole = copyAXStringAttr(focused, kAXSubroleAttribute);
+            if (!(subrole && [subrole isEqualToString:@"AXSecureTextField"])) {
+                res = 1;
+            }
+        }
         CFRelease(focused);
         CFRelease(app);
         return res;
@@ -1540,6 +2093,18 @@ char *hud_ax_focused_context(int32_t pid) {
                     NSString *fId = domId ?: ident;
                     if (fId) payload[@"focusedId"] = fId;
                     int32_t editableState = hud_ax_element_editable_state(cur, role);
+                    if (editableState == 0 && hud_pid_is_terminal_app(pid) && role &&
+                        !([role isEqualToString:@"AXSecureTextField"] ||
+                          [role isEqualToString:@"AXPasswordField"] ||
+                          [role isEqualToString:@"AXButton"] ||
+                          [role isEqualToString:@"AXMenuItem"] ||
+                          [role isEqualToString:@"AXPopUpButton"] ||
+                          [role isEqualToString:@"AXSheet"])) {
+                        NSString *subrole = copyAXStringAttr(cur, kAXSubroleAttribute);
+                        if (!(subrole && [subrole isEqualToString:@"AXSecureTextField"])) {
+                            editableState = 1;
+                        }
+                    }
                     if (editableState >= 0) {
                         payload[@"focusedEditable"] = @(editableState == 1);
                     }

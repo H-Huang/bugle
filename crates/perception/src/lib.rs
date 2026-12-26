@@ -52,6 +52,7 @@ pub use smart_turn::{
 pub use voice_dataset::{
     default_voice_dataset_dir, LearnedVocabEntry, NewVoiceClipInput, VoiceClipRecord,
     VoiceCorrectionExample, VoiceDatasetStore, VoiceLabelQuality, VoiceSyncStatus,
+    VOICE_ENROLLMENT_APP_CATEGORY,
 };
 pub use voice_prompt::{
     build_whisper_initial_prompt, classify_app_category, extract_correction_new_terms,
@@ -68,7 +69,7 @@ pub use whisper::{
 };
 pub use window::{
     enrich_granular_context, extract_window_ax_text, inspect_clicked_element,
-    inspect_focused_element_editable, inspect_focused_window_basic,
+    inspect_computer_activity, inspect_focused_element_editable, inspect_focused_window_basic,
     inspect_focused_window_for_privacy, inspect_selected_text, inspect_text_at_position,
     invalidate_context_enricher_for, matched_context_enricher_id, normalize_context_key_part,
     register_context_enricher, start_interaction_monitor, truncate_context_label, AxFocusedContext,

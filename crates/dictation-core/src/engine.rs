@@ -4110,4 +4110,36 @@ mod tests {
             "incremental Silero scan must stay O(delta), not full recording: max_slice={max_slice}"
         );
     }
+
+    #[test]
+    fn pause_polish_appended_submit_keyword_plans_clean_external_strip() {
+        // Regression from drop-20261226-054710-295-cad15f4e-231:
+        // Streaming `small.en-q5_1` typed `"Is this pretty robust? question"` and dropped the
+        // trailing `"submit"` before it stabilized. During the idle pause, `large-v3-turbo-q8_0`
+        // pause-polish appended `" Submit."`. Post-pass keyword strip must strip `" Submit."`
+        // (8 backspaces) and submit `"Is this pretty robust? question"`.
+        let mut engine = LiveDictationEngine::new(true);
+        engine.typed_text = "Is this pretty robust? question".to_string();
+        engine.last_transcript = "Is this pretty robust? Question?".to_string();
+        engine.prev_transcript = engine.last_transcript.clone();
+
+        let plan = engine
+            .plan_pause_polish_diff("Is this pretty robust? Question? Submit.")
+            .expect("pause-polish should produce a diff appending Submit.");
+        assert_eq!(plan.delta, Some((0, " Submit.".to_string())));
+
+        let hud = engine.commit_pause_polish(&plan, true);
+        assert_eq!(engine.typed_text, "Is this pretty robust? question Submit.");
+        assert_eq!(hud, "Is this pretty robust? question Submit.");
+
+        let strip = crate::plan_external_keyword_strip(&engine.typed_text, "submit, send it");
+        assert_eq!(
+            strip,
+            Some((
+                8,
+                String::new(),
+                "Is this pretty robust? question".to_string()
+            ))
+        );
+    }
 }

@@ -3,9 +3,7 @@ pub use hud_devtools::{dictation_trace, live_dictation};
 
 use crate::AppState;
 use chrono::Utc;
-use context_engine::{
-    evaluate_active_tools, is_meeting_window, ContextSignals, ToolOverrides, ToolRouteState,
-};
+use context_engine::{evaluate_active_tools, ContextSignals, ToolOverrides, ToolRouteState};
 use std::sync::atomic::Ordering;
 use tauri::State;
 
@@ -32,15 +30,26 @@ pub fn compute_tool_route_state_for_window(
         .list()
         .iter()
         .take(3)
-        .any(|w| is_meeting_window(&w.window));
+        .any(|w| {
+            state.adapter_registry.resolve(&w.window).category == hud_sdk::AdapterCategory::Meeting
+        });
+
+    let resolved = state.adapter_registry.resolve(&focused_window);
+    let adapter_hint = crate::adapters_ext::adapter_route_hint(&resolved);
+
+    let computer_meeting_active =
+        context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
+            .is_some();
 
     let signals = ContextSignals {
         focused_window,
         hud_focused,
-        meeting_app_running_or_focused: meeting_in_recent && state.sys_audio.is_active(),
+        meeting_app_running_or_focused: computer_meeting_active
+            || (meeting_in_recent && state.sys_audio.is_active()),
         recent_system_speech,
         dashcam_paused,
         voice_app_routing,
+        adapter_hint,
     };
     let overrides = state.tool_overrides.read().clone();
     evaluate_active_tools(&signals, &overrides)

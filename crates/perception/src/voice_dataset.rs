@@ -14,6 +14,7 @@ const MIN_CLIP_SAMPLES: usize = 8_000; // 500ms
 const MAX_CLIP_SAMPLES: usize = 480_000; // 30s
 const MAX_LEARNED_VOCAB_ENTRIES: usize = 200;
 const MAX_CORRECTION_EXAMPLES: usize = 20;
+pub const VOICE_ENROLLMENT_APP_CATEGORY: &str = "voice_enrollment";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -541,6 +542,82 @@ impl VoiceDatasetStore {
         Ok(Some(id))
     }
 
+    /// Saves a prompted voice-enrollment clip as a gold ground-truth 16 kHz mono WAV +
+    /// `GoldUserEdit` record in `manifest.jsonl` (`0600` perms) so enrollment audio is immediately
+    /// usable for future local Whisper LoRA fine-tuning and speaker-model re-embedding.
+    pub fn save_gold_enrollment_clip(
+        &self,
+        pcm_16k: &[f32],
+        reference_text: &str,
+        language: &str,
+        backend_id: &str,
+        max_storage_mb: u32,
+    ) -> Result<Option<String>> {
+        if pcm_16k.len() < MIN_CLIP_SAMPLES || pcm_16k.len() > MAX_CLIP_SAMPLES {
+            return Ok(None);
+        }
+        let ref_text = reference_text.trim();
+        if ref_text.is_empty() {
+            return Ok(None);
+        }
+
+        let _io = self.io_lock.lock();
+        let now = Utc::now();
+        let id = Uuid::new_v4().to_string();
+        let month_dir = now.format("%Y-%m").to_string();
+        let rel_path = format!("clips/{month_dir}/{id}.wav");
+        let full_path = self.root_dir.join(&rel_path);
+
+        write_wav_16khz_mono_private(&full_path, pcm_16k)?;
+
+        let duration_ms = ((pcm_16k.len() as u64) * 1000) / (SAMPLE_RATE_16K as u64);
+        let lang = if language.trim().is_empty() {
+            "en".to_string()
+        } else {
+            language.trim().to_string()
+        };
+
+        let record = VoiceClipRecord {
+            id: id.clone(),
+            timestamp: now,
+            audio_path: rel_path,
+            duration_ms,
+            sample_rate: SAMPLE_RATE_16K,
+            speaker_id: "owner_me".to_string(),
+            language: lang,
+            streaming_model: None,
+            final_model: format!("voice_enrollment:{backend_id}"),
+            beam_size: 0,
+            raw_streaming_text: None,
+            raw_final_text: ref_text.to_string(),
+            polished_text: None,
+            user_corrected_text: Some(ref_text.to_string()),
+            label_quality: VoiceLabelQuality::GoldUserEdit,
+            avg_token_prob: Some(1.0),
+            min_token_prob: Some(1.0),
+            initial_prompt_used: None,
+            app_category: VOICE_ENROLLMENT_APP_CATEGORY.to_string(),
+            sync_status: VoiceSyncStatus::LocalOnly,
+        };
+
+        let line = serde_json::to_string(&record)?;
+        append_line_private(&self.manifest_path(), &line)?;
+
+        let max_bytes = (max_storage_mb.max(10) as u64) * 1024 * 1024;
+        self.prune_to_budget_locked(max_bytes)?;
+
+        Ok(Some(id))
+    }
+
+    /// Counts how many gold voice-enrollment clips are currently archived in `manifest.jsonl`.
+    pub fn count_enrollment_clips(&self) -> usize {
+        let _io = self.io_lock.lock();
+        self.read_manifest_locked()
+            .into_iter()
+            .filter(|r| r.app_category == VOICE_ENROLLMENT_APP_CATEGORY)
+            .count()
+    }
+
     fn prune_to_budget_locked(&self, max_bytes: u64) -> Result<()> {
         let records = self.read_manifest_locked();
         if records.is_empty() {
@@ -829,6 +906,44 @@ mod tests {
         assert!(top.iter().any(|t| t == "kubectl"));
         assert!(top.iter().any(|t| t == "Signify"));
         assert!(!top.iter().any(|t| t == "X16"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_gold_enrollment_clip_persists_wav_and_gold_manifest_entry() {
+        let (dir, store) = temp_store();
+        assert_eq!(store.count_enrollment_clips(), 0);
+
+        let clip_id = store
+            .save_gold_enrollment_clip(
+                &vec![0.12f32; 24_000],
+                "Deploy the quantized Whisper service and verify latency metrics.",
+                "en",
+                "coreml-campplus-v1",
+                500,
+            )
+            .unwrap()
+            .expect("enrollment clip should be saved");
+
+        assert!(!clip_id.is_empty());
+        assert_eq!(store.count_enrollment_clips(), 1);
+
+        let stats = store.stats();
+        assert_eq!(stats.clip_count, 1);
+        assert_eq!(stats.gold_count, 1);
+        assert!((stats.total_duration_secs - 1.5).abs() < 0.05);
+
+        let records = store.read_manifest_locked();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].label_quality, VoiceLabelQuality::GoldUserEdit);
+        assert_eq!(records[0].app_category, VOICE_ENROLLMENT_APP_CATEGORY);
+        assert_eq!(records[0].speaker_id, "owner_me");
+        assert_eq!(
+            records[0].user_corrected_text.as_deref(),
+            Some("Deploy the quantized Whisper service and verify latency metrics.")
+        );
+        assert!(dir.join(&records[0].audio_path).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

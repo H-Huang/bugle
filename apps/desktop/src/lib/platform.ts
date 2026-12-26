@@ -14,14 +14,14 @@ export function pasteShortcutLabel(isMac: boolean): string {
   return isMac ? "⌘V" : "Ctrl+V";
 }
 
-export function formatHotkey(
+export function formatHotkeyTokens(
   spec?: string | null,
   fallback = "",
   isMac = true
-): string {
+): string[] {
   const raw = (spec || fallback).trim();
-  if (!raw) return "";
-  const parts = raw.split("+").map((part) => {
+  if (!raw) return [];
+  return raw.split("+").map((part) => {
     const lower = part.trim().toLowerCase();
     if (isMac) {
       switch (lower) {
@@ -51,6 +51,8 @@ export function formatHotkey(
           return "⌫";
         case "slash":
           return "/";
+        case "comma":
+          return ",";
         default:
           return part.trim().length === 1
             ? part.trim().toUpperCase()
@@ -84,11 +86,42 @@ export function formatHotkey(
         return "Backspace";
       case "slash":
         return "/";
+      case "comma":
+        return ",";
       default:
         return part.trim().length === 1
           ? part.trim().toUpperCase()
           : part.trim();
     }
   });
+}
+
+export function formatHotkey(
+  spec?: string | null,
+  fallback = "",
+  isMac = true
+): string {
+  const parts = formatHotkeyTokens(spec, fallback, isMac);
   return isMac ? parts.join("") : parts.join("+");
+}
+
+/** Splits an already-formatted hotkey string (e.g. "⌥⇧M", "⌘⌥⇧G", "⌥Space", "Ctrl+Shift+M") into crisp visual tokens. */
+export function splitFormattedHotkey(label: string): string[] {
+  if (!label) return [];
+  if (label.includes("+")) {
+    return label.split("+").filter(Boolean);
+  }
+  const tokens: string[] = [];
+  let rest = label;
+  while (rest.length > 0) {
+    const first = rest[0];
+    if ("⌘⌥⇧⌃↩⌫⏎".includes(first)) {
+      tokens.push(first);
+      rest = rest.slice(1);
+    } else {
+      tokens.push(rest);
+      break;
+    }
+  }
+  return tokens;
 }

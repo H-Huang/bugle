@@ -749,6 +749,172 @@ pub fn is_record_stt_noise(text: &str) -> bool {
     )
 }
 
+/// Monotonic prefix-locking stabilizer for streaming Record Mode interim captions.
+///
+/// Fast Whisper passes over a growing 0..10s speech buffer can wobble on mid-syllable cuts,
+/// briefly collapsing a multi-line caption down to a couple of words or rewriting earlier words.
+/// Within a single speech `epoch`, this stabilizer:
+/// 1. Promotes words that agree across two consecutive passes into an immutable `confirmed`
+///    prefix (leaving the last 1–2 trailing words free to refine as the final syllable lands).
+/// 2. Rejects sudden Whisper collapse glitches (dropping >=40% of already-shown words mid-epoch)
+///    and holds the previous stable caption instead of shrinking lines and bouncing the viewport.
+/// 3. Anchors new tail words against `confirmed` so confirmed words never flicker or duplicate.
+#[derive(Debug, Clone, Default)]
+pub struct CallInterimStabilizer {
+    epoch: u64,
+    confirmed: Vec<String>,
+    last_raw: Vec<String>,
+    last_emitted: String,
+}
+
+impl CallInterimStabilizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.epoch = 0;
+        self.confirmed.clear();
+        self.last_raw.clear();
+        self.last_emitted.clear();
+    }
+
+    fn norm_word(w: &str) -> String {
+        w.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    fn words_match(a: &str, b: &str) -> bool {
+        let na = Self::norm_word(a);
+        let nb = Self::norm_word(b);
+        !na.is_empty() && na == nb
+    }
+
+    /// Stabilizes a raw interim caption for `epoch`.
+    /// Returns `Some(display_text)` only when the stabilized text changed and should be emitted.
+    pub fn update(&mut self, epoch: u64, candidate_text: &str) -> Option<String> {
+        let cand_words: Vec<String> = candidate_text
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        if cand_words.is_empty() {
+            return None;
+        }
+
+        if epoch != self.epoch {
+            self.epoch = epoch;
+            self.confirmed.clear();
+            self.last_raw = cand_words.clone();
+            let out = cand_words.join(" ");
+            self.last_emitted = out.clone();
+            return Some(out);
+        }
+
+        let prev_word_count = self.last_emitted.split_whitespace().count();
+        // Anti-collapse guard: ignore mid-syllable Whisper glitches that abruptly wipe out >=40%
+        // of an already-established caption within the same speech epoch.
+        if prev_word_count >= 4 && cand_words.len() * 10 < prev_word_count * 6 {
+            return None;
+        }
+
+        // Promote words that agreed across two consecutive passes into `confirmed`
+        // while keeping the live tail (last 1–2 words) free to refine.
+        let lcp = self
+            .last_raw
+            .iter()
+            .zip(cand_words.iter())
+            .take_while(|(a, b)| Self::words_match(a, b))
+            .count();
+        let lock_len = if lcp >= 4 {
+            lcp - 2
+        } else if lcp >= 2 {
+            lcp - 1
+        } else {
+            0
+        };
+        if lock_len > self.confirmed.len() {
+            let prefix_consistent = self.confirmed.is_empty()
+                || (cand_words.len() >= self.confirmed.len()
+                    && self
+                        .confirmed
+                        .iter()
+                        .zip(cand_words.iter())
+                        .all(|(a, b)| Self::words_match(a, b)));
+            if prefix_consistent {
+                self.confirmed = cand_words[..lock_len].to_vec();
+            }
+        }
+
+        // Construct output preserving `self.confirmed` verbatim at the front.
+        let out_words: Vec<String> = if self.confirmed.is_empty() {
+            cand_words.clone()
+        } else if cand_words.len() >= self.confirmed.len()
+            && self
+                .confirmed
+                .iter()
+                .zip(cand_words.iter())
+                .all(|(a, b)| Self::words_match(a, b))
+        {
+            let mut merged = self.confirmed.clone();
+            merged.extend_from_slice(&cand_words[self.confirmed.len()..]);
+            merged
+        } else {
+            // Try tail-anchoring on the last 2 (or 1) confirmed words within +-4 words of
+            // `confirmed.len()` so overlap/punctuation wobble never rewrites confirmed text
+            // or duplicates words.
+            let anchor_len = self.confirmed.len().min(2);
+            let anchor = &self.confirmed[self.confirmed.len() - anchor_len..];
+            let target_end = self.confirmed.len();
+            let min_end = target_end.saturating_sub(4).max(anchor_len);
+            let max_end = (target_end + 4).min(cand_words.len());
+            let mut best_end: Option<usize> = None;
+            let mut best_dist = usize::MAX;
+            for end in min_end..=max_end {
+                let start = end - anchor_len;
+                let matches = anchor
+                    .iter()
+                    .zip(&cand_words[start..end])
+                    .all(|(a, b)| Self::words_match(a, b));
+                if matches {
+                    let dist = end.abs_diff(target_end);
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best_end = Some(end);
+                    }
+                }
+            }
+            if let Some(anchor_end) = best_end {
+                let mut merged = self.confirmed.clone();
+                merged.extend_from_slice(&cand_words[anchor_end..]);
+                merged
+            } else if cand_words.len() > self.confirmed.len() {
+                let mut merged = self.confirmed.clone();
+                merged.extend_from_slice(&cand_words[self.confirmed.len()..]);
+                merged
+            } else {
+                // Unaligned shorter candidate — keep existing stable caption.
+                return None;
+            }
+        };
+
+        // Soft anti-shrink guard: avoid dropping 3+ already-displayed words mid-utterance,
+        // which would collapse a wrapped line and bounce the transcript viewport downward.
+        if out_words.len() + 2 < prev_word_count {
+            return None;
+        }
+
+        self.last_raw = cand_words;
+        let out = out_words.join(" ");
+        if out == self.last_emitted {
+            return None;
+        }
+        self.last_emitted = out.clone();
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1086,5 +1252,66 @@ mod tests {
         for speech in ["Yes", "No", "Ok", "Let's deploy it.", "♪ Hey there everyone listening"] {
             assert!(!is_record_stt_noise(speech), "expected speech: {speech:?}");
         }
+    }
+
+    #[test]
+    fn call_interim_stabilizer_locks_prefix_blocks_collapse_and_resets_per_epoch() {
+        let mut stab = CallInterimStabilizer::new();
+
+        // Pass 1..3: growing caption promotes agreed prefix into confirmed words
+        assert_eq!(
+            stab.update(10, "So local"),
+            Some("So local".to_string())
+        );
+        assert_eq!(
+            stab.update(10, "So local SPMD types are"),
+            Some("So local SPMD types are".to_string())
+        );
+        assert_eq!(
+            stab.update(10, "So local SPMD types are like trying to analyze"),
+            Some("So local SPMD types are like trying to analyze".to_string())
+        );
+
+        // Pass 4: sudden mid-syllable Whisper collapse (9 words -> 2 words) is ignored!
+        assert_eq!(stab.update(10, "trying to"), None);
+
+        // Pass 5: earlier confirmed word mutates ("So local" -> "And local") while new tail grows
+        // -> tail-anchor keeps confirmed prefix locked and appends new words without flickering!
+        let next = stab
+            .update(
+                10,
+                "And local SPMD types are like trying to analyze a property",
+            )
+            .expect("should emit forward growth");
+        assert!(
+            next.starts_with("So local SPMD"),
+            "confirmed prefix must stay locked, got: {next}"
+        );
+        assert!(
+            next.ends_with("analyze a property"),
+            "new tail must append cleanly, got: {next}"
+        );
+
+        // Identical pass emits None (no redundant UI re-render)
+        assert_eq!(
+            stab.update(
+                10,
+                "And local SPMD types are like trying to analyze a property",
+            ),
+            None
+        );
+
+        // New speech epoch starts fresh cleanly
+        assert_eq!(
+            stab.update(11, "Next sentence"),
+            Some("Next sentence".to_string())
+        );
+
+        // Explicit reset clears state
+        stab.reset();
+        assert_eq!(
+            stab.update(11, "Fresh after reset"),
+            Some("Fresh after reset".to_string())
+        );
     }
 }

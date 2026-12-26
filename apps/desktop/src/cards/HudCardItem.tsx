@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { AutoSendRing } from "../components/AutoSendRing";
+import { Keycap } from "../components/Keycap";
 import { getContextPalette } from "../lib/contextColor";
 import { formatShortTime, useTransientFlag } from "../lib/hooks";
 import { detectIsMac, pasteShortcutLabel } from "../lib/platform";
@@ -536,9 +537,7 @@ export const HudCardItem = memo(function HudCardItem({
               <Send className="h-2.5 w-2.5" />
               <span>Send</span>
               {sendAskHotkeyLabel && (
-                <kbd className="rounded bg-sky-950/70 px-1 font-mono text-[9.5px] text-sky-200">
-                  {sendAskHotkeyLabel}
-                </kbd>
+                <Keycap label={sendAskHotkeyLabel} size="xs" tone="sky" />
               )}
             </button>
           )}
@@ -904,9 +903,7 @@ export const HudCardItem = memo(function HudCardItem({
                 <Send className="h-2.5 w-2.5" />
                 <span>Send now</span>
                 {sendAskHotkeyLabel && (
-                  <kbd className="rounded bg-sky-950/80 px-1 font-mono text-[9px] text-sky-200">
-                    {sendAskHotkeyLabel}
-                  </kbd>
+                  <Keycap label={sendAskHotkeyLabel} size="xs" tone="sky" />
                 )}
               </button>
             )}
@@ -922,9 +919,7 @@ export const HudCardItem = memo(function HudCardItem({
                 <X className="h-2.5 w-2.5" />
                 <span>Cancel</span>
                 {!autoSendArmedOnly && cancelAutoSendHotkeyLabel && (
-                  <kbd className="rounded bg-black/40 px-1 font-mono text-[9px] text-slate-300">
-                    {cancelAutoSendHotkeyLabel}
-                  </kbd>
+                  <Keycap label={cancelAutoSendHotkeyLabel} size="xs" />
                 )}
               </button>
             )}

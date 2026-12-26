@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     #[cfg(target_os = "macos")]
     {
         println!("cargo:rerun-if-changed=native/macos_native.m");
@@ -20,6 +21,7 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreAudio");
         println!("cargo:rustc-link-lib=framework=Speech");
         println!("cargo:rustc-link-lib=framework=CoreMedia");
+        println!("cargo:rustc-link-lib=framework=CoreMediaIO");
         println!("cargo:rustc-link-lib=framework=CoreML");
         println!("cargo:rustc-link-lib=framework=ScreenCaptureKit");
         if std::env::var("PROFILE").as_deref() == Ok("debug") {

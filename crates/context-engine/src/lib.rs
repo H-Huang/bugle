@@ -22,8 +22,10 @@ pub use routing::context_router::{
     TranscriptAttachment, WorkspaceSubject,
 };
 pub use routing::tool_router::{
-    evaluate_active_tools, is_coding_or_text_window, is_ignored_audio_app, is_meeting_window,
-    ContextSignals, HudScenario, ToolOverrides, ToolRouteState, VoiceHotkeyAction,
+    detect_active_meeting_from_activity, evaluate_active_tools, is_coding_or_text_window,
+    is_ignored_audio_app, is_meeting_window, is_visible_meeting_window,
+    resolve_voice_app_dictate_with_hint, AdapterRouteHint, ContextSignals, HudScenario,
+    ToolOverrides, ToolRouteState, VoiceHotkeyAction,
 };
 pub use triggers::{TriggerEngine, TriggerMatch};
 
@@ -64,6 +66,36 @@ pub fn is_browser_app_name(app_name: &str) -> bool {
             | "zen browser"
             | "orion"
     )
+}
+
+/// Minimum interval between repeated heavy Vision OCR passes for passive background Dashcam
+/// captures when the user stays on the exact same app, window title, and URL (e.g. watching a
+/// video or typing in an IDE). App/tab/URL changes and forced Ask captures always run OCR immediately.
+const BACKGROUND_OCR_COOLDOWN_SECS: i64 = 20;
+
+fn should_reuse_prev_ocr(
+    prev: Option<&ContextSnapshot>,
+    cur: &ContextSnapshot,
+    force_capture: bool,
+) -> bool {
+    if force_capture {
+        return false;
+    }
+    let Some(p) = prev else {
+        return false;
+    };
+    if p.redacted || p.ocr_text.is_none() {
+        return false;
+    }
+    if p.window.app_name != cur.window.app_name
+        || p.window.window_title != cur.window.window_title
+        || p.window.url != cur.window.url
+    {
+        return false;
+    }
+    let elapsed = cur.timestamp.signed_duration_since(p.timestamp);
+    elapsed >= chrono::Duration::zero()
+        && elapsed < chrono::Duration::seconds(BACKGROUND_OCR_COOLDOWN_SECS)
 }
 
 /// Decides whether on-device Vision OCR should run for a captured snapshot.
@@ -231,7 +263,9 @@ pub fn collect_context_snapshot(
             force_capture,
         )
     {
-        if let Some(f) = &frame {
+        if should_reuse_prev_ocr(prev.as_ref(), &snapshot, force_capture) {
+            snapshot.ocr_text = prev.as_ref().and_then(|p| p.ocr_text.clone());
+        } else if let Some(f) = &frame {
             if let Ok(Some(ocr_txt)) = ocr.extract_text(&f.bytes) {
                 snapshot.ocr_text = Some(ocr_txt);
             }
@@ -453,5 +487,70 @@ mod tests {
         assert!(!should_run_ocr("Notes", Some(&chrome_toolbar_ax), true));
         // Any app with sparse AX text (<300 chars) runs OCR.
         assert!(should_run_ocr("Orca", Some("● Orca"), false));
+    }
+
+    #[test]
+    fn background_ocr_cooldown_reuses_same_window_ocr_and_runs_immediately_on_switch_or_force() {
+        let now = Utc::now();
+        let make = |app: &str, title: &str, url: Option<&str>, ts, ocr: Option<&str>| ContextSnapshot {
+            id: Uuid::new_v4(),
+            timestamp: ts,
+            window: ActiveWindowInfo {
+                app_name: app.to_string(),
+                window_title: title.to_string(),
+                url: url.map(str::to_string),
+                ..Default::default()
+            },
+            ax_text: None,
+            ocr_text: ocr.map(str::to_string),
+            combined_text: String::new(),
+            image_hash: None,
+            screenshot_path: None,
+            screenshot_thumb_base64: None,
+            screenshot_mime: None,
+            screenshot_width: None,
+            screenshot_height: None,
+            recent_transcripts: Vec::new(),
+            redacted: false,
+            redaction_reason: None,
+            watcher_summary: None,
+        };
+
+        let prev = make(
+            "Google Chrome",
+            "YouTube",
+            Some("https://youtube.com/watch?v=1"),
+            now,
+            Some("video page text"),
+        );
+        // Same window 5s later in background -> reuse prev OCR instead of pinning CPU.
+        let cur_same = make(
+            "Google Chrome",
+            "YouTube",
+            Some("https://youtube.com/watch?v=1"),
+            now + chrono::Duration::seconds(5),
+            None,
+        );
+        assert!(should_reuse_prev_ocr(Some(&prev), &cur_same, false));
+        // Forced Ask capture -> always run fresh OCR.
+        assert!(!should_reuse_prev_ocr(Some(&prev), &cur_same, true));
+        // After cooldown (>=20s) -> run fresh OCR.
+        let cur_expired = make(
+            "Google Chrome",
+            "YouTube",
+            Some("https://youtube.com/watch?v=1"),
+            now + chrono::Duration::seconds(21),
+            None,
+        );
+        assert!(!should_reuse_prev_ocr(Some(&prev), &cur_expired, false));
+        // Tab / window title change -> run fresh OCR immediately.
+        let cur_diff_tab = make(
+            "Google Chrome",
+            "GitHub PR #42",
+            Some("https://github.com/org/repo/pull/42"),
+            now + chrono::Duration::seconds(2),
+            None,
+        );
+        assert!(!should_reuse_prev_ocr(Some(&prev), &cur_diff_tab, false));
     }
 }

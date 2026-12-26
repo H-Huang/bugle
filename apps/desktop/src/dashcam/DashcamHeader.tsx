@@ -9,7 +9,6 @@ import {
   GripVertical,
   Headphones,
   Keyboard,
-  Layers,
   Loader2,
   Mic,
   MicOff,
@@ -24,6 +23,7 @@ import {
   subscribeAudioLevel,
 } from "../lib/audioLevelStore";
 import { AudioLevelBars } from "../tools/AudioLevelBars";
+import { Keycap } from "../components/Keycap";
 import type {
   AlwaysOnVoiceStatus,
   AppSettings,
@@ -51,7 +51,6 @@ export interface DashcamHeaderProps {
   shortcutBadgesVisible: boolean;
   hotkeyLabels: {
     ptt: string;
-    screenshot: string;
     modeInput: string;
     modeAsk: string;
     modeCall: string;
@@ -59,6 +58,10 @@ export interface DashcamHeaderProps {
     captureAsk: string;
     toggleStealth: string;
     toggleVoiceMute: string;
+    pauseDashcam: string;
+    togglePreview: string;
+    toggleSettings: string;
+    toggleCompact: string;
   };
   onToggleDashcamPause: () => Promise<void>;
   onToggleAlwaysOnMute?: () => void;
@@ -85,7 +88,10 @@ export interface DashcamToolRailProps {
     modeInput: string;
     modeCall: string;
     toggleVoiceMute: string;
+    saveClip: string;
   };
+  saveMenuOpen?: boolean;
+  onSaveMenuOpenChange?: (open: boolean) => void;
   onToggleDictateTool: () => void;
   onToggleAlwaysOnMute?: () => void;
   onToggleTranscriptTool: () => void;
@@ -110,6 +116,27 @@ function formatMb(bytes: number): string {
   return mb < 1
     ? `${Math.max(1, Math.round(bytes / 1024))} KB`
     : `${mb.toFixed(1)} MB`;
+}
+
+function formatAlwaysOnPillLabel(
+  status: AlwaysOnVoiceStatus,
+  voiceListening: boolean
+): string {
+  if (status.active || voiceListening) return "Listening";
+  if (status.muted) return "Mic Muted";
+  if (status.armed) return "Voice Armed";
+  const reason = status.reason || "";
+  if (reason.includes("Active meeting")) return "Paused · Meeting";
+  if (reason.includes("Transcript mic")) return "Paused · Transcript Mic";
+  if (reason.includes("Call mic")) return "Paused · Call mic";
+  if (reason.includes("Call Mode")) return "Paused · Transcript";
+  if (reason.includes("Privacy Guard")) return "Paused · Private";
+  if (reason.includes("Focus a text input")) return "Focus text box";
+  if (reason.includes("Ask HUD")) return "Ask HUD mode";
+  if (reason.includes("HUD focused")) return "HUD focused";
+  if (reason.includes("AI & coding")) return "Coding apps only";
+  if (reason.includes("Whisper")) return "Needs Whisper";
+  return "Voice Standby";
 }
 
 function usePinnedSessionElapsed(
@@ -145,6 +172,8 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   callSpeechActive,
   shortcutBadgesVisible,
   hotkeyLabels,
+  saveMenuOpen: controlledSaveMenuOpen,
+  onSaveMenuOpenChange,
   onToggleDictateTool,
   onToggleAlwaysOnMute,
   onToggleTranscriptTool,
@@ -152,7 +181,16 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   onStartDashcamSession,
   onStopDashcamSession,
 }: DashcamToolRailProps) {
-  const [saveMenuOpen, setSaveMenuOpen] = useState(false);
+  const [uncontrolledSaveMenuOpen, setUncontrolledSaveMenuOpen] = useState(false);
+  const saveMenuOpen = controlledSaveMenuOpen ?? uncontrolledSaveMenuOpen;
+  const setSaveMenuOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === "function" ? next(saveMenuOpen) : next;
+    if (onSaveMenuOpenChange) {
+      onSaveMenuOpenChange(resolved);
+    } else {
+      setUncontrolledSaveMenuOpen(resolved);
+    }
+  };
   const [savingClip, setSavingClip] = useState(false);
   const [callAudioHot, setCallAudioHot] = useState(false);
   const saveMenuRef = useRef<HTMLDivElement | null>(null);
@@ -254,7 +292,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
       role="toolbar"
       aria-label="Dashcam tool dock"
       aria-orientation="vertical"
-      className="relative z-40 flex w-[54px] shrink-0 flex-col gap-1.5 py-0.5"
+      className="relative z-40 flex w-[60px] shrink-0 flex-col gap-1.5 py-0.5"
     >
       {/* Voice Type Tool Box — Always-On Focus-Armed (1-click Mute/Unmute) or manual PTT */}
       {(() => {
@@ -353,9 +391,14 @@ export const DashcamToolRail = memo(function DashcamToolRail({
               </>
             )}
             {shortcutBadgesVisible && (
-              <kbd className="pointer-events-none absolute -right-1 -top-1 z-40 rounded border border-rose-300/60 bg-[#1f1017] px-1 py-0 font-mono text-[8.5px] font-semibold leading-[12px] text-rose-200 shadow-md">
-                {useMuteToggle ? hotkeyLabels.toggleVoiceMute : hotkeyLabels.ptt}
-              </kbd>
+              <Keycap
+                label={
+                  useMuteToggle ? hotkeyLabels.toggleVoiceMute : hotkeyLabels.ptt
+                }
+                size="xs"
+                tone="rose"
+                className="mt-0.5"
+              />
             )}
           </button>
         );
@@ -398,9 +441,12 @@ export const DashcamToolRail = memo(function DashcamToolRail({
         )}
         <span className="text-[8.5px] tracking-tight">Transcript</span>
         {shortcutBadgesVisible && (
-          <kbd className="pointer-events-none absolute -right-1 -top-1 z-40 rounded border border-emerald-300/60 bg-[#0c1f17] px-1 py-0 font-mono text-[8.5px] font-semibold leading-[12px] text-emerald-200 shadow-md">
-            {hotkeyLabels.modeCall}
-          </kbd>
+          <Keycap
+            label={hotkeyLabels.modeCall}
+            size="xs"
+            tone="emerald"
+            className="mt-0.5"
+          />
         )}
       </button>
 
@@ -412,7 +458,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
           onClick={() => setSaveMenuOpen((v) => !v)}
           aria-expanded={saveMenuOpen}
           aria-label="Save Dashcam clip or session"
-          title="Save retroactive clip (last 5m/15m/30m) or Start/Stop a pinned session"
+          title={`Save retroactive clip (last 5m/15m/30m) or Start/Stop a pinned session (${hotkeyLabels.saveClip})`}
           className={`${tileBase} ${
             pinnedSessionActive
               ? "border-rose-400/45 bg-[#201016]/[0.96] text-rose-100 shadow-rose-950/30"
@@ -431,6 +477,14 @@ export const DashcamToolRail = memo(function DashcamToolRail({
           <span className="max-w-full truncate font-mono">
             {pinnedSessionActive ? sessionElapsed : "Save"}
           </span>
+          {shortcutBadgesVisible && (
+            <Keycap
+              label={hotkeyLabels.saveClip}
+              size="xs"
+              tone="sky"
+              className="mt-0.5"
+            />
+          )}
         </button>
 
         {saveMenuOpen && (
@@ -567,15 +621,16 @@ export const DashcamHeader = memo(function DashcamHeader({
 
   return (
     <div
+      data-tauri-drag-region="deep"
       className={`relative z-30 flex items-center ${
         compact
-          ? `gap-1 px-1.5 py-1 ${compactHasBody ? "border-b border-white/10" : ""}`
+          ? `cursor-grab active:cursor-grabbing gap-1 px-1.5 py-1 ${compactHasBody ? "border-b border-white/10" : ""}`
           : "gap-1.5 border-b border-white/10 px-2.5 py-1.5"
       }`}
     >
       {/* Drag Handle */}
       <div
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className="flex shrink-0 cursor-grab items-center py-0.5 active:cursor-grabbing"
         title="Drag to move Computer HUD"
       >
@@ -595,12 +650,12 @@ export const DashcamHeader = memo(function DashcamHeader({
         aria-label={dashcamPaused ? "Resume Dashcam" : "Pause Dashcam"}
         title={
           dashcamPaused
-            ? "Dashcam paused — click to resume rolling screen & audio memory"
+            ? `Dashcam paused — click or press ${hotkeyLabels.pauseDashcam} to resume rolling screen & audio memory`
             : pinnedSessionActive
-              ? `Pinned session recording (${sessionElapsed}) — click to pause Dashcam`
-              : `Pause Dashcam rolling screen & audio memory (${dashcamStatus?.retentionHours ?? 4}h ring)`
+              ? `Pinned session recording (${sessionElapsed}) — click or press ${hotkeyLabels.pauseDashcam} to pause Dashcam`
+              : `Pause Dashcam rolling screen & audio memory (${dashcamStatus?.retentionHours ?? 4}h ring · ${hotkeyLabels.pauseDashcam})`
         }
-        className={`inline-flex shrink-0 items-center gap-1 rounded-lg border transition disabled:opacity-60 ${
+        className={`relative inline-flex shrink-0 items-center gap-1 rounded-lg border transition disabled:opacity-60 ${
           dashcamPaused || !dashcamEnabled
             ? compact
               ? "border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-100 hover:bg-amber-500/25"
@@ -643,49 +698,47 @@ export const DashcamHeader = memo(function DashcamHeader({
               : "Mute Always-On Voice"
           }
           title={`${alwaysOnVoice.reason} · Click or press ${hotkeyLabels.toggleVoiceMute} to ${alwaysOnVoice.muted ? "unmute Always-On standby" : "mute Always-On standby (closes mic)"} · ${hotkeyLabels.ptt} always starts dictation`}
-          className={`relative inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[10px] font-medium transition ${
+          className={`relative inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition ${
             alwaysOnVoice.active || voiceState === "listening"
-              ? "border-rose-400/50 bg-rose-500/20 text-rose-100"
+              ? "border-rose-400/50 bg-rose-500/20 text-rose-50"
               : alwaysOnVoice.muted
-                ? "border-white/10 bg-white/[0.04] text-slate-400 hover:border-emerald-400/35 hover:text-emerald-200"
+                ? "border-white/15 bg-white/[0.05] text-slate-300 hover:border-emerald-400/40 hover:text-emerald-100"
                 : alwaysOnVoice.armed
-                  ? "border-emerald-400/35 bg-emerald-500/12 text-emerald-200 hover:border-rose-400/35 hover:text-rose-200"
-                  : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-rose-400/35 hover:text-rose-200"
+                  ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-100 hover:border-rose-400/40 hover:text-rose-100"
+                  : "border-white/15 bg-white/[0.05] text-slate-200 hover:border-rose-400/40 hover:text-rose-100"
           }`}
         >
           {alwaysOnVoice.muted ? (
-            <MicOff className="h-3 w-3 shrink-0 text-slate-400" />
+            <MicOff className="h-3.5 w-3.5 shrink-0 text-slate-300" />
           ) : (
             <span
-              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+              className={`h-2 w-2 shrink-0 rounded-full ${
                 alwaysOnVoice.active || voiceState === "listening"
                   ? "bg-rose-400 animate-pulse"
                   : alwaysOnVoice.armed
                     ? "bg-emerald-400 shadow-[0_0_6px_#34d399]"
-                    : "bg-sky-400/75"
+                    : "bg-sky-400/80"
               }`}
             />
           )}
-          <span className="max-w-[110px] truncate">
-            {alwaysOnVoice.active || voiceState === "listening"
-              ? "Listening"
-              : alwaysOnVoice.muted
-                ? "Mic Muted"
-                : alwaysOnVoice.armed
-                  ? "Voice Armed"
-                  : "Voice Standby"}
+          <span className="max-w-[135px] truncate">
+            {formatAlwaysOnPillLabel(
+              alwaysOnVoice,
+              voiceState === "listening"
+            )}
           </span>
-          {shortcutBadgesVisible && (
-            <kbd className="rounded border border-white/15 bg-black/40 px-1 py-0 font-mono text-[8.5px] font-semibold leading-[12px] text-slate-200">
-              {hotkeyLabels.toggleVoiceMute}
-            </kbd>
-          )}
+          <Keycap
+            testId="always-on-mute-kbd"
+            label={hotkeyLabels.toggleVoiceMute}
+            size="xs"
+            tone={shortcutBadgesVisible ? "amber" : "neutral"}
+          />
         </button>
       )}
 
       {/* Wide Center Drag Spacer (shows compact focused-app indicator when collapsed) */}
       <div
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className={`flex min-w-[16px] flex-1 items-center gap-1.5 self-stretch cursor-grab active:cursor-grabbing ${
           compact ? "overflow-hidden px-0.5" : ""
         }`}
@@ -777,7 +830,12 @@ export const DashcamHeader = memo(function DashcamHeader({
               onMouseDown={(e) => e.preventDefault()}
               onClick={onToggleVoice}
               aria-label={voiceState === "listening" ? "Stop recording" : "Speak"}
-              className={`rounded-md border p-1 transition ${
+              title={
+                voiceState === "listening"
+                  ? `Stop recording (${hotkeyLabels.ptt})`
+                  : `Speak (${hotkeyLabels.ptt})`
+              }
+              className={`relative rounded-md border p-1 transition ${
                 voiceState === "listening"
                   ? "border-rose-400/50 bg-rose-500/25 text-rose-100"
                   : "border-white/10 bg-white/5 text-slate-200 hover:bg-white/10"
@@ -794,23 +852,11 @@ export const DashcamHeader = memo(function DashcamHeader({
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={onCompactPrimaryAction}
-            aria-label={dictateArmed ? "Attach Context" : "Ask Screen"}
-            title={
-              dictateArmed
-                ? `Attach smart context (${hotkeyLabels.screenshot})`
-                : `Ask Screen (${hotkeyLabels.captureAsk})`
-            }
-            className={`rounded-md border p-1 transition ${
-              dictateArmed
-                ? "border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-                : "border-sky-400/30 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
-            }`}
+            aria-label="Ask Screen"
+            title={`Ask Screen (${hotkeyLabels.captureAsk})`}
+            className="relative rounded-md border border-sky-400/30 bg-sky-500/15 p-1 text-sky-200 transition hover:bg-sky-500/25"
           >
-            {dictateArmed ? (
-              <Layers className="h-3 w-3" />
-            ) : (
-              <Camera className="h-3 w-3" />
-            )}
+            <Camera className="h-3 w-3" />
           </button>
         </div>
       )}
@@ -823,7 +869,7 @@ export const DashcamHeader = memo(function DashcamHeader({
           onClick={onToggleStealth}
           aria-pressed={stealthOn}
           aria-label="Toggle Stealth mode"
-          className={`inline-flex items-center gap-1 border text-[10px] font-medium transition ${
+          className={`relative inline-flex items-center gap-1 border text-[10px] font-medium transition ${
             compact ? "rounded-md p-1" : "rounded-lg px-1.5 py-1"
           } ${
             stealthOn
@@ -847,15 +893,15 @@ export const DashcamHeader = memo(function DashcamHeader({
               onMouseDown={(e) => e.preventDefault()}
               onClick={onTogglePreview}
               aria-label="Toggle live screen preview"
-              className={`rounded-lg p-1.5 transition ${
+              className={`relative rounded-lg p-1.5 transition ${
                 showPreview
                   ? "bg-sky-500/20 text-sky-200"
                   : "text-slate-400 hover:bg-white/8 hover:text-slate-200"
               }`}
               title={
                 showPreview
-                  ? "Hide live screen preview"
-                  : "Show what the Dashcam sees"
+                  ? `Hide live screen preview (${hotkeyLabels.togglePreview})`
+                  : `Show what the Dashcam sees (${hotkeyLabels.togglePreview})`
               }
             >
               <Monitor className="h-3.5 w-3.5" />
@@ -868,17 +914,12 @@ export const DashcamHeader = memo(function DashcamHeader({
               aria-label={`Toggle shortcut badges (${hotkeyLabels.shortcutHints})`}
               className={`relative rounded-lg p-1.5 transition ${
                 shortcutBadgesVisible
-                  ? "bg-amber-500/20 text-amber-200"
+                  ? "bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/45"
                   : "text-slate-400 hover:bg-white/8 hover:text-slate-200"
               }`}
-              title={`Show shortcut badges (${hotkeyLabels.shortcutHints})`}
+              title={`Show keyboard shortcuts (${hotkeyLabels.shortcutHints})`}
             >
               <Keyboard className="h-3.5 w-3.5" />
-              {shortcutBadgesVisible && (
-                <kbd className="pointer-events-none absolute -bottom-2.5 left-1/2 z-40 -translate-x-1/2 rounded border border-amber-300/60 bg-[#1a150c] px-1 py-0 font-mono text-[9px] font-semibold leading-[13px] text-amber-200 shadow-md">
-                  {hotkeyLabels.shortcutHints}
-                </kbd>
-              )}
             </button>
 
             <button
@@ -887,12 +928,12 @@ export const DashcamHeader = memo(function DashcamHeader({
               onMouseDown={(e) => e.preventDefault()}
               onClick={onToggleSettings}
               aria-label="Settings"
-              className={`rounded-lg p-1.5 transition disabled:opacity-40 ${
+              className={`relative rounded-lg p-1.5 transition disabled:opacity-40 ${
                 showSettings
                   ? "bg-white/12 text-white"
                   : "text-slate-400 hover:bg-white/8 hover:text-slate-200"
               }`}
-              title="Settings"
+              title={`Settings (${hotkeyLabels.toggleSettings})`}
             >
               <Settings className="h-3.5 w-3.5" />
             </button>
@@ -904,10 +945,14 @@ export const DashcamHeader = memo(function DashcamHeader({
           onMouseDown={(e) => e.preventDefault()}
           onClick={onToggleCompact}
           aria-label={compact ? "Expand HUD" : "Collapse HUD"}
-          className={`text-slate-400 transition hover:bg-white/8 hover:text-slate-200 ${
+          className={`relative text-slate-400 transition hover:bg-white/8 hover:text-slate-200 ${
             compact ? "rounded-md p-1" : "rounded-lg p-1.5"
           }`}
-          title={compact ? "Expand HUD" : "Collapse to mini bar"}
+          title={
+            compact
+              ? `Expand HUD (${hotkeyLabels.toggleCompact})`
+              : `Collapse to mini bar (${hotkeyLabels.toggleCompact})`
+          }
         >
           {compact ? (
             <ChevronDown className="h-3 w-3" />

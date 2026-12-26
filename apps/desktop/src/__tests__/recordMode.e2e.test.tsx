@@ -59,14 +59,14 @@ function createDefaultSettings(): AppSettings {
       autoSubmit: false,
     },
     hotkeys: {
-      toggleHud: "Alt+H",
+      toggleHud: "CommandOrControl+Shift+Space",
       captureAndAsk: "Alt+A",
       pushToTalk: "Alt+Space",
-      pasteScreenshot: "Alt+S",
+      pasteScreenshot: "",
       modeInput: "Alt+1",
       modeAsk: "Alt+2",
       modeCall: "Alt+3",
-      toggleShortcutHints: "Alt+K",
+      toggleShortcutHints: "Alt+S",
       toggleClickThrough: "Alt+T",
       toggleWatching: "Alt+W",
     },
@@ -143,6 +143,7 @@ const mockApi = vi.hoisted(() => ({
   submitVoiceCorrection: vi.fn(),
   flagDictationDrop: vi.fn(),
   flagRecordMishear: vi.fn(),
+  flagRecordWordCorrection: vi.fn(),
   openDictationReprosFolder: vi.fn(),
   flagDevIssue: vi.fn(),
   toggleVoiceFlag: vi.fn(),
@@ -1838,6 +1839,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
     const user = userEvent.setup({ delay: null });
     mockApi.getBootstrapState.mockResolvedValue(
       createBootstrap({
+        callActive: false,
         alwaysOnVoice: {
           enabled: true,
           muted: false,
@@ -1872,9 +1874,10 @@ describe("Record Mode End-to-End UI Workflows", () => {
 
     render(<App />);
 
-    // 1. Expanded header pill mutes Always-On Voice
+    // 1. Expanded header pill shows inline ⌥⇧M shortcut hint and mutes Always-On Voice
     const pill = await screen.findByTestId("always-on-voice-pill");
     expect(pill).toHaveTextContent("Voice Armed");
+    expect(screen.getByTestId("always-on-mute-kbd")).toHaveTextContent("⌥⇧M");
 
     await user.click(pill);
     expect(mockApi.toggleAlwaysOnVoiceMute).toHaveBeenCalledTimes(1);
@@ -1910,7 +1913,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
       );
     });
 
-    // 4. Expand back and verify live backend event transitions pill to Standby
+    // 4. Expand back and verify live backend event transitions pill to specific Standby reason
     await user.click(screen.getByRole("button", { name: /Expand HUD/i }));
     emitHudEvent({
       type: "alwaysOnVoiceStatusChanged",
@@ -1924,9 +1927,109 @@ describe("Record Mode End-to-End UI Workflows", () => {
     });
     await waitFor(() => {
       expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
-        "Voice Standby"
+        "Focus text box"
       );
     });
+
+    // Also verify active meeting context shows explicit Meeting pause reason
+    emitHudEvent({
+      type: "alwaysOnVoiceStatusChanged",
+      data: {
+        enabled: true,
+        muted: false,
+        armed: false,
+        active: false,
+        reason: "Paused · Active meeting",
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
+        "Paused · Meeting"
+      );
+    });
+
+    // And Transcript "Your Mic" active shows Call mic pause reason
+    emitHudEvent({
+      type: "alwaysOnVoiceStatusChanged",
+      data: {
+        enabled: true,
+        muted: false,
+        armed: false,
+        active: false,
+        reason: "Paused · Transcript mic active",
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
+        "Paused · Transcript Mic"
+      );
+    });
+  });
+
+  it("shows shortcut hints on every HUD action when toggled and fires Option-chord HUD shortcuts", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.getBootstrapState.mockResolvedValue(
+      createBootstrap({
+        callActive: false,
+        alwaysOnVoice: {
+          enabled: true,
+          muted: false,
+          armed: true,
+          active: false,
+          reason: "Armed · Orca",
+        },
+      })
+    );
+
+    render(<App />);
+    await screen.findByTestId("always-on-voice-pill");
+
+    // Toggle shortcut hints via header Keyboard button
+    await user.click(
+      screen.getByRole("button", { name: /Toggle shortcut badges/i })
+    );
+
+    const legend = await screen.findByTestId("shortcut-legend-strip");
+    expect(legend).toHaveTextContent("Keyboard Shortcuts");
+    expect(legend).toHaveTextContent("Mute Always-On");
+    expect(legend).toHaveTextContent("Push-to-Talk");
+    expect(legend).toHaveTextContent("⌥⇧M");
+    expect(legend).toHaveTextContent("Pause Dashcam");
+    expect(legend).toHaveTextContent("⌥P");
+    expect(legend).toHaveTextContent("Save Clip");
+    expect(legend).toHaveTextContent("⌥B");
+    expect(legend).toHaveTextContent("Ghost Mode");
+    expect(legend).toHaveTextContent("⌘⌥⇧G");
+    expect(legend).toHaveTextContent("Screen Preview");
+    expect(legend).toHaveTextContent("⌥V");
+    expect(legend).toHaveTextContent("Settings");
+    expect(legend).toHaveTextContent("⌘,");
+    expect(legend).toHaveTextContent("Collapse HUD");
+    expect(legend).toHaveTextContent("⌥C");
+
+    // Left rail tiles and PromptBar buttons show crisp inline <Keycap> hints without cluttering narrow top-bar icons
+    expect(screen.getByTestId("rail-voice-type-btn")).toHaveTextContent("⌥⇧M");
+    expect(
+      screen.getByRole("button", { name: "Save Dashcam clip or session" })
+    ).toHaveTextContent("⌥B");
+    expect(
+      screen.getByRole("button", { name: "Speak to HUD" })
+    ).toHaveTextContent("⌥Space");
+    expect(
+      screen.getByRole("button", { name: "Copy agent brief" })
+    ).toHaveTextContent("⌥L");
+    expect(
+      screen.getByRole("button", { name: "Send prompt with screen" })
+    ).toHaveTextContent("⌥A");
+
+    // HUD-local Option shortcuts trigger their corresponding actions using e.code
+    fireEvent.keyDown(window, { altKey: true, code: "KeyP", key: "π" });
+    await waitFor(() => {
+      expect(mockApi.setDashcamPaused).toHaveBeenCalledWith(true);
+    });
+
+    fireEvent.keyDown(window, { altKey: true, code: "KeyB", key: "∫" });
+    expect(await screen.findByTestId("dashcam-save-popover")).toBeInTheDocument();
   });
 
   it("renders the hybrid Voice Flag capture pill (speak or type override) and shows transcribed note in saved toast", async () => {
@@ -2035,6 +2138,288 @@ describe("Record Mode End-to-End UI Workflows", () => {
     await user.click(screen.getByRole("button", { name: "Expand HUD" }));
     await waitFor(() => {
       expect(mockApi.setCompactMode).toHaveBeenCalledWith(false);
+    });
+  });
+
+  it("keeps the PromptBar mic button available on the YouTube Transcript page to ask questions by voice", async () => {
+    const user = userEvent.setup({ delay: null });
+    const youtubeWindow = {
+      appName: "Google Chrome",
+      windowTitle: "Rust Async Explained - YouTube",
+      url: "https://www.youtube.com/watch?v=abc123",
+      contextLabel: "YouTube · Rust Async Explained",
+      contextKey: "chrome::youtube",
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    };
+
+    mockApi.getBootstrapState.mockResolvedValue(
+      createBootstrap({
+        focusedWindow: youtubeWindow,
+        callActive: true,
+        callMicActive: false,
+        toolRoute: {
+          scenario: "general",
+          dictateReady: false,
+          transcriptRecommended: true,
+          meetingMicRecommended: false,
+          briefReady: false,
+          voiceHotkeyAction: "dictateHud",
+          reason: "YouTube transcript Q&A",
+        },
+        recentTranscripts: [
+          seg("yt-1", -2000, "Tokio schedules async tasks across worker threads."),
+        ],
+      })
+    );
+
+    render(<App />);
+
+    const speakBtn = await screen.findByRole("button", {
+      name: "Speak to HUD",
+    });
+    expect(speakBtn).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Summary" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "What to Ask" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Quick Answer" })).toBeNull();
+
+    await user.click(speakBtn);
+
+    await waitFor(() => {
+      expect(mockApi.startVoiceRecording).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("lets you highlight/click a misheard YouTube word to 1-click Flag Mishear or Fix inline and save training clip", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.flagRecordWordCorrection.mockResolvedValue({
+      clipId: "clip-yt-1",
+      audioSeconds: 5.4,
+      corrected: true,
+      learnedTerms: ["Tauri"],
+      correctedSegmentText: "Today we build a Tauri app in Rust.",
+      speakerId: "system_audio",
+      datasetStats: {
+        clipCount: 9,
+        goldCount: 3,
+        totalDurationSecs: 220,
+        totalBytes: 250000,
+        datasetDir: "/tmp/dataset",
+        learnedVocabCount: 1,
+        correctionExampleCount: 1,
+      },
+    });
+
+    mockApi.getBootstrapState.mockResolvedValue(
+      createBootstrap({
+        callActive: true,
+        callMicActive: false,
+        focusedWindow: {
+          appName: "Google Chrome",
+          windowTitle: "Build Desktop Apps - YouTube",
+          url: "https://www.youtube.com/watch?v=xyz",
+          contextLabel: "YouTube · Build Desktop Apps",
+          contextKey: "chrome::youtube",
+          x: 0,
+          y: 0,
+          width: 1440,
+          height: 900,
+        },
+        recentTranscripts: [
+          seg("yt-seg-1", -1500, "Today we build a Tory app in Rust."),
+        ],
+      })
+    );
+
+    render(<App />);
+
+    // Click the YouTube transcript line to expand word tokens, then click "Tory" to dial it in
+    const line = await screen.findByText(/Today we build a Tory app in Rust\./);
+    await user.click(line);
+    const toryWord = await screen.findByText("Tory");
+    // Word spans must not add horizontal padding on expand (keeps text layout rock-steady)
+    expect(toryWord.className).not.toMatch(/\bpx-/);
+    await user.click(toryWord);
+
+    // Dial-in bar exposes both 1-click Flag Mishear and Fix buttons
+    const dialBar = await screen.findByTestId("dial-in-phrase-bar");
+    expect(dialBar).toHaveTextContent("Flag Mishear");
+    await user.click(screen.getByRole("button", { name: /^Fix$/i }));
+
+    // Inline word fix composer opens pre-filled with "Tory"
+    const composer = await screen.findByTestId("record-word-fix-composer");
+    expect(composer).toHaveTextContent("Heard: “Tory”");
+    const input = screen.getByLabelText("Corrected word or phrase");
+    expect(input).toHaveValue("Tory");
+
+    await user.clear(input);
+    await user.type(input, "Tauri{Enter}");
+
+    await waitFor(() => {
+      expect(mockApi.flagRecordWordCorrection).toHaveBeenCalledWith({
+        segmentIds: ["yt-seg-1"],
+        speaker: "system",
+        excerpt: "Tory",
+        fullSegmentText: "Today we build a Tory app in Rust.",
+        correctedExcerpt: "Tauri",
+        sourceContext: "Google Chrome — Build Desktop Apps - YouTube",
+      });
+    });
+
+    // Transcript line updates immediately on screen to the corrected word
+    expect(
+      await screen.findByText(/Today we build a/)
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Tauri")).toBeInTheDocument();
+  });
+
+  it("latches interim caption placement per utterance so growing words never jump between inline and standalone cards", async () => {
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: true,
+        recentTranscripts: [
+          // Finalized 4.5s ago -> first short interim starts as a fresh standalone card
+          seg("pause-seg-1", -4500, "First section finished cleanly."),
+        ],
+      })
+    );
+
+    render(<App />);
+    await screen.findByText(/First section finished cleanly\./);
+
+    // 1. Short interim starts after a >3s pause -> mounts as standalone "interim-system" card
+    emitHudEvent({
+      type: "callTranscriptInterim",
+      data: { speaker: "system", text: "Next topic", latencyMs: 42 },
+    });
+    const firstDraft = await screen.findByText("Next topic");
+    const firstRow = firstDraft.closest("[data-segment-id]") as HTMLElement;
+    expect(firstRow.getAttribute("data-segment-id")).toBe("interim-system");
+    // Standalone interim typography matches finalized cards 1:1 (no height jump on confirm)
+    expect(firstDraft.className).toContain("text-[12.5px]");
+
+    // 2. As the same utterance grows to 10 words (which would lower estimated silence below 3s),
+    //    it MUST stay latched in the standalone card instead of teleporting back inline!
+    emitHudEvent({
+      type: "callTranscriptInterim",
+      data: {
+        speaker: "system",
+        text: "Next topic we want to explore is how SPMD types work across ranks",
+        latencyMs: 44,
+      },
+    });
+    const grownDraft = await screen.findByText(
+      /Next topic we want to explore is how SPMD types work across ranks/
+    );
+    const grownRow = grownDraft.closest("[data-segment-id]") as HTMLElement;
+    expect(grownRow.getAttribute("data-segment-id")).toBe("interim-system");
+
+    // 3. A sudden mid-utterance collapse glitch (12 words -> 2 words) is suppressed so the
+    //    live transcript never shrinks and bounces paragraphs downward.
+    emitHudEvent({
+      type: "callTranscriptInterim",
+      data: { speaker: "system", text: "across ranks", latencyMs: 45 },
+    });
+    expect(
+      screen.getByText(
+        /Next topic we want to explore is how SPMD types work across ranks/
+      )
+    ).toBeInTheDocument();
+  });
+
+  it("does not wipe live interim captions or latency badge on Dashcam audio-level callStateChanged ticks", async () => {
+    // Reproduces the exact Dashcam always-on TranscriptDrawer state:
+    // callActive is false, transcriptDrawer is open via toolRoute/override,
+    // and the 100ms audio-level poller emits callStateChanged(active: false, level).
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: false,
+        recentTranscripts: [
+          seg("dashcam-seg-1", -1500, "So Flash Attention is important."),
+        ],
+        toolRoute: {
+          scenario: "interview",
+          dictateReady: true,
+          transcriptRecommended: true,
+          meetingMicRecommended: false,
+          briefReady: true,
+          voiceHotkeyAction: "dictateApp",
+          reason: "Active video audio detected",
+        },
+      })
+    );
+
+    render(<App />);
+    await screen.findByText(/So Flash Attention is important\./);
+
+    // 1. Live interim caption + latency badge arrive from Dashcam system audio
+    emitHudEvent({
+      type: "callTranscriptInterim",
+      data: {
+        speaker: "system",
+        text: "And you can optimize it in the same way you optimize forward code.",
+        latencyMs: 282,
+      },
+    });
+    expect(
+      await screen.findByText(
+        /And you can optimize it in the same way you optimize forward code\./
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByText("282ms")).toBeInTheDocument();
+
+    // 2. Repeated 100ms audio-level ticks with active: false MUST NOT clear interim or latency!
+    emitHudEvent({
+      type: "callStateChanged",
+      data: {
+        active: false,
+        micActive: false,
+        autoAnswer: false,
+        level: 0.24,
+        message: null,
+      },
+    });
+    emitHudEvent({
+      type: "callStateChanged",
+      data: {
+        active: false,
+        micActive: false,
+        autoAnswer: false,
+        level: 0.11,
+        message: null,
+      },
+    });
+    expect(
+      screen.getByText(
+        /And you can optimize it in the same way you optimize forward code\./
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByText("282ms")).toBeInTheDocument();
+
+    // 3. Stopping Dashcam system audio while callActive is false DOES clear stale interim & latency.
+    emitHudEvent({
+      type: "dashcamStatusChanged",
+      data: {
+        enabled: true,
+        paused: true,
+        autoSystemAudio: true,
+        systemAudioActive: false,
+        snapshotCount: 0,
+        transcriptCount: 1,
+        diskBytes: 0,
+        retentionHours: 24,
+        maxDiskMb: 500,
+      },
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByText(
+          /And you can optimize it in the same way you optimize forward code\./
+        )
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText("282ms")).not.toBeInTheDocument();
     });
   });
 });

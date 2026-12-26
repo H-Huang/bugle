@@ -60,6 +60,10 @@ pub struct AnchorPillRuntime {
     pub anchor_selection: Option<SelectedTextInfo>,
     pub anchor_context_text: String,
     pub last_pill_rect: Option<(f64, f64, f64, f64)>,
+    /// User-dragged top-left origin `(x, y)` in logical screen coordinates for the active pill.
+    pub user_moved_origin: Option<(f64, f64)>,
+    /// Timestamp of the last programmatic window move so `WindowEvent::Moved` ignores our own moves.
+    pub last_programmatic_move_at: Option<Instant>,
     pub dismissed_contexts: HashMap<String, Instant>,
     pub dismissed_selection: Option<(String, Instant)>,
     pub ambient_cache: HashMap<String, CachedAmbientSuggestion>,
@@ -454,6 +458,35 @@ pub fn format_context_badge(win: &ActiveWindowInfo) -> String {
     truncate_clean(app, 44)
 }
 
+/// Builds ambient suggestions using the matched App Adapter's `actions` when present,
+/// falling back cleanly to `build_heuristic_ambient_suggestion`.
+pub fn build_adapter_ambient_suggestion(
+    registry: &hud_sdk::AdapterRegistry,
+    win: &ActiveWindowInfo,
+) -> CachedAmbientSuggestion {
+    let resolved = registry.resolve(win);
+    if !resolved.actions.is_empty() {
+        let mut iter = resolved.actions.iter().map(|a| {
+            if !a.prompt.trim().is_empty() {
+                a.prompt.trim().to_string()
+            } else {
+                a.label.trim().to_string()
+            }
+        });
+        if let Some(primary) = iter.next() {
+            let secondaries: Vec<String> = iter.take(2).collect();
+            return CachedAmbientSuggestion {
+                context_badge: format_context_badge(win),
+                primary_question: primary,
+                secondary_questions: secondaries,
+                answer_markdown: String::new(),
+                created_at: Instant::now(),
+            };
+        }
+    }
+    build_heuristic_ambient_suggestion(win)
+}
+
 /// Builds a concise heuristic ambient prompt when pre-answering is disabled or no cloud API key
 /// is configured yet, so the user still gets tailored one-click questions they can inspect or send to HUD.
 pub fn build_heuristic_ambient_suggestion(win: &ActiveWindowInfo) -> CachedAmbientSuggestion {
@@ -657,6 +690,7 @@ fn local_setup_markdown(cfg: &ModelConfig, status: &AnchorLocalModelStatus) -> S
 }
 
 fn position_and_show_anchor_window(
+    state: &AppState,
     app: &AppHandle,
     rect: (f64, f64, f64, f64),
     show_now: bool,
@@ -665,6 +699,7 @@ fn position_and_show_anchor_window(
     let Some(win) = app.get_webview_window(ANCHOR_PILL_WINDOW_LABEL) else {
         return;
     };
+    state.anchor_pill.lock().last_programmatic_move_at = Some(Instant::now());
     let (x, y, w, h) = rect;
 
     #[cfg(target_os = "macos")]
@@ -761,6 +796,40 @@ pub fn on_anchor_window_focus_changed(state: &AppState, focused: bool) {
     }
 }
 
+/// Pure helper that updates `last_pill_rect` and `user_moved_origin` from a window move event.
+fn apply_anchor_window_moved(
+    rt: &mut AnchorPillRuntime,
+    phys_x: i32,
+    phys_y: i32,
+    scale_factor: f64,
+) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let lx = phys_x as f64 / scale;
+    let ly = phys_y as f64 / scale;
+    if let Some((_, _, w, h)) = rt.last_pill_rect {
+        rt.last_pill_rect = Some((lx, ly, w, h));
+    }
+    let is_programmatic = rt
+        .last_programmatic_move_at
+        .map(|ts| ts.elapsed() < Duration::from_millis(250))
+        .unwrap_or(false);
+    if !is_programmatic && rt.current.is_some() {
+        rt.user_moved_origin = Some((lx, ly));
+    }
+}
+
+/// Tracks OS move events of the secondary `anchor-pill` window so dragging the pill
+/// keeps `last_pill_rect` accurate (preventing false outside-click dismissals) and
+/// preserves the user's dragged position across expand/collapse/follow-up asks.
+pub fn on_anchor_window_moved(state: &AppState, phys_x: i32, phys_y: i32, scale_factor: f64) {
+    let mut rt = state.anchor_pill.lock();
+    apply_anchor_window_moved(&mut rt, phys_x, phys_y, scale_factor);
+}
+
 fn hidden_payload() -> AnchorPillPayload {
     AnchorPillPayload {
         id: String::new(),
@@ -836,6 +905,7 @@ pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool)
         rt.current = None;
         rt.anchor_selection = None;
         rt.last_pill_rect = None;
+        rt.user_moved_origin = None;
         rt.window_focused = false;
         rt.input_focused = false;
         rt.anchor_window.as_ref().and_then(|w| w.pid)
@@ -1101,7 +1171,11 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
     hide_anchor_window(&app);
     emit_anchor_state(&app, &hidden_payload());
 
+    let resolved_adapter = state.adapter_registry.resolve(window);
+    let adapter_blocks_ambient =
+        resolved_adapter.adapter_id != "generic" && !resolved_adapter.hud.ambient_suggestions;
     if !anchor_cfg.ambient_pill
+        || adapter_blocks_ambient
         || !should_offer_ambient_suggestion(window, &voice_routing, call_active)
     {
         return;
@@ -1218,14 +1292,23 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
                     }
                     Err(err) => {
                         tracing::debug!(%err, "anchor pill local ambient pre-answer skipped");
-                        (build_heuristic_ambient_suggestion(&win_bg), false)
+                        (
+                            build_adapter_ambient_suggestion(&state_bg.adapter_registry, &win_bg),
+                            false,
+                        )
                     }
                 }
             } else {
-                (build_heuristic_ambient_suggestion(&win_bg), false)
+                (
+                    build_adapter_ambient_suggestion(&state_bg.adapter_registry, &win_bg),
+                    false,
+                )
             }
         } else {
-            (build_heuristic_ambient_suggestion(&win_bg), false)
+            (
+                build_adapter_ambient_suggestion(&state_bg.adapter_registry, &win_bg),
+                false,
+            )
         };
 
         // Re-check generation right before showing so we never flash onto a stale window.
@@ -1306,6 +1389,7 @@ async fn present_highlight_pill(
         rt.anchor_selection = Some(sel.clone());
         rt.anchor_context_text = context_text;
         rt.last_pill_rect = Some(rect);
+        rt.user_moved_origin = None;
         let p = AnchorPillPayload {
             id: format!("anchor-{}", Uuid::new_v4()),
             mode: AnchorPillMode::Highlight,
@@ -1332,7 +1416,7 @@ async fn present_highlight_pill(
     };
 
     emit_anchor_state(app_bg, &payload);
-    position_and_show_anchor_window(app_bg, rect, true, false);
+    position_and_show_anchor_window(state_bg, app_bg, rect, true, false);
 }
 
 /// Called by `spawn_focused_window_poller` when a global left-mouse-up happens outside Computer HUD.
@@ -1596,9 +1680,14 @@ pub fn set_expanded(
             rt.window_focused = true;
         }
         let highlight_rect = if payload.mode == AnchorPillMode::Highlight {
-            rt.anchor_selection
-                .as_ref()
-                .map(|sel| compute_highlight_rect(sel, expanded))
+            rt.anchor_selection.as_ref().map(|sel| {
+                let (def_x, def_y, w, h) = compute_highlight_rect(sel, expanded);
+                if let Some((ux, uy)) = rt.user_moved_origin {
+                    (ux, uy, w, h)
+                } else {
+                    (def_x, def_y, w, h)
+                }
+            })
         } else {
             None
         };
@@ -1614,7 +1703,7 @@ pub fn set_expanded(
 
     emit_anchor_state(app, &payload);
     if let Some(r) = rect {
-        position_and_show_anchor_window(app, r, true, focus_input);
+        position_and_show_anchor_window(state, app, r, true, focus_input);
     }
     Some(payload)
 }
@@ -1672,9 +1761,14 @@ pub fn ask_question(
         cur.answer_markdown.clear();
         let p = cur.clone();
         let r = if p.mode == AnchorPillMode::Highlight {
-            rt.anchor_selection
-                .as_ref()
-                .map(|sel| compute_highlight_rect(sel, true))
+            rt.anchor_selection.as_ref().map(|sel| {
+                let (def_x, def_y, w, h) = compute_highlight_rect(sel, true);
+                if let Some((ux, uy)) = rt.user_moved_origin {
+                    (ux, uy, w, h)
+                } else {
+                    (def_x, def_y, w, h)
+                }
+            })
         } else {
             None
         };
@@ -1699,7 +1793,7 @@ pub fn ask_question(
 
     emit_anchor_state(app, &payload);
     if let Some(r) = rect {
-        position_and_show_anchor_window(app, r, true, false);
+        position_and_show_anchor_window(state, app, r, true, false);
     }
 
     let state_bg = state.clone();
@@ -1735,7 +1829,13 @@ pub fn ask_question(
         // Refresh visible webpage OCR on demand for browsers so scrolled viewports or
         // late-loading pages are summarized accurately rather than from stale dwell context.
         let effective_context = if let Some(ref win) = anchor_win {
-            if is_browser_app_name(&win.app_name) {
+            let prefer_ocr = state_bg
+                .adapter_registry
+                .resolve(win)
+                .context
+                .prefer_ocr_over_ax
+                || is_browser_app_name(&win.app_name);
+            if prefer_ocr {
                 let st_ctx = state_bg.clone();
                 let win_ctx = win.clone();
                 let fresh = tokio::task::spawn_blocking(move || {
@@ -2531,5 +2631,41 @@ mod tests {
             &custom_routing,
             false
         ));
+    }
+
+    #[test]
+    fn anchor_window_move_updates_hit_rect_and_records_user_drag() {
+        let mut rt = AnchorPillRuntime::default();
+        rt.current = Some(AnchorPillPayload {
+            id: "pill-1".to_string(),
+            mode: AnchorPillMode::Highlight,
+            context_key: "chrome:docs".to_string(),
+            app_name: "Google Chrome".to_string(),
+            context_badge: "Google Chrome".to_string(),
+            window_title: "Docs".to_string(),
+            selected_text: Some("CRDT".to_string()),
+            primary_question: "Explain CRDT".to_string(),
+            secondary_questions: vec![],
+            active_question: String::new(),
+            answer_markdown: String::new(),
+            cached: false,
+            streaming: false,
+            expanded: false,
+            api_key_configured: true,
+            error: None,
+        });
+        rt.last_pill_rect = Some((100.0, 200.0, 340.0, 46.0));
+
+        // Programmatic move updates last_pill_rect but must NOT mark user_moved_origin.
+        rt.last_programmatic_move_at = Some(Instant::now());
+        apply_anchor_window_moved(&mut rt, 400, 500, 2.0);
+        assert_eq!(rt.last_pill_rect, Some((200.0, 250.0, 340.0, 46.0)));
+        assert_eq!(rt.user_moved_origin, None);
+
+        // User drag (outside programmatic window) updates both last_pill_rect and user_moved_origin.
+        rt.last_programmatic_move_at = Some(Instant::now() - Duration::from_secs(1));
+        apply_anchor_window_moved(&mut rt, 1200, 840, 2.0);
+        assert_eq!(rt.last_pill_rect, Some((600.0, 420.0, 340.0, 46.0)));
+        assert_eq!(rt.user_moved_origin, Some((600.0, 420.0)));
     }
 }

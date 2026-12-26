@@ -968,17 +968,47 @@ fn normalize_whisper_language(raw: &str, is_multilingual: bool) -> Option<String
 
 fn is_gibberish_syllable_token(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    if bytes.len() >= 18 {
-        for pat_len in 2..=4 {
-            if bytes.len() >= pat_len * 5 {
-                let pat = &bytes[..pat_len];
-                let repeats = bytes
-                    .chunks(pat_len)
-                    .take_while(|chunk| *chunk == pat)
-                    .count();
-                if repeats >= 5 {
+    // 1. Runaway single-letter hallucination loop (e.g. "Brrrrrrrrrrrr...", "Shhhhhhh...",
+    //    "Mmmmmm..."). Only alphabetic characters so numeric literals like "1000000" or
+    //    punctuation/ASCII dividers ("------", "______") are never dropped.
+    let mut prev_alpha: Option<char> = None;
+    let mut alpha_run = 0usize;
+    for ch in lower.chars() {
+        if ch.is_alphabetic() {
+            if prev_alpha == Some(ch) {
+                alpha_run += 1;
+                if alpha_run >= 6 {
                     return true;
+                }
+            } else {
+                prev_alpha = Some(ch);
+                alpha_run = 1;
+            }
+        } else {
+            prev_alpha = None;
+            alpha_run = 0;
+        }
+    }
+
+    // 2. Long single-token repeating 2..=4-byte syllable loop (e.g. "Tustustustustu...",
+    //    "Bahahahahahaha..."), allowing a short non-repeating onset prefix (0..=4 bytes).
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 14 {
+        for offset in 0..=4.min(bytes.len()) {
+            let tail = &bytes[offset..];
+            for pat_len in 2..=4 {
+                if tail.len() >= pat_len * 5 {
+                    let pat = &tail[..pat_len];
+                    if !pat.iter().any(|b| b.is_ascii_alphabetic()) {
+                        continue;
+                    }
+                    let repeats = tail
+                        .chunks(pat_len)
+                        .take_while(|chunk| *chunk == pat)
+                        .count();
+                    if repeats >= 5 {
+                        return true;
+                    }
                 }
             }
         }
@@ -991,6 +1021,42 @@ fn normalize_rep_word(word: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Pure non-speech vocalization / sound-effect tokens frequently hallucinated by quantized
+/// Whisper models over speaker bleed, sighs, coughs, or room noise.
+fn is_non_speech_vocalization_token(norm: &str) -> bool {
+    matches!(
+        norm,
+        "bleh"
+            | "ugh"
+            | "uh"
+            | "uhh"
+            | "um"
+            | "umm"
+            | "hm"
+            | "hmm"
+            | "huh"
+            | "mm"
+            | "mmm"
+            | "mm-hmm"
+            | "mhm"
+            | "ah"
+            | "ahh"
+            | "eh"
+            | "oh"
+            | "ohh"
+            | "shh"
+            | "shhh"
+            | "pff"
+            | "tsk"
+            | "grr"
+            | "brr"
+            | "brrr"
+            | "beep"
+            | "boop"
+            | "bark"
+    )
+}
+
 fn is_repetition_hallucination(text: &str) -> bool {
     // 1. Single ultra-long garbled token with repeating 2..=4-char syllable (e.g. "Tustustustustustu...")
     for word in text.split_whitespace() {
@@ -998,14 +1064,29 @@ fn is_repetition_hallucination(text: &str) -> bool {
             return true;
         }
     }
-    // 2. Same word repeated 8+ times in a row (e.g. runaway Whisper hallucination burst).
-    //    Keep threshold >= 8 so intentional human repetitions during testing ("test" x6-7)
-    //    are never truncated or discarded as blank audio.
     let words: Vec<String> = text
         .split_whitespace()
         .map(normalize_rep_word)
         .filter(|w| !w.is_empty())
         .collect();
+    // 2. Repeated non-speech vocalization / sound-effect burst (e.g. "BLEH BLEH BLEH",
+    //    "MMM MMM MMM", "BEEP BEEP BEEP") — 3+ consecutive identical non-speech tokens.
+    if words.len() >= 3 {
+        let mut run = 1usize;
+        for pair in words.windows(2) {
+            if pair[0] == pair[1] && is_non_speech_vocalization_token(&pair[0]) {
+                run += 1;
+                if run >= 3 {
+                    return true;
+                }
+            } else {
+                run = 1;
+            }
+        }
+    }
+    // 3. Same word repeated 8+ times in a row (e.g. runaway Whisper hallucination burst).
+    //    Keep threshold >= 8 so intentional human repetitions during testing ("test" x6-7)
+    //    are never truncated or discarded as blank audio.
     if words.len() >= 8 {
         let mut run = 1usize;
         for pair in words.windows(2) {
@@ -1089,7 +1170,10 @@ fn dedup_whisper_repetitions(text: &str) -> String {
             run_end += 1;
         }
         let run_len = run_end - i;
-        if run_len >= 8 {
+        if run_len >= 3 && is_non_speech_vocalization_token(&norm) {
+            // Strip repeated non-speech vocalization bursts completely (e.g. "BLEH BLEH BLEH"),
+            // preserving any valid spoken prefix in the same segment.
+        } else if run_len >= 8 {
             // Keep only the first occurrence (preserves e.g. "HUD?" in an 8+ word runaway burst).
             tokens.push(raw_tokens[i]);
         } else {
@@ -1175,20 +1259,17 @@ fn is_short_noise_filler_hallucination(segment: &str) -> bool {
         .trim()
         .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\'' | ' ' | '…'))
         .to_ascii_lowercase();
-    matches!(
-        norm.as_str(),
-        "i'm sorry"
-            | "oh"
-            | "uh"
-            | "um"
-            | "hm"
-            | "hmm"
-            | "huh"
-            | "mm"
-            | "mm-hmm"
-            | "mhm"
-            | "ah"
-    )
+    if norm == "i'm sorry" {
+        return true;
+    }
+    let tokens: Vec<String> = norm
+        .split_whitespace()
+        .map(normalize_rep_word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    !tokens.is_empty()
+        && tokens.len() <= 3
+        && tokens.iter().all(|t| is_non_speech_vocalization_token(t))
 }
 
 /// Counts `(total_active_frames, max_consecutive_active_frames)` across 20ms (320-sample) frames
@@ -1391,6 +1472,72 @@ fn should_drop_low_confidence_hallucination(
     }
     if seg_token_count >= 1 && no_speech_prob >= 0.45 && seg_avg_prob < 0.48 {
         return true;
+    }
+    false
+}
+
+/// Computes an LZ77 byte-level compression ratio (`raw_bytes / compressed_bytes`) in <10 µs
+/// with zero external dependencies, mirroring OpenAI Whisper's `compression_ratio_threshold = 2.4`.
+/// Normal English prose scores ~1.0–1.6; runaway character/syllable/phrase loops score >= 2.4.
+fn text_compression_ratio(text: &str) -> f32 {
+    let bytes = text.trim().as_bytes();
+    if bytes.is_empty() {
+        return 1.0;
+    }
+    let mut compressed_len = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let win_start = i.saturating_sub(255);
+        let mut best_len = 0usize;
+        for cand in win_start..i {
+            let mut len = 0usize;
+            while i + len < bytes.len() && len < 64 && bytes[cand + len] == bytes[i + len] {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+            }
+        }
+        if best_len >= 3 {
+            // 2-byte (distance, length) backreference token.
+            compressed_len += 2;
+            i += best_len;
+        } else {
+            compressed_len += 1;
+            i += 1;
+        }
+    }
+    bytes.len() as f32 / compressed_len.max(1) as f32
+}
+
+/// Information-theoretic Whisper hallucination / decode-loop guard:
+/// Because deterministic streaming uses `temperature_inc = 0.0`, whisper.cpp skips its built-in
+/// `entropy_thold` (`compression_ratio > 2.4`) fallback. Checking byte compression ratio and
+/// physically impossible token-per-second bursts catches arbitrary repetition/gibberish loops
+/// mathematically without needing per-word blacklists.
+fn should_drop_decode_loop_segment(
+    text: &str,
+    seg_token_count: usize,
+    seg_dur_ms: u32,
+    no_speech_prob: f32,
+    seg_avg_prob: Option<f32>,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() >= 24 {
+        let ratio = text_compression_ratio(trimmed);
+        if ratio >= 2.4 {
+            return true;
+        }
+        if ratio >= 2.1 && (no_speech_prob >= 0.35 || seg_avg_prob.unwrap_or(1.0) < 0.55) {
+            return true;
+        }
+    }
+    if seg_token_count >= 20 && seg_dur_ms >= 500 {
+        let dur_secs = seg_dur_ms as f32 / 1000.0;
+        let tokens_per_sec = seg_token_count as f32 / dur_secs;
+        if tokens_per_sec >= 28.0 && seg_avg_prob.unwrap_or(0.0) < 0.72 {
+            return true;
+        }
     }
     false
 }
@@ -1787,6 +1934,25 @@ fn run_whisper_pass_locked(
                 );
                 continue;
             }
+        }
+        let seg_dur_ms = seg_end_ms.saturating_sub(seg_start_ms).max(1);
+        if should_drop_decode_loop_segment(
+            &cleaned_owned,
+            seg_prob_count,
+            seg_dur_ms,
+            no_speech_prob,
+            seg_avg_prob,
+        ) {
+            tracing::debug!(
+                compression_ratio = format_args!("{:.2}", text_compression_ratio(&cleaned_owned)),
+                seg_token_count = seg_prob_count,
+                seg_dur_ms,
+                seg_avg_prob = ?seg_avg_prob,
+                no_speech_prob,
+                text = %cleaned_owned,
+                "dropped high-compression / decode-loop Whisper hallucination segment"
+            );
+            continue;
         }
         if is_prompt_echo_hallucination(&cleaned_owned, &prompt_terms, no_speech_prob, seg_avg_prob)
         {
@@ -2251,12 +2417,83 @@ mod tests {
     fn detects_repetition_hallucinations() {
         assert!(is_hallucinated_blank("Tustustustustustustustustustustu"));
         assert!(is_hallucinated_blank(
+            "Brrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+        ));
+        assert!(is_hallucinated_blank("Shhhhhhhhhhhhhhhh"));
+        assert!(is_hallucinated_blank("Bahahahahahahaha"));
+        assert!(is_hallucinated_blank(
             "toss, toss, toss, toss, toss, toss, toss, toss"
         ));
         assert!(is_hallucinated_blank(
             "ahead and make a little bit of a little bit of a little bit of a little bit of"
         ));
+        assert!(is_hallucinated_blank("BLEH BLEH BLEH"));
+        assert_eq!(dedup_whisper_repetitions("BLEH BLEH BLEH"), "");
+        assert_eq!(dedup_whisper_repetitions("Check this BLEH BLEH BLEH"), "Check this");
+        assert!(is_hallucinated_blank("mmm mmm mmm"));
+        assert!(is_short_noise_filler_hallucination("Oh Ugh."));
+        assert!(is_short_noise_filler_hallucination("Ugh."));
+        assert!(is_short_noise_filler_hallucination("Mmm."));
         assert!(!is_hallucinated_blank("test test one two three"));
+        assert!(!is_hallucinated_blank("NO NO NO"));
+        assert!(!is_hallucinated_blank("GO GO GO"));
+        assert!(!is_hallucinated_blank("1000000"));
+        assert!(!is_hallucinated_blank("bookkeeper"));
+        assert!(!is_hallucinated_blank("Brrr"));
+    }
+
+    #[test]
+    fn compression_ratio_and_token_rate_guard_catches_arbitrary_decode_loops() {
+        // Normal English prose stays well below 2.4 compression ratio.
+        let normal = "Can you check why the staging deploy timed out after we added voice lock?";
+        assert!(text_compression_ratio(normal) < 1.8);
+        assert!(!should_drop_decode_loop_segment(
+            normal,
+            16,
+            3_200,
+            0.05,
+            Some(0.88)
+        ));
+
+        // Arbitrary novel gibberish loops (never listed in any wordlist!) are rejected by entropy.
+        assert!(should_drop_decode_loop_segment(
+            "zork zork zork zork zork zork zork zork zork",
+            18,
+            2_000,
+            0.10,
+            Some(0.80)
+        ));
+        assert!(should_drop_decode_loop_segment(
+            "Brrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+            25,
+            1_500,
+            0.10,
+            Some(0.80)
+        ));
+        assert!(should_drop_decode_loop_segment(
+            "glip glop glip glop glip glop glip glop glip glop",
+            20,
+            2_000,
+            0.10,
+            Some(0.80)
+        ));
+
+        // Physically impossible token-rate burst with shaky confidence is rejected.
+        assert!(should_drop_decode_loop_segment(
+            "one two three four five six",
+            36,
+            1_000,
+            0.10,
+            Some(0.58)
+        ));
+        // Short natural test phrase (< 24 bytes) is never dropped by compression ratio.
+        assert!(!should_drop_decode_loop_segment(
+            "Test. Test. Test.",
+            6,
+            1_500,
+            0.05,
+            Some(0.90)
+        ));
     }
 
     #[test]

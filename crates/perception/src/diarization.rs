@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use dictation_core::diarization::{
-    AcousticVoiceprintEmbedder, SavedVoiceprint, SpeakerEmbedder, ACOUSTIC_EMBEDDING_DIM,
+    cosine_similarity, merge_voiceprint_centroid, AcousticVoiceprintEmbedder, SavedVoiceprint,
+    SpeakerEmbedder, ACOUSTIC_EMBEDDING_DIM, OWNER_VOICEPRINT_ID, OWNER_VOICEPRINT_NAME,
 };
 #[cfg(target_os = "macos")]
 use dictation_core::diarization::{l2_normalize, KALDI_FBANK_BINS};
@@ -757,6 +758,93 @@ impl VoiceprintStore {
             .collect()
     }
 
+    /// Loads only remote-speaker voiceprints (excluding the reserved owner voiceprint).
+    pub fn load_remote_only(&self) -> Vec<SavedVoiceprint> {
+        self.load_all()
+            .into_iter()
+            .filter(|v| v.id != OWNER_VOICEPRINT_ID)
+            .collect()
+    }
+
+    /// Loads the enrolled device-owner voiceprint for `backend_id`, if present and valid.
+    pub fn load_owner(&self, backend_id: &str) -> Option<SavedVoiceprint> {
+        self.load_all().into_iter().find(|v| {
+            v.id == OWNER_VOICEPRINT_ID
+                && v.backend_id == backend_id
+                && !v.embedding.is_empty()
+                && v.embedding.iter().all(|x| x.is_finite())
+        })
+    }
+
+    /// Loads any enrolled device-owner voiceprint across backends (used to surface re-enrollment
+    /// guidance if the speaker model upgraded from acoustic fallback to CoreML ANE).
+    pub fn load_any_owner(&self) -> Option<SavedVoiceprint> {
+        self.load_all().into_iter().find(|v| {
+            v.id == OWNER_VOICEPRINT_ID
+                && !v.embedding.is_empty()
+                && v.embedding.iter().all(|x| x.is_finite())
+        })
+    }
+
+    /// Merges a newly captured enrollment embedding into the device-owner voiceprint for
+    /// `backend_id` and persists atomically (`0600` perms). Returns `(updated_vp, sim_to_existing)`.
+    pub fn upsert_owner_sample(
+        &self,
+        backend_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<(SavedVoiceprint, Option<f32>)> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.read_file_unlocked();
+        file.version = 1;
+
+        let existing = file
+            .voiceprints
+            .iter()
+            .find(|v| v.id == OWNER_VOICEPRINT_ID && v.backend_id == backend_id)
+            .cloned();
+
+        let sim_to_existing = existing
+            .as_ref()
+            .filter(|e| e.embedding.len() == embedding.len())
+            .map(|e| cosine_similarity(&e.embedding, embedding));
+
+        let (merged_emb, sample_count) = merge_voiceprint_centroid(
+            existing
+                .as_ref()
+                .map(|e| (e.embedding.as_slice(), e.sample_count)),
+            embedding,
+        )
+        .ok_or_else(|| anyhow::anyhow!("invalid or near-zero owner speaker embedding"))?;
+
+        file.voiceprints
+            .retain(|v| !(v.id == OWNER_VOICEPRINT_ID && v.backend_id == backend_id));
+        let entry = PersistedVoiceprint {
+            id: OWNER_VOICEPRINT_ID.to_string(),
+            name: OWNER_VOICEPRINT_NAME.to_string(),
+            backend_id: backend_id.to_string(),
+            embedding: merged_emb.clone(),
+            sample_count,
+        };
+        file.voiceprints.push(entry);
+        self.write_file_unlocked(&file)?;
+
+        Ok((
+            SavedVoiceprint {
+                id: OWNER_VOICEPRINT_ID.to_string(),
+                name: OWNER_VOICEPRINT_NAME.to_string(),
+                backend_id: backend_id.to_string(),
+                embedding: merged_emb,
+                sample_count,
+            },
+            sim_to_existing,
+        ))
+    }
+
+    /// Deletes all enrolled device-owner voiceprints across backends while keeping remote speakers intact.
+    pub fn clear_owner(&self) -> anyhow::Result<bool> {
+        self.delete(OWNER_VOICEPRINT_ID)
+    }
+
     /// Saves or updates a named voiceprint (scoped to `backend_id`, matching by `id` or
     /// case-insensitive `name`, and rejecting non-finite embeddings).
     pub fn upsert(&self, vp: SavedVoiceprint) -> anyhow::Result<()> {
@@ -779,19 +867,31 @@ impl VoiceprintStore {
             sample_count: vp.sample_count.max(1),
         };
         let entry_name_lower = entry.name.to_lowercase();
+        let entry_is_owner = entry.id == OWNER_VOICEPRINT_ID;
 
-        // Scope matching strictly to the same backend and remove any duplicates matching id or name.
+        // Scope matching strictly to the same backend and remove any duplicates matching id or name
+        // (never allow a remote speaker named "Me" to overwrite the reserved owner voiceprint).
         file.voiceprints.retain(|v| {
+            if !entry_is_owner && v.id == OWNER_VOICEPRINT_ID {
+                return true;
+            }
             !(v.backend_id == entry.backend_id
                 && (v.id == entry.id || v.name.to_lowercase() == entry_name_lower))
         });
         file.voiceprints.push(entry);
 
-        // Cap stored voiceprints to keep matching O(1) fast.
+        // Cap stored remote voiceprints to keep matching O(1) fast while never evicting the owner.
         const MAX_SAVED_VOICEPRINTS: usize = 128;
-        if file.voiceprints.len() > MAX_SAVED_VOICEPRINTS {
-            let overflow = file.voiceprints.len() - MAX_SAVED_VOICEPRINTS;
-            file.voiceprints.drain(0..overflow);
+        while file.voiceprints.len() > MAX_SAVED_VOICEPRINTS {
+            if let Some(evict_idx) = file
+                .voiceprints
+                .iter()
+                .position(|v| v.id != OWNER_VOICEPRINT_ID)
+            {
+                file.voiceprints.remove(evict_idx);
+            } else {
+                break;
+            }
         }
 
         self.write_file_unlocked(&file)
@@ -938,6 +1038,54 @@ mod tests {
 
         assert!(store.delete("spk_2").unwrap());
         assert!(store.load_all().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voiceprint_store_owner_lifecycle_is_isolated_from_remote_speakers() {
+        let dir = std::env::temp_dir().join(format!(
+            "computer-hud-owner-vp-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = VoiceprintStore::new(&dir);
+
+        assert!(store.load_owner("coreml-campplus-v1").is_none());
+
+        let (vp1, sim1) = store
+            .upsert_owner_sample("coreml-campplus-v1", &[1.0, 0.0, 0.0])
+            .unwrap();
+        assert_eq!(vp1.id, OWNER_VOICEPRINT_ID);
+        assert_eq!(vp1.sample_count, 1);
+        assert!(sim1.is_none());
+
+        let (vp2, sim2) = store
+            .upsert_owner_sample("coreml-campplus-v1", &[0.8, 0.6, 0.0])
+            .unwrap();
+        assert_eq!(vp2.sample_count, 2);
+        assert!(sim2.unwrap() > 0.79);
+
+        // Remote speaker named "Me" must NOT clobber the owner voiceprint.
+        store
+            .upsert(SavedVoiceprint {
+                id: "spk-remote".into(),
+                name: "Me".into(),
+                backend_id: "coreml-campplus-v1".into(),
+                embedding: vec![0.0, 0.0, 1.0],
+                sample_count: 1,
+            })
+            .unwrap();
+
+        let owner = store.load_owner("coreml-campplus-v1").unwrap();
+        assert_eq!(owner.sample_count, 2);
+        assert_eq!(store.load_remote_only().len(), 1);
+        assert_eq!(store.load_remote_only()[0].id, "spk-remote");
+
+        // Clearing owner removes only owner and preserves remote speakers.
+        assert!(store.clear_owner().unwrap());
+        assert!(store.load_owner("coreml-campplus-v1").is_none());
+        assert_eq!(store.load_remote_only().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

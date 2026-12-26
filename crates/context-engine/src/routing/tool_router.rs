@@ -1,6 +1,9 @@
 use crate::routing::context_router::is_coding_agent_input_window;
 use serde::{Deserialize, Serialize};
-use shared_types::{ActiveWindowInfo, VoiceAppRoutingConfig, VoiceRoutingMode};
+use shared_types::{
+    ActiveWindowInfo, ComputerActivitySnapshot, VisibleWindowSummary, VoiceAppRoutingConfig,
+    VoiceRoutingMode,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +22,19 @@ pub enum VoiceHotkeyAction {
     ToggleMeetingMic,
 }
 
+/// Lightweight adapter-derived routing hints passed from `AdapterRegistry::resolve`
+/// so `context-engine` stays decoupled from `hud-sdk` while honoring every built-in and
+/// user-installed `adapter.json` policy as the single source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdapterRouteHint {
+    pub is_meeting: bool,
+    pub is_coding_agent: bool,
+    pub is_shell_command_translate: bool,
+    pub is_speech_disabled: bool,
+    pub default_dictate: Option<bool>,
+    pub brief_ready: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ContextSignals {
     pub focused_window: ActiveWindowInfo,
@@ -27,6 +43,7 @@ pub struct ContextSignals {
     pub recent_system_speech: bool,
     pub dashcam_paused: bool,
     pub voice_app_routing: VoiceAppRoutingConfig,
+    pub adapter_hint: Option<AdapterRouteHint>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,6 +138,127 @@ pub fn is_meeting_window(win: &ActiveWindowInfo) -> bool {
     false
 }
 
+/// Returns true if a visible on-screen window on any display looks like a meeting/call surface.
+pub fn is_visible_meeting_window(win: &VisibleWindowSummary) -> bool {
+    let app = win.app_name.to_ascii_lowercase();
+    let title = win.window_title.to_ascii_lowercase();
+    let bundle = win
+        .bundle_id
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if MEETING_APP_KEYWORDS.iter().any(|k| app.contains(k)) {
+        return true;
+    }
+    if bundle.contains("zoom.us")
+        || bundle.contains("microsoft.teams")
+        || bundle.contains("apple.facetime")
+        || bundle.contains("webex")
+        || bundle.contains("hnc.discord")
+    {
+        return true;
+    }
+    if title.contains("huddle")
+        || title.contains("google meet")
+        || title.contains("meet - ")
+        || title.contains("zoom meeting")
+        || title.contains("microsoft teams")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_system_audio_helper(app_name: &str, bundle_id: Option<&str>) -> bool {
+    let app = app_name.trim().to_ascii_lowercase();
+    let bid = bundle_id.unwrap_or("").trim().to_ascii_lowercase();
+    app.is_empty()
+        || app == "coreaudiod"
+        || app == "audiomxd"
+        || app == "control center"
+        || app == "siri"
+        || app == "airplayxpchelper"
+        || bid.starts_with("com.apple.audio")
+        || bid == "com.apple.controlcenter"
+        || bid == "com.apple.siri"
+        || bid == "com.apple.soundanalysis"
+}
+
+/// Determines from a computer-wide [`ComputerActivitySnapshot`] (all visible windows across
+/// multiple monitors, external mic streams, per-process audio output, and camera status) whether
+/// the user is actively in a meeting/call vs. passively watching a video/media.
+///
+/// Returns `Some(app_name)` when an active call/meeting is detected, or `None` when idle or
+/// passively watching videos (e.g. YouTube on another monitor with audio playing).
+pub fn detect_active_meeting_from_activity(snapshot: &ComputerActivitySnapshot) -> Option<String> {
+    // 1. Strongest hardware signal: another user app currently holds an active microphone input
+    //    stream (Zoom, Google Meet in Chrome/Arc/Safari, FaceTime, Slack Huddle, Teams, Discord).
+    //    Passive video playback (YouTube, Netflix, Coursera) NEVER opens microphone input.
+    if let Some(mic_app) = snapshot
+        .active_audio_apps
+        .iter()
+        .find(|a| a.is_running_input && !is_system_audio_helper(&a.app_name, a.bundle_id.as_deref()))
+    {
+        return Some(mic_app.app_name.clone());
+    }
+
+    let visible_meeting = snapshot
+        .visible_windows
+        .iter()
+        .find(|w| is_visible_meeting_window(w));
+
+    // 2. Camera active while a meeting window is visible on any display (e.g. muted on Zoom/Meet
+    //    on monitor #2 with video on).
+    if snapshot.camera_in_use {
+        if let Some(mw) = visible_meeting {
+            return Some(mw.app_name.clone());
+        }
+        // Camera on + a browser/comm app actively playing audio (e.g. Meet/Teams in background tab).
+        if let Some(audio_app) = snapshot.active_audio_apps.iter().find(|a| {
+            a.is_running_output && !is_system_audio_helper(&a.app_name, a.bundle_id.as_deref())
+        }) {
+            let lower = audio_app.app_name.to_ascii_lowercase();
+            if MEETING_APP_KEYWORDS.iter().any(|k| lower.contains(k))
+                || lower.contains("chrome")
+                || lower.contains("safari")
+                || lower.contains("arc")
+                || lower.contains("firefox")
+                || lower.contains("brave")
+                || lower.contains("edge")
+                || lower.contains("slack")
+                || lower.contains("discord")
+            {
+                return Some(audio_app.app_name.clone());
+            }
+        }
+    }
+
+    // 3. Visible meeting window on ANY display while that exact meeting app is actively playing
+    //    audio output (catches muted + camera-off Zoom/Meet/Teams/FaceTime on monitor #2, while
+    //    leaving an idle leftover Zoom window with no audio completely unblocked!).
+    if let Some(mw) = visible_meeting {
+        let mw_app_low = mw.app_name.to_ascii_lowercase();
+        let mw_playing_audio = snapshot.active_audio_apps.iter().any(|a| {
+            if !a.is_running_output || is_system_audio_helper(&a.app_name, a.bundle_id.as_deref()) {
+                return false;
+            }
+            if let (Some(wpid), apid) = (mw.pid, a.pid) {
+                if wpid == apid {
+                    return true;
+                }
+            }
+            let a_low = a.app_name.to_ascii_lowercase();
+            !a_low.is_empty() && (a_low == mw_app_low || a_low.contains(&mw_app_low) || mw_app_low.contains(&a_low))
+        });
+        if mw_playing_audio {
+            return Some(mw.app_name.clone());
+        }
+    }
+
+    None
+}
+
 pub fn is_ignored_audio_app(app_name: &str, ignored_apps: &[String]) -> bool {
     let lower = app_name.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -156,11 +294,43 @@ fn app_matches_list(app_name: &str, list: &[String]) -> bool {
 ///    - `AllApps`: `true`
 ///    - `SelectedAppsOnly`: `false`
 pub fn resolve_voice_app_dictate(win: &ActiveWindowInfo, cfg: &VoiceAppRoutingConfig) -> bool {
+    resolve_voice_app_dictate_with_hint(win, cfg, None)
+}
+
+/// Resolves whether voice input for `win` should live-type into the focused app (`true`)
+/// or ask the HUD with automatic screen/page context (`false`), incorporating an optional
+/// `AdapterRouteHint` from `AdapterRegistry`.
+///
+/// Explicit user pins (`ask_apps` / `type_apps`) always take top precedence; otherwise
+/// raw shell terminals (`CommandTranslate`) and disabled surfaces route to Ask HUD while
+/// natural-language coding agents dictate directly.
+pub fn resolve_voice_app_dictate_with_hint(
+    win: &ActiveWindowInfo,
+    cfg: &VoiceAppRoutingConfig,
+    hint: Option<AdapterRouteHint>,
+) -> bool {
     if app_matches_list(&win.app_name, &cfg.ask_apps) {
         return false;
     }
     if app_matches_list(&win.app_name, &cfg.type_apps) {
         return true;
+    }
+    if let Some(h) = hint {
+        if h.is_speech_disabled || h.is_shell_command_translate {
+            return false;
+        }
+        if let Some(default_dictate) = h.default_dictate {
+            if cfg.mode == VoiceRoutingMode::CodingApps {
+                return default_dictate;
+            }
+        }
+        return match cfg.mode {
+            VoiceRoutingMode::CodingApps => {
+                h.is_coding_agent || win.focused_element_editable == Some(true)
+            }
+            VoiceRoutingMode::AllApps => true,
+            VoiceRoutingMode::SelectedAppsOnly => false,
+        };
     }
     match cfg.mode {
         VoiceRoutingMode::CodingApps => {
@@ -197,12 +367,25 @@ pub fn evaluate_active_tools(
     signals: &ContextSignals,
     overrides: &ToolOverrides,
 ) -> ToolRouteState {
-    let focused_is_meeting = is_meeting_window(&signals.focused_window);
+    let focused_is_meeting = signals
+        .adapter_hint
+        .map(|h| h.is_meeting)
+        .unwrap_or_else(|| is_meeting_window(&signals.focused_window));
     let active_system_speech = signals.recent_system_speech && !signals.dashcam_paused;
     let meeting_signal =
         focused_is_meeting || signals.meeting_app_running_or_focused || active_system_speech;
-    let is_coding_agent = is_coding_agent_input_window(&signals.focused_window);
-    let is_coding_or_text = is_coding_or_text_window(&signals.focused_window);
+    let is_coding_agent = signals
+        .adapter_hint
+        .map(|h| h.is_coding_agent)
+        .unwrap_or_else(|| is_coding_agent_input_window(&signals.focused_window));
+    let is_shell_translate = signals
+        .adapter_hint
+        .is_some_and(|h| h.is_shell_command_translate);
+    let adapter_brief_ready = signals
+        .adapter_hint
+        .map(|h| h.brief_ready)
+        .unwrap_or(is_coding_agent);
+    let is_coding_or_text = is_coding_agent || is_coding_or_text_window(&signals.focused_window);
     let explicit_ask = app_matches_list(
         &signals.focused_window.app_name,
         &signals.voice_app_routing.ask_apps,
@@ -212,8 +395,11 @@ pub fn evaluate_active_tools(
             &signals.focused_window.app_name,
             &signals.voice_app_routing.type_apps,
         );
-    let app_allows_dictate =
-        resolve_voice_app_dictate(&signals.focused_window, &signals.voice_app_routing);
+    let app_allows_dictate = resolve_voice_app_dictate_with_hint(
+        &signals.focused_window,
+        &signals.voice_app_routing,
+        signals.adapter_hint,
+    );
 
     let (scenario, mut dictate_ready, mut transcript_recommended, mut meeting_mic_recommended, brief_ready, mut reason) =
         if meeting_signal && is_coding_or_text && !focused_is_meeting {
@@ -245,13 +431,25 @@ pub fn evaluate_active_tools(
                     non_empty_app(&signals.focused_window)
                 ),
             )
+        } else if is_shell_translate && !explicit_type {
+            (
+                HudScenario::Coding,
+                false,
+                false,
+                false,
+                adapter_brief_ready,
+                format!(
+                    "Shell terminal ({}) — Voice asks HUD for commands (switch to a coding agent tab for natural-language dictation)",
+                    non_empty_app(&signals.focused_window)
+                ),
+            )
         } else if is_coding_agent {
             (
                 HudScenario::Coding,
                 app_allows_dictate,
                 false,
                 false,
-                true,
+                adapter_brief_ready,
                 if app_allows_dictate {
                     format!(
                         "Coding workspace ({}) — Voice types into app & Agent Brief ready",
@@ -567,5 +765,98 @@ mod tests {
         assert!(is_ignored_audio_app("spotify", &ignored));
         assert!(is_ignored_audio_app("Apple Music", &ignored));
         assert!(!is_ignored_audio_app("Zoom", &ignored));
+    }
+
+    #[test]
+    fn computer_activity_distinguishes_multi_monitor_meetings_from_passive_youtube() {
+        use shared_types::{ActiveAudioApp, ComputerActivitySnapshot, VisibleWindowSummary};
+
+        // 1. Passive YouTube video on monitor #2 (Chrome playing audio output, no mic, no camera)
+        //    must NEVER be classified as an active meeting.
+        let youtube = ComputerActivitySnapshot {
+            visible_windows: vec![
+                VisibleWindowSummary {
+                    app_name: "Orca".into(),
+                    window_title: "computer-hud".into(),
+                    pid: Some(100),
+                    ..Default::default()
+                },
+                VisibleWindowSummary {
+                    app_name: "Google Chrome".into(),
+                    window_title: "How LoRA Fine-Tuning Works - YouTube".into(),
+                    pid: Some(200),
+                    ..Default::default()
+                },
+            ],
+            active_audio_apps: vec![ActiveAudioApp {
+                app_name: "Google Chrome".into(),
+                pid: 200,
+                is_running_input: false,
+                is_running_output: true,
+                ..Default::default()
+            }],
+            external_mic_in_use: false,
+            camera_in_use: false,
+        };
+        assert_eq!(detect_active_meeting_from_activity(&youtube), None);
+
+        // 2. Unmuted Google Meet in background Chrome tab (external mic in use) -> active meeting!
+        let chrome_meet_mic = ComputerActivitySnapshot {
+            active_audio_apps: vec![ActiveAudioApp {
+                app_name: "Google Chrome".into(),
+                pid: 200,
+                is_running_input: true,
+                is_running_output: true,
+                ..Default::default()
+            }],
+            external_mic_in_use: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_active_meeting_from_activity(&chrome_meet_mic).as_deref(),
+            Some("Google Chrome")
+        );
+
+        // 3. Muted + camera-off Zoom on monitor #2 actively playing audio -> active meeting!
+        let zoom_monitor2 = ComputerActivitySnapshot {
+            visible_windows: vec![VisibleWindowSummary {
+                app_name: "zoom.us".into(),
+                bundle_id: Some("us.zoom.xos".into()),
+                window_title: "Zoom Meeting".into(),
+                pid: Some(300),
+            }],
+            active_audio_apps: vec![ActiveAudioApp {
+                app_name: "zoom.us".into(),
+                pid: 300,
+                is_running_input: false,
+                is_running_output: true,
+                ..Default::default()
+            }],
+            external_mic_in_use: false,
+            camera_in_use: false,
+        };
+        assert_eq!(
+            detect_active_meeting_from_activity(&zoom_monitor2).as_deref(),
+            Some("zoom.us")
+        );
+
+        // 4. Idle Zoom window left open after call ended (no mic, no camera, no audio) -> None!
+        let idle_zoom = ComputerActivitySnapshot {
+            visible_windows: zoom_monitor2.visible_windows.clone(),
+            active_audio_apps: vec![],
+            external_mic_in_use: false,
+            camera_in_use: false,
+        };
+        assert_eq!(detect_active_meeting_from_activity(&idle_zoom), None);
+
+        // 5. Muted Zoom on monitor #2 with camera ON -> active meeting!
+        let zoom_cam_only = ComputerActivitySnapshot {
+            camera_in_use: true,
+            ..idle_zoom
+        };
+        assert_eq!(
+            detect_active_meeting_from_activity(&zoom_cam_only).as_deref(),
+            Some("zoom.us")
+        );
     }
 }

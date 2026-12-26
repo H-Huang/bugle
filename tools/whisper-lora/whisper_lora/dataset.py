@@ -128,6 +128,7 @@ def _probe_duration_secs(path: Path) -> float | None:
 def load_voice_dataset_manifest(
     voice_dataset_dir: Path,
     min_pseudo_prob: float = 0.70,
+    include_system_audio: bool = False,
 ) -> list[VoiceSample]:
     """Loads clips from Computer HUD's `voice-dataset/manifest.jsonl`."""
     manifest_path = voice_dataset_dir / "manifest.jsonl"
@@ -146,6 +147,14 @@ def load_voice_dataset_manifest(
                 continue
 
             quality = _normalize_quality(rec.get("labelQuality") or rec.get("label_quality"))
+            speaker_id = rec.get("speakerId") or rec.get("speaker_id")
+            app_category = str(rec.get("appCategory") or rec.get("app_category") or "")
+            # Never train on un-corrected `record_flag` mishears (known wrong text until fixed!).
+            if app_category.startswith("record_flag") and quality != "gold_user_edit":
+                continue
+            # Keep YouTube / system-audio clips separate from personal-voice LoRA unless opted in.
+            if speaker_id == "system_audio" and not include_system_audio:
+                continue
             avg_prob = rec.get("avgTokenProb")
             if avg_prob is None:
                 avg_prob = rec.get("avg_token_prob")
@@ -317,6 +326,7 @@ def load_custom_manifest(manifest_path: Path) -> list[VoiceSample]:
 def collect_samples(
     hud_dir: Path | None = None,
     include_dev_recorder: bool = False,
+    include_system_audio: bool = False,
     extra_manifests: Sequence[Path] = (),
     min_pseudo_prob: float = 0.70,
 ) -> list[VoiceSample]:
@@ -324,7 +334,11 @@ def collect_samples(
     root = hud_dir or default_computer_hud_dir()
     collected: list[VoiceSample] = []
     collected.extend(
-        load_voice_dataset_manifest(root / "voice-dataset", min_pseudo_prob=min_pseudo_prob)
+        load_voice_dataset_manifest(
+            root / "voice-dataset",
+            min_pseudo_prob=min_pseudo_prob,
+            include_system_audio=include_system_audio,
+        )
     )
     if include_dev_recorder:
         collected.extend(load_dev_recorder_clips(root / "dev-recorder"))

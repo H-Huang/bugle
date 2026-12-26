@@ -25,6 +25,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "shadow": false,
+        "acceptFirstMouse": true,
         "visible": true
       },
       {
@@ -39,6 +40,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "shadow": false,
+        "acceptFirstMouse": true,
         "visible": false,
         "focus": false
       }

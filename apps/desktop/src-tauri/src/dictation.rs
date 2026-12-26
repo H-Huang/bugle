@@ -1,0 +1,5815 @@
+//! Live dictation engine orchestration, smart polish, Ask auto-send countdowns, and Anchor Pill dictation.
+
+use crate::*;
+
+pub(crate) struct AskKeywordListenerSession {
+    pub(crate) stop_flag: Arc<AtomicBool>,
+    pub(crate) cancel_auto_send_requested: Arc<AtomicBool>,
+    pub(crate) card_id: String,
+    pub(crate) handle: tauri::async_runtime::JoinHandle<()>,
+}
+
+pub(crate) struct AnchorPillDictationSession {
+    pub(crate) stop_flag: Arc<AtomicBool>,
+    pub(crate) start_sample_offset: usize,
+    pub(crate) last_preview: Arc<Mutex<String>>,
+    pub(crate) handle: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+pub(crate) struct LiveDictationSession {
+    pub(crate) auto_armed: bool,
+    pub(crate) stop_flag: Arc<AtomicBool>,
+    pub(crate) split_episode_requested: Arc<AtomicBool>,
+    pub(crate) ask_mode_active: Arc<AtomicBool>,
+    pub(crate) send_ask_requested: Arc<AtomicBool>,
+    pub(crate) cancel_auto_send_requested: Arc<AtomicBool>,
+    pub(crate) target_pid: Arc<Mutex<Option<u32>>>,
+    pub(crate) target_app_name: Arc<Mutex<String>>,
+    pub(crate) target_context_key: Arc<Mutex<Option<String>>>,
+    pub(crate) user_touched_after_inject: Arc<AtomicBool>,
+    pub(crate) card_id: Arc<Mutex<String>>,
+    pub(crate) typed_text: Arc<Mutex<String>>,
+    pub(crate) engine_snapshot: Arc<Mutex<LiveDictationEngine>>,
+    pub(crate) trace_recorder: Arc<Mutex<DictationTraceRecorder>>,
+    pub(crate) last_infer_ms: Arc<Mutex<Option<f64>>>,
+    pub(crate) last_model_id: Arc<Mutex<Option<String>>>,
+    pub(crate) initial_prompt: Arc<Mutex<Option<String>>>,
+    pub(crate) handle: tauri::async_runtime::JoinHandle<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RecentDictationRepro {
+    pub(crate) card_id: String,
+    pub(crate) pcm_16k: Vec<f32>,
+    pub(crate) trace: DictationTraceRecord,
+}
+
+pub(crate) fn build_active_whisper_prompt(
+    state: &AppState,
+    stt_cfg: &SttConfig,
+) -> (Option<String>, Vec<String>) {
+    let screen_terms = if stt_cfg.use_screen_context_prompt {
+        let mut terms = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        // Always check the live focused window's `context_label` / `window_title` first so
+        // `use_screen_context_prompt` still provides workspace/repo/thread domain terms even when
+        // periodic screen Watching is off (honoring privacy blocked apps).
+        let focused = state.focused_window.read().clone();
+        let is_blocked = focused.as_ref().is_some_and(|win| {
+            let blocked = &state.settings.read().privacy.blocked_apps;
+            let app_lower = win.app_name.to_ascii_lowercase();
+            blocked
+                .iter()
+                .any(|b| !b.trim().is_empty() && app_lower.contains(&b.trim().to_ascii_lowercase()))
+        });
+        if !is_blocked {
+            for t in extract_window_terms(focused.as_ref(), 8) {
+                if seen.insert(t.to_ascii_lowercase()) {
+                    terms.push(t);
+                }
+            }
+        }
+        let snap = state.store.latest_snapshot();
+        for t in extract_screen_terms(snap.as_ref(), 8) {
+            if terms.len() >= 8 {
+                break;
+            }
+            if seen.insert(t.to_ascii_lowercase()) {
+                terms.push(t);
+            }
+        }
+        terms
+    } else {
+        Vec::new()
+    };
+    let learned_terms = if stt_cfg.auto_learn_vocabulary {
+        state.voice_dataset.top_learned_terms(8)
+    } else {
+        Vec::new()
+    };
+    let canonical_vocab = dictation_core::extract_canonical_terms(&stt_cfg.custom_vocabulary);
+    let prompt = build_whisper_initial_prompt(&canonical_vocab, &learned_terms, &screen_terms);
+    (prompt, screen_terms)
+}
+
+/// Confidence-gated few-shot LLM polish for low-confidence accented/ambiguous utterances.
+/// Pays 0 ms on clean passes (`avg_token_prob >= 0.68 && min_token_prob >= 0.35`) and always
+/// falls back cleanly to `raw_text` on timeout, error, or excessive rewrite divergence.
+pub(crate) async fn maybe_smart_polish_transcript(
+    state: &AppState,
+    stt_cfg: &SttConfig,
+    raw_text: &str,
+    avg_token_prob: Option<f32>,
+    min_token_prob: Option<f32>,
+    screen_terms: &[String],
+) -> Option<String> {
+    if !stt_cfg.smart_polish {
+        return None;
+    }
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() || trimmed.split_whitespace().count() < 2 {
+        return None;
+    }
+    let low_conf = avg_token_prob.is_some_and(|p| p < 0.68)
+        || min_token_prob.is_some_and(|p| p < 0.35);
+    if !low_conf {
+        return None;
+    }
+
+    let (mut model_cfg, api_key) = {
+        let s = state.settings.read();
+        let cfg = if s.use_watcher_model {
+            s.watcher_model.clone()
+        } else {
+            s.primary_model.clone()
+        };
+        let key = state.secrets.get_for_provider(&cfg.provider);
+        (cfg, key)
+    };
+    let requires_key = matches!(
+        model_cfg.provider,
+        shared_types::ProviderKind::OpenAi
+            | shared_types::ProviderKind::Anthropic
+            | shared_types::ProviderKind::Gemini
+    );
+    if requires_key && api_key.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return None;
+    }
+
+    model_cfg.temperature = 0.0;
+    model_cfg.max_tokens = 256;
+
+    let examples = state.voice_dataset.recent_correction_examples(8);
+    let learned_vocab = state.voice_dataset.top_learned_terms(8);
+
+    let canonical_vocab = dictation_core::extract_canonical_terms(&stt_cfg.custom_vocabulary);
+    let mut context_lines = Vec::new();
+    let mut vocab_bag: Vec<&str> = Vec::new();
+    for t in &canonical_vocab {
+        vocab_bag.push(t.as_str());
+    }
+    for t in screen_terms {
+        vocab_bag.push(t.as_str());
+    }
+    for t in &learned_vocab {
+        vocab_bag.push(t.as_str());
+    }
+    vocab_bag.truncate(20);
+    if !vocab_bag.is_empty() {
+        context_lines.push(format!("Relevant vocabulary: {}", vocab_bag.join(", ")));
+    }
+    if !examples.is_empty() {
+        let ex_str: Vec<String> = examples
+            .iter()
+            .map(|e| format!("\"{}\" -> \"{}\"", e.heard, e.intended))
+            .collect();
+        context_lines.push(format!(
+            "Past speech-to-text fixes for this speaker: {}",
+            ex_str.join("; ")
+        ));
+    }
+
+    let user_text = if context_lines.is_empty() {
+        format!("Transcript:\n{trimmed}")
+    } else {
+        format!("{}\n\nTranscript:\n{trimmed}", context_lines.join("\n"))
+    };
+
+    let msg = VisionMessage {
+        system_prompt: "You fix ONLY obvious speech-to-text / phonetic mishearings using the provided vocabulary and speaker examples. Preserve the speaker's exact meaning, tone, and wording. Do not answer questions, do not add commentary, do not wrap in quotes. Return ONLY the corrected transcript on a single line.".to_string(),
+        user_text,
+        image_base64: None,
+        image_mime: String::new(),
+    };
+
+    let reply = match tokio::time::timeout(
+        std::time::Duration::from_millis(1600),
+        complete_once(&model_cfg, api_key.as_deref(), &msg),
+    )
+    .await
+    {
+        Ok(Ok(text)) => text,
+        Ok(Err(err)) => {
+            tracing::debug!(%err, "smart polish skipped on LLM error");
+            return None;
+        }
+        Err(_) => {
+            tracing::debug!("smart polish timed out after 1600ms; keeping raw Whisper transcript");
+            return None;
+        }
+    };
+
+    let cleaned = reply
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('\n', " ");
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() || cleaned == trimmed {
+        return None;
+    }
+
+    // Safety guardrail: reject runaway LLM responses that drastically alter length.
+    let orig_words = trimmed.split_whitespace().count();
+    let new_words = cleaned.split_whitespace().count();
+    let max_delta = ((orig_words as f32 * 0.45).ceil() as usize).max(2);
+    if new_words.abs_diff(orig_words) > max_delta {
+        tracing::debug!(
+            orig_words,
+            new_words,
+            "smart polish rejected due to excessive length divergence"
+        );
+        return None;
+    }
+
+    Some(cleaned)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_voice_usage_recording(
+    state: AppState,
+    stt_cfg: SttConfig,
+    card_id: Option<String>,
+    pcm_16k: Vec<f32>,
+    streaming_model: Option<String>,
+    final_model: String,
+    raw_streaming_text: Option<String>,
+    raw_final_text: String,
+    polished_text: Option<String>,
+    avg_token_prob: Option<f32>,
+    min_token_prob: Option<f32>,
+    initial_prompt_used: Option<String>,
+) {
+    let privacy = state.settings.read().privacy.clone();
+    let focused_win = state.focused_window.read().clone();
+    let latest_snap_redacted = state
+        .store
+        .latest_snapshot()
+        .is_some_and(|s| s.redacted);
+
+    if latest_snap_redacted {
+        return;
+    }
+    if let Some(ref win) = focused_win {
+        if context_engine::PrivacyGuard::check(win, &privacy).is_some() {
+            return;
+        }
+    }
+
+    let app_category = focused_win
+        .as_ref()
+        .map(|w| {
+            let resolved = state.adapter_registry.resolve(w);
+            if resolved.adapter_id != "generic" {
+                crate::adapters_ext::adapter_app_category(&resolved)
+            } else {
+                classify_app_category(&w.app_name, w.bundle_id.as_deref())
+            }
+        })
+        .unwrap_or("other")
+        .to_string();
+
+    tauri::async_runtime::spawn(async move {
+        let state_bg = state.clone();
+        let save_res = tokio::task::spawn_blocking(move || -> Option<String> {
+            // 1. Auto-grow personal vocabulary from high-confidence finalized passes.
+            if stt_cfg.auto_learn_vocabulary && avg_token_prob.is_none_or(|p| p >= 0.85) {
+                let source_text = polished_text.as_deref().unwrap_or(&raw_final_text);
+                let rare = extract_rare_spoken_terms(source_text);
+                if !rare.is_empty() {
+                    if let Err(err) = state_bg.voice_dataset.record_learned_terms(&rare, 1) {
+                        tracing::warn!(%err, "failed to record auto-learned voice terms");
+                    }
+                }
+            }
+
+            // 2. Optionally record 16 kHz WAV + manifest.jsonl entry when opted in locally.
+            if stt_cfg.data_collection.mode != VoiceDataCollectionMode::LocalOnly
+                || pcm_16k.is_empty()
+            {
+                return None;
+            }
+            let speaker_id = if stt_cfg.data_collection.speaker_id.trim().is_empty() {
+                "local-user".to_string()
+            } else {
+                stt_cfg.data_collection.speaker_id.clone()
+            };
+            match state_bg.voice_dataset.save_clip(NewVoiceClipInput {
+                pcm_16k,
+                speaker_id,
+                language: stt_cfg.language.clone(),
+                streaming_model,
+                final_model,
+                beam_size: stt_cfg.final_pass_beam_size.clamp(1, 5),
+                raw_streaming_text,
+                raw_final_text,
+                polished_text,
+                avg_token_prob,
+                min_token_prob,
+                initial_prompt_used,
+                app_category,
+                max_storage_mb: stt_cfg.data_collection.max_storage_mb,
+            }) {
+                Ok(clip_id) => clip_id,
+                Err(err) => {
+                    tracing::warn!(%err, "failed to save local voice dataset clip");
+                    None
+                }
+            }
+        })
+        .await;
+
+        if let (Some(cid), Ok(Some(clip_id))) = (card_id, save_res) {
+            state.merge_card_metadata_fields(&cid, json!({ "clipId": clip_id }));
+        }
+    });
+}
+
+pub(crate) fn should_voice_dictate_to_focused_app_for_window(
+    state: &AppState,
+    window_override: Option<&shared_types::ActiveWindowInfo>,
+) -> bool {
+    let self_pid = std::process::id();
+    if let Some(win) = window_override {
+        if is_self_hud_window(win, self_pid) {
+            return false;
+        }
+    } else if (state.hud_focused.load(Ordering::Relaxed)
+        && state.call_mode_active.load(Ordering::Relaxed))
+        || state
+            .focused_window
+            .read()
+            .as_ref()
+            .is_some_and(|w| is_self_hud_window(w, self_pid))
+    {
+        return false;
+    }
+    let is_special_non_dictate_target = {
+        let s = state.settings.read();
+        !matches!(
+            s.active_target.kind,
+            AgentTargetKind::FocusedAppPaste | AgentTargetKind::DirectVlm
+        )
+    };
+    let route = match window_override {
+        Some(win) => crate::tools::compute_tool_route_state_for_window(state, win.clone()),
+        None => crate::tools::compute_tool_route_state(state),
+    };
+    let manual_dictate = state.tool_overrides.read().dictate;
+    // Live dictation & hands-free VAD run alongside always-on Dashcam system audio whenever
+    // Dictate is armed (unless a meeting window is focused without manual override or an
+    // explicit non-dictate agent target is selected).
+    if let Some(forced) = manual_dictate {
+        forced
+    } else if is_special_non_dictate_target {
+        false
+    } else {
+        route.dictate_ready
+    }
+}
+
+pub(crate) fn should_voice_dictate_to_focused_app(state: &AppState) -> bool {
+    should_voice_dictate_to_focused_app_for_window(state, None)
+}
+
+pub(crate) fn maybe_start_live_dictation(
+    state: &AppState,
+    captured_win: Option<shared_types::ActiveWindowInfo>,
+    force_activate_target: bool,
+    auto_armed: bool,
+) -> bool {
+    let mut target_win = captured_win
+        .or_else(|| state.focused_window.read().clone())
+        .unwrap_or_else(inspect_focused_window_basic);
+    // Preserve any already-enriched granular context from the background poller when PID/app match.
+    if target_win.context_key.is_none() || target_win.context_label.is_none() {
+        if let Some(cached) = state.focused_window.read().clone() {
+            if cached.pid == target_win.pid && cached.app_name == target_win.app_name {
+                if target_win.context_label.is_none() {
+                    target_win.context_label = cached.context_label;
+                }
+                if target_win.context_key.is_none() {
+                    target_win.context_key = cached.context_key;
+                }
+            }
+        }
+    }
+
+    let (active_target, stt_cfg, primary_model_name) = {
+        let dictate_enabled =
+            should_voice_dictate_to_focused_app_for_window(state, Some(&target_win));
+        let s = state.settings.read();
+        if !dictate_enabled || s.stt.provider != SttProviderKind::LocalWhisper {
+            return false;
+        }
+        let mut target_for_meta = s.active_target.clone();
+        target_for_meta.kind = AgentTargetKind::FocusedAppPaste;
+        (
+            target_for_meta,
+            s.stt.clone(),
+            s.primary_model.model.clone(),
+        )
+    };
+
+    // Yield the Metal GPU to live dictation immediately across ALL entry points (UI button,
+    // ⌥Space hotkey, and Focus-Armed Always-On wake) so background Anchor Pill Qwen inference
+    // never slows Pass 1 of Whisper.
+    crate::anchor_pill::cancel_inflight_ambient_llm(state);
+    // Abort any stale live session cleanly and close its orphaned streaming card.
+    // Note: do NOT abort `whisper_preload_task` — it warms the streaming model first, loads
+    // Silero/Smart Turn on CPU, and automatically defers heavy primary model loading until idle.
+    abort_ask_keyword_listener(state);
+    if let Some(prev) = state.live_dictation.lock().take() {
+        prev.stop_flag.store(true, Ordering::Relaxed);
+        prev.handle.abort();
+        let typed = prev.typed_text.lock().clone();
+        let prev_card_id = prev.card_id.lock().clone();
+        if typed.is_empty() {
+            state.dismiss_card(&prev_card_id);
+        } else {
+            state.finish_card_if_streaming(&prev_card_id, HudCardStatus::Done, Some(typed));
+        }
+    }
+    let initial_display = format_window_context_display(&target_win);
+    let initial_pid = target_win.pid;
+    let initial_context_key = target_win.context_key.clone();
+
+    let mut initial_card = HudCard::new(
+        "Live Dictation",
+        Some(format!("Streaming into {initial_display}...")),
+        String::new(),
+        "live-dictation",
+        HudCardStatus::Streaming,
+    );
+    initial_card.metadata = build_card_context_metadata(
+        &target_win,
+        Some(&active_target),
+        Some(&primary_model_name),
+        None,
+    );
+    let card = state.upsert_card(initial_card);
+    let initial_meta = card.metadata.clone();
+    let card_id = Arc::new(Mutex::new(card.id.clone()));
+    let target_pid = Arc::new(Mutex::new(initial_pid));
+    let target_app_name = Arc::new(Mutex::new(initial_display.clone()));
+    let target_context_key = Arc::new(Mutex::new(initial_context_key.clone()));
+    let user_touched_after_inject = Arc::new(AtomicBool::new(false));
+
+    crate::live_dictation::register_perception_vad();
+    let dual_model = is_dual_model_active(&stt_cfg);
+    let vad_threshold = stt_cfg.vad_threshold;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let split_episode_requested = Arc::new(AtomicBool::new(false));
+    let ask_mode_active = Arc::new(AtomicBool::new(false));
+    let send_ask_requested = Arc::new(AtomicBool::new(false));
+    let cancel_auto_send_requested = Arc::new(AtomicBool::new(false));
+    set_ask_send_hotkey_armed(state, true);
+    let typed_text = Arc::new(Mutex::new(String::new()));
+    let engine_snapshot = Arc::new(Mutex::new(
+        LiveDictationEngine::new(dual_model)
+            .with_noise_gate(vad_threshold)
+            .with_silero_vad(true),
+    ));
+    let trace_recorder = Arc::new(Mutex::new(DictationTraceRecorder::new(
+        card.id.clone(),
+        initial_display.clone(),
+        dual_model,
+    )));
+    let last_infer_ms = Arc::new(Mutex::new(None::<f64>));
+    let last_model_id = Arc::new(Mutex::new(None::<String>));
+    let (built_prompt, _) = build_active_whisper_prompt(state, &stt_cfg);
+    let initial_prompt = Arc::new(Mutex::new(built_prompt));
+
+    let st = state.clone();
+    let stop_clone = stop_flag.clone();
+    let split_episode_clone = split_episode_requested.clone();
+    let ask_mode_active_clone = ask_mode_active.clone();
+    let send_ask_requested_clone = send_ask_requested.clone();
+    let cancel_auto_send_clone = cancel_auto_send_requested.clone();
+    let initial_win = target_win.clone();
+    let typed_clone = typed_text.clone();
+    let engine_snapshot_clone = engine_snapshot.clone();
+    let trace_clone = trace_recorder.clone();
+    let infer_ms_clone = last_infer_ms.clone();
+    let model_id_clone = last_model_id.clone();
+    let initial_prompt_clone = initial_prompt.clone();
+    let card_id_clone = card_id.clone();
+    let target_pid_clone = target_pid.clone();
+    let target_app_name_clone = target_app_name.clone();
+    let target_context_key_clone = target_context_key.clone();
+    let user_touched_clone = user_touched_after_inject.clone();
+    let active_target_clone = active_target.clone();
+    let primary_model_clone = primary_model_name.clone();
+
+    let handle = tauri::async_runtime::spawn(async move {
+        let _disarm_ask_hotkey = DisarmAskSendHotkeyGuard(st.clone());
+        // If dictation was started from a HUD button click or while the HUD had keyboard focus,
+        // return focus to the target app (e.g. Orca) immediately so live keystrokes stream directly
+        // into its input field instead of pausing on `hud_focused`.
+        if (force_activate_target || st.hud_focused.load(Ordering::Relaxed)) && initial_pid.is_some()
+        {
+            let pid_to_focus = initial_pid;
+            let activated = tokio::task::spawn_blocking(move || activate_app_by_pid(pid_to_focus))
+                .await
+                .unwrap_or(false);
+            if activated {
+                st.hud_focused.store(false, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+        }
+        // Brief initial buffer so first syllables are captured cleanly before Pass 1.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let mut engine = LiveDictationEngine::new(dual_model)
+            .with_noise_gate(vad_threshold)
+            .with_silero_vad(true);
+        let mut verified_owner_window_start: Option<usize> = None;
+        let mut last_sample_count: usize = 0;
+        let mut hud_was_focused = false;
+        let mut last_injected_at: Option<std::time::Instant> = None;
+        let mut last_word_injected_at: Option<std::time::Instant> = None;
+        let mut current_dictates_to_app = true;
+        let mut pending_ask_keyword_confirm: Option<(usize, String, String)> = None;
+        let mut ask_first_speech_samples: Option<usize> = None;
+        let mut ask_last_speech_samples: usize = 0;
+        let mut ask_last_speech_at: Option<std::time::Instant> = None;
+        let mut ask_last_transcribed_samples: usize = 0;
+        let mut ask_last_eval_samples: usize = 0;
+        let mut ask_last_eval_text = String::new();
+        let mut ask_hold_retry_at_ms: Option<u64> = None;
+        let mut ask_countdown: Option<AskAutoSendCountdown> = None;
+        let mut ask_amend_prefix: Option<String> = None;
+        let mut last_auto_sent_ask: Option<LastAutoSentAsk> = None;
+        let mut dictation_countdown: Option<DictationAutoSubmitCountdown> = None;
+        let mut recently_interrupted_dictation_countdown: Option<(
+            DictationAutoSubmitCountdown,
+            std::time::Instant,
+        )> = None;
+        let mut first_user_interaction_at: Option<std::time::Instant> = None;
+        let mut explicit_auto_send_cancel = false;
+        let mut pending_dictation_keyword_confirm: Option<(usize, usize, String, String, dictation_core::SubmitKeyKind)> = None;
+        let mut dictation_first_speech_samples: Option<usize> = None;
+        let mut dictation_last_speech_samples: usize = 0;
+        let mut dictation_last_speech_at: Option<std::time::Instant> = None;
+        let mut dictation_last_transcribed_samples: usize = 0;
+        let mut dictation_last_eval_samples: usize = 0;
+        let mut dictation_last_eval_text = String::new();
+        let mut dictation_hold_retry_at_ms: Option<u64> = None;
+        let mut auto_send_suppressed_until_speech = false;
+        let mut auto_armed_last_activity_at = std::time::Instant::now();
+        let mut current_win = initial_win;
+        let mut current_orca_pane = if adapters::orca::is_orca_app(&current_win) {
+            adapters::current_cached_orca_pane_target()
+        } else {
+            None
+        };
+        let mut current_pid = initial_pid;
+        let mut current_display = initial_display;
+        let mut current_context_key = initial_context_key;
+        let mut current_meta = initial_meta;
+        let mut current_card_id = card_id_clone.lock().clone();
+        let text_pipeline = dictation_core::DictationTextPipeline::new(
+            stt_cfg.remove_filler_words,
+            &stt_cfg.custom_vocabulary,
+        );
+
+        let user_interacted_since = |injected_at: Option<std::time::Instant>| -> bool {
+            let Some(since) = injected_at else {
+                return false;
+            };
+            let elapsed = since.elapsed().as_secs_f64();
+            if elapsed <= 0.12 {
+                return false;
+            }
+            seconds_since_last_user_input().is_some_and(|idle_secs| idle_secs + 0.08 < elapsed)
+        };
+
+        while !stop_clone.load(Ordering::Relaxed) {
+            if cancel_auto_send_clone.swap(false, Ordering::SeqCst) {
+                let mut cancelled = false;
+                if ask_countdown.take().is_some() {
+                    set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                    cancelled = true;
+                }
+                if dictation_countdown.take().is_some() {
+                    set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                    cancelled = true;
+                }
+                pending_ask_keyword_confirm = None;
+                pending_dictation_keyword_confirm = None;
+                recently_interrupted_dictation_countdown = None;
+                ask_hold_retry_at_ms = None;
+                dictation_hold_retry_at_ms = None;
+                if cancelled {
+                    auto_send_suppressed_until_speech = true;
+                    explicit_auto_send_cancel = true;
+                }
+            }
+            if split_episode_clone.swap(false, Ordering::SeqCst) {
+                // User flagged the active dictation card: seal it cleanly so future speech never
+                // appends onto the flagged clip, and start a fresh dictation episode immediately
+                // (even if the HUD is currently focused) so the user can keep dictating & flag again.
+                let audio_len = st.audio.clone();
+                let req_win = engine.window_start_sample;
+                let split_sample_count = tokio::task::spawn_blocking(move || {
+                    audio_len
+                        .snapshot_pcm_16khz_window_if_ready(req_win, usize::MAX, 0, usize::MAX, 0)
+                        .map(|(len, _)| len)
+                        .ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(last_sample_count)
+                .max(last_sample_count);
+
+                let prev_text = if !engine.typed_text.trim().is_empty() {
+                    engine.typed_text.trim().to_string()
+                } else {
+                    engine.last_transcript.trim().to_string()
+                };
+                let already_corrected = {
+                    let mut guard = st.cards.write();
+                    if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id) {
+                        c.subtitle = Some(if prev_text.is_empty() {
+                            format!("Flagged clip · {current_display}")
+                        } else {
+                            format!("Dictated into {current_display}")
+                        });
+                        c.metadata
+                            .get("corrected")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                };
+                st.finish_card_if_streaming(
+                    &current_card_id,
+                    HudCardStatus::Done,
+                    if already_corrected || prev_text.is_empty() {
+                        None
+                    } else {
+                        Some(prev_text)
+                    },
+                );
+
+                let mut next_card = HudCard::new(
+                    "Live Dictation",
+                    Some(format!("Streaming into {current_display}...")),
+                    String::new(),
+                    "live-dictation",
+                    HudCardStatus::Streaming,
+                );
+                next_card.metadata = current_meta.clone();
+                let inserted = st.upsert_card(next_card);
+                current_card_id = inserted.id;
+                *card_id_clone.lock() = current_card_id.clone();
+
+                let _ = trace_clone.lock().start_new_episode(
+                    "flag_split",
+                    current_card_id.clone(),
+                    current_display.clone(),
+                    &engine,
+                );
+
+                engine.reset_for_context_switch(split_sample_count);
+                last_injected_at = None;
+                last_word_injected_at = None;
+                recently_interrupted_dictation_countdown = None;
+                first_user_interaction_at = None;
+                explicit_auto_send_cancel = false;
+                user_touched_clone.store(false, Ordering::Relaxed);
+                last_sample_count = split_sample_count;
+                typed_clone.lock().clear();
+                *engine_snapshot_clone.lock() = engine.clone();
+            }
+            if st.hud_focused.load(Ordering::Relaxed) {
+                // Pause live dictation while the user has keyboard focus inside the HUD itself
+                // (e.g., typing a Flag comment, fixing a transcript, or editing Settings) so
+                // mechanical keyclicks never wake Whisper and OS injection never steals focus.
+                hud_was_focused = true;
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                continue;
+            }
+            // Detect granular context switches (Orca worktrees, Slack channels, browser tabs,
+            // IDE files, or app switches) while keeping dictation continuously running.
+            let latest_win_opt = st.focused_window.read().clone();
+            if let Some(latest_win) = latest_win_opt {
+                let latest_key = latest_win.context_key.clone();
+                let latest_dictates =
+                    should_voice_dictate_to_focused_app_for_window(&st, Some(&latest_win));
+                let transition = match classify_live_context_transition(
+                    current_pid,
+                    current_context_key.as_deref(),
+                    latest_win.pid,
+                    latest_key.as_deref(),
+                ) {
+                    LiveContextTransition::Unchanged
+                        if latest_dictates != current_dictates_to_app =>
+                    {
+                        LiveContextTransition::SwitchContext
+                    }
+                    other => other,
+                };
+                match transition {
+                    LiveContextTransition::Unchanged => {}
+                    LiveContextTransition::EnrichInPlace => {
+                        // First granular enrichment for the exact same app/PID (`None -> Some(...)`):
+                        // update card subtitle/metadata and context tracking in-place so we NEVER
+                        // slice an active utterance in half (e.g. "cargo" | "-ippy").
+                        let next_display = format_window_context_display(&latest_win);
+                        let next_meta = build_card_context_metadata(
+                            &latest_win,
+                            Some(&active_target_clone),
+                            Some(&primary_model_clone),
+                            None,
+                        );
+                        current_meta = next_meta.clone();
+                        current_win = latest_win.clone();
+                        if adapters::orca::is_orca_app(&current_win) {
+                            current_orca_pane = adapters::current_cached_orca_pane_target();
+                        }
+                        current_display = next_display.clone();
+                        current_context_key = latest_key;
+                        *target_app_name_clone.lock() = current_display.clone();
+                        *target_context_key_clone.lock() = current_context_key.clone();
+                        let updated = {
+                            let mut guard = st.cards.write();
+                            if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id) {
+                                c.subtitle = Some(format!("Streaming into {next_display}..."));
+                                if let (Some(dst), Some(src)) =
+                                    (c.metadata.as_object_mut(), next_meta.as_object())
+                                {
+                                    for (k, v) in src {
+                                        dst.insert(k.clone(), v.clone());
+                                    }
+                                } else {
+                                    c.metadata = next_meta;
+                                }
+                                c.updated_at = Utc::now();
+                                Some(c.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(c) = updated {
+                            let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                        }
+                        let (refreshed_prompt, _) = build_active_whisper_prompt(&st, &stt_cfg);
+                        *initial_prompt_clone.lock() = refreshed_prompt;
+                    }
+                    LiveContextTransition::SwitchContext => {
+                    let next_display = format_window_context_display(&latest_win);
+                    let next_dictates =
+                        should_voice_dictate_to_focused_app_for_window(&st, Some(&latest_win));
+                    let (cur_stt_cfg, cur_hotkeys) = {
+                        let s = st.settings.read();
+                        (s.stt.clone(), s.hotkeys.clone())
+                    };
+                    let mut next_target = active_target_clone.clone();
+                    next_target.kind = if next_dictates {
+                        AgentTargetKind::FocusedAppPaste
+                    } else {
+                        AgentTargetKind::DirectVlm
+                    };
+                    let next_meta = build_card_context_metadata(
+                        &latest_win,
+                        Some(&next_target),
+                        Some(&primary_model_clone),
+                        None,
+                    );
+                    current_meta = next_meta.clone();
+                    let prev_text = if !engine.typed_text.trim().is_empty() {
+                        engine.typed_text.trim().to_string()
+                    } else {
+                        engine.last_transcript.trim().to_string()
+                    };
+
+                    let next_card_title = if next_dictates {
+                        "Live Dictation"
+                    } else {
+                        "Ask HUD"
+                    };
+                    let next_card_source = if next_dictates {
+                        "live-dictation"
+                    } else {
+                        "ask-listening"
+                    };
+                    let next_card_subtitle = if next_dictates {
+                        format!("Streaming into {next_display}...")
+                    } else {
+                        format_ask_card_hint(&cur_stt_cfg, &cur_hotkeys, &next_display)
+                    };
+
+                    let prev_card_id = current_card_id.clone();
+                    let had_prev_text = !prev_text.is_empty();
+
+                    // Context-Switch Acceleration ("Fire & Walk Away"):
+                    // If a Smart Turn countdown was ticking when the user switched contexts and
+                    // `auto_submit_accelerate_on_switch` is enabled, submit into the PREVIOUS
+                    // context immediately instead of dropping the countdown!
+                    let mut accelerated_status: Option<(&'static str, String)> = None;
+                    if !current_dictates_to_app {
+                        if let Some(fired) = ask_countdown.take() {
+                            set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                            if cur_stt_cfg.auto_submit_accelerate_on_switch
+                                && !fired.prompt.trim().is_empty()
+                            {
+                                tracing::info!(
+                                    score = format!("{:.2}", fired.score),
+                                    smart_turn = fired.used_smart_turn,
+                                    prompt = %fired.prompt,
+                                    "accelerating Ask Smart Auto-Send on context switch"
+                                );
+                                let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
+                                    TranscriptSegment::new(
+                                        TranscriptSpeaker::User,
+                                        TranscriptSource::PushToTalk,
+                                        fired.prompt.clone(),
+                                    ),
+                                ));
+                                spawn_route_prompt_with_capture(
+                                    st.clone(),
+                                    Some(fired.prompt),
+                                    None,
+                                    Some(AgentTargetKind::DirectVlm),
+                                    None,
+                                    "voice".to_string(),
+                                    None,
+                                    Vec::new(),
+                                    None,
+                                );
+                                accelerated_status = Some((
+                                    "accelerated",
+                                    format!("Sent from {current_display} on switch"),
+                                ));
+                            }
+                        }
+                    } else if cur_stt_cfg.auto_submit_accelerate_on_switch
+                        && !explicit_auto_send_cancel
+                    {
+                        const SWITCH_GESTURE_GRACE_MS: u128 = 650;
+                        let recovered_cd = dictation_countdown.take().or_else(|| {
+                            recently_interrupted_dictation_countdown
+                                .take()
+                                .filter(|(_, at)| at.elapsed().as_millis() <= SWITCH_GESTURE_GRACE_MS)
+                                .map(|(cd, _)| cd)
+                        });
+                        if recovered_cd.is_some() {
+                            set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                        }
+                        // Also accelerate when the user finished a syntactically complete prompt
+                        // in an AutoSubmit target and immediately switched panes/apps before the
+                        // 400ms silence gate or pause-polish finished arming the countdown.
+                        let switch_cd = recovered_cd.or_else(|| {
+                            if !had_prev_text {
+                                return None;
+                            }
+                            let interaction_was_prior_edit = first_user_interaction_at
+                                .is_some_and(|at| at.elapsed().as_millis() > SWITCH_GESTURE_GRACE_MS);
+                            if interaction_was_prior_edit {
+                                return None;
+                            }
+                            let recent_speech_ok = dictation_last_speech_at
+                                .is_some_and(|t| t.elapsed().as_secs() <= 8);
+                            if !recent_speech_ok {
+                                return None;
+                            }
+                            let prev_submit_res =
+                                crate::adapters_ext::resolve_dictation_submit_for_window(
+                                    &st,
+                                    &current_win,
+                                    &cur_stt_cfg,
+                                );
+                            if prev_submit_res.policy
+                                != dictation_core::DictationSubmitPolicy::AutoSubmit
+                                || !prev_submit_res.can_accelerate_on_switch
+                            {
+                                return None;
+                            }
+                            let syn = dictation_core::syntactic_closure_score(&prev_text);
+                            if syn < 0.55 {
+                                return None;
+                            }
+                            Some(DictationAutoSubmitCountdown {
+                                started_at: std::time::Instant::now(),
+                                total_ms: 0,
+                                armed_only: true,
+                                typed_text: prev_text.clone(),
+                                score: syn,
+                                used_smart_turn: false,
+                                submit_key: prev_submit_res.submit_key,
+                                can_accelerate_on_switch: true,
+                                target_pid: current_pid,
+                                target_display: current_display.clone(),
+                                orca_pane: current_orca_pane.clone(),
+                            })
+                        });
+                        if let Some(cd) = switch_cd {
+                            if cd.can_accelerate_on_switch {
+                                let use_cmd_enter =
+                                    cd.submit_key == dictation_core::SubmitKeyKind::CmdReturn;
+                                let delivered = if let Some(adapter_delivered) =
+                                    dispatch_submit_via_adapter(
+                                        &st.adapter_registry,
+                                        &current_win,
+                                        cd.orca_pane
+                                            .as_ref()
+                                            .map(|(wt, pk)| (wt.as_str(), pk.as_deref())),
+                                    )
+                                    .await
+                                {
+                                    adapter_delivered
+                                } else if cd.target_pid.is_some() && cd.target_pid != latest_win.pid
+                                {
+                                    // Cross-app switch: post Return strictly to prev_pid without
+                                    // stealing focus from the newly selected app.
+                                    let pid = cd.target_pid;
+                                    tokio::task::spawn_blocking(move || {
+                                        press_submit_key_in_app(pid, use_cmd_enter, true)
+                                    })
+                                    .await
+                                    .unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                                tracing::info!(
+                                    target = %cd.target_display,
+                                    delivered,
+                                    same_pid = cd.target_pid == latest_win.pid,
+                                    had_orca_pane = cd.orca_pane.is_some(),
+                                    "accelerated external dictation submit on context switch"
+                                );
+                                if delivered {
+                                    accelerated_status = Some((
+                                        "accelerated",
+                                        format!("✓ Sent to {current_display} on switch"),
+                                    ));
+                                } else {
+                                    accelerated_status = Some((
+                                        "kept",
+                                        format!("Draft kept in {current_display}"),
+                                    ));
+                                }
+                            }
+                        }
+                    } else if dictation_countdown.take().is_some() {
+                        set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                    }
+
+                    if had_prev_text {
+                        // Seal the previous context's card cleanly.
+                        {
+                            let mut guard = st.cards.write();
+                            if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id) {
+                                if current_dictates_to_app {
+                                    c.subtitle = Some(
+                                        accelerated_status
+                                            .as_ref()
+                                            .map(|(_, sub)| sub.clone())
+                                            .unwrap_or_else(|| {
+                                                format!("Dictated into {current_display}")
+                                            }),
+                                    );
+                                } else if let Some((_, ref sub)) = accelerated_status {
+                                    c.title = "Ask HUD · Sent on Switch".to_string();
+                                    c.source = "ask-draft".to_string();
+                                    c.subtitle = Some(sub.clone());
+                                } else {
+                                    c.title = "Ask HUD · Unsent Draft".to_string();
+                                    c.source = "ask-draft".to_string();
+                                    c.subtitle = Some(format!("Draft from {current_display}"));
+                                }
+                                if let Some((tag, _)) = accelerated_status {
+                                    if !c.metadata.is_object() {
+                                        c.metadata = json!({});
+                                    }
+                                    if let Some(obj) = c.metadata.as_object_mut() {
+                                        obj.insert("autoSendStatus".to_string(), json!(tag));
+                                        obj.insert(
+                                            "autoSendTarget".to_string(),
+                                            json!(current_display),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        st.finish_card_if_streaming(
+                            &current_card_id,
+                            HudCardStatus::Done,
+                            Some(prev_text),
+                        );
+
+                        // In Focus-Armed Always-On mode, if the newly focused window is not an
+                        // eligible editable input (e.g. reading docs after "Fire & Walk Away"),
+                        // drop straight back to silent VAD standby instead of opening an Ask card.
+                        if auto_armed
+                            && !crate::always_on_voice::is_window_eligible_for_auto_arm(
+                                &st,
+                                &latest_win,
+                            )
+                        {
+                            stop_clone.store(true, Ordering::Relaxed);
+                            crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                st.clone(),
+                                stop_clone.clone(),
+                            );
+                            break;
+                        }
+
+                        let mut next_card = HudCard::new(
+                            next_card_title,
+                            Some(next_card_subtitle),
+                            String::new(),
+                            next_card_source,
+                            HudCardStatus::Streaming,
+                        );
+                        next_card.metadata = next_meta;
+                        let inserted = st.upsert_card(next_card);
+                        current_card_id = inserted.id;
+                        *card_id_clone.lock() = current_card_id.clone();
+                    } else if auto_armed
+                        && !crate::always_on_voice::is_window_eligible_for_auto_arm(
+                            &st,
+                            &latest_win,
+                        )
+                    {
+                        // Nothing spoken yet and user clicked out of an editable field -> dismiss
+                        // the empty card and return to silent VAD standby cleanly.
+                        st.dismiss_card(&current_card_id);
+                        stop_clone.store(true, Ordering::Relaxed);
+                        crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                            st.clone(),
+                            stop_clone.clone(),
+                        );
+                        break;
+                    } else {
+                        // Nothing spoken in the previous context yet — retarget the waiting card in place.
+                        let updated = {
+                            let mut guard = st.cards.write();
+                            if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id) {
+                                c.title = next_card_title.to_string();
+                                c.source = next_card_source.to_string();
+                                c.subtitle = Some(next_card_subtitle);
+                                c.metadata = next_meta;
+                                c.updated_at = Utc::now();
+                                Some(c.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(c) = updated {
+                            let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                        }
+                    }
+
+                    // Persist diagnostic trace before resetting the engine for the new context.
+                    // When a brand-new card was created for the next context, reset per-episode
+                    // trace buffers (`session_id`, `passes`, `recent_passes`) cleanly so flags on
+                    // the new card never carry stale passes from the previous app/worktree.
+                    let flushed_ctx = if had_prev_text {
+                        trace_clone.lock().start_new_episode(
+                            "context_switch",
+                            current_card_id.clone(),
+                            next_display.clone(),
+                            &engine,
+                        )
+                    } else {
+                        trace_clone
+                            .lock()
+                            .switch_context(next_display.clone(), &engine)
+                    };
+                    if let Some(rec) = flushed_ctx {
+                        if current_dictates_to_app
+                            && (!rec.anomalies.is_empty() || !rec.dropped_words.is_empty())
+                        {
+                            st.merge_card_metadata_fields(
+                                &prev_card_id,
+                                json!({
+                                    "dictationAnomalies": rec.anomalies,
+                                    "dictationDroppedWords": rec.dropped_words,
+                                }),
+                            );
+                        }
+                        if had_prev_text && current_dictates_to_app {
+                            let audio_snap = st.audio.clone();
+                            let pcm_tail = tokio::task::spawn_blocking(move || {
+                                audio_snap
+                                    .snapshot_pcm_16khz_tail(dictation_trace::MAX_REPRO_PCM_SAMPLES)
+                                    .map(|p| tail_repro_pcm(&p))
+                                    .unwrap_or_default()
+                            })
+                            .await
+                            .unwrap_or_default();
+                            let pcm_for_dev = tail_repro_pcm(&pcm_tail);
+                            let dev_typed = rec.typed_text.clone();
+                            let dev_raw = rec.last_transcript.clone();
+                            let dev_dropped = rec.dropped_words.clone();
+                            let dev_anomalies = rec.anomalies.clone();
+                            let dev_app = rec.app_name.clone();
+                            let voice_ds_pcm = if cur_stt_cfg.data_collection.mode
+                                == VoiceDataCollectionMode::LocalOnly
+                            {
+                                Some(pcm_for_dev.clone())
+                            } else {
+                                None
+                            };
+                            let mut cache = st.recent_dictation_repros.lock();
+                            cache.retain(|r| r.card_id != prev_card_id);
+                            cache.push(RecentDictationRepro {
+                                card_id: prev_card_id.clone(),
+                                pcm_16k: pcm_tail,
+                                trace: rec,
+                            });
+                            if cache.len() > 5 {
+                                cache.remove(0);
+                            }
+                            drop(cache);
+                            spawn_live_dictation_voice_dataset_recording(
+                                st.clone(),
+                                prev_card_id,
+                                dev_typed.clone(),
+                                engine.window_start_sample,
+                                last_sample_count,
+                                initial_prompt_clone.lock().clone(),
+                                voice_ds_pcm,
+                            );
+                            spawn_dev_utterance_recording(
+                                st.clone(),
+                                "live_dictation_switch",
+                                dev_app,
+                                None,
+                                dev_raw,
+                                Some(dev_typed.clone()),
+                                dev_typed,
+                                stt_cfg.model.clone(),
+                                stt_cfg.vad_threshold,
+                                dev_dropped,
+                                dev_anomalies,
+                                Some(pcm_for_dev),
+                            );
+                        }
+                    }
+
+                    // Query the current live sample counter BEFORE resetting so audio spoken
+                    // between the previous Whisper pass and the context switch never leaks into
+                    // the newly focused worktree/channel/app.
+                    let audio_for_count = st.audio.clone();
+                    let live_sample_count = tokio::task::spawn_blocking(move || {
+                        audio_for_count
+                            .snapshot_pcm_16khz_window_if_ready(usize::MAX, 0, usize::MAX, 0, 0)
+                            .ok()
+                            .map(|(total, _)| total)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(last_sample_count);
+                    last_sample_count = live_sample_count;
+
+                    // Reset typing shadow buffer & anchor future Whisper windows at `live_sample_count`
+                    // so backspaces and audio never bleed across worktrees/channels/apps.
+                    engine.reset_for_context_switch(live_sample_count);
+                    last_injected_at = None;
+                    last_word_injected_at = None;
+                    pending_ask_keyword_confirm = None;
+                    ask_first_speech_samples = None;
+                    ask_last_speech_samples = 0;
+                    ask_last_speech_at = None;
+                    ask_last_transcribed_samples = 0;
+                    ask_last_eval_samples = 0;
+                    ask_last_eval_text.clear();
+                    ask_hold_retry_at_ms = None;
+                    if ask_countdown.take().is_some() {
+                        set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                    }
+                    if dictation_countdown.take().is_some() {
+                        set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                    }
+                    recently_interrupted_dictation_countdown = None;
+                    first_user_interaction_at = None;
+                    explicit_auto_send_cancel = false;
+                    pending_dictation_keyword_confirm = None;
+                    dictation_first_speech_samples = None;
+                    dictation_last_speech_samples = 0;
+                    dictation_last_speech_at = None;
+                    dictation_last_transcribed_samples = 0;
+                    dictation_last_eval_samples = 0;
+                    dictation_last_eval_text.clear();
+                    dictation_hold_retry_at_ms = None;
+                    auto_send_suppressed_until_speech = false;
+                    ask_amend_prefix = None;
+                    last_auto_sent_ask = None;
+                    send_ask_requested_clone.store(false, Ordering::SeqCst);
+                    cancel_auto_send_clone.store(false, Ordering::SeqCst);
+                    user_touched_clone.store(false, Ordering::Relaxed);
+                    typed_clone.lock().clear();
+                    *engine_snapshot_clone.lock() = engine.clone();
+
+                    let mode_changed = current_dictates_to_app != next_dictates;
+                    current_dictates_to_app = next_dictates;
+                    ask_mode_active_clone.store(!next_dictates, Ordering::SeqCst);
+                    set_ask_send_hotkey_armed(&st, true);
+
+                    current_win = latest_win.clone();
+                    current_orca_pane = if adapters::orca::is_orca_app(&current_win) {
+                        adapters::current_cached_orca_pane_target()
+                    } else {
+                        None
+                    };
+                    current_pid = latest_win.pid;
+                    current_display = next_display;
+                    current_context_key = latest_key;
+                    *target_pid_clone.lock() = current_pid;
+                    *target_app_name_clone.lock() = current_display.clone();
+                    *target_context_key_clone.lock() = current_context_key.clone();
+                    let (refreshed_prompt, _) = build_active_whisper_prompt(&st, &stt_cfg);
+                    *initial_prompt_clone.lock() = refreshed_prompt;
+
+                    if mode_changed {
+                        let msg = if next_dictates {
+                            let ptt = format_hotkey_label_for_platform(&cur_hotkeys.push_to_talk);
+                            format!("Live dictating into {current_display} — tap {ptt} to stop")
+                        } else {
+                            format_ask_listening_message(
+                                &cur_stt_cfg,
+                                &cur_hotkeys,
+                                &latest_win.app_name,
+                                true,
+                                false,
+                            )
+                        };
+                        let _ = st.events_tx.send(HudEvent::VoiceStateChanged {
+                            state: VoiceState::Listening,
+                            level: 0.0,
+                            message: Some(msg),
+                        });
+                    }
+                    }
+                }
+            }
+
+            // Explicit Send Now (`⌥↩` / Send Now button) while dictating into an external app:
+            // immediately cancel any countdown, strip any trailing spoken submit keyword, inject
+            // the app's submit key (`Return` or `Cmd+Return`), and start a clean next episode.
+            if current_dictates_to_app && send_ask_requested_clone.swap(false, Ordering::SeqCst) {
+                let cur_stt_cfg = st.settings.read().stt.clone();
+                let res = crate::adapters_ext::resolve_dictation_submit_for_window(
+                    &st,
+                    &current_win,
+                    &cur_stt_cfg,
+                );
+                let had_cd = dictation_countdown.take().is_some();
+                if had_cd {
+                    set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                }
+                pending_dictation_keyword_confirm = None;
+                let draft = engine.typed_text.trim().to_string();
+                if !draft.is_empty() || had_cd {
+                    let strip_plan = active_ask_send_keyword(&cur_stt_cfg).and_then(|kw| {
+                        dictation_core::plan_external_keyword_strip(&engine.typed_text, &kw)
+                    });
+                    let (kw_strip, final_text) = match strip_plan {
+                        Some((bs, suffix, cleaned)) => (Some((bs, suffix)), cleaned),
+                        None => (None, draft),
+                    };
+                    let delivered = execute_external_dictation_submit(
+                        current_pid,
+                        res.submit_key,
+                        kw_strip,
+                    )
+                    .await;
+                    if delivered {
+                        last_injected_at = Some(std::time::Instant::now());
+                        last_word_injected_at = None;
+                        recently_interrupted_dictation_countdown = None;
+                        first_user_interaction_at = None;
+                        explicit_auto_send_cancel = false;
+                        dictation_first_speech_samples = None;
+                        dictation_last_speech_samples = 0;
+                        dictation_last_speech_at = None;
+                        dictation_last_transcribed_samples = 0;
+                        dictation_last_eval_samples = 0;
+                        dictation_last_eval_text.clear();
+                        dictation_hold_retry_at_ms = None;
+                        auto_send_suppressed_until_speech = false;
+                        let send_now_prompt = initial_prompt_clone.lock().clone();
+                        if auto_armed {
+                            seal_submitted_dictation_card_only(
+                                &st,
+                                &current_card_id,
+                                &current_display,
+                                &final_text,
+                                "sent",
+                                format!("✓ Sent to {current_display}"),
+                                engine.window_start_sample,
+                                last_sample_count,
+                                send_now_prompt,
+                                None,
+                            );
+                            stop_clone.store(true, Ordering::Relaxed);
+                            crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                st.clone(),
+                                stop_clone.clone(),
+                            );
+                            break;
+                        }
+                        seal_submitted_dictation_and_open_next(
+                            &st,
+                            &mut current_card_id,
+                            &card_id_clone,
+                            &current_display,
+                            &current_meta,
+                            &final_text,
+                            "sent",
+                            format!("✓ Sent to {current_display}"),
+                            &trace_clone,
+                            &mut engine,
+                            &typed_clone,
+                            &engine_snapshot_clone,
+                            last_sample_count,
+                            send_now_prompt,
+                            None,
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            // When continuous voice is currently focused on an Ask HUD app (e.g. Chrome),
+            // check for an explicit Send request (`⌥↩` / `⌘⇧A` / Send button) BEFORE starting
+            // another streaming pass so the spoken question dispatches immediately while
+            // keeping continuous voice ready.
+            if !current_dictates_to_app && send_ask_requested_clone.swap(false, Ordering::SeqCst) {
+                let mut draft = if !engine.typed_text.trim().is_empty() {
+                    engine.typed_text.trim().to_string()
+                } else {
+                    engine.last_transcript.trim().to_string()
+                };
+                let audio_for_send = st.audio.clone();
+                let req_win = engine.window_start_sample;
+                let snap_for_send = tokio::task::spawn_blocking(move || {
+                    audio_for_send
+                        .snapshot_pcm_16khz_window_if_ready(req_win, 3_200, 0, 0, usize::MAX)
+                        .ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                let mut reset_sample_count = last_sample_count;
+                if let Some((total_len, maybe_pcm)) = snap_for_send {
+                    reset_sample_count = total_len.max(last_sample_count);
+                    if draft.is_empty() {
+                        if let Some(pcm) = maybe_pcm {
+                            let progress_tx = st.events_tx.clone();
+                            if let Ok((txt, _, _)) = transcribe_embedded_whisper_pcm_with_options(
+                                &stt_cfg,
+                                pcm,
+                                None,
+                                true,
+                                true,
+                                Some(stop_clone.clone()),
+                                move |p| {
+                                    emit_whisper_download_progress(&progress_tx, p, true);
+                                },
+                            )
+                            .await
+                            {
+                                let cleaned = text_pipeline.apply(txt.trim());
+                                if !is_ptt_noise(&cleaned) {
+                                    draft = cleaned;
+                                }
+                            }
+                        }
+                    }
+                }
+                let (cur_stt_cfg, cur_hotkeys) = {
+                    let s = st.settings.read();
+                    (s.stt.clone(), s.hotkeys.clone())
+                };
+                let final_question = match apply_ask_send_keyword_strip(&draft, &cur_stt_cfg) {
+                    AskKeywordStripOutcome::Stripped { prompt, .. } => prompt,
+                    AskKeywordStripOutcome::EmptyAfterStrip { .. } => String::new(),
+                    AskKeywordStripOutcome::Unchanged(t) => t,
+                };
+                let final_question =
+                    combine_ask_amend_prompt(ask_amend_prefix.as_deref(), &final_question);
+                if !final_question.trim().is_empty() {
+                    let sent_prompt = final_question.trim().to_string();
+                    let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
+                        TranscriptSegment::new(
+                            TranscriptSpeaker::User,
+                            TranscriptSource::PushToTalk,
+                            sent_prompt.clone(),
+                        ),
+                    ));
+                    spawn_route_prompt_with_capture(
+                        st.clone(),
+                        Some(sent_prompt),
+                        None,
+                        Some(AgentTargetKind::DirectVlm),
+                        None,
+                        "voice".to_string(),
+                        None,
+                        Vec::new(),
+                        None,
+                    );
+                    last_sample_count = reset_sample_count;
+                    engine.reset_for_context_switch(reset_sample_count);
+                    pending_ask_keyword_confirm = None;
+                    ask_first_speech_samples = None;
+                    ask_last_speech_samples = 0;
+                    ask_last_speech_at = None;
+                    ask_last_transcribed_samples = 0;
+                    ask_last_eval_samples = 0;
+                    ask_last_eval_text.clear();
+                    ask_hold_retry_at_ms = None;
+                    if ask_countdown.take().is_some() {
+                        set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                    }
+                    ask_amend_prefix = None;
+                    last_auto_sent_ask = None;
+                    typed_clone.lock().clear();
+                    *engine_snapshot_clone.lock() = engine.clone();
+                    let updated = {
+                        let mut guard = st.cards.write();
+                        if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id) {
+                            c.markdown.clear();
+                            c.subtitle = Some(format_ask_card_hint(
+                                &cur_stt_cfg,
+                                &cur_hotkeys,
+                                &current_display,
+                            ));
+                            c.updated_at = Utc::now();
+                            Some(c.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(c) = updated {
+                        let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                    }
+                    continue;
+                } else {
+                    let send_key = format_hotkey_label_for_platform(&cur_hotkeys.send_ask);
+                    let _ = st.events_tx.send(HudEvent::VoiceStateChanged {
+                        state: VoiceState::Listening,
+                        level: 0.0,
+                        message: Some(format!(
+                            "Speak your question about {current_display}, then press {send_key} to send"
+                        )),
+                    });
+                }
+            }
+
+            if let Some(since) = last_injected_at {
+                let elapsed = since.elapsed().as_secs_f64();
+                // Latch manual user input occurring strictly AFTER our last live injection and
+                // >= 150ms ago so pressing the stop hotkey itself never false-triggers this flag.
+                if elapsed > 0.25
+                    && seconds_since_last_user_input()
+                        .is_some_and(|idle| idle >= 0.15 && idle + 0.08 < elapsed)
+                {
+                    user_touched_clone.store(true, Ordering::Relaxed);
+                }
+            }
+            let audio = st.audio.clone();
+            let prev_samples = last_sample_count;
+            let req_window_start = engine.window_start_sample;
+            let snap = tokio::task::spawn_blocking(move || {
+                audio.snapshot_pcm_16khz_window_if_ready(
+                    req_window_start,
+                    4_000,
+                    prev_samples,
+                    640, // 40ms granularity for rapid wake-up after silent pauses
+                    usize::MAX,
+                )
+            })
+            .await;
+            let (sample_count, pcm_slice) = match snap {
+                Ok(Ok((len, Some(buf)))) => (len, buf),
+                Ok(Ok((len, None))) => {
+                    if hud_was_focused && len > 0 {
+                        hud_was_focused = false;
+                        last_sample_count = len;
+                        last_injected_at = None;
+                        engine.skip_muted_audio(len);
+                        *engine_snapshot_clone.lock() = engine.clone();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                }
+                _ => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                }
+            };
+            last_sample_count = sample_count;
+            if hud_was_focused {
+                hud_was_focused = false;
+                last_injected_at = None;
+                engine.skip_muted_audio(sample_count);
+                *engine_snapshot_clone.lock() = engine.clone();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                continue;
+            }
+            let base_sample = sample_count.saturating_sub(pcm_slice.len());
+
+            // Continuous Ask HUD mode (e.g., Orca -> Chrome):
+            // 1. Confirm trailing voice send keyword after 250ms quiet tail.
+            // 2. Smart Auto-Send (Smart Turn v3 + linguistic completeness + desktop cues) with
+            //    cancellable countdown and 1.8s Continue-to-Amend recovery.
+            if !current_dictates_to_app {
+                let (cur_stt_cfg, cur_hotkeys) = {
+                    let s = st.settings.read();
+                    (s.stt.clone(), s.hotkeys.clone())
+                };
+                let speech_gate = (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
+                let recent_len = sample_count.saturating_sub(prev_samples).min(pcm_slice.len());
+                let recent_chunk = &pcm_slice[pcm_slice.len().saturating_sub(recent_len)..];
+                let recent_scan_len = recent_len.max(4_096).min(pcm_slice.len());
+                let recent_scan = &pcm_slice[pcm_slice.len().saturating_sub(recent_scan_len)..];
+                let recent_is_speech = (!recent_chunk.is_empty()
+                    && dictation_core::compute_rms(recent_chunk) >= speech_gate)
+                    || (!recent_scan.is_empty() && engine.has_speech_in_slice(recent_scan));
+
+                if recent_is_speech {
+                    auto_armed_last_activity_at = std::time::Instant::now();
+                    auto_send_suppressed_until_speech = false;
+                    if ask_first_speech_samples.is_none() {
+                        ask_first_speech_samples = Some(sample_count);
+                    }
+                    ask_last_speech_samples = sample_count;
+                    ask_last_speech_at = Some(std::time::Instant::now());
+                    ask_hold_retry_at_ms = None;
+                    if ask_countdown.take().is_some() {
+                        set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                    }
+                    // Continue-to-Amend: if the user resumes speaking within 1.8s of an
+                    // automatic send, abort the partial LLM stream and combine the prompt!
+                    if let Some(prev_sent) = last_auto_sent_ask.take() {
+                        if prev_sent.sent_at.elapsed().as_millis()
+                            <= ASK_AUTO_SEND_AMEND_WINDOW_MS as u128
+                        {
+                            tracing::info!(
+                                prev_prompt = %prev_sent.prompt,
+                                "continuous Ask Continue-to-Amend triggered — aborting partial stream"
+                            );
+                            abort_recent_auto_sent_ask(&st, &prev_sent.pre_send_card_ids);
+                            ask_amend_prefix = Some(prev_sent.prompt);
+                        }
+                    }
+                } else if let Some(ref prev_sent) = last_auto_sent_ask {
+                    if prev_sent.sent_at.elapsed().as_millis()
+                        > ASK_AUTO_SEND_AMEND_WINDOW_MS as u128
+                    {
+                        last_auto_sent_ask = None;
+                    }
+                }
+
+                if let Some((seen_at_samples, ref _matched_kw, ref stripped_prompt)) =
+                    pending_ask_keyword_confirm.clone()
+                {
+                    let tail_quiet_samples: usize = 4_000;
+                    let tail_start = pcm_slice.len().saturating_sub(tail_quiet_samples);
+                    let tail_is_quiet = pcm_slice.len() >= tail_quiet_samples
+                        && dictation_core::compute_rms(&pcm_slice[tail_start..]) < speech_gate;
+                    if tail_is_quiet
+                        && sample_count.saturating_sub(seen_at_samples) >= tail_quiet_samples
+                        && !stripped_prompt.trim().is_empty()
+                    {
+                        let prompt = combine_ask_amend_prompt(
+                            ask_amend_prefix.as_deref(),
+                            stripped_prompt.trim(),
+                        );
+                        pending_ask_keyword_confirm = None;
+                        ask_first_speech_samples = None;
+                        ask_last_speech_samples = 0;
+                        ask_last_speech_at = None;
+                        ask_last_transcribed_samples = 0;
+                        ask_last_eval_samples = 0;
+                        ask_last_eval_text.clear();
+                        ask_hold_retry_at_ms = None;
+                        if ask_countdown.take().is_some() {
+                            set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                        }
+                        ask_amend_prefix = None;
+                        last_auto_sent_ask = None;
+                        let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
+                            TranscriptSegment::new(
+                                TranscriptSpeaker::User,
+                                TranscriptSource::PushToTalk,
+                                prompt.clone(),
+                            ),
+                        ));
+                        spawn_route_prompt_with_capture(
+                            st.clone(),
+                            Some(prompt),
+                            None,
+                            Some(AgentTargetKind::DirectVlm),
+                            None,
+                            "voice".to_string(),
+                            None,
+                            Vec::new(),
+                            None,
+                        );
+                        engine.reset_for_context_switch(sample_count);
+                        typed_clone.lock().clear();
+                        *engine_snapshot_clone.lock() = engine.clone();
+                        let updated = {
+                            let mut guard = st.cards.write();
+                            if let Some(c) =
+                                guard.iter_mut().find(|c| c.id == current_card_id)
+                            {
+                                c.markdown.clear();
+                                c.subtitle = Some(format_ask_card_hint(
+                                    &cur_stt_cfg,
+                                    &cur_hotkeys,
+                                    &current_display,
+                                ));
+                                c.updated_at = Utc::now();
+                                Some(c.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(c) = updated {
+                            let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        continue;
+                    }
+                }
+
+                // Active Smart Auto-Send countdown check: fire once the timer completes cleanly.
+                if let Some(cd) = ask_countdown.as_ref() {
+                    if cd.started_at.elapsed().as_millis() >= cd.total_ms as u128 {
+                        let fired = ask_countdown.take().unwrap();
+                        set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                        let pre_send_card_ids: std::collections::HashSet<String> =
+                            st.cards.read().iter().map(|c| c.id.clone()).collect();
+                        tracing::info!(
+                            score = format!("{:.2}", fired.score),
+                            smart_turn = fired.used_smart_turn,
+                            prompt = %fired.prompt,
+                            "continuous Ask Smart Auto-Send firing"
+                        );
+                        let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
+                            TranscriptSegment::new(
+                                TranscriptSpeaker::User,
+                                TranscriptSource::PushToTalk,
+                                fired.prompt.clone(),
+                            ),
+                        ));
+                        spawn_route_prompt_with_capture(
+                            st.clone(),
+                            Some(fired.prompt.clone()),
+                            None,
+                            Some(AgentTargetKind::DirectVlm),
+                            None,
+                            "voice".to_string(),
+                            None,
+                            Vec::new(),
+                            None,
+                        );
+                        last_auto_sent_ask = Some(LastAutoSentAsk {
+                            sent_at: std::time::Instant::now(),
+                            prompt: fired.prompt,
+                            pre_send_card_ids,
+                        });
+                        ask_amend_prefix = None;
+                        ask_first_speech_samples = None;
+                        ask_last_speech_samples = 0;
+                        ask_last_speech_at = None;
+                        ask_last_transcribed_samples = 0;
+                        ask_last_eval_samples = 0;
+                        ask_last_eval_text.clear();
+                        ask_hold_retry_at_ms = None;
+                        pending_ask_keyword_confirm = None;
+                        engine.reset_for_context_switch(sample_count);
+                        typed_clone.lock().clear();
+                        *engine_snapshot_clone.lock() = engine.clone();
+                        let updated = {
+                            let mut guard = st.cards.write();
+                            if let Some(c) =
+                                guard.iter_mut().find(|c| c.id == current_card_id)
+                            {
+                                c.markdown.clear();
+                                c.subtitle = Some(format_ask_card_hint(
+                                    &cur_stt_cfg,
+                                    &cur_hotkeys,
+                                    &current_display,
+                                ));
+                                c.updated_at = Utc::now();
+                                Some(c.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(c) = updated {
+                            let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        continue;
+                    }
+                } else if cur_stt_cfg.ask_auto_send_enabled
+                    && !auto_send_suppressed_until_speech
+                    && pending_ask_keyword_confirm.is_none()
+                    && !recent_is_speech
+                {
+                    let silence_ms = ask_last_speech_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    let raw_draft = if !engine.typed_text.trim().is_empty() {
+                        engine.typed_text.trim().to_string()
+                    } else {
+                        engine.last_transcript.trim().to_string()
+                    };
+                    let candidate =
+                        combine_ask_amend_prompt(ask_amend_prefix.as_deref(), &raw_draft);
+                    let has_unevaluated_ask = !candidate.trim().is_empty()
+                        && (candidate != ask_last_eval_text
+                            || (ask_last_speech_samples > 0
+                                && ask_last_transcribed_samples >= ask_last_speech_samples
+                                && ask_last_eval_samples < ask_last_speech_samples));
+                    let due_hold_retry = ask_hold_retry_at_ms
+                        .is_some_and(|target_ms| silence_ms >= target_ms)
+                        && !candidate.trim().is_empty();
+                    if (has_unevaluated_ask && silence_ms >= 400) || due_hold_retry {
+                        ask_last_eval_samples = ask_last_speech_samples
+                            .max(ask_last_transcribed_samples)
+                            .max(sample_count);
+                        ask_last_eval_text = candidate.clone();
+                        ask_hold_retry_at_ms = None;
+                        let tail_8s = dictation_core::slice_smart_turn_audio_window(
+                            &pcm_slice,
+                            base_sample,
+                            ask_last_speech_samples,
+                        );
+                        let speech_secs = ask_first_speech_samples
+                            .map(|s| sample_count.saturating_sub(s) as f32 / 16_000.0)
+                            .unwrap_or(0.0);
+                        let focused_editable = st
+                            .focused_window
+                            .read()
+                            .as_ref()
+                            .and_then(|w| w.focused_element_editable)
+                            .unwrap_or(false);
+                        let eval = dictation_core::apply_sustained_silence_override(
+                            evaluate_ask_auto_send_turn(
+                                &st,
+                                tail_8s,
+                                candidate.clone(),
+                                current_pid,
+                                focused_editable,
+                                speech_secs,
+                            )
+                            .await,
+                            silence_ms,
+                        );
+                        if let dictation_core::TurnDecision::WaitMs(target_wait_ms) = eval.decision
+                        {
+                            let remaining_ms =
+                                target_wait_ms.saturating_sub(silence_ms).max(450);
+                            let used_smart_turn = eval.acoustic_eou.is_some();
+                            set_ask_card_countdown_metadata(
+                                &st,
+                                &current_card_id,
+                                Some((remaining_ms, eval.combined_score, used_smart_turn)),
+                            );
+                            ask_countdown = Some(AskAutoSendCountdown {
+                                started_at: std::time::Instant::now(),
+                                total_ms: remaining_ms,
+                                prompt: candidate,
+                                score: eval.combined_score,
+                                used_smart_turn,
+                            });
+                        } else {
+                            // Schedule a genuine sustained-silence re-check so early acoustic Holds
+                            // or mid-silence pause-polish updates never stall finished questions.
+                            ask_hold_retry_at_ms =
+                                dictation_core::next_hold_retry_silence_ms(&eval, silence_ms);
+                        }
+                    }
+                }
+            } else {
+                // External App Dictation (e.g., Orca, Claude, ChatGPT, Slack, Terminal):
+                // 1. Track speech pauses & immediately abort any active countdown if the user
+                //    resumes speaking or touches keyboard/mouse.
+                // 2. Confirm trailing spoken submit keyword ("send it") after 250ms quiet tail,
+                //    backspace-strip the trigger phrase, and press Enter / Cmd+Enter.
+                // 3. For allowlisted Safe Auto-Submit apps (Orca, Claude, ChatGPT, etc.), run
+                //    Smart Turn v3 end-of-turn detection with a visible, cancellable countdown.
+                let cur_stt_cfg = st.settings.read().stt.clone();
+                let submit_res = crate::adapters_ext::resolve_dictation_submit_for_window(
+                    &st,
+                    &current_win,
+                    &cur_stt_cfg,
+                );
+                let speech_gate = (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
+                let recent_len = sample_count.saturating_sub(prev_samples).min(pcm_slice.len());
+                let recent_chunk = &pcm_slice[pcm_slice.len().saturating_sub(recent_len)..];
+                // Use Silero-backed `engine.has_speech_in_slice` on a ~256ms tail window so
+                // low-gain microphones (e.g. Fifine USB mics at ~0.001-0.009 raw RMS) accurately
+                // detect speech activity and post-speech silence for Smart Turn auto-submit.
+                let recent_scan_len = recent_len.max(4_096).min(pcm_slice.len());
+                let recent_scan = &pcm_slice[pcm_slice.len().saturating_sub(recent_scan_len)..];
+                let recent_is_speech = (!recent_chunk.is_empty()
+                    && dictation_core::compute_rms(recent_chunk) >= speech_gate)
+                    || (!recent_scan.is_empty() && engine.has_speech_in_slice(recent_scan));
+
+                if recent_is_speech {
+                    auto_armed_last_activity_at = std::time::Instant::now();
+                    auto_send_suppressed_until_speech = false;
+                    explicit_auto_send_cancel = false;
+                    recently_interrupted_dictation_countdown = None;
+                    first_user_interaction_at = None;
+                    if current_orca_pane.is_none() && adapters::orca::is_orca_app(&current_win) {
+                        current_orca_pane = adapters::current_cached_orca_pane_target();
+                    }
+                    if dictation_first_speech_samples.is_none() {
+                        dictation_first_speech_samples = Some(sample_count);
+                    }
+                    dictation_last_speech_samples = sample_count;
+                    dictation_last_speech_at = Some(std::time::Instant::now());
+                    dictation_hold_retry_at_ms = None;
+                    if dictation_countdown.take().is_some() {
+                        set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                    }
+                } else if user_interacted_since(last_injected_at) {
+                    first_user_interaction_at.get_or_insert_with(std::time::Instant::now);
+                    if let Some(cd) = dictation_countdown.take() {
+                        set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                        // Preserve briefly so a click/Cmd+Tab that triggers SwitchContext ~50-250ms
+                        // later still completes "Fire & Walk Away" instead of dropping the submit.
+                        recently_interrupted_dictation_countdown =
+                            Some((cd, std::time::Instant::now()));
+                        auto_send_suppressed_until_speech = true;
+                    }
+                    pending_dictation_keyword_confirm = None;
+                }
+
+                // Confirm pending trailing spoken submit keyword after 250ms quiet tail.
+                if let Some((seen_at_samples, bs, ref suffix, ref cleaned, submit_key)) =
+                    pending_dictation_keyword_confirm.clone()
+                {
+                    let tail_quiet_samples: usize = 4_000;
+                    let tail_start = pcm_slice.len().saturating_sub(tail_quiet_samples);
+                    let tail_is_quiet = pcm_slice.len() >= tail_quiet_samples
+                        && dictation_core::compute_rms(&pcm_slice[tail_start..]) < speech_gate
+                        && !engine.has_speech_in_slice(&pcm_slice[tail_start..]);
+                    if tail_is_quiet
+                        && sample_count.saturating_sub(seen_at_samples) >= tail_quiet_samples
+                        && !cleaned.trim().is_empty()
+                    {
+                        pending_dictation_keyword_confirm = None;
+                        if dictation_countdown.take().is_some() {
+                            set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                        }
+                        let delivered = execute_external_dictation_submit(
+                            current_pid,
+                            submit_key,
+                            Some((bs, suffix.clone())),
+                        )
+                        .await;
+                        if delivered {
+                            last_injected_at = Some(std::time::Instant::now());
+                            last_word_injected_at = None;
+                            recently_interrupted_dictation_countdown = None;
+                            first_user_interaction_at = None;
+                            explicit_auto_send_cancel = false;
+                            dictation_first_speech_samples = None;
+                            dictation_last_speech_samples = 0;
+                            dictation_last_speech_at = None;
+                            dictation_last_transcribed_samples = 0;
+                            dictation_last_eval_samples = 0;
+                            dictation_last_eval_text.clear();
+                            dictation_hold_retry_at_ms = None;
+                            auto_send_suppressed_until_speech = false;
+                            let kw_pcm = if cur_stt_cfg.data_collection.mode
+                                == VoiceDataCollectionMode::LocalOnly
+                            {
+                                Some(slice_live_utterance_pcm(
+                                    base_sample,
+                                    &pcm_slice,
+                                    engine.window_start_sample,
+                                ))
+                            } else {
+                                None
+                            };
+                            let kw_prompt = initial_prompt_clone.lock().clone();
+                            if auto_armed {
+                                seal_submitted_dictation_card_only(
+                                    &st,
+                                    &current_card_id,
+                                    &current_display,
+                                    cleaned,
+                                    "sent",
+                                    format!("✓ Sent to {current_display}"),
+                                    engine.window_start_sample,
+                                    sample_count,
+                                    kw_prompt,
+                                    kw_pcm,
+                                );
+                                stop_clone.store(true, Ordering::Relaxed);
+                                crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                    st.clone(),
+                                    stop_clone.clone(),
+                                );
+                                break;
+                            }
+                            seal_submitted_dictation_and_open_next(
+                                &st,
+                                &mut current_card_id,
+                                &card_id_clone,
+                                &current_display,
+                                &current_meta,
+                                cleaned,
+                                "sent",
+                                format!("✓ Sent to {current_display}"),
+                                &trace_clone,
+                                &mut engine,
+                                &typed_clone,
+                                &engine_snapshot_clone,
+                                sample_count,
+                                kw_prompt,
+                                kw_pcm,
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            continue;
+                        }
+                    }
+                }
+
+                // Active Smart Turn auto-submit countdown expiry check (skipped in SwitchOnly armed mode).
+                if let Some(cd) = dictation_countdown.as_ref() {
+                    if !cd.armed_only
+                        && cd.started_at.elapsed().as_millis() >= cd.total_ms as u128
+                    {
+                        let fired = dictation_countdown.take().unwrap();
+                        set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                        tracing::info!(
+                            score = format!("{:.2}", fired.score),
+                            smart_turn = fired.used_smart_turn,
+                            target = %fired.target_display,
+                            "external dictation Smart Auto-Submit firing"
+                        );
+                        let delivered = execute_external_dictation_submit(
+                            fired.target_pid,
+                            fired.submit_key,
+                            None,
+                        )
+                        .await;
+                        if delivered {
+                            let final_submitted = if !engine.typed_text.trim().is_empty() {
+                                engine.typed_text.trim().to_string()
+                            } else {
+                                fired.typed_text.clone()
+                            };
+                            last_injected_at = Some(std::time::Instant::now());
+                            last_word_injected_at = None;
+                            recently_interrupted_dictation_countdown = None;
+                            first_user_interaction_at = None;
+                            explicit_auto_send_cancel = false;
+                            dictation_first_speech_samples = None;
+                            dictation_last_speech_samples = 0;
+                            dictation_last_speech_at = None;
+                            dictation_last_transcribed_samples = 0;
+                            dictation_last_eval_samples = 0;
+                            dictation_last_eval_text.clear();
+                            dictation_hold_retry_at_ms = None;
+                            auto_send_suppressed_until_speech = false;
+                            let auto_pcm = if cur_stt_cfg.data_collection.mode
+                                == VoiceDataCollectionMode::LocalOnly
+                            {
+                                Some(slice_live_utterance_pcm(
+                                    base_sample,
+                                    &pcm_slice,
+                                    engine.window_start_sample,
+                                ))
+                            } else {
+                                None
+                            };
+                            let auto_prompt = initial_prompt_clone.lock().clone();
+                            if auto_armed {
+                                seal_submitted_dictation_card_only(
+                                    &st,
+                                    &current_card_id,
+                                    &current_display,
+                                    &final_submitted,
+                                    "sent",
+                                    format!("✓ Auto-sent to {current_display}"),
+                                    engine.window_start_sample,
+                                    sample_count,
+                                    auto_prompt,
+                                    auto_pcm,
+                                );
+                                stop_clone.store(true, Ordering::Relaxed);
+                                crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                    st.clone(),
+                                    stop_clone.clone(),
+                                );
+                                break;
+                            }
+                            seal_submitted_dictation_and_open_next(
+                                &st,
+                                &mut current_card_id,
+                                &card_id_clone,
+                                &current_display,
+                                &current_meta,
+                                &final_submitted,
+                                "sent",
+                                format!("✓ Auto-sent to {current_display}"),
+                                &trace_clone,
+                                &mut engine,
+                                &typed_clone,
+                                &engine_snapshot_clone,
+                                sample_count,
+                                auto_prompt,
+                                auto_pcm,
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            continue;
+                        }
+                    }
+                } else if submit_res.policy == dictation_core::DictationSubmitPolicy::AutoSubmit
+                    && !auto_send_suppressed_until_speech
+                    && pending_dictation_keyword_confirm.is_none()
+                    && !recent_is_speech
+                    && !user_interacted_since(last_injected_at)
+                {
+                    let candidate = engine.typed_text.trim().to_string();
+                    let has_unevaluated_update = !candidate.is_empty()
+                        && (candidate != dictation_last_eval_text
+                            || dictation_last_eval_samples
+                                < dictation_last_speech_samples
+                                    .max(dictation_last_transcribed_samples));
+                    let speech_silence_ms = dictation_last_speech_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(u64::MAX);
+                    let word_type_silence_ms = last_word_injected_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(u64::MAX);
+                    let inject_settle_ok = last_injected_at
+                        .map(|t| t.elapsed().as_millis() >= 120)
+                        .unwrap_or(true);
+                    let silence_ms = speech_silence_ms.min(word_type_silence_ms);
+                    let due_hold_retry = dictation_hold_retry_at_ms
+                        .is_some_and(|target_ms| silence_ms >= target_ms)
+                        && !candidate.is_empty();
+                    if inject_settle_ok
+                        && ((has_unevaluated_update && (400..u64::MAX).contains(&silence_ms))
+                            || due_hold_retry)
+                    {
+                        dictation_last_eval_samples = dictation_last_speech_samples
+                            .max(dictation_last_transcribed_samples)
+                            .max(sample_count);
+                        dictation_last_eval_text = candidate.clone();
+                        dictation_hold_retry_at_ms = None;
+                        let can_accel = cur_stt_cfg.auto_submit_accelerate_on_switch
+                            && submit_res.can_accelerate_on_switch;
+                        if cur_stt_cfg.dictation_auto_submit_mode
+                            == shared_types::DictationAutoSubmitMode::SwitchOnly
+                        {
+                            if can_accel {
+                                if adapters::orca::is_orca_app(&current_win) {
+                                    current_orca_pane = adapters::current_cached_orca_pane_target();
+                                }
+                                set_dictation_card_countdown_metadata(
+                                    &st,
+                                    &current_card_id,
+                                    &current_display,
+                                    true,
+                                    true,
+                                    Some((0, 1.0, false)),
+                                );
+                                dictation_countdown = Some(DictationAutoSubmitCountdown {
+                                    started_at: std::time::Instant::now(),
+                                    total_ms: 0,
+                                    armed_only: true,
+                                    typed_text: candidate,
+                                    score: 1.0,
+                                    used_smart_turn: false,
+                                    submit_key: submit_res.submit_key,
+                                    can_accelerate_on_switch: true,
+                                    target_pid: current_pid,
+                                    target_display: current_display.clone(),
+                                    orca_pane: current_orca_pane.clone(),
+                                });
+                            }
+                        } else {
+                            let tail_8s = dictation_core::slice_smart_turn_audio_window(
+                                &pcm_slice,
+                                base_sample,
+                                dictation_last_speech_samples,
+                            );
+                            let speech_secs = dictation_first_speech_samples
+                                .map(|s| sample_count.saturating_sub(s) as f32 / 16_000.0)
+                                .unwrap_or(1.0);
+                            // In external dictation mode, the user is intentionally dictating into
+                            // an editable prompt box (e.g. Orca / Claude), so pass `focused_editable: false`
+                            // to turn_detector's suppression guard which otherwise assumes editing a doc.
+                            let eval = dictation_core::apply_sustained_silence_override(
+                                evaluate_ask_auto_send_turn(
+                                    &st,
+                                    tail_8s,
+                                    candidate.clone(),
+                                    current_pid,
+                                    false,
+                                    speech_secs,
+                                )
+                                .await,
+                                silence_ms,
+                            );
+                            let remaining_ms_opt = dictation_core::external_dictation_remaining_ms(
+                                eval.decision,
+                                eval.combined_score,
+                                silence_ms,
+                            );
+                            trace_clone.lock().record_turn_eval(
+                                &candidate,
+                                &eval,
+                                silence_ms,
+                                due_hold_retry,
+                                remaining_ms_opt,
+                            );
+                            tracing::info!(
+                                target = %current_display,
+                                candidate = %candidate,
+                                decision = ?eval.decision,
+                                combined = format!("{:.2}", eval.combined_score),
+                                syntactic = format!("{:.2}", eval.syntactic_score),
+                                acoustic_eou = ?eval.acoustic_eou,
+                                suppressed = ?eval.suppressed_reason,
+                                silence_ms,
+                                remaining_ms = ?remaining_ms_opt,
+                                due_hold_retry,
+                                "external dictation Smart Turn evaluated"
+                            );
+                            if let Some(remaining_ms) = remaining_ms_opt {
+                                let used_smart_turn = eval.acoustic_eou.is_some();
+                                if adapters::orca::is_orca_app(&current_win) {
+                                    current_orca_pane = adapters::current_cached_orca_pane_target();
+                                }
+                                set_dictation_card_countdown_metadata(
+                                    &st,
+                                    &current_card_id,
+                                    &current_display,
+                                    can_accel,
+                                    false,
+                                    Some((remaining_ms, eval.combined_score, used_smart_turn)),
+                                );
+                                dictation_countdown = Some(DictationAutoSubmitCountdown {
+                                    started_at: std::time::Instant::now(),
+                                    total_ms: remaining_ms,
+                                    armed_only: false,
+                                    typed_text: candidate,
+                                    score: eval.combined_score,
+                                    used_smart_turn,
+                                    submit_key: submit_res.submit_key,
+                                    can_accelerate_on_switch: can_accel,
+                                    target_pid: current_pid,
+                                    target_display: current_display.clone(),
+                                    orca_pane: current_orca_pane.clone(),
+                                });
+                            } else {
+                                // Schedule a genuine sustained-silence re-check so early acoustic
+                                // Holds or mid-silence pause-polish updates never stall finished
+                                // questions/imperatives.
+                                dictation_hold_retry_at_ms =
+                                    dictation_core::next_hold_retry_silence_ms(&eval, silence_ms);
+                            }
+                        }
+                    }
+                }
+                // Focus-Armed Always-On idle standby return: after sustained silence with no
+                // pending auto-submit countdown or keyword confirmation, return cleanly to silent
+                // Silero VAD standby so the Metal GPU is freed immediately for Anchor Pill.
+                if auto_armed
+                    && dictation_countdown.is_none()
+                    && pending_dictation_keyword_confirm.is_none()
+                    && !recent_is_speech
+                {
+                    let standby_secs = cur_stt_cfg.always_on_idle_standby_secs.clamp(2, 30);
+                    if auto_armed_last_activity_at.elapsed()
+                        >= std::time::Duration::from_secs(standby_secs)
+                    {
+                        let typed = engine.typed_text.trim().to_string();
+                        if typed.is_empty() {
+                            st.dismiss_card(&current_card_id);
+                        } else {
+                            {
+                                let mut guard = st.cards.write();
+                                if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id)
+                                {
+                                    c.subtitle = Some(format!("Dictated into {current_display}"));
+                                }
+                            }
+                            st.finish_card_if_streaming(
+                                &current_card_id,
+                                HudCardStatus::Done,
+                                Some(typed.clone()),
+                            );
+                            let idle_pcm = if cur_stt_cfg.data_collection.mode
+                                == VoiceDataCollectionMode::LocalOnly
+                            {
+                                Some(slice_live_utterance_pcm(
+                                    base_sample,
+                                    &pcm_slice,
+                                    engine.window_start_sample,
+                                ))
+                            } else {
+                                None
+                            };
+                            spawn_live_dictation_voice_dataset_recording(
+                                st.clone(),
+                                current_card_id.clone(),
+                                typed,
+                                engine.window_start_sample,
+                                sample_count,
+                                initial_prompt_clone.lock().clone(),
+                                idle_pcm,
+                            );
+                        }
+                        stop_clone.store(true, Ordering::Relaxed);
+                        crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                            st.clone(),
+                            stop_clone.clone(),
+                        );
+                        break;
+                    }
+                }
+            }
+
+            let mut post_pass_hud_preview: Option<String> = None;
+            let mut post_pass_was_pause_polish = false;
+            let window_pcm = engine
+                .slice_window_from(base_sample, &pcm_slice)
+                .map(|s| s.to_vec());
+            if window_pcm.is_none() {
+                // Idle-pause primary-model polish (dual-model always-on dictation):
+                // Once streaming has parked asleep after >=800ms of silence, run a single
+                // primary-model (`large-v3-turbo`, beam=3 + context prompt) polish pass so
+                // streaming slips are fixed in place even when dictation is left always on.
+                if let Some(polish_slice) = engine.plan_pause_polish_from(base_sample, &pcm_slice) {
+                    if !user_interacted_since(last_injected_at) {
+                        let polish_pcm = polish_slice.to_vec();
+                        let active_prompt = initial_prompt_clone.lock().clone();
+                        let progress_tx = st.events_tx.clone();
+                        let polish_res = transcribe_embedded_whisper_pcm_detailed(
+                            &stt_cfg,
+                            polish_pcm,
+                            active_prompt.as_deref(),
+                            false,
+                            false,
+                            Some(stop_clone.clone()),
+                            move |p| {
+                                emit_whisper_download_progress(&progress_tx, p, true);
+                            },
+                        )
+                        .await;
+
+                        if stop_clone.load(Ordering::Relaxed) {
+                            *engine_snapshot_clone.lock() = engine.clone();
+                            break;
+                        }
+                        if st.hud_focused.load(Ordering::Relaxed) {
+                            hud_was_focused = true;
+                            *engine_snapshot_clone.lock() = engine.clone();
+                            continue;
+                        }
+
+                        // Verify neither focus, physical keyboard/mouse input, nor resumed speech
+                        // invalidated the cursor during the ~400ms primary-model polish pass.
+                        let context_still_matches = {
+                            let latest = st.focused_window.read().clone();
+                            latest.as_ref().is_none_or(|w| {
+                                let key_ok = w.context_key.is_none()
+                                    || w.context_key == current_context_key;
+                                let pid_ok =
+                                    w.pid.is_none() || current_pid.is_none() || w.pid == current_pid;
+                                key_ok && pid_ok
+                            })
+                        };
+                        let user_touched_input = user_interacted_since(last_injected_at);
+                        let resumed_speech = if context_still_matches && !user_touched_input {
+                            let audio_chk = st.audio.clone();
+                            let tail_opt = tokio::task::spawn_blocking(move || {
+                                audio_chk
+                                    .snapshot_pcm_16khz_window_if_ready(
+                                        sample_count,
+                                        320,
+                                        sample_count,
+                                        320,
+                                        usize::MAX,
+                                    )
+                                    .ok()
+                                    .and_then(|(_, buf)| buf)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            tail_opt
+                                .as_deref()
+                                .is_some_and(|t| engine.has_speech_in_slice(t))
+                        } else {
+                            false
+                        };
+
+                        if context_still_matches && !user_touched_input && !resumed_speech {
+                            if let Ok(res) = polish_res {
+                                *infer_ms_clone.lock() = Some(res.inference_ms);
+                                *model_id_clone.lock() = Some(res.model_id.clone());
+                                let polished_cleaned = text_pipeline.apply(&res.text);
+                                // Suppress speaker-to-mic acoustic bleed (e.g. YouTube/meeting
+                                // playback picked up by the mic while system audio is active)
+                                // before injecting any words into an empty dictation utterance.
+                                let polish_is_sys_echo = engine.typed_text.trim().is_empty()
+                                    && st.is_any_system_audio_session_active()
+                                    && {
+                                        let now_ms =
+                                            st.app_boot_instant.elapsed().as_millis() as u64;
+                                        let sys_active = st.sys_audio.current_level() >= 0.012;
+                                        st.call_echo_dedup.lock().is_mic_echo(
+                                            &polished_cleaned,
+                                            now_ms,
+                                            sys_active,
+                                        )
+                                    };
+                                if polish_is_sys_echo {
+                                    tracing::debug!(
+                                        text = %polished_cleaned,
+                                        "suppressed system-audio speaker bleed in live dictation pause-polish"
+                                    );
+                                } else if let Some(plan) =
+                                    engine.plan_pause_polish_diff(&polished_cleaned)
+                                {
+                                    let typed_ok = if !current_dictates_to_app {
+                                        // Ask HUD mode (e.g. Chrome): never inject keystrokes into the app.
+                                        true
+                                    } else if let Some((backspaces, ref insert)) = plan.delta {
+                                        let insert_for_type = insert.clone();
+                                        let pid_for_type = current_pid;
+                                        let ok = tokio::task::spawn_blocking(move || {
+                                            replace_tail_in_focused_app(
+                                                pid_for_type,
+                                                backspaces,
+                                                &insert_for_type,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or(false);
+                                        if ok {
+                                            let now = std::time::Instant::now();
+                                            last_injected_at = Some(now);
+                                            if backspaces > 0
+                                                || insert.chars().any(|c| c.is_alphanumeric())
+                                            {
+                                                last_word_injected_at = Some(now);
+                                            }
+                                            user_touched_clone.store(false, Ordering::Relaxed);
+                                        }
+                                        ok
+                                    } else {
+                                        false
+                                    };
+                                    let hud_preview = engine.commit_pause_polish(&plan, typed_ok);
+                                    *typed_clone.lock() = engine.typed_text.clone();
+                                    *engine_snapshot_clone.lock() = engine.clone();
+                                    // Keep Smart Turn auto-submit / Ask auto-send in sync after
+                                    // pause-polish (e.g. when `large-v3-turbo` appends terminal
+                                    // `?` or fixes trailing words after a slow streaming pass).
+                                    if current_dictates_to_app {
+                                        dictation_last_transcribed_samples =
+                                            dictation_last_transcribed_samples.max(sample_count);
+                                        if !engine.typed_text.trim().is_empty() {
+                                            if dictation_first_speech_samples.is_none() {
+                                                dictation_first_speech_samples =
+                                                    Some(engine.window_start_sample);
+                                            }
+                                            if dictation_last_speech_at.is_none() {
+                                                dictation_last_speech_at =
+                                                    Some(std::time::Instant::now());
+                                            }
+                                            if plan.delta.is_some() {
+                                                dictation_hold_retry_at_ms = None;
+                                            }
+                                        }
+                                    } else {
+                                        ask_last_transcribed_samples =
+                                            ask_last_transcribed_samples.max(sample_count);
+                                        if !engine.typed_text.trim().is_empty() {
+                                            if ask_first_speech_samples.is_none() {
+                                                ask_first_speech_samples =
+                                                    Some(engine.window_start_sample);
+                                            }
+                                            if ask_last_speech_at.is_none() {
+                                                ask_last_speech_at =
+                                                    Some(std::time::Instant::now());
+                                            }
+                                            if plan.delta.is_some() {
+                                                ask_hold_retry_at_ms = None;
+                                            }
+                                        }
+                                    }
+                                    let live_anomalies = {
+                                        let mut trace = trace_clone.lock();
+                                        trace.record_pass(
+                                            sample_count,
+                                            engine.window_start_sample,
+                                            &res.model_id,
+                                            res.inference_ms,
+                                            &res.text,
+                                            &plan,
+                                            typed_ok,
+                                            engine.typed_text.chars().count(),
+                                        );
+                                        trace.live_anomalies(&engine)
+                                    };
+                                    tracing::debug!(
+                                        model = %res.model_id,
+                                        infer_ms = format_args!("{:.0}", res.inference_ms),
+                                        samples = sample_count,
+                                        win_start = engine.window_start_sample,
+                                        raw = %res.text.trim(),
+                                        delta = ?plan.delta,
+                                        strategy = ?plan.strategy,
+                                        typed_ok,
+                                        typed = %engine.typed_text,
+                                        hud = %hud_preview,
+                                        "live dictation pause polish"
+                                    );
+                                    let updated = {
+                                        let mut guard = st.cards.write();
+                                        if let Some(c) =
+                                            guard.iter_mut().find(|c| c.id == current_card_id)
+                                        {
+                                            if current_dictates_to_app {
+                                                c.subtitle = Some(format!(
+                                                    "Streaming into {current_display} ({} · {:.0}ms polish)",
+                                                    res.model_id, res.inference_ms
+                                                ));
+                                            }
+                                            c.markdown = hud_preview.clone();
+                                            if current_dictates_to_app && !live_anomalies.is_empty() {
+                                                if !c.metadata.is_object() {
+                                                    c.metadata = json!({});
+                                                }
+                                                if let Some(obj) = c.metadata.as_object_mut() {
+                                                    obj.insert(
+                                                        "dictationAnomalies".to_string(),
+                                                        json!(live_anomalies),
+                                                    );
+                                                }
+                                            }
+                                            c.updated_at = Utc::now();
+                                            Some(c.clone())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(c) = updated {
+                                        let _ =
+                                            st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                                    }
+                                    post_pass_hud_preview = Some(hud_preview);
+                                    post_pass_was_pause_polish = true;
+                                }
+                            }
+                        } else {
+                            tracing::debug!(
+                                context_still_matches,
+                                user_touched_input,
+                                resumed_speech,
+                                "skipped pause-polish OS edit due to concurrent user activity"
+                            );
+                        }
+                    }
+                }
+                if post_pass_hud_preview.is_none() {
+                    *engine_snapshot_clone.lock() = engine.clone();
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                }
+            }
+            if let Some(pcm_window) = window_pcm {
+                // Own-Voice Print (Voice Lock) ANE gate (~1.7ms, cached once per utterance):
+                // Rejects YouTube/TV/roommate voices BEFORE touching Whisper Metal GPU or typing.
+                let (vp_enabled, vp_strict_manual, vp_threshold) = {
+                    let s = st.settings.read();
+                    (
+                        s.stt.owner_voice_lock_enabled,
+                        s.stt.owner_voice_lock_strict_manual,
+                        s.stt.owner_voice_lock_threshold,
+                    )
+                };
+                let enforce_owner_lock = vp_enabled
+                    && st.has_active_owner_voiceprint()
+                    && (auto_armed
+                        || vp_strict_manual
+                        || st.is_any_system_audio_session_active());
+                if enforce_owner_lock
+                    && engine.typed_text.trim().is_empty()
+                    && verified_owner_window_start != Some(engine.window_start_sample)
+                    && pcm_window.len() >= dictation_core::OWNER_VERIFY_MIN_SAMPLES
+                {
+                    let st_vp = st.clone();
+                    let pcm_vp = pcm_window.clone();
+                    let verify_opt = tokio::task::spawn_blocking(move || {
+                        crate::owner_voice::verify_owner_pcm(&st_vp, &pcm_vp, vp_threshold)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(outcome) = verify_opt {
+                        if !outcome.is_accepted() {
+                            tracing::info!(
+                                similarity = format!("{:.3}", outcome.similarity()),
+                                rival = ?outcome.rival_similarity(),
+                                threshold = format!("{:.2}", vp_threshold),
+                                auto_armed,
+                                "owner voice lock rejected non-owner utterance before Whisper"
+                            );
+                            engine.reset_for_context_switch(sample_count);
+                            *engine_snapshot_clone.lock() = engine.clone();
+                            continue;
+                        }
+                        verified_owner_window_start = Some(engine.window_start_sample);
+                    }
+                }
+                {
+                    let mut trace = trace_clone.lock();
+                    if trace.has_new_rollover(&engine) {
+                        trace.flush_to_disk("rollover", &engine, None, None);
+                    }
+                }
+                *engine_snapshot_clone.lock() = engine.clone();
+
+            let progress_tx = st.events_tx.clone();
+            // Do NOT pass glossary `initial_prompt` ("Context terms: ...") to quantized streaming
+            // models (`small.en-q5_1`, greedy beam=1): it doubles latency (~90ms -> ~170-300ms) and
+            // degrades common phrases (e.g. "Was this updated?" -> "What's this updated?").
+            // Reserve `initial_prompt` for `large-v3-turbo` (single-model streaming, pause-polish,
+            // and final stop passes) where beam search benefits from screen/vocab context.
+            let streaming_prompt = if dual_model {
+                None
+            } else {
+                initial_prompt_clone.lock().clone()
+            };
+            let stt_res = transcribe_embedded_whisper_pcm_with_options(
+                &stt_cfg,
+                pcm_window,
+                streaming_prompt.as_deref(),
+                true,
+                true,
+                Some(stop_clone.clone()),
+                move |p| {
+                    emit_whisper_download_progress(&progress_tx, p, true);
+                },
+            )
+            .await;
+
+            if stop_clone.load(Ordering::Relaxed) {
+                *engine_snapshot_clone.lock() = engine.clone();
+                break;
+            }
+            if st.hud_focused.load(Ordering::Relaxed) {
+                hud_was_focused = true;
+                continue;
+            }
+
+            if let Ok((transcript, infer_ms, model_used)) = stt_res {
+                *infer_ms_clone.lock() = Some(infer_ms);
+                *model_id_clone.lock() = Some(model_used.clone());
+                let cleaned_transcript = text_pipeline.apply(&transcript);
+                // Re-verify focus, manual keyboard/mouse interaction, and episode-split flags right
+                // before typing so a window switch or click during Whisper inference never injects
+                // backspaces or characters into the wrong app/cursor position.
+                let context_still_matches = {
+                    let latest = st.focused_window.read().clone();
+                    latest.as_ref().is_none_or(|w| {
+                        let key_ok =
+                            w.context_key.is_none() || w.context_key == current_context_key;
+                        let pid_ok =
+                            w.pid.is_none() || current_pid.is_none() || w.pid == current_pid;
+                        key_ok && pid_ok
+                    })
+                };
+                if !context_still_matches
+                    || user_interacted_since(last_injected_at)
+                    || split_episode_clone.load(Ordering::SeqCst)
+                {
+                    *engine_snapshot_clone.lock() = engine.clone();
+                    continue;
+                }
+                // Cross-channel speaker-to-mic echo guard: while system audio (YouTube,
+                // meetings, Dashcam) is being captured, suppress mic transcripts on an empty
+                // utterance that echo recent system-audio speech so speaker bleed never types
+                // into Orca or auto-sends Ask HUD prompts (real user speech with distinct words
+                // passes right through).
+                if engine.typed_text.trim().is_empty()
+                    && st.is_any_system_audio_session_active()
+                    && !cleaned_transcript.trim().is_empty()
+                {
+                    let now_ms = st.app_boot_instant.elapsed().as_millis() as u64;
+                    let sys_active = st.sys_audio.current_level() >= 0.012;
+                    let is_echo = st.call_echo_dedup.lock().is_mic_echo(
+                        &cleaned_transcript,
+                        now_ms,
+                        sys_active,
+                    );
+                    if is_echo {
+                        tracing::debug!(
+                            text = %cleaned_transcript,
+                            "suppressed system-audio speaker bleed in live dictation"
+                        );
+                        engine.reset_for_context_switch(sample_count);
+                        *engine_snapshot_clone.lock() = engine.clone();
+                        continue;
+                    }
+                }
+                if let Some(plan) = engine.plan_pass(sample_count, &cleaned_transcript) {
+                    let typed_ok = if !current_dictates_to_app {
+                        // Ask HUD mode (e.g. Chrome): stream live text to HUD card only;
+                        // never inject OS keystrokes into a browser / non-input app.
+                        true
+                    } else if let Some((backspaces, ref insert)) = plan.delta {
+                        let insert_for_type = insert.clone();
+                        let pid_for_type = current_pid;
+                        let ok = tokio::task::spawn_blocking(move || {
+                            replace_tail_in_focused_app(pid_for_type, backspaces, &insert_for_type)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if ok {
+                            let now = std::time::Instant::now();
+                            last_injected_at = Some(now);
+                            last_word_injected_at = Some(now);
+                            user_touched_clone.store(false, Ordering::Relaxed);
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+
+                    let hud_preview = engine.commit_pass(&plan, typed_ok);
+                    if typed_ok || !cleaned_transcript.trim().is_empty() {
+                        auto_armed_last_activity_at = std::time::Instant::now();
+                    }
+                    *typed_clone.lock() = engine.typed_text.clone();
+                    *engine_snapshot_clone.lock() = engine.clone();
+                    let live_anomalies = {
+                        let mut trace = trace_clone.lock();
+                        trace.record_pass(
+                            sample_count,
+                            engine.window_start_sample,
+                            &model_used,
+                            infer_ms,
+                            &transcript,
+                            &plan,
+                            typed_ok,
+                            engine.typed_text.chars().count(),
+                        );
+                        trace.live_anomalies(&engine)
+                    };
+
+                    tracing::debug!(
+                        model = %model_used,
+                        infer_ms = format_args!("{infer_ms:.0}"),
+                        samples = sample_count,
+                        win_start = engine.window_start_sample,
+                        raw = %transcript.trim(),
+                        delta = ?plan.delta,
+                        strategy = ?plan.strategy,
+                        typed_ok,
+                        typed = %engine.typed_text,
+                        hud = %hud_preview,
+                        ask_mode = !current_dictates_to_app,
+                        "live dictation pass"
+                    );
+
+                    // Show live partial transcript + real GPU ms latency in the HUD card.
+                    {
+                        let updated = {
+                            let mut guard = st.cards.write();
+                            if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id) {
+                                if current_dictates_to_app {
+                                    c.subtitle = Some(format!(
+                                        "Streaming into {current_display} ({model_used} · {:.0}ms/pass)",
+                                        infer_ms
+                                    ));
+                                }
+                                c.markdown = hud_preview.clone();
+                                if current_dictates_to_app && !live_anomalies.is_empty() {
+                                    if !c.metadata.is_object() {
+                                        c.metadata = json!({});
+                                    }
+                                    if let Some(obj) = c.metadata.as_object_mut() {
+                                        obj.insert(
+                                            "dictationAnomalies".to_string(),
+                                            json!(live_anomalies),
+                                        );
+                                    }
+                                }
+                                c.updated_at = Utc::now();
+                                Some(c.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(c) = updated {
+                            let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                        }
+                    }
+
+                    // Update streaming-pass speech/transcription timestamps (pause-polish
+                    // updates its own timestamps without resetting Smart Turn silence_ms).
+                    if !current_dictates_to_app {
+                        ask_last_transcribed_samples = sample_count;
+                    } else {
+                        dictation_last_transcribed_samples = sample_count;
+                        if !engine.typed_text.trim().is_empty() {
+                            if dictation_first_speech_samples.is_none() {
+                                dictation_first_speech_samples = Some(engine.window_start_sample);
+                            }
+                            dictation_last_speech_samples = dictation_last_speech_samples
+                                .max(engine.last_speech_sample)
+                                .max(sample_count);
+                            if dictation_last_speech_at.is_none() {
+                                dictation_last_speech_at = Some(std::time::Instant::now());
+                            }
+                        }
+                    }
+                    post_pass_hud_preview = Some(hud_preview);
+                } else {
+                    *engine_snapshot_clone.lock() = engine.clone();
+                }
+            }
+            }
+
+            // Unified post-pass voice-command & trailing-keyword handling for BOTH streaming
+            // passes and dual-model pause-polish passes (e.g. when `small.en-q5_1` misses a
+            // trailing `"Submit."` or `"flag bug"` that `large-v3-turbo-q8_0` appends during
+            // the idle pause-polish pass).
+            if let Some(hud_preview) = post_pass_hud_preview {
+                if !current_dictates_to_app {
+                    if let Some(ref prefix) = ask_amend_prefix {
+                            let combined_preview =
+                                combine_ask_amend_prompt(Some(prefix.as_str()), &hud_preview);
+                            let updated = {
+                                let mut guard = st.cards.write();
+                                if let Some(c) =
+                                    guard.iter_mut().find(|c| c.id == current_card_id)
+                                {
+                                    c.markdown = combined_preview;
+                                    c.updated_at = Utc::now();
+                                    Some(c.clone())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(c) = updated {
+                                let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                            }
+                        }
+                        let (cur_stt_cfg, cur_hotkeys) = {
+                            let s = st.settings.read();
+                            (s.stt.clone(), s.hotkeys.clone())
+                        };
+                        let speech_gate = (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
+                        let tail_quiet_samples: usize = 4_000;
+                        let tail_is_quiet = post_pass_tail_is_quiet(
+                            post_pass_was_pause_polish,
+                            &pcm_slice,
+                            tail_quiet_samples,
+                            speech_gate,
+                        );
+
+                        let mut auto_submit_prompt: Option<String> = None;
+                        if let Some(ref kw_spec) = active_ask_send_keyword(&cur_stt_cfg) {
+                            if let Some(m) =
+                                dictation_core::match_trailing_send_keyword(&hud_preview, kw_spec)
+                            {
+                                if !m.stripped_prompt.is_empty() {
+                                    if tail_is_quiet {
+                                        auto_submit_prompt = Some(m.stripped_prompt);
+                                    } else {
+                                        pending_ask_keyword_confirm = Some((
+                                            sample_count,
+                                            m.matched_keyword,
+                                            m.stripped_prompt,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                pending_ask_keyword_confirm = None;
+                            }
+                        } else {
+                            pending_ask_keyword_confirm = None;
+                        }
+
+                        if let Some(prompt) = auto_submit_prompt {
+                            let prompt =
+                                combine_ask_amend_prompt(ask_amend_prefix.as_deref(), &prompt);
+                            pending_ask_keyword_confirm = None;
+                            ask_first_speech_samples = None;
+                            ask_last_speech_samples = 0;
+                            ask_last_speech_at = None;
+                            ask_last_transcribed_samples = 0;
+                            ask_last_eval_samples = 0;
+                            ask_last_eval_text.clear();
+                            ask_hold_retry_at_ms = None;
+                            if ask_countdown.take().is_some() {
+                                set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                            }
+                            ask_amend_prefix = None;
+                            last_auto_sent_ask = None;
+                            let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
+                                TranscriptSegment::new(
+                                    TranscriptSpeaker::User,
+                                    TranscriptSource::PushToTalk,
+                                    prompt.clone(),
+                                ),
+                            ));
+                            spawn_route_prompt_with_capture(
+                                st.clone(),
+                                Some(prompt),
+                                None,
+                                Some(AgentTargetKind::DirectVlm),
+                                None,
+                                "voice".to_string(),
+                                None,
+                                Vec::new(),
+                                None,
+                            );
+                            engine.reset_for_context_switch(sample_count);
+                            typed_clone.lock().clear();
+                            *engine_snapshot_clone.lock() = engine.clone();
+                            let updated = {
+                                let mut guard = st.cards.write();
+                                if let Some(c) =
+                                    guard.iter_mut().find(|c| c.id == current_card_id)
+                                {
+                                    c.markdown.clear();
+                                    c.subtitle = Some(format_ask_card_hint(
+                                        &cur_stt_cfg,
+                                        &cur_hotkeys,
+                                        &current_display,
+                                    ));
+                                    c.updated_at = Utc::now();
+                                    Some(c.clone())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(c) = updated {
+                                let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                            }
+                        }
+                    } else {
+                        // External app dictation post-pass: detect spoken voice-flag phrases and
+                        // trailing spoken submit keywords (works after both streaming & pause-polish).
+                        let cur_stt_cfg = st.settings.read().stt.clone();
+                        let dev_rec_cfg = st.settings.read().dev_recorder.clone();
+                        if effective_dev_recorder_enabled(&dev_rec_cfg)
+                            && !dev_rec_cfg.voice_flag_phrases.trim().is_empty()
+                        {
+                            let flag_speech_gate =
+                                (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
+                            let flag_tail_quiet_samples: usize = 6_400; // 400ms quiet tail
+                            let flag_tail_is_quiet = post_pass_tail_is_quiet(
+                                post_pass_was_pause_polish,
+                                &pcm_slice,
+                                flag_tail_quiet_samples,
+                                flag_speech_gate,
+                            );
+                            if flag_tail_is_quiet {
+                                if let Some(flag_match) = dictation_core::detect_voice_flag_phrase(
+                                    &engine.typed_text,
+                                    &dev_rec_cfg.voice_flag_phrases,
+                                ) {
+                                    if dictation_countdown.take().is_some() {
+                                        set_card_auto_send_countdown_metadata(
+                                            &st,
+                                            &current_card_id,
+                                            None,
+                                        );
+                                    }
+                                    if flag_match.backspaces > 0 || !flag_match.suffix.is_empty() {
+                                        let bs = flag_match.backspaces;
+                                        let sfx = flag_match.suffix.clone();
+                                        let pid = current_pid;
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            replace_tail_in_focused_app(pid, bs, &sfx)
+                                        })
+                                        .await;
+                                        last_injected_at = Some(std::time::Instant::now());
+                                    }
+                                    engine.typed_text = flag_match.cleaned_prefix.clone();
+                                    *typed_clone.lock() = engine.typed_text.clone();
+                                    *engine_snapshot_clone.lock() = engine.clone();
+                                    let st_flag = st.clone();
+                                    let spoken_note = flag_match.spoken_note.clone();
+                                    if spoken_note.is_empty() {
+                                        stop_clone.store(true, Ordering::Relaxed);
+                                        tauri::async_runtime::spawn(async move {
+                                            let _ = crate::voice_flag::toggle_voice_flag_capture(
+                                                st_flag,
+                                                "voice_phrase",
+                                                None,
+                                                None,
+                                            )
+                                            .await;
+                                        });
+                                        break;
+                                    } else {
+                                        engine.reset_for_context_switch(sample_count);
+                                        *typed_clone.lock() = String::new();
+                                        *engine_snapshot_clone.lock() = engine.clone();
+                                        dictation_first_speech_samples = None;
+                                        dictation_last_speech_samples = 0;
+                                        dictation_last_speech_at = None;
+                                        dictation_last_transcribed_samples = 0;
+                                        dictation_last_eval_samples = 0;
+                                        dictation_last_eval_text.clear();
+                                        tauri::async_runtime::spawn(async move {
+                                            if let Err(err) =
+                                                crate::voice_flag::save_spoken_phrase_flag(
+                                                    st_flag,
+                                                    spoken_note,
+                                                    None,
+                                                )
+                                                .await
+                                            {
+                                                tracing::warn!(
+                                                    %err,
+                                                    "failed to save spoken voice-phrase flag"
+                                                );
+                                            }
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        let submit_res = crate::adapters_ext::resolve_dictation_submit_for_window(
+                            &st,
+                            &current_win,
+                            &cur_stt_cfg,
+                        );
+                        if submit_res.policy != dictation_core::DictationSubmitPolicy::Disabled {
+                            let speech_gate =
+                                (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
+                            let tail_quiet_samples: usize = 4_000;
+                            let tail_is_quiet = post_pass_tail_is_quiet(
+                                post_pass_was_pause_polish,
+                                &pcm_slice,
+                                tail_quiet_samples,
+                                speech_gate,
+                            );
+                            if let Some(ref kw_spec) = active_ask_send_keyword(&cur_stt_cfg) {
+                                if let Some((bs, suffix, cleaned)) =
+                                    dictation_core::plan_external_keyword_strip(
+                                        &engine.typed_text,
+                                        kw_spec,
+                                    )
+                                {
+                                    if tail_is_quiet {
+                                        pending_dictation_keyword_confirm = None;
+                                        if dictation_countdown.take().is_some() {
+                                            set_card_auto_send_countdown_metadata(
+                                                &st,
+                                                &current_card_id,
+                                                None,
+                                            );
+                                        }
+                                        let delivered = execute_external_dictation_submit(
+                                            current_pid,
+                                            submit_res.submit_key,
+                                            Some((bs, suffix)),
+                                        )
+                                        .await;
+                                        if delivered {
+                                            last_injected_at = Some(std::time::Instant::now());
+                                            last_word_injected_at = None;
+                                            recently_interrupted_dictation_countdown = None;
+                                            first_user_interaction_at = None;
+                                            explicit_auto_send_cancel = false;
+                                            dictation_first_speech_samples = None;
+                                            dictation_last_speech_samples = 0;
+                                            dictation_last_speech_at = None;
+                                            dictation_last_transcribed_samples = 0;
+                                            dictation_last_eval_samples = 0;
+                                            dictation_last_eval_text.clear();
+                                            dictation_hold_retry_at_ms = None;
+                                            auto_send_suppressed_until_speech = false;
+                                            let post_kw_pcm = if cur_stt_cfg.data_collection.mode
+                                                == VoiceDataCollectionMode::LocalOnly
+                                            {
+                                                Some(slice_live_utterance_pcm(
+                                                    base_sample,
+                                                    &pcm_slice,
+                                                    engine.window_start_sample,
+                                                ))
+                                            } else {
+                                                None
+                                            };
+                                            let post_kw_prompt =
+                                                initial_prompt_clone.lock().clone();
+                                            if auto_armed {
+                                                seal_submitted_dictation_card_only(
+                                                    &st,
+                                                    &current_card_id,
+                                                    &current_display,
+                                                    &cleaned,
+                                                    "sent",
+                                                    format!("✓ Sent to {current_display}"),
+                                                    engine.window_start_sample,
+                                                    sample_count,
+                                                    post_kw_prompt,
+                                                    post_kw_pcm,
+                                                );
+                                                stop_clone.store(true, Ordering::Relaxed);
+                                                crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                                    st.clone(),
+                                                    stop_clone.clone(),
+                                                );
+                                                break;
+                                            }
+                                            seal_submitted_dictation_and_open_next(
+                                                &st,
+                                                &mut current_card_id,
+                                                &card_id_clone,
+                                                &current_display,
+                                                &current_meta,
+                                                &cleaned,
+                                                "sent",
+                                                format!("✓ Sent to {current_display}"),
+                                                &trace_clone,
+                                                &mut engine,
+                                                &typed_clone,
+                                                &engine_snapshot_clone,
+                                                sample_count,
+                                                post_kw_prompt,
+                                                post_kw_pcm,
+                                            );
+                                        }
+                                    } else {
+                                        pending_dictation_keyword_confirm = Some((
+                                            sample_count,
+                                            bs,
+                                            suffix,
+                                            cleaned,
+                                            submit_res.submit_key,
+                                        ));
+                                    }
+                                } else {
+                                    pending_dictation_keyword_confirm = None;
+                                }
+                            } else {
+                                pending_dictation_keyword_confirm = None;
+                            }
+                        } else {
+                            pending_dictation_keyword_confirm = None;
+                        }
+                    }
+            }
+        }
+    });
+
+    *state.live_dictation.lock() = Some(LiveDictationSession {
+        auto_armed,
+        stop_flag,
+        split_episode_requested,
+        ask_mode_active,
+        send_ask_requested,
+        cancel_auto_send_requested,
+        target_pid,
+        target_app_name,
+        target_context_key,
+        user_touched_after_inject,
+        card_id,
+        typed_text,
+        engine_snapshot,
+        trace_recorder,
+        last_infer_ms,
+        last_model_id,
+        initial_prompt,
+        handle,
+    });
+    true
+}
+
+pub(crate) const ASK_AUTO_SEND_AMEND_WINDOW_MS: u64 = 1_800;
+
+#[derive(Debug, Clone)]
+pub(crate) struct AskAutoSendCountdown {
+    pub(crate) started_at: std::time::Instant,
+    pub(crate) total_ms: u64,
+    pub(crate) prompt: String,
+    pub(crate) score: f32,
+    pub(crate) used_smart_turn: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DictationAutoSubmitCountdown {
+    pub(crate) started_at: std::time::Instant,
+    pub(crate) total_ms: u64,
+    pub(crate) armed_only: bool,
+    pub(crate) typed_text: String,
+    pub(crate) score: f32,
+    pub(crate) used_smart_turn: bool,
+    pub(crate) submit_key: dictation_core::SubmitKeyKind,
+    pub(crate) can_accelerate_on_switch: bool,
+    pub(crate) target_pid: Option<u32>,
+    pub(crate) target_display: String,
+    pub(crate) orca_pane: Option<(String, Option<String>)>,
+}
+
+pub(crate) struct AutoSendCountdownUiMeta<'a> {
+    pub(crate) total_ms: u64,
+    pub(crate) score: f32,
+    pub(crate) used_smart_turn: bool,
+    pub(crate) kind: &'a str,
+    pub(crate) target_label: &'a str,
+    pub(crate) can_accelerate: bool,
+    pub(crate) armed_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LastAutoSentAsk {
+    pub(crate) sent_at: std::time::Instant,
+    pub(crate) prompt: String,
+    pub(crate) pre_send_card_ids: std::collections::HashSet<String>,
+}
+
+pub(crate) fn set_card_auto_send_countdown_metadata(
+    state: &AppState,
+    card_id: &str,
+    countdown: Option<AutoSendCountdownUiMeta<'_>>,
+) {
+    // Only capture global Esc while an automatic timer is actively ticking (never hijack Esc
+    // indefinitely in SwitchOnly armed mode).
+    set_cancel_auto_send_hotkey_armed(state, countdown.as_ref().is_some_and(|m| !m.armed_only));
+    let updated = {
+        let mut guard = state.cards.write();
+        if let Some(c) = guard.iter_mut().find(|c| c.id == card_id) {
+            if !c.metadata.is_object() {
+                c.metadata = json!({});
+            }
+            let obj = c.metadata.as_object_mut().expect("metadata object");
+            match countdown {
+                Some(meta) => {
+                    obj.insert("autoSendTotalMs".to_string(), json!(meta.total_ms));
+                    obj.insert(
+                        "autoSendStartedAtMs".to_string(),
+                        json!(Utc::now().timestamp_millis()),
+                    );
+                    obj.insert(
+                        "autoSendScore".to_string(),
+                        json!((meta.score * 100.0).round() / 100.0),
+                    );
+                    obj.insert(
+                        "autoSendMode".to_string(),
+                        json!(if meta.armed_only {
+                            "switch-only"
+                        } else if meta.used_smart_turn {
+                            "smart-turn"
+                        } else {
+                            "linguistic"
+                        }),
+                    );
+                    obj.insert("autoSendKind".to_string(), json!(meta.kind));
+                    obj.insert("autoSendTarget".to_string(), json!(meta.target_label));
+                    obj.insert(
+                        "autoSendCanAccelerate".to_string(),
+                        json!(meta.can_accelerate),
+                    );
+                    obj.insert("autoSendArmedOnly".to_string(), json!(meta.armed_only));
+                    obj.remove("autoSendStatus");
+                    c.updated_at = Utc::now();
+                    Some(c.clone())
+                }
+                None => {
+                    let removed = obj.remove("autoSendTotalMs").is_some()
+                        | obj.remove("autoSendStartedAtMs").is_some()
+                        | obj.remove("autoSendScore").is_some()
+                        | obj.remove("autoSendMode").is_some()
+                        | obj.remove("autoSendKind").is_some()
+                        | obj.remove("autoSendTarget").is_some()
+                        | obj.remove("autoSendCanAccelerate").is_some()
+                        | obj.remove("autoSendArmedOnly").is_some();
+                    if removed {
+                        c.updated_at = Utc::now();
+                        Some(c.clone())
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(card) = updated {
+        let _ = state.events_tx.send(HudEvent::CardUpserted(Box::new(card)));
+    }
+}
+
+pub(crate) fn set_ask_card_countdown_metadata(
+    state: &AppState,
+    card_id: &str,
+    countdown: Option<(u64, f32, bool)>,
+) {
+    let can_accelerate = state.settings.read().stt.auto_submit_accelerate_on_switch;
+    let meta = countdown.map(|(total_ms, score, used_smart_turn)| AutoSendCountdownUiMeta {
+        total_ms,
+        score,
+        used_smart_turn,
+        kind: "ask",
+        target_label: "Ask HUD",
+        can_accelerate,
+        armed_only: false,
+    });
+    set_card_auto_send_countdown_metadata(state, card_id, meta);
+}
+
+pub(crate) fn set_dictation_card_countdown_metadata(
+    state: &AppState,
+    card_id: &str,
+    target_label: &str,
+    can_accelerate: bool,
+    armed_only: bool,
+    countdown: Option<(u64, f32, bool)>,
+) {
+    let meta = countdown.map(|(total_ms, score, used_smart_turn)| AutoSendCountdownUiMeta {
+        total_ms,
+        score,
+        used_smart_turn,
+        kind: "dictation",
+        target_label,
+        can_accelerate,
+        armed_only,
+    });
+    set_card_auto_send_countdown_metadata(state, card_id, meta);
+}
+
+pub(crate) fn slice_live_utterance_pcm(
+    base_sample: usize,
+    pcm_slice: &[f32],
+    window_start_sample: usize,
+) -> Vec<f32> {
+    let rel_start = window_start_sample
+        .saturating_sub(base_sample)
+        .min(pcm_slice.len());
+    let mut slice = &pcm_slice[rel_start..];
+    if slice.len() > dictation_trace::MAX_REPRO_PCM_SAMPLES {
+        slice = &slice[slice.len() - dictation_trace::MAX_REPRO_PCM_SAMPLES..];
+    }
+    slice.to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_live_dictation_voice_dataset_recording(
+    state: AppState,
+    card_id: String,
+    final_text: String,
+    window_start_sample: usize,
+    sample_count: usize,
+    initial_prompt_used: Option<String>,
+    pcm_override: Option<Vec<f32>>,
+) {
+    let trimmed = final_text.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let stt_cfg = state.settings.read().stt.clone();
+    let wants_dataset = stt_cfg.data_collection.mode == VoiceDataCollectionMode::LocalOnly;
+    if !wants_dataset && !stt_cfg.auto_learn_vocabulary {
+        return;
+    }
+
+    let streaming_model = stt_cfg
+        .streaming_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let final_model = stt_cfg.model.clone();
+
+    if !wants_dataset {
+        spawn_voice_usage_recording(
+            state,
+            stt_cfg,
+            Some(card_id),
+            Vec::new(),
+            streaming_model,
+            final_model,
+            Some(trimmed.clone()),
+            trimmed,
+            None,
+            None,
+            None,
+            initial_prompt_used,
+        );
+        return;
+    }
+
+    if let Some(mut pcm) = pcm_override {
+        if pcm.len() > dictation_trace::MAX_REPRO_PCM_SAMPLES {
+            let excess = pcm.len() - dictation_trace::MAX_REPRO_PCM_SAMPLES;
+            pcm.drain(..excess);
+        }
+        spawn_voice_usage_recording(
+            state,
+            stt_cfg,
+            Some(card_id),
+            pcm,
+            streaming_model,
+            final_model,
+            Some(trimmed.clone()),
+            trimmed,
+            None,
+            None,
+            None,
+            initial_prompt_used,
+        );
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let audio = state.audio.clone();
+        let wanted_len = sample_count
+            .saturating_sub(window_start_sample)
+            .clamp(8_000, dictation_trace::MAX_REPRO_PCM_SAMPLES);
+        let pcm = tokio::task::spawn_blocking(move || {
+            let slice = audio
+                .snapshot_pcm_16khz_window_if_ready(
+                    window_start_sample,
+                    0,
+                    window_start_sample,
+                    0,
+                    dictation_trace::MAX_REPRO_PCM_SAMPLES,
+                )
+                .ok()
+                .and_then(|(_, opt)| opt)
+                .unwrap_or_default();
+            let mut out = if slice.len() >= 8_000 {
+                slice
+            } else {
+                audio
+                    .snapshot_pcm_16khz_tail(wanted_len)
+                    .unwrap_or_default()
+            };
+            if out.len() > dictation_trace::MAX_REPRO_PCM_SAMPLES {
+                let excess = out.len() - dictation_trace::MAX_REPRO_PCM_SAMPLES;
+                out.drain(..excess);
+            }
+            out
+        })
+        .await
+        .unwrap_or_default();
+
+        spawn_voice_usage_recording(
+            state,
+            stt_cfg,
+            Some(card_id),
+            pcm,
+            streaming_model,
+            final_model,
+            Some(trimmed.clone()),
+            trimmed,
+            None,
+            None,
+            None,
+            initial_prompt_used,
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_submitted_dictation_card_only(
+    state: &AppState,
+    current_card_id: &str,
+    current_display: &str,
+    submitted_text: &str,
+    status_tag: &str,
+    subtitle_label: String,
+    window_start_sample: usize,
+    sample_count: usize,
+    initial_prompt_used: Option<String>,
+    utterance_pcm: Option<Vec<f32>>,
+) {
+    set_card_auto_send_countdown_metadata(state, current_card_id, None);
+    {
+        let mut guard = state.cards.write();
+        if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id) {
+            c.subtitle = Some(subtitle_label);
+            if !c.metadata.is_object() {
+                c.metadata = json!({});
+            }
+            if let Some(obj) = c.metadata.as_object_mut() {
+                obj.insert("autoSendStatus".to_string(), json!(status_tag));
+                obj.insert("autoSendTarget".to_string(), json!(current_display));
+            }
+        }
+    }
+    state.finish_card_if_streaming(
+        current_card_id,
+        HudCardStatus::Done,
+        if submitted_text.trim().is_empty() {
+            None
+        } else {
+            Some(submitted_text.trim().to_string())
+        },
+    );
+    spawn_live_dictation_voice_dataset_recording(
+        state.clone(),
+        current_card_id.to_string(),
+        submitted_text.to_string(),
+        window_start_sample,
+        sample_count,
+        initial_prompt_used,
+        utterance_pcm,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_submitted_dictation_and_open_next(
+    state: &AppState,
+    current_card_id: &mut String,
+    card_id_shared: &Arc<Mutex<String>>,
+    current_display: &str,
+    current_meta: &serde_json::Value,
+    submitted_text: &str,
+    status_tag: &str,
+    subtitle_label: String,
+    trace_shared: &Arc<Mutex<DictationTraceRecorder>>,
+    engine: &mut LiveDictationEngine,
+    typed_shared: &Arc<Mutex<String>>,
+    engine_snapshot_shared: &Arc<Mutex<LiveDictationEngine>>,
+    reset_sample_count: usize,
+    initial_prompt_used: Option<String>,
+    utterance_pcm: Option<Vec<f32>>,
+) {
+    let sealed_card_id = current_card_id.clone();
+    let sealed_window_start = engine.window_start_sample;
+    set_card_auto_send_countdown_metadata(state, current_card_id, None);
+    {
+        let mut guard = state.cards.write();
+        if let Some(c) = guard.iter_mut().find(|c| c.id == *current_card_id) {
+            c.subtitle = Some(subtitle_label);
+            if !c.metadata.is_object() {
+                c.metadata = json!({});
+            }
+            if let Some(obj) = c.metadata.as_object_mut() {
+                obj.insert("autoSendStatus".to_string(), json!(status_tag));
+                obj.insert("autoSendTarget".to_string(), json!(current_display));
+            }
+        }
+    }
+    state.finish_card_if_streaming(
+        current_card_id,
+        HudCardStatus::Done,
+        if submitted_text.trim().is_empty() {
+            None
+        } else {
+            Some(submitted_text.trim().to_string())
+        },
+    );
+    spawn_live_dictation_voice_dataset_recording(
+        state.clone(),
+        sealed_card_id,
+        submitted_text.to_string(),
+        sealed_window_start,
+        reset_sample_count,
+        initial_prompt_used,
+        utterance_pcm,
+    );
+
+    let mut next_card = HudCard::new(
+        "Live Dictation",
+        Some(format!("Streaming into {current_display}...")),
+        String::new(),
+        "live-dictation",
+        HudCardStatus::Streaming,
+    );
+    next_card.metadata = current_meta.clone();
+    let inserted = state.upsert_card(next_card);
+    *current_card_id = inserted.id;
+    *card_id_shared.lock() = current_card_id.clone();
+
+    let _ = trace_shared.lock().start_new_episode(
+        "auto_submit",
+        current_card_id.clone(),
+        current_display.to_string(),
+        engine,
+    );
+    engine.reset_for_context_switch(reset_sample_count);
+    typed_shared.lock().clear();
+    *engine_snapshot_shared.lock() = engine.clone();
+}
+
+pub(crate) async fn execute_external_dictation_submit(
+    target_pid: Option<u32>,
+    submit_key: dictation_core::SubmitKeyKind,
+    keyword_strip: Option<(usize, String)>,
+) -> bool {
+    let use_cmd_enter = submit_key == dictation_core::SubmitKeyKind::CmdReturn;
+    tokio::task::spawn_blocking(move || {
+        if let Some((bs, suffix)) = keyword_strip {
+            if bs > 0 || !suffix.is_empty() {
+                let _ = replace_tail_in_focused_app(target_pid, bs, &suffix);
+                std::thread::sleep(std::time::Duration::from_millis(45));
+            }
+        }
+        press_submit_key_in_app(target_pid, use_cmd_enter, false)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+pub(crate) fn abort_recent_auto_sent_ask(
+    state: &AppState,
+    pre_send_card_ids: &std::collections::HashSet<String>,
+) {
+    if let Some(handle) = state.active_stream_task.lock().take() {
+        handle.abort();
+    }
+    let to_dismiss: Vec<String> = {
+        let guard = state.cards.read();
+        guard
+            .iter()
+            .filter(|c| {
+                !pre_send_card_ids.contains(&c.id)
+                    && c.source != "ask-listening"
+                    && c.source != "live-dictation"
+            })
+            .map(|c| c.id.clone())
+            .collect()
+    };
+    for cid in to_dismiss {
+        state.dismiss_card(&cid);
+    }
+}
+
+pub(crate) async fn evaluate_ask_auto_send_turn(
+    state: &AppState,
+    pcm_tail_8s: Vec<f32>,
+    transcript: String,
+    target_pid: Option<u32>,
+    focused_editable: bool,
+    speech_duration_secs: f32,
+) -> dictation_core::TurnEvaluation {
+    // Only suppress Smart Turn auto-send during an actual live meeting/call (call mic capturing
+    // user speech into the transcript, or a Zoom/Meet/Teams window focused). Passive Transcript
+    // mode watching system audio (e.g. YouTube) should auto-send spoken Ask HUD questions normally.
+    let call_mic_active = state.call_mic_active.load(Ordering::Relaxed);
+    let focused_is_meeting = state
+        .focused_window
+        .read()
+        .as_ref()
+        .is_some_and(context_engine::is_meeting_window);
+    let computer_meeting_active =
+        context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
+            .is_some();
+    let in_active_call =
+        is_live_call_suppressing_auto_send(call_mic_active, focused_is_meeting || computer_meeting_active);
+    let vad_threshold = state.settings.read().stt.vad_threshold;
+    tokio::task::spawn_blocking(move || {
+        // Apply high-pass filter + AGC before Smart Turn v3 so low-gain USB microphones
+        // (e.g. ~0.001 raw RMS) produce clean speech prosody features just like Whisper sees.
+        let mut processed_tail = pcm_tail_8s;
+        dictation_core::process_mic_pcm(&mut processed_tail, vad_threshold);
+        let p_eou = predict_smart_turn_eou(&processed_tail);
+        let has_selected_text = target_pid.and_then(inspect_selected_text).is_some();
+        let idle_keyboard_secs = seconds_since_last_user_input().unwrap_or(2.0) as f32;
+        let signals = dictation_core::TurnContextSignals {
+            has_selected_text,
+            idle_keyboard_secs,
+            focused_element_editable: focused_editable,
+            in_active_call,
+            speech_duration_secs,
+        };
+        dictation_core::compute_adaptive_turn_score(p_eou, &transcript, &signals)
+    })
+    .await
+    .unwrap_or(dictation_core::TurnEvaluation {
+        decision: dictation_core::TurnDecision::Hold,
+        combined_score: 0.0,
+        syntactic_score: 0.0,
+        acoustic_eou: None,
+        context_score: 0.0,
+        suppressed_reason: Some("worker_error"),
+    })
+}
+
+pub(crate) fn is_ask_voice_listening_active(state: &AppState) -> bool {
+    if state.ask_keyword_listener.lock().is_some() {
+        return true;
+    }
+    state
+        .live_dictation
+        .lock()
+        .as_ref()
+        .is_some_and(|s| s.ask_mode_active.load(Ordering::SeqCst))
+}
+
+pub(crate) fn is_voice_send_shortcut_needed(state: &AppState) -> bool {
+    state.live_dictation.lock().is_some() || state.ask_keyword_listener.lock().is_some()
+}
+
+pub(crate) fn set_ask_send_hotkey_armed(state: &AppState, armed: bool) {
+    let app_opt = state.app_handle.lock().clone();
+    let Some(app) = app_opt else {
+        return;
+    };
+    let mut guard = state.armed_ask_send_shortcut.lock();
+    if !armed {
+        if let Some(prev) = guard.take() {
+            let _ = app.global_shortcut().unregister(prev);
+        }
+        return;
+    }
+    let spec = state.settings.read().hotkeys.send_ask.clone();
+    let Ok(shortcut) = spec.parse::<Shortcut>() else {
+        tracing::warn!(spec, "invalid send_ask hotkey specification");
+        return;
+    };
+    if *guard == Some(shortcut) {
+        return;
+    }
+    if let Some(prev) = guard.take() {
+        let _ = app.global_shortcut().unregister(prev);
+    }
+    let st = state.clone();
+    let app_h = app.clone();
+    match app
+        .global_shortcut()
+        .on_shortcut(shortcut, move |_app, _sc, event| {
+            if event.state() == ShortcutState::Pressed {
+                if is_ask_voice_listening_active(&st) {
+                    show_window(&app_h);
+                }
+                let _ = trigger_send_active_voice(&st);
+            }
+        }) {
+        Ok(()) => {
+            *guard = Some(shortcut);
+        }
+        Err(err) => {
+            tracing::warn!(spec, %err, "failed to arm contextual send_ask shortcut");
+        }
+    }
+}
+
+pub(crate) fn set_cancel_auto_send_hotkey_armed(state: &AppState, armed: bool) {
+    let app_opt = state.app_handle.lock().clone();
+    let Some(app) = app_opt else {
+        return;
+    };
+    let mut guard = state.armed_cancel_auto_send_shortcut.lock();
+    if !armed {
+        if let Some(prev) = guard.take() {
+            let _ = app.global_shortcut().unregister(prev);
+        }
+        return;
+    }
+    let spec = state.settings.read().hotkeys.cancel_auto_send.clone();
+    if spec.trim().is_empty() {
+        return;
+    }
+    let Ok(shortcut) = spec.parse::<Shortcut>() else {
+        tracing::warn!(spec, "invalid cancel_auto_send hotkey specification");
+        return;
+    };
+    if *guard == Some(shortcut) {
+        return;
+    }
+    if let Some(prev) = guard.take() {
+        let _ = app.global_shortcut().unregister(prev);
+    }
+    let st = state.clone();
+    match app
+        .global_shortcut()
+        .on_shortcut(shortcut, move |_app, _sc, event| {
+            if event.state() == ShortcutState::Pressed {
+                let _ = trigger_cancel_active_auto_send(&st);
+            }
+        }) {
+        Ok(()) => {
+            *guard = Some(shortcut);
+        }
+        Err(err) => {
+            tracing::warn!(spec, %err, "failed to arm contextual cancel_auto_send shortcut");
+        }
+    }
+}
+
+pub(crate) struct DisarmAskSendHotkeyGuard(AppState);
+
+impl Drop for DisarmAskSendHotkeyGuard {
+    fn drop(&mut self) {
+        set_cancel_auto_send_hotkey_armed(&self.0, false);
+        if !is_voice_send_shortcut_needed(&self.0) {
+            set_ask_send_hotkey_armed(&self.0, false);
+        }
+    }
+}
+
+pub(crate) fn trigger_send_active_voice(state: &AppState) -> bool {
+    if let Some(session) = state.live_dictation.lock().as_ref() {
+        session.send_ask_requested.store(true, Ordering::SeqCst);
+        return true;
+    }
+    trigger_send_active_ask_voice(state)
+}
+
+pub(crate) fn trigger_cancel_active_auto_send(state: &AppState) -> bool {
+    set_cancel_auto_send_hotkey_armed(state, false);
+    if let Some(session) = state.live_dictation.lock().as_ref() {
+        session.cancel_auto_send_requested.store(true, Ordering::SeqCst);
+        return true;
+    }
+    if let Some(listener) = state.ask_keyword_listener.lock().as_ref() {
+        listener
+            .cancel_auto_send_requested
+            .store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn trigger_send_active_ask_voice(state: &AppState) -> bool {
+    if let Some(session) = state.live_dictation.lock().as_ref() {
+        if session.ask_mode_active.load(Ordering::SeqCst) {
+            session.send_ask_requested.store(true, Ordering::SeqCst);
+            return true;
+        }
+    }
+    if state.ask_keyword_listener.lock().is_some()
+        || (state.audio.is_recording() && !should_voice_dictate_to_focused_app(state))
+    {
+        state.ptt_toggle_active.store(false, Ordering::Relaxed);
+        *state.ptt_pressed_at.lock() = None;
+        spawn_stop_voice_and_route(state.clone());
+        return true;
+    }
+    false
+}
+
+pub(crate) fn abort_ask_keyword_listener(state: &AppState) {
+    if let Some(prev) = state.ask_keyword_listener.lock().take() {
+        prev.stop_flag.store(true, Ordering::Relaxed);
+        prev.handle.abort();
+        state.dismiss_card(&prev.card_id);
+    }
+    set_cancel_auto_send_hotkey_armed(state, false);
+    if !is_voice_send_shortcut_needed(state) {
+        set_ask_send_hotkey_armed(state, false);
+    }
+}
+
+/// Spawns a live streaming voice preview & optional send-keyword listener while recording in Ask
+/// mode so the user sees every word they are sending to Ask HUD in real time (e.g. while focused
+/// on Google Chrome on another screen) and can say their configured trailing keyword to submit.
+pub(crate) fn maybe_start_ask_keyword_listener(
+    state: &AppState,
+    session_gen: u64,
+    captured_win: Option<shared_types::ActiveWindowInfo>,
+) -> bool {
+    abort_ask_keyword_listener(state);
+
+    let (stt_cfg, hotkeys, primary_model_name, active_target) = {
+        let s = state.settings.read();
+        let mut target = s.active_target.clone();
+        target.kind = AgentTargetKind::DirectVlm;
+        (
+            s.stt.clone(),
+            s.hotkeys.clone(),
+            s.primary_model.model.clone(),
+            target,
+        )
+    };
+    if stt_cfg.provider != SttProviderKind::LocalWhisper {
+        return false;
+    }
+    let keyword_spec = active_ask_send_keyword(&stt_cfg);
+
+    let self_pid = std::process::id();
+    let raw_target_win = captured_win
+        .or_else(|| state.focused_window.read().clone())
+        .unwrap_or_else(inspect_focused_window_basic);
+    let raw_was_self_hud = is_self_hud_window(&raw_target_win, self_pid);
+    let mut target_win = if raw_was_self_hud {
+        state
+            .focused_window
+            .read()
+            .clone()
+            .filter(|w| !is_self_hud_window(w, self_pid))
+            .unwrap_or(raw_target_win)
+    } else {
+        raw_target_win
+    };
+    if target_win.context_key.is_none() || target_win.context_label.is_none() {
+        if let Some(cached) = state.focused_window.read().clone() {
+            if cached.pid == target_win.pid && cached.app_name == target_win.app_name {
+                if target_win.context_label.is_none() {
+                    target_win.context_label = cached.context_label;
+                }
+                if target_win.context_key.is_none() {
+                    target_win.context_key = cached.context_key;
+                }
+            }
+        }
+        if target_win.context_key.is_none() {
+            target_win.context_key = Some(window_context_key(&target_win));
+        }
+        if target_win.context_label.is_none() {
+            let lbl = window_display_label(&target_win);
+            if !lbl.trim().is_empty() && lbl.trim() != target_win.app_name.trim() {
+                target_win.context_label = Some(lbl);
+            }
+        }
+    }
+
+    let target_pid = target_win.pid;
+    let hud_focused_at_start = raw_was_self_hud || state.hud_focused.load(Ordering::Relaxed);
+    let target_editable = if hud_focused_at_start {
+        false
+    } else {
+        target_win.focused_element_editable.unwrap_or(false)
+    };
+    let ask_display = format_window_context_display(&target_win);
+    let hint_subtitle = format_ask_card_hint(&stt_cfg, &hotkeys, &ask_display);
+    let hint_subtitle_clone = hint_subtitle.clone();
+
+    let mut preview_card = HudCard::new(
+        "Ask HUD",
+        Some(hint_subtitle),
+        String::new(),
+        "ask-listening",
+        HudCardStatus::Streaming,
+    );
+    preview_card.metadata = build_card_context_metadata(
+        &target_win,
+        Some(&active_target),
+        Some(&primary_model_name),
+        None,
+    );
+    let inserted = state.upsert_card(preview_card);
+    let card_id = inserted.id;
+    let card_id_clone = card_id.clone();
+
+    set_ask_send_hotkey_armed(state, true);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop_flag.clone();
+    let cancel_auto_send_requested = Arc::new(AtomicBool::new(false));
+    let cancel_auto_send_clone = cancel_auto_send_requested.clone();
+    let initial_context_key = target_win.context_key.clone();
+    let st = state.clone();
+
+    let handle = tauri::async_runtime::spawn(async move {
+        let _disarm_ask_hotkey = DisarmAskSendHotkeyGuard(st.clone());
+        // Scan up to Whisper's 30s single-window cap so the user sees their full live spoken
+        // question in real time while still detecting trailing send keywords cleanly.
+        const PREVIEW_WINDOW_SAMPLES: usize = 16_000 * 30;
+        const MIN_TOTAL_SAMPLES: usize = 6_400; // 0.4s
+        const MIN_POLL_DELTA_SAMPLES: usize = 2_400; // 150ms
+        const TAIL_QUIET_SAMPLES: usize = 4_000; // 250ms post-keyword pause guard
+
+        let speech_gate = (stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
+        let text_pipeline = dictation_core::DictationTextPipeline::new(
+            stt_cfg.remove_filler_words,
+            &stt_cfg.custom_vocabulary,
+        );
+        let mut last_seen_samples: usize = 0;
+        let mut first_speech_samples: Option<usize> = None;
+        let mut last_speech_samples: usize = 0;
+        let mut last_speech_at: Option<std::time::Instant> = None;
+        let mut last_whisper_speech_samples: usize = 0;
+        let mut last_eval_speech_samples: usize = 0;
+        let mut had_prior_speech = false;
+        let mut last_preview_text = String::new();
+        let mut last_clean_transcript = String::new();
+        let mut pending_keyword_confirm: Option<(usize, String)> = None;
+        let mut auto_countdown: Option<AskAutoSendCountdown> = None;
+        let mut auto_send_suppressed_until_speech = false;
+        let mut amend_prefix: Option<String> = None;
+        let mut amend_pcm_offset: usize = 0;
+        let mut pending_amend_window: Option<LastAutoSentAsk> = None;
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        while !stop_clone.load(Ordering::Relaxed) {
+            if st.voice_session_gen.load(Ordering::SeqCst) != session_gen
+                || !st.audio.is_recording()
+            {
+                break;
+            }
+            if cancel_auto_send_clone.swap(false, Ordering::SeqCst) {
+                if auto_countdown.take().is_some() {
+                    set_ask_card_countdown_metadata(&st, &card_id_clone, None);
+                }
+                auto_send_suppressed_until_speech = true;
+            }
+
+            let audio = st.audio.clone();
+            let prev_samples = last_seen_samples;
+            let snap = tokio::task::spawn_blocking(move || {
+                audio.snapshot_pcm_16khz_window_if_ready(
+                    0,
+                    MIN_TOTAL_SAMPLES,
+                    prev_samples,
+                    MIN_POLL_DELTA_SAMPLES,
+                    usize::MAX,
+                )
+            })
+            .await;
+
+            let (sample_count, pcm_slice) = match snap {
+                Ok(Ok((len, Some(buf)))) => (len, buf),
+                _ => {
+                    // Check amend-window expiry cleanly even if no new audio delta arrived.
+                    if let Some(ref sent) = pending_amend_window {
+                        if sent.sent_at.elapsed().as_millis()
+                            >= ASK_AUTO_SEND_AMEND_WINDOW_MS as u128
+                        {
+                            let audio_stop = st.audio.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = audio_stop.stop_and_take_pcm_16khz();
+                            })
+                            .await;
+                            st.ptt_toggle_active.store(false, Ordering::Relaxed);
+                            *st.ptt_pressed_at.lock() = None;
+                            st.dismiss_card(&card_id_clone);
+                            let _ = st.events_tx.send(HudEvent::VoiceStateChanged {
+                                state: VoiceState::Idle,
+                                level: 0.0,
+                                message: None,
+                            });
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    continue;
+                }
+            };
+
+            let prev_len = prev_samples.min(pcm_slice.len());
+            let new_chunk = &pcm_slice[prev_len..];
+            let new_rms = dictation_core::compute_rms(new_chunk);
+            let recent_is_speech = if new_rms >= speech_gate {
+                true
+            } else if !new_chunk.is_empty() && pcm_slice.len() >= 3_200 {
+                // Support low-gain USB mics (e.g. ~0.001 raw RMS) by checking DSP-leveled RMS
+                // against the trailing 1s noise floor.
+                let ctx_start = pcm_slice.len().saturating_sub(16_000);
+                let mut ctx = pcm_slice[ctx_start..].to_vec();
+                dictation_core::process_mic_pcm(&mut ctx, stt_cfg.vad_threshold);
+                let tail_len = new_chunk.len().min(ctx.len());
+                dictation_core::compute_rms(&ctx[ctx.len() - tail_len..]) >= speech_gate
+            } else {
+                false
+            };
+            last_seen_samples = sample_count;
+
+            if recent_is_speech {
+                had_prior_speech = true;
+                auto_send_suppressed_until_speech = false;
+                if first_speech_samples.is_none() {
+                    first_speech_samples = Some(sample_count);
+                }
+                last_speech_samples = sample_count;
+                last_speech_at = Some(std::time::Instant::now());
+                // User resumed speaking after a candidate keyword or countdown -> cancel immediately!
+                pending_keyword_confirm = None;
+                if auto_countdown.take().is_some() {
+                    set_ask_card_countdown_metadata(&st, &card_id_clone, None);
+                }
+                // Continue-to-Amend: if user resumes speaking within 1.8s after auto-send fired,
+                // abort the partial LLM stream, restore the Ask card seeded with the prior prompt,
+                // and keep listening for the continuation!
+                if let Some(prev_sent) = pending_amend_window.take() {
+                    tracing::info!(
+                        prev_prompt = %prev_sent.prompt,
+                        "standalone Ask Continue-to-Amend triggered — aborting partial stream"
+                    );
+                    abort_recent_auto_sent_ask(&st, &prev_sent.pre_send_card_ids);
+                    amend_prefix = Some(prev_sent.prompt.clone());
+                    amend_pcm_offset = sample_count.saturating_sub(3_200);
+                    last_clean_transcript.clear();
+                    last_eval_speech_samples = 0;
+                    let updated = {
+                        let mut guard = st.cards.write();
+                        if let Some(c) = guard.iter_mut().find(|c| c.id == card_id_clone) {
+                            c.subtitle = Some(hint_subtitle_clone.clone());
+                            c.markdown = format!("{} …", prev_sent.prompt);
+                            c.updated_at = Utc::now();
+                            Some(c.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(card) = updated {
+                        let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(card)));
+                    }
+                }
+            }
+
+            // If we already auto-sent and the 1.8s Continue-to-Amend window has elapsed silently,
+            // stop the mic cleanly and dismiss the listening card.
+            if let Some(ref sent) = pending_amend_window {
+                if sent.sent_at.elapsed().as_millis() >= ASK_AUTO_SEND_AMEND_WINDOW_MS as u128 {
+                    let audio_stop = st.audio.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = audio_stop.stop_and_take_pcm_16khz();
+                    })
+                    .await;
+                    st.ptt_toggle_active.store(false, Ordering::Relaxed);
+                    *st.ptt_pressed_at.lock() = None;
+                    st.dismiss_card(&card_id_clone);
+                    let _ = st.events_tx.send(HudEvent::VoiceStateChanged {
+                        state: VoiceState::Idle,
+                        level: 0.0,
+                        message: None,
+                    });
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                continue;
+            }
+
+            let tail_start = pcm_slice.len().saturating_sub(TAIL_QUIET_SAMPLES);
+            let tail_is_quiet = pcm_slice.len() >= TAIL_QUIET_SAMPLES
+                && dictation_core::compute_rms(&pcm_slice[tail_start..]) < speech_gate;
+
+            // Fast-path: we already saw the trailing keyword on the previous pass while the
+            // user's final syllable was still decaying; now 250ms of quiet has settled with no
+            // resumed speech -> trigger immediately without an extra Whisper pass.
+            if let Some((seen_at_samples, ref matched_kw)) = pending_keyword_confirm {
+                if tail_is_quiet
+                    && sample_count.saturating_sub(seen_at_samples) >= TAIL_QUIET_SAMPLES
+                {
+                    tracing::info!(
+                        keyword = %matched_kw,
+                        samples = sample_count,
+                        "ask-mode send keyword confirmed after quiet tail — auto-submitting"
+                    );
+                    st.ptt_toggle_active.store(false, Ordering::Relaxed);
+                    *st.ptt_pressed_at.lock() = None;
+                    spawn_stop_voice_and_route(st.clone());
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                continue;
+            }
+
+            // Active Smart Auto-Send countdown: fire once timer completes OR immediately if the
+            // user switches to another context while `auto_submit_accelerate_on_switch` is enabled!
+            if let Some(cd) = auto_countdown.as_ref() {
+                let context_switched = st.settings.read().stt.auto_submit_accelerate_on_switch
+                    && st.focused_window.read().as_ref().is_some_and(|w| {
+                        matches!(
+                            classify_live_context_transition(
+                                target_pid,
+                                initial_context_key.as_deref(),
+                                w.pid,
+                                w.context_key.as_deref(),
+                            ),
+                            LiveContextTransition::SwitchContext
+                        )
+                    });
+                if context_switched || cd.started_at.elapsed().as_millis() >= cd.total_ms as u128 {
+                    let fired = auto_countdown.take().unwrap();
+                    set_ask_card_countdown_metadata(&st, &card_id_clone, None);
+                    let pre_send_card_ids: std::collections::HashSet<String> =
+                        st.cards.read().iter().map(|c| c.id.clone()).collect();
+                    tracing::info!(
+                        score = format!("{:.2}", fired.score),
+                        smart_turn = fired.used_smart_turn,
+                        accelerated_by_switch = context_switched,
+                        prompt = %fired.prompt,
+                        "standalone Ask Smart Auto-Send firing"
+                    );
+                    let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
+                        TranscriptSegment::new(
+                            TranscriptSpeaker::User,
+                            TranscriptSource::PushToTalk,
+                            fired.prompt.clone(),
+                        ),
+                    ));
+                    spawn_route_prompt_with_capture(
+                        st.clone(),
+                        Some(fired.prompt.clone()),
+                        None,
+                        Some(AgentTargetKind::DirectVlm),
+                        None,
+                        "voice".to_string(),
+                        None,
+                        Vec::new(),
+                        None,
+                    );
+                    let updated = {
+                        let mut guard = st.cards.write();
+                        if let Some(c) = guard.iter_mut().find(|c| c.id == card_id_clone) {
+                            c.subtitle =
+                                Some("Sent — keep speaking within 2s to add more…".to_string());
+                            c.updated_at = Utc::now();
+                            Some(c.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(card) = updated {
+                        let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(card)));
+                    }
+                    pending_amend_window = Some(LastAutoSentAsk {
+                        sent_at: std::time::Instant::now(),
+                        prompt: fired.prompt,
+                        pre_send_card_ids,
+                    });
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    continue;
+                }
+            }
+
+            // Skip Whisper completely while idle/silent with no new speech since the last check,
+            // and evaluate Smart Auto-Send once 380ms of quiet has settled after the latest pass.
+            if last_speech_samples <= last_whisper_speech_samples {
+                let cur_auto_send = st.settings.read().stt.ask_auto_send_enabled;
+                if cur_auto_send
+                    && !auto_send_suppressed_until_speech
+                    && auto_countdown.is_none()
+                    && last_speech_samples > 0
+                    && last_eval_speech_samples < last_speech_samples
+                {
+                    let silence_ms = last_speech_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    let candidate = combine_ask_amend_prompt(
+                        amend_prefix.as_deref(),
+                        &last_clean_transcript,
+                    );
+                    if silence_ms >= 380 && !candidate.trim().is_empty() {
+                        last_eval_speech_samples = last_speech_samples;
+                        let base_sample = sample_count.saturating_sub(pcm_slice.len());
+                        let tail_8s = dictation_core::slice_smart_turn_audio_window(
+                            &pcm_slice,
+                            base_sample,
+                            last_speech_samples,
+                        );
+                        let speech_secs = first_speech_samples
+                            .map(|s| sample_count.saturating_sub(s) as f32 / 16_000.0)
+                            .unwrap_or(0.0);
+                        let eval = evaluate_ask_auto_send_turn(
+                            &st,
+                            tail_8s,
+                            candidate.clone(),
+                            target_pid,
+                            target_editable,
+                            speech_secs,
+                        )
+                        .await;
+                        if !stop_clone.load(Ordering::Relaxed)
+                            && st.voice_session_gen.load(Ordering::SeqCst) == session_gen
+                        {
+                            if let dictation_core::TurnDecision::WaitMs(target_wait_ms) =
+                                eval.decision
+                            {
+                                let remaining_ms =
+                                    target_wait_ms.saturating_sub(silence_ms).max(450);
+                                let used_smart_turn = eval.acoustic_eou.is_some();
+                                set_ask_card_countdown_metadata(
+                                    &st,
+                                    &card_id_clone,
+                                    Some((remaining_ms, eval.combined_score, used_smart_turn)),
+                                );
+                                auto_countdown = Some(AskAutoSendCountdown {
+                                    started_at: std::time::Instant::now(),
+                                    total_ms: remaining_ms,
+                                    prompt: candidate,
+                                    score: eval.combined_score,
+                                    used_smart_turn,
+                                });
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                continue;
+            }
+
+            let effective_start = amend_pcm_offset.min(pcm_slice.len());
+            let active_slice = &pcm_slice[effective_start..];
+            let whisper_start = active_slice.len().saturating_sub(PREVIEW_WINDOW_SAMPLES);
+            let clipped_prefix = whisper_start > 0;
+            let pcm_window = active_slice[whisper_start..].to_vec();
+            last_whisper_speech_samples = last_speech_samples;
+
+            let progress_tx = st.events_tx.clone();
+            let stt_res = transcribe_embedded_whisper_pcm_with_options(
+                &stt_cfg,
+                pcm_window,
+                None,
+                true,
+                true,
+                Some(stop_clone.clone()),
+                move |p| {
+                    emit_whisper_download_progress(&progress_tx, p, true);
+                },
+            )
+            .await;
+
+            if stop_clone.load(Ordering::Relaxed)
+                || st.voice_session_gen.load(Ordering::SeqCst) != session_gen
+                || !st.audio.is_recording()
+            {
+                break;
+            }
+
+            if let Ok((transcript, _infer_ms, _model_used)) = stt_res {
+                let cleaned = text_pipeline.apply(transcript.trim());
+                if !is_ptt_noise(&cleaned) {
+                    last_clean_transcript = cleaned.clone();
+                    let combined =
+                        combine_ask_amend_prompt(amend_prefix.as_deref(), &cleaned);
+                    let preview_display = if clipped_prefix && amend_prefix.is_none() {
+                        format!("… {combined}")
+                    } else {
+                        combined
+                    };
+                    if preview_display != last_preview_text {
+                        last_preview_text = preview_display.clone();
+                        let updated = {
+                            let mut guard = st.cards.write();
+                            if let Some(c) = guard.iter_mut().find(|c| c.id == card_id_clone) {
+                                c.markdown = preview_display;
+                                c.updated_at = Utc::now();
+                                Some(c.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(card) = updated {
+                            let _ = st
+                                .events_tx
+                                .send(HudEvent::CardUpserted(Box::new(card)));
+                        }
+                    }
+                }
+
+                if let Some(ref kw_spec) = keyword_spec {
+                    if let Some(m) =
+                        dictation_core::match_trailing_send_keyword(&cleaned, kw_spec)
+                    {
+                        if should_trigger_ask_keyword_submit(
+                            &m,
+                            sample_count,
+                            PREVIEW_WINDOW_SAMPLES,
+                            had_prior_speech,
+                            tail_is_quiet,
+                        ) {
+                            tracing::info!(
+                                keyword = %m.matched_keyword,
+                                samples = sample_count,
+                                "ask-mode send keyword detected — auto-submitting"
+                            );
+                            st.ptt_toggle_active.store(false, Ordering::Relaxed);
+                            *st.ptt_pressed_at.lock() = None;
+                            spawn_stop_voice_and_route(st.clone());
+                            break;
+                        } else if !m.stripped_prompt.is_empty()
+                            || (sample_count > PREVIEW_WINDOW_SAMPLES && had_prior_speech)
+                        {
+                            // Keyword detected right as the user finished speaking; wait briefly
+                            // for 250ms quiet tail to make sure they aren't continuing the sentence.
+                            pending_keyword_confirm = Some((sample_count, m.matched_keyword));
+                        }
+                    }
+                }
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
+    });
+
+    *state.ask_keyword_listener.lock() = Some(AskKeywordListenerSession {
+        stop_flag,
+        cancel_auto_send_requested,
+        card_id,
+        handle,
+    });
+    true
+}
+
+pub(crate) struct DismissCardGuard {
+    pub(crate) state: AppState,
+    pub(crate) card_id: Option<String>,
+}
+
+impl DismissCardGuard {
+    fn new(state: AppState, card_id: Option<String>) -> Self {
+        Self { state, card_id }
+    }
+
+    fn dismiss_now(&mut self) {
+        if let Some(cid) = self.card_id.take() {
+            self.state.dismiss_card(&cid);
+        }
+    }
+}
+
+impl Drop for DismissCardGuard {
+    fn drop(&mut self) {
+        self.dismiss_now();
+    }
+}
+
+pub(crate) struct AtomicBoolResetGuard(pub(crate) Arc<AtomicBool>);
+
+/// Starts a live voice dictation session targeted exclusively at the Anchor Pill's follow-up
+/// text box. Never creates main HUD cards, never injects OS keystrokes into background apps,
+/// and emits all voice state / streaming partials directly to the `anchor-pill` window.
+pub(crate) fn start_anchor_pill_dictation(
+    state: &AppState,
+    app: &AppHandle,
+    session_gen: u64,
+    start_sample_offset: usize,
+    toggled: bool,
+) {
+    if let Some(prev) = state.anchor_pill_dictation.lock().take() {
+        prev.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = prev.handle {
+            h.abort();
+        }
+    }
+
+    let stt_cfg = state.settings.read().stt.clone();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let last_preview = Arc::new(Mutex::new(String::new()));
+
+    crate::anchor_pill::emit_anchor_voice(
+        app,
+        &crate::anchor_pill::AnchorPillVoicePayload {
+            state: "listening".to_string(),
+            level: Some(0.0),
+            partial_text: None,
+            final_text: None,
+            message: Some(if toggled {
+                "Listening — tap ⌥Space or mic to stop".to_string()
+            } else {
+                "Listening — release ⌥Space or tap again to stop".to_string()
+            }),
+        },
+    );
+
+    let handle = if stt_cfg.provider == SttProviderKind::LocalWhisper {
+        let stop_clone = stop_flag.clone();
+        let last_preview_clone = last_preview.clone();
+        let st = state.clone();
+        let app_bg = app.clone();
+        let (initial_prompt, _) = build_active_whisper_prompt(state, &stt_cfg);
+
+        Some(tauri::async_runtime::spawn(async move {
+            const PREVIEW_WINDOW_SAMPLES: usize = 16_000 * 30;
+            const MIN_NEW_SAMPLES: usize = 4_800; // 0.3s
+            const MIN_POLL_DELTA_SAMPLES: usize = 2_400; // 150ms
+
+            let speech_gate = (stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
+            let text_pipeline = dictation_core::DictationTextPipeline::new(
+                stt_cfg.remove_filler_words,
+                &stt_cfg.custom_vocabulary,
+            );
+            let mut last_seen_samples: usize = start_sample_offset;
+            let mut last_speech_samples: usize = start_sample_offset;
+            let mut last_whisper_speech_samples: usize = start_sample_offset;
+            let mut last_emitted = String::new();
+
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+            while !stop_clone.load(Ordering::Relaxed)
+                && st.voice_session_gen.load(Ordering::SeqCst) == session_gen
+                && st.audio.is_recording()
+            {
+                let audio = st.audio.clone();
+                let req_start = start_sample_offset;
+                let req_last = last_seen_samples;
+                let snap = tokio::task::spawn_blocking(move || {
+                    audio.snapshot_pcm_16khz_window_if_ready(
+                        req_start,
+                        req_last,
+                        MIN_POLL_DELTA_SAMPLES,
+                        PREVIEW_WINDOW_SAMPLES,
+                        start_sample_offset.saturating_add(MIN_NEW_SAMPLES),
+                    )
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+
+                let Some((sample_count, Some(pcm_slice))) = snap else {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    continue;
+                };
+
+                let delta_samples = sample_count.saturating_sub(last_seen_samples);
+                last_seen_samples = sample_count;
+
+                let recent_len = delta_samples.clamp(1_600, pcm_slice.len().max(1));
+                let recent_start = pcm_slice.len().saturating_sub(recent_len);
+                let recent_rms = dictation_core::compute_rms(&pcm_slice[recent_start..]);
+                if recent_rms >= speech_gate {
+                    last_speech_samples = sample_count;
+                }
+
+                if last_speech_samples <= last_whisper_speech_samples {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    continue;
+                }
+
+                let whisper_start = pcm_slice.len().saturating_sub(PREVIEW_WINDOW_SAMPLES);
+                let pcm_window = pcm_slice[whisper_start..].to_vec();
+                last_whisper_speech_samples = last_speech_samples;
+
+                let progress_tx = st.events_tx.clone();
+                let stt_res = transcribe_embedded_whisper_pcm_with_options(
+                    &stt_cfg,
+                    pcm_window,
+                    initial_prompt.as_deref(),
+                    true,
+                    true,
+                    Some(stop_clone.clone()),
+                    move |p| {
+                        emit_whisper_download_progress(&progress_tx, p, true);
+                    },
+                )
+                .await;
+
+                if stop_clone.load(Ordering::Relaxed)
+                    || st.voice_session_gen.load(Ordering::SeqCst) != session_gen
+                    || !st.audio.is_recording()
+                {
+                    break;
+                }
+
+                if let Ok((transcript, _infer_ms, _model_used)) = stt_res {
+                    let cleaned = text_pipeline.apply(transcript.trim());
+                    if !is_ptt_noise(&cleaned) && cleaned != last_emitted {
+                        last_emitted = cleaned.clone();
+                        *last_preview_clone.lock() = cleaned.clone();
+                        crate::anchor_pill::emit_anchor_voice(
+                            &app_bg,
+                            &crate::anchor_pill::AnchorPillVoicePayload {
+                                state: "listening".to_string(),
+                                level: None,
+                                partial_text: Some(cleaned),
+                                final_text: None,
+                                message: None,
+                            },
+                        );
+                    }
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }))
+    } else {
+        None
+    };
+
+    *state.anchor_pill_dictation.lock() = Some(AnchorPillDictationSession {
+        stop_flag,
+        start_sample_offset,
+        last_preview,
+        handle,
+    });
+}
+
+/// Returns `true` while Whisper Metal inference (mic recording, live dictation, or call mode)
+/// is active so speculative Anchor Pill background LLM pre-answering yields GPU priority.
+pub(crate) fn is_whisper_metal_busy(state: &AppState) -> bool {
+    crate::anchor_pill::should_defer_ambient_llm_for_audio(
+        state.audio.is_recording(),
+        state.live_dictation.lock().is_some() || state.anchor_pill_dictation.lock().is_some(),
+        state.call_mode_active.load(Ordering::Relaxed),
+    )
+}
+
+/// Immediately cancels an active Anchor Pill dictation session without writing any final
+/// transcript into the input box or routing anything to the main HUD.
+pub(crate) fn cancel_anchor_pill_dictation(state: &AppState, stop_audio: bool) {
+    let session = state.anchor_pill_dictation.lock().take();
+    let Some(session) = session else {
+        return;
+    };
+    session.stop_flag.store(true, Ordering::Relaxed);
+    if let Some(h) = session.handle {
+        h.abort();
+    }
+    state.ptt_toggle_active.store(false, Ordering::Relaxed);
+    *state.ptt_pressed_at.lock() = None;
+    state.ptt_release_pending.store(false, Ordering::SeqCst);
+    if stop_audio && state.audio.is_recording() {
+        state.voice_session_gen.fetch_add(1, Ordering::SeqCst);
+        let audio = state.audio.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = audio.stop_and_take_pcm_16khz();
+            })
+            .await;
+        });
+    }
+    if let Some(app) = state.app_handle.lock().clone() {
+        crate::anchor_pill::emit_anchor_voice(
+            &app,
+            &crate::anchor_pill::AnchorPillVoicePayload {
+                state: "idle".to_string(),
+                level: Some(0.0),
+                partial_text: None,
+                final_text: None,
+                message: None,
+            },
+        );
+    }
+}
+
+/// If the user already had hands-free dictation running (in main HUD / another app) and clicks
+/// into the Anchor Pill's text box, seamlessly hand off the active mic recording to the Anchor
+/// Pill so subsequent speech streams straight into the pill without polluting the main HUD.
+pub(crate) fn maybe_handoff_active_recording_to_anchor_pill(state: &AppState) {
+    if !state.audio.is_recording()
+        || state.voice_stopping.load(Ordering::Relaxed)
+        || state.anchor_pill_dictation.lock().is_some()
+    {
+        return;
+    }
+    let Some(app) = state.app_handle.lock().clone() else {
+        return;
+    };
+
+    // Cleanly close any main HUD Ask or Live Dictation session before taking over the mic.
+    abort_ask_keyword_listener(state);
+    if let Some(prev) = state.live_dictation.lock().take() {
+        prev.stop_flag.store(true, Ordering::Relaxed);
+        prev.handle.abort();
+        let typed = prev.typed_text.lock().clone();
+        let prev_card_id = prev.card_id.lock().clone();
+        if typed.trim().is_empty() {
+            state.dismiss_card(&prev_card_id);
+        } else {
+            state.finish_card_if_streaming(&prev_card_id, HudCardStatus::Done, Some(typed));
+        }
+    }
+    let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+        state: VoiceState::Idle,
+        level: 0.0,
+        message: None,
+    });
+
+    let session_gen = state.voice_session_gen.load(Ordering::SeqCst);
+    let toggled = state.ptt_toggle_active.load(Ordering::Relaxed);
+    let st = state.clone();
+    tauri::async_runtime::spawn(async move {
+        let audio = st.audio.clone();
+        let offset = tokio::task::spawn_blocking(move || {
+            audio
+                .snapshot_pcm_16khz_window_if_ready(0, usize::MAX, 0, usize::MAX, 0)
+                .ok()
+                .map(|(len, _)| len)
+                .unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0);
+        if st.audio.is_recording()
+            && !st.voice_stopping.load(Ordering::Relaxed)
+            && st.voice_session_gen.load(Ordering::SeqCst) == session_gen
+            && crate::anchor_pill::is_dictation_target_active(&st, Some(&app))
+        {
+            start_anchor_pill_dictation(&st, &app, session_gen, offset, toggled);
+        }
+    });
+}
+
+/// Starts or stops voice dictation directly from the Anchor Pill's inline Mic button.
+pub(crate) async fn toggle_anchor_pill_dictation(
+    state: &AppState,
+    app: &AppHandle,
+) -> Result<bool, String> {
+    // If already dictating into the Anchor Pill, stop and finalize into its text box.
+    if state.anchor_pill_dictation.lock().is_some() {
+        state.ptt_toggle_active.store(false, Ordering::Relaxed);
+        *state.ptt_pressed_at.lock() = None;
+        if state.ptt_start_in_flight.load(Ordering::SeqCst) {
+            state.ptt_release_pending.store(true, Ordering::SeqCst);
+        } else {
+            spawn_stop_voice_and_route(state.clone());
+        }
+        return Ok(false);
+    }
+
+    // Mark the pill's input focused so the session stays anchored to the pill.
+    {
+        let mut rt = state.anchor_pill.lock();
+        if let Some(ref mut cur) = rt.current {
+            if cur.mode != shared_types::AnchorPillMode::Hidden {
+                cur.expanded = true;
+                rt.window_focused = true;
+                rt.input_focused = true;
+            }
+        }
+    }
+
+    // If mic is already recording elsewhere, hand it off seamlessly into the Anchor Pill.
+    if state.audio.is_recording() {
+        maybe_handoff_active_recording_to_anchor_pill(state);
+        return Ok(true);
+    }
+
+    if state
+        .ptt_start_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(true);
+    }
+    let _start_guard = AtomicBoolResetGuard(state.ptt_start_in_flight.clone());
+    crate::anchor_pill::cancel_inflight_ambient_llm(state);
+    state.ptt_release_pending.store(false, Ordering::SeqCst);
+    let my_gen = state.voice_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
+    let audio = state.audio.clone();
+    let start_res = tokio::task::spawn_blocking(move || audio.start())
+        .await
+        .map_err(|e| format!("audio worker error: {e}"))?;
+
+    if let Err(err) = start_res {
+        let msg = format!("Mic unavailable: {err}");
+        crate::anchor_pill::emit_anchor_voice(
+            app,
+            &crate::anchor_pill::AnchorPillVoicePayload {
+                state: "error".to_string(),
+                level: Some(0.0),
+                partial_text: None,
+                final_text: None,
+                message: Some(msg.clone()),
+            },
+        );
+        return Err(msg);
+    }
+
+    if state.ptt_release_pending.swap(false, Ordering::SeqCst) {
+        drop(_start_guard);
+        spawn_stop_voice_and_route(state.clone());
+        return Ok(false);
+    }
+    if state.voice_session_gen.load(Ordering::SeqCst) != my_gen {
+        let audio = state.audio.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = audio.stop_and_take_pcm_16khz();
+        })
+        .await;
+        return Ok(false);
+    }
+
+    state.ptt_toggle_active.store(true, Ordering::Relaxed);
+    *state.ptt_pressed_at.lock() = None;
+    start_anchor_pill_dictation(state, app, my_gen, 0, true);
+    Ok(true)
+}
+
+impl Drop for AtomicBoolResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
+    if state
+        .voice_stopping
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let session_gen = state.voice_session_gen.load(Ordering::SeqCst);
+    let stop_triggered_at = std::time::Instant::now();
+    tauri::async_runtime::spawn(async move {
+        let _stopping_guard = AtomicBoolResetGuard(state.voice_stopping.clone());
+        let live_session = state.live_dictation.lock().take();
+        let live_was_ask_mode = live_session
+            .as_ref()
+            .is_some_and(|s| s.ask_mode_active.load(Ordering::SeqCst));
+        if let Some(ref session) = live_session {
+            // Immediately triggers the whisper.cpp abort callback so stale passes stop in milliseconds.
+            session.stop_flag.store(true, Ordering::Relaxed);
+        }
+        let anchor_session = state.anchor_pill_dictation.lock().take();
+        let is_anchor_session = anchor_session.is_some();
+        if let Some(ref anchor) = anchor_session {
+            anchor.stop_flag.store(true, Ordering::Relaxed);
+        }
+        let ask_listener = state.ask_keyword_listener.lock().take();
+        let was_ask_listener = ask_listener.is_some();
+        set_ask_send_hotkey_armed(&state, false);
+        let mut ask_preview_guard = DismissCardGuard::new(
+            state.clone(),
+            ask_listener.as_ref().map(|l| l.card_id.clone()),
+        );
+        if let Some(ref listener) = ask_listener {
+            listener.stop_flag.store(true, Ordering::Relaxed);
+            let updated = {
+                let mut guard = state.cards.write();
+                if let Some(c) = guard.iter_mut().find(|c| c.id == listener.card_id) {
+                    c.subtitle = Some("Finalizing question...".to_string());
+                    c.updated_at = Utc::now();
+                    Some(c.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(card) = updated {
+                let _ = state
+                    .events_tx
+                    .send(HudEvent::CardUpserted(Box::new(card)));
+            }
+        }
+
+        if !state.audio.is_recording() {
+            if let Some(session) = live_session {
+                let _ = session.handle.await;
+                let cid = session.card_id.lock().clone();
+                state.dismiss_card(&cid);
+            }
+            if let Some(anchor) = anchor_session {
+                if let Some(h) = anchor.handle {
+                    let _ = h.await;
+                }
+                if let Some(app) = state.app_handle.lock().clone() {
+                    crate::anchor_pill::emit_anchor_voice(
+                        &app,
+                        &crate::anchor_pill::AnchorPillVoicePayload {
+                            state: "idle".to_string(),
+                            level: Some(0.0),
+                            partial_text: None,
+                            final_text: None,
+                            message: None,
+                        },
+                    );
+                }
+                return;
+            }
+            if let Some(listener) = ask_listener {
+                let _ = listener.handle.await;
+            }
+            if state.voice_session_gen.load(Ordering::SeqCst) == session_gen {
+                let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                    state: VoiceState::Idle,
+                    level: 0.0,
+                    message: None,
+                });
+            }
+            return;
+        }
+        if is_anchor_session {
+            if let Some(app) = state.app_handle.lock().clone() {
+                crate::anchor_pill::emit_anchor_voice(
+                    &app,
+                    &crate::anchor_pill::AnchorPillVoicePayload {
+                        state: "transcribing".to_string(),
+                        level: Some(0.0),
+                        partial_text: None,
+                        final_text: None,
+                        message: Some("Finishing…".to_string()),
+                    },
+                );
+            }
+        } else {
+            let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                state: VoiceState::Transcribing,
+                level: 0.0,
+                message: Some("Finishing transcription...".to_string()),
+            });
+        }
+
+        let stt_cfg = state.settings.read().stt.clone();
+        let is_local_whisper = stt_cfg.provider == SttProviderKind::LocalWhisper;
+        let text_pipeline = dictation_core::DictationTextPipeline::new(
+            stt_cfg.remove_filler_words,
+            &stt_cfg.custom_vocabulary,
+        );
+
+        // Adaptive stop-tail capture (max 250 ms):
+        // Prevents clipping the final syllable when the user releases the hotkey right as they
+        // finish speaking, while adding 0 ms latency if speech already settled before stop.
+        let tail_threshold = (stt_cfg.vad_threshold * 0.55).clamp(0.008, 0.04);
+        let initial_level = state.audio.current_level();
+        if state.audio.is_recording() && initial_level >= tail_threshold * 0.4 {
+            let max_tail_ms = if initial_level >= tail_threshold { 250 } else { 50 };
+            let tail_deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(max_tail_ms);
+            let mut quiet_ticks = 0u8;
+            while tokio::time::Instant::now() < tail_deadline {
+                if !state.audio.is_recording()
+                    || state.voice_session_gen.load(Ordering::SeqCst) != session_gen
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                if state.audio.current_level() < tail_threshold {
+                    quiet_ticks = quiet_ticks.saturating_add(1);
+                    if quiet_ticks >= 3 {
+                        break;
+                    }
+                } else {
+                    quiet_ticks = 0;
+                }
+            }
+        }
+
+        let audio = state.audio.clone();
+
+        // LocalWhisper uses direct 16kHz f32 PCM (zero WAV encode/decode overhead);
+        // external/cloud providers encode WAV.
+        let captured = if is_local_whisper {
+            tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz_with_offset())
+                .await
+                .map(|r| r.map(|pcm| (Some(pcm), None::<Vec<u8>>)))
+        } else {
+            tokio::task::spawn_blocking(move || audio.stop_and_encode_wav())
+                .await
+                .map(|r| r.map(|wav| (None::<(usize, Vec<f32>)>, Some(wav))))
+        };
+
+        // Wait for the aborted live streaming task, Anchor Pill streamer, or Ask keyword listener
+        // to exit cleanly before running the final pass / flushing the final diff.
+        if let Some(listener) = ask_listener {
+            let _ = listener.handle.await;
+        }
+        let finished_anchor = if let Some(anchor) = anchor_session {
+            if let Some(h) = anchor.handle {
+                let _ = h.await;
+            }
+            let preview = anchor.last_preview.lock().clone();
+            Some((anchor.start_sample_offset, preview))
+        } else {
+            None
+        };
+        let finished_live = if let Some(session) = live_session {
+            let _ = session.handle.await;
+            let already_typed = session.typed_text.lock().clone();
+            let engine_state = session.engine_snapshot.lock().clone();
+            let trace_recorder = session.trace_recorder.clone();
+            let last_ms = *session.last_infer_ms.lock();
+            let last_model = session.last_model_id.lock().clone();
+            let session_prompt = session.initial_prompt.lock().clone();
+            let final_pid = *session.target_pid.lock();
+            let final_app_name = session.target_app_name.lock().clone();
+            let final_context_key = session.target_context_key.lock().clone();
+            let user_touched_before_stop = session
+                .user_touched_after_inject
+                .load(Ordering::Relaxed);
+            let final_card_id = session.card_id.lock().clone();
+            Some((
+                final_pid,
+                final_app_name,
+                final_context_key,
+                user_touched_before_stop,
+                final_card_id,
+                already_typed,
+                engine_state,
+                trace_recorder,
+                last_ms,
+                last_model,
+                session_prompt,
+            ))
+        } else {
+            None
+        };
+
+        // Audio stream has stopped and live dictation has exited; release `voice_stopping`
+        // BEFORE running final Whisper inference so a rapid follow-up dictation session
+        // can stop cleanly and its audio level meter is never suppressed.
+        drop(_stopping_guard);
+
+        let (pcm_opt, wav_opt) = match captured {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                if let Some((_, _, _, _, card_id, _, _, _, _, _, _)) = finished_live {
+                    state.finish_card(
+                        &card_id,
+                        HudCardStatus::Error,
+                        Some(format!("Audio capture error: {err}")),
+                    );
+                }
+                if finished_anchor.is_some() {
+                    if let Some(app) = state.app_handle.lock().clone() {
+                        crate::anchor_pill::emit_anchor_voice(
+                            &app,
+                            &crate::anchor_pill::AnchorPillVoicePayload {
+                                state: "error".to_string(),
+                                level: Some(0.0),
+                                partial_text: None,
+                                final_text: None,
+                                message: Some(format!("Audio capture error: {err}")),
+                            },
+                        );
+                    }
+                } else {
+                    let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                        state: VoiceState::Error,
+                        level: 0.0,
+                        message: Some(format!("Audio capture error: {err}")),
+                    });
+                }
+                return;
+            }
+            Err(err) => {
+                if let Some((_, _, _, _, card_id, _, _, _, _, _, _)) = finished_live {
+                    state.finish_card(
+                        &card_id,
+                        HudCardStatus::Error,
+                        Some(format!("Audio thread error: {err}")),
+                    );
+                }
+                if finished_anchor.is_some() {
+                    if let Some(app) = state.app_handle.lock().clone() {
+                        crate::anchor_pill::emit_anchor_voice(
+                            &app,
+                            &crate::anchor_pill::AnchorPillVoicePayload {
+                                state: "error".to_string(),
+                                level: Some(0.0),
+                                partial_text: None,
+                                final_text: None,
+                                message: Some(format!("Audio thread error: {err}")),
+                            },
+                        );
+                    }
+                } else {
+                    let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                        state: VoiceState::Error,
+                        level: 0.0,
+                        message: Some(format!("Audio thread error: {err}")),
+                    });
+                }
+                return;
+            }
+        };
+
+        let api_key = match stt_cfg.provider {
+            SttProviderKind::OpenAiCompatible => state
+                .secrets
+                .get_key("openai_compatible")
+                .or_else(|| state.secrets.get_key("openai")),
+            SttProviderKind::Deepgram => state.secrets.get_key("deepgram"),
+            SttProviderKind::LocalWhisper
+            | SttProviderKind::AppleSpeech
+            | SttProviderKind::LocalWhisperCli => None,
+        };
+
+        let (fresh_prompt, screen_terms) = build_active_whisper_prompt(&state, &stt_cfg);
+        let active_initial_prompt = finished_live
+            .as_ref()
+            .and_then(|f| f.10.clone())
+            .or(fresh_prompt);
+        let mut recorded_pcm: Vec<f32> = Vec::new();
+        let dev_rec_enabled = {
+            let dev_cfg = state.settings.read().dev_recorder.clone();
+            effective_dev_recorder_enabled(&dev_cfg)
+        };
+        let should_capture_pcm = stt_cfg.data_collection.mode == VoiceDataCollectionMode::LocalOnly
+            || finished_live.is_some()
+            || dev_rec_enabled;
+
+        let progress_tx = state.events_tx.clone();
+        struct FinalSttOutcome {
+            text: String,
+            ms: Option<f64>,
+            model: Option<String>,
+            avg_prob: Option<f32>,
+            min_prob: Option<f32>,
+        }
+        let stt_result: Result<FinalSttOutcome> = if is_local_whisper {
+            let (pcm_base, pcm_16k) = pcm_opt.unwrap_or((0, Vec::new()));
+            if let Some((_, _, _, _, _, _, ref engine_state, _, last_ms, ref last_model, _)) =
+                finished_live
+            {
+                match engine_state.plan_final_audio_from(pcm_base, &pcm_16k) {
+                    FinalAudioPlan::ReuseText(text) => {
+                        if should_capture_pcm {
+                            let rel_start = engine_state
+                                .window_start_sample
+                                .saturating_sub(pcm_base)
+                                .min(pcm_16k.len());
+                            recorded_pcm = crate::live_dictation::trim_outer_silence_slice(
+                                &pcm_16k[rel_start..],
+                            )
+                            .to_vec();
+                        }
+                        Ok(FinalSttOutcome {
+                            text,
+                            ms: last_ms,
+                            model: last_model.clone(),
+                            avg_prob: None,
+                            min_prob: None,
+                        })
+                    }
+                    FinalAudioPlan::RunWhisper { prefix, pcm_slice } => {
+                        let final_pcm = pcm_slice.to_vec();
+                        if should_capture_pcm {
+                            recorded_pcm = final_pcm.clone();
+                        }
+                        // Final stop pass always runs with `streaming_mode = false` (full multi-segment
+                        // beam-search decoding, no token cap) using the primary model.
+                        transcribe_embedded_whisper_pcm_detailed(
+                            &stt_cfg,
+                            final_pcm,
+                            active_initial_prompt.as_deref(),
+                            false,
+                            false,
+                            None,
+                            move |p| {
+                                emit_whisper_download_progress(&progress_tx, p, true);
+                            },
+                        )
+                        .await
+                        .map(|res| {
+                            let merged = match prefix {
+                                Some(ref p) if !is_ptt_noise(&res.text) => {
+                                    engine_state.merge_prefix_with_window(p, res.text.trim())
+                                }
+                                Some(ref p) => p.clone(),
+                                None => res.text,
+                            };
+                            FinalSttOutcome {
+                                text: merged,
+                                ms: Some(res.inference_ms),
+                                model: Some(res.model_id),
+                                avg_prob: res.avg_token_prob,
+                                min_prob: res.min_token_prob,
+                            }
+                        })
+                    }
+                }
+            } else if let Some((anchor_start_offset, _)) = finished_anchor.as_ref() {
+                let rel_start = anchor_start_offset
+                    .saturating_sub(pcm_base)
+                    .min(pcm_16k.len());
+                let anchor_pcm = pcm_16k[rel_start..].to_vec();
+                if anchor_pcm.len() >= 4_000 {
+                    if should_capture_pcm {
+                        recorded_pcm =
+                            crate::live_dictation::trim_outer_silence_slice(&anchor_pcm).to_vec();
+                    }
+                    transcribe_embedded_whisper_pcm_detailed(
+                        &stt_cfg,
+                        anchor_pcm,
+                        active_initial_prompt.as_deref(),
+                        false,
+                        false,
+                        None,
+                        move |p| {
+                            emit_whisper_download_progress(&progress_tx, p, true);
+                        },
+                    )
+                    .await
+                    .map(|res| FinalSttOutcome {
+                        text: res.text,
+                        ms: Some(res.inference_ms),
+                        model: Some(res.model_id),
+                        avg_prob: res.avg_token_prob,
+                        min_prob: res.min_token_prob,
+                    })
+                } else {
+                    Ok(FinalSttOutcome {
+                        text: String::new(),
+                        ms: None,
+                        model: None,
+                        avg_prob: None,
+                        min_prob: None,
+                    })
+                }
+            } else if pcm_16k.len() >= 4_000 {
+                if should_capture_pcm {
+                    recorded_pcm =
+                        crate::live_dictation::trim_outer_silence_slice(&pcm_16k).to_vec();
+                }
+                transcribe_embedded_whisper_pcm_detailed(
+                    &stt_cfg,
+                    pcm_16k,
+                    active_initial_prompt.as_deref(),
+                    false,
+                    false,
+                    None,
+                    move |p| {
+                        emit_whisper_download_progress(&progress_tx, p, true);
+                    },
+                )
+                .await
+                .map(|res| FinalSttOutcome {
+                    text: res.text,
+                    ms: Some(res.inference_ms),
+                    model: Some(res.model_id),
+                    avg_prob: res.avg_token_prob,
+                    min_prob: res.min_token_prob,
+                })
+            } else {
+                Ok(FinalSttOutcome {
+                    text: String::new(),
+                    ms: None,
+                    model: None,
+                    avg_prob: None,
+                    min_prob: None,
+                })
+            }
+        } else {
+            let wav_bytes = wav_opt.unwrap_or_default();
+            transcribe_wav_with_progress(
+                &stt_cfg,
+                api_key.as_deref(),
+                &wav_bytes,
+                move |p| {
+                    emit_whisper_download_progress(&progress_tx, p, true);
+                },
+            )
+            .await
+            .map(|text| FinalSttOutcome {
+                text,
+                ms: None,
+                model: None,
+                avg_prob: None,
+                min_prob: None,
+            })
+        };
+
+        // If this dictation was targeted at the Anchor Pill's follow-up text box, deliver the
+        // final transcript straight to `anchor-pill` and NEVER mutate main HUD cards or inject
+        // OS keystrokes into the background app.
+        if let Some((_, last_preview)) = finished_anchor {
+            let superseded = state.voice_session_gen.load(Ordering::SeqCst) != session_gen;
+            let app_opt = state.app_handle.lock().clone();
+            match stt_result {
+                Ok(outcome) => {
+                    let raw_final_text = outcome.text.trim().to_string();
+                    let cleaned_final_text = text_pipeline.apply(&raw_final_text);
+                    if is_ptt_noise(&cleaned_final_text) {
+                        let fallback = if !last_preview.trim().is_empty() {
+                            Some(last_preview)
+                        } else {
+                            None
+                        };
+                        if !superseded {
+                            if let Some(app) = app_opt {
+                                crate::anchor_pill::emit_anchor_voice(
+                                    &app,
+                                    &crate::anchor_pill::AnchorPillVoicePayload {
+                                        state: "idle".to_string(),
+                                        level: Some(0.0),
+                                        partial_text: None,
+                                        final_text: fallback.clone(),
+                                        message: if fallback.is_none() {
+                                            Some("No speech detected".to_string())
+                                        } else {
+                                            None
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        return;
+                    }
+
+                    let polished_text = maybe_smart_polish_transcript(
+                        &state,
+                        &stt_cfg,
+                        &cleaned_final_text,
+                        outcome.avg_prob,
+                        outcome.min_prob,
+                        &screen_terms,
+                    )
+                    .await
+                    .map(|p| text_pipeline.apply(&p));
+                    let final_text = polished_text
+                        .clone()
+                        .unwrap_or_else(|| cleaned_final_text.clone());
+
+                    if !superseded {
+                        if let Some(app) = app_opt {
+                            crate::anchor_pill::emit_anchor_voice(
+                                &app,
+                                &crate::anchor_pill::AnchorPillVoicePayload {
+                                    state: "idle".to_string(),
+                                    level: Some(0.0),
+                                    partial_text: None,
+                                    final_text: Some(final_text.clone()),
+                                    message: None,
+                                },
+                            );
+                        }
+                    }
+
+                    let dev_cfg = state.settings.read().dev_recorder.clone();
+                    if effective_dev_recorder_enabled(&dev_cfg) {
+                        let win_snap = state.focused_window.read().clone();
+                        spawn_dev_utterance_recording(
+                            state.clone(),
+                            "anchor_pill_dictation",
+                            win_snap
+                                .as_ref()
+                                .map(|w| w.app_name.clone())
+                                .unwrap_or_else(|| "Anchor Pill".to_string()),
+                            win_snap.and_then(|w| w.context_label),
+                            raw_final_text,
+                            if last_preview.trim().is_empty() {
+                                None
+                            } else {
+                                Some(last_preview)
+                            },
+                            final_text,
+                            outcome
+                                .model
+                                .unwrap_or_else(|| stt_cfg.model.clone()),
+                            stt_cfg.vad_threshold,
+                            Vec::new(),
+                            Vec::new(),
+                            if recorded_pcm.is_empty() {
+                                None
+                            } else {
+                                Some(tail_repro_pcm(&recorded_pcm))
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    if !superseded {
+                        if let Some(app) = app_opt {
+                            crate::anchor_pill::emit_anchor_voice(
+                                &app,
+                                &crate::anchor_pill::AnchorPillVoicePayload {
+                                    state: "error".to_string(),
+                                    level: Some(0.0),
+                                    partial_text: None,
+                                    final_text: None,
+                                    message: Some(format!("STT failed: {err}")),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // If this was a live dictation session, apply the minimal in-place diff so the focused app
+        // matches the exact final transcript character-for-character (including primary-model polish).
+        // If continuous voice had switched into Ask HUD mode (e.g. Orca -> Google Chrome), NEVER
+        // inject OS keystrokes into Chrome — dismiss the preview card and ask the HUD instead.
+        if let Some((
+            target_pid,
+            app_name,
+            target_context_key,
+            user_touched_before_stop,
+            card_id,
+            already_typed,
+            engine_state,
+            trace_recorder,
+            last_ms,
+            last_model,
+            _,
+        )) = finished_live
+        {
+            if live_was_ask_mode {
+                state.dismiss_card(&card_id);
+                let superseded = state.voice_session_gen.load(Ordering::SeqCst) != session_gen;
+                match stt_result {
+                    Ok(outcome) => {
+                        let raw_final_text = outcome.text.trim().to_string();
+                        let cleaned_final_text = text_pipeline.apply(&raw_final_text);
+                        if !superseded {
+                            let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                                state: VoiceState::Idle,
+                                level: 0.0,
+                                message: None,
+                            });
+                        }
+                        if is_ptt_noise(&cleaned_final_text) {
+                            if !superseded {
+                                let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                                    state: VoiceState::Idle,
+                                    level: 0.0,
+                                    message: Some("No speech detected".to_string()),
+                                });
+                            }
+                            return;
+                        }
+                        let polished_text = maybe_smart_polish_transcript(
+                            &state,
+                            &stt_cfg,
+                            &cleaned_final_text,
+                            outcome.avg_prob,
+                            outcome.min_prob,
+                            &screen_terms,
+                        )
+                        .await
+                        .map(|p| text_pipeline.apply(&p));
+                        let final_text = polished_text
+                            .clone()
+                            .unwrap_or_else(|| cleaned_final_text.clone());
+                        let prompt_to_send = match apply_ask_send_keyword_strip(&final_text, &stt_cfg)
+                        {
+                            AskKeywordStripOutcome::Stripped { prompt, .. } => prompt,
+                            AskKeywordStripOutcome::EmptyAfterStrip { .. } => return,
+                            AskKeywordStripOutcome::Unchanged(t) => t,
+                        };
+                        if !prompt_to_send.trim().is_empty() {
+                            let _ = state.events_tx.send(HudEvent::VoiceTranscribed(
+                                TranscriptSegment::new(
+                                    TranscriptSpeaker::User,
+                                    TranscriptSource::PushToTalk,
+                                    prompt_to_send.clone(),
+                                ),
+                            ));
+                            spawn_route_prompt_with_capture(
+                                state.clone(),
+                                Some(prompt_to_send),
+                                None,
+                                Some(AgentTargetKind::DirectVlm),
+                                None,
+                                "voice".to_string(),
+                                None,
+                                Vec::new(),
+                                None,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if !superseded {
+                            let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                                state: VoiceState::Error,
+                                level: 0.0,
+                                message: Some(format!("STT failed: {err}")),
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+            match stt_result {
+                Ok(outcome) => {
+                    let raw_final_text = outcome.text.trim().to_string();
+                    let cleaned_final_text = text_pipeline.apply(&raw_final_text);
+                    if is_ptt_noise(&cleaned_final_text) {
+                        trace_recorder
+                            .lock()
+                            .flush_to_disk("stop_noise", &engine_state, None, None);
+                        if already_typed.is_empty() {
+                            state.dismiss_card(&card_id);
+                        } else {
+                            state.finish_card_with_details(
+                                &card_id,
+                                HudCardStatus::Done,
+                                Some(already_typed),
+                                Some(format!("Dictated into {app_name}")),
+                                None,
+                                false,
+                            );
+                        }
+                        if state.voice_session_gen.load(Ordering::SeqCst) == session_gen {
+                            let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                                state: VoiceState::Idle,
+                                level: 0.0,
+                                message: Some("No speech detected".to_string()),
+                            });
+                        }
+                        return;
+                    }
+                    let polished_text = maybe_smart_polish_transcript(
+                        &state,
+                        &stt_cfg,
+                        &cleaned_final_text,
+                        outcome.avg_prob,
+                        outcome.min_prob,
+                        &screen_terms,
+                    )
+                    .await
+                    .map(|p| text_pipeline.apply(&p));
+                    let final_text = polished_text
+                        .clone()
+                        .unwrap_or_else(|| cleaned_final_text.clone());
+                    let mut display_text = final_text.clone();
+                    let mut status = HudCardStatus::Done;
+                    let shown_ms = outcome.ms.or(last_ms);
+                    let shown_model = outcome.model.clone().or_else(|| last_model.clone());
+                    let mut subtitle = match (shown_model.as_deref(), shown_ms) {
+                        (Some(m), Some(ms)) => format!("Dictated into {app_name} ({m} · {ms:.0}ms/pass)"),
+                        (None, Some(ms)) => format!("Dictated into {app_name} · {ms:.0}ms/pass"),
+                        _ => format!("Dictated into {app_name}"),
+                    };
+
+                    let superseded = state.voice_session_gen.load(Ordering::SeqCst) != session_gen;
+                    let hud_focused_now = state.hud_focused.load(Ordering::Relaxed);
+                    let context_still_matches = {
+                        let latest = state.focused_window.read().clone();
+                        latest.as_ref().is_none_or(|w| {
+                            let key_ok = w.context_key.is_none()
+                                || target_context_key.is_none()
+                                || w.context_key == target_context_key;
+                            let pid_ok =
+                                w.pid.is_none() || target_pid.is_none() || w.pid == target_pid;
+                            key_ok && pid_ok
+                        })
+                    };
+                    let stop_elapsed = stop_triggered_at.elapsed().as_secs_f64();
+                    let user_interacted_during_stop = stop_elapsed > 0.30
+                        && seconds_since_last_user_input()
+                            .is_some_and(|idle| idle + 0.25 < stop_elapsed);
+                    let safe_to_inject = !superseded
+                        && !hud_focused_now
+                        && context_still_matches
+                        && !user_interacted_during_stop;
+
+                    if safe_to_inject {
+                        if let Some((backspaces, insert)) =
+                            compute_safe_tail_diff(&already_typed, &final_text, MAX_FINAL_BACKSPACES)
+                        {
+                            if user_touched_before_stop
+                                && !already_typed.is_empty()
+                                && backspaces > 0
+                            {
+                                tracing::debug!(
+                                    backspaces,
+                                    "skipped destructive stop-reconciliation backspaces after manual user input"
+                                );
+                                display_text = already_typed.clone();
+                            } else {
+                                let insert_for_type = insert.clone();
+                                let typed_ok = tokio::task::spawn_blocking(move || {
+                                    replace_tail_in_focused_app(
+                                        target_pid,
+                                        backspaces,
+                                        &insert_for_type,
+                                    )
+                                })
+                                .await
+                                .unwrap_or(false);
+
+                                if typed_ok {
+                                    display_text =
+                                        apply_tail_edit(&already_typed, backspaces, &insert);
+                                } else if already_typed.is_empty() {
+                                    // Accessibility missing & nothing typed yet — fall back to clipboard copy + paste attempt.
+                                    let pasted = copy_and_paste_into_focused_app(
+                                        &final_text,
+                                        target_pid,
+                                        false,
+                                    )
+                                    .await
+                                    .unwrap_or(false);
+                                    if !pasted {
+                                        status = HudCardStatus::Info;
+                                        subtitle = format!(
+                                            "Copied to clipboard — press {PASTE_SHORTCUT_LABEL} in {app_name} ({LIVE_TYPING_FALLBACK_HINT})"
+                                        );
+                                    }
+                                } else {
+                                    // Partial text was already typed into the focused app: copy final text to clipboard
+                                    // without pasting so we never duplicate what is already in the text box.
+                                    let _ = copy_text_to_clipboard(&final_text).await;
+                                    status = HudCardStatus::Info;
+                                    subtitle = format!(
+                                        "Copied polished transcript to clipboard (could not update tail in {app_name})"
+                                    );
+                                }
+                            }
+                        } else if !already_typed.is_empty() {
+                            display_text = already_typed.clone();
+                        }
+                    } else if !already_typed.is_empty() {
+                        tracing::debug!(
+                            superseded,
+                            hud_focused_now,
+                            context_still_matches,
+                            user_interacted_during_stop,
+                            "skipped stop-reconciliation OS edit due to focus change or concurrent user input"
+                        );
+                        display_text = already_typed.clone();
+                    }
+
+                    if display_text.is_empty() {
+                        display_text = already_typed.clone();
+                    }
+
+                    // Auto-attach slim [HUD Context | ...] trailer right after dictated text
+                    // when dictating into a coding agent / terminal / eligible app and the prompt
+                    // calls for visual, HUD, recent-window, or transcript context.
+                    // Never inject after the user already took over the input box (e.g. pressed Enter,
+                    // edited text, or explicitly pressed ⌥S Attach Context).
+                    let mut card_markdown = display_text.clone();
+                    let mut auto_context_meta: Option<(String, Option<String>)> = None;
+                    if safe_to_inject
+                        && !user_touched_before_stop
+                        && !display_text.is_empty()
+                        && status == HudCardStatus::Done
+                    {
+                        let effective_target_win = state
+                            .focused_window
+                            .read()
+                            .clone()
+                            .unwrap_or_else(|| shared_types::ActiveWindowInfo {
+                                app_name: app_name.clone(),
+                                pid: target_pid,
+                                ..Default::default()
+                            });
+                        if let Some((trailer, decision, screenshot_path)) =
+                            maybe_build_input_context_trailer(
+                                &state,
+                                &effective_target_win,
+                                &display_text,
+                                Some(session_gen),
+                            )
+                            .await
+                        {
+                            let injected = if !trailer.contains('\n') {
+                                // Single-line inline trailer: safe in every terminal/TUI (zero Enter risk,
+                                // zero clipboard clobbering), with clipboard-paste fallback if Accessibility unavailable.
+                                let inline_suffix = format!(" {trailer}");
+                                let suffix_for_type = inline_suffix.clone();
+                                let typed = tokio::task::spawn_blocking(move || {
+                                    replace_tail_in_focused_app(target_pid, 0, &suffix_for_type)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if typed {
+                                    true
+                                } else {
+                                    copy_and_paste_into_focused_app(
+                                        &inline_suffix,
+                                        target_pid,
+                                        false,
+                                    )
+                                    .await
+                                    .unwrap_or(false)
+                                }
+                            } else {
+                                let multi_suffix = format!("\n\n{trailer}");
+                                copy_and_paste_into_focused_app(&multi_suffix, target_pid, false)
+                                    .await
+                                    .unwrap_or(false)
+                            };
+
+                            if injected {
+                                let badge = format_auto_context_subtitle_badge(
+                                    &decision,
+                                    screenshot_path.as_deref(),
+                                );
+                                subtitle = format!("{subtitle} · +{badge}");
+                                card_markdown = format!("{display_text}\n\n{trailer}");
+                                auto_context_meta = Some((badge, screenshot_path));
+                            }
+                        }
+                    }
+
+                    let flushed_stop = trace_recorder.lock().flush_to_disk(
+                        "stop",
+                        &engine_state,
+                        Some(&final_text),
+                        Some(&display_text),
+                    );
+
+                    tracing::info!(
+                        app = %app_name,
+                        text = %display_text,
+                        "live dictation finished"
+                    );
+
+                    state.finish_card_with_details(
+                        &card_id,
+                        status,
+                        Some(card_markdown),
+                        Some(subtitle),
+                        None,
+                        false,
+                    );
+                    let mut extra_meta = serde_json::Map::new();
+                    extra_meta.insert("rawTranscript".to_string(), json!(raw_final_text));
+                    if let Some((badge, shot)) = auto_context_meta {
+                        extra_meta.insert("autoContextBadge".to_string(), json!(badge));
+                        if let Some(path) = shot {
+                            extra_meta.insert("autoContextScreenshot".to_string(), json!(path));
+                        }
+                    }
+                    let dev_rec_meta = if let Some(rec) = flushed_stop.as_ref() {
+                        (rec.dropped_words.clone(), rec.anomalies.clone())
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    if let Some(rec) = flushed_stop {
+                        if !rec.anomalies.is_empty() {
+                            extra_meta
+                                .insert("dictationAnomalies".to_string(), json!(rec.anomalies));
+                        }
+                        if !rec.dropped_words.is_empty() {
+                            extra_meta.insert(
+                                "dictationDroppedWords".to_string(),
+                                json!(rec.dropped_words),
+                            );
+                        }
+                        let mut cache = state.recent_dictation_repros.lock();
+                        cache.retain(|r| r.card_id != card_id);
+                        cache.push(RecentDictationRepro {
+                            card_id: card_id.clone(),
+                            pcm_16k: tail_repro_pcm(&recorded_pcm),
+                            trace: rec,
+                        });
+                        if cache.len() > 5 {
+                            cache.remove(0);
+                        }
+                    }
+                    state.merge_card_metadata_fields(&card_id, serde_json::Value::Object(extra_meta));
+
+                    // Fire-and-forget Dev Flight Recorder clip + searchable daily JSONL entry.
+                    {
+                        let dev_cfg = state.settings.read().dev_recorder.clone();
+                        if effective_dev_recorder_enabled(&dev_cfg) {
+                            let ctx_label = state
+                                .focused_window
+                                .read()
+                                .as_ref()
+                                .and_then(|w| w.context_label.clone());
+                            spawn_dev_utterance_recording(
+                                state.clone(),
+                                "live_dictation",
+                                app_name.clone(),
+                                ctx_label,
+                                raw_final_text.clone(),
+                                if already_typed.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(already_typed.clone())
+                                },
+                                display_text.clone(),
+                                shown_model
+                                    .clone()
+                                    .unwrap_or_else(|| stt_cfg.model.clone()),
+                                stt_cfg.vad_threshold,
+                                dev_rec_meta.0,
+                                dev_rec_meta.1,
+                                Some(tail_repro_pcm(&recorded_pcm)),
+                            );
+                        }
+                    }
+
+                    // Fire-and-forget usage learning (auto-vocab + optional local WAV dataset).
+                    spawn_voice_usage_recording(
+                        state.clone(),
+                        stt_cfg.clone(),
+                        Some(card_id.clone()),
+                        recorded_pcm,
+                        last_model,
+                        shown_model.unwrap_or_else(|| stt_cfg.model.clone()),
+                        if already_typed.trim().is_empty() {
+                            None
+                        } else {
+                            Some(already_typed.clone())
+                        },
+                        raw_final_text,
+                        polished_text,
+                        outcome.avg_prob,
+                        outcome.min_prob,
+                        active_initial_prompt,
+                    );
+
+                    // Input-mode Push-to-Talk dictation is already logged in the Activity Feed;
+                    // only mirror into the Transcript drawer when the Transcript mic is explicitly active.
+                    if state.call_mic_active.load(Ordering::Relaxed) {
+                        let seg = TranscriptSegment::new(
+                            TranscriptSpeaker::User,
+                            TranscriptSource::PushToTalk,
+                            display_text,
+                        );
+                        state.store.push_transcript(seg.clone());
+                        let _ = state.events_tx.send(HudEvent::VoiceTranscribed(seg));
+                    }
+                    if !superseded {
+                        let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                            state: VoiceState::Idle,
+                            level: 0.0,
+                            message: None,
+                        });
+                    }
+                }
+                Err(err) => {
+                    trace_recorder
+                        .lock()
+                        .flush_to_disk("stop_error", &engine_state, None, None);
+                    state.finish_card(&card_id, HudCardStatus::Error, Some(format!("{err}")));
+                    if state.voice_session_gen.load(Ordering::SeqCst) == session_gen {
+                        let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                            state: VoiceState::Error,
+                            level: 0.0,
+                            message: Some(format!("STT failed: {err}")),
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        let superseded = state.voice_session_gen.load(Ordering::SeqCst) != session_gen;
+        match stt_result {
+            Ok(outcome) => {
+                let raw_final_text = outcome.text.trim().to_string();
+                let cleaned_final_text = text_pipeline.apply(&raw_final_text);
+                if is_ptt_noise(&cleaned_final_text) {
+                    if !superseded {
+                        let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                            state: VoiceState::Idle,
+                            level: 0.0,
+                            message: Some("No speech detected".to_string()),
+                        });
+                    }
+                } else if !superseded {
+                    let polished_text = maybe_smart_polish_transcript(
+                        &state,
+                        &stt_cfg,
+                        &cleaned_final_text,
+                        outcome.avg_prob,
+                        outcome.min_prob,
+                        &screen_terms,
+                    )
+                    .await
+                    .map(|p| text_pipeline.apply(&p));
+                    let final_text = polished_text
+                        .clone()
+                        .unwrap_or_else(|| cleaned_final_text.clone());
+                    {
+                        let dev_cfg = state.settings.read().dev_recorder.clone();
+                        if effective_dev_recorder_enabled(&dev_cfg) {
+                            let win_snap = state.focused_window.read().clone();
+                            spawn_dev_utterance_recording(
+                                state.clone(),
+                                "push_to_talk",
+                                win_snap
+                                    .as_ref()
+                                    .map(|w| w.app_name.clone())
+                                    .unwrap_or_default(),
+                                win_snap.and_then(|w| w.context_label),
+                                raw_final_text.clone(),
+                                None,
+                                final_text.clone(),
+                                outcome
+                                    .model
+                                    .clone()
+                                    .unwrap_or_else(|| stt_cfg.model.clone()),
+                                stt_cfg.vad_threshold,
+                                Vec::new(),
+                                Vec::new(),
+                                Some(tail_repro_pcm(&recorded_pcm)),
+                            );
+                        }
+                    }
+                    spawn_voice_usage_recording(
+                        state.clone(),
+                        stt_cfg.clone(),
+                        None,
+                        recorded_pcm,
+                        None,
+                        outcome.model.unwrap_or_else(|| stt_cfg.model.clone()),
+                        None,
+                        raw_final_text,
+                        polished_text,
+                        outcome.avg_prob,
+                        outcome.min_prob,
+                        active_initial_prompt,
+                    );
+                    ask_preview_guard.dismiss_now();
+                    let force_direct_vlm =
+                        was_ask_listener || state.hud_focused.load(Ordering::Relaxed);
+                    handle_completed_transcript(
+                        &state,
+                        final_text,
+                        TranscriptSource::PushToTalk,
+                        force_direct_vlm,
+                    );
+                }
+            }
+            Err(err) => {
+                if !superseded {
+                    let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                        state: VoiceState::Error,
+                        level: 0.0,
+                        message: Some(format!("STT failed: {err}")),
+                    });
+                }
+                state.upsert_card(HudCard::new(
+                    "Voice Transcription Error",
+                    None,
+                    format!("{err}"),
+                    "voice",
+                    HudCardStatus::Error,
+                ));
+            }
+        }
+    });
+}

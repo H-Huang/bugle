@@ -809,6 +809,139 @@ fn estimate_frame_pitch(frame: &[f32]) -> (Option<f32>, f32) {
     (Some(SAMPLE_RATE / chosen_lag as f32), global_max)
 }
 
+/// Reserved canonical ID & display name for the primary device owner's voiceprint
+/// ("Own-Voice Print" / Voice Lock). Excluded automatically from remote call speaker recall.
+pub const OWNER_VOICEPRINT_ID: &str = "__owner_me__";
+pub const OWNER_VOICEPRINT_NAME: &str = "Me";
+/// Default cosine-similarity threshold for `coreml-campplus-v1` owner verification
+/// (generous below same-speaker 0.66–0.91 while cleanly above different-speaker 0.26–0.35).
+pub const DEFAULT_OWNER_VOICE_LOCK_THRESHOLD: f32 = 0.38;
+/// Minimum 16 kHz mono samples (0.50 s) required before running neural owner verification.
+pub const OWNER_VERIFY_MIN_SAMPLES: usize = 8_000;
+
+/// Merges a newly captured L2-normalized embedding into an optional existing voiceprint centroid.
+///
+/// Uses a bounded weighted average (weight capped at 12 samples so later samples can still refine
+/// the voiceprint gently) and re-normalizes to unit L2 norm. Returns `None` if `new_emb` is empty,
+/// non-finite, or near-zero.
+pub fn merge_voiceprint_centroid(
+    existing: Option<(&[f32], u32)>,
+    new_emb: &[f32],
+) -> Option<(Vec<f32>, u32)> {
+    if new_emb.is_empty() || !new_emb.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut norm_new = new_emb.to_vec();
+    if !l2_normalize(&mut norm_new) {
+        return None;
+    }
+
+    if let Some((old_emb, old_count)) = existing {
+        if old_count > 0
+            && old_emb.len() == norm_new.len()
+            && old_emb.iter().all(|v| v.is_finite())
+        {
+            let mut merged = old_emb.to_vec();
+            if l2_normalize(&mut merged) {
+                let weight = (old_count.min(12)) as f32;
+                for (c, &e) in merged.iter_mut().zip(norm_new.iter()) {
+                    *c = (*c * weight + e) / (weight + 1.0);
+                }
+                if l2_normalize(&mut merged) {
+                    return Some((merged, old_count.saturating_add(1)));
+                }
+            }
+        }
+    }
+
+    Some((norm_new, 1))
+}
+
+/// Decision produced by `verify_owner_embedding` for a live mic utterance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OwnerVerifyOutcome {
+    Accept {
+        similarity: f32,
+        rival_similarity: Option<f32>,
+    },
+    Reject {
+        similarity: f32,
+        rival_similarity: Option<f32>,
+    },
+}
+
+impl OwnerVerifyOutcome {
+    pub fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accept { .. })
+    }
+
+    pub fn similarity(&self) -> f32 {
+        match *self {
+            Self::Accept { similarity, .. } | Self::Reject { similarity, .. } => similarity,
+        }
+    }
+
+    pub fn rival_similarity(&self) -> Option<f32> {
+        match *self {
+            Self::Accept {
+                rival_similarity, ..
+            }
+            | Self::Reject {
+                rival_similarity, ..
+            } => rival_similarity,
+        }
+    }
+}
+
+/// Verifies whether a mic embedding belongs to the enrolled device owner rather than background
+/// TV/YouTube playback or another person in the room.
+///
+/// - Rejects when `cosine_similarity(owner_emb, candidate_emb) < threshold`.
+/// - When `active_remote_embeddings` are supplied (e.g., active YouTube/call speakers tracked by
+///   `CallDiarizer`), also rejects if a remote speaker matches strongly (`>= 0.42`) AND beats the
+///   owner by a clear margin (`rival_similarity > similarity + 0.08`).
+pub fn verify_owner_embedding(
+    owner_emb: &[f32],
+    candidate_emb: &[f32],
+    threshold: f32,
+    active_remote_embeddings: &[&[f32]],
+) -> OwnerVerifyOutcome {
+    let clamped_threshold = if threshold.is_finite() {
+        threshold.clamp(0.20, 0.85)
+    } else {
+        DEFAULT_OWNER_VOICE_LOCK_THRESHOLD
+    };
+    let similarity = cosine_similarity(owner_emb, candidate_emb);
+    let rival_similarity = active_remote_embeddings
+        .iter()
+        .filter(|r| r.len() == candidate_emb.len() && !r.is_empty())
+        .map(|r| cosine_similarity(candidate_emb, r))
+        .fold(None::<f32>, |acc, s| {
+            Some(acc.map_or(s, |prev| prev.max(s)))
+        });
+
+    if similarity < clamped_threshold {
+        return OwnerVerifyOutcome::Reject {
+            similarity,
+            rival_similarity,
+        };
+    }
+
+    if let Some(rival) = rival_similarity {
+        if rival >= 0.42 && rival > similarity + 0.08 {
+            return OwnerVerifyOutcome::Reject {
+                similarity,
+                rival_similarity: Some(rival),
+            };
+        }
+    }
+
+    OwnerVerifyOutcome::Accept {
+        similarity,
+        rival_similarity,
+    }
+}
+
 /// Persistent named speaker voiceprint (just a compact float vector, ~80–768 bytes, no raw audio).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedVoiceprint {
@@ -917,12 +1050,14 @@ impl SpeakerClusterer {
         self.saved_profiles.iter().find(|p| p.id == id).cloned()
     }
 
-    /// Loads saved cross-call voiceprints (filtered to the active embedding backend and finite vectors).
+    /// Loads saved cross-call voiceprints (filtered to the active embedding backend, finite vectors,
+    /// and excluding the reserved device-owner voiceprint so remote speakers are never mislabeled "Me").
     pub fn load_saved_voiceprints(&mut self, profiles: Vec<SavedVoiceprint>) {
         self.saved_profiles = profiles
             .into_iter()
             .filter(|p| {
-                p.backend_id == self.backend_id
+                p.id != OWNER_VOICEPRINT_ID
+                    && p.backend_id == self.backend_id
                     && !p.embedding.is_empty()
                     && p.embedding.iter().all(|v| v.is_finite())
             })
@@ -1753,5 +1888,87 @@ mod tests {
         assert_eq!(clusterer.clusters()[1].sample_count, 1);
         assert!((clusterer.clusters()[0].centroid[0] - 1.0).abs() < 1e-6);
         assert!((clusterer.clusters()[1].centroid[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn merge_voiceprint_centroid_accumulates_and_normalizes() {
+        let (c1, n1) = merge_voiceprint_centroid(None, &[3.0, 4.0, 0.0]).unwrap();
+        assert_eq!(n1, 1);
+        assert!((c1[0] - 0.6).abs() < 1e-5);
+        assert!((c1[1] - 0.8).abs() < 1e-5);
+
+        let (c2, n2) = merge_voiceprint_centroid(Some((&c1, n1)), &[0.0, 1.0, 0.0]).unwrap();
+        assert_eq!(n2, 2);
+        let norm: f32 = c2.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+        assert!(cosine_similarity(&c2, &c1) > 0.9);
+
+        // Non-finite or empty vectors are rejected safely.
+        assert!(merge_voiceprint_centroid(Some((&c2, n2)), &[]).is_none());
+        assert!(merge_voiceprint_centroid(Some((&c2, n2)), &[f32::NAN, 1.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn verify_owner_embedding_accepts_owner_and_rejects_other_or_rival_bleed() {
+        let owner = [1.0f32, 0.0, 0.0];
+        let owner_noisy = [0.75f32, 0.66, 0.0];
+        let other = [0.20f32, 0.98, 0.0];
+
+        let ok = verify_owner_embedding(&owner, &owner_noisy, 0.38, &[]);
+        assert!(ok.is_accepted(), "expected owner accept, got {ok:?}");
+        assert!(ok.similarity() > 0.70);
+
+        let rej = verify_owner_embedding(&owner, &other, 0.38, &[]);
+        assert!(!rej.is_accepted(), "expected non-owner reject, got {rej:?}");
+
+        // Borderline bleed from an active YouTube/remote speaker: candidate has ~0.45 similarity
+        // to owner (above 0.38) but ~0.95 similarity to the active YouTube speaker -> reject!
+        let rival = [0.30f32, 0.954, 0.0];
+        let bleed = [0.45f32, 0.893, 0.0];
+        let rej_rival = verify_owner_embedding(&owner, &bleed, 0.38, &[&rival]);
+        assert!(
+            !rej_rival.is_accepted(),
+            "active YouTube/remote speaker bleed should be rejected: {rej_rival:?}"
+        );
+        assert!(rej_rival.rival_similarity().unwrap_or(0.0) > 0.90);
+
+        // Owner speaking while YouTube plays in background: candidate matches owner strongly (~0.98)
+        // and rival weakly -> accept!
+        let owner_over_yt = [0.98f32, 0.20, 0.0];
+        let ok_over_yt = verify_owner_embedding(&owner, &owner_over_yt, 0.38, &[&rival]);
+        assert!(
+            ok_over_yt.is_accepted(),
+            "owner speaking while YouTube plays must still be accepted: {ok_over_yt:?}"
+        );
+    }
+
+    #[test]
+    fn speaker_clusterer_excludes_owner_voiceprint_from_remote_recall() {
+        let mut clusterer = SpeakerClusterer::new("coreml-campplus-v1", 0.44, 8);
+        clusterer.load_saved_voiceprints(vec![
+            SavedVoiceprint {
+                id: OWNER_VOICEPRINT_ID.into(),
+                name: OWNER_VOICEPRINT_NAME.into(),
+                backend_id: "coreml-campplus-v1".into(),
+                embedding: vec![1.0, 0.0, 0.0],
+                sample_count: 3,
+            },
+            SavedVoiceprint {
+                id: "spk-sarah".into(),
+                name: "Sarah".into(),
+                backend_id: "coreml-campplus-v1".into(),
+                embedding: vec![0.0, 1.0, 0.0],
+                sample_count: 3,
+            },
+        ]);
+
+        // Remote audio matching owner's embedding should NOT be recalled as "Me".
+        let a_remote = clusterer.assign(&[1.0, 0.0, 0.0], 2.5);
+        assert_ne!(a_remote.label, OWNER_VOICEPRINT_NAME);
+        assert_eq!(a_remote.label, "Speaker 1");
+
+        // Remote audio matching Sarah still recalls "Sarah".
+        let a_sarah = clusterer.assign(&[0.0, 1.0, 0.0], 2.5);
+        assert_eq!(a_sarah.label, "Sarah");
     }
 }

@@ -1,12 +1,13 @@
 import { createRef } from "react";
-import { act, fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   classifyWelcomeMessage,
   WelcomeFlow,
   type WelcomeFlowHandle,
 } from "../components/WelcomeFlow";
-import type { PermissionStatus } from "../types";
+import { api } from "../lib/ipc";
+import type { OwnerVoiceprintStatus, PermissionStatus } from "../types";
 
 const BASE_PERMS: PermissionStatus = {
   screenRecording: false,
@@ -43,6 +44,14 @@ describe("classifyWelcomeMessage", () => {
       action: "goal",
       goal: "voice",
     });
+    expect(classifyWelcomeMessage("Set up my voiceprint")).toEqual({
+      action: "goal",
+      goal: "voice",
+    });
+    expect(classifyWelcomeMessage("Recognize my voice only")).toEqual({
+      action: "goal",
+      goal: "voice",
+    });
     expect(classifyWelcomeMessage("Can you transcribe my Zoom call?")).toEqual({
       action: "goal",
       goal: "calls",
@@ -68,6 +77,24 @@ describe("classifyWelcomeMessage", () => {
 });
 
 describe("WelcomeFlow", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(api, "getOwnerVoiceprintStatus").mockResolvedValue({
+      enrolled: false,
+      sampleCount: 0,
+      backendId: "coreml-campplus-v1",
+      activeBackendId: "coreml-campplus-v1",
+      needsReEnroll: false,
+      neuralAneReady: true,
+      threshold: 0.38,
+      enabled: false,
+      strictManual: false,
+      enrollmentClipsSaved: 0,
+      datasetDir: "/tmp/voice-dataset",
+    });
+    vi.spyOn(api, "cancelOwnerVoiceCapture").mockResolvedValue(undefined);
+  });
+
   it("renders the conversational intro, 3 goal choices, and skip button", () => {
     const props = makeProps();
     render(<WelcomeFlow {...props} />);
@@ -163,5 +190,67 @@ describe("WelcomeFlow", () => {
       ref.current?.handleUserMessage("skip");
     });
     expect(props.onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports inline My Voiceprint enrollment inside Voice setup and wrap-up", async () => {
+    const enrolledStatus: OwnerVoiceprintStatus = {
+      enrolled: true,
+      sampleCount: 1,
+      backendId: "coreml-campplus-v1",
+      activeBackendId: "coreml-campplus-v1",
+      needsReEnroll: false,
+      neuralAneReady: true,
+      threshold: 0.38,
+      enabled: true,
+      strictManual: false,
+      enrollmentClipsSaved: 1,
+      datasetDir: "/tmp/voice-dataset",
+    };
+    const startSpy = vi
+      .spyOn(api, "startOwnerVoiceCapture")
+      .mockResolvedValue(undefined);
+    const finishSpy = vi
+      .spyOn(api, "finishOwnerVoiceSample")
+      .mockResolvedValue({
+        status: enrolledStatus,
+        similarityToExisting: null,
+        durationSecs: 2.3,
+        clipId: "clip-1",
+      });
+
+    const props = makeProps({
+      permissions: { ...BASE_PERMS, microphone: true, accessibility: true },
+    });
+    render(<WelcomeFlow {...props} />);
+
+    fireEvent.click(screen.getByTestId("welcome-goal-voice"));
+    expect(screen.getByTestId("owner-voice-enrollment")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("owner-voice-record-btn"));
+    await waitFor(() => {
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("owner-voice-stop-save")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("owner-voice-stop-save"));
+    await waitFor(() => {
+      expect(finishSpy).toHaveBeenCalledWith(expect.any(String), true);
+      expect(screen.getByText(/Voice Lock active \(1\/3 samples\)/i)).toBeInTheDocument();
+      expect(screen.getByText(/saved for fine-tuning/i)).toBeInTheDocument();
+    });
+  });
+
+  it("offers expandable inline voice enrollment in wrap-up when coming from Calls", () => {
+    const props = makeProps({
+      permissions: { ...BASE_PERMS, microphone: true },
+    });
+    render(<WelcomeFlow {...props} />);
+
+    fireEvent.click(screen.getByTestId("welcome-goal-calls"));
+    fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
+    expect(screen.getByTestId("welcome-wrapup")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("welcome-wrapup-enroll-voice"));
+    expect(screen.getByTestId("owner-voice-enrollment")).toBeInTheDocument();
   });
 });

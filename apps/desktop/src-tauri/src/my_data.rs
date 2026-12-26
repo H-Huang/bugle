@@ -8,9 +8,10 @@
 //! - Dictation Latency Traces (`dictation-traces.jsonl`)
 //! - Dev Flight Recorder (`dev-recorder/`)
 
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
-
+use desktop_core::my_data::{
+    count_dir_entries, count_non_empty_lines, dir_size_bytes, filter_timeline_items,
+    hud_data_root_dir, parse_activity_log_lines, validate_path_inside_hud_roots,
+};
 use shared_types::{
     DataStoreSummary, LearnedCorrectionSummary, MyDataOverview, MyDataTimelineItem,
     PersonalizationProfileSummary, VoiceDataCollectionMode,
@@ -18,175 +19,6 @@ use shared_types::{
 use tauri::State;
 
 use crate::{open_or_reveal_path_blocking, AppState};
-
-pub fn hud_data_root_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
-}
-
-fn dir_size_bytes(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
-    let mut total = 0u64;
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(m) = entry.metadata() {
-            if m.is_file() {
-                total = total.saturating_add(m.len());
-            } else if m.is_dir() {
-                total = total.saturating_add(dir_size_bytes(&p));
-            }
-        }
-    }
-    total
-}
-
-fn count_dir_entries(path: &Path) -> usize {
-    std::fs::read_dir(path)
-        .map(|rd| rd.flatten().count())
-        .unwrap_or(0)
-}
-
-fn count_non_empty_lines(path: &Path) -> usize {
-    let Ok(file) = std::fs::File::open(path) else {
-        return 0;
-    };
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter(|l| !l.trim().is_empty())
-        .count()
-}
-
-fn classify_activity_source(source: &str) -> (&'static str, bool) {
-    let lower = source.trim().to_ascii_lowercase();
-    if lower == "live-dictation" {
-        ("dictation", true)
-    } else if lower == "context-switch" {
-        ("contextSwitch", false)
-    } else if lower == "voice" || lower == "ask-draft" {
-        ("ask", true)
-    } else if lower.starts_with("call") {
-        ("call", true)
-    } else {
-        ("other", false)
-    }
-}
-
-fn parse_activity_log_lines(content: &str, max_rows: usize) -> Vec<MyDataTimelineItem> {
-    let mut items = Vec::new();
-    for line in content.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let source = v
-            .get("source")
-            .and_then(|s| s.as_str())
-            .unwrap_or("other")
-            .to_string();
-        let (kind, training_eligible) = classify_activity_source(&source);
-        let id = v
-            .get("id")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-        let timestamp = v
-            .get("timestamp")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-        let app_name = v
-            .get("talkingTo")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| v.get("appName").and_then(|s| s.as_str()))
-            .unwrap_or("Desktop")
-            .to_string();
-        let subtitle = v
-            .get("subtitle")
-            .and_then(|s| s.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let text = v
-            .get("text")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-
-        items.push(MyDataTimelineItem {
-            id: if id.is_empty() {
-                format!("act-{}", items.len())
-            } else {
-                id
-            },
-            timestamp,
-            kind: kind.to_string(),
-            app_name,
-            subtitle,
-            text,
-            source,
-            training_eligible,
-        });
-        if items.len() >= max_rows {
-            break;
-        }
-    }
-    items
-}
-
-fn filter_timeline_items(
-    items: Vec<MyDataTimelineItem>,
-    filter: Option<&str>,
-    query: Option<&str>,
-    limit: usize,
-) -> Vec<MyDataTimelineItem> {
-    let filter_norm = filter.unwrap_or("all").trim().to_ascii_lowercase();
-    let query_norm = query.unwrap_or("").trim().to_ascii_lowercase();
-
-    items
-        .into_iter()
-        .filter(|item| match filter_norm.as_str() {
-            "" | "all" => true,
-            "voice" => matches!(item.kind.as_str(), "dictation" | "ask" | "call" | "transcript"),
-            "training" => item.training_eligible,
-            "screen" => matches!(item.kind.as_str(), "snapshot" | "transcript"),
-            "activity" => item.kind == "contextSwitch",
-            _ => true,
-        })
-        .filter(|item| {
-            if query_norm.is_empty() {
-                return true;
-            }
-            item.text.to_ascii_lowercase().contains(&query_norm)
-                || item.app_name.to_ascii_lowercase().contains(&query_norm)
-                || item
-                    .subtitle
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-                    .contains(&query_norm)
-                || item.source.to_ascii_lowercase().contains(&query_norm)
-        })
-        .take(limit)
-        .collect()
-}
 
 pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
     let root = hud_data_root_dir();
@@ -394,34 +226,6 @@ pub fn query_timeline_items(
     filter_timeline_items(combined, filter, query, clamped_limit)
 }
 
-fn validate_path_inside_hud_roots(raw_path: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
-    let target = PathBuf::from(raw_path.trim());
-    if raw_path.trim().is_empty() {
-        return Err("path cannot be empty".to_string());
-    }
-    let resolved_target = if target.exists() {
-        std::fs::canonicalize(&target).map_err(|e| format!("invalid path: {e}"))?
-    } else if let Some(parent) = target.parent() {
-        let canon_parent = std::fs::canonicalize(parent)
-            .map_err(|e| format!("parent directory does not exist: {e}"))?;
-        let name = target
-            .file_name()
-            .ok_or_else(|| "invalid target filename".to_string())?;
-        canon_parent.join(name)
-    } else {
-        return Err("invalid path".to_string());
-    };
-
-    for root in allowed_roots {
-        if let Ok(canon_root) = std::fs::canonicalize(root) {
-            if resolved_target.starts_with(&canon_root) {
-                return Ok(resolved_target);
-            }
-        }
-    }
-    Err("path is outside Computer HUD local data directories".to_string())
-}
-
 #[tauri::command]
 pub async fn get_my_data_overview(state: State<'_, AppState>) -> Result<MyDataOverview, String> {
     let st = state.inner().clone();
@@ -537,58 +341,4 @@ pub async fn open_my_data_path(path: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("open my-data path worker error: {e}"))?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_and_filters_activity_log_entries_cleanly() {
-        let sample = r#"
-{"id":"1","timestamp":"2026-12-26T01:00:00Z","source":"context-switch","talkingTo":"Orca · main","text":"Switched to Orca"}
-{"id":"2","timestamp":"2026-12-26T01:01:00Z","source":"live-dictation","talkingTo":"Orca · main","subtitle":"✓ Sent","text":"Fix the whisper cold start"}
-{"id":"3","timestamp":"2026-12-26T01:02:00Z","source":"voice","talkingTo":"Ask HUD (gpt-4o)","text":"Explain this stack trace"}
-"#;
-        let parsed = parse_activity_log_lines(sample, 50);
-        assert_eq!(parsed.len(), 3);
-        // Reverse chronological order
-        assert_eq!(parsed[0].id, "3");
-        assert_eq!(parsed[0].kind, "ask");
-        assert!(parsed[0].training_eligible);
-        assert_eq!(parsed[1].id, "2");
-        assert_eq!(parsed[1].kind, "dictation");
-        assert!(parsed[1].training_eligible);
-        assert_eq!(parsed[2].id, "1");
-        assert_eq!(parsed[2].kind, "contextSwitch");
-        assert!(!parsed[2].training_eligible);
-
-        let training_only = filter_timeline_items(parsed.clone(), Some("training"), None, 50);
-        assert_eq!(training_only.len(), 2);
-
-        let search_whisper = filter_timeline_items(parsed, Some("all"), Some("WHISPER"), 50);
-        assert_eq!(search_whisper.len(), 1);
-        assert_eq!(search_whisper[0].id, "2");
-    }
-
-    #[test]
-    fn path_validation_blocks_paths_outside_hud_data_root() {
-        let dir = std::env::temp_dir().join(format!(
-            "hud-mydata-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let inside = dir.join("activity-log.jsonl");
-        std::fs::write(&inside, b"").unwrap();
-
-        assert!(validate_path_inside_hud_roots(
-            inside.to_str().unwrap(),
-            std::slice::from_ref(&dir),
-        )
-        .is_ok());
-
-        assert!(validate_path_inside_hud_roots("/etc/passwd", std::slice::from_ref(&dir)).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

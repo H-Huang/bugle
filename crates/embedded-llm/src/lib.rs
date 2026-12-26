@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -223,14 +223,19 @@ pub fn delete_embedded_llm_model(model_id: &str) -> Result<Vec<EmbeddedLlmModelI
         .ok_or_else(|| anyhow!("Unknown built-in LLM model id: {model_id}"))?;
 
     // Unload from GPU/RAM if this model is currently resident.
-    {
+    let evicted = {
         let mut slot = loaded_model_slot().lock();
         if slot
             .as_ref()
             .is_some_and(|loaded| loaded.model_id == spec.id)
         {
-            *slot = None;
+            slot.take()
+        } else {
+            None
         }
+    };
+    if let Some(loaded) = evicted {
+        release_loaded_model(loaded);
     }
 
     for path in [model_gguf_path(spec), model_tokenizer_path(spec)] {
@@ -241,10 +246,40 @@ pub fn delete_embedded_llm_model(model_id: &str) -> Result<Vec<EmbeddedLlmModelI
     Ok(list_embedded_llm_models())
 }
 
+#[cfg(target_os = "macos")]
+fn flush_metal_buffers(device: &Device) {
+    if let Device::Metal(metal) = device {
+        let _ = metal.wait_until_completed();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn flush_metal_buffers(_device: &Device) {}
+
+/// Explicitly drops GGUF weight tensors before flushing Metal's residency set and buffer pools
+/// (`wait_until_completed` -> `drop_unused_buffers`), ensuring unified GPU RAM is returned to macOS.
+fn release_loaded_model(loaded: LoadedEmbeddedModel) {
+    let LoadedEmbeddedModel {
+        device,
+        model,
+        tokenizer,
+        ..
+    } = loaded;
+    drop(model);
+    drop(tokenizer);
+    flush_metal_buffers(&device);
+    drop(device);
+}
+
 /// Clears any resident model weights from GPU / unified memory (call on app shutdown).
 pub fn clear_embedded_llm_cache() {
-    let mut slot = loaded_model_slot().lock();
-    *slot = None;
+    let evicted = {
+        let mut slot = loaded_model_slot().lock();
+        slot.take()
+    };
+    if let Some(loaded) = evicted {
+        release_loaded_model(loaded);
+    }
 }
 
 /// Evicts the resident built-in LLM from Metal GPU / unified memory if it has been idle for at
@@ -268,7 +303,7 @@ pub fn evict_idle_embedded_llm_model(idle_after: Duration) -> bool {
                 idle_secs = idle_after.as_secs(),
                 "embedded-llm: evicted idle Metal model to reclaim RAM"
             );
-            drop(model);
+            release_loaded_model(model);
             return true;
         }
     }
@@ -437,23 +472,29 @@ pub fn build_chatml_prompt(system_prompt: &str, user_text: &str) -> String {
     )
 }
 
+static SHARED_DEVICE: OnceLock<Device> = OnceLock::new();
+
 fn best_device() -> Device {
-    #[cfg(target_os = "macos")]
-    {
-        match Device::new_metal(0) {
-            Ok(dev) => {
-                tracing::info!("embedded-llm: initialized Apple Metal GPU device");
-                return dev;
+    SHARED_DEVICE
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                match Device::new_metal(0) {
+                    Ok(dev) => {
+                        tracing::info!("embedded-llm: initialized Apple Metal GPU device");
+                        return dev;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "embedded-llm: Metal device unavailable, falling back to CPU"
+                        );
+                    }
+                }
             }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "embedded-llm: Metal device unavailable, falling back to CPU"
-                );
-            }
-        }
-    }
-    Device::Cpu
+            Device::Cpu
+        })
+        .clone()
 }
 
 fn ensure_model_loaded<'a>(
@@ -466,7 +507,9 @@ fn ensure_model_loaded<'a>(
         .unwrap_or(true);
 
     if needs_load {
-        *slot = None;
+        if let Some(prev) = slot.take() {
+            release_loaded_model(prev);
+        }
         let gguf_path = model_gguf_path(spec);
         let tok_path = model_tokenizer_path(spec);
         if !is_spec_downloaded(spec) {
@@ -499,11 +542,14 @@ fn ensure_model_loaded<'a>(
             eos_token_ids.extend_from_slice(&[151645, 151643]);
         }
 
-        let mut file = File::open(&gguf_path)
+        // Buffer GGUF reads (256 KB) so parsing 151k+ vocab & BPE metadata entries doesn't
+        // issue >600k individual unbuffered `read(2)` syscalls.
+        let file = File::open(&gguf_path)
             .with_context(|| format!("failed to open GGUF {}", gguf_path.display()))?;
-        let content = gguf_file::Content::read(&mut file)
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let content = gguf_file::Content::read(&mut reader)
             .map_err(|e| anyhow!("failed to parse GGUF header {}: {e}", gguf_path.display()))?;
-        let model = ModelWeights::from_gguf(content, &mut file, &device)
+        let model = ModelWeights::from_gguf(content, &mut reader, &device)
             .map_err(|e| anyhow!("failed to load GGUF weights {}: {e}", gguf_path.display()))?;
 
         tracing::info!(
@@ -603,8 +649,10 @@ where
             },
         );
 
-        // Always free KV cache right after finishing or cancelling so idle RAM stays minimal.
+        // Always free KV cache and flush unused Metal scratch buffers right after finishing
+        // or cancelling so idle unified GPU RAM stays minimal.
         loaded.model.clear_kv_cache();
+        flush_metal_buffers(&loaded.device);
         loaded.last_used = Instant::now();
         run_res
     });

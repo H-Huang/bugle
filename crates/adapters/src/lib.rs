@@ -5,21 +5,33 @@
 //! completely free of app-specific CLI polling and routing logic.
 
 pub mod antigravity;
+pub mod builtin_manifests;
+pub mod enricher;
 pub mod orca;
+pub mod process_hook;
 pub mod terminal_app;
 pub mod tmux;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use shared_types::{AgentTargetConfig, AgentTargetKind, ContextSnapshot, DiscoveredSession};
-use std::path::Path;
+use hud_sdk::{AdapterCapability, AdapterRegistry, AdapterSubmitKey};
+use shared_types::{
+    ActiveWindowInfo, AgentTargetConfig, AgentTargetKind, ContextSnapshot, DiscoveredSession,
+};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use antigravity::{dispatch_to_managed_antigravity, AntigravityAdapter};
+pub use builtin_manifests::builtin_adapter_manifests;
+pub use enricher::AdapterRegistryEnricher;
 pub use orca::{
     current_cached_orca_pane_target, send_enter_to_orca_pane, OrcaContextEnricher,
     OrcaTerminalAdapter,
+};
+pub use process_hook::{
+    run_process_hook_async, run_process_hook_blocking, ProcessExecConfig, ProcessHookRequest,
+    ProcessHookResponse,
 };
 pub use terminal_app::ActiveTerminalAdapter;
 pub use tmux::TmuxPaneAdapter;
@@ -46,6 +58,148 @@ pub trait SessionAdapter: Send + Sync {
 /// Safe to call multiple times (registration is idempotent per adapter ID).
 pub fn register_default_context_enrichers() {
     perception::register_context_enricher(Arc::new(OrcaContextEnricher::new()));
+}
+
+/// Initializes an `AdapterRegistry` populated with all built-in adapter manifests plus
+/// any user-installed manifests discovered in `adapters_dir`.
+pub fn init_adapter_registry(
+    adapters_dir: PathBuf,
+    enabled_ids: &[String],
+    disabled_ids: &[String],
+) -> Arc<AdapterRegistry> {
+    let registry = Arc::new(AdapterRegistry::new(adapters_dir));
+    for manifest in builtin_adapter_manifests() {
+        let id = manifest.id.clone();
+        if let Err(err) = registry.register_builtin(manifest) {
+            tracing::warn!(adapter = %id, error = %err, "failed to register builtin adapter");
+            continue;
+        }
+        if disabled_ids.iter().any(|d| d == &id) {
+            let _ = registry.set_enabled(&id, false);
+        }
+    }
+    let enabled_set: std::collections::HashSet<String> = enabled_ids.iter().cloned().collect();
+    let disabled_set: std::collections::HashSet<String> = disabled_ids.iter().cloned().collect();
+    if let Err(err) = registry.reload_from_disk(&enabled_set, &disabled_set) {
+        tracing::warn!(error = %err, "failed to load disk adapters on startup");
+    }
+    registry
+}
+
+/// Registers both built-in native enrichers (`OrcaContextEnricher`) and the extensible
+/// `AdapterRegistryEnricher` (declarative regex templates + Tier 2 process hooks).
+pub fn register_adapter_enrichers(registry: Arc<AdapterRegistry>) {
+    perception::register_context_enricher(Arc::new(OrcaContextEnricher::new()));
+    perception::register_context_enricher(Arc::new(AdapterRegistryEnricher::new(registry)));
+}
+
+/// Attempts an adapter-specific submit (`AdapterSubmitKey::AdapterCustom`) for `win`:
+/// - For built-in `"orca"`, submits via `send_enter_to_orca_pane` when a cached pane target exists.
+/// - For Tier 2 `Process` adapters declaring `AdapterCapability::InputSubmit`, invokes `op: "submit"`.
+///
+/// Returns `Some(true)` if delivered, `Some(false)` if a custom adapter attempted delivery and failed,
+/// or `None` if the resolved adapter uses standard OS keystroke submission (`Enter`/`CmdEnter`).
+pub async fn dispatch_submit_via_adapter(
+    registry: &AdapterRegistry,
+    win: &ActiveWindowInfo,
+    cached_orca_pane: Option<(&str, Option<&str>)>,
+) -> Option<bool> {
+    let resolved = registry.resolve(win);
+    if resolved.submit.submit_key != AdapterSubmitKey::AdapterCustom {
+        return None;
+    }
+
+    if resolved.adapter_id == "orca" && matches!(resolved.runtime, hud_sdk::AdapterRuntime::Builtin)
+    {
+        if let Some((wt_id, pane_key)) = cached_orca_pane {
+            return Some(send_enter_to_orca_pane(wt_id, pane_key).await);
+        }
+        return Some(false);
+    }
+
+    if resolved
+        .capabilities
+        .contains(&AdapterCapability::InputSubmit)
+    {
+        if let Some(cfg) = ProcessExecConfig::from_runtime(&resolved.runtime) {
+            let res = run_process_hook_async(
+                &cfg,
+                &ProcessHookRequest {
+                    op: "submit",
+                    window: Some(win),
+                    target_id: None,
+                    payload: None,
+                },
+            )
+            .await;
+            return match res {
+                Ok(resp) => {
+                    registry.set_last_error(&resolved.adapter_id, None);
+                    Some(resp.ok.unwrap_or(true))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        adapter = %resolved.adapter_id,
+                        error = %err,
+                        "process adapter submit hook failed"
+                    );
+                    registry.set_last_error(&resolved.adapter_id, Some(err.to_string()));
+                    Some(false)
+                }
+            };
+        }
+    }
+
+    None
+}
+
+/// Discovers live sessions across all built-in session adapters plus any enabled Tier 2
+/// `Process` adapters declaring `AdapterCapability::SessionDiscover`.
+pub async fn discover_live_sessions_with_registry(
+    registry: &AdapterRegistry,
+) -> Vec<DiscoveredSession> {
+    let mut sessions = discover_live_sessions().await;
+    let process_adapters: Vec<(String, ProcessExecConfig)> = registry
+        .list()
+        .into_iter()
+        .filter(|a| {
+            a.enabled
+                && a.manifest
+                    .capabilities
+                    .contains(&AdapterCapability::SessionDiscover)
+        })
+        .filter_map(|a| {
+            ProcessExecConfig::from_runtime(&a.manifest.runtime).map(|cfg| (a.manifest.id, cfg))
+        })
+        .collect();
+
+    if process_adapters.is_empty() {
+        return sessions;
+    }
+
+    let futs = process_adapters.into_iter().map(|(id, cfg)| async move {
+        let res = run_process_hook_async(
+            &cfg,
+            &ProcessHookRequest {
+                op: "discover",
+                window: None,
+                target_id: None,
+                payload: None,
+            },
+        )
+        .await;
+        match res {
+            Ok(resp) => resp.sessions,
+            Err(err) => {
+                tracing::debug!(adapter = %id, error = %err, "process adapter session discover failed");
+                Vec::new()
+            }
+        }
+    });
+    for mut batch in futures_join_all(futs).await {
+        sessions.append(&mut batch);
+    }
+    sessions
 }
 
 /// Returns the default ordered list of external session/agent adapters.
@@ -319,5 +473,137 @@ mod tests {
         assert!(formatted.contains("http://localhost:5173"));
         assert!(formatted.contains("/tmp/snap-1.jpg"));
         assert!(formatted.contains("/tmp/latest.json"));
+    }
+
+    #[test]
+    fn builtin_adapter_registry_resolves_all_core_app_categories() {
+        let tmp = std::env::temp_dir().join(format!("hud-adapters-lib-{}", Uuid::new_v4()));
+        let reg = init_adapter_registry(tmp, &[], &[]);
+
+        // Orca -> built-in coding agent with AdapterCustom submit
+        let orca = reg.resolve(&ActiveWindowInfo {
+            app_name: "Orca".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(orca.adapter_id, "orca");
+        assert!(orca.submit.auto_submit_allowed);
+        assert_eq!(orca.submit.submit_key, AdapterSubmitKey::AdapterCustom);
+
+        // Slack desktop -> extracts channel & workspace, blocks auto-submit
+        let slack = reg.resolve(&ActiveWindowInfo {
+            app_name: "Slack".to_string(),
+            window_title: "#eng-hud - Acme Corp - Slack".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(slack.adapter_id, "slack");
+        assert!(!slack.submit.auto_submit_allowed);
+        assert_eq!(
+            slack.matched_context_label.as_deref(),
+            Some("Acme Corp / #eng-hud")
+        );
+
+        // Google Meet inside Chrome -> Meeting adapter beats generic Browser
+        let meet = reg.resolve(&ActiveWindowInfo {
+            app_name: "Google Chrome".to_string(),
+            window_title: "Meet - abc-defg-hij".to_string(),
+            url: Some("https://meet.google.com/abc-defg-hij".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(meet.adapter_id, "meeting");
+        assert_eq!(
+            meet.voice.default_route,
+            hud_sdk::AdapterVoiceRoute::MeetingMic
+        );
+
+        // Raw Ghostty shell -> Terminal (CommandTranslate, Ask HUD, no auto-submit!)
+        let term = reg.resolve(&ActiveWindowInfo {
+            app_name: "Ghostty".to_string(),
+            window_title: "zsh — ~/mycode/computer-hud".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(term.adapter_id, "terminal");
+        assert_eq!(
+            term.voice.speech_mode,
+            hud_sdk::AdapterSpeechMode::CommandTranslate
+        );
+        assert_eq!(term.voice.default_route, hud_sdk::AdapterVoiceRoute::Ask);
+        assert!(!term.voice.always_on_eligible);
+        assert!(!term.submit.auto_submit_allowed);
+
+        // Ghostty running Claude Code -> Terminal Coding Agent (NaturalLanguage + AutoSubmit!)
+        let term_agent = reg.resolve(&ActiveWindowInfo {
+            app_name: "Ghostty".to_string(),
+            window_title: "claude — computer-hud".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(term_agent.adapter_id, "terminal-agent");
+        assert_eq!(term_agent.category, hud_sdk::AdapterCategory::CodingAgent);
+        assert_eq!(
+            term_agent.voice.speech_mode,
+            hud_sdk::AdapterSpeechMode::NaturalLanguage
+        );
+        assert!(term_agent.voice.always_on_eligible);
+        assert!(term_agent.submit.auto_submit_allowed);
+
+        // Cursor -> AI Chat & Coding Agent (AutoSubmit)
+        let cursor = reg.resolve(&ActiveWindowInfo {
+            app_name: "Cursor".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(cursor.adapter_id, "ai-chat-agent");
+        assert!(cursor.submit.auto_submit_allowed);
+
+        // VS Code -> Code Editor (no auto-submit in code buffers!)
+        let vscode = reg.resolve(&ActiveWindowInfo {
+            app_name: "Visual Studio Code".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(vscode.adapter_id, "code-editor");
+        assert!(!vscode.submit.auto_submit_allowed);
+        assert_eq!(
+            vscode.submit.effective_submit_mode(),
+            hud_sdk::AdapterSubmitMode::Disabled
+        );
+
+        // GitHub PR in Chrome -> Code Review (CmdEnter + KeywordOnly)
+        let gh = reg.resolve(&ActiveWindowInfo {
+            app_name: "Google Chrome".to_string(),
+            url: Some("https://github.com/acme/repo/pull/42".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(gh.adapter_id, "code-review");
+        assert_eq!(gh.submit.submit_key, AdapterSubmitKey::CmdEnter);
+        assert_eq!(
+            gh.submit.effective_submit_mode(),
+            hud_sdk::AdapterSubmitMode::KeywordOnly
+        );
+
+        // Spotify -> System Utility (silent, no ambient suggestions, no voice)
+        let spotify = reg.resolve(&ActiveWindowInfo {
+            app_name: "Spotify".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(spotify.adapter_id, "system-utility");
+        assert!(!spotify.hud.ambient_suggestions);
+        assert_eq!(
+            spotify.voice.speech_mode,
+            hud_sdk::AdapterSpeechMode::Disabled
+        );
+
+        // Regular Chrome page -> Browser
+        let chrome = reg.resolve(&ActiveWindowInfo {
+            app_name: "Google Chrome".to_string(),
+            url: Some("https://docs.rs/tokio".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(chrome.adapter_id, "browser");
+        assert!(chrome.context.prefer_ocr_over_ax);
+
+        // Unknown desktop app -> Generic fallback
+        let other = reg.resolve(&ActiveWindowInfo {
+            app_name: "Preview".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(other.adapter_id, "generic");
     }
 }

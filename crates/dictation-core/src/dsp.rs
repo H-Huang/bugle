@@ -99,6 +99,54 @@ impl MicLevelTracker {
         self.speech_rms
     }
 
+    /// Observes a single 40 ms standby audio frame RMS (post-HPF) to track the active
+    /// microphone's ambient room noise floor without letting speech spikes pull it upward.
+    pub fn observe_standby_frame(&mut self, frame_rms: f32) -> f32 {
+        let clamped = if frame_rms.is_finite() {
+            frame_rms.clamp(0.00005, 0.2)
+        } else {
+            return self.noise_floor_rms.unwrap_or(0.001);
+        };
+        match self.noise_floor_rms {
+            None => {
+                self.noise_floor_rms = Some(clamped);
+                clamped
+            }
+            Some(prev) => {
+                // Fast downward adaptation when the room gets quieter; very slow upward drift
+                // for mild ambient hum changes, completely ignoring >2.2x speech spikes.
+                let next = if clamped < prev {
+                    prev + 0.30 * (clamped - prev)
+                } else if clamped <= prev * 2.2 {
+                    prev + 0.02 * (clamped - prev)
+                } else {
+                    prev
+                };
+                self.noise_floor_rms = Some(next);
+                next
+            }
+        }
+    }
+
+    /// Computes an effective standby VAD wake threshold adapted to the active microphone's
+    /// observed ambient room noise floor.
+    ///
+    /// Low-gain USB/XLR mics (e.g. Fifine at ~0.0011 room floor and ~0.0058–0.017 speech RMS)
+    /// never reach a fixed `0.025` raw threshold; adapting relative to the room floor wakes
+    /// hands-free Always-On dictation on the first syllable while keeping room noise below the
+    /// gate and respecting strict (`> 0.035`) noisy-room slider settings.
+    pub fn adaptive_vad_threshold(&self, base_threshold: f32) -> f32 {
+        let base = base_threshold.clamp(0.002, 0.25);
+        if base > 0.035 {
+            return base;
+        }
+        let Some(floor) = self.noise_floor_rms else {
+            return base;
+        };
+        let snr_mult = (2.4 + ((base - 0.010).max(0.0) / 0.025) * 1.2).clamp(2.4, 3.8);
+        (floor * snr_mult).clamp(0.0020, base)
+    }
+
     fn observe_floor(&mut self, measured_floor: f32) -> f32 {
         let clamped = if measured_floor.is_finite() {
             measured_floor.clamp(0.00003, 0.2)
@@ -681,5 +729,42 @@ mod tests {
         let mut buf = vec![f32::NAN, 0.25, f32::INFINITY, -0.25, 0.1, -0.1];
         hpf.process_in_place(&mut buf);
         assert!(buf.iter().all(|s| s.is_finite()), "hpf output had non-finite: {buf:?}");
+    }
+
+    #[test]
+    fn standby_adaptive_vad_wakes_quiet_usb_mics_while_ignoring_room_floor() {
+        let mut tracker = MicLevelTracker::new();
+        // Before observing any standby frames, falls back to base threshold.
+        assert!((tracker.adaptive_vad_threshold(0.025) - 0.025).abs() < 1e-6);
+
+        // Simulate a quiet USB mic (e.g. Fifine): 20 frames of ~0.0011 room noise.
+        for _ in 0..20 {
+            tracker.observe_standby_frame(0.0011);
+        }
+        let thresh = tracker.adaptive_vad_threshold(0.025);
+        assert!(
+            thresh > 0.0025 && thresh < 0.0045,
+            "quiet USB mic adaptive threshold should sit above 0.0011 room noise and well below 0.0058 speech: {thresh:.5}"
+        );
+
+        // Sudden speech spikes (0.008–0.017) must NOT drag the tracked room floor upward.
+        for _ in 0..10 {
+            tracker.observe_standby_frame(0.012);
+        }
+        assert!(
+            tracker.noise_floor_rms().unwrap() < 0.0013,
+            "speech spikes must not pollute standby room floor: {:?}",
+            tracker.noise_floor_rms()
+        );
+
+        // Dead / hardware-muted mic (~0.00005) stays safely floored at 0.0020.
+        tracker.reset();
+        for _ in 0..10 {
+            tracker.observe_standby_frame(0.00005);
+        }
+        assert!((tracker.adaptive_vad_threshold(0.025) - 0.0020).abs() < 1e-6);
+
+        // Strict noisy-room slider (> 0.035) enforces full configured threshold.
+        assert!((tracker.adaptive_vad_threshold(0.05) - 0.05).abs() < 1e-6);
     }
 }

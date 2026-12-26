@@ -1,0 +1,2234 @@
+//! Tauri IPC command handlers.
+
+use crate::*;
+
+#[tauri::command]
+pub(crate) async fn list_whisper_models() -> Vec<WhisperModelInfo> {
+    tokio::task::spawn_blocking(perception_list_whisper_models)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub(crate) async fn list_audio_input_devices() -> Vec<AudioInputDeviceInfo> {
+    tokio::task::spawn_blocking(perception_list_input_devices)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub(crate) async fn download_whisper_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<WhisperModelInfo, String> {
+    let events_tx = state.events_tx.clone();
+    let tx_err = state.events_tx.clone();
+    let model_for_err = model_id.clone();
+
+    match perception_download_whisper_model(&model_id, move |p| {
+        emit_whisper_download_progress(&events_tx, p, false);
+    })
+    .await
+    {
+        Ok(info) => Ok(info),
+        Err(err) => {
+            let _ = tx_err.send(HudEvent::WhisperDownloadProgress {
+                model_id: model_for_err,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                done: true,
+                error: Some(err.to_string()),
+            });
+            Err(err.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn delete_whisper_model(model_id: String) -> Result<Vec<WhisperModelInfo>, String> {
+    tokio::task::spawn_blocking(move || perception_delete_whisper_model(&model_id))
+        .await
+        .map_err(|e| format!("worker error: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let settings = st.settings.read().clone();
+        let sys_audio = DefaultSystemAudioCapturer;
+        let mut recent_transcripts = st.store.recent_transcripts(200);
+        recent_transcripts.reverse();
+        let focused_window_raw = st.focused_window.read().clone().or_else(|| {
+            let need_url = !settings.privacy.blocked_url_patterns.is_empty();
+            let w = inspect_focused_window_for_privacy(need_url);
+            if w.app_name.trim().is_empty() && w.window_title.trim().is_empty() {
+                None
+            } else {
+                Some(w)
+            }
+        });
+        let (focused_window, redaction_reason) = match focused_window_raw {
+            Some(w) => {
+                let (scrubbed, reason) = scrub_window_if_redacted(w, &settings.privacy);
+                (Some(scrubbed), reason)
+            }
+            None => (None, None),
+        };
+        BootstrapState {
+            mcp_endpoint: format!("http://127.0.0.1:{}/mcp", settings.mcp_port),
+            mcp_token_path: st.mcp_token_path.to_string_lossy().into_owned(),
+            settings,
+            permissions: check_permissions(),
+            secret_status: st.secrets.status(),
+            cards: st.cards.read().clone(),
+            latest_snapshot: st.store.latest_snapshot(),
+            focused_window,
+            focused_window_redacted: redaction_reason.is_some(),
+            focused_window_redaction_reason: redaction_reason,
+            recent_transcripts,
+            call_active: st.call_mode_active.load(Ordering::Relaxed),
+            call_mic_active: st.call_mic_active.load(Ordering::Relaxed),
+            call_auto_answer: st.call_auto_answer.load(Ordering::Relaxed),
+            system_audio_backend: sys_audio.backend_name().to_string(),
+            system_audio_supported: sys_audio.is_supported(),
+            dashcam_status: crate::dashcam::current_dashcam_status(&st),
+            tool_route: crate::tools::compute_tool_route_state(&st),
+            always_on_voice: crate::always_on_voice::compute_always_on_voice_status(&st, None),
+        }
+    })
+    .await
+    .map_err(|e| format!("bootstrap worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn set_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    set_call_mode_internal(state.inner(), enabled).await
+}
+
+#[tauri::command]
+pub(crate) async fn toggle_call_mic(state: State<'_, AppState>) -> Result<bool, String> {
+    toggle_call_mic_internal(state.inner()).await
+}
+
+#[tauri::command]
+pub(crate) fn set_call_auto_answer(state: State<'_, AppState>, enabled: bool) -> bool {
+    state.call_auto_answer.store(enabled, Ordering::Relaxed);
+    emit_call_state(&state, state.sys_audio.current_level(), None);
+    enabled
+}
+
+#[tauri::command]
+pub(crate) fn ask_call_copilot(
+    state: State<'_, AppState>,
+    mode: String,
+    flagged_excerpts: Option<Vec<String>>,
+) {
+    state.call_words_since_ai.store(0, Ordering::Relaxed);
+    *state.last_call_ai_at.lock() = Some(Utc::now());
+    spawn_call_copilot_assist(
+        state.inner().clone(),
+        mode,
+        flagged_excerpts.unwrap_or_default(),
+    );
+}
+
+#[tauri::command]
+pub(crate) fn inspect_call_transcript(
+    state: State<'_, AppState>,
+    segment_id: String,
+    excerpt: String,
+    speaker: String,
+    lens: String,
+    custom_question: Option<String>,
+) -> String {
+    spawn_call_transcript_inspect(
+        state.inner().clone(),
+        segment_id,
+        excerpt,
+        speaker,
+        lens,
+        custom_question,
+    )
+}
+
+#[tauri::command]
+pub(crate) fn cancel_call_inspect(state: State<'_, AppState>) {
+    state.cancel_call_inspect_internal();
+}
+
+use hud_devtools::transcript_export::{
+    context_from_snapshot, saved_transcripts_dir, validate_saved_transcript_filename,
+    write_saved_transcript_to_dir, SaveTranscriptContextInput, SaveTranscriptFlagInput,
+    SaveTranscriptSectionInput, SavedTranscriptSummary,
+};
+
+#[tauri::command]
+pub(crate) async fn capture_recording_context_snapshot(
+    state: State<'_, AppState>,
+) -> Result<Option<SaveTranscriptContextInput>, String> {
+    let st = state.inner().clone();
+    let captured = tokio::task::spawn_blocking(move || collect_now(&st, true))
+        .await
+        .map_err(|e| format!("context snapshot worker error: {e}"))?;
+    match captured {
+        Ok((snapshot, _, _)) => Ok(context_from_snapshot(&snapshot)),
+        Err(err) => {
+            tracing::debug!(%err, "live recording context capture failed; trying latest cached snapshot");
+            Ok(state
+                .store
+                .latest_snapshot()
+                .as_ref()
+                .and_then(context_from_snapshot))
+        }
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_call_transcript(
+    state: State<'_, AppState>,
+    title: Option<String>,
+    context: Option<String>,
+    sections: Vec<SaveTranscriptSectionInput>,
+    flagged_excerpts: Option<Vec<SaveTranscriptFlagInput>>,
+    page_contexts: Option<Vec<SaveTranscriptContextInput>>,
+    include_page_context: Option<bool>,
+    duration_secs: Option<u64>,
+    existing_file_name: Option<String>,
+) -> Result<SavedTranscriptSummary, String> {
+    let resolved_sections = if !sections.is_empty() {
+        sections
+    } else {
+        let mut recent = state.store.recent_transcripts(400);
+        recent.reverse();
+        recent
+            .into_iter()
+            .filter(|seg| !seg.text.trim().is_empty())
+            .map(|seg| SaveTranscriptSectionInput {
+                speaker_label: seg.speaker_label.unwrap_or_else(|| match seg.speaker {
+                    TranscriptSpeaker::System => "Them".to_string(),
+                    TranscriptSpeaker::User => "You".to_string(),
+                }),
+                timestamp: Some(seg.timestamp.to_rfc3339()),
+                text: seg.text,
+            })
+            .collect()
+    };
+
+    let want_page_context = include_page_context.unwrap_or(true);
+    let mut resolved_contexts = page_contexts.unwrap_or_default();
+    if want_page_context && resolved_contexts.is_empty() {
+        let st = state.inner().clone();
+        let fresh = tokio::task::spawn_blocking(move || collect_now(&st, true))
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .and_then(|(snap, _, _)| context_from_snapshot(&snap));
+        if let Some(ctx) = fresh.or_else(|| {
+            state
+                .store
+                .latest_snapshot()
+                .as_ref()
+                .and_then(context_from_snapshot)
+        }) {
+            resolved_contexts.push(ctx);
+        }
+    }
+
+    let resolved_context = context
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            let win = state.focused_window.read().clone()?;
+            let app = win.app_name.trim();
+            let wt = win.window_title.trim();
+            match (app.is_empty(), wt.is_empty()) {
+                (false, false) => Some(format!("{app} — {wt}")),
+                (false, true) => Some(app.to_string()),
+                (true, false) => Some(wt.to_string()),
+                (true, true) => None,
+            }
+        });
+
+    let dir = saved_transcripts_dir();
+    let flags = flagged_excerpts.unwrap_or_default();
+    let summary = tokio::task::spawn_blocking(move || {
+        write_saved_transcript_to_dir(
+            &dir,
+            title.as_deref(),
+            resolved_context.as_deref(),
+            &resolved_sections,
+            &flags,
+            &resolved_contexts,
+            duration_secs,
+            existing_file_name.as_deref(),
+            chrono::Local::now(),
+        )
+    })
+    .await
+    .map_err(|e| format!("save transcript worker error: {e}"))??;
+    tracing::info!(
+        file = %summary.file_name,
+        sections = summary.section_count,
+        flags = summary.flag_count,
+        page_contexts = summary.page_context_count,
+        "saved recording transcript"
+    );
+    Ok(summary)
+}
+
+#[tauri::command]
+pub(crate) async fn open_saved_transcript(
+    file_name: Option<String>,
+    reveal: Option<bool>,
+) -> Result<(), String> {
+    let reveal_in_folder = reveal.unwrap_or(false);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let dir = saved_transcripts_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create transcripts folder: {e}"))?;
+
+        let target = if let Some(name) = file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let valid = validate_saved_transcript_filename(name)?;
+            let candidate = dir.join(valid);
+            if candidate.exists() {
+                candidate
+            } else {
+                dir.clone()
+            }
+        } else {
+            dir.clone()
+        };
+        open_or_reveal_path_blocking(&target, reveal_in_folder && target != dir)
+    })
+    .await
+    .map_err(|e| format!("open transcript worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn pick_local_path(
+    kind: String,
+    prompt: Option<String>,
+) -> Result<Option<String>, String> {
+    let pick_dir = kind.eq_ignore_ascii_case("directory") || kind.eq_ignore_ascii_case("folder");
+    let prompt_text = prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if pick_dir {
+            "Choose folder"
+        } else {
+            "Choose file"
+        })
+        .to_string();
+
+    tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let script = if pick_dir {
+                "on run argv\nreturn POSIX path of (choose folder with prompt (item 1 of argv))\nend run"
+            } else {
+                "on run argv\nreturn POSIX path of (choose file with prompt (item 1 of argv))\nend run"
+            };
+            let output = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .arg("--")
+                .arg(&prompt_text)
+                .output()
+                .map_err(|e| format!("failed to launch native picker: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                // User cancelled (-128) is not an error.
+                if stderr.contains("-128") || stderr.to_lowercase().contains("cancel") {
+                    return Ok(None);
+                }
+                return Err(format!("picker failed: {}", stderr.trim()));
+            }
+            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if chosen.is_empty() {
+                Ok(None)
+            } else {
+                let trimmed = chosen.trim_end_matches('/').to_string();
+                Ok(Some(if trimmed.is_empty() { chosen } else { trimmed }))
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let ps = if pick_dir {
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+            } else {
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
+            };
+            let output = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", ps])
+                .output()
+                .map_err(|e| format!("failed to launch native picker: {e}"))?;
+            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Ok(if chosen.is_empty() { None } else { Some(chosen) })
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut cmd = std::process::Command::new("zenity");
+            cmd.arg("--file-selection").arg("--title").arg(&prompt_text);
+            if pick_dir {
+                cmd.arg("--directory");
+            }
+            let output = cmd
+                .output()
+                .map_err(|e| format!("failed to launch file picker: {e}"))?;
+            if !output.status.success() {
+                return Ok(None);
+            }
+            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Ok(if chosen.is_empty() { None } else { Some(chosen) })
+        }
+    })
+    .await
+    .map_err(|e| format!("picker worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn reveal_local_path(path: String) -> Result<(), String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("path is empty".into());
+    }
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(&trimmed))
+        } else {
+            PathBuf::from(&trimmed)
+        };
+        let target = if expanded.exists() {
+            expanded
+        } else if let Some(parent) = expanded.parent().filter(|p| p.exists()) {
+            parent.to_path_buf()
+        } else {
+            return Err(format!("path does not exist: {}", expanded.display()));
+        };
+        open_or_reveal_path_blocking(&target, true)
+    })
+    .await
+    .map_err(|e| format!("reveal path worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) fn clear_transcripts(state: State<'_, AppState>) {
+    state.cancel_call_inspect_internal();
+    state.store.clear_transcripts();
+    state.call_echo_dedup.lock().clear();
+    state.call_diarizer.lock().reset_session();
+    state.call_words_since_ai.store(0, Ordering::Relaxed);
+    *state.last_call_ai_at.lock() = None;
+    let inspect_ids: Vec<String> = state
+        .cards
+        .read()
+        .iter()
+        .filter(|c| c.source.starts_with("call-inspect:"))
+        .map(|c| c.id.clone())
+        .collect();
+    for id in inspect_ids {
+        state.dismiss_card(&id);
+    }
+    emit_call_interim(&state, TranscriptSpeaker::System, String::new(), None);
+    emit_call_interim(&state, TranscriptSpeaker::User, String::new(), None);
+}
+
+#[tauri::command]
+pub(crate) fn rename_call_speaker(
+    state: State<'_, AppState>,
+    speaker_id: String,
+    label: String,
+) -> Result<String, String> {
+    let clean = label.trim().to_string();
+    if clean.is_empty() {
+        return Err("Speaker name cannot be empty".to_string());
+    }
+    let clean: String = clean.chars().take(40).collect();
+    let saved_vp = {
+        let mut diarizer = state.call_diarizer.lock();
+        let vp = diarizer.rename_speaker(&speaker_id, &clean);
+        state.store.rename_transcript_speaker(&speaker_id, &clean);
+        let _ = state.events_tx.send(HudEvent::SpeakerRenamed {
+            speaker_id,
+            label: clean.clone(),
+        });
+        vp
+    };
+    if let Some(vp) = saved_vp {
+        let profile_id = vp.id.clone();
+        spawn_upsert_voiceprint(
+            state.call_diarizer.clone(),
+            state.voiceprints.clone(),
+            profile_id,
+            vp,
+        );
+    }
+    Ok(clean)
+}
+
+#[tauri::command]
+pub(crate) fn merge_call_speakers(
+    state: State<'_, AppState>,
+    source_id: String,
+    target_id: String,
+) -> Result<String, String> {
+    if source_id == target_id {
+        return Err("Cannot merge a speaker into itself".to_string());
+    }
+    let (target_label, updated_vp) = {
+        let mut diarizer = state.call_diarizer.lock();
+        let Some((label, vp)) = diarizer.merge_speakers(&source_id, &target_id) else {
+            return Err("Could not find both speakers to merge".to_string());
+        };
+        let color = diarizer
+            .clusters()
+            .iter()
+            .find(|c| c.id == target_id)
+            .map(|c| c.color_idx);
+        state
+            .store
+            .merge_transcript_speakers(&source_id, &target_id, &label, color);
+        let _ = state.events_tx.send(HudEvent::SpeakersMerged {
+            source_id,
+            target_id,
+            target_label: label.clone(),
+            target_color: color,
+        });
+        (label, vp)
+    };
+    if let Some(vp) = updated_vp {
+        let profile_id = vp.id.clone();
+        spawn_upsert_voiceprint(
+            state.call_diarizer.clone(),
+            state.voiceprints.clone(),
+            profile_id,
+            vp,
+        );
+    }
+    Ok(target_label)
+}
+
+#[tauri::command]
+pub(crate) async fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let call_active_now = state.call_mode_active.load(Ordering::Relaxed);
+    settings.last_hud_mode = Some(if call_active_now {
+        "call".to_string()
+    } else if settings.active_target.kind == AgentTargetKind::DirectVlm {
+        "ask".to_string()
+    } else {
+        "input".to_string()
+    });
+    let settings_lock = state.settings.clone();
+    let (prev, settings) = tokio::task::spawn_blocking(move || -> Result<(AppSettings, AppSettings)> {
+        let _io_guard = SETTINGS_IO_LOCK.get_or_init(|| Mutex::new(())).lock();
+        let prev = settings_lock.read().clone();
+        if settings.stt.data_collection.speaker_id.trim().is_empty() {
+            settings.stt.data_collection.speaker_id = if prev
+                .stt
+                .data_collection
+                .speaker_id
+                .trim()
+                .is_empty()
+            {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                prev.stt.data_collection.speaker_id.clone()
+            };
+        }
+        *settings_lock.write() = settings.clone();
+        if let Err(err) = save_settings_unlocked(&settings) {
+            *settings_lock.write() = prev;
+            return Err(err);
+        }
+        Ok((prev, settings))
+    })
+    .await
+    .map_err(|e| format!("settings worker error: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    if prev.stt.input_device != settings.stt.input_device {
+        let _ = state
+            .audio
+            .set_input_device(settings.stt.input_device.clone());
+    }
+
+    let vad_changed = prev.stt.enable_vad != settings.stt.enable_vad
+        || prev.stt.always_on_voice_type != settings.stt.always_on_voice_type
+        || (prev.stt.vad_threshold - settings.stt.vad_threshold).abs() > 1e-6;
+    if vad_changed {
+        // Re-unmute automatically when the user explicitly toggles Always-On back ON in Settings.
+        if !prev.stt.always_on_voice_type && settings.stt.always_on_voice_type {
+            state.always_on_voice_muted.store(false, Ordering::SeqCst);
+        }
+        let _mode_guard = state.mode_lock.lock().await;
+        let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
+            settings.stt.enable_vad,
+            settings.stt.always_on_voice_type,
+            state.always_on_voice_muted.load(Ordering::Relaxed),
+            state.call_mic_active.load(Ordering::Relaxed),
+        );
+        let audio = state.audio.clone();
+        let threshold = settings.stt.vad_threshold;
+        tokio::task::spawn_blocking(move || audio.configure_vad(effective_vad, threshold))
+            .await
+            .map_err(|e| format!("audio worker error: {e}"))?
+            .map_err(|e| e.to_string())?;
+    }
+    if prev.stt.always_on_voice_type != settings.stt.always_on_voice_type
+        || prev.stt.always_on_voice_scope != settings.stt.always_on_voice_scope
+        || prev.stt.provider != settings.stt.provider
+    {
+        crate::always_on_voice::emit_always_on_voice_status(state.inner());
+    }
+
+    let prev_dev_rec = effective_dev_recorder_enabled(&prev.dev_recorder);
+    let next_dev_rec = effective_dev_recorder_enabled(&settings.dev_recorder);
+    if prev_dev_rec != next_dev_rec {
+        let _mode_guard = state.mode_lock.lock().await;
+        let audio = state.audio.clone();
+        tokio::task::spawn_blocking(move || audio.configure_dev_ring(next_dev_rec))
+            .await
+            .map_err(|e| format!("audio worker error: {e}"))?
+            .map_err(|e| e.to_string())?;
+    }
+
+    if prev.hotkeys != settings.hotkeys {
+        let _ = app.global_shortcut().unregister_all();
+        *state.armed_ask_send_shortcut.lock() = None;
+        *state.armed_cancel_auto_send_shortcut.lock() = None;
+        register_all_hotkeys(&app, state.inner().clone());
+        if is_voice_send_shortcut_needed(state.inner()) {
+            set_ask_send_hotkey_armed(state.inner(), true);
+        }
+    }
+
+    if let Some(win) = app.get_webview_window("main") {
+        apply_window_platform_flags(&app, &win, &settings);
+    }
+    if prev.anchor_pill != settings.anchor_pill
+        || prev.exclude_from_capture != settings.exclude_from_capture
+    {
+        crate::anchor_pill::sync_after_settings_change(state.inner(), &app);
+    }
+
+    if prev.mcp_enabled != settings.mcp_enabled
+        || prev.mcp_port != settings.mcp_port
+        || prev.dashcam.clips_dir != settings.dashcam.clips_dir
+    {
+        sync_local_mcp_server(state.inner());
+    }
+
+    if prev.watching_enabled != settings.watching_enabled
+        || prev.watch_interval_ms != settings.watch_interval_ms
+        || prev.dashcam != settings.dashcam
+    {
+        state.watcher_notify.notify_one();
+    }
+    if prev.dashcam != settings.dashcam {
+        if !settings.dashcam.enabled || settings.dashcam.paused || !settings.dashcam.auto_system_audio {
+            if (!settings.dashcam.enabled || settings.dashcam.paused)
+                && state.call_mode_active.load(Ordering::SeqCst)
+                && state.store.active_pinned_session().is_none()
+            {
+                let _ = set_call_mode_internal(state.inner(), false).await;
+            }
+            stop_dashcam_background_audio_internal(state.inner()).await;
+        } else {
+            let _ = ensure_dashcam_system_audio(state.inner()).await;
+        }
+        let _ = crate::dashcam::emit_dashcam_status(state.inner());
+    }
+
+    let _ = state.events_tx.send(HudEvent::WatcherStateChanged {
+        watching: settings.watching_enabled,
+        click_through: settings.click_through,
+        paused_for_privacy: false,
+    });
+    let _ = state
+        .events_tx
+        .send(HudEvent::SettingsUpdated(Box::new(settings.clone())));
+
+    let stt_model_changed = prev.stt.provider != settings.stt.provider
+        || prev.stt.model != settings.stt.model
+        || prev.stt.streaming_model != settings.stt.streaming_model
+        || prev.stt.whisper_model_path != settings.stt.whisper_model_path
+        || prev.stt.language != settings.stt.language;
+    if stt_model_changed {
+        spawn_whisper_preload(state.inner().clone(), false);
+    }
+
+    Ok(settings)
+}
+
+#[tauri::command]
+pub(crate) async fn set_secret_key(
+    state: State<'_, AppState>,
+    provider: String,
+    key: String,
+) -> Result<SecretKeyStatus, String> {
+    let secrets = state.secrets.clone();
+    tokio::task::spawn_blocking(move || {
+        secrets.set_key(&provider, &key)?;
+        Ok::<_, anyhow::Error>(secrets.status())
+    })
+    .await
+    .map_err(|e| format!("secret worker error: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn get_permissions() -> PermissionStatus {
+    check_permissions()
+}
+
+#[tauri::command]
+pub(crate) fn request_os_permission(kind: String) -> PermissionStatus {
+    request_permission(&kind)
+}
+
+#[tauri::command]
+pub(crate) fn restart_app(app: AppHandle, state: State<'_, AppState>) {
+    shutdown_cleanup(state.inner());
+    app.restart();
+}
+
+#[tauri::command]
+pub(crate) fn get_voice_dataset_stats(state: State<'_, AppState>) -> VoiceDatasetStats {
+    state.voice_dataset.stats()
+}
+
+pub(crate) fn current_personal_lora_status(state: &AppState) -> personal_lora::PersonalLoraStatus {
+    let stats = state.voice_dataset.stats();
+    let active_model_path = state.settings.read().stt.whisper_model_path.clone();
+    state
+        .personal_lora
+        .snapshot_status(&stats, active_model_path.as_deref())
+}
+
+#[tauri::command]
+pub(crate) async fn get_personal_lora_status(
+    state: State<'_, AppState>,
+) -> Result<personal_lora::PersonalLoraStatus, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || current_personal_lora_status(&st))
+        .await
+        .map_err(|e| format!("personal lora status worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn start_personal_lora_training(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    include_dev_recorder: Option<bool>,
+    allow_battery: Option<bool>,
+    force: Option<bool>,
+) -> Result<personal_lora::PersonalLoraStatus, String> {
+    if state.personal_lora.is_running() {
+        return Err("Personal LoRA training is already running.".to_string());
+    }
+    let trainer = personal_lora::discover_trainer_command().ok_or_else(|| {
+        "Standalone trainer (`tools/whisper-lora` + `uv` or `whisper-lora` on PATH) was not found."
+            .to_string()
+    })?;
+
+    let mut args = vec![
+        "background".to_string(),
+        "run".to_string(),
+        "--min-idle-secs".to_string(),
+        "0".to_string(),
+        "--min-quiet-hud-secs".to_string(),
+        "0".to_string(),
+    ];
+    if include_dev_recorder.unwrap_or(false) {
+        args.push("--include-dev-recorder".to_string());
+    }
+    if allow_battery.unwrap_or(true) {
+        args.push("--allow-battery".to_string());
+    }
+    if force.unwrap_or(false) {
+        args.push("--force".to_string());
+    }
+
+    let child = trainer
+        .build_command(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start personal LoRA trainer: {e}"))?;
+    let pid = child.id();
+    state.personal_lora.set_active_pid(pid);
+
+    let initial_status = current_personal_lora_status(state.inner());
+    let _ = app.emit("personal-lora-status", &initial_status);
+
+    let st_bg = state.inner().clone();
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = tokio::task::spawn_blocking(move || child.wait_with_output()).await;
+        match outcome {
+            Ok(Ok(output)) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let (status, msg) = personal_lora::parse_background_run_output(
+                    &stdout,
+                    &stderr,
+                    output.status.success(),
+                );
+                st_bg.personal_lora.finish_run(pid, status, Some(msg));
+            }
+            Ok(Err(e)) => {
+                st_bg.personal_lora.finish_run(
+                    pid,
+                    "failed".to_string(),
+                    Some(format!("Trainer wait error: {e}")),
+                );
+            }
+            Err(e) => {
+                st_bg.personal_lora.finish_run(
+                    pid,
+                    "failed".to_string(),
+                    Some(format!("Trainer task error: {e}")),
+                );
+            }
+        }
+        let updated = current_personal_lora_status(&st_bg);
+        let _ = app_bg.emit("personal-lora-status", &updated);
+    });
+
+    Ok(initial_status)
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_personal_lora_training(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<personal_lora::PersonalLoraStatus, String> {
+    state.personal_lora.cancel_active();
+    let updated = current_personal_lora_status(state.inner());
+    let _ = app.emit("personal-lora-status", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub(crate) async fn set_personal_lora_schedule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    include_dev_recorder: Option<bool>,
+) -> Result<personal_lora::PersonalLoraStatus, String> {
+    let inc_dev = include_dev_recorder.unwrap_or(false);
+    tokio::task::spawn_blocking(move || personal_lora::run_schedule_command(enabled, inc_dev))
+        .await
+        .map_err(|e| format!("schedule worker error: {e}"))??;
+    let updated = current_personal_lora_status(state.inner());
+    let _ = app.emit("personal-lora-status", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub(crate) async fn open_voice_dataset_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.voice_dataset.root_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create dataset dir: {e}"))?;
+        open_or_reveal_path_blocking(&dir, false)
+    })
+    .await
+    .map_err(|e| format!("open dataset worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn clear_voice_dataset(state: State<'_, AppState>) -> Result<VoiceDatasetStats, String> {
+    let ds = state.voice_dataset.clone();
+    tokio::task::spawn_blocking(move || {
+        ds.clear_dataset()?;
+        Ok::<VoiceDatasetStats, anyhow::Error>(ds.stats())
+    })
+    .await
+    .map_err(|e| format!("dataset worker error: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn clear_learned_vocabulary(state: State<'_, AppState>) -> Result<VoiceDatasetStats, String> {
+    let ds = state.voice_dataset.clone();
+    tokio::task::spawn_blocking(move || {
+        ds.clear_learned_profile()?;
+        Ok::<VoiceDatasetStats, anyhow::Error>(ds.stats())
+    })
+    .await
+    .map_err(|e| format!("dataset worker error: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn submit_voice_correction(
+    state: State<'_, AppState>,
+    card_id: String,
+    clip_id: Option<String>,
+    raw_text: String,
+    corrected_text: String,
+) -> Result<VoiceDatasetStats, String> {
+    let cleaned = corrected_text.trim().to_string();
+    if cleaned.is_empty() {
+        return Err("Corrected transcript cannot be empty".to_string());
+    }
+    let new_terms = extract_correction_new_terms(&raw_text, &cleaned);
+    let ds = state.voice_dataset.clone();
+    let raw_clone = raw_text.clone();
+    let cleaned_clone = cleaned.clone();
+    let stats = tokio::task::spawn_blocking(move || {
+        ds.record_user_correction(clip_id.as_deref(), &raw_clone, &cleaned_clone, &new_terms)?;
+        Ok::<VoiceDatasetStats, anyhow::Error>(ds.stats())
+    })
+    .await
+    .map_err(|e| format!("voice correction worker error: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    // Update the card body and mark it corrected in the HUD feed.
+    let updated = {
+        let mut guard = state.cards.write();
+        if let Some(card) = guard.iter_mut().find(|c| c.id == card_id) {
+            card.markdown = cleaned;
+            if !card.metadata.is_object() {
+                card.metadata = json!({});
+            }
+            if let Some(obj) = card.metadata.as_object_mut() {
+                obj.insert("corrected".to_string(), json!(true));
+                obj.entry("rawTranscript".to_string())
+                    .or_insert_with(|| json!(raw_text));
+            }
+            card.updated_at = Utc::now();
+            Some(card.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(card) = updated {
+        let _ = state
+            .events_tx
+            .send(HudEvent::CardUpserted(Box::new(card)));
+    }
+
+    Ok(stats)
+}
+
+#[tauri::command]
+pub(crate) async fn flag_dictation_drop(
+    state: State<'_, AppState>,
+    card_id: String,
+    expected_note: Option<String>,
+    corrected_text: Option<String>,
+) -> Result<DictationReproSummary, String> {
+    let (card_text, original_raw_text, clip_id) = {
+        let guard = state.cards.read();
+        guard
+            .iter()
+            .find(|c| c.id == card_id)
+            .map(|c| {
+                let raw = c
+                    .metadata
+                    .get("rawTranscript")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| c.markdown.clone());
+                let clip = c
+                    .metadata
+                    .get("clipId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                (c.markdown.clone(), raw, clip)
+            })
+            .unwrap_or_default()
+    };
+
+    let cleaned_corrected = corrected_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let edit_diff = cleaned_corrected
+        .as_deref()
+        .and_then(|edited| compute_transcript_edit_diff(&original_raw_text, edited));
+    let effective_corrected = edit_diff.as_ref().map(|d| d.edited_text.clone());
+
+    // 1. If this card is the actively streaming live dictation session, snapshot the live mic
+    //    ring buffer (from this episode's start, up to 30s) and current pass-by-pass trace
+    //    without interrupting microphone capture.
+    let live_match = {
+        let guard = state.live_dictation.lock();
+        guard.as_ref().and_then(|sess| {
+            if sess.card_id.lock().as_str() == card_id.as_str() {
+                let engine = sess.engine_snapshot.lock().clone();
+                let trace = sess
+                    .trace_recorder
+                    .lock()
+                    .snapshot_record("user_flagged", &engine, None, None);
+                Some((trace, engine.context_start_sample))
+            } else {
+                None
+            }
+        })
+    };
+
+    let was_live_card = live_match.is_some();
+    let (trace_opt, pcm_opt) = if let Some((live_trace, episode_start_sample)) = live_match {
+        let audio = state.audio.clone();
+        let pcm = tokio::task::spawn_blocking(move || {
+            // Prefer slicing from this episode's start (with 0.5s pre-roll) so back-to-back flags
+            // after an episode split capture only the newly flagged episode's audio.
+            let from_episode = if episode_start_sample > 0 {
+                let req_start = episode_start_sample.saturating_sub(8_000);
+                audio
+                    .snapshot_pcm_16khz_window_if_ready(req_start, 0, 0, 0, usize::MAX)
+                    .ok()
+                    .and_then(|(_, buf)| buf)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| tail_repro_pcm(&p))
+            } else {
+                None
+            };
+            from_episode.or_else(|| {
+                audio
+                    .snapshot_pcm_16khz_tail(dictation_trace::MAX_REPRO_PCM_SAMPLES)
+                    .map(|p| tail_repro_pcm(&p))
+                    .ok()
+            })
+        })
+        .await
+        .unwrap_or(None);
+        if let Some(ref pcm_buf) = pcm {
+            // Cache this episode's trace + PCM so the sealed card can still be re-flagged later
+            // (e.g. to add/update a note) after the live loop advances to the next episode.
+            let mut cache = state.recent_dictation_repros.lock();
+            cache.retain(|r| r.card_id != card_id);
+            cache.push(RecentDictationRepro {
+                card_id: card_id.clone(),
+                pcm_16k: pcm_buf.clone(),
+                trace: live_trace.clone(),
+            });
+            if cache.len() > 5 {
+                cache.remove(0);
+            }
+        }
+        (Some(live_trace), pcm)
+    } else {
+        // 2. Otherwise check the recent completed/context-switched dictation repro cache.
+        let cached = state
+            .recent_dictation_repros
+            .lock()
+            .iter()
+            .rev()
+            .find(|r| r.card_id == card_id)
+            .map(|r| (r.trace.clone(), r.pcm_16k.clone()));
+        match cached {
+            Some((trace, pcm)) => (Some(trace), Some(pcm)),
+            None => (None, None),
+        }
+    };
+
+    let card_id_bg = card_id.clone();
+    let note_bg = expected_note.clone();
+    let card_text_bg = original_raw_text.clone();
+    let corrected_bg = effective_corrected.clone();
+    let diff_bg = edit_diff.clone();
+    let clip_id_bg = clip_id.clone();
+    let voice_ds_bg = state.voice_dataset.clone();
+    let trace_for_dev = trace_opt.clone();
+    let pcm_for_dev = pcm_opt.clone();
+    let settings_for_dev = state.settings.read().clone();
+    let window_for_dev = state.focused_window.read().clone();
+    let audio_for_dev = state.audio.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        let dir = dictation_repros_dir();
+        let repro = save_drop_repro_bundle(
+            &dir,
+            &card_id_bg,
+            &card_text_bg,
+            corrected_bg.as_deref(),
+            diff_bg.as_ref(),
+            note_bg.as_deref(),
+            trace_opt.as_ref(),
+            pcm_opt.as_deref(),
+        )?;
+        // Also mirror into `dev-recorder/flags/` + today's searchable JSONL so agents and
+        // offline personalization see audio, raw transcript, edited transcript, structured diff, and note.
+        let raw_samples = (DEFAULT_FLAG_AUDIO_SECONDS as usize) * 16_000;
+        let raw_ring_pcm = audio_for_dev
+            .snapshot_dev_ring_tail(raw_samples)
+            .ok()
+            .filter(|p| !p.is_empty());
+        let _ = save_dev_flag_bundle(
+            &dev_recorder_dir(),
+            DevFlagInput {
+                trigger: "card_flag",
+                note: note_bg.as_deref(),
+                window: window_for_dev.as_ref(),
+                settings: &settings_for_dev,
+                trace: trace_for_dev.as_ref(),
+                raw_pcm_16k: raw_ring_pcm.as_deref(),
+                fallback_processed_pcm_16k: pcm_for_dev.as_deref(),
+                voice_note_pcm_16k: None,
+                logs_override: None,
+                card_id: Some(&card_id_bg),
+                card_text: Some(&card_text_bg),
+                corrected_text: corrected_bg.as_deref(),
+                edit_diff: diff_bg.as_ref(),
+            },
+        );
+        // When the user edited the transcript inside the unified Flag flow, also record the
+        // `(raw -> corrected)` pair in the local voice dataset for offline personalization.
+        if let Some(ref edited) = corrected_bg {
+            let new_terms = extract_correction_new_terms(&card_text_bg, edited);
+            if let Err(err) = voice_ds_bg.record_user_correction(
+                clip_id_bg.as_deref(),
+                &card_text_bg,
+                edited,
+                &new_terms,
+            ) {
+                tracing::warn!(error = %err, "failed to record flagged edit in voice dataset");
+            }
+        }
+        Ok::<_, std::io::Error>(repro)
+    })
+    .await
+    .map_err(|e| format!("repro save worker error: {e}"))?
+    .map_err(|e| format!("failed to save drop repro: {e}"))?;
+
+    let cleaned_note = expected_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let updated_card = {
+        let mut guard = state.cards.write();
+        if let Some(card) = guard.iter_mut().find(|c| c.id == card_id) {
+            if !card.metadata.is_object() {
+                card.metadata = json!({});
+            }
+            if let Some(obj) = card.metadata.as_object_mut() {
+                obj.insert(
+                    "dictationFlaggedPath".to_string(),
+                    json!(summary.json_path),
+                );
+                obj.insert(
+                    "dictationFlaggedAudioSecs".to_string(),
+                    json!(summary.audio_seconds),
+                );
+                if let Some(note) = cleaned_note {
+                    obj.insert("dictationFlaggedNote".to_string(), json!(note));
+                }
+                if let Some(ref edited) = effective_corrected {
+                    card.markdown = edited.clone();
+                    obj.insert("corrected".to_string(), json!(true));
+                    obj.entry("rawTranscript".to_string())
+                        .or_insert_with(|| json!(card_text));
+                }
+            }
+            card.updated_at = Utc::now();
+            Some(card.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(card) = updated_card {
+        let _ = state
+            .events_tx
+            .send(HudEvent::CardUpserted(Box::new(card)));
+    }
+
+    // Seal this flagged episode and immediately start a fresh live dictation episode so the user
+    // can keep dictating in a clean card and flag again without stopping the mic.
+    if was_live_card {
+        if let Some(sess) = state.live_dictation.lock().as_ref() {
+            if sess.card_id.lock().as_str() == card_id.as_str() {
+                sess.split_episode_requested.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    tracing::warn!(
+        card_id = %card_id,
+        json_path = %summary.json_path,
+        wav_path = ?summary.wav_path,
+        audio_seconds = summary.audio_seconds,
+        expected_note = ?cleaned_note,
+        "user flagged dictation drop repro"
+    );
+
+    Ok(summary)
+}
+
+#[tauri::command]
+pub(crate) async fn open_dictation_repros_folder() -> Result<(), String> {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let dir = dictation_repros_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create repros dir: {e}"))?;
+        open_or_reveal_path_blocking(&dir, false)
+    })
+    .await
+    .map_err(|e| format!("open repros worker error: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_dev_utterance_recording(
+    state: AppState,
+    source: &'static str,
+    app_name: String,
+    context_label: Option<String>,
+    raw_transcript: String,
+    typed_text: Option<String>,
+    final_text: String,
+    model: String,
+    vad_threshold: f32,
+    dropped_words: Vec<String>,
+    anomalies: Vec<String>,
+    processed_pcm_16k: Option<Vec<f32>>,
+) {
+    let cfg = state.settings.read().dev_recorder.clone();
+    if !effective_dev_recorder_enabled(&cfg) || state.audio.is_dev_ring_privacy_paused() {
+        return;
+    }
+    let processed_pcm_16k = processed_pcm_16k.filter(|p| !p.is_empty());
+    let audio = state.audio.clone();
+    let wanted_raw_samples = processed_pcm_16k
+        .as_ref()
+        .map(|p| p.len().clamp(16_000, 16_000 * 60))
+        .unwrap_or(16_000 * 15);
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw_pcm = audio
+            .snapshot_dev_ring_tail(wanted_raw_samples)
+            .ok()
+            .filter(|p| !p.is_empty());
+        if let Err(err) = record_dev_utterance(
+            &dev_recorder_dir(),
+            &cfg,
+            DevUtteranceInput {
+                source,
+                app_name: &app_name,
+                context_label: context_label.as_deref(),
+                raw_transcript: &raw_transcript,
+                typed_text: typed_text.as_deref(),
+                final_text: &final_text,
+                model: &model,
+                vad_threshold,
+                dropped_words: &dropped_words,
+                anomalies: &anomalies,
+                raw_pcm_16k: raw_pcm.as_deref(),
+                processed_pcm_16k: processed_pcm_16k.as_deref(),
+            },
+        ) {
+            tracing::warn!(%err, "failed to record Dev Flight Recorder utterance");
+        }
+    });
+}
+
+pub(crate) async fn flag_dev_issue_internal(
+    state: AppState,
+    trigger: &'static str,
+    note: Option<String>,
+    seconds: Option<u32>,
+) -> Result<DevFlagSummary, String> {
+    let secs = seconds
+        .unwrap_or(DEFAULT_FLAG_AUDIO_SECONDS)
+        .clamp(5, MAX_FLAG_AUDIO_SECONDS);
+    let max_samples = (secs as usize) * 16_000;
+
+    // Immediately freeze raw pre-DSP audio from the 5-min RAM ring before anything overwrites it.
+    let audio = state.audio.clone();
+    let raw_pcm = tokio::task::spawn_blocking(move || {
+        audio
+            .snapshot_dev_ring_tail(max_samples)
+            .ok()
+            .filter(|p| !p.is_empty())
+    })
+    .await
+    .unwrap_or(None);
+
+    // Attach active live dictation trace if running, otherwise most recent cached dictation trace.
+    let live_trace = {
+        let guard = state.live_dictation.lock();
+        guard.as_ref().map(|sess| {
+            let engine = sess.engine_snapshot.lock().clone();
+            let card_id = sess.card_id.lock().clone();
+            let trace = sess
+                .trace_recorder
+                .lock()
+                .snapshot_record("dev_flag", &engine, None, None);
+            (Some(card_id), trace)
+        })
+    };
+
+    let (card_id_opt, trace_opt, fallback_proc_pcm) = if let Some((cid, trace)) = live_trace {
+        (cid, Some(trace), None)
+    } else {
+        let recent = state.recent_dictation_repros.lock().last().cloned();
+        match recent {
+            Some(r) => (Some(r.card_id), Some(r.trace), Some(r.pcm_16k)),
+            None => (None, None, None),
+        }
+    };
+
+    let settings = state.settings.read().clone();
+    let window = state.focused_window.read().clone();
+    let note_bg = note.clone();
+
+    let summary = tokio::task::spawn_blocking(move || {
+        save_dev_flag_bundle(
+            &dev_recorder_dir(),
+            DevFlagInput {
+                trigger,
+                note: note_bg.as_deref(),
+                window: window.as_ref(),
+                settings: &settings,
+                trace: trace_opt.as_ref(),
+                raw_pcm_16k: raw_pcm.as_deref(),
+                fallback_processed_pcm_16k: fallback_proc_pcm.as_deref(),
+                voice_note_pcm_16k: None,
+                logs_override: None,
+                card_id: card_id_opt.as_deref(),
+                card_text: None,
+                corrected_text: None,
+                edit_diff: None,
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("dev flag worker error: {e}"))?
+    .map_err(|e| format!("failed to save Dev Flight Recorder flag: {e}"))?;
+
+    tracing::warn!(
+        flag_id = %summary.id,
+        flag_dir = %summary.flag_dir,
+        audio_seconds = summary.audio_seconds,
+        trigger,
+        note = ?note,
+        "saved Dev Flight Recorder flag bundle"
+    );
+    let _ = state.events_tx.send(HudEvent::DevFlagSaved(summary.clone()));
+    if state.call_mode_active.load(Ordering::Relaxed) {
+        if let Err(err) = save_record_mishear_repro_internal(
+            state.clone(),
+            trigger,
+            note.clone(),
+            None,
+            seconds,
+        )
+        .await
+        {
+            tracing::warn!(%err, "failed to mirror Record-mode hotkey flag into dictation-repros");
+        }
+    }
+    Ok(summary)
+}
+
+pub(crate) async fn save_record_mishear_repro_internal(
+    state: AppState,
+    trigger: &'static str,
+    expected_note: Option<String>,
+    excerpt: Option<String>,
+    seconds: Option<u32>,
+) -> Result<DictationReproSummary, String> {
+    let clamped_secs = seconds.unwrap_or(60).clamp(10, 60) as usize;
+    let max_samples = clamped_secs * 16_000;
+    let sys_audio = state.sys_audio.clone();
+    let mic_audio = state.audio.clone();
+    let (sys_pcm, mic_pcm) = tokio::task::spawn_blocking(move || {
+        let sys = sys_audio
+            .snapshot_recent_pcm_16khz(max_samples)
+            .ok()
+            .filter(|p| !p.is_empty());
+        let mic = mic_audio
+            .snapshot_dev_ring_tail(max_samples)
+            .ok()
+            .filter(|p| !p.is_empty());
+        (sys, mic)
+    })
+    .await
+    .map_err(|e| format!("record repro snapshot worker error: {e}"))?;
+
+    let mut recent = state.store.recent_transcripts(24);
+    recent.reverse(); // chronological: oldest -> newest
+    let transcripts: Vec<RecordReproTranscriptLine> = recent
+        .into_iter()
+        .map(|seg| RecordReproTranscriptLine {
+            id: seg.id.to_string(),
+            timestamp: seg.timestamp.to_rfc3339(),
+            speaker: match seg.speaker {
+                TranscriptSpeaker::System => "system".to_string(),
+                TranscriptSpeaker::User => "user".to_string(),
+            },
+            text: seg.text,
+        })
+        .collect();
+
+    let settings = state.settings.read().clone();
+    let app_name = state
+        .focused_window
+        .read()
+        .as_ref()
+        .map(|w| w.app_name.clone())
+        .unwrap_or_default();
+    let mic_active = state.call_mic_active.load(Ordering::Relaxed);
+    let streaming_model = settings
+        .stt
+        .streaming_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let dual_model = streaming_model.is_some();
+
+    let note_bg = expected_note.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        save_record_repro_bundle(
+            &dictation_repros_dir(),
+            RecordReproInput {
+                trigger,
+                app_name: &app_name,
+                model: &settings.stt.model,
+                streaming_model: streaming_model.as_deref(),
+                dual_model,
+                mic_active,
+                vad_threshold: settings.stt.vad_threshold,
+                excerpt: excerpt.as_deref(),
+                expected_note: note_bg.as_deref(),
+                transcripts: &transcripts,
+                system_pcm_16k: sys_pcm.as_deref(),
+                mic_pcm_16k: mic_pcm.as_deref(),
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("record repro write worker error: {e}"))?
+    .map_err(|e| format!("failed to save Record mishear repro bundle: {e}"))?;
+
+    tracing::warn!(
+        json_path = %summary.json_path,
+        wav_path = ?summary.wav_path,
+        audio_seconds = summary.audio_seconds,
+        transcripts = summary.pass_count,
+        trigger,
+        expected_note = ?expected_note,
+        "saved Record-mode mishear repro bundle"
+    );
+    Ok(summary)
+}
+
+#[tauri::command]
+pub(crate) async fn flag_record_mishear(
+    state: State<'_, AppState>,
+    expected_note: Option<String>,
+    excerpt: Option<String>,
+    seconds: Option<u32>,
+) -> Result<DictationReproSummary, String> {
+    save_record_mishear_repro_internal(
+        state.inner().clone(),
+        "record_ui",
+        expected_note,
+        excerpt,
+        seconds,
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn flag_record_word_correction(
+    state: State<'_, AppState>,
+    segment_ids: Vec<String>,
+    speaker: String,
+    excerpt: String,
+    full_segment_text: Option<String>,
+    corrected_excerpt: Option<String>,
+    source_context: Option<String>,
+) -> Result<RecordWordCorrectionResult, String> {
+    let clean_excerpt = excerpt.trim().to_string();
+    if clean_excerpt.is_empty() {
+        return Err("Highlighted word or phrase cannot be empty.".to_string());
+    }
+    let clean_correction = corrected_excerpt
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let speaker_is_user = speaker.eq_ignore_ascii_case("user");
+    let speaker_id = if speaker_is_user {
+        let configured = state
+            .settings
+            .read()
+            .stt
+            .data_collection
+            .speaker_id
+            .trim()
+            .to_string();
+        if configured.is_empty() {
+            "user".to_string()
+        } else {
+            configured
+        }
+    } else {
+        "system_audio".to_string()
+    };
+
+    let matched = resolve_record_segment_audio(
+        &state.recent_record_segment_audio,
+        &segment_ids,
+        &clean_excerpt,
+    );
+    let (pcm_16k, matched_text) = match matched {
+        Some((pcm, txt)) => (pcm, Some(txt)),
+        None => {
+            // Segment aged out of the 40-segment ring; fall back to recent 12s audio tail.
+            let sys_audio = state.sys_audio.clone();
+            let mic_audio = state.audio.clone();
+            let tail = tokio::task::spawn_blocking(move || {
+                let max_samples = 12 * 16_000;
+                if speaker_is_user {
+                    mic_audio.snapshot_dev_ring_tail(max_samples).unwrap_or_default()
+                } else {
+                    sys_audio
+                        .snapshot_recent_pcm_16khz(max_samples)
+                        .unwrap_or_default()
+                }
+            })
+            .await
+            .unwrap_or_default();
+            (tail, None)
+        }
+    };
+
+    let raw_text = matched_text
+        .or_else(|| {
+            full_segment_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| clean_excerpt.clone());
+
+    let corrected_segment_text = clean_correction
+        .as_deref()
+        .map(|corr| replace_excerpt_in_text(&raw_text, &clean_excerpt, corr));
+    let learned_terms = clean_correction
+        .as_deref()
+        .map(|corr| extract_correction_terms(&clean_excerpt, corr))
+        .unwrap_or_default();
+
+    let audio_seconds = pcm_16k.len() as f64 / 16_000.0;
+    let stt_cfg = state.settings.read().stt.clone();
+    let streaming_model = stt_cfg
+        .streaming_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let app_category = {
+        let prefix = if clean_correction.is_some() {
+            "record_correction"
+        } else {
+            "record_flag"
+        };
+        match source_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ctx) => format!("{prefix}:{}", ctx.chars().take(60).collect::<String>()),
+            None => prefix.to_string(),
+        }
+    };
+
+    let ds = state.voice_dataset.clone();
+    let speaker_id_bg = speaker_id.clone();
+    let raw_text_bg = raw_text.clone();
+    let clean_excerpt_bg = clean_excerpt.clone();
+    let corrected_seg_bg = corrected_segment_text.clone();
+    let learned_terms_bg = learned_terms.clone();
+    let (clip_id, dataset_stats) = tokio::task::spawn_blocking(move || -> Result<(Option<String>, VoiceDatasetStats), String> {
+        let clip_id = if pcm_16k.len() >= 8_000 {
+            ds.save_clip(NewVoiceClipInput {
+                pcm_16k,
+                speaker_id: speaker_id_bg,
+                language: stt_cfg.language,
+                streaming_model,
+                final_model: stt_cfg.model,
+                beam_size: stt_cfg.final_pass_beam_size,
+                // Preserve the exact highlighted/flagged word for quick review & future training filters.
+                raw_streaming_text: Some(clean_excerpt_bg),
+                raw_final_text: raw_text_bg.clone(),
+                polished_text: None,
+                avg_token_prob: None,
+                min_token_prob: None,
+                initial_prompt_used: None,
+                app_category,
+                max_storage_mb: stt_cfg.data_collection.max_storage_mb.max(250),
+            })
+            .map_err(|e| format!("failed to save record clip: {e}"))?
+        } else {
+            None
+        };
+
+        if let Some(corrected_full) = corrected_seg_bg.as_deref() {
+            ds.record_user_correction(
+                clip_id.as_deref(),
+                &raw_text_bg,
+                corrected_full,
+                &learned_terms_bg,
+            )
+            .map_err(|e| format!("failed to record word correction: {e}"))?;
+        }
+        Ok((clip_id, ds.stats()))
+    })
+    .await
+    .map_err(|e| format!("record word correction worker error: {e}"))??;
+
+    Ok(RecordWordCorrectionResult {
+        clip_id,
+        audio_seconds,
+        corrected: clean_correction.is_some(),
+        learned_terms,
+        corrected_segment_text,
+        speaker_id,
+        dataset_stats,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn flag_dev_issue(
+    state: State<'_, AppState>,
+    note: Option<String>,
+    seconds: Option<u32>,
+) -> Result<DevFlagSummary, String> {
+    flag_dev_issue_internal(state.inner().clone(), "ui", note, seconds).await
+}
+
+#[tauri::command]
+pub(crate) async fn toggle_voice_flag(
+    state: State<'_, AppState>,
+    excerpt: Option<String>,
+    seconds: Option<u32>,
+) -> Result<bool, String> {
+    crate::voice_flag::toggle_voice_flag_capture(state.inner().clone(), "ui_voice", excerpt, seconds)
+        .await
+}
+
+#[tauri::command]
+pub(crate) fn finish_voice_flag(
+    state: State<'_, AppState>,
+    note_override: Option<String>,
+) -> Result<bool, String> {
+    Ok(crate::voice_flag::finish_active_voice_flag(
+        state.inner(),
+        note_override,
+    ))
+}
+
+#[tauri::command]
+pub(crate) fn cancel_voice_flag(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(crate::voice_flag::cancel_active_voice_flag(state.inner()))
+}
+
+#[tauri::command]
+pub(crate) async fn get_dev_recorder_stats(state: State<'_, AppState>) -> Result<DevRecorderStats, String> {
+    let cfg = state.settings.read().dev_recorder.clone();
+    let ring_active = state.audio.is_dev_ring_enabled();
+    let ring_seconds = state.audio.dev_ring_seconds();
+    let privacy_paused = state.audio.is_dev_ring_privacy_paused();
+    tokio::task::spawn_blocking(move || {
+        compute_dev_recorder_stats(
+            &dev_recorder_dir(),
+            &cfg,
+            ring_active,
+            ring_seconds,
+            privacy_paused,
+        )
+    })
+    .await
+    .map_err(|e| format!("dev recorder stats worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn open_dev_recorder_folder() -> Result<(), String> {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let dir = dev_recorder_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create dev-recorder dir: {e}"))?;
+        open_or_reveal_path_blocking(&dir, false)
+    })
+    .await
+    .map_err(|e| format!("open dev-recorder worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn clear_dev_recorder_clips(state: State<'_, AppState>) -> Result<DevRecorderStats, String> {
+    let cfg = state.settings.read().dev_recorder.clone();
+    let ring_active = state.audio.is_dev_ring_enabled();
+    let ring_seconds = state.audio.dev_ring_seconds();
+    let privacy_paused = state.audio.is_dev_ring_privacy_paused();
+    tokio::task::spawn_blocking(move || {
+        let dir = dev_recorder_dir();
+        clear_fifo_clips(&dir)?;
+        Ok::<_, std::io::Error>(compute_dev_recorder_stats(
+            &dir,
+            &cfg,
+            ring_active,
+            ring_seconds,
+            privacy_paused,
+        ))
+    })
+    .await
+    .map_err(|e| format!("dev recorder clear worker error: {e}"))?
+    .map_err(|e| format!("failed to clear dev-recorder clips: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn discover_sessions(state: State<'_, AppState>) -> Result<Vec<DiscoveredSession>, String> {
+    let registry = state.adapter_registry.clone();
+    Ok(discover_live_sessions_with_registry(&registry).await)
+}
+
+#[tauri::command]
+pub(crate) fn toggle_stealth(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let settings = {
+        let mut s = state.settings.write();
+        s.exclude_from_capture = !s.exclude_from_capture;
+        s.clone()
+    };
+    spawn_save_settings(state.settings.clone());
+    if let Some(win) = app.get_webview_window("main") {
+        apply_window_platform_flags(&app, &win, &settings);
+    }
+    let _ = state
+        .events_tx
+        .send(HudEvent::SettingsUpdated(Box::new(settings.clone())));
+    Ok(settings.exclude_from_capture)
+}
+
+#[tauri::command]
+pub(crate) async fn verify_stealth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<StealthVerification, String> {
+    let enabled = state.settings.read().exclude_from_capture;
+    let tray_hidden = if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
+        if enabled {
+            // Re-assert tray invisibility in case OS recreated status item.
+            let _ = tray.set_visible(false);
+        }
+        enabled
+    } else {
+        true
+    };
+
+    let raw_handle_addr: usize = if let Some(win) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        {
+            win.ns_window().map(|p| p as usize).unwrap_or(0)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            win.hwnd().map(|h| h.0 as usize).unwrap_or(0)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = win;
+            0
+        }
+    } else {
+        0
+    };
+
+    // Brief settle so WindowServer commits a just-toggled sharingType/tray state before readback.
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    tokio::task::spawn_blocking(move || unsafe {
+        verify_hud_stealth(raw_handle_addr, enabled, tray_hidden)
+    })
+    .await
+    .map_err(|e| format!("stealth verification worker error: {e}"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FastPreviewFrame {
+    pub(crate) window: shared_types::ActiveWindowInfo,
+    pub(crate) thumb_base64: Option<String>,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) redacted: bool,
+    pub(crate) redaction_reason: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn capture_fast_preview_frame(
+    state: State<'_, AppState>,
+) -> Result<FastPreviewFrame, String> {
+    let privacy = state.settings.read().privacy.clone();
+    tokio::task::spawn_blocking(move || {
+        // Fast metadata + cached URL privacy check — skips expensive 240-node AX text dump.
+        let need_url = !privacy.blocked_url_patterns.is_empty();
+        let win_info = inspect_focused_window_for_privacy(need_url);
+        if let Some(reason) = context_engine::PrivacyGuard::check(&win_info, &privacy) {
+            return Ok(FastPreviewFrame {
+                window: win_info,
+                thumb_base64: None,
+                width: None,
+                height: None,
+                redacted: true,
+                redaction_reason: Some(reason),
+            });
+        }
+        let (thumb, w, h) =
+            capture_fast_preview(Some(&win_info)).map_err(|e| e.to_string())?;
+        Ok(FastPreviewFrame {
+            window: win_info,
+            thumb_base64: Some(thumb),
+            width: Some(w),
+            height: Some(h),
+            redacted: false,
+            redaction_reason: None,
+        })
+    })
+    .await
+    .map_err(|e| format!("preview worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn capture_preview_now(state: State<'_, AppState>) -> Result<ContextSnapshot, String> {
+    let st = state.inner().clone();
+    let (snapshot, _, _) = tokio::task::spawn_blocking(move || collect_now(&st, true))
+        .await
+        .map_err(|e| format!("preview worker error: {e}"))?
+        .map_err(|e| format!("screen capture failed: {e}"))?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub(crate) fn capture_and_ask(
+    state: State<'_, AppState>,
+    prompt: Option<String>,
+    flagged_excerpts: Option<Vec<String>>,
+    context_override: Option<ContextOverride>,
+) {
+    spawn_route_prompt_with_capture(
+        state.inner().clone(),
+        prompt,
+        None,
+        None,
+        None,
+        "manual".to_string(),
+        None,
+        flagged_excerpts.unwrap_or_default(),
+        context_override,
+    );
+}
+
+#[tauri::command]
+pub(crate) fn get_recent_windows(state: State<'_, AppState>) -> Vec<RecentWindowEntry> {
+    state.recent_windows.lock().list()
+}
+
+#[tauri::command]
+pub(crate) async fn copy_agent_brief(
+    state: State<'_, AppState>,
+    prompt: Option<String>,
+    flagged_excerpts: Option<Vec<String>>,
+    context_override: Option<ContextOverride>,
+) -> Result<AgentBriefSummary, String> {
+    let st = state.inner().clone();
+    let text = prompt.unwrap_or_default();
+    let flags = flagged_excerpts.unwrap_or_default();
+    let decision = resolve_local_context_decision(
+        &st,
+        &text,
+        flags.len(),
+        "clipboard",
+        context_override,
+    )
+    .await;
+    let latest = st.store.latest_snapshot();
+    let (brief, screenshot_path, _) = assemble_routed_agent_brief(
+        &st,
+        &text,
+        &flags,
+        "clipboard",
+        &decision,
+        true,
+        latest.as_ref(),
+    )
+    .await;
+    copy_text_to_clipboard(&brief)
+        .await
+        .map_err(|e| format!("Failed to copy agent brief: {e}"))?;
+    Ok(AgentBriefSummary {
+        brief,
+        decision,
+        screenshot_path,
+    })
+}
+
+#[tauri::command]
+pub(crate) fn paste_context_to_app(
+    state: State<'_, AppState>,
+    context_override: Option<ContextOverride>,
+    include_transcript: Option<bool>,
+    raw_screenshot_only: Option<bool>,
+) {
+    spawn_paste_context(
+        state.inner().clone(),
+        "manual".to_string(),
+        context_override,
+        include_transcript.unwrap_or(false),
+        raw_screenshot_only.unwrap_or(false),
+    );
+}
+
+#[tauri::command]
+pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<(), String> {
+    if state.audio.is_recording() {
+        return Ok(());
+    }
+    if state
+        .ptt_start_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let _start_guard = AtomicBoolResetGuard(state.ptt_start_in_flight.clone());
+    crate::anchor_pill::cancel_inflight_ambient_llm(state.inner());
+    state.ptt_release_pending.store(false, Ordering::SeqCst);
+    let my_gen = state.voice_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
+    let audio = state.audio.clone();
+    let (start_res, target_win) = tokio::task::spawn_blocking(move || {
+        let mut win = inspect_focused_window_basic();
+        win.focused_element_editable = win.pid.and_then(inspect_focused_element_editable);
+        let res = audio.start();
+        (res, win)
+    })
+    .await
+    .map_err(|e| format!("audio worker error: {e}"))?;
+
+    if let Err(err) = start_res {
+        let msg = format!("Mic unavailable: {err}");
+        let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+            state: VoiceState::Error,
+            level: 0.0,
+            message: Some(msg.clone()),
+        });
+        return Err(msg);
+    }
+    if state.ptt_release_pending.swap(false, Ordering::SeqCst) {
+        spawn_stop_voice_and_route(state.inner().clone());
+        return Ok(());
+    }
+    if state.voice_session_gen.load(Ordering::SeqCst) != my_gen {
+        let audio = state.audio.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = audio.stop_and_take_pcm_16khz();
+        })
+        .await;
+        return Ok(());
+    }
+    {
+        let mut overrides = state.tool_overrides.write();
+        if overrides.dictate == Some(false) {
+            overrides.dictate = None;
+        }
+    }
+    state.ptt_toggle_active.store(true, Ordering::Relaxed);
+    *state.ptt_pressed_at.lock() = None;
+    let (target_win, force_ask_hud) = resolve_voice_start_target(
+        target_win,
+        state.focused_window.read().clone(),
+        std::process::id(),
+        state.call_mode_active.load(Ordering::Relaxed),
+    );
+    let ask_app_label = target_win.app_name.trim().to_string();
+    let live = if force_ask_hud {
+        false
+    } else {
+        maybe_start_live_dictation(state.inner(), Some(target_win.clone()), true, false)
+    };
+    if !live {
+        maybe_start_ask_keyword_listener(state.inner(), my_gen, Some(target_win));
+    }
+    if state.ptt_release_pending.swap(false, Ordering::SeqCst) {
+        drop(_start_guard);
+        spawn_stop_voice_and_route(state.inner().clone());
+        return Ok(());
+    }
+    let (stt_cfg, hotkeys) = {
+        let s = state.settings.read();
+        (s.stt.clone(), s.hotkeys.clone())
+    };
+    let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+        state: VoiceState::Listening,
+        level: 0.0,
+        message: Some(if live {
+            "Live dictating — tap ⌥Space or click mic to stop".to_string()
+        } else {
+            format_ask_listening_message(&stt_cfg, &hotkeys, &ask_app_label, true, true)
+        }),
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn stop_voice_and_submit(state: State<'_, AppState>) {
+    state.ptt_toggle_active.store(false, Ordering::Relaxed);
+    *state.ptt_pressed_at.lock() = None;
+    if state.ptt_start_in_flight.load(Ordering::SeqCst) {
+        state.ptt_release_pending.store(true, Ordering::SeqCst);
+        return;
+    }
+    spawn_stop_voice_and_route(state.inner().clone());
+}
+
+#[tauri::command]
+pub(crate) fn send_active_ask_voice(state: State<'_, AppState>) -> bool {
+    trigger_send_active_voice(state.inner())
+}
+
+#[tauri::command]
+pub(crate) fn cancel_active_auto_send(state: State<'_, AppState>) -> bool {
+    trigger_cancel_active_auto_send(state.inner())
+}
+
+#[tauri::command]
+pub(crate) fn get_smart_turn_status() -> serde_json::Value {
+    json!({
+        "available": is_smart_turn_available(),
+        "filename": perception::SMART_TURN_FILENAME,
+    })
+}
+
+#[tauri::command]
+pub(crate) fn cancel_active_stream(state: State<'_, AppState>) {
+    if let Some(handle) = state.active_stream_task.lock().take() {
+        handle.abort();
+    }
+    state.finish_streaming_feed_cards();
+}
+
+#[tauri::command]
+pub(crate) fn dismiss_card(state: State<'_, AppState>, card_id: String) -> bool {
+    state.dismiss_card(&card_id)
+}
+
+#[tauri::command]
+pub(crate) fn clear_cards(state: State<'_, AppState>, scope: Option<String>) {
+    // Preserve cached/open `call-inspect:*` Deep-Dive Reader cards; optionally scope clearing
+    // to only Record conversation cards ("call") or only non-Record activity/ask cards ("activity").
+    let scope_str = scope.as_deref().unwrap_or("all");
+    let ids: Vec<String> = state
+        .cards
+        .read()
+        .iter()
+        .filter(|c| {
+            if c.source.starts_with("call-inspect:") {
+                return false;
+            }
+            match scope_str {
+                "call" => is_record_conversation_card(c),
+                "activity" => !is_record_conversation_card(c),
+                _ => true,
+            }
+        })
+        .map(|c| c.id.clone())
+        .collect();
+    for id in ids {
+        state.dismiss_card(&id);
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn trigger_card_action(
+    state: State<'_, AppState>,
+    card_id: String,
+    action_id: String,
+) -> Result<String, String> {
+    let found = {
+        let guard = state.cards.read();
+        guard.iter().find(|c| c.id == card_id).cloned()
+    };
+    let Some(card) = found else {
+        return Err("card not found".to_string());
+    };
+    let Some(action) = card.actions.iter().find(|a| a.id == action_id).cloned() else {
+        return Err("action not found".to_string());
+    };
+
+    let _ = state.events_tx.send(HudEvent::CardActionClicked {
+        card_id: card_id.clone(),
+        action_id: action_id.clone(),
+        action_kind: action.kind.clone(),
+        payload: action.payload.clone(),
+    });
+
+    match action.kind {
+        HudActionKind::Dismiss => {
+            state.dismiss_card(&card_id);
+            Ok("Dismissed".to_string())
+        }
+        HudActionKind::SendToAgent => {
+            let prompt = action
+                .payload
+                .clone()
+                .unwrap_or_else(|| format!("Follow up on this HUD card ({}):\n\n{}", card.title, card.markdown));
+            let target_cfg = state.settings.read().active_target.clone();
+            if target_cfg.kind == AgentTargetKind::DirectVlm {
+                return Err(
+                    "Select a Focused Input or Live Agent Target (Orca / tmux / Terminal) in the top bar first."
+                        .to_string(),
+                );
+            }
+            if matches!(
+                target_cfg.kind,
+                AgentTargetKind::FocusedAppPaste | AgentTargetKind::FocusedAppAiDraft
+            ) {
+                let target_win = tokio::task::spawn_blocking(inspect_focused_window_basic)
+                    .await
+                    .unwrap_or_default();
+                let press_enter =
+                    target_cfg.kind == AgentTargetKind::FocusedAppAiDraft && target_cfg.auto_submit;
+                let paste_text = action.payload.as_deref().unwrap_or(&card.markdown);
+                let pasted =
+                    copy_and_paste_into_focused_app(paste_text, target_win.pid, press_enter)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                return Ok(if pasted {
+                    "Pasted into focused app".to_string()
+                } else {
+                    "Copied to clipboard (press ⌘V)".to_string()
+                });
+            }
+            let snap = state.store.latest_snapshot();
+            let formatted = format_agent_prompt(
+                &prompt,
+                snap.as_ref(),
+                Some(state.store.latest_json_path().as_path()),
+                target_cfg.include_screenshot_path,
+            );
+            dispatch_to_adapter(&target_cfg, &formatted)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        HudActionKind::RunWebhook => {
+            let url = action
+                .payload
+                .ok_or_else(|| "missing webhook URL on action".to_string())?;
+            let status = fire_webhook(
+                &url,
+                json!({
+                    "event": "hud.action_clicked",
+                    "card": card,
+                    "snapshot": state.store.latest_snapshot(),
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(format!("Webhook returned HTTP {status}"))
+        }
+        HudActionKind::Copy | HudActionKind::ReplyByVoice => Ok("Handled in UI".to_string()),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn get_mcp_config_snippet(state: State<'_, AppState>) -> String {
+    let port = state.settings.read().mcp_port;
+    let (bin_path, _) = mcp_installer::resolve_mcp_binary_path();
+
+    serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "computer-hud": {
+                "command": bin_path,
+                "env": {
+                    "COMPUTER_HUD_PORT": port.to_string()
+                }
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+pub(crate) async fn get_mcp_clients_status(
+    state: State<'_, AppState>,
+) -> Result<Vec<mcp_installer::McpClientStatus>, String> {
+    let port = state.settings.read().mcp_port;
+    tokio::task::spawn_blocking(move || mcp_installer::inspect_mcp_clients(port))
+        .await
+        .map_err(|e| format!("MCP status worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn install_mcp_client(
+    state: State<'_, AppState>,
+    client_id: String,
+    include_rule: Option<bool>,
+) -> Result<mcp_installer::McpInstallResult, String> {
+    let (port, was_disabled) = {
+        let mut s = state.settings.write();
+        let was_off = !s.mcp_enabled;
+        if was_off {
+            s.mcp_enabled = true;
+        }
+        (s.mcp_port, was_off)
+    };
+    if was_disabled {
+        sync_local_mcp_server(state.inner());
+        spawn_save_settings(state.settings.clone());
+        let updated = state.settings.read().clone();
+        let _ = state
+            .events_tx
+            .send(HudEvent::SettingsUpdated(Box::new(updated)));
+    }
+
+    let with_rule = include_rule.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        mcp_installer::install_mcp_for_client(&client_id, port, with_rule)
+    })
+    .await
+    .map_err(|e| format!("MCP installer worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn uninstall_mcp_client(
+    state: State<'_, AppState>,
+    client_id: String,
+) -> Result<mcp_installer::McpInstallResult, String> {
+    let port = state.settings.read().mcp_port;
+    tokio::task::spawn_blocking(move || mcp_installer::uninstall_mcp_for_client(&client_id, port))
+        .await
+        .map_err(|e| format!("MCP uninstall worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn set_mcp_rule_enabled(
+    state: State<'_, AppState>,
+    client_id: String,
+    enabled: bool,
+) -> Result<mcp_installer::McpInstallResult, String> {
+    let port = state.settings.read().mcp_port;
+    tokio::task::spawn_blocking(move || {
+        mcp_installer::set_mcp_rule_for_client(&client_id, port, enabled)
+    })
+    .await
+    .map_err(|e| format!("MCP rule worker error: {e}"))?
+}
