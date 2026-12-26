@@ -28,11 +28,13 @@ pub enum VoiceHotkeyAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AdapterRouteHint {
     pub is_meeting: bool,
+    pub is_media: bool,
     pub is_coding_agent: bool,
     pub is_shell_command_translate: bool,
     pub is_speech_disabled: bool,
     pub default_dictate: Option<bool>,
     pub brief_ready: bool,
+    pub prefer_transcript_drawer: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -371,6 +373,10 @@ pub fn evaluate_active_tools(
         .adapter_hint
         .map(|h| h.is_meeting)
         .unwrap_or_else(|| is_meeting_window(&signals.focused_window));
+    let focused_is_media = signals.adapter_hint.is_some_and(|h| h.is_media);
+    let prefer_transcript_drawer = signals
+        .adapter_hint
+        .is_some_and(|h| h.prefer_transcript_drawer);
     let active_system_speech = signals.recent_system_speech && !signals.dashcam_paused;
     let meeting_signal =
         focused_is_meeting || signals.meeting_app_running_or_focused || active_system_speech;
@@ -462,11 +468,23 @@ pub fn evaluate_active_tools(
                     )
                 },
             )
+        } else if focused_is_media && !explicit_type {
+            (
+                HudScenario::General,
+                app_allows_dictate,
+                prefer_transcript_drawer || active_system_speech || signals.meeting_app_running_or_focused,
+                false,
+                false,
+                format!(
+                    "Media / Video learning ({}) — Live Transcript ready, voice asks HUD",
+                    non_empty_app(&signals.focused_window)
+                ),
+            )
         } else {
             (
                 HudScenario::General,
                 app_allows_dictate,
-                signals.meeting_app_running_or_focused,
+                prefer_transcript_drawer || signals.meeting_app_running_or_focused,
                 false,
                 false,
                 if app_allows_dictate {
@@ -858,5 +876,30 @@ mod tests {
             detect_active_meeting_from_activity(&zoom_cam_only).as_deref(),
             Some("zoom.us")
         );
+    }
+
+    #[test]
+    fn video_learning_media_adapter_recommends_transcript_without_meeting_mic() {
+        let sig = ContextSignals {
+            focused_window: win(
+                "Google Chrome",
+                "Systems Programming Lecture - YouTube",
+                Some("https://www.youtube.com/watch?v=abc123"),
+            ),
+            recent_system_speech: true,
+            adapter_hint: Some(AdapterRouteHint {
+                is_media: true,
+                prefer_transcript_drawer: true,
+                default_dictate: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = evaluate_active_tools(&sig, &ToolOverrides::default());
+        assert_eq!(state.scenario, HudScenario::General);
+        assert!(state.transcript_recommended);
+        assert!(!state.meeting_mic_recommended);
+        assert!(!state.dictate_ready);
+        assert_eq!(state.voice_hotkey_action, VoiceHotkeyAction::DictateHud);
     }
 }

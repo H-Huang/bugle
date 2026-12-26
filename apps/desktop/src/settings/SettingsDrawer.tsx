@@ -5381,7 +5381,9 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                   ? "Browser"
                                   : adapter.manifest.category === "meeting"
                                     ? "Meeting"
-                                    : "General";
+                                    : adapter.manifest.category === "media"
+                                      ? "Media"
+                                      : "General";
                         const isFallback = adapter.manifest.id === "generic";
                         return (
                           <div

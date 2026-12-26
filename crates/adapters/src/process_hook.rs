@@ -165,6 +165,25 @@ pub fn run_process_hook_blocking(
         let _ = stdin.write_all(b"\n");
     }
 
+    // Drain stdout and stderr concurrently BEFORE waiting on the child so hooks emitting
+    // >64 KB never fill the OS pipe buffer and deadlock until timeout.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(MAX_HOOK_STDOUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(MAX_HOOK_STDERR_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
     let status = loop {
         match child.try_wait() {
@@ -173,6 +192,8 @@ pub fn run_process_hook_blocking(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
                     return Err(anyhow!(
                         "adapter process `{}` timed out after {}ms",
                         cfg.command,
@@ -184,19 +205,15 @@ pub fn run_process_hook_blocking(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(anyhow!("adapter process `{}` wait failed: {e}", cfg.command));
             }
         }
     };
 
-    let mut stdout = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        let _ = out.take(MAX_HOOK_STDOUT_BYTES).read_to_end(&mut stdout);
-    }
-    let mut stderr = Vec::new();
-    if let Some(err) = child.stderr.take() {
-        let _ = err.take(MAX_HOOK_STDERR_BYTES).read_to_end(&mut stderr);
-    }
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
 
     parse_hook_output(&cfg.command, status.success(), &stdout, &stderr)
 }

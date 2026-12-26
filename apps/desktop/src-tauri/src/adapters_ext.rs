@@ -32,12 +32,14 @@ pub fn adapter_route_hint(resolved: &ResolvedAdapter) -> Option<AdapterRouteHint
     };
     Some(AdapterRouteHint {
         is_meeting: resolved.category == AdapterCategory::Meeting,
+        is_media: resolved.category == AdapterCategory::Media,
         is_coding_agent: resolved.category == AdapterCategory::CodingAgent,
         is_shell_command_translate: resolved.voice.speech_mode
             == AdapterSpeechMode::CommandTranslate,
         is_speech_disabled: resolved.voice.speech_mode == AdapterSpeechMode::Disabled,
         default_dictate,
         brief_ready: resolved.hud.brief_format == AdapterBriefFormat::PointerSlim,
+        prefer_transcript_drawer: resolved.hud.prefer_transcript_drawer,
     })
 }
 
@@ -90,6 +92,7 @@ pub fn adapter_app_category(resolved: &ResolvedAdapter) -> &'static str {
         AdapterCategory::Messaging => "chat",
         AdapterCategory::Browser => "browser",
         AdapterCategory::Meeting => "meeting",
+        AdapterCategory::Media => "media",
         AdapterCategory::General => "other",
     }
 }

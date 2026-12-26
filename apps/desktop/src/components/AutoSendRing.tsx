@@ -1,22 +1,57 @@
+import { memo, useEffect, useState } from "react";
 import { Send } from "lucide-react";
 
 interface AutoSendRingProps {
   /** Normalized countdown progress in [0, 1], or null in armed-only mode. */
-  progress: number | null;
+  progress?: number | null;
   /** Remaining seconds for timed countdown, or null in armed-only mode. */
-  remainingSecs: number | null;
+  remainingSecs?: number | null;
+  /**
+   * Optional wall-clock countdown start (`Date.now()` ms) and duration.
+   * When provided (and not `armedOnly`), `AutoSendRing` drives its own
+   * 100 ms countdown timer internally so parent cards / `App` never re-render
+   * on every tick.
+   */
+  startedAtMs?: number | null;
+  totalMs?: number | null;
   /** True when SwitchOnly mode is armed (no passive timer). */
   armedOnly?: boolean;
   /** Diameter in pixels (default 28). */
   size?: number;
 }
 
-export function AutoSendRing({
-  progress,
-  remainingSecs,
+export const AutoSendRing = memo(function AutoSendRing({
+  progress: controlledProgress = null,
+  remainingSecs: controlledRemainingSecs = null,
+  startedAtMs = null,
+  totalMs = null,
   armedOnly = false,
   size = 28,
 }: AutoSendRingProps) {
+  const selfTimed =
+    !armedOnly &&
+    typeof startedAtMs === "number" &&
+    typeof totalMs === "number" &&
+    totalMs > 0;
+
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!selfTimed) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [selfTimed, startedAtMs, totalMs]);
+
+  const progress = selfTimed
+    ? Math.max(0, Math.min(1, (nowMs - (startedAtMs as number)) / (totalMs as number)))
+    : controlledProgress;
+  const remainingSecs = selfTimed
+    ? Math.max(0, ((totalMs as number) - (nowMs - (startedAtMs as number))) / 1000)
+    : controlledRemainingSecs;
+
   const strokeWidth = size >= 26 ? 2.5 : 2.25;
   const radius = (size - strokeWidth * 2) / 2;
   const circumference = 2 * Math.PI * radius;
@@ -64,8 +99,8 @@ export function AutoSendRing({
             armedOnly
               ? "text-emerald-400/90"
               : urgent
-                ? "text-amber-300 transition-[stroke-dashoffset] duration-75 ease-linear"
-                : "text-sky-400 transition-[stroke-dashoffset] duration-75 ease-linear"
+                ? "text-amber-300 transition-[stroke-dashoffset] duration-100 ease-linear"
+                : "text-sky-400 transition-[stroke-dashoffset] duration-100 ease-linear"
           }
         />
       </svg>
@@ -84,4 +119,4 @@ export function AutoSendRing({
       </span>
     </span>
   );
-}
+});

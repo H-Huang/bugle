@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -2141,6 +2141,61 @@ describe("Record Mode End-to-End UI Workflows", () => {
     });
   });
 
+  it("does not reserve phantom height for idle voiceMessage in compact mode, and renders compact toast strip when a real toast fires", async () => {
+    const user = userEvent.setup({ delay: null });
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Collapse HUD" }));
+    await waitFor(() => {
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 44, 248);
+    });
+
+    mockApi.setCompactMode.mockClear();
+
+    // Idle voice status message must NOT inflate the compact pill with an empty body
+    act(() => {
+      emitHudEvent({
+        type: "voiceStateChanged",
+        data: { state: "idle", level: 0, message: "Auto-submitted to Orca" },
+      });
+    });
+
+    expect(screen.queryByTestId("compact-banner-strip")).toBeNull();
+    expect(mockApi.setCompactMode).not.toHaveBeenCalled();
+
+    // A real transient toast (e.g. devFlagSaved) renders inside compact-banner-strip with matching height
+    act(() => {
+      emitHudEvent({
+        type: "devFlagSaved",
+        data: {
+          id: "flag-compact-1",
+          flagDir: "/tmp/flags/flag-compact-1",
+          manifestPath: "/tmp/flags/flag-compact-1/manifest.json",
+          voiceNoteWavPath: null,
+          note: "clipped pill",
+          audioSeconds: 12,
+          timelinePath: "/tmp/2026-12-26.jsonl",
+        },
+      });
+    });
+
+    expect(await screen.findByTestId("compact-banner-strip")).toHaveTextContent(
+      /Flagged · “clipped pill” \(12s\)/
+    );
+    await waitFor(() => {
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 70, 300);
+    });
+
+    // Dismissing the compact toast shrinks cleanly back to the 248x44 mini pill
+    await user.click(
+      screen.getByRole("button", { name: "Clear status message" })
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId("compact-banner-strip")).toBeNull();
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 44, 248);
+    });
+  });
+
   it("keeps the PromptBar mic button available on the YouTube Transcript page to ask questions by voice", async () => {
     const user = userEvent.setup({ delay: null });
     const youtubeWindow = {
@@ -2273,6 +2328,85 @@ describe("Record Mode End-to-End UI Workflows", () => {
       await screen.findByText(/Today we build a/)
     ).toBeInTheDocument();
     expect(await screen.findByText("Tauri")).toBeInTheDocument();
+  });
+
+  it("lets you type the misheard word and correction from both Flag Mishear and the header mishear reporter", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.flagRecordWordCorrection.mockResolvedValue({
+      clipId: "clip-flag-1",
+      audioSeconds: 3.2,
+      corrected: true,
+      learnedTerms: ["Colima"],
+      correctedSegmentText: "Restart Colima before running Docker.",
+      speakerId: "system_audio",
+      datasetStats: {
+        clipCount: 10,
+        goldCount: 4,
+        totalDurationSecs: 223,
+        totalBytes: 255000,
+        datasetDir: "/tmp/dataset",
+        learnedVocabCount: 2,
+        correctionExampleCount: 2,
+      },
+    });
+
+    mockApi.getBootstrapState.mockResolvedValue(
+      createBootstrap({
+        callActive: true,
+        callMicActive: false,
+        recentTranscripts: [
+          seg("seg-mishear-1", -1500, "Restart Lima before running Docker."),
+        ],
+      })
+    );
+
+    render(<App />);
+
+    // 1. Clicking "Flag Mishear" on a word opens the inline composer so you can type what was actually said
+    const line = await screen.findByText(/Restart Lima before running Docker\./);
+    await user.click(line);
+    await user.click(await screen.findByText("Lima"));
+    const dialBar = await screen.findByTestId("dial-in-phrase-bar");
+    await user.click(
+      within(dialBar).getByRole("button", { name: /Flag Mishear/i })
+    );
+
+    const composer = await screen.findByTestId("record-word-fix-composer");
+    expect(composer).toHaveTextContent("Heard: “Lima”");
+    const corrInput = screen.getByLabelText("Corrected word or phrase");
+    expect(corrInput).toHaveValue("");
+    await user.type(corrInput, "Colima{Enter}");
+
+    await waitFor(() => {
+      expect(mockApi.flagRecordWordCorrection).toHaveBeenCalledWith({
+        segmentIds: ["seg-mishear-1"],
+        speaker: "system",
+        excerpt: "Lima",
+        fullSegmentText: "Restart Lima before running Docker.",
+        correctedExcerpt: "Colima",
+        sourceContext: "Zoom — Weekly Architecture Sync",
+      });
+    });
+
+    // 2. Header mishear reporter lets you write the misheard word directly alongside what was actually said
+    const bugBtns = screen.getAllByRole("button", {
+      name: "Report misheard audio to watcher",
+    });
+    await user.click(bugBtns[0]);
+
+    const mishearComposer = await screen.findByTestId("record-mishear-composer");
+    expect(mishearComposer).toBeInTheDocument();
+    const misheardWordInput = screen.getByLabelText("Misheard word or phrase");
+    const actualWordInput = screen.getByLabelText("What was actually said");
+    await user.type(misheardWordInput, "docker");
+    await user.type(actualWordInput, "Podman{Enter}");
+
+    await waitFor(() => {
+      expect(mockApi.flagRecordMishear).toHaveBeenCalledWith({
+        excerpt: "docker",
+        expectedNote: "Podman",
+      });
+    });
   });
 
   it("latches interim caption placement per utterance so growing words never jump between inline and standalone cards", async () => {

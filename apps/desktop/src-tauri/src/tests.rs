@@ -174,15 +174,23 @@ fn default_hotkeys_all_parse_as_valid_shortcuts() {
 fn call_final_guard_clears_abort_flag_even_when_mixed_single_and_dual_guards_overlap() {
     let counter = Arc::new(AtomicUsize::new(0));
     let abort_flag = Arc::new(AtomicBool::new(false));
-    let guard_single = CallFinalGuard::enter(&counter, &abort_flag, true);
+    let dictation_priority = Arc::new(AtomicUsize::new(0));
+    let guard_single = CallFinalGuard::enter(&counter, &abort_flag, &dictation_priority, true);
     assert!(abort_flag.load(Ordering::SeqCst));
-    let guard_dual = CallFinalGuard::enter(&counter, &abort_flag, false);
+    let guard_dual = CallFinalGuard::enter(&counter, &abort_flag, &dictation_priority, false);
     drop(guard_single);
     // Still 1 guard active
     assert!(abort_flag.load(Ordering::SeqCst));
     drop(guard_dual);
-    // Last guard exited -> MUST clear abort_flag unconditionally
+    // Last guard exited -> MUST clear abort_flag unconditionally when dictation isn't active
     assert!(!abort_flag.load(Ordering::SeqCst));
+
+    // When foreground dictation holds priority, CallFinalGuard drop must NOT clear abort_flag.
+    dictation_priority.store(1, Ordering::SeqCst);
+    let guard_during_dictation =
+        CallFinalGuard::enter(&counter, &abort_flag, &dictation_priority, true);
+    drop(guard_during_dictation);
+    assert!(abort_flag.load(Ordering::SeqCst));
 }
 
 #[test]

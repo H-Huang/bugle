@@ -545,6 +545,42 @@ mod tests {
         assert!(term_agent.voice.always_on_eligible);
         assert!(term_agent.submit.auto_submit_allowed);
 
+        // Ghostty with folder window title but `claude` child process -> Terminal Coding Agent!
+        let term_agent_proc = reg.resolve(&ActiveWindowInfo {
+            app_name: "Ghostty".to_string(),
+            bundle_id: Some("com.mitchellh.ghostty".to_string()),
+            window_title: "~/mycode/computer-hud".to_string(),
+            active_child_process: Some("claude".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(term_agent_proc.adapter_id, "terminal-agent");
+        assert!(term_agent_proc.submit.auto_submit_allowed);
+
+        // Ghostty with folder window title and `zsh` child process -> stays raw Terminal!
+        let term_shell_proc = reg.resolve(&ActiveWindowInfo {
+            app_name: "Ghostty".to_string(),
+            bundle_id: Some("com.mitchellh.ghostty".to_string()),
+            window_title: "~/mycode/computer-hud".to_string(),
+            active_child_process: Some("zsh".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(term_shell_proc.adapter_id, "terminal");
+        assert!(!term_shell_proc.submit.auto_submit_allowed);
+
+        // Chrome watching YouTube -> Video & Learning (Media, prefers Transcript drawer)
+        let youtube = reg.resolve(&ActiveWindowInfo {
+            app_name: "Google Chrome".to_string(),
+            bundle_id: Some("com.google.Chrome".to_string()),
+            window_title: "Rust Async Deep Dive - YouTube".to_string(),
+            url: Some("https://www.youtube.com/watch?v=abc123".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(youtube.adapter_id, "video-learning");
+        assert_eq!(youtube.category, hud_sdk::AdapterCategory::Media);
+        assert!(youtube.hud.prefer_transcript_drawer);
+        assert_eq!(youtube.voice.default_route, hud_sdk::AdapterVoiceRoute::Ask);
+        assert!(!youtube.submit.auto_submit_allowed);
+
         // Cursor -> AI Chat & Coding Agent (AutoSubmit)
         let cursor = reg.resolve(&ActiveWindowInfo {
             app_name: "Cursor".to_string(),
@@ -553,9 +589,29 @@ mod tests {
         assert_eq!(cursor.adapter_id, "ai-chat-agent");
         assert!(cursor.submit.auto_submit_allowed);
 
-        // VS Code -> Code Editor (no auto-submit in code buffers!)
+        // VS Code focused inside Copilot Chat -> IDE AI Chat & Assistant (AutoSubmit!)
+        let vscode_chat = reg.resolve(&ActiveWindowInfo {
+            app_name: "Visual Studio Code".to_string(),
+            bundle_id: Some("com.microsoft.VSCode".to_string()),
+            window_title: "main.rs — computer-hud".to_string(),
+            focused_element_role: Some("AXTextArea".to_string()),
+            focused_element_label: Some("Ask Copilot · chat-input".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(vscode_chat.adapter_id, "code-editor-chat");
+        assert!(vscode_chat.submit.auto_submit_allowed);
+        assert_eq!(
+            vscode_chat.voice.default_route,
+            hud_sdk::AdapterVoiceRoute::Type
+        );
+
+        // VS Code focused in a code buffer (even one named chat.rs) -> Code Editor (Disabled!)
         let vscode = reg.resolve(&ActiveWindowInfo {
             app_name: "Visual Studio Code".to_string(),
+            bundle_id: Some("com.microsoft.VSCode".to_string()),
+            window_title: "chat.rs — computer-hud".to_string(),
+            focused_element_role: Some("AXTextArea".to_string()),
+            focused_element_label: Some("chat.rs · monaco-editor".to_string()),
             ..Default::default()
         });
         assert_eq!(vscode.adapter_id, "code-editor");

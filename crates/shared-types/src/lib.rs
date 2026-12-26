@@ -39,6 +39,17 @@ pub struct ActiveWindowInfo {
     /// `None` when unknown or on platforms without Accessibility focus inspection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_element_editable: Option<bool>,
+    /// Accessibility role of the currently focused UI element (e.g. `"AXTextArea"`, `"AXTextField"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_element_role: Option<String>,
+    /// Concise Accessibility label/placeholder/identifier/landmark of the currently focused UI element
+    /// (e.g. `"Ask Copilot"`, `"Chat input"`, `"Composer"`), enabling declarative per-surface routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_element_label: Option<String>,
+    /// Active foreground descendant process name inside container apps like terminals
+    /// (e.g. `"claude"`, `"codex"`, `"aider"`, `"zsh"`, `"nvim"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_child_process: Option<String>,
 }
 
 /// Summary of a normal visible on-screen window across any display (used for multi-monitor
@@ -190,6 +201,9 @@ impl ContextSnapshot {
         window.url = None;
         window.context_label = None;
         window.context_key = None;
+        window.focused_element_role = None;
+        window.focused_element_label = None;
+        window.active_child_process = None;
         Self {
             id: Uuid::new_v4(),
             timestamp: Utc::now(),
@@ -1135,7 +1149,7 @@ pub enum HudEvent {
     },
     ShortcutHintsToggled,
     FocusedWindowChanged {
-        window: ActiveWindowInfo,
+        window: Box<ActiveWindowInfo>,
         redacted: bool,
         redaction_reason: Option<String>,
     },

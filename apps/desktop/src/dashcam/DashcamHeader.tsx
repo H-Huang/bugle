@@ -193,6 +193,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   };
   const [savingClip, setSavingClip] = useState(false);
   const [callAudioHot, setCallAudioHot] = useState(false);
+  const callAudioHotRef = useRef(false);
   const saveMenuRef = useRef<HTMLDivElement | null>(null);
   const callAudioHoldTimerRef = useRef<number | null>(null);
 
@@ -210,15 +211,20 @@ export const DashcamToolRail = memo(function DashcamToolRail({
           window.clearTimeout(callAudioHoldTimerRef.current);
           callAudioHoldTimerRef.current = null;
         }
-        setCallAudioHot(true);
-      } else if (callAudioHoldTimerRef.current === null) {
+        if (!callAudioHotRef.current) {
+          callAudioHotRef.current = true;
+          setCallAudioHot(true);
+        }
+      } else if (callAudioHotRef.current && callAudioHoldTimerRef.current === null) {
         callAudioHoldTimerRef.current = window.setTimeout(() => {
           callAudioHoldTimerRef.current = null;
+          callAudioHotRef.current = false;
           setCallAudioHot(false);
         }, CONVERSATION_HOLD_MS);
       }
     };
     if (getAudioLevel("call") >= CONVERSATION_AUDIO_THRESHOLD) {
+      callAudioHotRef.current = true;
       setCallAudioHot(true);
     }
     const unsub = subscribeAudioLevel("call", onLevel);
@@ -285,7 +291,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   };
 
   const tileBase =
-    "relative flex w-full flex-col items-center justify-center gap-0.5 rounded-xl border px-1 py-2 text-[9px] font-medium leading-tight shadow-lg backdrop-blur-md transition";
+    "relative flex w-full flex-col items-center justify-center gap-0.5 rounded-xl border px-1 py-2 text-[9px] font-medium leading-tight shadow-lg transition";
 
   return (
     <div
@@ -624,7 +630,9 @@ export const DashcamHeader = memo(function DashcamHeader({
       data-tauri-drag-region="deep"
       className={`relative z-30 flex items-center ${
         compact
-          ? `cursor-grab active:cursor-grabbing gap-1 px-1.5 py-1 ${compactHasBody ? "border-b border-white/10" : ""}`
+          ? `cursor-grab active:cursor-grabbing gap-1 px-1.5 ${
+              compactHasBody ? "h-8 shrink-0" : "flex-1"
+            }`
           : "gap-1.5 border-b border-white/10 px-2.5 py-1.5"
       }`}
     >
@@ -655,23 +663,25 @@ export const DashcamHeader = memo(function DashcamHeader({
               ? `Pinned session recording (${sessionElapsed}) — click or press ${hotkeyLabels.pauseDashcam} to pause Dashcam`
               : `Pause Dashcam rolling screen & audio memory (${dashcamStatus?.retentionHours ?? 4}h ring · ${hotkeyLabels.pauseDashcam})`
         }
-        className={`relative inline-flex shrink-0 items-center gap-1 rounded-lg border transition disabled:opacity-60 ${
+        className={`relative inline-flex shrink-0 items-center justify-center gap-1 border transition disabled:opacity-60 ${
           dashcamPaused || !dashcamEnabled
             ? compact
-              ? "border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-100 hover:bg-amber-500/25"
-              : "border-amber-400/35 bg-amber-500/15 px-2 py-1 text-[10.5px] font-semibold text-amber-100 hover:bg-amber-500/25"
+              ? "h-[22px] w-[22px] rounded-md border-amber-400/35 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
+              : "rounded-lg border-amber-400/35 bg-amber-500/15 px-2 py-1 text-[10.5px] font-semibold text-amber-100 hover:bg-amber-500/25"
             : pinnedSessionActive
               ? compact
-                ? "border-rose-400/45 bg-rose-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-rose-100 hover:bg-rose-500/30"
-                : "border-rose-400/45 bg-rose-500/20 px-2 py-1 text-[10.5px] font-semibold text-rose-100 hover:bg-rose-500/30"
+                ? "h-[22px] rounded-md border-rose-400/45 bg-rose-500/20 px-1.5 text-[9.5px] font-semibold text-rose-100 hover:bg-rose-500/30"
+                : "rounded-lg border-rose-400/45 bg-rose-500/20 px-2 py-1 text-[10.5px] font-semibold text-rose-100 hover:bg-rose-500/30"
               : compact
-                ? "border-transparent p-1 text-slate-400 hover:bg-white/8 hover:text-slate-200"
-                : "border-transparent p-1.5 text-slate-400 hover:bg-white/8 hover:text-slate-200"
+                ? "h-[22px] w-[22px] rounded-md border-transparent text-slate-400 hover:bg-white/8 hover:text-slate-200"
+                : "rounded-lg border-transparent p-1.5 text-slate-400 hover:bg-white/8 hover:text-slate-200"
         }`}
       >
         {dashcamPaused || !dashcamEnabled ? (
           <>
-            <Play className="h-2.5 w-2.5 fill-current opacity-85" />
+            <Play
+              className={`${compact ? "h-3 w-3" : "h-2.5 w-2.5"} fill-current opacity-85`}
+            />
             {!compact && <span>Paused</span>}
           </>
         ) : pinnedSessionActive ? (
@@ -739,8 +749,8 @@ export const DashcamHeader = memo(function DashcamHeader({
       {/* Wide Center Drag Spacer (shows compact focused-app indicator when collapsed) */}
       <div
         data-tauri-drag-region="deep"
-        className={`flex min-w-[16px] flex-1 items-center gap-1.5 self-stretch cursor-grab active:cursor-grabbing ${
-          compact ? "overflow-hidden px-0.5" : ""
+        className={`flex flex-1 items-center gap-1.5 self-stretch cursor-grab active:cursor-grabbing ${
+          compact ? "min-w-0 overflow-hidden px-0.5" : "min-w-[16px]"
         }`}
         title={
           compact && focusedAppName
@@ -795,7 +805,7 @@ export const DashcamHeader = memo(function DashcamHeader({
                       ? `Stop manual dictation (${hotkeyLabels.ptt})`
                       : `${alwaysOnVoice.reason} · Click or press ${hotkeyLabels.toggleVoiceMute} to ${alwaysOnVoice.muted ? "unmute Always-On Voice" : "mute Always-On Voice (closes mic)"} · ${hotkeyLabels.ptt} manual dictation`
                   }
-                  className={`relative rounded-md border p-1 transition ${
+                  className={`relative inline-flex h-[22px] w-[22px] items-center justify-center rounded-md border transition ${
                     compactListening
                       ? "border-rose-400/50 bg-rose-500/25 text-rose-100"
                       : alwaysOnVoice.muted
@@ -812,7 +822,7 @@ export const DashcamHeader = memo(function DashcamHeader({
                   )}
                   {!alwaysOnVoice.muted && (
                     <span
-                      className={`absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full ${
+                      className={`pointer-events-none absolute right-[2px] top-[2px] h-1.5 w-1.5 rounded-full ${
                         compactListening
                           ? "bg-rose-400 animate-pulse"
                           : alwaysOnVoice.armed
@@ -835,7 +845,7 @@ export const DashcamHeader = memo(function DashcamHeader({
                   ? `Stop recording (${hotkeyLabels.ptt})`
                   : `Speak (${hotkeyLabels.ptt})`
               }
-              className={`relative rounded-md border p-1 transition ${
+              className={`relative inline-flex h-[22px] w-[22px] items-center justify-center rounded-md border transition ${
                 voiceState === "listening"
                   ? "border-rose-400/50 bg-rose-500/25 text-rose-100"
                   : "border-white/10 bg-white/5 text-slate-200 hover:bg-white/10"
@@ -854,7 +864,7 @@ export const DashcamHeader = memo(function DashcamHeader({
             onClick={onCompactPrimaryAction}
             aria-label="Ask Screen"
             title={`Ask Screen (${hotkeyLabels.captureAsk})`}
-            className="relative rounded-md border border-sky-400/30 bg-sky-500/15 p-1 text-sky-200 transition hover:bg-sky-500/25"
+            className="relative inline-flex h-[22px] w-[22px] items-center justify-center rounded-md border border-sky-400/30 bg-sky-500/15 text-sky-200 transition hover:bg-sky-500/25"
           >
             <Camera className="h-3 w-3" />
           </button>
@@ -869,8 +879,8 @@ export const DashcamHeader = memo(function DashcamHeader({
           onClick={onToggleStealth}
           aria-pressed={stealthOn}
           aria-label="Toggle Stealth mode"
-          className={`relative inline-flex items-center gap-1 border text-[10px] font-medium transition ${
-            compact ? "rounded-md p-1" : "rounded-lg px-1.5 py-1"
+          className={`relative inline-flex items-center justify-center gap-1 border text-[10px] font-medium transition ${
+            compact ? "h-[22px] w-[22px] rounded-md" : "rounded-lg px-1.5 py-1"
           } ${
             stealthOn
               ? "border-purple-400/45 bg-purple-500/20 text-purple-100"
@@ -945,8 +955,10 @@ export const DashcamHeader = memo(function DashcamHeader({
           onMouseDown={(e) => e.preventDefault()}
           onClick={onToggleCompact}
           aria-label={compact ? "Expand HUD" : "Collapse HUD"}
-          className={`relative text-slate-400 transition hover:bg-white/8 hover:text-slate-200 ${
-            compact ? "rounded-md p-1" : "rounded-lg p-1.5"
+          className={`relative inline-flex items-center justify-center text-slate-400 transition hover:bg-white/8 hover:text-slate-200 ${
+            compact
+              ? "h-[22px] w-[22px] rounded-md border border-transparent"
+              : "rounded-lg p-1.5"
           }`}
           title={
             compact

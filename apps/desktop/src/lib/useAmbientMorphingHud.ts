@@ -140,17 +140,39 @@ export function useAmbientMorphingHud({
       })
       .catch(() => {});
 
+    let pendingDeltaId: string | null = null;
+    let pendingDeltaBuf = "";
+    let deltaRafId: number | null = null;
+
+    const flushPendingDelta = () => {
+      deltaRafId = null;
+      if (!active || !pendingDeltaId || !pendingDeltaBuf) return;
+      const targetId = pendingDeltaId;
+      const chunk = pendingDeltaBuf;
+      pendingDeltaBuf = "";
+      setAmbientSuggestion((prev) => {
+        if (!prev || prev.mode !== "ambient" || prev.id !== targetId) {
+          return prev;
+        }
+        return {
+          ...prev,
+          streaming: true,
+          answerMarkdown: prev.answerMarkdown + chunk,
+        };
+      });
+    };
+
     api
       .onAnchorPillDelta?.(({ id, delta }) => {
-        if (!active) return;
-        setAmbientSuggestion((prev) => {
-          if (!prev || prev.mode !== "ambient" || prev.id !== id) return prev;
-          return {
-            ...prev,
-            streaming: true,
-            answerMarkdown: prev.answerMarkdown + delta,
-          };
-        });
+        if (!active || !delta) return;
+        if (pendingDeltaId !== null && pendingDeltaId !== id && pendingDeltaBuf) {
+          flushPendingDelta();
+        }
+        pendingDeltaId = id;
+        pendingDeltaBuf += delta;
+        if (deltaRafId === null) {
+          deltaRafId = window.requestAnimationFrame(flushPendingDelta);
+        }
       })
       ?.then((fn) => {
         if (!active) {
@@ -163,6 +185,12 @@ export function useAmbientMorphingHud({
 
     return () => {
       active = false;
+      if (deltaRafId !== null) {
+        window.cancelAnimationFrame(deltaRafId);
+        deltaRafId = null;
+      }
+      pendingDeltaId = null;
+      pendingDeltaBuf = "";
       unlistenState?.();
       unlistenDelta?.();
     };

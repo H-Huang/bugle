@@ -75,6 +75,9 @@ export interface ActiveWindowInfo {
   contextLabel?: string | null;
   contextKey?: string | null;
   focusedElementEditable?: boolean | null;
+  focusedElementRole?: string | null;
+  focusedElementLabel?: string | null;
+  activeChildProcess?: string | null;
 }
 
 export interface TranscriptSegment {
@@ -1005,6 +1008,7 @@ export type AdapterCategory =
   | "messaging"
   | "browser"
   | "meeting"
+  | "media"
   | "general";
 
 export type AdapterRuntime =
@@ -1024,7 +1028,10 @@ export interface AdapterMatchRule {
   appNames: string[];
   urlPatterns: string[];
   titleRegex?: string | null;
+  childProcessRegex?: string | null;
+  focusedElementRegex?: string | null;
   requireTitleMatch?: boolean;
+  requireFocusedElementMatch?: boolean;
   priority: number;
 }
 
@@ -1062,6 +1069,7 @@ export type AdapterBriefFormat = "richText" | "pointerSlim";
 export interface AdapterHudPolicy {
   ambientSuggestions: boolean;
   preferCollapsed: boolean;
+  preferTranscriptDrawer?: boolean;
   briefFormat: AdapterBriefFormat;
 }
 

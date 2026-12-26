@@ -190,3 +190,64 @@ export function getFollowupQuestions(
   }
   return out;
 }
+
+export interface CompactHudLayoutInput {
+  showDictationStrip: boolean;
+  dictationHasQuickActions: boolean;
+  showAmbientStrip: boolean;
+  showVoiceFlagStrip: boolean;
+  voiceFlagTranscribing: boolean;
+  showBannerStrip: boolean;
+  pinnedSessionActive: boolean;
+}
+
+export interface CompactHudMetrics {
+  hasBody: boolean;
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes exact window dimensions for the collapsed HUD pill so the window
+ * hugs its rendered header and active compact strip(s) without empty bottom
+ * gaps or clipped controls.
+ *
+ * Chrome budget: outer `p-1` (8px) + card `border` (2px) = 10px vertical.
+ * Header: 34px when standalone (`flex-1`), 32px (`h-8`) when stacked with body strips.
+ */
+export function computeCompactHudMetrics(
+  input: CompactHudLayoutInput
+): CompactHudMetrics {
+  const hasBody = Boolean(
+    input.showDictationStrip ||
+      input.showAmbientStrip ||
+      input.showVoiceFlagStrip ||
+      input.showBannerStrip
+  );
+  const headerHeight = hasBody ? 32 : 34;
+  const bodyHeight =
+    (input.showDictationStrip ? 48 : 0) +
+    (input.showAmbientStrip ? 34 : 0) +
+    (input.showVoiceFlagStrip ? (input.voiceFlagTranscribing ? 34 : 36) : 0) +
+    (input.showBannerStrip ? 28 : 0);
+
+  let width = input.pinnedSessionActive ? 288 : 248;
+  if (input.showBannerStrip) {
+    width = Math.max(width, 300);
+  }
+  if (input.showAmbientStrip) {
+    width = Math.max(width, 340);
+  }
+  if (input.showVoiceFlagStrip) {
+    width = Math.max(width, input.voiceFlagTranscribing ? 340 : 380);
+  }
+  if (input.showDictationStrip) {
+    width = Math.max(width, input.dictationHasQuickActions ? 400 : 360);
+  }
+
+  return {
+    hasBody,
+    width,
+    height: 10 + headerHeight + bodyHeight,
+  };
+}

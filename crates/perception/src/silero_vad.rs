@@ -223,15 +223,36 @@ pub fn find_cached_silero_vad_model() -> Option<PathBuf> {
 }
 
 /// Returns true if a Silero VAD GGML model is already loaded in memory or cached on disk.
-/// Uses an in-memory atomic fast path once loaded so 40ms live polling performs zero disk I/O.
+/// Uses an in-memory atomic fast path once loaded (and a 5s TTL negative-probe cache when
+/// missing) so 40ms live polling performs zero disk I/O in both states.
 pub fn is_silero_vad_available() -> bool {
+    use std::sync::atomic::AtomicU64;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const NEGATIVE_PROBE_TTL_MS: u64 = 5_000;
+    static LAST_NEGATIVE_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+
     if VAD_SHUTTING_DOWN.load(Ordering::Relaxed) {
         return false;
     }
     if VAD_LOADED.load(Ordering::Acquire) {
         return true;
     }
-    find_cached_silero_vad_model().is_some()
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last_neg = LAST_NEGATIVE_PROBE_MS.load(Ordering::Relaxed);
+    if last_neg != 0 && now_ms.saturating_sub(last_neg) < NEGATIVE_PROBE_TTL_MS {
+        return false;
+    }
+    if find_cached_silero_vad_model().is_some() {
+        LAST_NEGATIVE_PROBE_MS.store(0, Ordering::Relaxed);
+        true
+    } else {
+        LAST_NEGATIVE_PROBE_MS.store(now_ms.max(1), Ordering::Relaxed);
+        false
+    }
 }
 
 /// Downloads the official ~885 KB Silero VAD GGML model into the local Whisper models cache if

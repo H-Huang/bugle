@@ -704,9 +704,38 @@ fn format_document_label(raw_doc: &str) -> Option<String> {
     }
 }
 
+fn format_focused_element_label(ax: &AxFocusedContext) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for raw in [
+        ax.focused_label.as_deref(),
+        ax.focused_id.as_deref(),
+        ax.landmark.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !parts
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            parts.push(trimmed.to_string());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(truncate_context_label(&parts.join(" · "), 96))
+    }
+}
+
 fn derive_granular_context(
     info: &ActiveWindowInfo,
     ax: Option<&AxFocusedContext>,
+    term_proc: Option<&crate::process_tree::TerminalProcessInfo>,
 ) -> (Option<String>, Option<String>) {
     let app = info.app_name.trim();
     let app_norm = normalize_context_key_part(app);
@@ -757,6 +786,17 @@ fn derive_granular_context(
             normalize_context_key_part(&doc_label)
         );
         return (Some(doc_label), Some(key));
+    }
+
+    // 4b. Terminal descendant process + CWD context (e.g. `computer-hud · claude` or `computer-hud · zsh`)
+    // when AX didn't already provide a specific tab or document path.
+    if let Some(tp) = term_proc {
+        if let Some((label, key)) = crate::process_tree::format_terminal_cwd_context(
+            tp.cwd.as_deref(),
+            Some(tp.process_name.as_str()),
+        ) {
+            return (Some(label), Some(key));
+        }
     }
 
     // 5. Specific conversation/channel input label (e.g. Slack "Message #engineering", Discord "Message #general").
@@ -852,6 +892,17 @@ pub fn enrich_granular_context(info: &mut ActiveWindowInfo) {
         if ax.focused_editable.is_some() {
             info.focused_element_editable = ax.focused_editable;
         }
+        if let Some(role) = ax
+            .focused_role
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            info.focused_element_role = Some(role.to_string());
+        }
+        if let Some(label) = format_focused_element_label(ax) {
+            info.focused_element_label = Some(label);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -859,9 +910,21 @@ pub fn enrich_granular_context(info: &mut ActiveWindowInfo) {
         info.url = fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
     }
 
+    let term_proc = info
+        .pid
+        .filter(|_| {
+            crate::process_tree::is_known_terminal_app(&info.app_name, info.bundle_id.as_deref())
+        })
+        .and_then(|pid| {
+            crate::process_tree::inspect_terminal_process_cached(pid, &info.window_title)
+        });
+    if let Some(ref tp) = term_proc {
+        info.active_child_process = Some(tp.process_name.clone());
+    }
+
     let (label, key) = run_registered_context_enricher(info, ax_ctx.as_ref())
         .map(|(l, k)| (Some(l), Some(k)))
-        .unwrap_or_else(|| derive_granular_context(info, ax_ctx.as_ref()));
+        .unwrap_or_else(|| derive_granular_context(info, ax_ctx.as_ref(), term_proc.as_ref()));
     info.context_label = label;
     info.context_key = key;
 }
@@ -943,34 +1006,41 @@ impl WindowInspector for DefaultWindowInspector {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_browser_url_script(app_name: &str) -> Option<&'static str> {
+fn macos_browser_url_script(app_name: &str) -> Option<String> {
+    // Two generic browser family AppleScript templates instead of bespoke per-app logic:
+    // - Chromium-family browsers expose `URL of active tab of front window`
+    // - WebKit-family browsers expose `URL of front document` (Safari) or `current tab` (Orion)
+    let chromium_app = match app_name.trim().to_lowercase().as_str() {
+        "google chrome" => Some("Google Chrome"),
+        "google chrome canary" => Some("Google Chrome Canary"),
+        "brave browser" => Some("Brave Browser"),
+        "microsoft edge" => Some("Microsoft Edge"),
+        "chromium" => Some("Chromium"),
+        "vivaldi" => Some("Vivaldi"),
+        "arc" => Some("Arc"),
+        "dia" => Some("Dia"),
+        "comet" => Some("Comet"),
+        "opera" => Some("Opera"),
+        _ => None,
+    };
+    if let Some(app) = chromium_app {
+        return Some(format!(
+            "tell application \"{app}\" to if (count of windows) > 0 then get URL of active tab of front window"
+        ));
+    }
+
     match app_name.trim().to_lowercase().as_str() {
-        "google chrome" => Some(
-            "tell application \"Google Chrome\" to if (count of windows) > 0 then get URL of active tab of front window",
-        ),
-        "google chrome canary" => Some(
-            "tell application \"Google Chrome Canary\" to if (count of windows) > 0 then get URL of active tab of front window",
-        ),
-        "brave browser" => Some(
-            "tell application \"Brave Browser\" to if (count of windows) > 0 then get URL of active tab of front window",
-        ),
-        "microsoft edge" => Some(
-            "tell application \"Microsoft Edge\" to if (count of windows) > 0 then get URL of active tab of front window",
-        ),
-        "chromium" => Some(
-            "tell application \"Chromium\" to if (count of windows) > 0 then get URL of active tab of front window",
-        ),
-        "vivaldi" => Some(
-            "tell application \"Vivaldi\" to if (count of windows) > 0 then get URL of active tab of front window",
-        ),
-        "arc" => Some(
-            "tell application \"Arc\" to if (count of windows) > 0 then get URL of active tab of front window",
-        ),
         "safari" => Some(
-            "tell application \"Safari\" to if (count of windows) > 0 then get URL of front document",
+            "tell application \"Safari\" to if (count of windows) > 0 then get URL of front document"
+                .to_string(),
         ),
         "safari technology preview" => Some(
-            "tell application \"Safari Technology Preview\" to if (count of windows) > 0 then get URL of front document",
+            "tell application \"Safari Technology Preview\" to if (count of windows) > 0 then get URL of front document"
+                .to_string(),
+        ),
+        "orion" => Some(
+            "tell application \"Orion\" to if (count of windows) > 0 then get URL of current tab of front window"
+                .to_string(),
         ),
         _ => None,
     }
@@ -995,34 +1065,45 @@ fn fetch_macos_browser_url_cached(
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
+    const MAX_CACHE_ENTRIES: usize = 16;
+    const POSITIVE_TTL: Duration = Duration::from_secs(12);
+    const NEGATIVE_TTL: Duration = Duration::from_secs(60);
+
     macos_browser_url_script(app_name)?;
 
-    static CACHE: OnceLock<Mutex<Option<CachedBrowserUrl>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    static CACHE: OnceLock<Mutex<Vec<CachedBrowserUrl>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_CACHE_ENTRIES)));
     {
-        let guard = cache.lock();
-        if let Some(entry) = guard.as_ref() {
+        let mut guard = cache.lock();
+        if let Some(pos) = guard.iter().position(|entry| {
             let ttl = if entry.url.is_some() {
-                Duration::from_secs(5)
+                POSITIVE_TTL
             } else {
-                // Negative-cache failed osascript calls (e.g. Automation permission denied)
-                // for 60s so we don't respawn osascript every 5s.
-                Duration::from_secs(60)
+                NEGATIVE_TTL
             };
-            // For negative cache entries (e.g. Automation permission denied), match by (pid, app_name)
-            // alone so switching browser tabs does not defeat the 60s negative cache.
-            if entry.pid == pid
+            entry.pid == pid
                 && entry.app_name == app_name
                 && (entry.url.is_none() || entry.window_title == window_title)
                 && entry.fetched_at.elapsed() < ttl
-            {
-                return entry.url.clone();
-            }
+        }) {
+            let hit = guard.remove(pos);
+            let url = hit.url.clone();
+            guard.push(hit);
+            return url;
         }
     }
 
     let url = fetch_macos_browser_url(app_name);
-    *cache.lock() = Some(CachedBrowserUrl {
+    let mut guard = cache.lock();
+    guard.retain(|entry| {
+        !(entry.pid == pid
+            && entry.app_name == app_name
+            && (url.is_none() || entry.url.is_none() || entry.window_title == window_title))
+    });
+    if guard.len() >= MAX_CACHE_ENTRIES {
+        guard.remove(0);
+    }
+    guard.push(CachedBrowserUrl {
         pid,
         app_name: app_name.to_string(),
         window_title: window_title.to_string(),
@@ -1040,7 +1121,7 @@ fn fetch_macos_browser_url(app_name: &str) -> Option<String> {
 
     let script = macos_browser_url_script(app_name)?;
     let mut child = std::process::Command::new("osascript")
-        .args(["-e", script])
+        .args(["-e", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1091,9 +1172,15 @@ mod tests {
     fn browser_url_script_does_not_match_non_browsers_containing_arc_or_edge() {
         assert!(macos_browser_url_script("Archive Utility").is_none());
         assert!(macos_browser_url_script("Knowledge Base").is_none());
+        assert!(macos_browser_url_script("Diablo").is_none());
+        assert!(macos_browser_url_script("Operation").is_none());
         assert!(macos_browser_url_script("Arc").is_some());
         assert!(macos_browser_url_script("Google Chrome").is_some());
         assert!(macos_browser_url_script("Safari").is_some());
+        assert!(macos_browser_url_script("Dia").is_some());
+        assert!(macos_browser_url_script("Comet").is_some());
+        assert!(macos_browser_url_script("Opera").is_some());
+        assert!(macos_browser_url_script("Orion").is_some());
     }
 
     #[test]
@@ -1143,7 +1230,7 @@ mod tests {
             focused_label: Some("Message #engineering".into()),
             ..Default::default()
         };
-        let (lbl, key) = derive_granular_context(&slack_win, Some(&slack_ax));
+        let (lbl, key) = derive_granular_context(&slack_win, Some(&slack_ax), None);
         assert_eq!(lbl.as_deref(), Some("Message #engineering"));
         assert_eq!(key.as_deref(), Some("app:slack|chat:message #engineering"));
 
@@ -1154,7 +1241,7 @@ mod tests {
             url: Some("https://www.github.com/org/repo/pull/42".into()),
             ..Default::default()
         };
-        let (lbl, key) = derive_granular_context(&chrome_win, None);
+        let (lbl, key) = derive_granular_context(&chrome_win, None, None);
         assert_eq!(lbl.as_deref(), Some("github.com · PR #42 Fix mic"));
         assert_eq!(key.as_deref(), Some("web:github.com|pr #42 fix mic"));
 
@@ -1168,7 +1255,7 @@ mod tests {
             window_document: Some("file:///Users/dev/mycode/computer-hud/".into()),
             ..Default::default()
         };
-        let (lbl, key) = derive_granular_context(&term_win, Some(&term_ax));
+        let (lbl, key) = derive_granular_context(&term_win, Some(&term_ax), None);
         assert_eq!(lbl.as_deref(), Some("mycode / computer-hud"));
         assert_eq!(key.as_deref(), Some("app:terminal|doc:mycode / computer-hud"));
 
@@ -1183,9 +1270,41 @@ mod tests {
             landmark: Some("ENG-335 Voice Latency".into()),
             ..Default::default()
         };
-        let (lbl, key) = derive_granular_context(&generic_win, Some(&generic_ax));
+        let (lbl, key) = derive_granular_context(&generic_win, Some(&generic_ax), None);
         assert_eq!(lbl.as_deref(), Some("ENG-335 Voice Latency"));
         assert_eq!(key.as_deref(), Some("app:linear|ax:eng-335 voice latency"));
+
+        // 5. Raw terminal without AXDocument enriched via descendant process + CWD
+        let ghostty_win = ActiveWindowInfo {
+            app_name: "Ghostty".into(),
+            window_title: "~/mycode/computer-hud".into(),
+            ..Default::default()
+        };
+        let tp = crate::process_tree::TerminalProcessInfo {
+            child_pid: 4242,
+            process_name: "claude".into(),
+            cwd: Some("/Users/dev/mycode/computer-hud".into()),
+        };
+        let (lbl, key) = derive_granular_context(&ghostty_win, None, Some(&tp));
+        assert_eq!(lbl.as_deref(), Some("computer-hud · claude"));
+        assert_eq!(key.as_deref(), Some("term:computer-hud:claude"));
+    }
+
+    #[test]
+    fn format_focused_element_label_deduplicates_and_combines_ax_signals() {
+        let ax = AxFocusedContext {
+            focused_label: Some("Ask Copilot".into()),
+            focused_id: Some("chat-input".into()),
+            landmark: Some("Ask Copilot".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_focused_element_label(&ax).as_deref(),
+            Some("Ask Copilot · chat-input")
+        );
+
+        let empty = AxFocusedContext::default();
+        assert_eq!(format_focused_element_label(&empty), None);
     }
 
     #[test]

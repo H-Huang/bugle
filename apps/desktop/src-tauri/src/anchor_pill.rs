@@ -1160,16 +1160,19 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
     }
 
     // Cancel previous dwell/ask and hide while dwelling on the new context.
-    let gen = {
+    let (gen, was_visible) = {
         let mut rt = state.anchor_pill.lock();
+        let was_visible = rt.current.is_some();
         let gen = rt.cancel_inflight_tasks();
         rt.current = None;
         rt.anchor_selection = None;
         rt.anchor_window = Some(window.clone());
-        gen
+        (gen, was_visible)
     };
-    hide_anchor_window(&app);
-    emit_anchor_state(&app, &hidden_payload());
+    if was_visible {
+        hide_anchor_window(&app);
+        emit_anchor_state(&app, &hidden_payload());
+    }
 
     let resolved_adapter = state.adapter_registry.resolve(window);
     let adapter_blocks_ambient =
@@ -1217,30 +1220,27 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
         let local_ready = local_status.reachable && resolved_local_model.is_some();
         let cache_key = format!("{}|{}", ctx_key_bg, win_bg.window_title);
 
-        // 1. Check in-memory ambient cache first (0ms instant hit).
+        // 1. Check in-memory ambient cache first (0ms instant hit — skip AX/OCR completely!).
         let cached_entry = {
             let mut rt = state_bg.anchor_pill.lock();
             rt.ambient_cache.retain(|_, v| v.created_at.elapsed() < CACHE_TTL);
             rt.ambient_cache.get(&cache_key).cloned()
         };
 
-        let context_text = {
-            let st_ctx = state_bg.clone();
-            let win_ctx = win_bg.clone();
-            tokio::task::spawn_blocking(move || {
-                gather_lightweight_page_context(&st_ctx, &win_ctx, false)
-            })
-            .await
-            .unwrap_or_default()
-        };
-        if state_bg.anchor_pill.lock().generation != gen {
-            return;
-        }
-
-        let (suggestion, from_cache) = if let Some(hit) = cached_entry {
-            (hit, true)
+        let (context_text, suggestion, from_cache) = if let Some(hit) = cached_entry {
+            (String::new(), hit, true)
         } else if anchor_cfg.pre_answer && !crate::is_whisper_metal_busy(&state_bg) {
             if let Some(ref local_cfg) = resolved_local_model {
+                // Only pay for AX + browser Vision OCR when we will actually feed it to the LLM.
+                let context_text = {
+                    let st_ctx = state_bg.clone();
+                    let win_ctx = win_bg.clone();
+                    tokio::task::spawn_blocking(move || {
+                        gather_lightweight_page_context(&st_ctx, &win_ctx, false)
+                    })
+                    .await
+                    .unwrap_or_default()
+                };
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 {
                     let mut rt = state_bg.anchor_pill.lock();
@@ -1284,7 +1284,7 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
                             }
                         }
                         rt.ambient_cache.insert(cache_key, entry.clone());
-                        (entry, true)
+                        (context_text, entry, true)
                     }
                     Ok(None) => {
                         // Model explicitly judged this window not worth interrupting the user.
@@ -1293,6 +1293,7 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
                     Err(err) => {
                         tracing::debug!(%err, "anchor pill local ambient pre-answer skipped");
                         (
+                            context_text,
                             build_adapter_ambient_suggestion(&state_bg.adapter_registry, &win_bg),
                             false,
                         )
@@ -1300,12 +1301,14 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
                 }
             } else {
                 (
+                    String::new(),
                     build_adapter_ambient_suggestion(&state_bg.adapter_registry, &win_bg),
                     false,
                 )
             }
         } else {
             (
+                String::new(),
                 build_adapter_ambient_suggestion(&state_bg.adapter_registry, &win_bg),
                 false,
             )
@@ -1359,15 +1362,9 @@ async fn present_highlight_pill(
     let local_model_cfg = state_bg.settings.read().anchor_pill.local_model.clone();
     let local_valid = validate_local_open_source_model(&local_model_cfg).is_ok();
 
-    let context_text = {
-        let st_ctx = state_bg.clone();
-        let win_ctx = win.clone();
-        tokio::task::spawn_blocking(move || {
-            gather_lightweight_page_context(&st_ctx, &win_ctx, false)
-        })
-        .await
-        .unwrap_or_default()
-    };
+    // Show the highlight pill immediately without blocking on browser screenshot + Vision OCR.
+    // Page context is gathered lazily in `ask_question` only if the user actually clicks an action.
+    let context_text = String::new();
 
     let ctx_key = win
         .context_key
@@ -1826,8 +1823,8 @@ pub fn ask_question(
         cfg.max_tokens = cfg.max_tokens.min(600);
         cfg.temperature = 0.25;
 
-        // Refresh visible webpage OCR on demand for browsers so scrolled viewports or
-        // late-loading pages are summarized accurately rather than from stale dwell context.
+        // Gather page context lazily on demand (highlight pills & ambient cache hits skip OCR
+        // until the user actually asks) and refresh visible webpage OCR for browsers.
         let effective_context = if let Some(ref win) = anchor_win {
             let prefer_ocr = state_bg
                 .adapter_registry
@@ -1835,15 +1832,19 @@ pub fn ask_question(
                 .context
                 .prefer_ocr_over_ax
                 || is_browser_app_name(&win.app_name);
-            if prefer_ocr {
+            if prefer_ocr || context_text.trim().is_empty() {
                 let st_ctx = state_bg.clone();
                 let win_ctx = win.clone();
                 let fresh = tokio::task::spawn_blocking(move || {
-                    gather_lightweight_page_context(&st_ctx, &win_ctx, true)
+                    gather_lightweight_page_context(&st_ctx, &win_ctx, prefer_ocr)
                 })
                 .await
                 .unwrap_or_default();
-                if fresh.contains("[Visible Webpage Text (OCR)]") {
+                if !fresh.trim().is_empty()
+                    && (!prefer_ocr
+                        || fresh.contains("[Visible Webpage Text (OCR)]")
+                        || context_text.trim().is_empty())
+                {
                     let mut rt = state_bg.anchor_pill.lock();
                     if rt.generation == gen {
                         rt.anchor_context_text = fresh.clone();

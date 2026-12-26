@@ -561,6 +561,9 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
         String,
         Option<String>,
         Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
         bool,
     );
 
@@ -619,18 +622,47 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                             scrubbed.pid,
                             scrubbed.app_name.clone(),
                             scrubbed.window_title.clone(),
+                            scrubbed.url.clone(),
                             scrubbed.context_label.clone(),
                             scrubbed.context_key.clone(),
+                            scrubbed.focused_element_label.clone(),
+                            scrubbed.active_child_process.clone(),
                             redacted,
                         );
                         if last_key.as_ref() != Some(&key) {
                             *state.focused_window.write() = Some(scrubbed.clone());
+                            if !redacted {
+                                if let Some(media_scope) = extract_media_source_scope(&scrubbed) {
+                                    let scope_changed = {
+                                        let mut active = state.active_media_scope.write();
+                                        if active.as_ref().map(|s| s.key.as_str())
+                                            != Some(media_scope.key.as_str())
+                                        {
+                                            *active = Some(media_scope.clone());
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if scope_changed {
+                                        state
+                                            .call_diarizer
+                                            .lock()
+                                            .set_source_scope(Some(media_scope.key.clone()));
+                                        tracing::info!(
+                                            media_scope = %media_scope.key,
+                                            media_label = media_scope.label.as_deref().unwrap_or(""),
+                                            "Detected new video/media source; isolated transcript speaker scope"
+                                        );
+                                    }
+                                }
+                            }
                             if !redacted && scrubbed.pid != Some(std::process::id()) {
                                 let now_ms = state.app_boot_instant.elapsed().as_millis() as u64;
                                 state.recent_windows.lock().record(scrubbed.clone(), now_ms);
                             }
                             let _ = state.events_tx.send(HudEvent::FocusedWindowChanged {
-                                window: scrubbed.clone(),
+                                window: Box::new(scrubbed.clone()),
                                 redacted,
                                 redaction_reason,
                             });

@@ -217,19 +217,47 @@ pub fn compute_always_on_voice_status(
     state: &AppState,
     window_override: Option<&ActiveWindowInfo>,
 ) -> AlwaysOnVoiceStatus {
-    let (stt_cfg, privacy_cfg) = {
+    let (enabled, provider_supported, privacy_cfg) = {
         let s = state.settings.read();
-        (s.stt.clone(), s.privacy.clone())
+        let en = s.stt.always_on_voice_type;
+        let prov = s.stt.provider == SttProviderKind::LocalWhisper;
+        let priv_cfg = if en { Some(s.privacy.clone()) } else { None };
+        (en, prov, priv_cfg)
     };
     let muted = state.always_on_voice_muted.load(Ordering::Relaxed);
-    let call_mic_active = state.call_mic_active.load(Ordering::Relaxed);
-    let hud_focused = state.hud_focused.load(Ordering::Relaxed);
-    let anchor_pill_dictating = state.anchor_pill_dictation.lock().is_some();
     let active = state
         .live_dictation
         .lock()
         .as_ref()
         .is_some_and(|s| s.auto_armed);
+
+    // Fast path when Always-On Voice is disabled or muted: skip all window scrubbing,
+    // adapter resolution, computer-activity inspection, and recent-window walks.
+    if !enabled || muted {
+        let reason = if !enabled {
+            "Always-On Voice disabled".to_string()
+        } else {
+            "Always-On Voice muted".to_string()
+        };
+        return AlwaysOnVoiceStatus {
+            enabled,
+            armed: false,
+            muted,
+            active,
+            reason,
+        };
+    }
+
+    let (always_on_voice_scope, dictation_auto_submit_apps) = {
+        let s = state.settings.read();
+        (
+            s.stt.always_on_voice_scope,
+            s.stt.dictation_auto_submit_apps.clone(),
+        )
+    };
+    let call_mic_active = state.call_mic_active.load(Ordering::Relaxed);
+    let hud_focused = state.hud_focused.load(Ordering::Relaxed);
+    let anchor_pill_dictating = state.anchor_pill_dictation.lock().is_some();
 
     let win = window_override
         .cloned()
@@ -246,7 +274,8 @@ pub fn compute_always_on_voice_status(
         focused_is_meeting,
     ) = match win {
         Some(w) => {
-            let (_, redaction_reason) = scrub_window_if_redacted(w.clone(), &privacy_cfg);
+            let privacy_ref = privacy_cfg.as_ref().expect("privacy_cfg populated when enabled");
+            let (_, redaction_reason) = scrub_window_if_redacted(w.clone(), privacy_ref);
             let dictate_ok = should_voice_dictate_to_focused_app_for_window(state, Some(&w));
             let resolved = state.adapter_registry.resolve(&w);
             let is_meeting = context_engine::is_meeting_window(&w)
@@ -306,9 +335,9 @@ pub fn compute_always_on_voice_status(
     let active_meeting_context = focused_is_meeting || background_meeting_live;
 
     let (armed, reason) = evaluate_always_on_voice_eligibility(&AlwaysOnEligibilityInput {
-        enabled: stt_cfg.always_on_voice_type,
+        enabled,
         muted,
-        provider_supported: stt_cfg.provider == SttProviderKind::LocalWhisper,
+        provider_supported,
         call_mic_active,
         active_meeting_context,
         window_redacted,
@@ -316,16 +345,16 @@ pub fn compute_always_on_voice_status(
         anchor_pill_dictating,
         dictate_ready,
         focused_element_editable: focused_editable,
-        scope: stt_cfg.always_on_voice_scope,
+        scope: always_on_voice_scope,
         app_name: &app_name,
         window_title: &window_title,
         url: url.as_deref(),
-        auto_submit_apps: &stt_cfg.dictation_auto_submit_apps,
+        auto_submit_apps: &dictation_auto_submit_apps,
         adapter_always_on_eligible,
     });
 
     AlwaysOnVoiceStatus {
-        enabled: stt_cfg.always_on_voice_type,
+        enabled,
         muted,
         armed,
         active,
@@ -505,7 +534,13 @@ pub fn spawn_computer_activity_watcher(state: AppState) {
                 }
                 *state.computer_activity.write() = snap;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            // Back off to 5s when Always-On Voice is disabled/muted and no dictation or call is active.
+            let voice_active = (state.settings.read().stt.always_on_voice_type
+                && !state.always_on_voice_muted.load(Ordering::Relaxed))
+                || state.audio.is_recording()
+                || state.call_mode_active.load(Ordering::Relaxed);
+            let sleep_ms = if voice_active { 1500 } else { 5000 };
+            tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
         }
     });
 }
@@ -519,9 +554,10 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
         let mut last_emitted: Option<AlwaysOnVoiceStatus> = None;
         let mut last_checked_epoch: u64 = 0;
         let mut last_checked_window_sig: (Option<u32>, Option<bool>) = (None, None);
+        let mut next_sleep_ms: u64 = 65;
 
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(next_sleep_ms)).await;
 
             let status = compute_always_on_voice_status(&state, None);
             if last_emitted.as_ref() != Some(&status) {
@@ -531,9 +567,11 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 last_emitted = Some(status.clone());
             }
 
-            if !status.enabled
-                || status.muted
-                || state.call_mic_active.load(Ordering::Relaxed)
+            if !status.enabled || status.muted {
+                next_sleep_ms = 350;
+                continue;
+            }
+            if state.call_mic_active.load(Ordering::Relaxed)
                 || state.audio.is_recording()
                 || state.voice_stopping.load(Ordering::Relaxed)
                 || state.ptt_start_in_flight.load(Ordering::Relaxed)
@@ -542,8 +580,10 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 || state.voice_flag.lock().is_some()
                 || state.owner_enroll_capture_active.load(Ordering::Relaxed)
             {
+                next_sleep_ms = 150;
                 continue;
             }
+            next_sleep_ms = 65;
 
             let (epoch, active_samples) = state.audio.vad_progress();
             if active_samples < STANDBY_WAKE_MIN_SAMPLES {

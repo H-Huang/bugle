@@ -273,33 +273,8 @@ export const HudCardItem = memo(function HudCardItem({
     autoSendTotalMs !== null && typeof ctxMeta?.autoSendStartedAtMs === "number"
       ? ctxMeta.autoSendStartedAtMs
       : null;
-  const [autoSendNowMs, setAutoSendNowMs] = useState<number>(() => Date.now());
-
-  useEffect(() => {
-    if (autoSendTotalMs === null || autoSendStartedAtMs === null) {
-      return;
-    }
-    setAutoSendNowMs(Date.now());
-    const id = window.setInterval(() => {
-      setAutoSendNowMs(Date.now());
-    }, 50);
-    return () => window.clearInterval(id);
-  }, [autoSendTotalMs, autoSendStartedAtMs]);
-
-  const autoSendProgress =
-    autoSendTotalMs !== null && autoSendStartedAtMs !== null
-      ? Math.max(
-          0,
-          Math.min(1, (autoSendNowMs - autoSendStartedAtMs) / autoSendTotalMs)
-        )
-      : null;
-  const autoSendRemainingSecs =
-    autoSendTotalMs !== null && autoSendStartedAtMs !== null
-      ? Math.max(
-          0,
-          (autoSendTotalMs - (autoSendNowMs - autoSendStartedAtMs)) / 1000
-        )
-      : null;
+  const hasTimedAutoSend =
+    autoSendTotalMs !== null && autoSendStartedAtMs !== null;
   const dictationAlert =
     kind === "dictation"
       ? summarizeDictationAlert(
@@ -844,8 +819,7 @@ export const HudCardItem = memo(function HudCardItem({
       </div>
 
       {/* Smart Auto-Send / Auto-Submit Circular Countdown Ring */}
-      {((autoSendProgress !== null && autoSendRemainingSecs !== null) ||
-        autoSendArmedOnly) && (
+      {(hasTimedAutoSend || autoSendArmedOnly) && (
         <div
           data-testid="ask-auto-send-countdown"
           className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
@@ -856,8 +830,8 @@ export const HudCardItem = memo(function HudCardItem({
         >
           <div className="flex min-w-0 items-center gap-2">
             <AutoSendRing
-              progress={autoSendProgress}
-              remainingSecs={autoSendRemainingSecs}
+              startedAtMs={autoSendStartedAtMs}
+              totalMs={autoSendTotalMs}
               armedOnly={autoSendArmedOnly}
               size={28}
             />
@@ -928,7 +902,7 @@ export const HudCardItem = memo(function HudCardItem({
       )}
 
       {/* Confirmation pill when Smart Turn or context-switch acceleration submitted a prompt */}
-      {autoSendProgress === null &&
+      {!hasTimedAutoSend &&
         !autoSendArmedOnly &&
         (ctxMeta?.autoSendStatus === "sent" ||
           ctxMeta?.autoSendStatus === "accelerated") && (

@@ -34,7 +34,19 @@ pub(crate) fn collect_now(
         let _ = state
             .events_tx
             .send(HudEvent::ContextChanged(Box::new(res.snapshot.clone())));
-        let _ = crate::dashcam::emit_dashcam_status(state);
+        // Throttle periodic SQLite aggregate status scans to at most once every 5s during
+        // background capture ticks (always emit immediately on explicit force captures).
+        static LAST_DASHCAM_STATUS_EMIT_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev_ms = LAST_DASHCAM_STATUS_EMIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if force_capture || now_ms.saturating_sub(prev_ms) >= 5_000 {
+            LAST_DASHCAM_STATUS_EMIT_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+            let _ = crate::dashcam::emit_dashcam_status(state);
+        }
     }
     Ok((res.snapshot, res.frame, res.changed))
 }
@@ -888,20 +900,29 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     combined_user.push_str("\n\n[Recent Voice Context (oldest → newest)]\n");
                     combined_user.push_str(&transcript_lines.join("\n"));
                 }
-                // Fast (<5 ms) local FTS5 + time-aware Dashcam memory retrieval for cross-app/past recall.
-                let retrieved = retrieve_dashcam_context(&state.store, &prompt_text, 2800);
-                if let Some(mem_block) = retrieved.formatted_block {
-                    combined_user.push_str("\n\n");
-                    combined_user.push_str(&mem_block);
-                }
-
-                let (image_base64, image_mime) = if let Some(f) = frame {
-                    tokio::task::spawn_blocking(move || (Some(f.to_base64()), f.mime_type))
-                        .await
-                        .unwrap_or_else(|_| (None, "image/jpeg".to_string()))
-                } else {
-                    (None, "image/jpeg".to_string())
+                // Run local FTS5 Dashcam memory retrieval and screenshot base64 encoding
+                // concurrently on blocking threads so Tokio async workers stay unblocked.
+                let store_for_fts = state.store.clone();
+                let prompt_for_fts = prompt_text.clone();
+                let fts_fut = tokio::task::spawn_blocking(move || {
+                    retrieve_dashcam_context(&store_for_fts, &prompt_for_fts, 2800)
+                });
+                let img_fut = async move {
+                    if let Some(f) = frame {
+                        tokio::task::spawn_blocking(move || (Some(f.to_base64()), f.mime_type))
+                            .await
+                            .unwrap_or_else(|_| (None, "image/jpeg".to_string()))
+                    } else {
+                        (None, "image/jpeg".to_string())
+                    }
                 };
+                let (fts_res, (image_base64, image_mime)) = tokio::join!(fts_fut, img_fut);
+                if let Ok(retrieved) = fts_res {
+                    if let Some(mem_block) = retrieved.formatted_block {
+                        combined_user.push_str("\n\n");
+                        combined_user.push_str(&mem_block);
+                    }
+                }
                 let effective_system_prompt = if image_base64.is_some() {
                     format!(
                         "{system_prompt}\n\nA live screenshot of the user's currently focused screen is attached directly to this message along with extracted screen text (OCR/AX/URL). Use the attached screenshot and screen text directly to answer what is visible on screen — never claim you cannot see the screen or current page."

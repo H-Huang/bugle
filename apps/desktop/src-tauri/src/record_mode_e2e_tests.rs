@@ -486,9 +486,12 @@ fn record_qa_prompt_formatting_respects_flagged_excerpts_and_16k_transcript_budg
 //   cargo test -p computer-hud-desktop --lib record_e2e_live_whisper_full_suite -- --ignored --nocapture
 // ---------------------------------------------------------------------------
 
-const RECORD_WHISPER_RS_SOURCE: &str = include_str!("../../../../crates/perception/src/whisper.rs");
-const RECORD_SILERO_VAD_RS_SOURCE: &str =
-    include_str!("../../../../crates/perception/src/silero_vad.rs");
+fn read_perception_source_for_hash(rel_path: &str) -> Vec<u8> {
+    let workspace_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join(rel_path);
+    std::fs::read(workspace_file).unwrap_or_default()
+}
 
 fn record_fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -541,8 +544,10 @@ impl RecordWhisperCassette {
         } else {
             std::collections::HashMap::new()
         };
-        let code_hash = record_fnv1a_64_bytes(RECORD_WHISPER_RS_SOURCE.as_bytes())
-            ^ record_fnv1a_64_bytes(RECORD_SILERO_VAD_RS_SOURCE.as_bytes()).rotate_left(13);
+        let whisper_src = read_perception_source_for_hash("crates/perception/src/whisper.rs");
+        let silero_src = read_perception_source_for_hash("crates/perception/src/silero_vad.rs");
+        let code_hash = record_fnv1a_64_bytes(&whisper_src)
+            ^ record_fnv1a_64_bytes(&silero_src).rotate_left(13);
         Self {
             path,
             live_only,

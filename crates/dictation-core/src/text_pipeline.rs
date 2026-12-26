@@ -336,14 +336,17 @@ impl DictationTextPipeline {
             if len_diff > 2 {
                 continue;
             }
+            let sound_eq = !word_sound.is_empty() && word_sound == candidate.sound;
+            let can_be_strict_typo = candidate.lower.len() >= 7
+                && len_diff <= 1
+                && word_lower.as_bytes().first() == candidate.lower.as_bytes().first();
+            if !sound_eq && !can_be_strict_typo {
+                continue;
+            }
             let dist = levenshtein_ascii(word_lower, &candidate.lower);
             let max_phonetic_dist = if candidate.lower.len() >= 8 { 3 } else { 2 };
-            let phonetic_match = !word_sound.is_empty()
-                && word_sound == candidate.sound
-                && dist <= max_phonetic_dist;
-            let strict_typo_match = candidate.lower.len() >= 7
-                && dist == 1
-                && word_lower.as_bytes().first() == candidate.lower.as_bytes().first();
+            let phonetic_match = sound_eq && dist <= max_phonetic_dist;
+            let strict_typo_match = can_be_strict_typo && dist == 1;
 
             if phonetic_match || strict_typo_match {
                 match best {
@@ -689,6 +692,22 @@ fn levenshtein_ascii(a: &str, b: &str) -> usize {
     let bb = b.as_bytes();
     if ab == bb {
         return 0;
+    }
+    if bb.len() < 64 {
+        let mut prev = [0usize; 64];
+        let mut curr = [0usize; 64];
+        for (j, slot) in prev.iter_mut().enumerate().take(bb.len() + 1) {
+            *slot = j;
+        }
+        for (i, &ca) in ab.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, &cb) in bb.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        return prev[bb.len()];
     }
     let mut prev: Vec<usize> = (0..=bb.len()).collect();
     let mut curr = vec![0usize; bb.len() + 1];

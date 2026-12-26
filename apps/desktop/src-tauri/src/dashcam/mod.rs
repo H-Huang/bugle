@@ -47,10 +47,19 @@ pub fn should_skip_audio_for_config(
 /// (Dashcam paused, or foreground app is in `ignored_audio_apps` like Spotify/Apple Music
 /// while no explicit pinned session is recording).
 pub fn should_skip_system_audio_transcription(state: &AppState) -> bool {
-    let cfg = state.settings.read().dashcam.clone();
-    let pinned = state.store.active_pinned_session().is_some();
-    let focused_app = state.focused_window.read().as_ref().map(|w| w.app_name.clone());
-    should_skip_audio_for_config(&cfg, pinned, focused_app.as_deref())
+    let s = state.settings.read();
+    if s.dashcam.paused {
+        return true;
+    }
+    if state.store.active_pinned_session().is_some() {
+        return false;
+    }
+    let fw = state.focused_window.read();
+    should_skip_audio_for_config(
+        &s.dashcam,
+        false,
+        fw.as_ref().map(|w| w.app_name.as_str()),
+    )
 }
 
 /// Periodic background pruner keeping the SQLite FTS5 Dashcam ring buffer and
@@ -235,17 +244,19 @@ pub async fn open_dashcam_clip(
         let s = state.settings.read();
         default_clips_dir(s.dashcam.clips_dir.as_deref())
     };
-    let canonical_base = base_dir
-        .canonicalize()
-        .unwrap_or_else(|_| base_dir.clone());
-    let target = Path::new(&path)
-        .canonicalize()
-        .map_err(|e| format!("clip path not found: {e}"))?;
-    if !target.starts_with(&canonical_base) {
-        return Err("refusing to open path outside Computer HUD clips directory".to_string());
-    }
     let reveal = reveal_in_folder.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
+        let canonical_base = base_dir
+            .canonicalize()
+            .unwrap_or_else(|_| base_dir.clone());
+        let target = Path::new(&path)
+            .canonicalize()
+            .map_err(|e| format!("clip path not found: {e}"))?;
+        if !target.starts_with(&canonical_base) {
+            return Err(
+                "refusing to open path outside Computer HUD clips directory".to_string(),
+            );
+        }
         #[cfg(target_os = "macos")]
         {
             let mut cmd = std::process::Command::new("open");

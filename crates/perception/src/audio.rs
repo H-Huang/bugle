@@ -2760,8 +2760,8 @@ impl SystemAudioHandle {
         let rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let speech_progress_packed = Arc::new(AtomicU64::new(pack_speech_progress(1, 0)));
         let status = Arc::new(Mutex::new(SystemAudioStatus::default()));
-        let (seg_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(16);
-        let (seg_pcm_tx, _) = tokio::sync::broadcast::channel::<(u64, Vec<f32>)>(16);
+        let (seg_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(32);
+        let (seg_pcm_tx, _) = tokio::sync::broadcast::channel::<(u64, Vec<f32>)>(48);
 
         let active_ref = active.clone();
         let rms_ref = rms_bits.clone();

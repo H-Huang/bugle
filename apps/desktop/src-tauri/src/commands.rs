@@ -427,6 +427,7 @@ pub(crate) fn clear_transcripts(state: State<'_, AppState>) {
     state.store.clear_transcripts();
     state.call_echo_dedup.lock().clear();
     state.call_diarizer.lock().reset_session();
+    state.call_speaker_labeler.lock().reset();
     state.call_words_since_ai.store(0, Ordering::Relaxed);
     *state.last_call_ai_at.lock() = None;
     let inspect_ids: Vec<String> = state
@@ -456,6 +457,7 @@ pub(crate) fn rename_call_speaker(
     let clean: String = clean.chars().take(40).collect();
     let saved_vp = {
         let mut diarizer = state.call_diarizer.lock();
+        state.call_speaker_labeler.lock().mark_locked(&speaker_id);
         let vp = diarizer.rename_speaker(&speaker_id, &clean);
         state.store.rename_transcript_speaker(&speaker_id, &clean);
         let _ = state.events_tx.send(HudEvent::SpeakerRenamed {

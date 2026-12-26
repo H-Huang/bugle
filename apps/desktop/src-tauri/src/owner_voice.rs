@@ -322,7 +322,9 @@ pub async fn finish_owner_voice_sample(
             }
         };
         if let Some(next_settings) = updated_settings {
-            if let Err(err) = save_settings(&next_settings) {
+            let to_save = next_settings.clone();
+            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || save_settings(&to_save)).await
+            {
                 tracing::warn!(%err, "failed to persist auto-enabled owner_voice_lock_enabled");
             }
             let _ = st
@@ -430,7 +432,8 @@ pub async fn clear_owner_voiceprint(
         }
     };
     if let Some(next_settings) = updated_settings {
-        if let Err(err) = save_settings(&next_settings) {
+        let to_save = next_settings.clone();
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || save_settings(&to_save)).await {
             tracing::warn!(%err, "failed to persist cleared owner_voice_lock_enabled");
         }
         let _ = st

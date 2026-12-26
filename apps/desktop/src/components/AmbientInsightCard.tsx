@@ -1,5 +1,4 @@
-import { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { lazy, memo, Suspense, useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Check,
@@ -13,6 +12,8 @@ import {
 import { getFollowupQuestions } from "../lib/hudSurface";
 import type { AnchorPillPayload } from "../types";
 
+const LazyMarkdownContent = lazy(() => import("../cards/MarkdownContent"));
+
 export interface AmbientSuggestionStripProps {
   variant: "compact" | "banner";
   payload: AnchorPillPayload;
@@ -25,7 +26,7 @@ export interface AmbientSuggestionStripProps {
  * bottom of the Compact Pill (`variant="compact"`) or inline inside the
  * expanded HUD body (`variant="banner"`).
  */
-export function AmbientSuggestionStrip({
+export const AmbientSuggestionStrip = memo(function AmbientSuggestionStrip({
   variant,
   payload,
   onOpen,
@@ -40,7 +41,7 @@ export function AmbientSuggestionStrip({
       data-testid={isCompact ? "compact-ambient-strip" : "expanded-ambient-banner"}
       className={
         isCompact
-          ? "flex shrink-0 items-center justify-between gap-2 border-t border-indigo-400/20 bg-indigo-950/35 px-3 py-1.5"
+          ? "flex min-h-[34px] flex-1 items-center justify-between gap-2 border-t border-indigo-400/20 bg-indigo-950/35 px-2.5 py-1.5"
           : "flex items-center justify-between gap-2 rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-3 py-2"
       }
     >
@@ -76,7 +77,7 @@ export function AmbientSuggestionStrip({
       </button>
     </div>
   );
-}
+});
 
 export interface AmbientInsightCardProps {
   payload: AnchorPillPayload;
@@ -90,7 +91,7 @@ export interface AmbientInsightCardProps {
   onCopy?: (text: string) => void | Promise<void>;
 }
 
-export function AmbientInsightCard({
+export const AmbientInsightCard = memo(function AmbientInsightCard({
   payload,
   onAsk,
   onCollapseToPill,
@@ -209,7 +210,16 @@ export function AmbientInsightCard({
           </p>
         ) : payload.answerMarkdown.trim().length > 0 ? (
           <div className="hud-markdown max-h-56 overflow-y-auto pr-1 text-[12px] leading-relaxed text-slate-200">
-            <ReactMarkdown>{payload.answerMarkdown}</ReactMarkdown>
+            <Suspense
+              fallback={
+                <p className="whitespace-pre-wrap">{payload.answerMarkdown}</p>
+              }
+            >
+              <LazyMarkdownContent
+                markdown={payload.answerMarkdown}
+                streaming={payload.streaming}
+              />
+            </Suspense>
           </div>
         ) : payload.streaming ? (
           <div className="flex items-center gap-2 py-1 text-[11.5px] text-slate-400">
@@ -295,4 +305,4 @@ export function AmbientInsightCard({
       </div>
     </div>
   );
-}
+});

@@ -101,3 +101,90 @@ debug-assertions = false
 [profile.dev.package.candle-transformers]
 opt-level = 3
 debug-assertions = false
+
+# Optimize hot transitive leaf crates used by Candle/tokenizers, SQLite FTS5, JPEG/PNG
+# capture encoding, WAV writing, regex/hashing, and base64 so dev/test runs match release speed
+# (Cargo does not propagate [profile.dev.package.*] to transitive dependencies).
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.tokenizers]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.fancy-regex]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.gemm]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.gemm-common]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.gemm-f16]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.gemm-f32]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.gemm-f64]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.half]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.ndarray]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.png]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.flate2]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.zune-core]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.aho-corasick]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.sha2]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.base64]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.hound]
+opt-level = 3
+debug-assertions = false

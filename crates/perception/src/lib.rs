@@ -6,12 +6,14 @@ pub mod linux_a11y;
 pub mod macos_ffi;
 pub mod ocr;
 pub mod platform_window;
+pub mod process_tree;
 pub mod silero_vad;
 pub mod smart_turn;
 pub mod voice_dataset;
 pub mod voice_prompt;
 pub mod whisper;
 pub mod window;
+pub mod zoom_speaker;
 
 pub use audio::{
     compute_rms, dedup_overlap_prefix, effective_mic_vad_threshold, encode_pcm_16khz_to_wav,
@@ -32,6 +34,10 @@ pub use diarization::{
     VoiceprintStore,
 };
 pub use ocr::{DefaultOcrEngine, OcrEngine};
+pub use process_tree::{
+    detect_running_terminal_apps, format_terminal_cwd_context, inspect_terminal_process_cached,
+    is_known_terminal_app, TerminalProcessInfo, KNOWN_TERMINAL_APPS,
+};
 pub use platform_window::{
     activate_app_by_pid, check_permissions, configure_anchor_window, configure_hud_window,
     copy_png_to_clipboard, copy_text_to_clipboard_native, paste_into_focused_app,
@@ -75,4 +81,11 @@ pub use window::{
     register_context_enricher, start_interaction_monitor, truncate_context_label, AxFocusedContext,
     ClickedElementInfo, ContextEnricher, DefaultWindowInspector, InteractionEvent, InteractionKind,
     SelectedTextInfo, WindowContext, WindowInspector,
+};
+pub use zoom_speaker::{
+    clean_speaker_name, crop_name_pill_rgb, detect_zoom_green_speaker_tiles,
+    extract_active_speaker_from_ax, extract_speaker_from_visual_frame, is_generic_speaker_label,
+    is_zoom_floating_window_title, is_zoom_meeting_window_title, probe_zoom_active_speaker,
+    ActiveSpeakerSource, AxWindowTexts, DetectedActiveSpeaker, MeetingSpeakerAutoLabeler, TileRect,
+    ZoomWindowInfo,
 };

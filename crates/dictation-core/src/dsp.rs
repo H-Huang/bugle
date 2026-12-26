@@ -257,8 +257,9 @@ pub fn process_mic_pcm_with_tracker(
     // tracker when available so short all-speech snapshots reuse the known room floor).
     let clip_floor = if num_frames >= 10 {
         let mut sorted = frame_rms.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        Some(sorted[num_frames / 5])
+        let p20_idx = num_frames / 5;
+        let (_, nth, _) = sorted.select_nth_unstable_by(p20_idx, |a, b| a.total_cmp(b));
+        Some(*nth)
     } else {
         None
     };
@@ -363,8 +364,10 @@ pub fn process_mic_pcm_with_tracker(
     // Measure the true room noise floor from closed frames (never from open speech frames) and
     // feed it into the streaming tracker when present.
     let observed_closed_floor = if !closed_frame_rms_vals.is_empty() {
-        closed_frame_rms_vals.sort_by(|a, b| a.total_cmp(b));
-        Some(closed_frame_rms_vals[closed_frame_rms_vals.len() / 2])
+        let mid_idx = closed_frame_rms_vals.len() / 2;
+        let (_, median, _) =
+            closed_frame_rms_vals.select_nth_unstable_by(mid_idx, |a, b| a.total_cmp(b));
+        Some(*median)
     } else if !any_open {
         clip_floor
     } else {
@@ -394,9 +397,11 @@ pub fn process_mic_pcm_with_tracker(
         && open_max_rms >= gate_rms
         && !speech_frame_rms_vals.is_empty()
     {
-        speech_frame_rms_vals.sort_by(|a, b| a.total_cmp(b));
-        let p75_idx = (speech_frame_rms_vals.len() * 3) / 4;
-        let clip_speech_rms = speech_frame_rms_vals[p75_idx.min(speech_frame_rms_vals.len() - 1)];
+        let p75_idx =
+            ((speech_frame_rms_vals.len() * 3) / 4).min(speech_frame_rms_vals.len() - 1);
+        let (_, nth, _) =
+            speech_frame_rms_vals.select_nth_unstable_by(p75_idx, |a, b| a.total_cmp(b));
+        let clip_speech_rms = *nth;
         let effective_speech_rms = match tracker {
             Some(t) => t.observe_speech(clip_speech_rms),
             None => clip_speech_rms,

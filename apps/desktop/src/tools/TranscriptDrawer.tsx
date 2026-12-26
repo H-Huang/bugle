@@ -1316,6 +1316,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     timestamp?: string;
     excerpt: string;
     fullSegmentText: string;
+    mode: "flag" | "fix";
   } | null>(null);
   const [wordFixDraft, setWordFixDraft] = useState("");
   const [savingWordFix, setSavingWordFix] = useState(false);
@@ -1466,12 +1467,19 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const [savedMishearLabel, setSavedMishearLabel] = useState<string | null>(null);
   const [mishearError, setMishearError] = useState<string | null>(null);
   const mishearInputRef = useRef<HTMLInputElement | null>(null);
+  const mishearExcerptInputRef = useRef<HTMLInputElement | null>(null);
   const mishearTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (reportingMishear) {
-      mishearInputRef.current?.focus();
+      if (mishearExcerpt && mishearExcerpt.trim().length > 0) {
+        mishearInputRef.current?.focus();
+      } else {
+        mishearExcerptInputRef.current?.focus();
+      }
     }
+    // Only focus when the composer opens, not on every keystroke in mishearExcerpt.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reportingMishear]);
 
   useEffect(() => {
@@ -1556,24 +1564,27 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   );
 
   const handleOpenWordFix = useCallback(
-    (args: {
-      sectionId: string;
-      segmentIds: string[];
-      speaker: "user" | "system";
-      speakerId?: string | null;
-      speakerLabel?: string | null;
-      speakerColor?: number | null;
-      timestamp?: string;
-      excerpt: string;
-      fullSegmentText: string;
-    }) => {
+    (
+      args: {
+        sectionId: string;
+        segmentIds: string[];
+        speaker: "user" | "system";
+        speakerId?: string | null;
+        speakerLabel?: string | null;
+        speakerColor?: number | null;
+        timestamp?: string;
+        excerpt: string;
+        fullSegmentText: string;
+      },
+      mode: "flag" | "fix" = "fix"
+    ) => {
       setExpandedRowKey(null);
       setSelection(null);
       window.getSelection()?.removeAllRanges();
       setReportingMishear(false);
       setMishearError(null);
-      setWordFixTarget(args);
-      setWordFixDraft(args.excerpt);
+      setWordFixTarget({ ...args, mode });
+      setWordFixDraft(mode === "fix" ? args.excerpt : "");
     },
     []
   );
@@ -1653,9 +1664,10 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     }
     try {
       const note = (noteOverride ?? mishearNote).trim() || null;
+      const excerpt = (mishearExcerpt ?? "").trim() || null;
       const summary = await api.flagRecordMishear({
         expectedNote: note,
-        excerpt: mishearExcerpt,
+        excerpt,
       });
       if (!activeRef.current) return;
       setReportingMishear(false);
@@ -2703,11 +2715,23 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       {wordFixTarget && (
         <div
           data-testid="record-word-fix-composer"
-          className="mt-1.5 space-y-1 rounded-lg border border-emerald-400/35 bg-emerald-500/[0.08] px-2 py-1.5"
+          className={`mt-1.5 space-y-1 rounded-lg border px-2 py-1.5 ${
+            wordFixTarget.mode === "flag"
+              ? "border-amber-400/35 bg-amber-500/[0.08]"
+              : "border-emerald-400/35 bg-emerald-500/[0.08]"
+          }`}
         >
-          <div className="flex items-center justify-between gap-1.5 text-[10px] text-emerald-200/90">
+          <div
+            className={`flex items-center justify-between gap-1.5 text-[10px] ${
+              wordFixTarget.mode === "flag"
+                ? "text-amber-200/90"
+                : "text-emerald-200/90"
+            }`}
+          >
             <span className="truncate">
-              Heard: “{wordFixTarget.excerpt}” → fix &amp; save audio clip
+              {wordFixTarget.mode === "flag"
+                ? `Heard: “${wordFixTarget.excerpt}” → what word was actually said?`
+                : `Heard: “${wordFixTarget.excerpt}” → fix & save audio clip`}
             </span>
             <button
               type="button"
@@ -2729,7 +2753,11 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
               value={wordFixDraft}
               disabled={savingWordFix}
               aria-label="Corrected word or phrase"
-              placeholder="Type correct word or phrase..."
+              placeholder={
+                wordFixTarget.mode === "flag"
+                  ? "Type what was actually said (optional — Enter to save)..."
+                  : "Type correct word or phrase..."
+              }
               onChange={(e) => setWordFixDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
@@ -2756,12 +2784,19 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             </button>
             <button
               type="button"
-              disabled={savingWordFix || !wordFixDraft.trim()}
+              disabled={
+                savingWordFix ||
+                (wordFixTarget.mode === "fix" && !wordFixDraft.trim())
+              }
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => void handleSubmitWordFix(false)}
               className="shrink-0 rounded border border-emerald-400/45 bg-emerald-500/22 px-2 py-0.5 text-[10px] font-medium text-emerald-100 hover:bg-emerald-500/32 disabled:opacity-50"
             >
-              {savingWordFix ? "Saving..." : "Save Fix"}
+              {savingWordFix
+                ? "Saving..."
+                : wordFixDraft.trim()
+                  ? "Save Fix"
+                  : "Save Flag"}
             </button>
           </div>
         </div>
@@ -2769,18 +2804,45 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
 
       {/* Inline Record Mishear Bug Report Composer (writes drop-*-record.json to watcher inbox) */}
       {reportingMishear && (
-        <div className="mt-1.5 space-y-1 rounded-lg border border-amber-400/35 bg-amber-500/[0.08] px-2 py-1.5">
-          {mishearExcerpt && (
-            <div className="truncate text-[10px] text-amber-200/85">
-              Misheard: “{mishearExcerpt}”
-            </div>
-          )}
+        <div
+          data-testid="record-mishear-composer"
+          className="mt-1.5 space-y-1 rounded-lg border border-amber-400/35 bg-amber-500/[0.08] px-2 py-1.5"
+        >
+          <div className="flex items-center gap-1.5">
+            <span className="shrink-0 text-[10px] font-medium text-amber-200/85">
+              Misheard:
+            </span>
+            <input
+              ref={mishearExcerptInputRef}
+              type="text"
+              value={mishearExcerpt ?? ""}
+              disabled={savingMishear}
+              aria-label="Misheard word or phrase"
+              onChange={(e) => setMishearExcerpt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void submitMishearReport();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setReportingMishear(false);
+                  setMishearNote("");
+                  setMishearExcerpt(null);
+                  setMishearError(null);
+                }
+              }}
+              placeholder="Word or phrase that was misheard (optional)"
+              className="min-w-0 flex-1 rounded border border-white/10 bg-slate-950/75 px-1.5 py-0.5 text-[11px] text-amber-100 placeholder:text-slate-500 focus:border-amber-400/50 focus:outline-none"
+            />
+          </div>
           <div className="flex items-center gap-1.5">
             <input
               ref={mishearInputRef}
               type="text"
               value={mishearNote}
               disabled={savingMishear}
+              aria-label="What was actually said"
               onChange={(e) => setMishearNote(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
@@ -2803,7 +2865,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
               disabled={savingMishear}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
-                const excerpt = mishearExcerpt;
+                const excerpt = (mishearExcerpt ?? "").trim() || null;
                 setReportingMishear(false);
                 setMishearNote("");
                 setMishearExcerpt(null);
@@ -2949,19 +3011,20 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   onClick={() => {
                     const target = selection;
                     const sec = findSectionById(target.segmentId);
-                    setSelection(null);
-                    window.getSelection()?.removeAllRanges();
-                    void handleQuickFlagWordMishear({
-                      sectionId: sec?.id ?? target.segmentId,
-                      segmentIds: sec?.segmentIds ?? [target.segmentId],
-                      speaker: target.speaker,
-                      speakerId: target.speakerId ?? null,
-                      speakerLabel: target.speakerLabel ?? null,
-                      speakerColor: target.speakerColor ?? null,
-                      timestamp: target.timestamp,
-                      excerpt: target.text,
-                      fullSegmentText: sec?.text ?? target.text,
-                    });
+                    handleOpenWordFix(
+                      {
+                        sectionId: sec?.id ?? target.segmentId,
+                        segmentIds: sec?.segmentIds ?? [target.segmentId],
+                        speaker: target.speaker,
+                        speakerId: target.speakerId ?? null,
+                        speakerLabel: target.speakerLabel ?? null,
+                        speakerColor: target.speakerColor ?? null,
+                        timestamp: target.timestamp,
+                        excerpt: target.text,
+                        fullSegmentText: sec?.text ?? target.text,
+                      },
+                      "flag"
+                    );
                   }}
                   className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-400/45 bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-100 transition hover:bg-rose-500/30"
                   title="Flag as misheard and save exact audio clip for training"
@@ -3377,17 +3440,20 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
               onSelectPhraseAction={handleSelectPhraseAction}
               onReportMishear={handleReportExcerptMishear}
               onQuickFlagMishear={(sec, phrase) =>
-                void handleQuickFlagWordMishear({
-                  sectionId: sec.id,
-                  segmentIds: sec.segmentIds,
-                  speaker: sec.speaker,
-                  speakerId: sec.speakerId ?? null,
-                  speakerLabel: sec.speakerLabel ?? null,
-                  speakerColor: sec.speakerColor ?? null,
-                  timestamp: sec.timestamp,
-                  excerpt: phrase,
-                  fullSegmentText: sec.text,
-                })
+                handleOpenWordFix(
+                  {
+                    sectionId: sec.id,
+                    segmentIds: sec.segmentIds,
+                    speaker: sec.speaker,
+                    speakerId: sec.speakerId ?? null,
+                    speakerLabel: sec.speakerLabel ?? null,
+                    speakerColor: sec.speakerColor ?? null,
+                    timestamp: sec.timestamp,
+                    excerpt: phrase,
+                    fullSegmentText: sec.text,
+                  },
+                  "flag"
+                )
               }
               onStartWordFix={(sec, phrase) =>
                 handleOpenWordFix({

@@ -39,6 +39,7 @@ import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
 import { setAudioLevel } from "./lib/audioLevelStore";
 import { getContextPalette } from "./lib/contextColor";
 import { formatShortTime, useTransientFlag } from "./lib/hooks";
+import { computeCompactHudMetrics } from "./lib/hudSurface";
 import { api } from "./lib/ipc";
 import { getMcpAwarenessSuggestion } from "./lib/mcpDetection";
 import { useAmbientMorphingHud } from "./lib/useAmbientMorphingHud";
@@ -560,10 +561,20 @@ export default function App() {
     };
   }, [handleCloseInspect]);
 
-  // Re-check macOS permissions whenever returning to HUD
+  // Re-check macOS permissions whenever returning to HUD (only if a permission is still missing)
+  const permissionsRef = useRef(permissions);
+  permissionsRef.current = permissions;
   useEffect(() => {
     const onFocus = () => {
-      void refreshPermissions();
+      const p = permissionsRef.current;
+      if (
+        !p ||
+        !p.accessibility ||
+        !p.screenRecording ||
+        !p.microphone
+      ) {
+        void refreshPermissions();
+      }
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
@@ -713,7 +724,21 @@ export default function App() {
                   if (prev.some((seg) => seg.id === evt.data.id)) {
                     return prev;
                   }
-                  return [...prev, evt.data].slice(-200);
+                  const combined = [...prev, evt.data];
+                  if (combined.length > 200) {
+                    const trimmed = combined.slice(-200);
+                    const keptIds = new Set(trimmed.map((s) => s.id));
+                    setFlaggedExcerpts((prevFlags) => {
+                      const nextFlags = prevFlags.filter((f) =>
+                        keptIds.has(f.segmentId)
+                      );
+                      return nextFlags.length === prevFlags.length
+                        ? prevFlags
+                        : nextFlags;
+                    });
+                    return trimmed;
+                  }
+                  return combined;
                 });
               }
               setCallInterim((prev) =>
@@ -1150,6 +1175,17 @@ export default function App() {
         // Ignore outside Tauri runtime
       }
 
+      // Kick off independent startup IPCs in parallel with bootstrap state.
+      void refreshSessions();
+      void api
+        .getMcpClientsStatus()
+        .then((clients) => {
+          if (!disposed && Array.isArray(clients)) {
+            setMcpClients(clients);
+          }
+        })
+        .catch(() => {});
+
       try {
         const boot = await api.getBootstrapState();
         if (disposed) return;
@@ -1242,16 +1278,6 @@ export default function App() {
       } catch (err) {
         console.error("Bootstrap failed:", err);
       }
-
-      void refreshSessions();
-      void api
-        .getMcpClientsStatus()
-        .then((clients) => {
-          if (!disposed && Array.isArray(clients)) {
-            setMcpClients(clients);
-          }
-        })
-        .catch(() => {});
     };
 
     void init();
@@ -2683,41 +2709,37 @@ export default function App() {
     typeof activeAutoSendCard?.metadata?.autoSendStartedAtMs === "number"
       ? activeAutoSendCard.metadata.autoSendStartedAtMs
       : null;
-  const [compactAutoSendNowMs, setCompactAutoSendNowMs] = useState<number>(() =>
-    Date.now()
+
+  const handleToggleDictateToolClick = useCallback(() => {
+    void handleToggleDictateVoice();
+  }, [handleToggleDictateVoice]);
+
+  const handleToggleAlwaysOnMuteClick = useCallback(() => {
+    void handleToggleAlwaysOnMute();
+  }, [handleToggleAlwaysOnMute]);
+
+  const handleCompactPrimaryAction = useCallback(() => {
+    void handleQuickPrompt();
+  }, [handleQuickPrompt]);
+
+  const handleToggleShortcutHints = useCallback(() => {
+    setShowShortcutHints((v) => !v);
+  }, []);
+
+  const handleToggleSettings = useCallback(() => {
+    setShowSettings((v) => !v);
+  }, []);
+
+  const handleAskDraft = useCallback(
+    (draft: string) => {
+      void handleSubmitPrompt(draft);
+    },
+    [handleSubmitPrompt]
   );
 
-  useEffect(() => {
-    if (activeAutoSendTotalMs === null || activeAutoSendStartedAtMs === null) {
-      return;
-    }
-    setCompactAutoSendNowMs(Date.now());
-    const id = window.setInterval(() => {
-      setCompactAutoSendNowMs(Date.now());
-    }, 50);
-    return () => window.clearInterval(id);
-  }, [activeAutoSendTotalMs, activeAutoSendStartedAtMs]);
-
-  const compactAutoSendProgress =
-    activeAutoSendTotalMs !== null && activeAutoSendStartedAtMs !== null
-      ? Math.max(
-          0,
-          Math.min(
-            1,
-            (compactAutoSendNowMs - activeAutoSendStartedAtMs) /
-              activeAutoSendTotalMs
-          )
-        )
-      : null;
-  const compactAutoSendRemainingSecs =
-    activeAutoSendTotalMs !== null && activeAutoSendStartedAtMs !== null
-      ? Math.max(
-          0,
-          (activeAutoSendTotalMs -
-            (compactAutoSendNowMs - activeAutoSendStartedAtMs)) /
-            1000
-        )
-      : null;
+  const handleClearAutoFlag = useCallback(() => {
+    setAutoFlagCardId(null);
+  }, []);
 
   const primaryAskSendKeyword = useMemo(() => {
     if (
@@ -2825,38 +2847,42 @@ export default function App() {
     markManualCompactOverride,
   ]);
 
-  const compactHasBody = Boolean(
-    showCompactDictationStrip ||
-      showCompactAmbientStrip ||
-      devFlagCapture?.active ||
-      bannerMessage
+  const compactBannerMessage =
+    errorToastActive
+      ? toast
+      : voiceState === "error"
+        ? voiceMessage || toast
+        : toast;
+
+  const showCompactVoiceFlagStrip = Boolean(compact && devFlagCapture?.active);
+  const showCompactBannerStrip = Boolean(
+    compact &&
+      compactBannerMessage &&
+      !showCompactDictationStrip &&
+      !showCompactVoiceFlagStrip
   );
+  const compactDictationHasQuickActions = Boolean(
+    showCompactDictationStrip &&
+      voiceState === "listening" &&
+      (activeAskListeningCard || activeAutoSendCard)
+  );
+  const compactPinnedSessionActive = Boolean(dashcamStatus?.activeSessionId);
+
+  const compactMetrics = computeCompactHudMetrics({
+    showDictationStrip: showCompactDictationStrip,
+    dictationHasQuickActions: compactDictationHasQuickActions,
+    showAmbientStrip: showCompactAmbientStrip,
+    showVoiceFlagStrip: showCompactVoiceFlagStrip,
+    voiceFlagTranscribing: devFlagCapture?.phase === "transcribing",
+    showBannerStrip: showCompactBannerStrip,
+    pinnedSessionActive: compactPinnedSessionActive,
+  });
+  const compactHasBody = compactMetrics.hasBody;
 
   useEffect(() => {
     if (!compact) return;
-    const baseHeight = showCompactDictationStrip
-      ? 98
-      : devFlagCapture?.active
-        ? 86
-        : showCompactAmbientStrip
-          ? 84
-          : 44;
-    const compactHeight = bannerMessage ? baseHeight + 28 : baseHeight;
-    const compactWidth = showCompactDictationStrip
-      ? 360
-      : devFlagCapture?.active || showCompactAmbientStrip
-        ? 340
-        : bannerMessage
-          ? 300
-          : 248;
-    void api.setCompactMode(true, compactHeight, compactWidth);
-  }, [
-    compact,
-    showCompactDictationStrip,
-    showCompactAmbientStrip,
-    devFlagCapture?.active,
-    bannerMessage,
-  ]);
+    void api.setCompactMode(true, compactMetrics.height, compactMetrics.width);
+  }, [compact, compactMetrics.height, compactMetrics.width]);
 
   useEffect(() => {
     if (!showCompactDictationStrip) return;
@@ -2906,8 +2932,8 @@ export default function App() {
           hotkeyLabels={hotkeyLabels}
           saveMenuOpen={saveMenuOpen}
           onSaveMenuOpenChange={setSaveMenuOpen}
-          onToggleDictateTool={() => void handleToggleDictateVoice()}
-          onToggleAlwaysOnMute={() => void handleToggleAlwaysOnMute()}
+          onToggleDictateTool={handleToggleDictateToolClick}
+          onToggleAlwaysOnMute={handleToggleAlwaysOnMuteClick}
           onToggleTranscriptTool={handleToggleTranscriptTool}
           onSaveRetroactiveClip={handleSaveRetroactiveClip}
           onStartDashcamSession={handleStartDashcamSession}
@@ -2916,8 +2942,10 @@ export default function App() {
       )}
 
       <div
-        className={`relative flex min-w-0 flex-1 flex-col overflow-hidden border bg-[#0c0f16]/[0.97] shadow-2xl transition-colors ${
-          compact ? "rounded-xl" : "rounded-2xl"
+        className={`relative flex min-w-0 flex-1 flex-col overflow-hidden border bg-[#0c0f16]/[0.97] transition-colors ${
+          compact
+            ? "rounded-xl shadow-[0_2px_6px_rgba(0,0,0,0.42)]"
+            : "rounded-2xl shadow-2xl"
         } ${
           voiceState === "listening"
             ? "border-rose-400/55"
@@ -2944,15 +2972,13 @@ export default function App() {
           shortcutBadgesVisible={shortcutBadgesVisible}
           hotkeyLabels={hotkeyLabels}
           onToggleDashcamPause={handleToggleDashcamPause}
-          onToggleAlwaysOnMute={() => void handleToggleAlwaysOnMute()}
+          onToggleAlwaysOnMute={handleToggleAlwaysOnMuteClick}
           onToggleVoice={handleToggleVoice}
-          onCompactPrimaryAction={() => handleQuickPrompt()}
-          onToggleShortcutHints={() => setShowShortcutHints((v) => !v)}
+          onCompactPrimaryAction={handleCompactPrimaryAction}
+          onToggleShortcutHints={handleToggleShortcutHints}
           onTogglePreview={handleTogglePreview}
           onToggleStealth={handleToggleStealth}
-          onToggleSettings={() => {
-            setShowSettings((v) => !v);
-          }}
+          onToggleSettings={handleToggleSettings}
           onToggleCompact={handleToggleCompact}
         />
 
@@ -3122,7 +3148,8 @@ export default function App() {
         {/* Compact Live Dictation / Ask HUD Strip — shows live speech when HUD is collapsed */}
         {showCompactDictationStrip && (
           <div
-            className={`relative flex items-center gap-2 border-t px-3 py-1.5 transition-colors ${
+            data-testid="compact-dictation-strip"
+            className={`relative flex min-h-0 flex-1 items-center gap-2 border-t px-2.5 py-1.5 transition-colors ${
               voiceState === "listening"
                 ? activeAskListeningCard
                   ? "border-sky-400/30 bg-sky-950/45 text-sky-50"
@@ -3135,8 +3162,8 @@ export default function App() {
             <div className="shrink-0">
               {activeAutoSendCard && voiceState === "listening" ? (
                 <AutoSendRing
-                  progress={compactAutoSendProgress}
-                  remainingSecs={compactAutoSendRemainingSecs}
+                  startedAtMs={activeAutoSendStartedAtMs}
+                  totalMs={activeAutoSendTotalMs}
                   armedOnly={activeAutoSendArmedOnly}
                   size={24}
                 />
@@ -3182,7 +3209,7 @@ export default function App() {
                 </span>
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1">
               {(activeAskListeningCard || activeAutoSendCard) &&
                 voiceState === "listening" && (
                   <button
@@ -3191,10 +3218,10 @@ export default function App() {
                     onClick={handleSendActiveAskVoice}
                     aria-label={`Send now (${hotkeyLabels.sendAsk})`}
                     title={`Send now (${hotkeyLabels.sendAsk})`}
-                    className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/25 px-2 py-0.5 text-[10.5px] font-medium text-sky-50 transition hover:bg-sky-500/40"
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-medium text-sky-50 transition hover:bg-sky-500/40"
                   >
                     <Send className="h-2.5 w-2.5" />
-                    <span>{activeAutoSendCard ? "Send now" : "Send"}</span>
+                    <span>Send</span>
                     <Keycap label={hotkeyLabels.sendAsk} size="xs" tone="sky" />
                   </button>
                 )}
@@ -3205,7 +3232,7 @@ export default function App() {
                   onClick={handleCancelActiveAutoSend}
                   aria-label={`Cancel auto-send${!activeAutoSendArmedOnly ? ` (${hotkeyLabels.cancelAutoSend})` : ""}`}
                   title={`Cancel auto-send${!activeAutoSendArmedOnly ? ` (${hotkeyLabels.cancelAutoSend})` : ""}`}
-                  className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.08] px-2 py-0.5 text-[10.5px] font-medium text-slate-100 transition hover:bg-white/15"
+                  className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-slate-100 transition hover:bg-white/15"
                 >
                   <X className="h-2.5 w-2.5" />
                   <span>Cancel</span>
@@ -3549,6 +3576,41 @@ export default function App() {
           </div>
         )}
 
+        {showCompactBannerStrip && compactBannerMessage && (
+          <div
+            data-testid="compact-banner-strip"
+            className={`flex min-h-[28px] items-center justify-between gap-2 border-t px-2.5 py-1 text-[10.5px] ${
+              showCompactAmbientStrip ? "shrink-0" : "flex-1"
+            } ${
+              errorToastActive || voiceState === "error"
+                ? "border-rose-400/25 bg-rose-500/18 text-rose-100"
+                : "border-sky-400/20 bg-sky-500/12 text-sky-100"
+            }`}
+          >
+            <span
+              className="min-w-0 flex-1 truncate leading-snug"
+              title={compactBannerMessage}
+            >
+              {compactBannerMessage}
+            </span>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setToast(null);
+                if (voiceMessage && voiceState === "error") {
+                  setVoiceMessage(null);
+                  setVoiceState("idle");
+                }
+              }}
+              aria-label="Clear status message"
+              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-white/10"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
         {bannerMessage && !compact && (
           <div
             className={`flex items-start justify-between gap-2 border-b border-white/8 px-3 py-1.5 text-[11px] ${
@@ -3586,12 +3648,16 @@ export default function App() {
         {devFlagCapture?.active && (
           <div
             data-testid="voice-flag-capture-pill"
-            className="flex flex-wrap items-center gap-1.5 border-b border-amber-400/30 bg-amber-500/[0.12] px-3 py-1.5 text-[11px] text-amber-100"
+            className={`flex items-center gap-1.5 bg-amber-500/[0.12] text-amber-100 ${
+              compact
+                ? "min-h-[34px] flex-1 flex-nowrap border-t border-amber-400/30 px-2.5 py-1.5 text-[10.5px]"
+                : "flex-wrap border-b border-amber-400/30 px-3 py-1.5 text-[11px]"
+            }`}
           >
             {devFlagCapture.phase === "transcribing" ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-300" />
-                <span className="font-medium text-amber-100">
+                <span className="truncate font-medium text-amber-100">
                   Transcribing flag note…
                 </span>
               </>
@@ -3605,7 +3671,8 @@ export default function App() {
                   }`}
                 />
                 <span className="shrink-0 font-medium text-amber-100">
-                  Flag note · {(devFlagCapture.elapsedMs / 1000).toFixed(1)}s
+                  {compact ? "Flag" : "Flag note"} ·{" "}
+                  {(devFlagCapture.elapsedMs / 1000).toFixed(1)}s
                 </span>
                 <input
                   type="text"
@@ -3623,8 +3690,14 @@ export default function App() {
                       void api.cancelVoiceFlag();
                     }
                   }}
-                  placeholder="Speak what happened, or type & Enter…"
-                  className="min-w-[120px] flex-1 select-text rounded border border-amber-400/25 bg-slate-950/60 px-2 py-0.5 text-[10.5px] text-white placeholder:text-amber-200/55 focus:border-amber-300/60 focus:outline-none"
+                  placeholder={
+                    compact
+                      ? "Speak or type note…"
+                      : "Speak what happened, or type & Enter…"
+                  }
+                  className={`${
+                    compact ? "min-w-0" : "min-w-[120px]"
+                  } flex-1 select-text rounded border border-amber-400/25 bg-slate-950/60 px-2 py-0.5 text-[10.5px] text-white placeholder:text-amber-200/55 focus:border-amber-300/60 focus:outline-none`}
                 />
                 <button
                   type="button"
@@ -4130,9 +4203,9 @@ export default function App() {
                               cancelAutoSendHotkeyLabel={hotkeyLabels.cancelAutoSend}
                               onSendAskVoice={handleSendActiveAskVoice}
                               onCancelAutoSend={handleCancelActiveAutoSend}
-                              onAskDraft={(draft) => void handleSubmitPrompt(draft)}
+                              onAskDraft={handleAskDraft}
                               autoFlag={autoFlagCardId === card.id}
-                              onAutoFlagConsumed={() => setAutoFlagCardId(null)}
+                              onAutoFlagConsumed={handleClearAutoFlag}
                             />
                           );
                         })
