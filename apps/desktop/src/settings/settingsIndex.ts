@@ -106,7 +106,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     tab: "voice",
     tabLabel: "Voice",
     title: "Ask mode voice send keyword",
-    description: "Say a configurable keyword (e.g. “send it”) in Ask mode to submit hands-free",
+    description: "Say a configurable keyword (e.g. “submit” or “send”) in Ask mode to submit hands-free",
     keywords: ["keyword", "send", "submit", "over", "ask", "hands-free", "voice", "trigger", "phrase"],
   },
   {
@@ -124,6 +124,14 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     title: "Focus-Armed Always-On Voice Type",
     description: "Speak into any focused text input with zero hotkey; Silero VAD standby + 1-click Mute / ⌥⇧M",
     keywords: ["always on", "always-on", "voice type", "hands-free", "focus", "mute", "unmute", "mic", "vad", "standby", "dictation"],
+  },
+  {
+    id: "voice-owner-lock",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "My Voiceprint (Voice Lock)",
+    description: "Enroll your voice on Apple Neural Engine (<2ms) to ignore YouTube/roommate speech and archive gold fine-tuning clips",
+    keywords: ["voiceprint", "voice print", "voice lock", "speaker", "enroll", "my voice", "youtube", "bleed", "ane", "fine-tuning", "lora"],
   },
   {
     id: "voice-app-routing",
@@ -189,8 +197,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     tab: "shortcuts",
     tabLabel: "Shortcuts",
     title: "Global keyboard shortcuts",
-    description: "Record custom hotkeys for Voice Type, Send Spoken Ask (⌥↩), Attach Context, Capture & Ask, Stealth, Flag",
-    keywords: ["hotkey", "shortcut", "keybinding", "voice type", "dictate", "send", "enter", "ask", "attach", "stealth", "toggle", "flag"],
+    description: "Record custom hotkeys for Voice Type, Send Spoken Ask (⌥↩), Show Shortcuts (⌥S), Capture & Ask, Stealth, Flag",
+    keywords: ["hotkey", "shortcut", "keybinding", "voice type", "dictate", "send", "enter", "ask", "stealth", "toggle", "show", "hide", "flag"],
   },
   // My Data & Local Model Personalization
   {
@@ -296,6 +304,14 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ["dataset", "wav", "manifest", "fine-tune", "ml", "training"],
   },
   {
+    id: "dev-personal-lora",
+    tab: "developer",
+    tabLabel: "Developer",
+    title: "Personal voice model (LoRA)",
+    description: "Train a low-memory local Whisper LoRA adapter and optionally promote the GGML model",
+    keywords: ["lora", "whisper", "personal", "adapter", "voice model", "wer", "retrain", "fine-tune"],
+  },
+  {
     id: "dev-flight-recorder",
     tab: "developer",
     tabLabel: "Developer",
@@ -304,6 +320,26 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ["flight", "recorder", "flag", "debug", "repro", "dev", "dsp", "logs"],
   },
   // Tools & Extensions
+  {
+    id: "adapters-installed",
+    tab: "tools",
+    tabLabel: "Tools",
+    title: "App adapters (coding, terminal, Slack & custom)",
+    description: "Customize per-app behavior via built-in adapters, zero-code adapter.json files, or CLI hooks",
+    keywords: [
+      "adapter",
+      "adapters",
+      "app",
+      "integration",
+      "orca",
+      "slack",
+      "terminal",
+      "cursor",
+      "linear",
+      "adapter.json",
+      "plugin",
+    ],
+  },
   {
     id: "tools-installed",
     tab: "tools",

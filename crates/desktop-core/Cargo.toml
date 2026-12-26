@@ -1,0 +1,15 @@
+[package]
+name = "desktop-core"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust non-Tauri logic for Computer HUD desktop (settings migrations, personal LoRA bridge, voice-flag tracker, My Data parsing/filtering, and Ask/Call/Dictation helpers)."
+
+[dependencies]
+chrono = { workspace = true }
+dictation-core = { path = "../dictation-core" }
+dirs = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shared-types = { path = "../shared-types" }
+uuid = { workspace = true }

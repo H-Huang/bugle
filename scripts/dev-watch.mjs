@@ -38,6 +38,12 @@ const DESKTOP_BIN_NAME =
     ? "computer-hud-desktop.exe"
     : "computer-hud-desktop";
 const DESKTOP_BIN_PATH = path.join(TARGET_DIR, "debug", DESKTOP_BIN_NAME);
+const DEV_DYLIB_NAME =
+  process.platform === "darwin"
+    ? "libhud_dev_dylib.dylib"
+    : process.platform === "win32"
+      ? "hud_dev_dylib.dll"
+      : "libhud_dev_dylib.so";
 
 const MAX_LOG_LINES = 250;
 const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
@@ -64,6 +70,7 @@ let debounceTimer = null;
 let buildQueued = false;
 let pendingChangedFiles = new Set();
 let watchers = [];
+const watchedFileSignatures = new Map();
 let cachedRustcTargetLibdir = undefined;
 
 function log(msg) {
@@ -246,9 +253,16 @@ function runFreshRustCheck() {
     .split(/\r?\n/)
     .map(stripAnsi)
     .filter((l) => l.trim().length > 0);
+  const timedOut =
+    res.error?.code === "ETIMEDOUT" ||
+    (res.status === null && Boolean(res.signal));
+  const tail = lines.slice(-100).join("\n");
+  const hasRealRustError =
+    /error(\[E\d+\])?:|could not compile|failed to compile/.test(tail);
   return {
     ok: res.status === 0,
-    tail: lines.slice(-100).join("\n"),
+    inconclusive: timedOut || (res.status !== 0 && !hasRealRustError),
+    tail,
   };
 }
 
@@ -274,7 +288,7 @@ function buildFixPrompt(reason, tailText) {
     "Strict rules:",
     "- Do NOT revert or modify unrelated edits in the working tree (another agent or user may have work in progress).",
     "- Keep the fix minimal, idiomatic, and scoped strictly to the failing build/runtime error.",
-    "- Verify your fix using `CARGO_TARGET_DIR=target-check cargo check -p computer-hud-desktop --bins` (for Rust errors) or `pnpm --filter desktop typecheck` (for TypeScript errors) so you do not contend with `pnpm dev` on `target/.cargo-lock`.",
+    `- Verify your fix using \`./scripts/cargo-fast.sh desktop-check\` (for Rust errors) or \`pnpm --filter desktop typecheck\` (for TypeScript errors) so you pick an unlocked target dir and reuse the \`dev-dylib\` feature cache.`,
     "- Do NOT run `git commit` or `git push`.",
     "",
     "Recent build/runtime output:",
@@ -327,6 +341,13 @@ function runAutoFix(reason, { allowWhileAppRunning = false } = {}) {
           );
           fixAttempts = Math.max(0, fixAttempts - 1);
           return true;
+        }
+        if (fresh.inconclusive) {
+          log(
+            "Fresh Rust check timed out or hit a target lock without compiler errors — skipping auto-fix."
+          );
+          fixAttempts = Math.max(0, fixAttempts - 1);
+          return false;
         }
         if (fresh.tail) {
           tailText = fresh.tail;
@@ -430,45 +451,21 @@ function killProcessTree(child, signal = "SIGTERM") {
 const DETACHED_OPT = process.platform !== "win32" ? { detached: true } : {};
 
 function pruneStaleTargetDepsAsync() {
-  const dirs = [
-    path.join(ROOT_DIR, "target", "debug", "deps"),
-    path.join(ROOT_DIR, "target-check", "debug", "deps"),
-  ].filter((d) => fs.existsSync(d));
-  if (dirs.length === 0) return;
-
-  const now = Date.now();
-  const rcguCutoff = now - 30 * 60 * 1000;
-  const staleCutoff = now - 24 * 60 * 60 * 1000;
-  let removed = 0;
-
-  for (const dir of dirs) {
-    let entries;
-    try {
-      entries = fs.readdirSync(dir);
-    } catch {
-      continue;
-    }
-    for (const name of entries) {
-      const full = path.join(dir, name);
-      try {
-        const st = fs.statSync(full);
-        if (!st.isFile()) continue;
-        if (
-          (name.endsWith(".rcgu.o") && st.mtimeMs < rcguCutoff) ||
-          st.mtimeMs < staleCutoff
-        ) {
-          fs.unlinkSync(full);
-          removed += 1;
-        }
-      } catch {
-        // Ignore concurrent cargo mutations
-      }
-    }
-  }
-  if (removed > 0) {
-    log(
-      `Pruned ${removed} stale artifact(s) from target deps for faster APFS scans.`
-    );
+  const pruneScript = path.join(ROOT_DIR, "scripts", "prune-target.sh");
+  if (!fs.existsSync(pruneScript)) return;
+  try {
+    const child = spawn(pruneScript, ["--quiet"], {
+      cwd: ROOT_DIR,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    child.stdout?.on("data", (chunk) => {
+      const text = chunk.toString("utf8").trim();
+      if (text) log(text);
+    });
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    // Non-fatal background cleanup
   }
 }
 
@@ -626,6 +623,45 @@ function isIgnoredRustPath(relPath) {
   return !/\.(rs|toml|lock|m|mm|c|cc|cpp|h|hpp|json)$/i.test(base);
 }
 
+function getFileSignature(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.ino}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns true only when `filePath`'s `(ino, size, mtimeMs)` actually changed since
+ * last observed. Filters out macOS kqueue metadata/lock-only `fs.watch` noise (e.g.
+ * `Cargo.lock` advisory locks or `git` status scans).
+ */
+function hasFileSignatureChanged(filePath) {
+  const nextSig = getFileSignature(filePath);
+  const prevSig = watchedFileSignatures.get(filePath);
+  if (nextSig !== null && prevSig === nextSig) {
+    return false;
+  }
+  if (nextSig !== null) {
+    watchedFileSignatures.set(filePath, nextSig);
+  } else {
+    watchedFileSignatures.delete(filePath);
+  }
+  return true;
+}
+
+function getBuildOutputSignature() {
+  const paths = [DESKTOP_BIN_PATH];
+  if (DEV_DYLIB_ENABLED) {
+    paths.push(
+      path.join(TARGET_DIR, "debug", DEV_DYLIB_NAME),
+      path.join(TARGET_DIR, "debug", "deps", DEV_DYLIB_NAME)
+    );
+  }
+  return paths.map((p) => `${p}=${getFileSignature(p) ?? "missing"}`).join("|");
+}
+
 function startRustWatchers() {
   const dirsToWatch = [
     path.join(ROOT_DIR, "crates"),
@@ -634,8 +670,10 @@ function startRustWatchers() {
 
   const onFsChange = (rootDir, filename) => {
     if (stopping || !filename) return;
-    const relFromRoot = path.relative(ROOT_DIR, path.join(rootDir, filename.toString()));
+    const full = path.join(rootDir, filename.toString());
+    const relFromRoot = path.relative(ROOT_DIR, full);
     if (isIgnoredRustPath(relFromRoot)) return;
+    if (!hasFileSignatureChanged(full)) return;
     pendingChangedFiles.add(relFromRoot);
     scheduleDebouncedBuild("file change");
   };
@@ -653,20 +691,30 @@ function startRustWatchers() {
     }
   }
 
-  for (const rootFile of ["Cargo.toml", "Cargo.lock"]) {
+  // Watch the workspace root non-recursively for Cargo.toml / Cargo.lock so atomic
+  // renames keep working while signature checks filter out spurious lock/stat events.
+  const rootManifests = new Set(["Cargo.toml", "Cargo.lock"]);
+  for (const rootFile of rootManifests) {
     const full = path.join(ROOT_DIR, rootFile);
-    if (!fs.existsSync(full)) continue;
-    try {
-      const w = fs.watch(full, () => {
-        if (stopping) return;
-        pendingChangedFiles.add(rootFile);
-        scheduleDebouncedBuild("manifest change");
-      });
-      w.on("error", () => {});
-      watchers.push(w);
-    } catch {
-      // ignore
+    const sig = getFileSignature(full);
+    if (sig !== null) {
+      watchedFileSignatures.set(full, sig);
     }
+  }
+  try {
+    const w = fs.watch(ROOT_DIR, { recursive: false }, (_event, filename) => {
+      if (stopping || !filename) return;
+      const name = filename.toString();
+      if (!rootManifests.has(name)) return;
+      const full = path.join(ROOT_DIR, name);
+      if (!hasFileSignatureChanged(full)) return;
+      pendingChangedFiles.add(name);
+      scheduleDebouncedBuild("manifest change");
+    });
+    w.on("error", () => {});
+    watchers.push(w);
+  } catch {
+    // ignore
   }
 }
 
@@ -826,6 +874,7 @@ function runDebouncedBuild(reason) {
     cargoArgs.push("--features", "dev-dylib");
   }
 
+  const preBuildOutputSig = getBuildOutputSignature();
   const startTs = Date.now();
   log(
     `Building desktop binary (${summary})${appChild ? " [keeping running HUD alive]" : ""}...`
@@ -854,14 +903,22 @@ function runDebouncedBuild(reason) {
 
     const secs = ((Date.now() - startTs) / 1000).toFixed(2);
     if (code === 0) {
-      log(`Build succeeded in ${secs}s — hot-swapping desktop binary.`);
       cancelPendingFix();
-      if (viteReadyPromise) {
-        await viteReadyPromise;
-      }
-      await stopAppGracefully();
-      if (!stopping) {
-        launchDesktopBinary();
+      const postBuildOutputSig = getBuildOutputSignature();
+      const artifactsChanged = postBuildOutputSig !== preBuildOutputSig;
+      if (appChild && !artifactsChanged) {
+        log(
+          `Build succeeded in ${secs}s (no binary changes) — keeping running HUD alive.`
+        );
+      } else {
+        log(`Build succeeded in ${secs}s — hot-swapping desktop binary.`);
+        if (viteReadyPromise) {
+          await viteReadyPromise;
+        }
+        await stopAppGracefully();
+        if (!stopping) {
+          launchDesktopBinary();
+        }
       }
       if (buildQueued && !stopping) {
         buildQueued = false;

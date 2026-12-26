@@ -31,6 +31,15 @@ pub struct DictationSubmitResolution {
     pub can_accelerate_on_switch: bool,
 }
 
+/// Optional adapter-derived submit policy passed from `AdapterRegistry::resolve` so a single
+/// manifest controls both built-in and third-party app submission behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterSubmitHint {
+    pub policy: DictationSubmitPolicy,
+    pub submit_key: SubmitKeyKind,
+    pub accelerate_on_switch: bool,
+}
+
 /// Default allowlist of AI agent, chat prompt, and launcher apps eligible for Smart Turn auto-submit.
 pub fn default_auto_submit_apps() -> Vec<String> {
     [
@@ -47,6 +56,77 @@ pub fn default_auto_submit_apps() -> Vec<String> {
     .iter()
     .map(|s| (*s).to_string())
     .collect()
+}
+
+/// Resolves the submit policy and submit key for a focused external application, honoring a
+/// matched `AdapterSubmitHint` from `AdapterRegistry` when available while preserving hard
+/// password-manager blocks and user Settings allowlist overrides.
+pub fn resolve_dictation_submit_policy_with_adapter(
+    app_name: &str,
+    window_title: &str,
+    url: Option<&str>,
+    allowlist: &[String],
+    auto_submit_enabled: bool,
+    keyword_enabled: bool,
+    adapter_hint: Option<AdapterSubmitHint>,
+) -> DictationSubmitResolution {
+    let app = app_name.trim().to_lowercase();
+    const PASSWORD_MANAGERS: &[&str] = &["1password", "bitwarden", "keychain access", "passwords"];
+    if PASSWORD_MANAGERS.iter().any(|s| app == *s) {
+        return DictationSubmitResolution {
+            policy: DictationSubmitPolicy::Disabled,
+            submit_key: SubmitKeyKind::Return,
+            can_accelerate_on_switch: false,
+        };
+    }
+
+    let Some(hint) = adapter_hint else {
+        return resolve_dictation_submit_policy(
+            app_name,
+            window_title,
+            url,
+            allowlist,
+            auto_submit_enabled,
+            keyword_enabled,
+        );
+    };
+
+    let title = window_title.trim().to_lowercase();
+    let url_l = url.unwrap_or("").trim().to_lowercase();
+    let matches_allowlist = allowlist.iter().any(|entry| {
+        let needle = entry.trim().to_lowercase();
+        !needle.is_empty()
+            && (app.contains(&needle) || url_l.contains(&needle) || title.contains(&needle))
+    });
+
+    let effective_policy = match hint.policy {
+        DictationSubmitPolicy::AutoSubmit => {
+            if auto_submit_enabled {
+                DictationSubmitPolicy::AutoSubmit
+            } else if keyword_enabled {
+                DictationSubmitPolicy::KeywordOnly
+            } else {
+                DictationSubmitPolicy::Disabled
+            }
+        }
+        DictationSubmitPolicy::KeywordOnly => {
+            if matches_allowlist && auto_submit_enabled {
+                DictationSubmitPolicy::AutoSubmit
+            } else if keyword_enabled {
+                DictationSubmitPolicy::KeywordOnly
+            } else {
+                DictationSubmitPolicy::Disabled
+            }
+        }
+        DictationSubmitPolicy::Disabled => DictationSubmitPolicy::Disabled,
+    };
+
+    DictationSubmitResolution {
+        policy: effective_policy,
+        submit_key: hint.submit_key,
+        can_accelerate_on_switch: effective_policy == DictationSubmitPolicy::AutoSubmit
+            && hint.accelerate_on_switch,
+    }
 }
 
 /// Resolves the submit policy and submit key for a focused external application.

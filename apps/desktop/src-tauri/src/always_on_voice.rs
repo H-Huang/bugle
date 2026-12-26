@@ -4,7 +4,8 @@
 //! zero-clip Live Dictation (+ Smart Turn auto-submit) ONLY when:
 //! 1. Always-On Voice Type is enabled and not muted (toggle Mute/Unmute via HUD controls,
 //!    tray menu, or `⌥⇧M` / `Alt+Shift+M`; `⌥Space` always starts/stops manual dictation).
-//! 2. Call Mode is inactive and Anchor Pill is not dictating.
+//! 2. Transcript Mic (`call_mic_active`) is inactive and Anchor Pill is not dictating.
+//!    (Having the system-audio Transcript drawer open with "Your Mic" off keeps Always-On armed.)
 //! 3. The focused window is not Privacy-Guarded / redacted and is not the HUD itself.
 //! 4. macOS Accessibility confirms the cursor is inside a non-password editable text input
 //!    (`focused_element_editable == Some(true)` — `AXSecureTextField` always returns `Some(false)`).
@@ -18,6 +19,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use chrono::Utc;
 use perception::{inspect_focused_element_editable, inspect_focused_window_basic};
 use shared_types::{
     ActiveWindowInfo, AlwaysOnVoiceScope, AlwaysOnVoiceStatus, HudEvent, SttProviderKind,
@@ -133,7 +135,13 @@ pub struct AlwaysOnEligibilityInput<'a> {
     pub enabled: bool,
     pub muted: bool,
     pub provider_supported: bool,
-    pub call_mode_active: bool,
+    /// True only when the Transcript's "Your Mic" toggle is actively recording the user's
+    /// microphone into the call transcript (passive system-audio Transcript viewing stays armed).
+    pub call_mic_active: bool,
+    /// True when computer context detects an active meeting/call (Zoom, Meet, Teams, FaceTime,
+    /// Huddle focused, OR a recent meeting window with live system-audio speech in the background).
+    /// Passive video/media playback (YouTube, courses, podcasts) leaves this `false`.
+    pub active_meeting_context: bool,
     pub window_redacted: bool,
     pub hud_focused: bool,
     pub anchor_pill_dictating: bool,
@@ -144,6 +152,8 @@ pub struct AlwaysOnEligibilityInput<'a> {
     pub window_title: &'a str,
     pub url: Option<&'a str>,
     pub auto_submit_apps: &'a [String],
+    /// Optional policy override from a matched non-generic App Adapter (`voice.alwaysOnEligible`).
+    pub adapter_always_on_eligible: Option<bool>,
 }
 
 /// Pure eligibility gate deciding whether Always-On Voice Type is currently armed for the
@@ -158,8 +168,11 @@ pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>
     if !input.provider_supported {
         return (false, "Requires Local Whisper".to_string());
     }
-    if input.call_mode_active {
-        return (false, "Paused in Call Mode".to_string());
+    if input.call_mic_active {
+        return (false, "Paused · Transcript mic active".to_string());
+    }
+    if input.active_meeting_context {
+        return (false, "Paused · Active meeting".to_string());
     }
     if input.anchor_pill_dictating {
         return (false, "Anchor Pill dictating".to_string());
@@ -176,15 +189,21 @@ pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>
     if input.focused_element_editable != Some(true) {
         return (false, "Standby · Focus a text input".to_string());
     }
-    if input.scope == AlwaysOnVoiceScope::AiAndCodingAppsOnly
-        && !is_ai_or_coding_app(
-            input.app_name,
-            input.window_title,
-            input.url,
-            input.auto_submit_apps,
-        )
-    {
-        return (false, "Standby · AI & coding apps only".to_string());
+    if input.scope == AlwaysOnVoiceScope::AiAndCodingAppsOnly {
+        let eligible = match input.adapter_always_on_eligible {
+            Some(flag) => flag,
+            None => is_ai_or_coding_app(
+                input.app_name,
+                input.window_title,
+                input.url,
+                input.auto_submit_apps,
+            ),
+        };
+        if !eligible {
+            return (false, "Standby · AI & coding apps only".to_string());
+        }
+    } else if input.adapter_always_on_eligible == Some(false) {
+        return (false, "Standby · Disabled by app adapter".to_string());
     }
     let app_label = input.app_name.trim();
     if app_label.is_empty() {
@@ -203,7 +222,7 @@ pub fn compute_always_on_voice_status(
         (s.stt.clone(), s.privacy.clone())
     };
     let muted = state.always_on_voice_muted.load(Ordering::Relaxed);
-    let call_mode_active = state.call_mode_active.load(Ordering::Relaxed);
+    let call_mic_active = state.call_mic_active.load(Ordering::Relaxed);
     let hud_focused = state.hud_focused.load(Ordering::Relaxed);
     let anchor_pill_dictating = state.anchor_pill_dictation.lock().is_some();
     let active = state
@@ -216,28 +235,82 @@ pub fn compute_always_on_voice_status(
         .cloned()
         .or_else(|| state.focused_window.read().clone());
 
-    let (window_redacted, dictate_ready, app_name, window_title, url, focused_editable) =
-        match win {
-            Some(w) => {
-                let (_, redaction_reason) = scrub_window_if_redacted(w.clone(), &privacy_cfg);
-                let dictate_ok = should_voice_dictate_to_focused_app_for_window(state, Some(&w));
-                (
-                    redaction_reason.is_some(),
-                    dictate_ok,
-                    w.app_name,
-                    w.window_title,
-                    w.url,
-                    w.focused_element_editable,
-                )
-            }
-            None => (false, false, String::new(), String::new(), None, None),
-        };
+    let (
+        window_redacted,
+        dictate_ready,
+        app_name,
+        window_title,
+        url,
+        focused_editable,
+        adapter_always_on_eligible,
+        focused_is_meeting,
+    ) = match win {
+        Some(w) => {
+            let (_, redaction_reason) = scrub_window_if_redacted(w.clone(), &privacy_cfg);
+            let dictate_ok = should_voice_dictate_to_focused_app_for_window(state, Some(&w));
+            let resolved = state.adapter_registry.resolve(&w);
+            let is_meeting = context_engine::is_meeting_window(&w)
+                || resolved.category == hud_sdk::AdapterCategory::Meeting;
+            let adapter_override = if resolved.adapter_id != "generic" {
+                if resolved.category == hud_sdk::AdapterCategory::Meeting
+                    || resolved.voice.speech_mode != hud_sdk::AdapterSpeechMode::NaturalLanguage
+                {
+                    Some(false)
+                } else if resolved.voice.always_on_eligible {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (
+                redaction_reason.is_some(),
+                dictate_ok,
+                w.app_name,
+                w.window_title,
+                w.url,
+                w.focused_element_editable,
+                adapter_override,
+                is_meeting,
+            )
+        }
+        None => (false, false, String::new(), String::new(), None, None, None, false),
+    };
+
+    // Distinguish an active background meeting from passive video watching (YouTube, courses, etc.):
+    // 1. Computer-wide hardware + multi-monitor activity cache (0 ms read: external mic in use,
+    //    camera active with meeting/browser, or visible meeting window on another monitor playing audio).
+    // 2. Fallback: a meeting window in the last 3 windows while system audio is actively speaking.
+    let computer_meeting_app =
+        context_engine::detect_active_meeting_from_activity(&state.computer_activity.read());
+    let recent_system_speech = state
+        .last_system_speech_at
+        .lock()
+        .is_some_and(|ts| (Utc::now() - ts).num_seconds() <= 45);
+    let background_meeting_live = !focused_is_meeting
+        && (computer_meeting_app.is_some()
+            || (state.sys_audio.is_active()
+                && recent_system_speech
+                && state
+                    .recent_windows
+                    .lock()
+                    .list()
+                    .iter()
+                    .take(3)
+                    .any(|entry| {
+                        context_engine::is_meeting_window(&entry.window)
+                            || state.adapter_registry.resolve(&entry.window).category
+                                == hud_sdk::AdapterCategory::Meeting
+                    })));
+    let active_meeting_context = focused_is_meeting || background_meeting_live;
 
     let (armed, reason) = evaluate_always_on_voice_eligibility(&AlwaysOnEligibilityInput {
         enabled: stt_cfg.always_on_voice_type,
         muted,
         provider_supported: stt_cfg.provider == SttProviderKind::LocalWhisper,
-        call_mode_active,
+        call_mic_active,
+        active_meeting_context,
         window_redacted,
         hud_focused,
         anchor_pill_dictating,
@@ -248,6 +321,7 @@ pub fn compute_always_on_voice_status(
         window_title: &window_title,
         url: url.as_deref(),
         auto_submit_apps: &stt_cfg.dictation_auto_submit_apps,
+        adapter_always_on_eligible,
     });
 
     AlwaysOnVoiceStatus {
@@ -409,6 +483,33 @@ pub async fn toggle_always_on_voice_mute(
     set_always_on_voice_muted_internal(state.inner(), next).await
 }
 
+/// Low-frequency (~1.5 s) background OS activity watcher (all visible windows across displays,
+/// external audio input/output processes, and camera-in-use metadata). Runs off the audio/speech
+/// path and updates `state.computer_activity` so dictation reads it in nanoseconds (0 ms latency).
+pub fn spawn_computer_activity_watcher(state: AppState) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_meeting: Option<String> = None;
+        loop {
+            if let Ok(snap) = tokio::task::spawn_blocking(perception::inspect_computer_activity).await
+            {
+                let detected = context_engine::detect_active_meeting_from_activity(&snap);
+                if detected != last_meeting {
+                    tracing::debug!(
+                        active_meeting = ?detected,
+                        visible_windows = snap.visible_windows.len(),
+                        external_mic_in_use = snap.external_mic_in_use,
+                        camera_in_use = snap.camera_in_use,
+                        "computer activity meeting context updated"
+                    );
+                    last_meeting = detected;
+                }
+                *state.computer_activity.write() = snap;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        }
+    });
+}
+
 /// Background standby watcher:
 /// - Tracks status transitions cleanly for the HUD pill (no polling spam).
 /// - On Silero-verified speech onset while focused on an eligible editable text input,
@@ -432,13 +533,14 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
 
             if !status.enabled
                 || status.muted
-                || state.call_mode_active.load(Ordering::Relaxed)
+                || state.call_mic_active.load(Ordering::Relaxed)
                 || state.audio.is_recording()
                 || state.voice_stopping.load(Ordering::Relaxed)
                 || state.ptt_start_in_flight.load(Ordering::Relaxed)
                 || state.live_dictation.lock().is_some()
                 || state.anchor_pill_dictation.lock().is_some()
                 || state.voice_flag.lock().is_some()
+                || state.owner_enroll_capture_active.load(Ordering::Relaxed)
             {
                 continue;
             }
@@ -491,14 +593,36 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 continue;
             }
 
-            // Gate on local Silero VAD (~1 ms CPU, 0% Metal GPU) so keyboard clacks, clicks,
-            // coughs, or fan noise never wake Live Dictation or touch the Metal GPU.
-            let is_human_speech = tokio::task::spawn_blocking(move || {
-                perception::passes_silero_speech_gate(&pcm_16k)
+            // Gate on local Silero VAD (~1 ms CPU, 0% Metal GPU) AND optional Own-Voice Print
+            // verification (~1.7 ms Apple Neural Engine, 0% Metal GPU) inside a single blocking
+            // hop so neither clicks nor YouTube/roommate voices ever wake Live Dictation.
+            let (vp_enabled, vp_threshold) = {
+                let s = state.settings.read();
+                (
+                    s.stt.owner_voice_lock_enabled,
+                    s.stt.owner_voice_lock_threshold,
+                )
+            };
+            let check_owner_vp = vp_enabled && state.has_active_owner_voiceprint();
+            let state_for_gate = state.clone();
+            let gate_res = tokio::task::spawn_blocking(move || {
+                if !perception::passes_silero_speech_gate(&pcm_16k) {
+                    return (false, None, pcm_16k.len());
+                }
+                if !check_owner_vp {
+                    return (true, None, pcm_16k.len());
+                }
+                let outcome = crate::owner_voice::verify_owner_pcm(
+                    &state_for_gate,
+                    &pcm_16k,
+                    vp_threshold,
+                );
+                (true, outcome, pcm_16k.len())
             })
             .await
-            .unwrap_or(false);
+            .unwrap_or((false, None, 0));
 
+            let (is_human_speech, owner_outcome, snap_len) = gate_res;
             if !is_human_speech {
                 // Only defer until more samples arrive if it's a very short transient; once we've
                 // inspected >0.6s of non-speech in this epoch, ignore the rest of the epoch.
@@ -507,6 +631,25 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                     last_checked_window_sig = live_sig;
                 }
                 continue;
+            }
+            if check_owner_vp {
+                if let Some(outcome) = owner_outcome {
+                    if !outcome.is_accepted() {
+                        tracing::info!(
+                            similarity = format!("{:.3}", outcome.similarity()),
+                            rival = ?outcome.rival_similarity(),
+                            threshold = format!("{:.2}", vp_threshold),
+                            "always-on voice lock rejected non-owner speech before wake"
+                        );
+                        last_checked_epoch = epoch;
+                        last_checked_window_sig = live_sig;
+                        continue;
+                    }
+                } else if snap_len < dictation_core::OWNER_VERIFY_MIN_SAMPLES {
+                    // Wait ~100–250ms for 0.5s of speech to accumulate in the VAD ring so ANE
+                    // verification runs before waking (start_from_vad preserves full pre-roll).
+                    continue;
+                }
             }
 
             // Acquire the same CAS guard as manual `⌥Space` so hotkey presses never race.
@@ -528,7 +671,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 Ok(seed_samples) => {
                     if state.voice_session_gen.load(Ordering::SeqCst) != my_gen
                         || state.always_on_voice_muted.load(Ordering::Relaxed)
-                        || state.call_mode_active.load(Ordering::Relaxed)
+                        || state.call_mic_active.load(Ordering::Relaxed)
                     {
                         let audio_abort = state.audio.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -598,7 +741,8 @@ mod tests {
             enabled: true,
             muted: false,
             provider_supported: true,
-            call_mode_active: false,
+            call_mic_active: false,
+            active_meeting_context: false,
             window_redacted: false,
             hud_focused: false,
             anchor_pill_dictating: false,
@@ -609,6 +753,7 @@ mod tests {
             window_title: "computer-hud",
             url: None,
             auto_submit_apps: apps,
+            adapter_always_on_eligible: None,
         }
     }
 
@@ -638,10 +783,35 @@ mod tests {
         assert!(!armed);
         assert!(reason.contains("Privacy Guard"));
 
-        // Call Mode active -> NEVER arms
-        let mut call = base_input(&apps);
-        call.call_mode_active = true;
-        assert!(!evaluate_always_on_voice_eligibility(&call).0);
+        // Custom third-party coding adapter opts a non-builtin app into AI-and-coding scope
+        let mut custom_coding = base_input(&apps);
+        custom_coding.scope = AlwaysOnVoiceScope::AiAndCodingAppsOnly;
+        custom_coding.app_name = "MyCustomAgentIDE";
+        custom_coding.adapter_always_on_eligible = Some(true);
+        assert!(evaluate_always_on_voice_eligibility(&custom_coding).0);
+
+        // Meeting adapter explicitly suppresses always-on voice even in AllEditableInputs
+        let mut meeting = base_input(&apps);
+        meeting.app_name = "Zoom";
+        meeting.adapter_always_on_eligible = Some(false);
+        let (armed, reason) = evaluate_always_on_voice_eligibility(&meeting);
+        assert!(!armed);
+        assert!(reason.contains("adapter"));
+
+        // Transcript "Your Mic" actively recording -> NEVER arms (passive system-audio Transcript
+        // with call_mic_active=false stays armed so users can dictate while watching videos).
+        let mut call_mic = base_input(&apps);
+        call_mic.call_mic_active = true;
+        let (armed, reason) = evaluate_always_on_voice_eligibility(&call_mic);
+        assert!(!armed);
+        assert!(reason.contains("Transcript mic"));
+
+        // Active meeting context (Zoom/Meet/Teams focused or live background meeting call) -> NEVER arms
+        let mut active_meeting = base_input(&apps);
+        active_meeting.active_meeting_context = true;
+        let (armed, reason) = evaluate_always_on_voice_eligibility(&active_meeting);
+        assert!(!armed);
+        assert!(reason.contains("Active meeting"));
 
         // Muted via ⌥Space -> NEVER arms
         let mut muted = base_input(&apps);

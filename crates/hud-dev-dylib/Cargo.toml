@@ -6,8 +6,10 @@ description = "Dev-only dynamic library bundling heavy unchanging third-party de
 
 [lib]
 # Bevy-style dynamic linking container: links heavy unchanging third-party crates
-# (ort, whisper-rs, candle, tauri, tokio, reqwest, rusqlite, image, xcap, etc.)
-# once into a shared dylib so incremental `pnpm dev` rebuilds only link workspace crates.
+# (ort, whisper-rs, candle, tauri, tokio, reqwest, image, xcap, etc.)
+# once into a shared dylib so incremental `pnpm dev` / `cargo t-fast` rebuilds only link workspace crates.
+# Note: `rusqlite` is intentionally omitted because its bundled static C `libsqlite3.a` symbols
+# are dead-stripped when re-exported from a dylib without direct calls.
 # NEVER enabled in default or release (`tauri build`) profiles.
 crate-type = ["dylib"]
 test = false

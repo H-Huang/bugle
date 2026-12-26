@@ -126,6 +126,120 @@ pub struct SelectedTextInfo {
     pub mouse_y: f64,
 }
 
+/// Fast (<1ms on macOS) computer-wide activity probe across all displays:
+/// collects visible on-screen windows, external active audio input/output apps, and camera status.
+/// Runs on a slow (~1.5s) background cadence and never blocks the dictation/speech path.
+pub fn inspect_computer_activity() -> shared_types::ComputerActivitySnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(json) = crate::macos_ffi::macos_computer_activity_json() {
+            if let Ok(snap) = serde_json::from_str::<shared_types::ComputerActivitySnapshot>(&json) {
+                return snap;
+            }
+        }
+        shared_types::ComputerActivitySnapshot::default()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        inspect_computer_activity_linux()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        shared_types::ComputerActivitySnapshot::default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_computer_activity_linux() -> shared_types::ComputerActivitySnapshot {
+    let mut snap = shared_types::ComputerActivitySnapshot::default();
+    let self_pid = std::process::id();
+
+    // Parse PulseAudio / PipeWire active capture (source-outputs) & playback (sink-inputs)
+    // via `pactl` when available; silently skipped on headless/minimal environments.
+    if let Ok(out) = std::process::Command::new("pactl")
+        .args(["list", "source-outputs"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for app in parse_pactl_stream_blocks(&text, true, self_pid) {
+                if app.is_running_input {
+                    snap.external_mic_in_use = true;
+                }
+                snap.active_audio_apps.push(app);
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("pactl")
+        .args(["list", "sink-inputs"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for app in parse_pactl_stream_blocks(&text, false, self_pid) {
+                if let Some(existing) = snap.active_audio_apps.iter_mut().find(|a| a.pid == app.pid)
+                {
+                    existing.is_running_output = true;
+                } else {
+                    snap.active_audio_apps.push(app);
+                }
+            }
+        }
+    }
+    snap
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pactl_stream_blocks(
+    text: &str,
+    is_input: bool,
+    self_pid: u32,
+) -> Vec<shared_types::ActiveAudioApp> {
+    let mut out = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_pid: Option<u32> = None;
+    let mut cur_corked = false;
+
+    let flush = |out: &mut Vec<shared_types::ActiveAudioApp>,
+                 cur_name: &mut Option<String>,
+                 cur_pid: &mut Option<u32>,
+                 cur_corked: &mut bool| {
+        if !*cur_corked {
+            if let (Some(name), Some(pid)) = (cur_name.take(), cur_pid.take()) {
+                if pid > 0 && pid != self_pid && !name.is_empty() {
+                    out.push(shared_types::ActiveAudioApp {
+                        app_name: name,
+                        bundle_id: None,
+                        pid,
+                        is_running_input: is_input,
+                        is_running_output: !is_input,
+                    });
+                }
+            }
+        }
+        *cur_name = None;
+        *cur_pid = None;
+        *cur_corked = false;
+    };
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with("Source Output #") || line.starts_with("Sink Input #") {
+            flush(&mut out, &mut cur_name, &mut cur_pid, &mut cur_corked);
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("Corked:") {
+            cur_corked = val.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(val) = line.strip_prefix("application.name = ") {
+            cur_name = Some(val.trim().trim_matches('"').to_string());
+        } else if let Some(val) = line.strip_prefix("application.process.id = ") {
+            cur_pid = val.trim().trim_matches('"').parse::<u32>().ok();
+        }
+    }
+    flush(&mut out, &mut cur_name, &mut cur_pid, &mut cur_corked);
+    out
+}
+
 /// Fast (<2ms) Accessibility check for whether the currently focused element in `pid`
 /// accepts editable text input (e.g., an input box, textarea, or `contenteditable` editor).
 /// Returns `None` on non-macOS or when Accessibility permission is unavailable.
@@ -1088,5 +1202,58 @@ mod tests {
             clean_window_title_for_app("App", "●123456").as_deref(),
             Some("●123456")
         );
+    }
+
+    #[test]
+    fn parse_pactl_stream_blocks_filters_self_pid_and_corked_streams() {
+        let sample = r#"
+Source Output #11
+	Corked: no
+	Properties:
+		application.name = "Zoom"
+		application.process.id = "4200"
+Source Output #12
+	Corked: yes
+	Properties:
+		application.name = "PausedApp"
+		application.process.id = "4201"
+Source Output #13
+	Corked: no
+	Properties:
+		application.name = "Computer HUD"
+		application.process.id = "9999"
+"#;
+        let parsed = parse_pactl_stream_blocks(sample, true, 9999);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].app_name, "Zoom");
+        assert_eq!(parsed[0].pid, 4200);
+        assert!(parsed[0].is_running_input);
+        assert!(!parsed[0].is_running_output);
+    }
+
+    #[test]
+    fn inspect_computer_activity_returns_valid_snapshot_quickly() {
+        let cold_start = std::time::Instant::now();
+        let cold_snap = inspect_computer_activity();
+        let cold_elapsed = cold_start.elapsed();
+        assert!(
+            cold_elapsed < std::time::Duration::from_millis(500),
+            "cold computer activity probe should stay non-blocking: {cold_elapsed:?}"
+        );
+
+        let warm_start = std::time::Instant::now();
+        let snap = inspect_computer_activity();
+        let warm_elapsed = warm_start.elapsed();
+        assert!(
+            warm_elapsed < std::time::Duration::from_millis(100),
+            "warm computer activity probe should stay ultra-fast: {warm_elapsed:?}"
+        );
+
+        // Never include self PID in visible windows or active audio apps.
+        let self_pid = std::process::id();
+        for s in [&cold_snap, &snap] {
+            assert!(s.visible_windows.iter().all(|w| w.pid != Some(self_pid)));
+            assert!(s.active_audio_apps.iter().all(|a| a.pid != self_pid));
+        }
     }
 }

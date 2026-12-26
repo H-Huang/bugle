@@ -4,6 +4,7 @@ members = [
     "crates/shared-types",
     "crates/hud-sdk",
     "crates/dictation-core",
+    "crates/desktop-core",
     "crates/embedded-llm",
     "crates/perception",
     "crates/adapters",

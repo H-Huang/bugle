@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { AudioLevelBars } from "./AudioLevelBars";
+import { Keycap } from "../components/Keycap";
 import type { AgentTargetKind, PromptPreset, VoiceState } from "../types";
 
 const PROMPT_VOICE_SCALES = [0.5, 1.0, 0.7] as const;
@@ -25,6 +26,8 @@ interface Props {
   pttHotkeyLabel: string;
   sendAskHotkeyLabel?: string;
   captureAskHotkeyLabel: string;
+  copyBriefHotkeyLabel?: string;
+  shortcutBadgesVisible?: boolean;
   askSendKeyword?: string | null;
   codePresets: PromptPreset[];
   activePresetId?: string;
@@ -49,6 +52,8 @@ export const PromptBar = memo(function PromptBar({
   pttHotkeyLabel,
   sendAskHotkeyLabel,
   captureAskHotkeyLabel,
+  copyBriefHotkeyLabel,
+  shortcutBadgesVisible = false,
   askSendKeyword,
   codePresets,
   activePresetId,
@@ -149,45 +154,46 @@ export const PromptBar = memo(function PromptBar({
             : "border-white/12 focus-within:border-sky-400/50"
         }`}
       >
-        {!callActive && (
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={onToggleVoice}
-            disabled={voiceState === "transcribing"}
-            aria-label={
-              voiceState === "listening"
-                ? "Stop recording and send"
-                : "Speak to HUD"
-            }
-            title={`Speak (${pttHotkeyLabel})`}
-            className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition disabled:opacity-60 ${
-              voiceState === "listening"
-                ? "bg-rose-500/25 text-rose-100"
-                : voiceState === "transcribing"
-                  ? "bg-amber-500/20 text-amber-200"
-                  : "text-slate-300 hover:bg-white/10 hover:text-white"
-            }`}
-          >
-            {voiceState === "listening" ? (
-              <>
-                <MicOff className="h-3.5 w-3.5 text-rose-300" />
-                <AudioLevelBars
-                  channel="voice"
-                  scales={PROMPT_VOICE_SCALES}
-                  gain={3.2}
-                  minRatio={0.22}
-                  className="flex h-3 items-end gap-[2px]"
-                  barClassName="w-[2px] rounded-full bg-rose-300 transition-transform duration-75"
-                />
-              </>
-            ) : voiceState === "transcribing" ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Mic className="h-3.5 w-3.5 text-rose-300/90" />
-            )}
-          </button>
-        )}
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onToggleVoice}
+          disabled={voiceState === "transcribing"}
+          aria-label={
+            voiceState === "listening"
+              ? "Stop recording and send"
+              : "Speak to HUD"
+          }
+          title={`Speak (${pttHotkeyLabel})`}
+          className={`relative inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition disabled:opacity-60 ${
+            voiceState === "listening"
+              ? "bg-rose-500/25 text-rose-100"
+              : voiceState === "transcribing"
+                ? "bg-amber-500/20 text-amber-200"
+                : "text-slate-300 hover:bg-white/10 hover:text-white"
+          }`}
+        >
+          {voiceState === "listening" ? (
+            <>
+              <MicOff className="h-3.5 w-3.5 text-rose-300" />
+              <AudioLevelBars
+                channel="voice"
+                scales={PROMPT_VOICE_SCALES}
+                gain={3.2}
+                minRatio={0.22}
+                className="flex h-3 items-end gap-[2px]"
+                barClassName="w-[2px] rounded-full bg-rose-300 transition-transform duration-75"
+              />
+            </>
+          ) : voiceState === "transcribing" ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Mic className="h-3.5 w-3.5 text-rose-300/90" />
+          )}
+          {shortcutBadgesVisible && (
+            <Keycap label={pttHotkeyLabel} size="xs" tone="rose" />
+          )}
+        </button>
 
         <input
           aria-label="Prompt input"
@@ -222,8 +228,12 @@ export const PromptBar = memo(function PromptBar({
             onClick={() => void handleCopyBrief()}
             disabled={copyingBrief}
             aria-label="Copy agent brief"
-            title="Copy slim agent brief + screenshot path to clipboard"
-            className="shrink-0 rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white disabled:opacity-50"
+            title={
+              copyBriefHotkeyLabel
+                ? `Copy slim agent brief + screenshot path to clipboard (${copyBriefHotkeyLabel})`
+                : "Copy slim agent brief + screenshot path to clipboard"
+            }
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white disabled:opacity-50"
           >
             {copyingBrief ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -231,6 +241,9 @@ export const PromptBar = memo(function PromptBar({
               <Check className="h-3.5 w-3.5 text-emerald-400" />
             ) : (
               <ClipboardCopy className="h-3.5 w-3.5" />
+            )}
+            {shortcutBadgesVisible && copyBriefHotkeyLabel && (
+              <Keycap label={copyBriefHotkeyLabel} size="xs" />
             )}
           </button>
         )}
@@ -241,23 +254,37 @@ export const PromptBar = memo(function PromptBar({
             onMouseDown={(e) => e.preventDefault()}
             onClick={onCancelStream}
             aria-label="Stop streaming"
-            className="shrink-0 rounded-lg bg-rose-500/20 p-1.5 text-rose-200 hover:bg-rose-500/30"
-            title="Stop"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500/20 p-1.5 text-rose-200 hover:bg-rose-500/30"
+            title="Stop (Esc)"
           >
             <Square className="h-3.5 w-3.5 fill-current" />
+            {shortcutBadgesVisible && (
+              <Keycap label="Esc" size="xs" tone="rose" />
+            )}
           </button>
         ) : (
           <button
             type="submit"
             disabled={submitting}
             aria-label="Send prompt with screen"
-            className="shrink-0 rounded-lg bg-sky-500/25 p-1.5 text-sky-100 transition hover:bg-sky-500/35 disabled:opacity-50"
-            title={`Capture screen & ask (${captureAskHotkeyLabel})`}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-500/25 p-1.5 text-sky-100 transition hover:bg-sky-500/35 disabled:opacity-50"
+            title={
+              promptInput.trim()
+                ? "Send prompt (⏎)"
+                : `Capture screen & ask (${captureAskHotkeyLabel})`
+            }
           >
             {promptInput.trim() ? (
               <Send className="h-3.5 w-3.5" />
             ) : (
               <Camera className="h-3.5 w-3.5" />
+            )}
+            {shortcutBadgesVisible && (
+              <Keycap
+                label={promptInput.trim() ? "⏎" : captureAskHotkeyLabel}
+                size="xs"
+                tone="sky"
+              />
             )}
           </button>
         )}

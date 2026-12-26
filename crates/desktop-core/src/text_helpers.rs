@@ -1,0 +1,1086 @@
+//! Pure-Rust text, formatting, routing, and decision helpers used by `computer-hud-desktop`.
+
+use chrono::{DateTime, Utc};
+use shared_types::{
+    ActiveWindowInfo, AgentTargetKind, AppSettings, HotkeyConfig, HudCard, HudCardStatus,
+    SttConfig, SttProviderKind, TranscriptSegment,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveContextTransition {
+    /// Same app/context (or transient missing granular key) — do nothing.
+    Unchanged,
+    /// Same app/PID just received its first granular context key from the background poller
+    /// (`None -> Some(...)`) — enrich card metadata/subtitle in-place without splitting or
+    /// resetting the Whisper audio window mid-sentence.
+    EnrichInPlace,
+    /// Genuine switch to a different app/PID or a different granular worktree/pane/channel/tab —
+    /// seal the previous card and isolate the new context's audio & typing buffer.
+    SwitchContext,
+}
+
+pub fn classify_live_context_transition(
+    current_pid: Option<u32>,
+    current_context_key: Option<&str>,
+    latest_pid: Option<u32>,
+    latest_context_key: Option<&str>,
+) -> LiveContextTransition {
+    let pid_changed = match (current_pid, latest_pid) {
+        (Some(cur), Some(next)) => cur != next,
+        _ => false,
+    };
+    if pid_changed {
+        return LiveContextTransition::SwitchContext;
+    }
+    match (current_context_key, latest_context_key) {
+        (Some(cur), Some(next)) if cur != next => LiveContextTransition::SwitchContext,
+        (None, Some(_)) => LiveContextTransition::EnrichInPlace,
+        _ => LiveContextTransition::Unchanged,
+    }
+}
+
+pub fn replace_excerpt_in_text(full_text: &str, excerpt: &str, replacement: &str) -> String {
+    let rep = replacement.trim();
+    let exc = excerpt.trim();
+    if rep.is_empty() {
+        return full_text.trim().to_string();
+    }
+    if full_text.trim().is_empty() {
+        return rep.to_string();
+    }
+    if exc.is_empty() {
+        return full_text.trim().to_string();
+    }
+    if let Some(pos) = full_text.find(exc) {
+        let mut out = String::with_capacity(full_text.len() + rep.len());
+        out.push_str(&full_text[..pos]);
+        out.push_str(rep);
+        out.push_str(&full_text[pos + exc.len()..]);
+        return out;
+    }
+    let lower_full = full_text.to_lowercase();
+    let lower_exc = exc.to_lowercase();
+    if let Some(byte_pos) = lower_full.find(&lower_exc) {
+        if full_text.is_char_boundary(byte_pos) && full_text.is_char_boundary(byte_pos + exc.len())
+        {
+            let mut out = String::with_capacity(full_text.len() + rep.len());
+            out.push_str(&full_text[..byte_pos]);
+            out.push_str(rep);
+            out.push_str(&full_text[byte_pos + exc.len()..]);
+            return out;
+        }
+    }
+    full_text.trim().to_string()
+}
+
+pub fn extract_correction_terms(excerpt: &str, corrected: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let clean_corr = corrected.trim();
+    let clean_exc = excerpt.trim();
+    if clean_corr.len() >= 2
+        && clean_corr.len() <= 40
+        && !clean_corr.eq_ignore_ascii_case(clean_exc)
+    {
+        terms.push(clean_corr.to_string());
+    }
+    for tok in clean_corr.split_whitespace() {
+        let stripped = tok.trim_matches(|c: char| {
+            !c.is_alphanumeric() && c != '-' && c != '_' && c != '.' && c != '+'
+        });
+        if stripped.len() >= 2
+            && stripped.len() <= 40
+            && !terms.iter().any(|t| t.eq_ignore_ascii_case(stripped))
+        {
+            terms.push(stripped.to_string());
+        }
+    }
+    terms
+}
+
+pub fn normalize_base_segment_id(segment_id: &str) -> &str {
+    segment_id
+        .split_once(":phrase")
+        .map(|(base, _)| base)
+        .unwrap_or(segment_id)
+}
+
+pub fn format_window_context_display(win: &ActiveWindowInfo) -> String {
+    let app_name = win.app_name.trim();
+    let app_display = if app_name.is_empty() {
+        "focused app"
+    } else {
+        app_name
+    };
+    if let Some(ctx) = win
+        .context_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !ctx.eq_ignore_ascii_case(app_display) {
+            return format!("{app_display} · {ctx}");
+        }
+    }
+    let title = win.window_title.trim();
+    if !title.is_empty() && !title.eq_ignore_ascii_case(app_display) {
+        return format!("{app_display} · {title}");
+    }
+    app_display.to_string()
+}
+
+pub fn format_focused_paste_payload(prompt_text: &str) -> String {
+    prompt_text.trim().to_string()
+}
+
+pub fn resolve_preset(
+    settings: &AppSettings,
+    preset_override: Option<&str>,
+) -> (String, String, String) {
+    let target_id = preset_override.unwrap_or(&settings.active_preset_id);
+    if let Some(p) = settings.presets.iter().find(|p| p.id == target_id) {
+        (
+            p.name.clone(),
+            p.system_prompt.clone(),
+            p.default_user_prompt.clone(),
+        )
+    } else {
+        (
+            "HUD Assistant".to_string(),
+            "You are a concise, real-time on-screen assistant.".to_string(),
+            "Explain or answer what is currently on my screen.".to_string(),
+        )
+    }
+}
+
+pub fn format_transcript_for_prompt(transcripts: &[TranscriptSegment], max_chars: usize) -> String {
+    if transcripts.is_empty() {
+        return String::new();
+    }
+    let mut kept_rev: Vec<String> = Vec::with_capacity(transcripts.len());
+    let mut used = 0usize;
+    for t in transcripts.iter().rev() {
+        let who = t.display_speaker();
+        let line = format!("- **{who}:** {}", t.text.trim());
+        let line_len = line.len() + 1;
+        if used + line_len > max_chars && !kept_rev.is_empty() {
+            break;
+        }
+        used += line_len;
+        kept_rev.push(line);
+    }
+    kept_rev.reverse();
+    kept_rev.join("\n")
+}
+
+pub fn format_flagged_excerpts(flagged: &[String]) -> Option<String> {
+    let items: Vec<String> = flagged
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .map(|(i, s)| format!("{}. \"{}\"", i + 1, s))
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(items.join("\n"))
+    }
+}
+
+pub fn should_use_record_qa_prompt(
+    target_kind: &AgentTargetKind,
+    in_call: bool,
+    has_call_transcript: bool,
+    preset_override: Option<&str>,
+    has_explicit_prompt: bool,
+) -> bool {
+    *target_kind == AgentTargetKind::DirectVlm
+        && in_call
+        && has_call_transcript
+        && preset_override.is_none()
+        && has_explicit_prompt
+}
+
+pub fn resolve_vad_call_session_id(
+    call_mic_active: bool,
+    segment_epoch: u64,
+    mic_draining_until_epoch: u64,
+    active_or_draining_session_id: Option<u64>,
+) -> Option<u64> {
+    if call_mic_active
+        || (mic_draining_until_epoch > 0 && segment_epoch <= mic_draining_until_epoch)
+    {
+        active_or_draining_session_id
+    } else {
+        None
+    }
+}
+
+pub fn should_abort_mic_on_call_mode_start(
+    allow_auto_mic: bool,
+    call_mic_default_on: bool,
+) -> bool {
+    allow_auto_mic && call_mic_default_on
+}
+
+pub fn is_self_hud_window(win: &ActiveWindowInfo, self_pid: u32) -> bool {
+    if win.pid == Some(self_pid) {
+        return true;
+    }
+    let app = win.app_name.trim();
+    app.eq_ignore_ascii_case("Computer HUD") || app.eq_ignore_ascii_case("computer-hud-desktop")
+}
+
+pub fn resolve_voice_start_target(
+    raw_win: ActiveWindowInfo,
+    cached_external: Option<ActiveWindowInfo>,
+    self_pid: u32,
+    call_mode_active: bool,
+) -> (ActiveWindowInfo, bool) {
+    if !is_self_hud_window(&raw_win, self_pid) {
+        return (raw_win, false);
+    }
+    let raw_editable = raw_win.focused_element_editable.unwrap_or(false);
+    // When voice is triggered while Computer HUD itself is focused on the Transcript page
+    // or inside a HUD text input (e.g. PromptBar), route to Ask HUD instead of hijacking
+    // focus to an external app or deadlocking trying to OS-dictate into ourselves.
+    let force_ask_hud = call_mode_active || raw_editable;
+    let effective_win = cached_external
+        .filter(|w| !is_self_hud_window(w, self_pid))
+        .unwrap_or(raw_win);
+    (effective_win, force_ask_hud)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskKeywordStripOutcome {
+    Unchanged(String),
+    Stripped {
+        prompt: String,
+        matched_keyword: String,
+    },
+    EmptyAfterStrip {
+        matched_keyword: String,
+    },
+}
+
+pub fn active_ask_send_keyword(stt: &SttConfig) -> Option<String> {
+    if !stt.ask_send_keyword_enabled {
+        return None;
+    }
+    let spec = stt.ask_send_keyword.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    dictation_core::primary_send_keyword(spec).map(|_| spec.to_string())
+}
+
+/// Returns true when the post-pass audio tail is quiet enough to immediately execute a
+/// trailing spoken command (`"submit"`, `"send it"`, `"flag bug"`). Dual-model pause-polish
+/// passes already require >= 800ms of silence plus `!resumed_speech`, so they are inherently
+/// quiet-tailed even if steady background fan hum lifts the processed RMS above `speech_gate`.
+pub fn post_pass_tail_is_quiet(
+    was_pause_polish: bool,
+    pcm_slice: &[f32],
+    quiet_samples: usize,
+    speech_gate: f32,
+) -> bool {
+    if was_pause_polish {
+        return true;
+    }
+    let tail_start = pcm_slice.len().saturating_sub(quiet_samples);
+    pcm_slice.len() >= quiet_samples
+        && dictation_core::compute_rms(&pcm_slice[tail_start..]) < speech_gate
+}
+
+pub fn apply_ask_send_keyword_strip(transcript: &str, stt: &SttConfig) -> AskKeywordStripOutcome {
+    let Some(keyword_spec) = active_ask_send_keyword(stt) else {
+        return AskKeywordStripOutcome::Unchanged(transcript.to_string());
+    };
+    match dictation_core::match_trailing_send_keyword(transcript, &keyword_spec) {
+        Some(m) if m.stripped_prompt.is_empty() => AskKeywordStripOutcome::EmptyAfterStrip {
+            matched_keyword: m.matched_keyword,
+        },
+        Some(m) => AskKeywordStripOutcome::Stripped {
+            prompt: m.stripped_prompt,
+            matched_keyword: m.matched_keyword,
+        },
+        None => AskKeywordStripOutcome::Unchanged(transcript.to_string()),
+    }
+}
+
+pub fn should_trigger_ask_keyword_submit(
+    keyword_match: &dictation_core::TrailingKeywordMatch,
+    sample_count: usize,
+    tail_window_samples: usize,
+    had_prior_speech: bool,
+    tail_is_quiet: bool,
+) -> bool {
+    let has_prompt_before_keyword = !keyword_match.stripped_prompt.is_empty()
+        || (sample_count > tail_window_samples && had_prior_speech);
+    has_prompt_before_keyword && tail_is_quiet
+}
+
+pub fn format_hotkey_label_for_platform(spec: &str) -> String {
+    let raw = spec.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let is_mac = cfg!(target_os = "macos");
+    let parts: Vec<String> = raw
+        .split('+')
+        .map(|part| {
+            let trimmed = part.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if is_mac {
+                match lower.as_str() {
+                    "commandorcontrol" | "cmdorctrl" | "command" | "cmd" | "super" => {
+                        "⌘".to_string()
+                    }
+                    "control" | "ctrl" => "⌃".to_string(),
+                    "alt" | "option" => "⌥".to_string(),
+                    "shift" => "⇧".to_string(),
+                    "space" => "Space".to_string(),
+                    "enter" | "return" => "↩".to_string(),
+                    "slash" => "/".to_string(),
+                    _ if trimmed.len() == 1 => trimmed.to_ascii_uppercase(),
+                    _ => trimmed.to_string(),
+                }
+            } else {
+                match lower.as_str() {
+                    "commandorcontrol" | "cmdorctrl" | "control" | "ctrl" => "Ctrl".to_string(),
+                    "command" | "cmd" | "super" => "Super".to_string(),
+                    "alt" | "option" => "Alt".to_string(),
+                    "shift" => "Shift".to_string(),
+                    "space" => "Space".to_string(),
+                    "enter" | "return" => "Enter".to_string(),
+                    "slash" => "/".to_string(),
+                    _ if trimmed.len() == 1 => trimmed.to_ascii_uppercase(),
+                    _ => trimmed.to_string(),
+                }
+            }
+        })
+        .collect();
+    if is_mac {
+        parts.join("")
+    } else {
+        parts.join("+")
+    }
+}
+
+pub fn combine_ask_amend_prompt(prefix: Option<&str>, current: &str) -> String {
+    let cur = current.trim();
+    let Some(pre) = prefix.map(str::trim).filter(|s| !s.is_empty()) else {
+        return cur.to_string();
+    };
+    if cur.is_empty() {
+        return pre.to_string();
+    }
+    let pre_low = pre.to_ascii_lowercase();
+    let cur_low = cur.to_ascii_lowercase();
+    if cur_low.starts_with(&pre_low) {
+        return cur.to_string();
+    }
+    format!("{pre} {cur}")
+}
+
+pub fn is_live_call_suppressing_auto_send(
+    call_mic_active: bool,
+    focused_is_meeting: bool,
+) -> bool {
+    call_mic_active || focused_is_meeting
+}
+
+pub fn format_ask_card_hint(
+    stt: &SttConfig,
+    hotkeys: &HotkeyConfig,
+    ask_display: &str,
+) -> String {
+    let send_key = format_hotkey_label_for_platform(&hotkeys.send_ask);
+    let ptt_key = format_hotkey_label_for_platform(&hotkeys.push_to_talk);
+    let primary_kw = active_ask_send_keyword(stt)
+        .and_then(|spec| dictation_core::primary_send_keyword(&spec));
+    if stt.ask_auto_send_enabled && stt.provider == SttProviderKind::LocalWhisper {
+        return match (primary_kw, !send_key.is_empty()) {
+            (Some(kw), true) => format!(
+                "Listening about {ask_display} · auto-sends on pause, {send_key}, or say \"{kw}\""
+            ),
+            (Some(kw), false) => format!(
+                "Listening about {ask_display} · auto-sends on pause or say \"{kw}\""
+            ),
+            (None, true) => format!(
+                "Listening about {ask_display} · auto-sends on pause (or {send_key})"
+            ),
+            (None, false) => format!("Listening about {ask_display} · auto-sends on pause"),
+        };
+    }
+    match (primary_kw, !send_key.is_empty()) {
+        (Some(kw), true) => {
+            format!("Listening about {ask_display} · press {send_key} or say \"{kw}\" to send")
+        }
+        (Some(kw), false) => {
+            format!("Listening about {ask_display} · say \"{kw}\" or tap {ptt_key} to send")
+        }
+        (None, true) => {
+            format!("Listening about {ask_display} · press {send_key} or tap {ptt_key} to send")
+        }
+        (None, false) => format!("Listening about {ask_display} · tap {ptt_key} to send"),
+    }
+}
+
+pub fn format_ask_listening_message(
+    stt: &SttConfig,
+    hotkeys: &HotkeyConfig,
+    ask_app_label: &str,
+    toggled: bool,
+    clicked_mic: bool,
+) -> String {
+    let send_key = format_hotkey_label_for_platform(&hotkeys.send_ask);
+    let ptt_key = format_hotkey_label_for_platform(&hotkeys.push_to_talk);
+    let send_hint = if !send_key.is_empty() {
+        format!("press {send_key}")
+    } else {
+        format!("tap {ptt_key}")
+    };
+    let primary_kw = active_ask_send_keyword(stt)
+        .and_then(|spec| dictation_core::primary_send_keyword(&spec));
+    let can_auto_stop = stt.provider == SttProviderKind::LocalWhisper;
+    if stt.ask_auto_send_enabled && can_auto_stop {
+        let suffix = match primary_kw {
+            Some(kw) => format!("auto-sends on pause, {send_hint}, or say \"{kw}\""),
+            None => format!("auto-sends on pause ({send_hint} to send now)"),
+        };
+        if !ask_app_label.is_empty() {
+            return format!("Ask HUD ({ask_app_label}) — {suffix}");
+        }
+        return format!("Ask HUD — {suffix}");
+    }
+    if let Some(kw) = primary_kw.filter(|_| can_auto_stop) {
+        if !ask_app_label.is_empty() {
+            return format!(
+                "Ask HUD ({ask_app_label}) — {send_hint} or say \"{kw}\" to send"
+            );
+        }
+        return format!("Ask HUD — {send_hint} or say \"{kw}\" to send");
+    }
+    if clicked_mic {
+        if !ask_app_label.is_empty() {
+            format!("Ask HUD ({ask_app_label}) — {send_hint} or click Send")
+        } else {
+            format!("Ask HUD — {send_hint} or click Send")
+        }
+    } else if !ask_app_label.is_empty() {
+        if toggled {
+            format!("Ask HUD ({ask_app_label}) — {send_hint} or tap {ptt_key} to send")
+        } else {
+            format!("Ask HUD ({ask_app_label}) — release, {send_hint}, or tap {ptt_key}")
+        }
+    } else if toggled {
+        format!("Ask HUD — {send_hint} or tap {ptt_key} to send")
+    } else {
+        format!("Ask HUD — {send_hint}, release, or tap {ptt_key} to send")
+    }
+}
+
+pub fn is_stt_noise(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 3 || !trimmed.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "[blank_audio]"
+            | "(blank audio)"
+            | "[silence]"
+            | "(silence)"
+            | "[music]"
+            | "(music)"
+            | "[applause]"
+            | "thank you."
+            | "thanks for watching."
+            | "you"
+    ) || (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() < 28)
+}
+
+pub fn looks_like_call_question(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains('?') {
+        return true;
+    }
+    const CUES: &[&str] = &[
+        "what ",
+        "what's ",
+        "whats ",
+        "how ",
+        "how's ",
+        "why ",
+        "when ",
+        "where ",
+        "which ",
+        "who ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "do you ",
+        "did you ",
+        "have you ",
+        "are you ",
+        "tell me ",
+        "explain ",
+        "walk me through",
+        "thoughts on",
+        "what do you think",
+        "any questions",
+        "does that make sense",
+        "how would you",
+        "why did you",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
+}
+
+pub fn should_auto_trigger_call_copilot(
+    latest_text: &str,
+    words_since_ai: usize,
+    last_ai_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    let elapsed_secs = last_ai_at
+        .map(|prev| (now - prev).num_seconds())
+        .unwrap_or(999);
+    if elapsed_secs < 12 {
+        return false;
+    }
+    let word_count = latest_text.split_whitespace().count();
+    if looks_like_call_question(latest_text) && word_count >= 4 {
+        return true;
+    }
+    words_since_ai >= 30 && elapsed_secs >= 22
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallInspectLensSpec {
+    pub normalized: &'static str,
+    pub label: &'static str,
+    pub instruction: &'static str,
+    pub system_prompt: &'static str,
+    pub fast_text_only: bool,
+    pub context_before: usize,
+    pub context_after: usize,
+    pub fallback_recent: usize,
+    pub max_tokens_cap: Option<u32>,
+}
+
+pub fn resolve_call_inspect_lens(lens: &str) -> CallInspectLensSpec {
+    const DEEP_DIVE_SYSTEM_PROMPT: &str = "You are a sharp, real-time Call Deep-Dive Reader inside a floating desktop HUD. The user clicked a specific part of their live call transcript to read more about it in a dedicated pop-up section while the call continues. Explain concepts, references, jargon, implications, and tactics clearly and accurately in crisp scannable markdown. Avoid filler intros or apologies; jump straight into high-signal information.";
+    const FAST_DEFINE_SYSTEM_PROMPT: &str = "You are an ultra-fast live-conversation term explainer inside a floating desktop HUD. The user highlighted an unfamiliar term or phrase while talking. Give an accurate, plain-English 3-bullet card scannable in under 5 seconds. No preamble, no filler, no extra headings.";
+
+    match lens {
+        "define" => CallInspectLensSpec {
+            normalized: "define",
+            label: "Quick Define",
+            instruction: "Define the focused term or phrase below using the immediate surrounding conversation for context.\nRespond with ONLY this exact 3-bullet card (no intro, no outro, no extra headings):\n1. **What it is:** 1 plain-English sentence explaining the term or concept.\n2. **Why it matters here:** 1 concise bullet on the tradeoff, implication, or role in this conversation.\n3. **Natural follow-up:** 1 smart, natural thing I can say or ask out loud right now.",
+            system_prompt: FAST_DEFINE_SYSTEM_PROMPT,
+            fast_text_only: true,
+            context_before: 2,
+            context_after: 2,
+            fallback_recent: 4,
+            max_tokens_cap: Some(280),
+        },
+        "critique" => CallInspectLensSpec {
+            normalized: "critique",
+            label: "Critique",
+            instruction: "Critically evaluate the focused transcript excerpt below—stress-test the reasoning, claims, and framing using the surrounding call context and visible screen.\nFormat clearly in scannable markdown:\n### Core Claim & Strengths\n- 1-2 bullets summarizing what is solid or well-founded\n### Weaknesses, Gaps & Counterarguments\n- 2-3 sharp, concrete critiques (flawed logic, missing evidence, edge cases, or better alternatives)\n### How to Push Back Constructively\n- 1-2 concise ways to challenge or sharpen this point live",
+            system_prompt: DEEP_DIVE_SYSTEM_PROMPT,
+            fast_text_only: false,
+            context_before: 6,
+            context_after: 4,
+            fallback_recent: 16,
+            max_tokens_cap: None,
+        },
+        "reply" => CallInspectLensSpec {
+            normalized: "reply",
+            label: "How to Reply",
+            instruction: "Help me respond directly to the focused transcript excerpt below, taking the surrounding call context and visible screen into account.\nFormat clearly in scannable markdown:\n### What You Can Say\n- 2-3 natural, directly speakable talking points\n### Concise One-Liner\n- One crisp sentence if I only have 5 seconds\n### Tone & Framing Tip\n- 1 short tactical note on nuance or what to emphasize",
+            system_prompt: DEEP_DIVE_SYSTEM_PROMPT,
+            fast_text_only: false,
+            context_before: 6,
+            context_after: 4,
+            fallback_recent: 16,
+            max_tokens_cap: None,
+        },
+        "questions" => CallInspectLensSpec {
+            normalized: "questions",
+            label: "Follow-up Questions",
+            instruction: "Suggest the sharpest follow-up questions I can ask specifically about the focused transcript excerpt below.\nFormat clearly in scannable markdown:\n### Clarifying Questions\n- 2-3 direct questions to nail down specifics, definitions, or expectations\n### Deeper Technical / Strategic Probes\n- 2-3 thoughtful questions that uncover trade-offs, edge cases, or hidden constraints",
+            system_prompt: DEEP_DIVE_SYSTEM_PROMPT,
+            fast_text_only: false,
+            context_before: 6,
+            context_after: 4,
+            fallback_recent: 16,
+            max_tokens_cap: None,
+        },
+        "risks" => CallInspectLensSpec {
+            normalized: "risks",
+            label: "Risks & Fact-Check",
+            instruction: "Critically examine the focused transcript excerpt below for assumptions, edge cases, blind spots, or claims worth verifying.\nFormat clearly in scannable markdown:\n### Hidden Assumptions & Trade-offs\n- 2-3 crisp bullets\n### Things to Verify / Watch Out For\n- 2-3 concrete checks, potential pitfalls, or counter-considerations",
+            system_prompt: DEEP_DIVE_SYSTEM_PROMPT,
+            fast_text_only: false,
+            context_before: 6,
+            context_after: 4,
+            fallback_recent: 16,
+            max_tokens_cap: None,
+        },
+        "custom" => CallInspectLensSpec {
+            normalized: "custom",
+            label: "Custom Deep Dive",
+            instruction: "Answer my specific question about the focused transcript excerpt below, grounded in the surrounding call context and visible screen. Be direct, thorough yet easy to scan during a live call.",
+            system_prompt: DEEP_DIVE_SYSTEM_PROMPT,
+            fast_text_only: false,
+            context_before: 6,
+            context_after: 4,
+            fallback_recent: 16,
+            max_tokens_cap: None,
+        },
+        _ => CallInspectLensSpec {
+            normalized: "explain",
+            label: "Deep Dive",
+            instruction: "Give me a clear, helpful deep-dive explanation of the focused transcript excerpt below so I can quickly read and understand every detail during the call.\nFormat clearly in scannable markdown:\n### What This Means\n- Plain-English explanation of the point, concept, or reference\n### Key Concepts & Background\n- Break down any jargon, acronyms, architecture, or implicit context mentioned (omit if self-explanatory)\n### Why It Matters in This Call\n- 1-2 bullets tying it to the surrounding conversation and visible screen",
+            system_prompt: DEEP_DIVE_SYSTEM_PROMPT,
+            fast_text_only: false,
+            context_before: 6,
+            context_after: 4,
+            fallback_recent: 16,
+            max_tokens_cap: None,
+        },
+    }
+}
+
+/// Returns the most recent dictated phrase (within 120s) from the HUD card feed so explicit
+/// post-input context attachment can route against what the user just spoke.
+pub fn recent_dictation_hint_from_cards(cards: &[HudCard], now: DateTime<Utc>) -> String {
+    for card in cards {
+        let is_voice_card = card.source == "live-dictation"
+            || card.source == "voice"
+            || card.source.starts_with("voice:");
+        if !is_voice_card || card.status == HudCardStatus::Error {
+            continue;
+        }
+        let age_secs = (now - card.created_at).num_seconds();
+        if !(0..=120).contains(&age_secs) {
+            continue;
+        }
+        let raw = card
+            .markdown
+            .split("\n\n[HUD Context")
+            .next()
+            .unwrap_or(&card.markdown)
+            .trim();
+        if !raw.is_empty() {
+            return raw.to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn is_record_conversation_card(card: &HudCard) -> bool {
+    if card.source.starts_with("call-inspect:") {
+        return false;
+    }
+    card.source.starts_with("call:")
+        || card
+            .metadata
+            .get("targetMode")
+            .and_then(|v| v.as_str())
+            == Some("call")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PttPressAction {
+    StartDictation,
+    StopActiveDictation,
+    ToggleMeetingMic,
+    IgnoreWhileHeld,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use serde_json::json;
+    use shared_types::{TranscriptSource, TranscriptSpeaker};
+
+    #[test]
+    fn detects_call_questions_and_respects_cooldown() {
+        assert!(looks_like_call_question("How would you scale this service?"));
+        assert!(looks_like_call_question(
+            "Can you walk me through your caching strategy"
+        ));
+        assert!(looks_like_call_question(
+            "Tell me about a time you handled an outage"
+        ));
+        assert!(!looks_like_call_question("Okay sounds good let's move on."));
+
+        let now = Utc::now();
+        assert!(!should_auto_trigger_call_copilot(
+            "How would you handle backpressure here?",
+            10,
+            Some(now - Duration::seconds(5)),
+            now
+        ));
+        assert!(should_auto_trigger_call_copilot(
+            "How would you handle backpressure here?",
+            10,
+            Some(now - Duration::seconds(15)),
+            now
+        ));
+        assert!(should_auto_trigger_call_copilot(
+            "We migrated our billing pipeline to event sourcing last quarter.",
+            32,
+            Some(now - Duration::seconds(25)),
+            now
+        ));
+    }
+
+    #[test]
+    fn formats_focused_paste_payload_cleanly() {
+        let out = format_focused_paste_payload("  Fix this null check  ");
+        assert_eq!(out, "Fix this null check");
+        assert!(!out.contains("[Screen Context"));
+    }
+
+    #[test]
+    fn normalize_base_segment_id_strips_phrase_suffix() {
+        assert_eq!(
+            normalize_base_segment_id("abc-123:phrase:9f2a"),
+            "abc-123"
+        );
+        assert_eq!(normalize_base_segment_id("abc-123:phrase"), "abc-123");
+        assert_eq!(normalize_base_segment_id("abc-123"), "abc-123");
+    }
+
+    #[test]
+    fn initial_granular_enrichment_on_same_pid_enriches_in_place_without_splitting_sentence() {
+        assert_eq!(
+            classify_live_context_transition(Some(9354), None, Some(9354), Some("orca:pane-1")),
+            LiveContextTransition::EnrichInPlace
+        );
+        assert_eq!(
+            classify_live_context_transition(Some(9354), Some("orca:pane-1"), Some(9354), None),
+            LiveContextTransition::Unchanged
+        );
+        assert_eq!(
+            classify_live_context_transition(
+                Some(9354),
+                Some("orca:pane-1"),
+                Some(9354),
+                Some("orca:pane-1")
+            ),
+            LiveContextTransition::Unchanged
+        );
+        assert_eq!(
+            classify_live_context_transition(
+                Some(9354),
+                Some("orca:pane-1"),
+                Some(9354),
+                Some("orca:pane-2")
+            ),
+            LiveContextTransition::SwitchContext
+        );
+        assert_eq!(
+            classify_live_context_transition(Some(9354), None, Some(1234), Some("slack:general")),
+            LiveContextTransition::SwitchContext
+        );
+        assert_eq!(
+            classify_live_context_transition(Some(9354), None, Some(1234), None),
+            LiveContextTransition::SwitchContext
+        );
+    }
+
+    #[test]
+    fn record_conversation_cards_are_isolated_from_activity_log_and_inspect_cards() {
+        let auto_card = HudCard::new(
+            "Call Copilot · Live Answer",
+            Some("What is the latency budget?".into()),
+            "Target <150ms.",
+            "call:auto",
+            HudCardStatus::Done,
+        );
+        let followup_card = HudCard::new(
+            "Call Copilot · gemini",
+            Some("What did they say about timelines?".into()),
+            "Next Tuesday.",
+            "call:manual",
+            HudCardStatus::Done,
+        );
+        let mut legacy_meta_card = HudCard::new(
+            "Call Copilot",
+            None,
+            "Answer",
+            "manual",
+            HudCardStatus::Done,
+        );
+        legacy_meta_card.metadata = json!({ "targetMode": "call" });
+        let inspect_card = HudCard::new(
+            "Explain",
+            None,
+            "Deep dive",
+            "call-inspect:seg-1:explain",
+            HudCardStatus::Done,
+        );
+        let context_switch = HudCard::new(
+            "Context Switch",
+            None,
+            "Switched to Orca",
+            "context-switch",
+            HudCardStatus::Done,
+        );
+        let dictation_card = HudCard::new(
+            "Dictated to App",
+            None,
+            "Hello world",
+            "live-dictation",
+            HudCardStatus::Done,
+        );
+
+        assert!(is_record_conversation_card(&auto_card));
+        assert!(is_record_conversation_card(&followup_card));
+        assert!(is_record_conversation_card(&legacy_meta_card));
+        assert!(!is_record_conversation_card(&inspect_card));
+        assert!(!is_record_conversation_card(&context_switch));
+        assert!(!is_record_conversation_card(&dictation_card));
+    }
+
+    #[test]
+    fn format_transcript_and_flagged_excerpts_prioritize_recent_lines_and_clean_flags() {
+        let segs = vec![
+            TranscriptSegment::new(
+                TranscriptSpeaker::System,
+                TranscriptSource::SystemAudio,
+                "Old intro line that should be dropped when cap is tiny".to_string(),
+            ),
+            TranscriptSegment::new(
+                TranscriptSpeaker::User,
+                TranscriptSource::Vad,
+                "Question about latency".to_string(),
+            ),
+            TranscriptSegment::new(
+                TranscriptSpeaker::System,
+                TranscriptSource::SystemAudio,
+                "p99 is 45ms".to_string(),
+            ),
+        ];
+        let trimmed = format_transcript_for_prompt(&segs, 60);
+        assert!(!trimmed.contains("Old intro line"));
+        assert!(trimmed.contains("- **You:** Question about latency"));
+        assert!(trimmed.contains("- **Them:** p99 is 45ms"));
+
+        let empty_flags = format_flagged_excerpts(&["   ".to_string(), "".to_string()]);
+        assert!(empty_flags.is_none());
+
+        let flags = format_flagged_excerpts(&[
+            "Them: p99 is 45ms".to_string(),
+            "  ".to_string(),
+            "You: Question about latency".to_string(),
+        ])
+        .expect("should format non-empty flags");
+        assert!(flags.contains("1. \"Them: p99 is 45ms\""));
+        assert!(flags.contains("2. \"You: Question about latency\""));
+    }
+
+    #[test]
+    fn resolve_call_inspect_define_lens_uses_fast_three_bullet_spec() {
+        let define = resolve_call_inspect_lens("define");
+        assert_eq!(define.normalized, "define");
+        assert_eq!(define.label, "Quick Define");
+        assert!(define.fast_text_only);
+        assert_eq!(define.context_before, 2);
+        assert_eq!(define.context_after, 2);
+        assert_eq!(define.max_tokens_cap, Some(280));
+        assert!(define.instruction.contains("What it is:"));
+        assert!(define.instruction.contains("Why it matters here:"));
+        assert!(define.instruction.contains("Natural follow-up:"));
+
+        let explain = resolve_call_inspect_lens("explain");
+        assert_eq!(explain.normalized, "explain");
+        assert!(!explain.fast_text_only);
+        assert_eq!(explain.max_tokens_cap, None);
+
+        let unknown = resolve_call_inspect_lens("unknown-lens");
+        assert_eq!(unknown.normalized, "explain");
+        assert!(!unknown.fast_text_only);
+    }
+
+    #[test]
+    fn hands_free_vad_and_live_dictation_coexist_with_dashcam_system_audio() {
+        assert_eq!(resolve_vad_call_session_id(false, 10, 0, Some(42)), None);
+        assert_eq!(resolve_vad_call_session_id(true, 10, 0, Some(42)), Some(42));
+        assert_eq!(resolve_vad_call_session_id(true, 10, 0, None), None);
+        assert_eq!(resolve_vad_call_session_id(false, 10, 10, Some(42)), Some(42));
+        assert_eq!(resolve_vad_call_session_id(false, 9, 10, Some(42)), Some(42));
+        assert_eq!(resolve_vad_call_session_id(false, 11, 10, Some(42)), None);
+
+        assert!(!should_abort_mic_on_call_mode_start(false, true));
+        assert!(!should_abort_mic_on_call_mode_start(false, false));
+        assert!(!should_abort_mic_on_call_mode_start(true, false));
+        assert!(should_abort_mic_on_call_mode_start(true, true));
+    }
+
+    #[test]
+    fn ask_send_keyword_stripping_trigger_guards_and_hints_behave_cleanly() {
+        let mut stt = SttConfig::default();
+        assert!(stt.ask_send_keyword_enabled);
+        assert_eq!(stt.ask_send_keyword, "submit, send, send it");
+
+        assert_eq!(
+            apply_ask_send_keyword_strip("Run the unit tests, submit.", &stt),
+            AskKeywordStripOutcome::Stripped {
+                prompt: "Run the unit tests".to_string(),
+                matched_keyword: "submit".to_string(),
+            }
+        );
+
+        assert_eq!(
+            apply_ask_send_keyword_strip("Run the unit tests, send.", &stt),
+            AskKeywordStripOutcome::Stripped {
+                prompt: "Run the unit tests".to_string(),
+                matched_keyword: "send".to_string(),
+            }
+        );
+
+        assert_eq!(
+            apply_ask_send_keyword_strip("What is causing this error, send it.", &stt),
+            AskKeywordStripOutcome::Stripped {
+                prompt: "What is causing this error".to_string(),
+                matched_keyword: "send it".to_string(),
+            }
+        );
+
+        assert_eq!(
+            apply_ask_send_keyword_strip("Send it!", &stt),
+            AskKeywordStripOutcome::EmptyAfterStrip {
+                matched_keyword: "send it".to_string(),
+            }
+        );
+
+        assert_eq!(
+            apply_ask_send_keyword_strip("How do I send it to the backend?", &stt),
+            AskKeywordStripOutcome::Unchanged("How do I send it to the backend?".to_string())
+        );
+
+        stt.ask_send_keyword_enabled = false;
+        assert_eq!(
+            apply_ask_send_keyword_strip("Explain this, send it.", &stt),
+            AskKeywordStripOutcome::Unchanged("Explain this, send it.".to_string())
+        );
+        let hotkeys = shared_types::HotkeyConfig::default();
+        let disabled_msg =
+            format_ask_listening_message(&stt, &hotkeys, "Google Chrome", true, false);
+        assert!(!disabled_msg.contains("say \""));
+        let send_label = format_hotkey_label_for_platform(&hotkeys.send_ask);
+        assert!(disabled_msg.contains(&send_label));
+
+        stt.ask_send_keyword_enabled = true;
+        stt.ask_send_keyword = "over, submit".to_string();
+        let enabled_msg =
+            format_ask_listening_message(&stt, &hotkeys, "Google Chrome", true, false);
+        assert!(enabled_msg.contains("say \"over\""));
+        assert!(enabled_msg.contains(&send_label));
+        let card_hint = format_ask_card_hint(&stt, &hotkeys, "Google Chrome");
+        assert!(card_hint.contains("say \"over\""));
+        assert!(card_hint.contains("auto-sends on pause"));
+
+        stt.ask_auto_send_enabled = false;
+        let manual_hint = format_ask_card_hint(&stt, &hotkeys, "Google Chrome");
+        assert!(!manual_hint.contains("auto-sends"));
+        assert!(manual_hint.contains("say \"over\""));
+
+        assert_eq!(
+            combine_ask_amend_prompt(Some("What am I looking at?"), "Specifically the top chart."),
+            "What am I looking at? Specifically the top chart."
+        );
+        assert_eq!(
+            combine_ask_amend_prompt(
+                Some("What am I looking at"),
+                "what am I looking at on the left?"
+            ),
+            "what am I looking at on the left?"
+        );
+        assert_eq!(
+            combine_ask_amend_prompt(None, "  Explain this error  "),
+            "Explain this error"
+        );
+        assert!(card_hint.contains(&send_label));
+        assert_eq!(
+            apply_ask_send_keyword_strip("Summarize this tab submit.", &stt),
+            AskKeywordStripOutcome::Stripped {
+                prompt: "Summarize this tab".to_string(),
+                matched_keyword: "submit".to_string(),
+            }
+        );
+
+        let with_prompt = dictation_core::TrailingKeywordMatch {
+            stripped_prompt: "Summarize this".into(),
+            matched_keyword: "over".into(),
+        };
+        assert!(!should_trigger_ask_keyword_submit(
+            &with_prompt,
+            32_000,
+            96_000,
+            true,
+            false
+        ));
+        assert!(should_trigger_ask_keyword_submit(
+            &with_prompt,
+            32_000,
+            96_000,
+            true,
+            true
+        ));
+
+        let empty_in_tail = dictation_core::TrailingKeywordMatch {
+            stripped_prompt: String::new(),
+            matched_keyword: "over".into(),
+        };
+        assert!(!should_trigger_ask_keyword_submit(
+            &empty_in_tail,
+            32_000,
+            96_000,
+            true,
+            true
+        ));
+        assert!(should_trigger_ask_keyword_submit(
+            &empty_in_tail,
+            160_000,
+            96_000,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn post_pass_tail_is_quiet_honors_pause_polish_and_streaming_rms_gate() {
+        let noisy_tail = vec![0.03f32; 4_000];
+        let quiet_tail = vec![0.001f32; 4_000];
+        let short_quiet = vec![0.001f32; 1_000];
+
+        assert!(post_pass_tail_is_quiet(true, &noisy_tail, 4_000, 0.015));
+        assert!(post_pass_tail_is_quiet(true, &short_quiet, 4_000, 0.015));
+
+        assert!(!post_pass_tail_is_quiet(false, &noisy_tail, 4_000, 0.015));
+        assert!(!post_pass_tail_is_quiet(false, &short_quiet, 4_000, 0.015));
+        assert!(post_pass_tail_is_quiet(false, &quiet_tail, 4_000, 0.015));
+    }
+
+    #[test]
+    fn replace_excerpt_and_extract_correction_terms_preserve_context() {
+        let matched_text = "Today we build a Tory desktop app.";
+        let fixed = replace_excerpt_in_text(matched_text, "tory", "Tauri");
+        assert_eq!(fixed, "Today we build a Tauri desktop app.");
+
+        let terms = extract_correction_terms("Tory", "Tauri");
+        assert_eq!(terms, vec!["Tauri".to_string()]);
+    }
+}

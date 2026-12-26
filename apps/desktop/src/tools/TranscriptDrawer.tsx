@@ -20,11 +20,11 @@ import {
   FolderOpen,
   Globe,
   HelpCircle,
-  ListChecks,
   Loader2,
   MessageSquareText,
   Mic,
   MicOff,
+  Pencil,
   Puzzle,
   Save,
   Scale,
@@ -215,8 +215,11 @@ interface HighlightedSelection {
   timestamp?: string;
 }
 
-function renderTextWithFlaggedPhrases(text: string, phrases: string[]) {
-  if (phrases.length === 0) return text;
+function computeFlaggedSpans(
+  text: string,
+  phrases: string[]
+): Array<{ start: number; end: number }> {
+  if (phrases.length === 0) return [];
   const lowerText = text.toLowerCase();
   const spans: Array<{ start: number; end: number }> = [];
 
@@ -230,7 +233,7 @@ function renderTextWithFlaggedPhrases(text: string, phrases: string[]) {
       idx = lowerText.indexOf(needle, idx + clean.length);
     }
   }
-  if (spans.length === 0) return text;
+  if (spans.length === 0) return [];
 
   spans.sort((a, b) => a.start - b.start || b.end - a.end);
   const merged: Array<{ start: number; end: number }> = [];
@@ -242,6 +245,12 @@ function renderTextWithFlaggedPhrases(text: string, phrases: string[]) {
       last.end = span.end;
     }
   }
+  return merged;
+}
+
+function renderTextWithFlaggedPhrases(text: string, phrases: string[]) {
+  const merged = computeFlaggedSpans(text, phrases);
+  if (merged.length === 0) return text;
 
   const parts: Array<string | { mark: string; key: number }> = [];
   let cursor = 0;
@@ -262,7 +271,7 @@ function renderTextWithFlaggedPhrases(text: string, phrases: string[]) {
     ) : (
       <mark
         key={`m-${part.key}`}
-        className="rounded bg-amber-400/25 px-0.5 text-amber-100"
+        className="rounded-[2px] bg-amber-400/25 text-amber-100 shadow-[0_0_0_1.5px_rgba(251,191,36,0.25)]"
       >
         {part.mark}
       </mark>
@@ -594,6 +603,8 @@ interface TranscriptRowProps {
     opts: { lens?: PresetInspectLens; customQuestion?: string }
   ) => void;
   onReportMishear: (excerpt: string) => void;
+  onQuickFlagMishear?: (section: TranscriptSection, phrase: string) => void;
+  onStartWordFix?: (section: TranscriptSection, phrase: string) => void;
   onCloseActions: () => void;
   onToggleFlag: (seg: TranscriptSegment) => void;
   onFlagPhraseText: (seg: TranscriptSegment, phrase: string) => void;
@@ -614,6 +625,8 @@ const TranscriptRow = memo(function TranscriptRow({
   onSelectAction,
   onSelectPhraseAction,
   onReportMishear,
+  onQuickFlagMishear,
+  onStartWordFix,
   onCloseActions,
   onToggleFlag,
   onFlagPhraseText,
@@ -640,6 +653,12 @@ const TranscriptRow = memo(function TranscriptRow({
   const dialTokens = useMemo(
     () => (isExpanded ? tokenizeDialInWords(section.text) : null),
     [isExpanded, section.text]
+  );
+
+  const expandedFlaggedSpans = useMemo(
+    () =>
+      isExpanded ? computeFlaggedSpans(section.text, flaggedPhrases) : [],
+    [isExpanded, section.text, flaggedPhrases]
   );
 
   const dialedPhrase = useMemo(() => {
@@ -815,40 +834,54 @@ const TranscriptRow = memo(function TranscriptRow({
       <p className="mt-1 text-[12.5px] leading-[1.55] text-slate-200 group-hover:text-slate-100">
         {isExpanded && dialTokens ? (
           <span data-testid="dial-in-text">
-            {dialTokens.map((tok, idx) => {
-              if (tok.wordIndex === null) {
-                return <span key={idx}>{tok.raw}</span>;
-              }
-              const wordIdx = tok.wordIndex;
-              const inDial =
-                dialRange !== null &&
-                wordIdx >= Math.min(dialRange.start, dialRange.end) &&
-                wordIdx <= Math.max(dialRange.start, dialRange.end);
-              return (
-                <span key={idx}>
-                  {tok.prefix}
-                  <span
-                    data-dial-word-index={wordIdx}
-                    onClick={(e) => handleDialWordClick(e, wordIdx)}
-                    title={
-                      inDial
-                        ? `Click to clarify “${dialedPhrase}”`
-                        : dialRange
-                          ? "Click to extend phrase · click highlighted phrase to clarify"
-                          : "Click to dial in on this term (click another word to extend phrase)"
-                    }
-                    className={`cursor-pointer rounded px-[2px] py-[0.5px] transition-colors ${
-                      inDial
-                        ? "bg-cyan-400/30 text-cyan-50 underline decoration-cyan-300/80 underline-offset-2"
-                        : "hover:bg-cyan-400/20 hover:text-cyan-100"
-                    }`}
-                  >
-                    {tok.word}
+            {(() => {
+              let offset = 0;
+              return dialTokens.map((tok, idx) => {
+                const tokenStart = offset;
+                offset += tok.raw.length;
+                if (tok.wordIndex === null) {
+                  return <span key={idx}>{tok.raw}</span>;
+                }
+                const wordIdx = tok.wordIndex;
+                const wordStart = tokenStart + tok.prefix.length;
+                const wordEnd = wordStart + tok.word.length;
+                const inDial =
+                  dialRange !== null &&
+                  wordIdx >= Math.min(dialRange.start, dialRange.end) &&
+                  wordIdx <= Math.max(dialRange.start, dialRange.end);
+                const isFlaggedWord =
+                  expandedFlaggedSpans.length > 0 &&
+                  expandedFlaggedSpans.some(
+                    (s) => s.start < wordEnd && s.end > wordStart
+                  );
+                return (
+                  <span key={idx}>
+                    {tok.prefix}
+                    <span
+                      data-dial-word-index={wordIdx}
+                      onClick={(e) => handleDialWordClick(e, wordIdx)}
+                      title={
+                        inDial
+                          ? `Click to clarify “${dialedPhrase}”`
+                          : dialRange
+                            ? "Click to extend phrase · click highlighted phrase to clarify"
+                            : "Click to dial in on this term (click another word to extend phrase)"
+                      }
+                      className={`cursor-pointer rounded-[2px] transition-colors ${
+                        inDial
+                          ? "bg-cyan-400/30 text-cyan-50 shadow-[0_0_0_2px_rgba(34,211,238,0.3)] underline decoration-cyan-300/80 underline-offset-2"
+                          : isFlaggedWord
+                            ? "bg-amber-400/25 text-amber-100 shadow-[0_0_0_1.5px_rgba(251,191,36,0.25)] hover:bg-cyan-400/20 hover:text-cyan-100 hover:shadow-[0_0_0_2px_rgba(34,211,238,0.2)]"
+                            : "hover:bg-cyan-400/20 hover:text-cyan-100 hover:shadow-[0_0_0_2px_rgba(34,211,238,0.2)]"
+                      }`}
+                    >
+                      {tok.word}
+                    </span>
+                    {tok.suffix}
                   </span>
-                  {tok.suffix}
-                </span>
-              );
-            })}
+                );
+              });
+            })()}
           </span>
         ) : (
           <span>{renderTextWithFlaggedPhrases(section.text, flaggedPhrases)}</span>
@@ -896,6 +929,38 @@ const TranscriptRow = memo(function TranscriptRow({
                   <Zap className="h-2.5 w-2.5" />
                   <span>Clarify</span>
                 </button>
+                {onQuickFlagMishear && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      const target = dialedPhrase;
+                      setDialRange(null);
+                      onQuickFlagMishear(section, target);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-amber-400/45 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-100 transition hover:bg-amber-500/30"
+                    title={`Flag “${dialedPhrase}” as misheard and save its audio clip`}
+                  >
+                    <Flag className="h-2.5 w-2.5" />
+                    <span>Flag Mishear</span>
+                  </button>
+                )}
+                {onStartWordFix && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      const target = dialedPhrase;
+                      setDialRange(null);
+                      onStartWordFix(section, target);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-emerald-400/45 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-100 transition hover:bg-emerald-500/30"
+                    title={`Edit “${dialedPhrase}” and save correction for training`}
+                  >
+                    <Pencil className="h-2.5 w-2.5" />
+                    <span>Fix</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
@@ -998,6 +1063,8 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
   onSelectAction,
   onSelectPhraseAction,
   onReportMishear,
+  onQuickFlagMishear,
+  onStartWordFix,
   onCloseActions,
   onToggleFlag,
   onFlagPhraseText,
@@ -1022,6 +1089,8 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
     opts: { lens?: PresetInspectLens; customQuestion?: string }
   ) => void;
   onReportMishear: (excerpt: string) => void;
+  onQuickFlagMishear?: (section: TranscriptSection, phrase: string) => void;
+  onStartWordFix?: (section: TranscriptSection, phrase: string) => void;
   onCloseActions: () => void;
   onToggleFlag: (seg: TranscriptSegment) => void;
   onFlagPhraseText: (seg: TranscriptSegment, phrase: string) => void;
@@ -1071,6 +1140,8 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
             onSelectAction={onSelectAction}
             onSelectPhraseAction={onSelectPhraseAction}
             onReportMishear={onReportMishear}
+            onQuickFlagMishear={onQuickFlagMishear}
+            onStartWordFix={onStartWordFix}
             onCloseActions={onCloseActions}
             onToggleFlag={onToggleFlag}
             onFlagPhraseText={onFlagPhraseText}
@@ -1232,10 +1303,69 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     [customTranscriptActions, handleRunCustomToolAction]
   );
 
-  const sections = useMemo(
-    () => buildTranscriptSections(transcripts),
-    [transcripts]
-  );
+  const [wordReplacements, setWordReplacements] = useState<
+    Array<{ sectionId: string; from: string; to: string }>
+  >([]);
+  const [wordFixTarget, setWordFixTarget] = useState<{
+    sectionId: string;
+    segmentIds: string[];
+    speaker: "user" | "system";
+    speakerId?: string | null;
+    speakerLabel?: string | null;
+    speakerColor?: number | null;
+    timestamp?: string;
+    excerpt: string;
+    fullSegmentText: string;
+  } | null>(null);
+  const [wordFixDraft, setWordFixDraft] = useState("");
+  const [savingWordFix, setSavingWordFix] = useState(false);
+  const wordFixInputRef = useRef<HTMLInputElement | null>(null);
+  // Latch inline vs standalone placement per active interim utterance so fluctuating
+  // word counts never teleport live text back and forth between cards mid-sentence.
+  const interimPlacementRef = useRef<{
+    system: { anchorKey: string; inline: boolean } | null;
+    user: { anchorKey: string; inline: boolean } | null;
+  }>({ system: null, user: null });
+  // Frontend monotonic anti-collapse guard per active interim utterance (defends against
+  // mid-syllable tail shrinkage or overlap shifts without waiting on backend restarts).
+  const interimStableTextRef = useRef<{
+    system: { anchorKey: string; text: string } | null;
+    user: { anchorKey: string; text: string } | null;
+  }>({ system: null, user: null });
+  // Monotonic bottom-spacer high-water mark so even a 1-line tail wrap/unwrap while
+  // speaking never reduces scrollHeight or bounces finalized paragraphs downward.
+  const liveFloorSpacerRef = useRef<HTMLDivElement | null>(null);
+  const liveFloorRef = useRef<{
+    anchorKey: string;
+    maxContentHeight: number;
+    padPx: number;
+  }>({ anchorKey: "", maxContentHeight: 0, padPx: 0 });
+
+  const sections = useMemo(() => {
+    const base = buildTranscriptSections(transcripts);
+    if (wordReplacements.length === 0) return base;
+    return base.map((sec) => {
+      const edits = wordReplacements.filter((e) => e.sectionId === sec.id);
+      if (edits.length === 0) return sec;
+      let nextText = sec.text;
+      for (const edit of edits) {
+        const idx = nextText.toLowerCase().indexOf(edit.from.toLowerCase());
+        if (idx >= 0) {
+          nextText =
+            nextText.slice(0, idx) +
+            edit.to +
+            nextText.slice(idx + edit.from.length);
+        }
+      }
+      return nextText === sec.text
+        ? sec
+        : {
+            ...sec,
+            text: nextText,
+            mergedSegment: { ...sec.mergedSegment, text: nextText },
+          };
+    });
+  }, [transcripts, wordReplacements]);
 
   const remoteSpeakers = useMemo<RemoteSpeakerSummary[]>(() => {
     const map = new Map<string, RemoteSpeakerSummary>();
@@ -1343,6 +1473,167 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       mishearInputRef.current?.focus();
     }
   }, [reportingMishear]);
+
+  useEffect(() => {
+    if (wordFixTarget) {
+      wordFixInputRef.current?.focus();
+      wordFixInputRef.current?.select();
+    }
+  }, [wordFixTarget]);
+
+  const showMishearNotice = useCallback((label: string) => {
+    if (mishearTimerRef.current !== null) {
+      window.clearTimeout(mishearTimerRef.current);
+      mishearTimerRef.current = null;
+    }
+    setMishearError(null);
+    setSavedMishearLabel(label);
+    mishearTimerRef.current = window.setTimeout(() => {
+      mishearTimerRef.current = null;
+      setSavedMishearLabel(null);
+    }, 4500);
+  }, []);
+
+  const findSectionById = useCallback(
+    (sectionId: string): TranscriptSection | undefined =>
+      sections.find(
+        (s) => s.id === sectionId || s.segmentIds.includes(sectionId)
+      ),
+    [sections]
+  );
+
+  const handleQuickFlagWordMishear = useCallback(
+    async (args: {
+      sectionId: string;
+      segmentIds: string[];
+      speaker: "user" | "system";
+      speakerId?: string | null;
+      speakerLabel?: string | null;
+      speakerColor?: number | null;
+      timestamp?: string;
+      excerpt: string;
+      fullSegmentText: string;
+    }) => {
+      const clean = args.excerpt.trim();
+      if (!clean || savingWordFix) return;
+      // Bookmark the highlighted word immediately so it stands out on screen & in Flagged filter.
+      onFlagPhrase({
+        segmentId: args.sectionId,
+        text: clean,
+        speaker: args.speaker,
+        speakerId: args.speakerId ?? null,
+        speakerLabel: args.speakerLabel ?? null,
+        speakerColor: args.speakerColor ?? null,
+        timestamp: args.timestamp,
+      });
+      setSavingWordFix(true);
+      setMishearError(null);
+      try {
+        if (typeof api.flagRecordWordCorrection === "function") {
+          const res = await api.flagRecordWordCorrection({
+            segmentIds: args.segmentIds,
+            speaker: args.speaker,
+            excerpt: clean,
+            fullSegmentText: args.fullSegmentText,
+            correctedExcerpt: null,
+            sourceContext: recordingContext ?? null,
+          });
+          if (!activeRef.current) return;
+          const secs =
+            res.audioSeconds > 0 ? ` (${res.audioSeconds.toFixed(1)}s clip)` : "";
+          showMishearNotice(`Flagged “${clean}” for training${secs}`);
+        } else {
+          showMishearNotice(`Flagged “${clean}”`);
+        }
+      } catch (err) {
+        if (!activeRef.current) return;
+        setMishearError(`Save mishear failed: ${String(err)}`);
+      } finally {
+        if (activeRef.current) setSavingWordFix(false);
+      }
+    },
+    [onFlagPhrase, recordingContext, savingWordFix, showMishearNotice]
+  );
+
+  const handleOpenWordFix = useCallback(
+    (args: {
+      sectionId: string;
+      segmentIds: string[];
+      speaker: "user" | "system";
+      speakerId?: string | null;
+      speakerLabel?: string | null;
+      speakerColor?: number | null;
+      timestamp?: string;
+      excerpt: string;
+      fullSegmentText: string;
+    }) => {
+      setExpandedRowKey(null);
+      setSelection(null);
+      window.getSelection()?.removeAllRanges();
+      setReportingMishear(false);
+      setMishearError(null);
+      setWordFixTarget(args);
+      setWordFixDraft(args.excerpt);
+    },
+    []
+  );
+
+  const handleSubmitWordFix = async (flagOnly = false) => {
+    if (!wordFixTarget || savingWordFix) return;
+    const target = wordFixTarget;
+    const cleanCorr = flagOnly ? "" : wordFixDraft.trim();
+    const isRealEdit =
+      cleanCorr.length > 0 &&
+      cleanCorr.toLowerCase() !== target.excerpt.trim().toLowerCase();
+
+    if (!isRealEdit) {
+      setWordFixTarget(null);
+      setWordFixDraft("");
+      await handleQuickFlagWordMishear(target);
+      return;
+    }
+
+    setSavingWordFix(true);
+    setMishearError(null);
+    try {
+      let secs = "";
+      if (typeof api.flagRecordWordCorrection === "function") {
+        const res = await api.flagRecordWordCorrection({
+          segmentIds: target.segmentIds,
+          speaker: target.speaker,
+          excerpt: target.excerpt,
+          fullSegmentText: target.fullSegmentText,
+          correctedExcerpt: cleanCorr,
+          sourceContext: recordingContext ?? null,
+        });
+        if (!activeRef.current) return;
+        if (res.audioSeconds > 0) {
+          secs = ` (${res.audioSeconds.toFixed(1)}s clip · learned)`;
+        }
+      }
+      setWordReplacements((prev) => [
+        ...prev,
+        { sectionId: target.sectionId, from: target.excerpt, to: cleanCorr },
+      ]);
+      onFlagPhrase({
+        segmentId: target.sectionId,
+        text: cleanCorr,
+        speaker: target.speaker,
+        speakerId: target.speakerId ?? null,
+        speakerLabel: target.speakerLabel ?? null,
+        speakerColor: target.speakerColor ?? null,
+        timestamp: target.timestamp,
+      });
+      setWordFixTarget(null);
+      setWordFixDraft("");
+      showMishearNotice(`Fixed “${target.excerpt}” → “${cleanCorr}”${secs}`);
+    } catch (err) {
+      if (!activeRef.current) return;
+      setMishearError(`Save correction failed: ${String(err)}`);
+    } finally {
+      if (activeRef.current) setSavingWordFix(false);
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -1619,12 +1910,21 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     }
     stickToBottomRef.current = true;
     finishingTimerRef.current = false;
+    interimPlacementRef.current = { system: null, user: null };
+    interimStableTextRef.current = { system: null, user: null };
+    liveFloorRef.current = { anchorKey: "", maxContentHeight: 0, padPx: 0 };
+    if (liveFloorSpacerRef.current) {
+      liveFloorSpacerRef.current.style.height = "0px";
+    }
     setSelection(null);
     setExpandedRowKey(null);
     setViewFilter("all");
     setEditingSpeaker(null);
     setSpeakerError(null);
     setReportingMishear(false);
+    setWordFixTarget(null);
+    setWordFixDraft("");
+    setWordReplacements([]);
     setMishearNote("");
     setMishearExcerpt(null);
     setSavedMishearLabel(null);
@@ -1645,18 +1945,59 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     }
   }, [active]);
 
-  // Scroll synchronously before paint whenever live transcript content updates so
-  // new words or wrapped lines never flash un-scrolled for a frame.
+  // Keep live scrollHeight monotonically non-decreasing during an active interim utterance
+  // (preventing finalized paragraphs above from bouncing down/up on 1-line tail wrap changes)
+  // and scroll synchronously before paint so new lines never flash un-scrolled for a frame.
   useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const spacer = liveFloorSpacerRef.current;
+    const lastSec = sections[sections.length - 1];
+    const floorAnchorKey = lastSec
+      ? `${lastSec.id}:${lastSec.segmentIds.length}`
+      : "none";
+    const hasLive = Boolean(interimSystem.trim() || interimUser.trim());
+
+    if (spacer) {
+      if (
+        !active ||
+        viewFilter !== "all" ||
+        Boolean(expandedRowKey) ||
+        !hasLive ||
+        liveFloorRef.current.anchorKey !== floorAnchorKey
+      ) {
+        liveFloorRef.current = {
+          anchorKey: floorAnchorKey,
+          maxContentHeight: 0,
+          padPx: 0,
+        };
+        spacer.style.height = "0px";
+      } else if (el) {
+        const currentSpacerPx = spacer.offsetHeight;
+        const contentHeight = Math.max(0, el.scrollHeight - currentSpacerPx);
+        if (contentHeight >= liveFloorRef.current.maxContentHeight) {
+          liveFloorRef.current.maxContentHeight = contentHeight;
+          liveFloorRef.current.padPx = 0;
+          spacer.style.height = "0px";
+        } else {
+          const pad = Math.min(
+            120,
+            liveFloorRef.current.maxContentHeight - contentHeight
+          );
+          liveFloorRef.current.padPx = pad;
+          spacer.style.height = `${pad}px`;
+        }
+      }
+    }
+
     if (
       active &&
       viewFilter === "all" &&
       !selection &&
       !expandedRowKey &&
-      scrollRef.current &&
+      el &&
       stickToBottomRef.current
     ) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      el.scrollTop = el.scrollHeight;
     }
   }, [
     active,
@@ -1717,6 +2058,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       setSavedTranscript(null);
       setSavedNoticeVisible(false);
       setSaveTranscriptError(null);
+      setWordReplacements([]);
+      setWordFixTarget(null);
+      setWordFixDraft("");
       setCapturedContexts([]);
       capturedContextsRef.current = [];
     } else if (
@@ -1731,7 +2075,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const readValidSelection = useCallback((): HighlightedSelection | null => {
     const sel = window.getSelection();
     const raw = sel?.toString().trim() ?? "";
-    if (raw.length < 3 || raw.length > 180) {
+    if (raw.length < 2 || raw.length > 180) {
       return null;
     }
     const toRow = (node: Node | null | undefined): HTMLElement | null => {
@@ -1933,26 +2277,107 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const flagCount = flaggedExcerpts.length;
 
   const lastSection = sections[sections.length - 1];
+  const interimAnchorKey = lastSection
+    ? `${lastSection.id}:${lastSection.segmentIds.length}`
+    : "none";
   const systemNowMs =
     interimSystemAt && interimSystemAt > 0 ? interimSystemAt : Date.now();
   const userNowMs =
     interimUserAt && interimUserAt > 0 ? interimUserAt : Date.now();
-  const attachSystemInline = canAttachInlineInterim(
-    lastSection,
-    "system",
-    interimSystem,
-    systemNowMs
-  );
-  const attachUserInline =
+
+  let attachSystemInline = false;
+  if (!interimSystem.trim()) {
+    interimPlacementRef.current.system = null;
+  } else if (
+    interimPlacementRef.current.system &&
+    interimPlacementRef.current.system.anchorKey === interimAnchorKey
+  ) {
+    attachSystemInline = interimPlacementRef.current.system.inline;
+  } else {
+    attachSystemInline = canAttachInlineInterim(
+      lastSection,
+      "system",
+      interimSystem,
+      systemNowMs
+    );
+    interimPlacementRef.current.system = {
+      anchorKey: interimAnchorKey,
+      inline: attachSystemInline,
+    };
+  }
+
+  let attachUserInline = false;
+  if (!interimUser.trim()) {
+    interimPlacementRef.current.user = null;
+  } else if (
     !attachSystemInline &&
-    canAttachInlineInterim(lastSection, "user", interimUser, userNowMs);
-  const inlineInterimForLast = attachSystemInline
-    ? dedupInlineInterim(lastSection.text, interimSystem)
-    : attachUserInline
+    interimPlacementRef.current.user &&
+    interimPlacementRef.current.user.anchorKey === interimAnchorKey
+  ) {
+    attachUserInline = interimPlacementRef.current.user.inline;
+  } else if (!attachSystemInline) {
+    attachUserInline = canAttachInlineInterim(
+      lastSection,
+      "user",
+      interimUser,
+      userNowMs
+    );
+    interimPlacementRef.current.user = {
+      anchorKey: interimAnchorKey,
+      inline: attachUserInline,
+    };
+  }
+
+  const stabilizeUiInterim = (
+    channel: "system" | "user",
+    raw: string
+  ): string => {
+    const clean = raw.trim();
+    if (!clean) {
+      interimStableTextRef.current[channel] = null;
+      return "";
+    }
+    const prev = interimStableTextRef.current[channel];
+    if (prev && prev.anchorKey === interimAnchorKey) {
+      const prevWords = prev.text.split(/\s+/).filter(Boolean).length;
+      const nextWords = clean.split(/\s+/).filter(Boolean).length;
+      // Guard against mid-utterance collapse glitches (shrinking by >=3 words or >40%)
+      if (
+        (prevWords >= 4 && nextWords * 10 < prevWords * 6) ||
+        nextWords + 2 < prevWords
+      ) {
+        return prev.text;
+      }
+    }
+    interimStableTextRef.current[channel] = {
+      anchorKey: interimAnchorKey,
+      text: clean,
+    };
+    return clean;
+  };
+
+  const dedupedSystemInterim = stabilizeUiInterim(
+    "system",
+    lastSection && lastSection.speaker === "system"
+      ? dedupInlineInterim(lastSection.text, interimSystem)
+      : interimSystem
+  );
+  const dedupedUserInterim = stabilizeUiInterim(
+    "user",
+    lastSection && lastSection.speaker === "user"
       ? dedupInlineInterim(lastSection.text, interimUser)
+      : interimUser
+  );
+
+  const inlineInterimForLast = attachSystemInline
+    ? dedupedSystemInterim
+    : attachUserInline
+      ? dedupedUserInterim
       : undefined;
-  const showStandaloneSystemInterim = Boolean(interimSystem) && !attachSystemInline;
-  const showStandaloneUserInterim = Boolean(interimUser) && !attachUserInline;
+  const showStandaloneSystemInterim =
+    Boolean(dedupedSystemInterim) && !attachSystemInline;
+  const showStandaloneUserInterim =
+    Boolean(dedupedUserInterim) && !attachUserInline;
 
   return (
     <CustomTranscriptActionsContext.Provider value={customToolsContextValue}>
@@ -2274,6 +2699,74 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         </div>
       )}
 
+      {/* Inline Highlighted-Word Fix & Training Clip Composer */}
+      {wordFixTarget && (
+        <div
+          data-testid="record-word-fix-composer"
+          className="mt-1.5 space-y-1 rounded-lg border border-emerald-400/35 bg-emerald-500/[0.08] px-2 py-1.5"
+        >
+          <div className="flex items-center justify-between gap-1.5 text-[10px] text-emerald-200/90">
+            <span className="truncate">
+              Heard: “{wordFixTarget.excerpt}” → fix &amp; save audio clip
+            </span>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setWordFixTarget(null);
+                setWordFixDraft("");
+              }}
+              aria-label="Cancel word fix"
+              className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-slate-100"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={wordFixInputRef}
+              type="text"
+              value={wordFixDraft}
+              disabled={savingWordFix}
+              aria-label="Corrected word or phrase"
+              placeholder="Type correct word or phrase..."
+              onChange={(e) => setWordFixDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleSubmitWordFix(false);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setWordFixTarget(null);
+                  setWordFixDraft("");
+                }
+              }}
+              className="min-w-0 flex-1 rounded border border-white/12 bg-slate-950/90 px-2 py-0.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/55 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={savingWordFix}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => void handleSubmitWordFix(true)}
+              title="Bookmark & save audio clip now without editing text yet"
+              className="shrink-0 rounded border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/25 disabled:opacity-50"
+            >
+              Flag Only
+            </button>
+            <button
+              type="button"
+              disabled={savingWordFix || !wordFixDraft.trim()}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => void handleSubmitWordFix(false)}
+              className="shrink-0 rounded border border-emerald-400/45 bg-emerald-500/22 px-2 py-0.5 text-[10px] font-medium text-emerald-100 hover:bg-emerald-500/32 disabled:opacity-50"
+            >
+              {savingWordFix ? "Saving..." : "Save Fix"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Inline Record Mishear Bug Report Composer (writes drop-*-record.json to watcher inbox) */}
       {reportingMishear && (
         <div className="mt-1.5 space-y-1 rounded-lg border border-amber-400/35 bg-amber-500/[0.08] px-2 py-1.5">
@@ -2450,6 +2943,56 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 <span className="min-w-0 flex-1 truncate text-[10.5px] font-medium text-amber-100">
                   “{selection.text}”
                 </span>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    const target = selection;
+                    const sec = findSectionById(target.segmentId);
+                    setSelection(null);
+                    window.getSelection()?.removeAllRanges();
+                    void handleQuickFlagWordMishear({
+                      sectionId: sec?.id ?? target.segmentId,
+                      segmentIds: sec?.segmentIds ?? [target.segmentId],
+                      speaker: target.speaker,
+                      speakerId: target.speakerId ?? null,
+                      speakerLabel: target.speakerLabel ?? null,
+                      speakerColor: target.speakerColor ?? null,
+                      timestamp: target.timestamp,
+                      excerpt: target.text,
+                      fullSegmentText: sec?.text ?? target.text,
+                    });
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-400/45 bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-100 transition hover:bg-rose-500/30"
+                  title="Flag as misheard and save exact audio clip for training"
+                >
+                  <Flag className="h-2.5 w-2.5" />
+                  <span>Flag Mishear</span>
+                </button>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    const target = selection;
+                    const sec = findSectionById(target.segmentId);
+                    handleOpenWordFix({
+                      sectionId: sec?.id ?? target.segmentId,
+                      segmentIds: sec?.segmentIds ?? [target.segmentId],
+                      speaker: target.speaker,
+                      speakerId: target.speakerId ?? null,
+                      speakerLabel: target.speakerLabel ?? null,
+                      speakerColor: target.speakerColor ?? null,
+                      timestamp: target.timestamp,
+                      excerpt: target.text,
+                      fullSegmentText: sec?.text ?? target.text,
+                    });
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/45 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-100 transition hover:bg-emerald-500/30"
+                  title="Edit highlighted word & save correction clip for training"
+                >
+                  <Pencil className="h-2.5 w-2.5" />
+                  <span>Fix</span>
+                </button>
                 <button
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
@@ -2833,6 +3376,32 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
               onSelectAction={handleSelectRowAction}
               onSelectPhraseAction={handleSelectPhraseAction}
               onReportMishear={handleReportExcerptMishear}
+              onQuickFlagMishear={(sec, phrase) =>
+                void handleQuickFlagWordMishear({
+                  sectionId: sec.id,
+                  segmentIds: sec.segmentIds,
+                  speaker: sec.speaker,
+                  speakerId: sec.speakerId ?? null,
+                  speakerLabel: sec.speakerLabel ?? null,
+                  speakerColor: sec.speakerColor ?? null,
+                  timestamp: sec.timestamp,
+                  excerpt: phrase,
+                  fullSegmentText: sec.text,
+                })
+              }
+              onStartWordFix={(sec, phrase) =>
+                handleOpenWordFix({
+                  sectionId: sec.id,
+                  segmentIds: sec.segmentIds,
+                  speaker: sec.speaker,
+                  speakerId: sec.speakerId ?? null,
+                  speakerLabel: sec.speakerLabel ?? null,
+                  speakerColor: sec.speakerColor ?? null,
+                  timestamp: sec.timestamp,
+                  excerpt: phrase,
+                  fullSegmentText: sec.text,
+                })
+              }
               onCloseActions={handleCloseExpandedActions}
               onToggleFlag={onToggleFlagSegment}
               onFlagPhraseText={handleFlagPhraseText}
@@ -2854,7 +3423,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   }
                 }}
                 title="Live caption — click for options"
-                className={`group cursor-pointer rounded-lg border px-2 py-1.5 transition-colors ${
+                className={`group cursor-pointer rounded-lg border px-2.5 py-2 transition-colors ${
                   expandedRowKey === "interim-system"
                     ? "border-sky-400/45 bg-sky-500/12"
                     : "border-transparent hover:border-white/10 hover:bg-white/[0.04]"
@@ -2878,8 +3447,8 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                     }`}
                   />
                 </div>
-                <p className="mt-0.5 text-[11.5px] leading-[1.5] text-slate-400">
-                  {interimSystem}
+                <p className="mt-1 text-[12.5px] leading-[1.55] text-slate-400">
+                  {dedupedSystemInterim}
                 </p>
                 {expandedRowKey === "interim-system" && (
                   <InlineExcerptActions
@@ -2916,7 +3485,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   }
                 }}
                 title="Live caption — click for options"
-                className={`group cursor-pointer rounded-lg border px-2 py-1.5 transition-colors ${
+                className={`group cursor-pointer rounded-lg border px-2.5 py-2 transition-colors ${
                   expandedRowKey === "interim-user"
                     ? "border-sky-400/45 bg-sky-500/12"
                     : "border-transparent hover:border-white/10 hover:bg-white/[0.04]"
@@ -2940,8 +3509,8 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                     }`}
                   />
                 </div>
-                <p className="mt-0.5 text-[11.5px] leading-[1.5] text-slate-400">
-                  {interimUser}
+                <p className="mt-1 text-[12.5px] leading-[1.55] text-slate-400">
+                  {dedupedUserInterim}
                 </p>
                 {expandedRowKey === "interim-user" && (
                   <InlineExcerptActions
@@ -2962,85 +3531,31 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 )}
               </div>
             )}
+            <div
+              ref={liveFloorSpacerRef}
+              aria-hidden="true"
+              className="!mt-0 shrink-0"
+            />
           </>
         )}
       </div>
 
-      {/* 3 On-Demand Recording Actions (AI only runs when you click or ask below) */}
-      <div className="mt-2 grid shrink-0 grid-cols-3 gap-1.5">
-        {flagCount > 0 ? (
-          <>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onAsk("flagged")}
-              disabled={isStreaming}
-              className="inline-flex items-center justify-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/18 px-2 py-1.5 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/28 disabled:opacity-50"
-              title="Break down all flagged lines and phrases in context"
-            >
-              <Flag className="h-3 w-3 fill-amber-400/35 text-amber-300" />
-              <span className="truncate">Flagged ({flagCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onAsk("summary")}
-              disabled={isStreaming}
-              className="inline-flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
-            >
-              <ListChecks className="h-3 w-3 text-emerald-300" />
-              <span>Summary</span>
-            </button>
-
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onAsk("questions")}
-              disabled={isStreaming}
-              className="inline-flex items-center justify-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/12 px-2 py-1.5 text-[11px] font-medium text-sky-100 transition hover:bg-sky-500/22 disabled:opacity-50"
-            >
-              <HelpCircle className="h-3 w-3 text-sky-300" />
-              <span>What to Ask</span>
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onAsk("summary")}
-              disabled={isStreaming}
-              className="inline-flex items-center justify-center gap-1 rounded-lg border border-emerald-400/30 bg-emerald-500/12 px-2 py-1.5 text-[11px] font-medium text-emerald-100 transition hover:bg-emerald-500/22 disabled:opacity-50"
-            >
-              <ListChecks className="h-3 w-3 text-emerald-300" />
-              <span>Summary</span>
-            </button>
-
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onAsk("questions")}
-              disabled={isStreaming}
-              className="inline-flex items-center justify-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/12 px-2 py-1.5 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/22 disabled:opacity-50"
-            >
-              <HelpCircle className="h-3 w-3 text-amber-300" />
-              <span>What to Ask</span>
-            </button>
-
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onAsk("answer")}
-              disabled={isStreaming}
-              className="inline-flex items-center justify-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2 py-1.5 text-[11px] font-medium text-sky-100 transition hover:bg-sky-500/25 disabled:opacity-50"
-            >
-              <Sparkles className="h-3 w-3 text-sky-300" />
-              <span>Quick Answer</span>
-            </button>
-          </>
-        )}
-      </div>
+      {/* Contextual flagged-excerpts breakdown button (only shown when excerpts are flagged) */}
+      {flagCount > 0 && (
+        <div className="mt-2 flex shrink-0">
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onAsk("flagged")}
+            disabled={isStreaming}
+            className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/18 px-2 py-1.5 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/28 disabled:opacity-50"
+            title="Break down all flagged lines and phrases in context"
+          >
+            <Flag className="h-3 w-3 fill-amber-400/35 text-amber-300" />
+            <span className="truncate">Flagged ({flagCount})</span>
+          </button>
+        </div>
+      )}
     </div>
     </CustomTranscriptActionsContext.Provider>
   );

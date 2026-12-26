@@ -47,6 +47,7 @@ import { detectIsMac, formatHotkey } from "./lib/platform";
 import { PermissionsBanner } from "./settings/PermissionsBanner";
 import { AudioLevelBars } from "./tools/AudioLevelBars";
 import { PromptBar } from "./tools/PromptBar";
+import { Keycap } from "./components/Keycap";
 import { TranscriptDrawer } from "./tools/TranscriptDrawer";
 import type { ActiveTranscriptInspect } from "./tools/TranscriptInspector";
 import type {
@@ -180,6 +181,7 @@ export default function App() {
     useState<SettingsTabKey>("dashcam");
   const [showPreview, setShowPreview] = useState(false);
   const [showShortcutHints, setShowShortcutHints] = useState(false);
+  const [saveMenuOpen, setSaveMenuOpen] = useState(false);
   const [mcpClients, setMcpClients] = useState<McpClientStatus[]>([]);
   const [wiringMcpClientId, setWiringMcpClientId] = useState<string | null>(null);
   const [dismissedMcpIds, setDismissedMcpIds] = useState<Set<string>>(() => {
@@ -225,6 +227,20 @@ export default function App() {
   const showShortcutHintsRef = useRef(false);
   const showSettingsRef = useRef(false);
   const showPreviewRef = useRef(false);
+  const hudLocalShortcutsRef = useRef<{
+    isStreaming: boolean;
+    hasVisibleCards: boolean;
+    canToggleVoiceAction: boolean;
+    onCancelStream: () => void;
+    onToggleDashcamPause: () => void;
+    onToggleSaveMenu: () => void;
+    onTogglePreview: () => void;
+    onToggleCompact: () => void;
+    onToggleVoiceAction: () => void;
+    onCopyBrief: () => void;
+    onCopyLogs: () => void;
+    onClearLogs: () => void;
+  } | null>(null);
 
   // Batch high-frequency `cardTokenDelta` IPC events into one React commit per animation frame.
   const pendingDeltasRef = useRef<Map<string, string>>(new Map());
@@ -233,6 +249,10 @@ export default function App() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    return api.initWindowPositionPersistence?.(() => compactRef.current);
+  }, []);
 
   useEffect(() => {
     isMacPlatformRef.current = isMacPlatform;
@@ -437,6 +457,73 @@ export default function App() {
         } else if (showPreviewRef.current) {
           e.preventDefault();
           setShowPreview(false);
+        } else if (hudLocalShortcutsRef.current?.isStreaming) {
+          e.preventDefault();
+          hudLocalShortcutsRef.current.onCancelStream();
+        }
+        return;
+      }
+      // Window-local Option/Alt+<letter> HUD action shortcuts (uses e.code so macOS Option symbols work).
+      if (
+        e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        !e.repeat &&
+        !showSettingsRef.current
+      ) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        const isEditable =
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          Boolean(target?.isContentEditable);
+        const actions = hudLocalShortcutsRef.current;
+        if (!isEditable && actions) {
+          switch (e.code) {
+            case "KeyP":
+              e.preventDefault();
+              actions.onToggleDashcamPause();
+              return;
+            case "KeyB":
+              e.preventDefault();
+              actions.onToggleSaveMenu();
+              return;
+            case "KeyV":
+              e.preventDefault();
+              actions.onTogglePreview();
+              return;
+            case "KeyC":
+              e.preventDefault();
+              actions.onToggleCompact();
+              return;
+            case "KeyT":
+              if (actions.canToggleVoiceAction) {
+                e.preventDefault();
+                actions.onToggleVoiceAction();
+                return;
+              }
+              break;
+            case "KeyL":
+              e.preventDefault();
+              actions.onCopyBrief();
+              return;
+            case "KeyY":
+              if (actions.hasVisibleCards) {
+                e.preventDefault();
+                actions.onCopyLogs();
+                return;
+              }
+              break;
+            case "KeyK":
+              if (actions.hasVisibleCards) {
+                e.preventDefault();
+                actions.onClearLogs();
+                return;
+              }
+              break;
+          }
         }
       }
       if (
@@ -730,17 +817,30 @@ export default function App() {
               );
               break;
             }
-            case "callStateChanged":
+            case "callStateChanged": {
+              const wasActive = callActiveRef.current;
               callActiveRef.current = evt.data.active;
               setCallActive(evt.data.active);
               setCallMicActive(evt.data.micActive);
               setCallAutoAnswer(evt.data.autoAnswer);
               setAudioLevel("call", evt.data.level);
               if (!evt.data.active) {
-                inspectReqIdRef.current += 1;
-                setCallInterim({ system: "", systemAt: 0, user: "", userAt: 0 });
-                setCallLatencyMs(null);
-                setActiveInspect(null);
+                // Only clear live interim/latency/inspector on an actual active->inactive
+                // transition. When Dashcam background system audio is streaming while
+                // `call_mode_active` is false, the 100ms audio-level poller emits
+                // `callStateChanged { active: false, level }` continuously; clearing
+                // `callInterim` on those ticks wiped the live caption 5-10x/sec and
+                // bounced the transcript viewport up and down.
+                if (wasActive) {
+                  inspectReqIdRef.current += 1;
+                  setCallInterim((prev) =>
+                    prev.system || prev.user
+                      ? { system: "", systemAt: 0, user: "", userAt: 0 }
+                      : prev
+                  );
+                  setCallLatencyMs(null);
+                  setActiveInspect(null);
+                }
                 if (
                   typeof evt.data.message === "string" &&
                   /fail|error|denied|permission/i.test(evt.data.message)
@@ -754,10 +854,11 @@ export default function App() {
               }
               if (typeof evt.data.message === "string") {
                 setCallMessage(evt.data.message);
-              } else if (!evt.data.active) {
+              } else if (!evt.data.active && wasActive) {
                 setCallMessage(null);
               }
               break;
+            }
             case "triggerFired":
               notify(`Trigger: ${evt.data.ruleName}`);
               break;
@@ -980,6 +1081,14 @@ export default function App() {
               break;
             case "dashcamStatusChanged":
               setDashcamStatus(evt.data);
+              if (!evt.data.systemAudioActive && !callActiveRef.current) {
+                setCallInterim((prev) =>
+                  prev.system || prev.user
+                    ? { system: "", systemAt: 0, user: "", userAt: 0 }
+                    : prev
+                );
+                setCallLatencyMs(null);
+              }
               void refreshToolRoute();
               break;
             case "dashcamClipSaved":
@@ -1239,13 +1348,12 @@ export default function App() {
       ptt: formatHotkey(hk?.pushToTalk, "Alt+Space", isMacPlatform),
       sendAsk: formatHotkey(hk?.sendAsk, "Alt+Enter", isMacPlatform),
       cancelAutoSend: formatHotkey(hk?.cancelAutoSend, "Escape", isMacPlatform),
-      screenshot: formatHotkey(hk?.pasteScreenshot, "Alt+S", isMacPlatform),
       modeInput: formatHotkey(hk?.modeInput, "Alt+1", isMacPlatform),
       modeAsk: formatHotkey(hk?.modeAsk, "Alt+2", isMacPlatform),
       modeCall: formatHotkey(hk?.modeCall, "Alt+3", isMacPlatform),
       shortcutHints: formatHotkey(
         hk?.toggleShortcutHints,
-        "Alt+Slash",
+        "Alt+S",
         isMacPlatform
       ),
       captureAsk: formatHotkey(
@@ -1273,6 +1381,24 @@ export default function App() {
         "Alt+Shift+M",
         isMacPlatform
       ),
+      flagIssue: formatHotkey(
+        hk?.flagIssue,
+        "CommandOrControl+Alt+Shift+F",
+        isMacPlatform
+      ),
+      pauseDashcam: formatHotkey("Alt+P", "Alt+P", isMacPlatform),
+      saveClip: formatHotkey("Alt+B", "Alt+B", isMacPlatform),
+      togglePreview: formatHotkey("Alt+V", "Alt+V", isMacPlatform),
+      toggleSettings: formatHotkey(
+        "CommandOrControl+Comma",
+        "CommandOrControl+Comma",
+        isMacPlatform
+      ),
+      toggleCompact: formatHotkey("Alt+C", "Alt+C", isMacPlatform),
+      toggleVoiceAction: formatHotkey("Alt+T", "Alt+T", isMacPlatform),
+      copyBrief: formatHotkey("Alt+L", "Alt+L", isMacPlatform),
+      copyLogs: formatHotkey("Alt+Y", "Alt+Y", isMacPlatform),
+      clearLogs: formatHotkey("Alt+K", "Alt+K", isMacPlatform),
     };
   }, [settings?.hotkeys, isMacPlatform]);
 
@@ -1515,19 +1641,6 @@ export default function App() {
       });
     },
     [formatFlaggedContext, notify]
-  );
-
-  const handlePasteContext = useCallback(
-    (args?: {
-      contextOverride?: ContextOverride | null;
-      includeTranscript?: boolean;
-      rawScreenshotOnly?: boolean;
-    }) => {
-      void api.pasteContextToApp(args).catch((err) => {
-        notify(`Attach context failed: ${String(err)}`);
-      });
-    },
-    [notify]
   );
 
   const mcpSuggestion = useMemo(
@@ -2614,7 +2727,7 @@ export default function App() {
       return null;
     }
     return (
-      (settings?.stt.askSendKeyword ?? "submit, send it")
+      (settings?.stt.askSendKeyword ?? "submit, send, send it")
         .split(/[,;|\n]/)
         .map((s) => s.trim())
         .find(Boolean) ?? null
@@ -2753,10 +2866,28 @@ export default function App() {
     }
   }, [showCompactDictationStrip, compactDisplayText]);
 
+  hudLocalShortcutsRef.current = {
+    isStreaming,
+    hasVisibleCards: visibleCards.length > 0 && !compact,
+    canToggleVoiceAction: Boolean(
+      !focusedWindowRedacted && focusedAppName && !isBackgroundTerminalTarget
+    ),
+    onCancelStream: () => void handleCancelStream(),
+    onToggleDashcamPause: () => void handleToggleDashcamPause(),
+    onToggleSaveMenu: () => setSaveMenuOpen((prev) => !prev),
+    onTogglePreview: () => void handleTogglePreview(),
+    onToggleCompact: () => void handleToggleCompact(),
+    onToggleVoiceAction: () => void handleToggleFocusedAppVoiceAction(),
+    onCopyBrief: () => void handleCopyAgentBrief(),
+    onCopyLogs: () => void handleCopyAllLogs(),
+    onClearLogs: () => void handleClearCards(),
+  };
+
   return (
     <div
+      data-tauri-drag-region={compact ? "deep" : undefined}
       className={`flex h-full w-full select-none ${
-        compact ? "flex-col p-1" : "flex-row gap-1.5 p-1.5"
+        compact ? "flex-col p-1 cursor-grab active:cursor-grabbing" : "flex-row gap-1.5 p-1.5"
       }`}
     >
       {/* Floating Vertical Tool Boxes on the left of the entire HUD box */}
@@ -2773,6 +2904,8 @@ export default function App() {
           )}
           shortcutBadgesVisible={shortcutBadgesVisible}
           hotkeyLabels={hotkeyLabels}
+          saveMenuOpen={saveMenuOpen}
+          onSaveMenuOpenChange={setSaveMenuOpen}
           onToggleDictateTool={() => void handleToggleDictateVoice()}
           onToggleAlwaysOnMute={() => void handleToggleAlwaysOnMute()}
           onToggleTranscriptTool={handleToggleTranscriptTool}
@@ -2813,9 +2946,7 @@ export default function App() {
           onToggleDashcamPause={handleToggleDashcamPause}
           onToggleAlwaysOnMute={() => void handleToggleAlwaysOnMute()}
           onToggleVoice={handleToggleVoice}
-          onCompactPrimaryAction={() =>
-            dictateArmed ? handlePasteContext() : handleQuickPrompt()
-          }
+          onCompactPrimaryAction={() => handleQuickPrompt()}
           onToggleShortcutHints={() => setShowShortcutHints((v) => !v)}
           onTogglePreview={handleTogglePreview}
           onToggleStealth={handleToggleStealth}
@@ -2917,16 +3048,23 @@ export default function App() {
                   onClick={() => void handleToggleFocusedAppVoiceAction()}
                   title={
                     dictateArmed
-                      ? `Voice types into ${focusedAppName}. Click to switch ${focusedAppName} to Ask HUD (with live page context).`
-                      : `Voice asks HUD about ${focusedAppName} using live page context. Click to switch ${focusedAppName} to Type.`
+                      ? `Voice types into ${focusedAppName}. Click or press ${hotkeyLabels.toggleVoiceAction} to switch ${focusedAppName} to Ask HUD (with live page context).`
+                      : `Voice asks HUD about ${focusedAppName} using live page context. Click or press ${hotkeyLabels.toggleVoiceAction} to switch ${focusedAppName} to Type.`
                   }
-                  className={`shrink-0 rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium transition ${
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium transition ${
                     dictateArmed
                       ? "border-amber-400/40 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
                       : "border-sky-400/40 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25"
                   }`}
                 >
-                  {dictateArmed ? "⌨ Type" : "✦ Ask HUD"}
+                  <span>{dictateArmed ? "⌨ Type" : "✦ Ask HUD"}</span>
+                  {shortcutBadgesVisible && (
+                    <Keycap
+                      label={hotkeyLabels.toggleVoiceAction}
+                      size="xs"
+                      tone={dictateArmed ? "amber" : "sky"}
+                    />
+                  )}
                 </button>
               )}
 
@@ -3057,9 +3195,7 @@ export default function App() {
                   >
                     <Send className="h-2.5 w-2.5" />
                     <span>{activeAutoSendCard ? "Send now" : "Send"}</span>
-                    <kbd className="rounded bg-sky-950/75 px-1 font-mono text-[9.5px] text-sky-200">
-                      {hotkeyLabels.sendAsk}
-                    </kbd>
+                    <Keycap label={hotkeyLabels.sendAsk} size="xs" tone="sky" />
                   </button>
                 )}
               {activeAutoSendCard && voiceState === "listening" && (
@@ -3074,9 +3210,7 @@ export default function App() {
                   <X className="h-2.5 w-2.5" />
                   <span>Cancel</span>
                   {!activeAutoSendArmedOnly && (
-                    <kbd className="rounded bg-black/40 px-1 font-mono text-[9.5px] text-slate-300">
-                      {hotkeyLabels.cancelAutoSend}
-                    </kbd>
+                    <Keycap label={hotkeyLabels.cancelAutoSend} size="xs" />
                   )}
                 </button>
               )}
@@ -3151,80 +3285,146 @@ export default function App() {
           />
         )}
 
-        {/* Orca-style Floating Shortcut Keycap Legend Strip (toggled by ⌥/ or holding ⌥) */}
+        {/* High-Contrast 2-Column Keyboard Shortcuts Panel (toggled by ⌥/ or holding ⌥) */}
         {shortcutBadgesVisible && !compact && !showSettings && (
-          <div className="border-b border-amber-400/20 bg-[#121622] px-3 pb-2 pt-3">
-            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={handleToggleDictateTool}
-                className="inline-flex items-center gap-1 rounded-md border border-amber-400/25 bg-amber-500/10 px-1.5 py-0.5 text-amber-100 transition hover:bg-amber-500/20"
-              >
-                <kbd className="font-mono font-semibold text-amber-200">
-                  {hotkeyLabels.modeInput}
-                </kbd>
-                <span>Voice Type</span>
-              </button>
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={handleToggleTranscriptTool}
-                className="inline-flex items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-100 transition hover:bg-emerald-500/20"
-              >
-                <kbd className="font-mono font-semibold text-emerald-200">
-                  {hotkeyLabels.modeCall}
-                </kbd>
-                <span>Transcript</span>
-              </button>
-              {alwaysOnVoice?.enabled && (
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void handleToggleAlwaysOnMute()}
-                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 transition ${
-                    alwaysOnVoice.muted
-                      ? "border-slate-500/35 bg-white/[0.04] text-slate-300 hover:border-emerald-400/40 hover:text-emerald-200"
-                      : "border-emerald-400/25 bg-emerald-500/10 text-emerald-100 hover:border-rose-400/35 hover:text-rose-200"
-                  }`}
-                >
-                  <kbd className="font-mono font-semibold text-emerald-200">
-                    {hotkeyLabels.toggleVoiceMute}
-                  </kbd>
-                  <span>
-                    {alwaysOnVoice.muted ? "Unmute Dictation" : "Mute Dictation"}
-                  </span>
-                </button>
+          <div
+            data-testid="shortcut-legend-strip"
+            className="shrink-0 border-b border-white/15 bg-[#0f1522] px-3 py-3"
+          >
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+                Keyboard Shortcuts
+              </span>
+              <span className="text-[11px] text-slate-300">
+                Click any row ·{" "}
+                <span className="font-medium text-white">
+                  {hotkeyLabels.shortcutHints}
+                </span>{" "}
+                or Esc to close
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  alwaysOnVoice?.enabled
+                    ? {
+                        label: alwaysOnVoice.muted
+                          ? "Unmute Always-On"
+                          : "Mute Always-On",
+                        hotkey: hotkeyLabels.toggleVoiceMute,
+                        tone: alwaysOnVoice.muted
+                          ? ("emerald" as const)
+                          : ("rose" as const),
+                        onClick: () => void handleToggleAlwaysOnMute(),
+                      }
+                    : {
+                        label: "Voice Type",
+                        hotkey: hotkeyLabels.modeInput,
+                        tone: "amber" as const,
+                        onClick: handleToggleDictateTool,
+                      },
+                  {
+                    label: "Push-to-Talk",
+                    hotkey: hotkeyLabels.ptt,
+                    tone: "rose" as const,
+                    onClick: () => void handleToggleVoice(),
+                  },
+                  {
+                    label: "Transcript",
+                    hotkey: hotkeyLabels.modeCall,
+                    tone: "emerald" as const,
+                    onClick: handleToggleTranscriptTool,
+                  },
+                  {
+                    label: "Save Clip",
+                    hotkey: hotkeyLabels.saveClip,
+                    tone: "sky" as const,
+                    onClick: () => setSaveMenuOpen((v) => !v),
+                  },
+                  {
+                    label: dashcamStatus?.paused ? "Resume Dashcam" : "Pause Dashcam",
+                    hotkey: hotkeyLabels.pauseDashcam,
+                    tone: "amber" as const,
+                    onClick: () => void handleToggleDashcamPause(),
+                  },
+                  {
+                    label: "Type / Ask App",
+                    hotkey: hotkeyLabels.toggleVoiceAction,
+                    tone: "sky" as const,
+                    onClick: () => void handleToggleFocusedAppVoiceAction(),
+                  },
+                  {
+                    label: "Ghost Mode",
+                    hotkey: hotkeyLabels.toggleStealth,
+                    tone: "purple" as const,
+                    onClick: () => void handleToggleStealth(),
+                  },
+                  {
+                    label: "Screen Preview",
+                    hotkey: hotkeyLabels.togglePreview,
+                    tone: "sky" as const,
+                    onClick: () => void handleTogglePreview(),
+                  },
+                  {
+                    label: "Settings",
+                    hotkey: hotkeyLabels.toggleSettings,
+                    tone: "neutral" as const,
+                    onClick: () => setShowSettings((v) => !v),
+                  },
+                  {
+                    label: "Collapse HUD",
+                    hotkey: hotkeyLabels.toggleCompact,
+                    tone: "neutral" as const,
+                    onClick: () => void handleToggleCompact(),
+                  },
+                  {
+                    label: "Ask Screen",
+                    hotkey: hotkeyLabels.captureAsk,
+                    tone: "sky" as const,
+                    onClick: () => void handleQuickPrompt(),
+                  },
+                  {
+                    label: "Show / Hide HUD",
+                    hotkey: hotkeyLabels.toggleHud,
+                    tone: "neutral" as const,
+                  },
+                  {
+                    label: "Flag Last 60s",
+                    hotkey: hotkeyLabels.flagIssue,
+                    tone: "amber" as const,
+                  },
+                ] as Array<{
+                  label: string;
+                  hotkey: string;
+                  tone: "neutral" | "amber" | "emerald" | "rose" | "sky" | "purple";
+                  onClick?: () => void;
+                }>
+              ).map((item) =>
+                item.onClick ? (
+                  <button
+                    key={item.label}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={item.onClick}
+                    className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-white/12 bg-[#161e2e] px-2.5 py-2 text-left transition hover:border-white/30 hover:bg-[#1e2940]"
+                  >
+                    <span className="truncate text-[12px] font-medium text-white">
+                      {item.label}
+                    </span>
+                    <Keycap label={item.hotkey} size="sm" tone={item.tone} />
+                  </button>
+                ) : (
+                  <div
+                    key={item.label}
+                    className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#141b29] px-2.5 py-2"
+                  >
+                    <span className="truncate text-[12px] font-medium text-slate-100">
+                      {item.label}
+                    </span>
+                    <Keycap label={item.hotkey} size="sm" tone={item.tone} />
+                  </div>
+                )
               )}
-              <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-slate-200">
-                <kbd className="font-mono font-semibold text-rose-200">
-                  {hotkeyLabels.ptt}
-                </kbd>
-                <span>Voice</span>
-              </span>
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handlePasteContext()}
-                className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-slate-200 transition hover:bg-amber-500/15"
-              >
-                <kbd className="font-mono font-semibold text-amber-200">
-                  {hotkeyLabels.screenshot}
-                </kbd>
-                <span>Context</span>
-              </button>
-              <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-slate-300">
-                <kbd className="font-mono font-semibold text-slate-100">
-                  {hotkeyLabels.captureAsk}
-                </kbd>
-                <span>Ask Screen</span>
-              </span>
-              <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-slate-300">
-                <kbd className="font-mono font-semibold text-slate-100">
-                  {hotkeyLabels.toggleHud}
-                </kbd>
-                <span>Hide</span>
-              </span>
             </div>
           </div>
         )}
@@ -3757,9 +3957,9 @@ export default function App() {
                               </kbd>{" "}
                               speak ·{" "}
                               <kbd className="rounded border border-white/15 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
-                                {hotkeyLabels.screenshot}
+                                {hotkeyLabels.shortcutHints}
                               </kbd>{" "}
-                              attach context
+                              shortcuts
                             </p>
                           </div>
                           <div className="flex flex-wrap justify-center gap-1.5">
@@ -3836,7 +4036,7 @@ export default function App() {
                             onClick={handleCopyAllLogs}
                             aria-label="Copy all log entries"
                             className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-slate-400 transition hover:bg-white/8 hover:text-slate-100"
-                            title="Copy entire log to clipboard"
+                            title={`Copy entire log to clipboard (${hotkeyLabels.copyLogs})`}
                           >
                             {copiedAll ? (
                               <>
@@ -3849,15 +4049,22 @@ export default function App() {
                                 <span>Copy all</span>
                               </>
                             )}
+                            {shortcutBadgesVisible && (
+                              <Keycap label={hotkeyLabels.copyLogs} size="xs" />
+                            )}
                           </button>
                           <button
                             type="button"
                             onClick={handleClearCards}
                             aria-label="Clear log"
+                            title={`Clear log (${hotkeyLabels.clearLogs})`}
                             className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-slate-500 transition hover:bg-white/8 hover:text-slate-200"
                           >
                             <Trash2 className="h-3 w-3" />
                             <span>Clear</span>
+                            {shortcutBadgesVisible && (
+                              <Keycap label={hotkeyLabels.clearLogs} size="xs" />
+                            )}
                           </button>
                         </div>
                       </div>
@@ -3951,6 +4158,8 @@ export default function App() {
                       : undefined
                   }
                   captureAskHotkeyLabel={hotkeyLabels.captureAsk}
+                  copyBriefHotkeyLabel={hotkeyLabels.copyBrief}
+                  shortcutBadgesVisible={shortcutBadgesVisible}
                   askSendKeyword={
                     activeAskListeningCard || !dictateArmed
                       ? primaryAskSendKeyword

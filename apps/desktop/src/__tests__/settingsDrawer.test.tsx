@@ -13,6 +13,11 @@ const mockApi = vi.hoisted(() => ({
   listWhisperModels: vi.fn(),
   listAudioInputDevices: vi.fn(),
   getVoiceDatasetStats: vi.fn(),
+  getPersonalLoraStatus: vi.fn(),
+  startPersonalLoraTraining: vi.fn(),
+  cancelPersonalLoraTraining: vi.fn(),
+  setPersonalLoraSchedule: vi.fn(),
+  onPersonalLoraStatus: vi.fn(),
   getDevRecorderStats: vi.fn(),
   onHudEvent: vi.fn(),
   pickLocalPath: vi.fn(),
@@ -25,6 +30,12 @@ const mockApi = vi.hoisted(() => ({
   setToolEnabled: vi.fn(),
   openToolsFolder: vi.fn(),
   createStarterTool: vi.fn(),
+  listInstalledAdapters: vi.fn(),
+  resolveActiveAdapter: vi.fn(),
+  reloadInstalledAdapters: vi.fn(),
+  setAdapterEnabled: vi.fn(),
+  openAdaptersFolder: vi.fn(),
+  createStarterAdapter: vi.fn(),
 }));
 
 vi.mock("../lib/ipc", () => ({
@@ -64,11 +75,11 @@ function createSettings(): AppSettings {
       toggleWatching: "CommandOrControl+Shift+W",
       toggleClickThrough: "CommandOrControl+Alt+Shift+T",
       pushToTalk: "Alt+Space",
-      pasteScreenshot: "Alt+S",
+      pasteScreenshot: "",
       modeInput: "Alt+1",
       modeAsk: "Alt+2",
       modeCall: "Alt+3",
-      toggleShortcutHints: "CommandOrControl+Shift+/",
+      toggleShortcutHints: "Alt+S",
       flagIssue: "CommandOrControl+Alt+Shift+F",
       toggleStealth: "CommandOrControl+Alt+Shift+G",
     },
@@ -164,6 +175,21 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       correctionExampleCount: 0,
       datasetDir: "/tmp/dataset",
     });
+    mockApi.getPersonalLoraStatus.mockResolvedValue({
+      toolAvailable: true,
+      toolSource: "uv (tools/whisper-lora)",
+      running: false,
+      scheduleInstalled: false,
+      workDir: "/tmp/whisper-lora",
+      tier: "vocab_only",
+      trainable: false,
+      tierReason: "Collect 50 more clips to unlock Tier 1.",
+      clipCount: 0,
+      goldCount: 0,
+      totalDurationSecs: 0,
+      usingPersonalModel: false,
+    });
+    mockApi.onPersonalLoraStatus.mockResolvedValue(() => {});
     mockApi.getDevRecorderStats.mockResolvedValue({
       enabled: false,
       privacyPaused: false,
@@ -346,10 +372,13 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       />
     );
 
-    // Switch to Shortcuts tab and record a new shortcut for Attach Context
+    // Switch to Shortcuts tab: Attach Context is retired and Toggle HUD records cleanly
     await user.click(screen.getByRole("button", { name: "Shortcuts" }));
+    expect(
+      screen.queryByRole("button", { name: "Record shortcut for Attach Context" })
+    ).toBeNull();
     const recorderBtn = await screen.findByRole("button", {
-      name: "Record shortcut for Attach Context",
+      name: "Record shortcut for Toggle HUD",
     });
     await user.click(recorderBtn);
     expect(recorderBtn).toHaveTextContent("Press keys…");
@@ -368,7 +397,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       expect(onSaveSettings).toHaveBeenLastCalledWith(
         expect.objectContaining({
           hotkeys: expect.objectContaining({
-            pasteScreenshot: "Alt+Shift+K",
+            toggleHud: "Alt+Shift+K",
           }),
         }),
         { close: false, silent: true }
@@ -424,7 +453,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     await user.click(await screen.findByText(/Ask mode voice send keyword/i));
 
     const kwInput = await screen.findByLabelText("Ask send keyword");
-    expect(kwInput).toHaveValue("submit, send it");
+    expect(kwInput).toHaveValue("submit, send, send it");
 
     // Click a 1-click preset ("over") -> auto-saves immediately
     await user.click(screen.getByRole("button", { name: /^[“"]over[”"]$/i }));
@@ -536,6 +565,108 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       "starter.action-items",
       false
     );
+  });
+
+  it("renders App Adapters, creates starter adapter, and toggles enablement", async () => {
+    const starterAdapter = {
+      manifest: {
+        schemaVersion: 1,
+        id: "starter.linear",
+        name: "Linear Issues",
+        version: "0.1.0",
+        description: "Extracts Linear issue key context and disables auto-submit.",
+        category: "messaging" as const,
+        capabilities: ["context_enrich" as const],
+        runtime: { type: "declarative" as const },
+        match: {
+          bundleIds: ["com.linear"],
+          appNames: ["Linear"],
+          urlPatterns: ["linear.app/*"],
+          titleRegex: null,
+          priority: 10,
+        },
+        context: {
+          titleRegex: null,
+          contextKeyTemplate: null,
+          contextLabelTemplate: null,
+          preferOcrOverAx: false,
+          ignoreAudioCapture: false,
+        },
+        voice: {
+          defaultRoute: "type" as const,
+          alwaysOnEligible: false,
+          promptStyle: "default" as const,
+        },
+        submit: {
+          autoSubmitAllowed: false,
+          submitKey: "enter" as const,
+          accelerateOnSwitch: false,
+        },
+        hud: {
+          ambientSuggestions: true,
+          preferCollapsed: false,
+          briefFormat: "richText" as const,
+        },
+        actions: [],
+      },
+      enabled: true,
+      source: "disk" as const,
+    };
+    mockApi.listInstalledTools.mockResolvedValue([]);
+    mockApi.listInstalledAdapters.mockResolvedValue([]);
+    mockApi.resolveActiveAdapter.mockResolvedValue({
+      adapterId: "orca",
+      adapterName: "Orca",
+      category: "codingAgent",
+      score: 140,
+      runtime: { type: "builtin" },
+      capabilities: ["context_enrich"],
+      context: { preferOcrOverAx: false, ignoreAudioCapture: false },
+      voice: { defaultRoute: "auto", alwaysOnEligible: true, promptStyle: "codeTechnical" },
+      submit: { autoSubmitAllowed: true, submitKey: "adapterCustom", accelerateOnSwitch: true },
+      hud: { ambientSuggestions: false, preferCollapsed: false, briefFormat: "pointerSlim" },
+      actions: [],
+      matchedContextLabel: "computer-hud / main",
+    });
+    mockApi.createStarterAdapter.mockResolvedValue([starterAdapter]);
+    mockApi.setAdapterEnabled.mockResolvedValue([{ ...starterAdapter, enabled: false }]);
+
+    const user = userEvent.setup({ delay: null });
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        initialTab="tools"
+        permissions={null}
+        secretStatus={{
+          openai: true,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421/mcp"
+        mcpTokenPath="/tmp/mcp-token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText("Orca")).toBeInTheDocument();
+    expect(screen.getByText("computer-hud / main")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Starter Adapter/i }));
+    expect(mockApi.createStarterAdapter).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Linear Issues")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("switch", { name: "Enable Linear Issues adapter" })
+    );
+    expect(mockApi.setAdapterEnabled).toHaveBeenCalledWith("starter.linear", false);
   });
 
   it("exposes Focus-Armed Always-On Voice Type controls (toggle, mute, scope, idle standby) in Voice tab", async () => {
@@ -673,5 +804,110 @@ describe("SettingsDrawer (Orca-style UI)", () => {
 
     await user.click(screen.getByRole("button", { name: "Re-check Tools" }));
     expect(onRequestPermission).toHaveBeenCalledWith("accessibility");
+  });
+
+  it("exposes manual-first Personal Voice Model (LoRA) controls and opt-in schedule in Developer tab", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    const readyStatus = {
+      toolAvailable: true,
+      toolSource: "uv (tools/whisper-lora)",
+      running: false,
+      scheduleInstalled: false,
+      workDir: "/tmp/whisper-lora",
+      tier: "small_conservative" as const,
+      trainable: true,
+      tierReason: "Tier 1 ready (62 clips, 8 fixes) — conservative small.en LoRA.",
+      clipCount: 62,
+      goldCount: 8,
+      totalDurationSecs: 410,
+      promotedModelPath: "/tmp/whisper-lora/models/ggml-personal-whisper.bin",
+      promotedBaseModel: "openai/whisper-small.en",
+      personalBaseWer: 0.142,
+      personalLoraWer: 0.089,
+      usingPersonalModel: false,
+    };
+    mockApi.getPersonalLoraStatus.mockResolvedValue(readyStatus);
+    mockApi.startPersonalLoraTraining.mockResolvedValue({
+      ...readyStatus,
+      running: true,
+      lastStatus: "running",
+      lastMessage: "Training in low-memory mode…",
+    });
+    mockApi.setPersonalLoraSchedule.mockResolvedValue({
+      ...readyStatus,
+      scheduleInstalled: true,
+    });
+
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+          details: "",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /^Dev$/i }));
+    expect(
+      await screen.findByText("Personal Voice Model (LoRA)")
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Tier 1 Ready")).toBeInTheDocument();
+    expect(screen.getByText(/WER 14\.2% → 8\.9%/)).toBeInTheDocument();
+
+    // Activate promoted personal model -> updates stt.whisperModelPath
+    await user.click(screen.getByRole("button", { name: /Use Personal Model/i }));
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stt: expect.objectContaining({
+            whisperModelPath:
+              "/tmp/whisper-lora/models/ggml-personal-whisper.bin",
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+
+    // Opt-in schedule toggle (off by default) calls setPersonalLoraSchedule(true, false)
+    const scheduleSwitch = screen.getByRole("switch", {
+      name: /Auto-retrain personal voice model while idle/i,
+    });
+    expect(scheduleSwitch).toHaveAttribute("aria-checked", "false");
+    await user.click(scheduleSwitch);
+    await waitFor(() => {
+      expect(mockApi.setPersonalLoraSchedule).toHaveBeenCalledWith(true, false);
+    });
+
+    // Manual training button calls startPersonalLoraTraining
+    await user.click(
+      screen.getByRole("button", { name: /Train Personal Model/i })
+    );
+    await waitFor(() => {
+      expect(mockApi.startPersonalLoraTraining).toHaveBeenCalledWith({
+        allowBattery: true,
+        force: false,
+      });
+    });
   });
 });

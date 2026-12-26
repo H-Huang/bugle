@@ -29,6 +29,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "hud-sdk",
  "parking_lot",
  "perception",
  "reqwest 0.12.28",
@@ -36,6 +37,7 @@ dependencies = [
  "serde_json",
  "shared-types",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1105,6 +1107,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "context-engine",
+ "desktop-core",
  "dictation-core",
  "dirs 6.0.0",
  "embedded-llm",
@@ -1631,6 +1634,20 @@ dependencies = [
  "quote",
  "rustc_version",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "desktop-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dictation-core",
+ "dirs 6.0.0",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "shared-types",
+ "uuid",
 ]
 
 [[package]]
@@ -2998,6 +3015,7 @@ dependencies = [
  "chrono",
  "parking_lot",
  "rand 0.9.5",
+ "regex",
  "serde",
  "serde_json",
  "shared-types",

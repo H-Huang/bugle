@@ -37,6 +37,94 @@ pub const EXTERNAL_BREATHING_ROOM_WAIT_MS: u64 = 2_400;
 /// substantial speech silence has already elapsed (e.g. during pause-polish or hold-retry).
 pub const EXTERNAL_MIN_COUNTDOWN_MS: u64 = 650;
 
+/// Minimum sustained unbroken silence (ms) before a high-confidence syntactically complete
+/// question/imperative (`syntactic >= 0.82`) may overcome a hesitant acoustic `p_eou` Hold.
+pub const SUSTAINED_SILENCE_OVERRIDE_MS: u64 = 2_200;
+/// Minimum sustained unbroken silence (ms) before a complete punctuated multi-word declarative
+/// request or bug report (`syntactic >= 0.68`, strictly excluding setup declaratives at `0.48`,
+/// mid-sentence restarts at `0.50`, and incomplete clauses `<= 0.25`) may overcome a hesitant
+/// acoustic `p_eou` Hold.
+pub const SUSTAINED_SILENCE_DECLARATIVE_OVERRIDE_MS: u64 = 2_400;
+/// Minimum syntactic closure score eligible for fast 2.2s sustained-silence completion override.
+pub const SUSTAINED_SILENCE_MIN_SYNTACTIC: f32 = 0.82;
+/// Minimum syntactic closure score for complete punctuated multi-word declaratives (2.4s override).
+pub const SUSTAINED_SILENCE_DECLARATIVE_MIN_SYNTACTIC: f32 = 0.68;
+/// Post-speech trailing silence kept at the right edge of Smart Turn v3's 8s audio window (~400ms),
+/// matching Pipecat Smart Turn v3's training distribution so long pauses (2-3s) don't push the
+/// speaker's final syllables away from the right edge or feed AGC-boosted room tone into ONNX.
+pub const SMART_TURN_TRAILING_SILENCE_SAMPLES: usize = 6_400;
+
+/// Slices up to 8 seconds of 16 kHz PCM for Pipecat Smart Turn v3 aligned shortly after the
+/// last detected speech sample (`+400ms` trailing silence) rather than including multiple seconds
+/// of trailing dead silence during hold-retries.
+pub fn slice_smart_turn_audio_window(
+    pcm_slice: &[f32],
+    base_sample: usize,
+    last_speech_sample: usize,
+) -> Vec<f32> {
+    if pcm_slice.is_empty() {
+        return Vec::new();
+    }
+    let tail_end = if last_speech_sample > base_sample {
+        let speech_end_idx = last_speech_sample.saturating_sub(base_sample);
+        let aligned = speech_end_idx
+            .saturating_add(SMART_TURN_TRAILING_SILENCE_SAMPLES)
+            .min(pcm_slice.len());
+        if aligned >= 1_600 {
+            aligned
+        } else {
+            pcm_slice.len()
+        }
+    } else {
+        pcm_slice.len()
+    };
+    let tail_start = tail_end.saturating_sub(SMART_TURN_WINDOW_SAMPLES);
+    pcm_slice[tail_start..tail_end].to_vec()
+}
+
+/// Computes the next `silence_ms` threshold at which a `TurnDecision::Hold` should be re-evaluated
+/// so early acoustic Holds or mid-silence pause-polish updates never burn their retry 80ms later
+/// and stall a finished utterance indefinitely.
+pub fn next_hold_retry_silence_ms(eval: &TurnEvaluation, silence_ms: u64) -> Option<u64> {
+    if eval.decision != TurnDecision::Hold || eval.suppressed_reason.is_some() {
+        return None;
+    }
+    if silence_ms < 1_250 {
+        Some(1_400)
+    } else if silence_ms < 2_500 {
+        Some((silence_ms + 900).max(2_400))
+    } else {
+        None
+    }
+}
+
+/// Applies a sustained-silence completion override when a syntactically complete question,
+/// imperative (`syntactic >= 0.82`, `>= 2.2s` silence), or punctuated multi-word declarative
+/// (`syntactic >= 0.68`, `>= 2.4s` silence) has been followed by unbroken silence despite a
+/// hesitant prosodic `p_eou`.
+pub fn apply_sustained_silence_override(
+    mut eval: TurnEvaluation,
+    silence_ms: u64,
+) -> TurnEvaluation {
+    let eligible = eval.decision == TurnDecision::Hold
+        && eval.suppressed_reason.is_none()
+        && ((silence_ms >= SUSTAINED_SILENCE_OVERRIDE_MS
+            && eval.syntactic_score >= SUSTAINED_SILENCE_MIN_SYNTACTIC)
+            || (silence_ms >= SUSTAINED_SILENCE_DECLARATIVE_OVERRIDE_MS
+                && eval.syntactic_score >= SUSTAINED_SILENCE_DECLARATIVE_MIN_SYNTACTIC));
+    if eligible {
+        let eou = eval.acoustic_eou.unwrap_or(0.5).clamp(0.0, 1.0);
+        let boosted =
+            (0.78 * eval.syntactic_score + 0.12 * eou.max(0.35) + 0.10 * eval.context_score)
+                .clamp(0.0, 1.0);
+        if boosted >= 0.55 {
+            eval.decision = TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS);
+            eval.combined_score = eval.combined_score.max(boosted);
+        }
+    }
+    eval
+}
+
 /// Maps an adaptive turn decision into a calm passive countdown window for irreversible external
 /// app submission (Orca, Claude, ChatGPT, Cursor).
 pub fn external_dictation_countdown_ms(decision: TurnDecision, combined_score: f32) -> Option<u64> {
@@ -163,7 +251,6 @@ const HARD_TRAILING_INCOMPLETE_WORDS: &[&str] = &[
     "whether",
     "unless",
     "until",
-    "that",
     "which",
     "who",
     "whom",
@@ -233,6 +320,7 @@ const AMBIGUOUS_TRAILING_WORDS: &[&str] = &[
     "after",
     "still",
     "really",
+    "that",
 ];
 
 const DISCOURSE_PREFIXES: &[&str] = &[
@@ -376,6 +464,45 @@ fn is_valid_ambiguous_ending(
                 if !prev_is_dangling_func {
                     return true;
                 }
+            }
+        }
+    }
+
+    // 1b. Relative clause with "that" + stranded preposition:
+    //     e.g. "...only just the current page that we're on", "...the branch that I'm working on".
+    if matches!(
+        last,
+        "at" | "for" | "about" | "with" | "from" | "in" | "on" | "of"
+    ) && matches!(
+        prev,
+        "i'm" | "im"
+            | "we're"
+            | "were"
+            | "you're"
+            | "youre"
+            | "they're"
+            | "theyre"
+            | "it's"
+            | "its"
+            | "is"
+            | "are"
+            | "was"
+            | "working"
+            | "looking"
+            | "talking"
+            | "running"
+            | "focusing"
+            | "waiting"
+            | "dealing"
+            | "coming"
+            | "going"
+            | "sitting"
+            | "stuck"
+    ) {
+        if let Some(that_pos) = final_sentence.iter().rposition(|w| w == "that") {
+            let span = n - that_pos;
+            if (3..=8).contains(&span) {
+                return true;
             }
         }
     }
@@ -568,6 +695,103 @@ fn is_valid_ambiguous_ending(
         && n >= 3
     {
         return true;
+    }
+
+    // 5. Demonstrative pronoun "that" as a complete object/complement:
+    //    e.g. "Can we support that", "Explain that", "Fix that", "What is that?", "How about that".
+    //    Still hold when "that" functions as a complementizer, subordinator, relative-clause
+    //    introducer, or determiner after a phrasal particle ("I think that", "make sure that",
+    //    "so that", "the file that", "check out that").
+    if last == "that" {
+        let is_incomplete_that_lead = matches!(
+            prev,
+            "so" | "such"
+                | "now"
+                | "given"
+                | "assuming"
+                | "provided"
+                | "except"
+                | "order"
+                | "think"
+                | "thought"
+                | "know"
+                | "knew"
+                | "believe"
+                | "believed"
+                | "feel"
+                | "felt"
+                | "guess"
+                | "guessed"
+                | "hope"
+                | "hoped"
+                | "wish"
+                | "wished"
+                | "realize"
+                | "realized"
+                | "notice"
+                | "noticed"
+                | "mean"
+                | "means"
+                | "meant"
+                | "sure"
+                | "clear"
+                | "true"
+                | "possible"
+                | "likely"
+                | "aware"
+                | "certain"
+                | "glad"
+                | "sorry"
+                | "afraid"
+                | "worried"
+                | "ensure"
+                | "guarantee"
+                | "thing"
+                | "one"
+                | "way"
+                | "reason"
+                | "fact"
+                | "idea"
+                | "issue"
+                | "bug"
+                | "file"
+                | "code"
+                | "part"
+                | "place"
+                | "time"
+                | "person"
+                | "stuff"
+                | "something"
+                | "anything"
+                | "everything"
+                | "nothing"
+                | "someone"
+                | "anyone"
+                | "everyone"
+                | "tool"
+                | "app"
+                | "feature"
+                | "function"
+                | "method"
+                | "class"
+                | "line"
+                | "error"
+                | "message"
+                | "change"
+                | "changes"
+                | "option"
+                | "setting"
+                | "model"
+                | "out"
+                | "up"
+                | "down"
+                | "off"
+                | "away"
+                | "back"
+        );
+        if !is_incomplete_that_lead {
+            return true;
+        }
     }
 
     false
@@ -1851,5 +2075,131 @@ mod tests {
             right_max > left_max + 0.5,
             "expected right-aligned speech peak > left pad: left_max={left_max} right_max={right_max}"
         );
+    }
+
+    #[test]
+    fn hold_retry_schedule_avoids_immediate_recheck_and_sustained_silence_unblocks_complete_questions() {
+        let signals = TurnContextSignals {
+            has_selected_text: false,
+            idle_keyboard_secs: 2.0,
+            focused_element_editable: false,
+            in_active_call: false,
+            speech_duration_secs: 12.0,
+        };
+        // Exact repro from flag-20261226-052516: complete question (`syntactic = 0.93`) with
+        // low early acoustic `p_eou = 0.05` after pause-polish at 1526ms silence.
+        let q = "So yeah, can we figure out a good structure for this?";
+        let eval_1526 = compute_adaptive_turn_score(Some(0.05), q, &signals);
+        assert_eq!(eval_1526.decision, TurnDecision::Hold);
+        assert!(eval_1526.syntactic_score >= 0.85);
+
+        // Must schedule retry ~900ms later (~2426ms), NOT immediately at 1250ms (81ms later).
+        let retry_at = next_hold_retry_silence_ms(&eval_1526, 1_526).expect("should schedule retry");
+        assert_eq!(retry_at, 2_426);
+
+        // Still Hold before 2.2s sustained silence threshold.
+        let before_override = apply_sustained_silence_override(eval_1526, 1_611);
+        assert_eq!(before_override.decision, TurnDecision::Hold);
+
+        // Once unbroken silence reaches 2.4s, complete question upgrades cleanly to breathing-room WaitMs.
+        let after_override = apply_sustained_silence_override(eval_1526, 2_426);
+        assert_eq!(
+            after_override.decision,
+            TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS)
+        );
+        assert!(after_override.combined_score >= 0.55);
+        assert_eq!(next_hold_retry_silence_ms(&after_override, 2_426), None);
+
+        // Safety guards: incomplete clauses and setup declaratives must NEVER be overridden or retried.
+        let incomplete = compute_adaptive_turn_score(Some(0.05), "I want to check because", &signals);
+        assert_eq!(incomplete.decision, TurnDecision::Hold);
+        assert_eq!(next_hold_retry_silence_ms(&incomplete, 500), None);
+        assert_eq!(
+            apply_sustained_silence_override(incomplete, 3_000).decision,
+            TurnDecision::Hold
+        );
+
+        let setup = compute_adaptive_turn_score(Some(0.05), "I'm looking at this repo.", &signals);
+        assert_eq!(setup.decision, TurnDecision::Hold);
+        assert_eq!(
+            apply_sustained_silence_override(setup, 3_000).decision,
+            TurnDecision::Hold
+        );
+    }
+
+    #[test]
+    fn demonstrative_that_relative_prepositions_and_declarative_sustained_silence_auto_submit() {
+        let signals = TurnContextSignals {
+            has_selected_text: false,
+            idle_keyboard_secs: 2.0,
+            focused_element_editable: false,
+            in_active_call: false,
+            speech_duration_secs: 10.0,
+        };
+
+        // Real Trace 5 repro: "Can we support that" must score as a complete question, NOT incomplete_clause!
+        let can_support_that = "I want to have it be both send or submit. Can we support that";
+        let eval_that = compute_adaptive_turn_score(Some(0.687), can_support_that, &signals);
+        assert_eq!(eval_that.suppressed_reason, None);
+        assert!(
+            eval_that.syntactic_score >= 0.85,
+            "expected complete question score for demonstrative 'that', got {}",
+            eval_that.syntactic_score
+        );
+        assert!(matches!(eval_that.decision, TurnDecision::WaitMs(_)));
+
+        // Short imperatives/questions ending with demonstrative "that"
+        assert!(syntactic_closure_score("Explain that") >= 0.85);
+        assert!(syntactic_closure_score("Can you fix that") >= 0.85);
+
+        // Complementizer / subordinator / relative-clause "that" MUST remain hard incomplete_clause!
+        for incomplete_that in [
+            "I think that",
+            "Make sure that",
+            "Let's fix the file that",
+            "We should do this so that",
+            "Check out that",
+        ] {
+            let ev = compute_adaptive_turn_score(Some(0.95), incomplete_that, &signals);
+            assert_eq!(
+                ev.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete_that}`"
+            );
+        }
+
+        // Real Trace 0 repro: relative clause with "that" + stranded preposition ("page that we're on")
+        let rel_prep = "Are we able to detect all the different things? Or is it only just the current page that we're on";
+        let eval_rel = compute_adaptive_turn_score(Some(0.85), rel_prep, &signals);
+        assert_eq!(eval_rel.suppressed_reason, None);
+        assert!(matches!(eval_rel.decision, TurnDecision::WaitMs(_)));
+
+        // Real Trace 1 repro: complete punctuated multi-word declarative bug report to Orca
+        let bug_report = "It feels like the quick turn is not really working anymore. It's not able to auto submit even though I'm sending requests to Orca.";
+        let eval_decl = compute_adaptive_turn_score(Some(0.034), bug_report, &signals);
+        assert_eq!(eval_decl.decision, TurnDecision::Hold);
+        assert!(eval_decl.syntactic_score >= 0.68);
+        // Still holds before 2.4s sustained silence
+        assert_eq!(
+            apply_sustained_silence_override(eval_decl, 1_831).decision,
+            TurnDecision::Hold
+        );
+        // Unblocks cleanly after >= 2.4s unbroken silence
+        let overridden = apply_sustained_silence_override(eval_decl, 2_450);
+        assert_eq!(
+            overridden.decision,
+            TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS)
+        );
+        assert!(overridden.combined_score >= 0.55);
+
+        // Smart Turn audio window alignment trims multi-second trailing silence to +400ms after speech
+        let mut pcm = vec![0.0_f32; 160_000]; // 10s
+        for s in pcm[20_000..100_000].iter_mut() {
+            *s = 0.25;
+        }
+        // Speech ended at global sample 100_000 (base_sample = 0); 3.75s of trailing silence follows.
+        let aligned = slice_smart_turn_audio_window(&pcm, 0, 100_000);
+        assert_eq!(aligned.len(), 100_000 + SMART_TURN_TRAILING_SILENCE_SAMPLES);
+        assert!(aligned[aligned.len() - SMART_TURN_TRAILING_SILENCE_SAMPLES - 1] > 0.2);
     }
 }

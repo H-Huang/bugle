@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Check,
   Copy,
+  GripVertical,
   Loader2,
   Mic,
   Minimize2,
@@ -357,11 +358,22 @@ export default function AnchorPillApp({
   if (!payload.expanded && payload.mode === "highlight") {
     const snippetPreview = payload.selectedText?.trim() || "";
     return (
-      <div className="flex h-full w-full items-center justify-center p-1 select-none">
+      <div
+        data-tauri-drag-region="deep"
+        className="flex h-full w-full items-center justify-center p-1 select-none"
+      >
         <div
           data-testid="anchor-highlight-pill"
-          className="inline-flex max-w-full items-center gap-0.5 rounded-full border border-indigo-400/35 bg-slate-950/92 px-1.5 py-1 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.62)] backdrop-blur-xl"
+          data-tauri-drag-region="deep"
+          className="inline-flex max-w-full cursor-grab items-center gap-0.5 rounded-full border border-indigo-400/35 bg-slate-950/92 px-1.5 py-1 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.62)] backdrop-blur-xl active:cursor-grabbing"
         >
+          <div
+            data-tauri-drag-region="deep"
+            title="Drag to move pill"
+            className="flex shrink-0 cursor-grab items-center pl-0.5 pr-0.5 text-slate-500 hover:text-slate-300 active:cursor-grabbing"
+          >
+            <GripVertical className="pointer-events-none h-3 w-3" />
+          </div>
           <button
             type="button"
             onClick={() => void handleHighlightAction("explain")}
@@ -417,11 +429,22 @@ export default function AnchorPillApp({
   if (!payload.expanded && payload.mode === "ambient") {
     const extraCount = payload.secondaryQuestions.length;
     return (
-      <div className="flex h-full w-full items-center justify-end p-1 select-none">
+      <div
+        data-tauri-drag-region="deep"
+        className="flex h-full w-full items-center justify-end p-1 select-none"
+      >
         <div
           data-testid="anchor-ambient-pill"
-          className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-indigo-400/30 bg-slate-950/90 py-1 pl-2.5 pr-1.5 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.58)] backdrop-blur-xl transition hover:border-indigo-400/55"
+          data-tauri-drag-region="deep"
+          className="inline-flex max-w-full cursor-grab items-center gap-1.5 rounded-full border border-indigo-400/30 bg-slate-950/90 py-1 pl-2 pr-1.5 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.58)] backdrop-blur-xl transition hover:border-indigo-400/55 active:cursor-grabbing"
         >
+          <div
+            data-tauri-drag-region="deep"
+            title="Drag to move pill"
+            className="flex shrink-0 cursor-grab items-center text-slate-500 hover:text-slate-300 active:cursor-grabbing"
+          >
+            <GripVertical className="pointer-events-none h-3 w-3" />
+          </div>
           <button
             type="button"
             onClick={() => void handleExpandAmbient()}
@@ -460,8 +483,13 @@ export default function AnchorPillApp({
         className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-indigo-400/30 bg-slate-950/94 text-slate-100 shadow-[0_18px_48px_rgba(2,6,23,0.72)] backdrop-blur-xl"
       >
         {/* Top bar */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800/80 px-3.5 py-2.5">
-          <div className="flex min-w-0 items-center gap-1.5">
+        <div
+          data-tauri-drag-region="deep"
+          title="Drag to move"
+          className="flex shrink-0 cursor-grab items-center justify-between gap-2 border-b border-slate-800/80 px-3 py-2.5 active:cursor-grabbing"
+        >
+          <div className="pointer-events-none flex min-w-0 items-center gap-1.5">
+            <GripVertical className="h-3.5 w-3.5 shrink-0 text-slate-500" />
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
             <span className="truncate text-[11px] font-medium text-slate-300">
               {payload.contextBadge || payload.appName}

@@ -37,6 +37,11 @@ def _add_dataset_args(parser: argparse.ArgumentParser) -> None:
         help="Also ingest clips from `dev-recorder/clips/` and corrected `dev-recorder/flags/`.",
     )
     parser.add_argument(
+        "--include-system-audio",
+        action="store_true",
+        help="Also include corrected system-audio / YouTube clips (`speakerId=system_audio`).",
+    )
+    parser.add_argument(
         "--extra-manifest",
         type=Path,
         action="append",
@@ -187,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         samples = collect_samples(
             hud_dir=args.hud_dir,
             include_dev_recorder=args.include_dev_recorder,
+            include_system_audio=args.include_system_audio,
             extra_manifests=args.extra_manifest,
             min_pseudo_prob=args.min_pseudo_prob,
         )
@@ -236,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
         samples = collect_samples(
             hud_dir=args.hud_dir,
             include_dev_recorder=args.include_dev_recorder,
+            include_system_audio=args.include_system_audio,
             extra_manifests=args.extra_manifest,
             min_pseudo_prob=args.min_pseudo_prob,
         )

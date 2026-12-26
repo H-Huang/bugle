@@ -2,11 +2,14 @@
 
 ## Fast Test & Lint Loop (Always Prefer These Over Raw `cargo test` / `RUSTFLAGS`)
 
-- **Ultra-fast dictation engine & audio DSP loop (zero Tauri/C++/Metal deps — ~0.3–0.6 s rebuild + run!):**
-  - `cargo t-core` (`test -p dictation-core --lib`) — tests `crates/dictation-core/src/engine.rs` (`LiveDictationEngine`) and `crates/dictation-core/src/dsp.rs` (`process_mic_pcm`, `dedup_overlap_prefix`).
+- **Ultra-fast dictation engine & audio DSP loop (zero Tauri/C++/Metal deps, isolated ~45 MB `target-core` so it NEVER blocks behind desktop builds — ~1–2.5 s warm rebuild + run!):**
+  - `./scripts/cargo-fast.sh core` (or `pnpm test:core` / `CARGO_TARGET_DIR=target-core cargo t-core`) — tests `crates/dictation-core` (`LiveDictationEngine`, `process_mic_pcm`, `turn_detector`, `diarization`, `record`).
+  - `./scripts/cargo-fast.sh light` — runs `dictation-core` + `shared-types` + `hud-sdk` unit tests in isolated `target-core`.
+- **Fast desktop unit tests & lint (`--features dev-dylib` — links a ~7 MB binary against prebuilt `libhud_dev_dylib.dylib` instead of a ~54 MB static binary, and shares `pnpm dev`'s feature graph):**
+  - `./scripts/cargo-fast.sh desktop` (or `pnpm test:desktop` / `cargo t-fast`) — runs `computer-hud-desktop --features dev-dylib --lib`. Filter during inner-loop edits: `./scripts/cargo-fast.sh desktop -- <test_name>`.
+  - `./scripts/cargo-fast.sh desktop-clippy` (`cargo cl-fast`) / `./scripts/cargo-fast.sh desktop-check` (`cargo chk-fast`) — clippy/check using the same `--features dev-dylib` cache. Avoid chaining `cargo clippy && cargo test` on every inner-loop edit (it compiles the 16k-line desktop crate twice); iterate with `desktop -- <filter>` and run `desktop-clippy` once before finishing.
 - **Inner-loop single-crate tests (fastest — 0.1–2 s warm, skips unrelated crates & empty doc-tests):**
-  - `cargo test -p <crate> --lib`
-  - Example: `cargo test -p perception --lib` or `cargo test -p computer-hud-desktop --lib`
+  - `./scripts/cargo-fast.sh test -p <crate> --lib` (e.g. `perception`, `context-engine`, `adapters`)
 - **Fast workspace unit suite (skips empty doc-tests, zero-test bin harnesses, and E2E integration binaries):**
   - `cargo t-unit` (~2–3 s warm across all workspace `--lib` unit tests)
 - **Full fast workspace suite (unit + fast E2E/Silero tests):**
@@ -16,18 +19,20 @@
 - **Slow OS/ML integration tests** (Apple Vision cold boot, full Whisper GPU E2E):
   - Run explicitly with `cargo t-all` or `cargo test -- --ignored <test_name>`
 - **Fast check & Clippy / Lint loop (never set `RUSTFLAGS="-D warnings"` — it busts the entire dep cache including C++ `whisper-rs-sys`):**
-  - **Single crate (fastest, ~1–3 s warm):** `cargo check -p <crate> --lib` or `cargo clippy -p <crate> --lib -- -D warnings`
+  - **Desktop (fastest, reuses `dev-dylib` cache):** `./scripts/cargo-fast.sh desktop-clippy` (`cargo cl-fast`)
+  - **Single crate:** `./scripts/cargo-fast.sh clippy -p <crate> --lib -- -D warnings`
   - **Full workspace inner-loop:** `cargo chk` (`check --workspace --lib --tests`) or `cargo cl` (`clippy --workspace --lib -- -D warnings`)
   - **Pre-commit full check:** `cargo cl-all` (`clippy --workspace --all-targets -- -D warnings`)
-  - `cargo clippy` is already a superset of `cargo check`, and `cargo test` / `cargo t` already compiles; do not run `cargo check` redundantly right before them.
-- **Running lint/tests while `tauri dev` (or another agent) holds `target/.cargo-lock`:**
-  - Pass `CARGO_TARGET_DIR=target-check` (gitignored via `target-*/`), e.g. `CARGO_TARGET_DIR=target-check cargo cl` or `CARGO_TARGET_DIR=target-check cargo t-unit`. Paired with `sccache`, third-party deps hit cache without blocking on `tauri dev`.
+  - `cargo clippy` is already a superset of `cargo check`, and `cargo test` / `cargo t` / `cargo t-fast` already compiles; do not run `cargo check` redundantly right before them.
+- **Avoiding `.cargo-lock` stalls while `pnpm dev` or concurrent agents are building:**
+  - Prefer `./scripts/cargo-fast.sh ...` — it runs pure-Rust crates (`core` / `light`) in tiny `target-core` (~45 MB), and for heavy desktop builds probes `target-check/debug/.cargo-lock` first, seamlessly falling back to `target/` if `target-check` is locked while `target/` is idle (zero extra 30 GB target dirs).
+  - Or explicitly pass `CARGO_TARGET_DIR=target-core` for `dictation-core` / `shared-types` / `hud-sdk` and `CARGO_TARGET_DIR=target-check` when you want manual control.
 - **Fast Linux verification from macOS (cached Ubuntu 24.04 Docker image + Xvfb/D-Bus/AT-SPI2 runtime tests):**
   - `pnpm test:linux:fast` (`./scripts/test-linux-docker.sh fast`) — inner-loop Linux Clippy + unit + X11/D-Bus integration tests (`perception`, `embedded-llm`, `shared-types`, `dictation-core`).
   - `pnpm test:linux:e2e` (`./scripts/test-linux-docker.sh e2e`) — runs `crates/perception/tests/linux_runtime_e2e.rs` under `xvfb-run` + `dbus-run-session`.
   - `pnpm test:linux` (`./scripts/test-linux-docker.sh`) — full Linux workspace `cargo cl-all` + `cargo t` (mirrors the `rust-linux` GitHub Actions job).
-- **Preventing `target/debug/deps` bloat (slows APFS `readdir` on every `rustc` call):**
-  - If `target/` grows large, prune orphaned split-debuginfo `*.rcgu.o` files (>30 min) and stale artifacts (>24 h) safely without removing active builds: `find target/debug/deps -maxdepth 1 -type f -name '*.rcgu.o' -mmin +30 -delete && find target/debug/deps -maxdepth 1 -type f -mtime +0 -delete && find target/debug/incremental -mindepth 2 -maxdepth 2 -type d -mtime +0 -exec rm -rf {} +`.
+- **Preventing `target/` and `target-check/` bloat (slows APFS `readdir` on every `rustc` call):**
+  - Run `./scripts/cargo-fast.sh prune` (or `pnpm prune:target` / `./scripts/prune-target.sh`). It is lock-safe (skips any target dir holding `.cargo-lock` / `.cargo-build-lock` / `.cargo-artifact-lock`) and prunes superseded workspace `incremental/` hashes, stale test/bin executables, and orphaned `.rcgu.o` files without evicting active third-party `.rlib`/`build/` caches (pass `--aggressive` only when you want to trim superseded third-party hashes too).
 
 ## Investigating User-Reported Voice / HUD Issues (Dev Flight Recorder)
 

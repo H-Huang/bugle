@@ -42,10 +42,15 @@ import type {
   DiscoveredSession,
   EmbeddedLlmModelInfo,
   HotkeyConfig,
+  InstalledAdapter,
   InstalledTool,
   McpClientStatus,
+  OwnerVoiceprintStatus,
+  OwnerVoiceTestResult,
   PermissionStatus,
+  PersonalLoraStatus,
   ProviderKind,
+  ResolvedAdapter,
   SecretKeyStatus,
   StealthVerification,
   SttProviderKind,
@@ -72,6 +77,7 @@ import {
   type SettingsTabKey,
 } from "./settingsIndex";
 import { MyDataTab } from "./MyDataTab";
+import { OWNER_VOICE_PROMPTS } from "../components/OwnerVoiceEnrollment";
 
 const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
   enabled: true,
@@ -172,12 +178,6 @@ const SHORTCUT_DEFINITIONS: Array<{
     defaultValue: "Escape",
   },
   {
-    key: "pasteScreenshot",
-    label: "Attach Context",
-    description: "Attach smart HUD context or screenshot after speaking",
-    defaultValue: "Alt+S",
-  },
-  {
     key: "captureAndAsk",
     label: "Capture & Ask",
     description: "Capture active screen and prompt the HUD assistant",
@@ -223,7 +223,7 @@ const SHORTCUT_DEFINITIONS: Array<{
     key: "toggleShortcutHints",
     label: "Show Shortcut Badges",
     description: "Reveal keyboard shortcut hints across the HUD",
-    defaultValue: "Alt+Slash",
+    defaultValue: "Alt+S",
   },
 ];
 
@@ -423,6 +423,27 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   );
   const [voiceDatasetStats, setVoiceDatasetStats] =
     useState<VoiceDatasetStats | null>(null);
+  const [ownerVoiceStatus, setOwnerVoiceStatus] =
+    useState<OwnerVoiceprintStatus | null>(null);
+  const [ownerCaptureMode, setOwnerCaptureMode] = useState<
+    "idle" | "enroll" | "test" | "saving"
+  >("idle");
+  const ownerCaptureModeRef = useRef(ownerCaptureMode);
+  ownerCaptureModeRef.current = ownerCaptureMode;
+  const [ownerPromptIdx, setOwnerPromptIdx] = useState(0);
+  const [ownerSaveForTraining, setOwnerSaveForTraining] = useState(true);
+  const [ownerVoiceFeedback, setOwnerVoiceFeedback] = useState<{
+    text: string;
+    tone: "ok" | "warn" | "err";
+  } | null>(null);
+  const [ownerTestResult, setOwnerTestResult] =
+    useState<OwnerVoiceTestResult | null>(null);
+  const [personalLoraStatus, setPersonalLoraStatus] =
+    useState<PersonalLoraStatus | null>(null);
+  const [personalLoraBusy, setPersonalLoraBusy] = useState(false);
+  const [personalLoraFeedback, setPersonalLoraFeedback] = useState<string | null>(
+    null
+  );
   const [clearingDataset, setClearingDataset] = useState(false);
   const [clearingLearnedVocab, setClearingLearnedVocab] = useState(false);
   const [devRecorderStats, setDevRecorderStats] =
@@ -436,6 +457,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const [installedTools, setInstalledTools] = useState<InstalledTool[]>([]);
   const [toolsBusy, setToolsBusy] = useState(false);
   const [toolsFeedback, setToolsFeedback] = useState<string | null>(null);
+  const [installedAdapters, setInstalledAdapters] = useState<InstalledAdapter[]>([]);
+  const [activeAdapter, setActiveAdapter] = useState<ResolvedAdapter | null>(null);
+  const [adaptersBusy, setAdaptersBusy] = useState(false);
+  const [adaptersFeedback, setAdaptersFeedback] = useState<string | null>(null);
   const [copiedToolApiUrl, triggerCopiedToolApiUrl] = useTransientFlag(1600);
   const [editingKeyProvider, setEditingKeyProvider] = useState<string | null>(
     null
@@ -680,6 +705,67 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           })
           .catch(() => {});
       }
+      const listAdaptersFn = api.listInstalledAdapters;
+      if (typeof listAdaptersFn === "function") {
+        Promise.resolve(listAdaptersFn())
+          .then((adapters) => {
+            if (!disposed && Array.isArray(adapters)) setInstalledAdapters(adapters);
+          })
+          .catch(() => {});
+      }
+      const resolveAdapterFn = api.resolveActiveAdapter;
+      if (typeof resolveAdapterFn === "function") {
+        Promise.resolve(resolveAdapterFn())
+          .then((resolved) => {
+            if (!disposed && resolved && typeof resolved.adapterId === "string") {
+              setActiveAdapter(resolved);
+            }
+          })
+          .catch(() => {});
+      }
+      if (typeof api.onHudEvent === "function") {
+        let unlisten: (() => void) | null = null;
+        void Promise.resolve(
+          api.onHudEvent((evt) => {
+            if (disposed) return;
+            if (
+              evt.type === "focusedWindowChanged" &&
+              typeof api.resolveActiveAdapter === "function"
+            ) {
+              Promise.resolve(api.resolveActiveAdapter())
+                .then((resolved) => {
+                  if (!disposed && resolved && typeof resolved.adapterId === "string") {
+                    setActiveAdapter(resolved);
+                  }
+                })
+                .catch(() => {});
+            } else if (
+              evt.type === "adaptersUpdated" &&
+              typeof api.listInstalledAdapters === "function"
+            ) {
+              Promise.resolve(api.listInstalledAdapters())
+                .then((adapters) => {
+                  if (!disposed && Array.isArray(adapters)) {
+                    setInstalledAdapters(adapters);
+                  }
+                })
+                .catch(() => {});
+            }
+          })
+        )
+          .then((fn) => {
+            if (disposed) {
+              fn?.();
+            } else {
+              unlisten = fn ?? null;
+            }
+          })
+          .catch(() => {});
+        return () => {
+          disposed = true;
+          unlisten?.();
+        };
+      }
     }
     if (tab === "voice" || tab === "developer") {
       api
@@ -709,6 +795,20 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           if (!disposed) setVoiceDatasetStats(stats);
         })
         .catch(() => {});
+      if (typeof api.getOwnerVoiceprintStatus === "function") {
+        Promise.resolve(api.getOwnerVoiceprintStatus())
+          .then((status) => {
+            if (!disposed && status) setOwnerVoiceStatus(status);
+          })
+          .catch(() => {});
+      }
+      if (typeof api.getPersonalLoraStatus === "function") {
+        Promise.resolve(api.getPersonalLoraStatus())
+          .then((status) => {
+            if (!disposed && status) setPersonalLoraStatus(status);
+          })
+          .catch(() => {});
+      }
       api
         .getDevRecorderStats()
         .then((stats) => {
@@ -718,8 +818,37 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     }
     return () => {
       disposed = true;
+      if (
+        ownerCaptureModeRef.current === "enroll" ||
+        ownerCaptureModeRef.current === "test"
+      ) {
+        setOwnerCaptureMode("idle");
+        if (typeof api.cancelOwnerVoiceCapture === "function") {
+          void Promise.resolve(api.cancelOwnerVoiceCapture()).catch(() => {});
+        }
+      }
     };
   }, [tab, probeAnchorLocal, refreshEmbeddedLlmModels]);
+
+  // Whisper download progress events
+  useEffect(() => {
+    if (typeof api.onPersonalLoraStatus !== "function") return;
+    let disposed = false;
+    let unlistenLora: (() => void) | null = null;
+    api
+      .onPersonalLoraStatus((status) => {
+        if (!disposed && status) setPersonalLoraStatus(status);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenLora = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlistenLora?.();
+    };
+  }, []);
 
   // Whisper download progress events
   useEffect(() => {
@@ -918,11 +1047,95 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     try {
       const stats = await api.clearVoiceDataset();
       setVoiceDatasetStats(stats);
+      if (typeof api.getPersonalLoraStatus === "function") {
+        api
+          .getPersonalLoraStatus()
+          .then((s) => setPersonalLoraStatus(s))
+          .catch(() => {});
+      }
     } catch (err) {
       setWhisperError(String(err));
     } finally {
       setClearingDataset(false);
     }
+  };
+
+  const handleRefreshPersonalLora = async () => {
+    if (typeof api.getPersonalLoraStatus !== "function") return;
+    setPersonalLoraBusy(true);
+    try {
+      const status = await api.getPersonalLoraStatus();
+      setPersonalLoraStatus(status);
+    } catch (err) {
+      setPersonalLoraFeedback(String(err));
+    } finally {
+      setPersonalLoraBusy(false);
+    }
+  };
+
+  const handleStartPersonalLora = async () => {
+    if (typeof api.startPersonalLoraTraining !== "function") return;
+    setPersonalLoraBusy(true);
+    setPersonalLoraFeedback(null);
+    try {
+      const status = await api.startPersonalLoraTraining({
+        allowBattery: true,
+        force: false,
+      });
+      setPersonalLoraStatus(status);
+    } catch (err) {
+      setPersonalLoraFeedback(String(err));
+    } finally {
+      setPersonalLoraBusy(false);
+    }
+  };
+
+  const handleCancelPersonalLora = async () => {
+    if (typeof api.cancelPersonalLoraTraining !== "function") return;
+    setPersonalLoraBusy(true);
+    try {
+      const status = await api.cancelPersonalLoraTraining();
+      setPersonalLoraStatus(status);
+    } catch (err) {
+      setPersonalLoraFeedback(String(err));
+    } finally {
+      setPersonalLoraBusy(false);
+    }
+  };
+
+  const handleTogglePersonalLoraSchedule = async (enabled: boolean) => {
+    if (typeof api.setPersonalLoraSchedule !== "function") return;
+    setPersonalLoraBusy(true);
+    setPersonalLoraFeedback(null);
+    try {
+      const status = await api.setPersonalLoraSchedule(enabled, false);
+      setPersonalLoraStatus(status);
+      setPersonalLoraFeedback(
+        enabled
+          ? "Background schedule enabled (checks every 2h when plugged in & idle)."
+          : "Background schedule removed."
+      );
+    } catch (err) {
+      setPersonalLoraFeedback(String(err));
+    } finally {
+      setPersonalLoraBusy(false);
+    }
+  };
+
+  const handleToggleUsePersonalLoraModel = (usePersonal: boolean) => {
+    const targetPath = usePersonal
+      ? personalLoraStatus?.promotedModelPath ?? null
+      : null;
+    commitDraft((prev) => ({
+      ...prev,
+      stt: {
+        ...prev.stt,
+        whisperModelPath: targetPath,
+      },
+    }));
+    setPersonalLoraStatus((prev) =>
+      prev ? { ...prev, usingPersonalModel: Boolean(targetPath) } : prev
+    );
   };
 
   const handleClearLearnedVocab = async () => {
@@ -2769,6 +2982,461 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
 
                 <SettingRow
+                  settingId="voice-owner-lock"
+                  highlighted={highlightedSettingId === "voice-owner-lock"}
+                  title="My Voiceprint (Voice Lock)"
+                  description={
+                    <span>
+                      Recognize only your voice using Apple Neural Engine (&lt;2 ms, 0% GPU) so YouTube, podcasts, or nearby speakers never wake Always-On dictation or type into your apps. Enrollment clips can also be saved locally as gold data for Whisper LoRA fine-tuning.
+                    </span>
+                  }
+                  vertical
+                  badge={
+                    <ToggleSwitch
+                      tone="emerald"
+                      ariaLabel="My Voiceprint (Voice Lock)"
+                      checked={Boolean(
+                        ownerVoiceStatus?.enrolled &&
+                          (draft.stt.ownerVoiceLockEnabled ?? false)
+                      )}
+                      disabled={!ownerVoiceStatus?.enrolled}
+                      onChange={(ownerVoiceLockEnabled) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          stt: { ...prev.stt, ownerVoiceLockEnabled },
+                        }))
+                      }
+                    />
+                  }
+                >
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-slate-200">
+                          <span
+                            className={`inline-block h-2 w-2 rounded-full ${
+                              ownerVoiceStatus?.enrolled
+                                ? "bg-emerald-400"
+                                : ownerVoiceStatus?.needsReEnroll
+                                  ? "bg-amber-400"
+                                  : "bg-slate-500"
+                            }`}
+                          />
+                          {ownerVoiceStatus?.enrolled
+                            ? `Enrolled · ${ownerVoiceStatus.sampleCount} ${
+                                ownerVoiceStatus.sampleCount === 1
+                                  ? "sample"
+                                  : "samples"
+                              }`
+                            : ownerVoiceStatus?.needsReEnroll
+                              ? "Re-enrollment recommended (upgraded to Neural Engine)"
+                              : "Not enrolled yet (record 3 short sentences)"}
+                        </div>
+                        <div className="mt-0.5 text-[9.5px] text-slate-400">
+                          {ownerVoiceStatus?.neuralAneReady
+                            ? "Apple Neural Engine 192-D CAM++ ready (~1.7 ms)"
+                            : `Active backend: ${
+                                ownerVoiceStatus?.activeBackendId ?? "initializing…"
+                              }`}{" "}
+                          ·{" "}
+                          {ownerVoiceStatus?.enrollmentClipsSaved ?? 0} gold
+                          fine-tuning{" "}
+                          {(ownerVoiceStatus?.enrollmentClipsSaved ?? 0) === 1
+                            ? "clip"
+                            : "clips"}{" "}
+                          saved
+                        </div>
+                      </div>
+                      {ownerVoiceStatus?.enrolled && (
+                        <button
+                          type="button"
+                          disabled={ownerCaptureMode !== "idle"}
+                          onClick={async () => {
+                            setOwnerVoiceFeedback(null);
+                            setOwnerTestResult(null);
+                            try {
+                              const next = await api.clearOwnerVoiceprint();
+                              setOwnerVoiceStatus(next);
+                              setOwnerPromptIdx(0);
+                              commitDraft((prev) => ({
+                                ...prev,
+                                stt: {
+                                  ...prev.stt,
+                                  ownerVoiceLockEnabled: false,
+                                },
+                              }));
+                              setOwnerVoiceFeedback({
+                                text: "Voiceprint cleared. Saved gold fine-tuning clips were kept in your local voice dataset.",
+                                tone: "ok",
+                              });
+                            } catch (err) {
+                              setOwnerVoiceFeedback({
+                                text:
+                                  err instanceof Error
+                                    ? err.message
+                                    : String(err),
+                                tone: "err",
+                              });
+                            }
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/10 px-2 py-1 text-[10px] font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-40"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Clear
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Guided 3-sentence enrollment recorder */}
+                    <div className="rounded-lg border border-white/8 bg-white/[0.03] p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-[10.5px] font-semibold text-slate-200">
+                          {ownerVoiceStatus?.enrolled
+                            ? `Add another sample (prompt ${ownerPromptIdx + 1}/${OWNER_VOICE_PROMPTS.length})`
+                            : `Enrollment prompt ${ownerPromptIdx + 1} of ${OWNER_VOICE_PROMPTS.length}`}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={ownerCaptureMode !== "idle"}
+                          onClick={() =>
+                            setOwnerPromptIdx(
+                              (idx) => (idx + 1) % OWNER_VOICE_PROMPTS.length
+                            )
+                          }
+                          className="text-[9.5px] text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline disabled:opacity-40"
+                        >
+                          Next sentence
+                        </button>
+                      </div>
+                      <div className="mt-1.5 rounded-md border border-white/8 bg-black/25 px-2.5 py-2 text-[11px] leading-relaxed text-slate-100">
+                        &ldquo;{OWNER_VOICE_PROMPTS[ownerPromptIdx]}&rdquo;
+                      </div>
+
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        {ownerCaptureMode === "enroll" ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setOwnerCaptureMode("saving");
+                                setOwnerVoiceFeedback(null);
+                                try {
+                                  const res = await api.finishOwnerVoiceSample(
+                                    OWNER_VOICE_PROMPTS[ownerPromptIdx],
+                                    ownerSaveForTraining
+                                  );
+                                  setOwnerVoiceStatus(res.status);
+                                  setOwnerPromptIdx(
+                                    (idx) =>
+                                      (idx + 1) % OWNER_VOICE_PROMPTS.length
+                                  );
+                                  if (res.status.enabled) {
+                                    commitDraft((prev) => ({
+                                      ...prev,
+                                      stt: {
+                                        ...prev.stt,
+                                        ownerVoiceLockEnabled: true,
+                                      },
+                                    }));
+                                  }
+                                  if (typeof api.getVoiceDatasetStats === "function") {
+                                    api
+                                      .getVoiceDatasetStats()
+                                      .then((stats) => setVoiceDatasetStats(stats))
+                                      .catch(() => {});
+                                  }
+                                  const simText =
+                                    typeof res.similarityToExisting === "number"
+                                      ? ` · ${Math.round(
+                                          res.similarityToExisting * 100
+                                        )}% match to existing voiceprint`
+                                      : "";
+                                  const clipText = res.clipId
+                                    ? " · saved as gold LoRA clip"
+                                    : "";
+                                  setOwnerVoiceFeedback({
+                                    text: `Sample #${res.status.sampleCount} saved (${res.durationSecs.toFixed(1)}s${simText}${clipText}).`,
+                                    tone: "ok",
+                                  });
+                                } catch (err) {
+                                  setOwnerVoiceFeedback({
+                                    text:
+                                      err instanceof Error
+                                        ? err.message
+                                        : String(err),
+                                    tone: "err",
+                                  });
+                                } finally {
+                                  setOwnerCaptureMode("idle");
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/50 bg-emerald-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-100 transition hover:bg-emerald-500/30"
+                            >
+                              <Check className="h-3 w-3" />
+                              Stop &amp; Save Sample
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setOwnerCaptureMode("idle");
+                                try {
+                                  await api.cancelOwnerVoiceCapture();
+                                } catch {
+                                  // ignore cancel errors
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 py-1 text-[10.5px] text-slate-300 hover:bg-white/10"
+                            >
+                              <X className="h-3 w-3" />
+                              Cancel
+                            </button>
+                            <span className="inline-flex items-center gap-1 text-[10px] text-rose-300">
+                              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />
+                              Recording… read the sentence above
+                            </span>
+                          </>
+                        ) : ownerCaptureMode === "test" ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setOwnerCaptureMode("saving");
+                                setOwnerVoiceFeedback(null);
+                                try {
+                                  const res = await api.testOwnerVoiceMatch();
+                                  setOwnerTestResult(res);
+                                } catch (err) {
+                                  setOwnerVoiceFeedback({
+                                    text:
+                                      err instanceof Error
+                                        ? err.message
+                                        : String(err),
+                                    tone: "err",
+                                  });
+                                } finally {
+                                  setOwnerCaptureMode("idle");
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-sky-400/50 bg-sky-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-sky-100 transition hover:bg-sky-500/30"
+                            >
+                              <Check className="h-3 w-3" />
+                              Stop &amp; Score Match
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setOwnerCaptureMode("idle");
+                                try {
+                                  await api.cancelOwnerVoiceCapture();
+                                } catch {
+                                  // ignore cancel errors
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 py-1 text-[10.5px] text-slate-300 hover:bg-white/10"
+                            >
+                              <X className="h-3 w-3" />
+                              Cancel
+                            </button>
+                            <span className="inline-flex items-center gap-1 text-[10px] text-sky-300">
+                              <span className="h-2 w-2 animate-pulse rounded-full bg-sky-400" />
+                              Listening… say anything or play YouTube audio to test
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={ownerCaptureMode === "saving"}
+                              onClick={async () => {
+                                setOwnerVoiceFeedback(null);
+                                setOwnerTestResult(null);
+                                try {
+                                  await api.startOwnerVoiceCapture();
+                                  setOwnerCaptureMode("enroll");
+                                } catch (err) {
+                                  setOwnerVoiceFeedback({
+                                    text:
+                                      err instanceof Error
+                                        ? err.message
+                                        : String(err),
+                                    tone: "err",
+                                  });
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25 disabled:opacity-40"
+                            >
+                              {ownerCaptureMode === "saving" ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Mic className="h-3 w-3" />
+                              )}
+                              {ownerCaptureMode === "saving"
+                                ? "Processing on ANE…"
+                                : ownerVoiceStatus?.enrolled
+                                  ? "Record Extra Sample"
+                                  : `Record Sample ${Math.min(
+                                      (ownerVoiceStatus?.sampleCount ?? 0) + 1,
+                                      3
+                                    )}/3`}
+                            </button>
+
+                            {ownerVoiceStatus?.enrolled && (
+                              <button
+                                type="button"
+                                disabled={ownerCaptureMode === "saving"}
+                                onClick={async () => {
+                                  setOwnerVoiceFeedback(null);
+                                  setOwnerTestResult(null);
+                                  try {
+                                    await api.startOwnerVoiceCapture();
+                                    setOwnerCaptureMode("test");
+                                  } catch (err) {
+                                    setOwnerVoiceFeedback({
+                                      text:
+                                        err instanceof Error
+                                          ? err.message
+                                          : String(err),
+                                      tone: "err",
+                                    });
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[10.5px] font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
+                              >
+                                <Shield className="h-3 w-3" />
+                                Test My Voice
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+
+                      <label className="mt-2 flex cursor-pointer items-center gap-2 text-[10px] text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={ownerSaveForTraining}
+                          onChange={(e) =>
+                            setOwnerSaveForTraining(e.target.checked)
+                          }
+                          className="h-3.5 w-3.5 rounded border-white/20 bg-black/40 accent-emerald-400"
+                        />
+                        Archive enrollment clips locally (0600 WAV + gold text) for future Whisper LoRA fine-tuning
+                      </label>
+
+                      {ownerVoiceFeedback && (
+                        <div
+                          className={`mt-2 rounded-md border px-2 py-1 text-[10px] ${
+                            ownerVoiceFeedback.tone === "ok"
+                              ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+                              : ownerVoiceFeedback.tone === "warn"
+                                ? "border-amber-400/30 bg-amber-500/10 text-amber-200"
+                                : "border-rose-400/30 bg-rose-500/10 text-rose-200"
+                          }`}
+                        >
+                          {ownerVoiceFeedback.text}
+                        </div>
+                      )}
+
+                      {ownerTestResult && (
+                        <div
+                          className={`mt-2 rounded-md border px-2 py-1.5 text-[10px] ${
+                            ownerTestResult.matched
+                              ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-100"
+                              : "border-amber-400/35 bg-amber-500/15 text-amber-100"
+                          }`}
+                        >
+                          <span className="font-semibold">
+                            {ownerTestResult.matched
+                              ? "Matched your voice"
+                              : "Did not match your voice"}
+                          </span>{" "}
+                          · similarity{" "}
+                          <span className="font-mono">
+                            {Math.round(ownerTestResult.similarity * 100)}%
+                          </span>{" "}
+                          (threshold{" "}
+                          <span className="font-mono">
+                            {Math.round(ownerTestResult.threshold * 100)}%
+                          </span>
+                          , {ownerTestResult.durationSecs.toFixed(1)}s)
+                        </div>
+                      )}
+                    </div>
+
+                    {ownerVoiceStatus?.enrolled && (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-2">
+                          <div>
+                            <div className="text-[11px] font-medium text-slate-200">
+                              Match strictness
+                            </div>
+                            <div className="text-[9.5px] text-slate-400">
+                              Balanced (38%) blocks YouTube/other voices while still recognizing you quietly
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {[
+                              { label: "Relaxed", value: 0.32 },
+                              { label: "Balanced", value: 0.38 },
+                              { label: "Strict", value: 0.46 },
+                            ].map((opt) => {
+                              const current =
+                                draft.stt.ownerVoiceLockThreshold ?? 0.38;
+                              const active = Math.abs(current - opt.value) < 0.025;
+                              return (
+                                <button
+                                  key={opt.label}
+                                  type="button"
+                                  onClick={() =>
+                                    commitDraft((prev) => ({
+                                      ...prev,
+                                      stt: {
+                                        ...prev.stt,
+                                        ownerVoiceLockThreshold: opt.value,
+                                      },
+                                    }))
+                                  }
+                                  className={`rounded-md border px-2 py-0.5 text-[10px] transition ${
+                                    active
+                                      ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
+                                      : "border-white/10 bg-black/25 text-slate-400 hover:text-slate-200"
+                                  }`}
+                                >
+                                  {opt.label} ({Math.round(opt.value * 100)}%)
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-2">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium text-slate-200">
+                              Also lock manual push-to-talk ({formatHotkey(draft.hotkeys.pushToTalk, "Alt+Space", isMac)})
+                            </div>
+                            <div className="text-[9.5px] text-slate-400">
+                              Off by default so manual hotkey stays an instant escape hatch if your voice is hoarse
+                            </div>
+                          </div>
+                          <ToggleSwitch
+                            tone="emerald"
+                            ariaLabel="Also lock manual push-to-talk"
+                            checked={Boolean(
+                              draft.stt.ownerVoiceLockStrictManual ?? false
+                            )}
+                            onChange={(ownerVoiceLockStrictManual) =>
+                              commitDraft((prev) => ({
+                                ...prev,
+                                stt: { ...prev.stt, ownerVoiceLockStrictManual },
+                              }))
+                            }
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </SettingRow>
+
+                <SettingRow
                   title="Hands-Free Voice Activity Detection (VAD)"
                   description="Listen continuously with a 0.5s pre-roll buffer and auto-transcribe completed utterances."
                 >
@@ -2965,7 +3633,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   settingId="voice-ask-send-keyword"
                   highlighted={highlightedSettingId === "voice-ask-send-keyword"}
                   title="Voice Submit Keyword"
-                  description='Say this word or phrase at the end of a prompt (e.g. "submit") to strip it and press Enter in Orca, Claude, Slack, terminals, or Ask HUD without touching the keyboard.'
+                  description='Say this word or phrase at the end of a prompt (e.g. "submit" or "send") to strip it and press Enter in Orca, Claude, Slack, terminals, or Ask HUD without touching the keyboard.'
                   vertical
                   badge={
                     <ToggleSwitch
@@ -2987,8 +3655,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         type="text"
                         aria-label="Ask send keyword"
                         className={inputClass}
-                        placeholder="e.g. submit, send it"
-                        value={draft.stt.askSendKeyword ?? "submit, send it"}
+                        placeholder="e.g. submit, send, send it"
+                        value={draft.stt.askSendKeyword ?? "submit, send, send it"}
                         onChange={(e) =>
                           commitDraft(
                             (prev) => ({
@@ -3005,14 +3673,15 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       />
                       <div className="flex flex-wrap items-center gap-1.5">
                         {[
-                          "submit, send it",
+                          "submit, send, send it",
+                          "submit, send",
                           "submit",
-                          "send it",
+                          "send",
                           "over",
                           "go ahead",
                         ].map((preset) => {
                           const current = (
-                            draft.stt.askSendKeyword ?? "submit, send it"
+                            draft.stt.askSendKeyword ?? "submit, send, send it"
                           )
                             .trim()
                             .toLowerCase();
@@ -3043,7 +3712,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       </div>
                       <p className="text-[9.5px] leading-snug text-slate-500">
                         Comma-separated aliases supported (e.g.{" "}
-                        <code className="text-slate-300">submit, send it</code>
+                        <code className="text-slate-300">submit, send, send it</code>
                         ). Stripped cleanly before hitting Enter or sending.
                       </p>
                       {draft.stt.provider !== "localWhisper" && (
@@ -3556,8 +4225,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         Direct Streaming VLM (HUD Q&amp;A / Interviews)
                       </option>
                       <option value="focusedAppPaste">
-                        Focused Input — Live Dictation &amp; Context Paste (
-                        {isMac ? "⌥Space / ⌥S" : "Alt+Space / Alt+S"})
+                        Focused Input — Live Dictation (
+                        {isMac ? "⌥Space" : "Alt+Space"})
                       </option>
                       <option value="focusedAppAiDraft">
                         Focused Input — AI Draft → Paste (AI → {pasteKey})
@@ -4564,6 +5233,246 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           {tab === "tools" && (
             <>
               <SettingCard
+                title="App Adapters"
+                description="Per-app integration policies for Coding Agents, Terminals, Slack, Meetings, Browsers, and any third-party app. Drop a zero-code adapter.json or CLI hook into your adapters folder to customize or add apps."
+                icon={<Cpu className="h-3.5 w-3.5 text-sky-300" />}
+                right={
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={adaptersBusy}
+                      onClick={() => {
+                        if (typeof api.createStarterAdapter !== "function") return;
+                        setAdaptersBusy(true);
+                        setAdaptersFeedback(null);
+                        void api
+                          .createStarterAdapter()
+                          .then((list) => {
+                            setInstalledAdapters(list);
+                            setAdaptersFeedback(
+                              "Created starter Linear adapter (starter-linear/adapter.json) in your adapters folder."
+                            );
+                          })
+                          .catch((err) => setAdaptersFeedback(String(err)))
+                          .finally(() => setAdaptersBusy(false));
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2 py-1 text-[10px] font-medium text-sky-100 transition hover:bg-sky-500/25 disabled:opacity-50"
+                    >
+                      <Plus className="h-2.5 w-2.5" />
+                      <span>Starter Adapter</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void api.openAdaptersFolder?.().catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:bg-white/[0.09]"
+                    >
+                      <FolderOpen className="h-2.5 w-2.5" />
+                      <span>Folder</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={adaptersBusy}
+                      onClick={() => {
+                        if (typeof api.reloadInstalledAdapters !== "function") return;
+                        setAdaptersBusy(true);
+                        void api
+                          .reloadInstalledAdapters()
+                          .then((list) => {
+                            setInstalledAdapters(list);
+                            setAdaptersFeedback(
+                              `Reloaded ${list.length} adapter(s).`
+                            );
+                          })
+                          .catch((err) => setAdaptersFeedback(String(err)))
+                          .finally(() => setAdaptersBusy(false));
+                      }}
+                      aria-label="Reload installed adapters"
+                      className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:bg-white/[0.09] disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-2.5 w-2.5 ${adaptersBusy ? "animate-spin" : ""}`}
+                      />
+                    </button>
+                  </div>
+                }
+              >
+                <div
+                  data-setting-id="adapters-installed"
+                  className={`py-2.5 ${
+                    highlightedSettingId === "adapters-installed"
+                      ? "rounded-lg ring-1 ring-sky-400/60"
+                      : ""
+                  }`}
+                >
+                  {activeAdapter && (
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/20 bg-sky-500/8 px-2.5 py-1.5 text-[10.5px]">
+                      <div className="flex items-center gap-1.5 text-slate-200">
+                        <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                        <span className="text-slate-400">Active window matched:</span>
+                        <span className="font-semibold text-white">
+                          {activeAdapter.adapterName}
+                        </span>
+                        {activeAdapter.matchedContextLabel && (
+                          <span className="rounded bg-white/[0.06] px-1.5 py-[1px] font-mono text-[9.5px] text-sky-200">
+                            {activeAdapter.matchedContextLabel}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-[9.5px] text-slate-400">
+                        {activeAdapter.voice.speechMode === "commandTranslate"
+                          ? "shell · command translate"
+                          : activeAdapter.voice.speechMode === "disabled"
+                            ? "voice off"
+                            : "natural language"}
+                        {" · "}
+                        {(activeAdapter.submit.submitMode ??
+                          (activeAdapter.submit.autoSubmitAllowed
+                            ? "autoSubmit"
+                            : "disabled")) === "autoSubmit"
+                          ? "auto-submit"
+                          : activeAdapter.submit.submitMode === "keywordOnly"
+                            ? "keyword submit"
+                            : "manual submit"}
+                        {activeAdapter.submit.submitKey === "cmdEnter"
+                          ? " (⌘↩)"
+                          : ""}
+                      </span>
+                    </div>
+                  )}
+
+                  {adaptersFeedback && (
+                    <div className="mb-2 rounded-lg border border-sky-400/25 bg-sky-500/10 px-2.5 py-1.5 text-[10.5px] text-sky-100">
+                      {adaptersFeedback}
+                    </div>
+                  )}
+
+                  {installedAdapters.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-white/10 bg-white/[0.02] px-3 py-3 text-center">
+                      <p className="text-[11px] font-medium text-slate-200">
+                        No adapters loaded yet
+                      </p>
+                      <p className="mt-1 text-[10px] text-slate-400">
+                        Click <span className="text-sky-200">Starter Adapter</span> to
+                        generate an editable{" "}
+                        <code className="text-slate-300">adapter.json</code> example.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {installedAdapters.map((adapter) => {
+                        const runtimeLabel =
+                          adapter.manifest.runtime.type === "declarative"
+                            ? "adapter.json"
+                            : adapter.manifest.runtime.type === "process"
+                              ? "CLI hook"
+                              : adapter.manifest.runtime.type === "external"
+                                ? "External bus"
+                                : "Built-in";
+                        const categoryLabel =
+                          adapter.manifest.category === "codingAgent"
+                            ? "Coding Agent"
+                            : adapter.manifest.category === "terminal"
+                              ? "Terminal"
+                              : adapter.manifest.category === "messaging"
+                                ? "Messaging"
+                                : adapter.manifest.category === "browser"
+                                  ? "Browser"
+                                  : adapter.manifest.category === "meeting"
+                                    ? "Meeting"
+                                    : "General";
+                        const isFallback = adapter.manifest.id === "generic";
+                        return (
+                          <div
+                            key={adapter.manifest.id}
+                            className="rounded-lg border border-white/10 bg-slate-950/60 p-2.5"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[11.5px] font-semibold text-white">
+                                    {adapter.manifest.name}
+                                  </span>
+                                  <span className="rounded border border-white/10 bg-white/[0.05] px-1.5 py-[1px] text-[9px] font-medium text-slate-300">
+                                    {categoryLabel}
+                                  </span>
+                                  <span className="rounded border border-sky-400/25 bg-sky-500/10 px-1.5 py-[1px] text-[9px] font-medium text-sky-200">
+                                    {runtimeLabel}
+                                  </span>
+                                  {adapter.source === "disk" && (
+                                    <span className="rounded border border-fuchsia-400/25 bg-fuchsia-500/10 px-1.5 py-[1px] text-[9px] font-medium text-fuchsia-200">
+                                      Custom
+                                    </span>
+                                  )}
+                                  {adapter.manifest.voice.speechMode === "commandTranslate" && (
+                                    <span className="rounded border border-amber-400/25 bg-amber-500/10 px-1.5 py-[1px] text-[9px] font-medium text-amber-200">
+                                      Command translate
+                                    </span>
+                                  )}
+                                  {adapter.manifest.voice.speechMode === "disabled" && (
+                                    <span className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-[1px] text-[9px] font-medium text-slate-400">
+                                      Voice off
+                                    </span>
+                                  )}
+                                  {(adapter.manifest.submit.submitMode ??
+                                    (adapter.manifest.submit.autoSubmitAllowed
+                                      ? "autoSubmit"
+                                      : "disabled")) === "autoSubmit" && (
+                                    <span className="rounded border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-[1px] text-[9px] font-medium text-emerald-200">
+                                      Auto-submit
+                                    </span>
+                                  )}
+                                  {adapter.manifest.submit.submitMode === "keywordOnly" && (
+                                    <span className="rounded border border-indigo-400/25 bg-indigo-500/10 px-1.5 py-[1px] text-[9px] font-medium text-indigo-200">
+                                      Keyword submit
+                                      {adapter.manifest.submit.submitKey === "cmdEnter"
+                                        ? " · ⌘↩"
+                                        : ""}
+                                    </span>
+                                  )}
+                                </div>
+                                {adapter.manifest.description && (
+                                  <p className="mt-0.5 text-[10.5px] text-slate-400">
+                                    {adapter.manifest.description}
+                                  </p>
+                                )}
+                                {adapter.lastError && (
+                                  <p className="mt-1 rounded border border-rose-400/25 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
+                                    {adapter.lastError}
+                                  </p>
+                                )}
+                              </div>
+
+                              <ToggleSwitch
+                                tone="emerald"
+                                ariaLabel={`Enable ${adapter.manifest.name} adapter`}
+                                checked={adapter.enabled}
+                                disabled={
+                                  adaptersBusy ||
+                                  isFallback ||
+                                  adapter.manifest.runtime.type === "external"
+                                }
+                                onChange={(next) => {
+                                  if (typeof api.setAdapterEnabled !== "function") return;
+                                  setAdaptersBusy(true);
+                                  void api
+                                    .setAdapterEnabled(adapter.manifest.id, next)
+                                    .then((list) => setInstalledAdapters(list))
+                                    .catch((err) => setAdaptersFeedback(String(err)))
+                                    .finally(() => setAdaptersBusy(false));
+                                }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </SettingCard>
+
+              <SettingCard
                 title="Installed Tools & Extensions"
                 description="Drop zero-code tool.json prompt tools or local process plugins into your tools folder. Third-party tools stay disabled until you approve their capabilities."
                 icon={<Puzzle className="h-3.5 w-3.5 text-fuchsia-300" />}
@@ -5086,19 +5995,184 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       <FolderOpen className="h-3 w-3" />
                       Folder
                     </button>
-                    {(voiceDatasetStats?.clipCount ?? 0) > 0 && (
-                      <button
-                        type="button"
-                        disabled={clearingDataset}
-                        onClick={handleClearVoiceDataset}
-                        className="inline-flex items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        {clearingDataset ? "Deleting…" : "Delete All"}
-                      </button>
-                    )}
+                      {(voiceDatasetStats?.clipCount ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          disabled={clearingDataset}
+                          onClick={handleClearVoiceDataset}
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          {clearingDataset ? "Deleting…" : "Delete All"}
+                        </button>
+                      )}
                   </div>
                 </SettingRow>
+
+                <SettingRow
+                  settingId="dev-personal-lora"
+                  highlighted={highlightedSettingId === "dev-personal-lora"}
+                  title="Personal Voice Model (LoRA)"
+                  description={
+                    personalLoraStatus ? (
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[9px] font-medium ${
+                              personalLoraStatus.trainable
+                                ? "bg-emerald-500/15 text-emerald-300 border border-emerald-400/25"
+                                : "bg-white/[0.06] text-slate-300 border border-white/10"
+                            }`}
+                          >
+                            {personalLoraStatus.tier === "vocab_only"
+                              ? `Vocab Only (${personalLoraStatus.clipCount}/50 clips)`
+                              : personalLoraStatus.tier === "small_conservative"
+                                ? "Tier 1 Ready"
+                                : personalLoraStatus.tier === "small_standard"
+                                  ? "Tier 2 Ready"
+                                  : "Tier 3 Ready"}
+                          </span>
+                          {!personalLoraStatus.toolAvailable && (
+                            <span className="text-[9px] text-amber-300/90">
+                              Trainer CLI not detected
+                            </span>
+                          )}
+                        </div>
+                        {!personalLoraStatus.trainable && (
+                          <div className="h-1 w-full max-w-[220px] overflow-hidden rounded-full bg-white/10">
+                            <div
+                              className="h-full rounded-full bg-emerald-400/70 transition-all"
+                              style={{
+                                width: `${Math.min(
+                                  100,
+                                  Math.round(
+                                    (personalLoraStatus.clipCount / 50) * 100
+                                  )
+                                )}%`,
+                              }}
+                            />
+                          </div>
+                        )}
+                        <p className="text-[10px] text-slate-400">
+                          {personalLoraStatus.tierReason}
+                        </p>
+                        {personalLoraStatus.promotedModelPath && (
+                          <p className="text-[10px] text-emerald-300/90">
+                            Personal model ready
+                            {personalLoraStatus.personalBaseWer != null &&
+                            personalLoraStatus.personalLoraWer != null
+                              ? ` · WER ${(personalLoraStatus.personalBaseWer * 100).toFixed(1)}% → ${(personalLoraStatus.personalLoraWer * 100).toFixed(1)}%`
+                              : ""}
+                            {personalLoraStatus.usingPersonalModel
+                              ? " (Active)"
+                              : ""}
+                          </p>
+                        )}
+                        {(personalLoraFeedback ||
+                          personalLoraStatus.lastMessage) && (
+                          <p className="text-[10px] text-slate-300/90">
+                            {personalLoraFeedback ??
+                              personalLoraStatus.lastMessage}
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      "Runs low-memory local Whisper LoRA training (~1.6 GB peak) on demand and exports a merged GGML model only if WER improves."
+                    )
+                  }
+                  vertical
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {personalLoraStatus?.running ? (
+                      <button
+                        type="button"
+                        disabled={personalLoraBusy}
+                        onClick={() => void handleCancelPersonalLora()}
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                      >
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        Cancel Training
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={
+                          personalLoraBusy ||
+                          !personalLoraStatus?.toolAvailable ||
+                          !personalLoraStatus?.trainable
+                        }
+                        title={
+                          !personalLoraStatus?.toolAvailable
+                            ? "Requires tools/whisper-lora + uv (or whisper-lora on PATH)"
+                            : !personalLoraStatus?.trainable
+                              ? personalLoraStatus?.tierReason
+                              : "Train a personal low-memory Whisper LoRA adapter now"
+                        }
+                        onClick={() => void handleStartPersonalLora()}
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-1 text-[10px] text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        Train Personal Model
+                      </button>
+                    )}
+
+                    {personalLoraStatus?.promotedModelPath && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleToggleUsePersonalLoraModel(
+                            !personalLoraStatus.usingPersonalModel
+                          )
+                        }
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] transition ${
+                          personalLoraStatus.usingPersonalModel
+                            ? "border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                            : "border-cyan-400/30 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
+                        }`}
+                      >
+                        {personalLoraStatus.usingPersonalModel ? (
+                          <>
+                            <X className="h-3 w-3" />
+                            Revert to Default
+                          </>
+                        ) : (
+                          <>
+                            <Check className="h-3 w-3" />
+                            Use Personal Model
+                          </>
+                        )}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={personalLoraBusy}
+                      onClick={() => void handleRefreshPersonalLora()}
+                      title="Refresh LoRA readiness and status"
+                      className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-300 transition hover:bg-white/10 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${personalLoraBusy ? "animate-spin" : ""}`}
+                      />
+                    </button>
+                  </div>
+                </SettingRow>
+
+                {isMac && personalLoraStatus?.toolAvailable && (
+                  <SettingRow
+                    title="Auto-Retrain While Idle (Opt-In)"
+                    description="Off by default. Installs a low-priority macOS LaunchAgent (nice 19, AC power & idle only) that yields immediately if you start dictating."
+                  >
+                    <ToggleSwitch
+                      checked={Boolean(personalLoraStatus.scheduleInstalled)}
+                      disabled={personalLoraBusy}
+                      onChange={(checked) =>
+                        void handleTogglePersonalLoraSchedule(checked)
+                      }
+                      ariaLabel="Auto-retrain personal voice model while idle"
+                    />
+                  </SettingRow>
+                )}
               </SettingCard>
 
               <SettingCard title="Runtime Diagnostics">

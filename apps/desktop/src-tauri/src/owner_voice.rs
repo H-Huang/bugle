@@ -1,0 +1,445 @@
+//! Own-Voice Print ("Voice Lock") enrollment, local gold fine-tuning archival, and
+//! sub-2ms Apple Neural Engine speaker verification.
+//!
+//! Design goals:
+//! - **Zero extra latency / zero Metal GPU contention:** Reuses the existing `HybridSpeakerEmbedder`
+//!   (`CamPlusPlus` 192-D CoreML model on Apple Neural Engine, ~1.7 ms/call) and caches the owner's
+//!   centroid in RAM (`AppState.owner_voiceprint`) so hot-path checks perform zero disk I/O.
+//! - **Fine-tuning ready from day 1:** Every prompted enrollment sample can be saved into
+//!   `VoiceDatasetStore` as a private (`0600`) 16 kHz mono WAV + `VoiceLabelQuality::GoldUserEdit`
+//!   record (`app_category: "voice_enrollment"`), feeding `personal_lora` directly and enabling
+//!   future voiceprint re-embedding if the speaker model upgrades.
+
+use std::sync::atomic::Ordering;
+
+use dictation_core::diarization::{
+    verify_owner_embedding, OwnerVerifyOutcome, SpeakerEmbedder, OWNER_VERIFY_MIN_SAMPLES,
+};
+use shared_types::{
+    HudCardStatus, HudEvent, OwnerVoiceSampleResult, OwnerVoiceTestResult, OwnerVoiceprintStatus,
+};
+use tauri::State;
+
+use crate::{save_settings, spawn_speaker_model_ensure, sync_diarizer_backend, AppState, VOICEPRINT_IO_LOCK};
+
+/// Refreshes the in-RAM cached owner voiceprint for the currently active speaker backend.
+pub fn refresh_owner_voiceprint_cache(state: &AppState) {
+    let active_backend = state.call_embedder.backend_id();
+    let loaded = {
+        let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        state.voiceprints.load_owner(active_backend)
+    };
+    *state.owner_voiceprint.write() = loaded;
+}
+
+/// Builds a complete UI status snapshot for the owner voiceprint & enrollment dataset clips.
+pub fn build_owner_voiceprint_status(state: &AppState) -> OwnerVoiceprintStatus {
+    let active_backend = state.call_embedder.backend_id().to_string();
+    let neural_ane_ready = state.call_embedder.is_neural_active();
+
+    let (active_owner, any_owner) = {
+        let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.voiceprints.load_owner(&active_backend),
+            state.voiceprints.load_any_owner(),
+        )
+    };
+    *state.owner_voiceprint.write() = active_owner.clone();
+
+    let (enrolled, sample_count, backend_id, needs_re_enroll) = match active_owner {
+        Some(vp) => (true, vp.sample_count, vp.backend_id, false),
+        None => match any_owner {
+            Some(legacy) => (
+                false,
+                legacy.sample_count,
+                legacy.backend_id,
+                true,
+            ),
+            None => (false, 0, active_backend.clone(), false),
+        },
+    };
+
+    let (enabled, strict_manual, threshold) = {
+        let s = state.settings.read();
+        (
+            s.stt.owner_voice_lock_enabled,
+            s.stt.owner_voice_lock_strict_manual,
+            s.stt.owner_voice_lock_threshold,
+        )
+    };
+
+    let enrollment_clips_saved = state.voice_dataset.count_enrollment_clips();
+    let dataset_dir = state.voice_dataset.root_dir().to_string_lossy().into_owned();
+
+    OwnerVoiceprintStatus {
+        enrolled,
+        sample_count,
+        backend_id,
+        active_backend_id: active_backend,
+        needs_re_enroll,
+        neural_ane_ready,
+        threshold,
+        enabled,
+        strict_manual,
+        enrollment_clips_saved,
+        dataset_dir,
+    }
+}
+
+/// Runs a sub-2ms ANE speaker check against the in-RAM cached owner voiceprint.
+///
+/// Returns:
+/// - `None` if no owner voiceprint is active for the current backend, audio is `< 0.5 s`, or
+///   the embedder couldn't extract a voiced embedding (caller should not hard-reject).
+/// - `Some(OwnerVerifyOutcome::Accept { .. })` when the voice matches the enrolled owner.
+/// - `Some(OwnerVerifyOutcome::Reject { .. })` when the voice is another speaker or matches an
+///   active YouTube/remote speaker cluster strongly.
+pub fn verify_owner_pcm(
+    state: &AppState,
+    pcm_16k: &[f32],
+    threshold: f32,
+) -> Option<OwnerVerifyOutcome> {
+    if pcm_16k.len() < OWNER_VERIFY_MIN_SAMPLES {
+        return None;
+    }
+    let active_backend = state.call_embedder.backend_id();
+    let owner_vp = state.owner_voiceprint.read().clone()?;
+    if owner_vp.backend_id != active_backend || owner_vp.embedding.is_empty() {
+        return None;
+    }
+
+    let candidate_emb = state.call_embedder.embed(pcm_16k)?;
+    if candidate_emb.len() != owner_vp.embedding.len() {
+        return None;
+    }
+
+    // When system audio (YouTube / call / Dashcam) is active, supply live remote speaker
+    // centroids as rival voiceprints so borderline speaker-to-mic bleed is rejected decisively.
+    let rival_vecs: Vec<Vec<f32>> = if state.is_any_system_audio_session_active() {
+        let diarizer = state.call_diarizer.lock();
+        if diarizer.backend_id() == active_backend {
+            diarizer
+                .clusters()
+                .iter()
+                .filter(|c| c.centroid.len() == candidate_emb.len())
+                .map(|c| c.centroid.clone())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let rival_refs: Vec<&[f32]> = rival_vecs.iter().map(|v| v.as_slice()).collect();
+
+    Some(verify_owner_embedding(
+        &owner_vp.embedding,
+        &candidate_emb,
+        threshold,
+        &rival_refs,
+    ))
+}
+
+async fn stop_conflicting_mic_sessions_for_enrollment(state: &AppState) {
+    let live_sess = state.live_dictation.lock().take();
+    if let Some(sess) = live_sess {
+        sess.stop_flag.store(true, Ordering::Relaxed);
+        let card_id = sess.card_id.lock().clone();
+        let _ = sess.handle.await;
+        state.finish_card(&card_id, HudCardStatus::Done, None);
+    }
+    if state.audio.is_recording() {
+        let audio = state.audio.clone();
+        let _ = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz()).await;
+    }
+}
+
+struct EnrollmentCaptureGuard<'a>(&'a AppState);
+impl Drop for EnrollmentCaptureGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .owner_enroll_capture_active
+            .store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+pub async fn get_owner_voiceprint_status(
+    state: State<'_, AppState>,
+) -> Result<OwnerVoiceprintStatus, String> {
+    if !state.call_embedder.is_neural_active() {
+        spawn_speaker_model_ensure(state.inner().clone());
+    }
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || build_owner_voiceprint_status(&st))
+        .await
+        .map_err(|e| format!("voiceprint status worker error: {e}"))
+}
+
+#[tauri::command]
+pub async fn start_owner_voice_capture(state: State<'_, AppState>) -> Result<(), String> {
+    let st = state.inner();
+    if !st.call_embedder.is_neural_active() {
+        spawn_speaker_model_ensure(st.clone());
+    }
+    // Pause Always-On Voice watcher & abort any active live dictation before opening enrollment mic.
+    st.owner_enroll_capture_active
+        .store(true, Ordering::SeqCst);
+    stop_conflicting_mic_sessions_for_enrollment(st).await;
+
+    let audio = st.audio.clone();
+    let res = tokio::task::spawn_blocking(move || audio.start())
+        .await
+        .map_err(|e| format!("enrollment mic worker error: {e}"))?;
+    if let Err(err) = res {
+        st.owner_enroll_capture_active
+            .store(false, Ordering::SeqCst);
+        return Err(format!("Failed to start microphone capture: {err}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_owner_voice_capture(state: State<'_, AppState>) -> Result<(), String> {
+    let st = state.inner();
+    st.owner_enroll_capture_active
+        .store(false, Ordering::SeqCst);
+    if st.audio.is_recording() {
+        let audio = st.audio.clone();
+        let _ = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz()).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn finish_owner_voice_sample(
+    state: State<'_, AppState>,
+    prompt_text: String,
+    save_for_training: Option<bool>,
+) -> Result<OwnerVoiceSampleResult, String> {
+    let st = state.inner();
+    let _capture_guard = EnrollmentCaptureGuard(st);
+
+    let audio = st.audio.clone();
+    let pcm = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz())
+        .await
+        .map_err(|e| format!("enrollment stop worker error: {e}"))?
+        .map_err(|e| format!("Failed to stop microphone capture: {e}"))?;
+
+    let trimmed = crate::live_dictation::trim_outer_silence_slice(&pcm).to_vec();
+    let duration_secs = trimmed.len() as f64 / 16_000.0;
+    if trimmed.len() < OWNER_VERIFY_MIN_SAMPLES {
+        return Err(
+            "Sample was too short — please speak the full sentence naturally and try again."
+                .to_string(),
+        );
+    }
+
+    // Ensure Apple Neural Engine CAM++ model is loaded before computing the owner's voiceprint
+    // (on macOS, downloads the ~14 MB model once if not cached yet; falls back gracefully offline).
+    #[cfg(target_os = "macos")]
+    if !st.call_embedder.is_neural_active()
+        && perception::ensure_coreml_speaker_model().await.is_ok()
+    {
+        let embedder = st.call_embedder.clone();
+        let upgraded = tokio::task::spawn_blocking(move || {
+            let ok = embedder.try_reload_coreml();
+            if ok {
+                embedder.warmup();
+            }
+            ok
+        })
+        .await
+        .unwrap_or(false);
+        if upgraded {
+            let st_sync = st.clone();
+            let _ = tokio::task::spawn_blocking(move || sync_diarizer_backend(&st_sync)).await;
+        }
+    }
+
+    let save_training = save_for_training.unwrap_or(true);
+    let (language, max_storage_mb) = {
+        let s = st.settings.read();
+        (s.stt.language.clone(), s.stt.data_collection.max_storage_mb)
+    };
+
+    let st_work = st.clone();
+    let prompt_clean = prompt_text.trim().to_string();
+    let (vp, sim_to_existing, clip_id) = tokio::task::spawn_blocking(move || {
+        if !perception::passes_silero_speech_gate(&trimmed) {
+            return Err(
+                "No clear human speech detected — check your microphone input and speak naturally."
+                    .to_string(),
+            );
+        }
+        let backend_id = st_work.call_embedder.backend_id();
+        let embedding = st_work
+            .call_embedder
+            .embed(&trimmed)
+            .ok_or_else(|| "Voice sample was too quiet to extract a voiceprint — please try again.".to_string())?;
+
+        let (vp, sim_to_existing) = {
+            let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            st_work
+                .voiceprints
+                .upsert_owner_sample(backend_id, &embedding)
+                .map_err(|e| format!("Failed to persist owner voiceprint: {e}"))?
+        };
+        *st_work.owner_voiceprint.write() = Some(vp.clone());
+
+        let clip_id = if save_training && !prompt_clean.is_empty() {
+            match st_work.voice_dataset.save_gold_enrollment_clip(
+                &trimmed,
+                &prompt_clean,
+                &language,
+                backend_id,
+                max_storage_mb,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    tracing::warn!(%err, "failed to archive voice enrollment clip to voice dataset");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok((vp, sim_to_existing, clip_id))
+    })
+    .await
+    .map_err(|e| format!("enrollment embedding worker error: {e}"))??;
+
+    // Auto-enable Voice Lock on first enrolled sample so it works right out of the box.
+    if vp.sample_count == 1 {
+        let updated_settings = {
+            let mut s = st.settings.write();
+            if !s.stt.owner_voice_lock_enabled {
+                s.stt.owner_voice_lock_enabled = true;
+                Some(s.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(next_settings) = updated_settings {
+            if let Err(err) = save_settings(&next_settings) {
+                tracing::warn!(%err, "failed to persist auto-enabled owner_voice_lock_enabled");
+            }
+            let _ = st
+                .events_tx
+                .send(HudEvent::SettingsUpdated(Box::new(next_settings)));
+        }
+    }
+
+    let st_status = st.clone();
+    let status = tokio::task::spawn_blocking(move || build_owner_voiceprint_status(&st_status))
+        .await
+        .map_err(|e| format!("voiceprint status worker error: {e}"))?;
+
+    tracing::info!(
+        sample_count = vp.sample_count,
+        backend = %vp.backend_id,
+        sim_to_existing = ?sim_to_existing,
+        duration_secs = format!("{duration_secs:.2}"),
+        saved_clip = ?clip_id,
+        "enrolled owner voiceprint sample"
+    );
+
+    Ok(OwnerVoiceSampleResult {
+        status,
+        similarity_to_existing: sim_to_existing,
+        duration_secs,
+        clip_id,
+    })
+}
+
+#[tauri::command]
+pub async fn test_owner_voice_match(
+    state: State<'_, AppState>,
+) -> Result<OwnerVoiceTestResult, String> {
+    let st = state.inner();
+    let _capture_guard = EnrollmentCaptureGuard(st);
+
+    let audio = st.audio.clone();
+    let pcm = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz())
+        .await
+        .map_err(|e| format!("voice test stop worker error: {e}"))?
+        .map_err(|e| format!("Failed to stop microphone capture: {e}"))?;
+
+    let trimmed = crate::live_dictation::trim_outer_silence_slice(&pcm).to_vec();
+    let duration_secs = trimmed.len() as f64 / 16_000.0;
+    if trimmed.len() < OWNER_VERIFY_MIN_SAMPLES {
+        return Err("Test clip was too short — speak for at least 1 second.".to_string());
+    }
+
+    let threshold = st.settings.read().stt.owner_voice_lock_threshold;
+    let st_work = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let backend_id = st_work.call_embedder.backend_id().to_string();
+        let owner_vp = st_work
+            .owner_voiceprint
+            .read()
+            .clone()
+            .filter(|vp| vp.backend_id == backend_id)
+            .ok_or_else(|| "No active voiceprint enrolled for this backend yet.".to_string())?;
+        if !perception::passes_silero_speech_gate(&trimmed) {
+            return Err("No clear speech detected — please try again.".to_string());
+        }
+        let emb = st_work
+            .call_embedder
+            .embed(&trimmed)
+            .ok_or_else(|| "Could not extract a voiceprint from that clip — please try again.".to_string())?;
+        let outcome = verify_owner_embedding(&owner_vp.embedding, &emb, threshold, &[]);
+        Ok(OwnerVoiceTestResult {
+            matched: outcome.is_accepted(),
+            similarity: outcome.similarity(),
+            threshold,
+            duration_secs,
+            backend_id,
+        })
+    })
+    .await
+    .map_err(|e| format!("voice test worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn clear_owner_voiceprint(
+    state: State<'_, AppState>,
+) -> Result<OwnerVoiceprintStatus, String> {
+    let st = state.inner();
+    let st_del = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        st_del
+            .voiceprints
+            .clear_owner()
+            .map_err(|e| format!("Failed to clear owner voiceprint: {e}"))?;
+        *st_del.owner_voiceprint.write() = None;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("clear voiceprint worker error: {e}"))??;
+
+    let updated_settings = {
+        let mut s = st.settings.write();
+        if s.stt.owner_voice_lock_enabled {
+            s.stt.owner_voice_lock_enabled = false;
+            Some(s.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(next_settings) = updated_settings {
+        if let Err(err) = save_settings(&next_settings) {
+            tracing::warn!(%err, "failed to persist cleared owner_voice_lock_enabled");
+        }
+        let _ = st
+            .events_tx
+            .send(HudEvent::SettingsUpdated(Box::new(next_settings)));
+    }
+
+    let st_status = st.clone();
+    tokio::task::spawn_blocking(move || build_owner_voiceprint_status(&st_status))
+        .await
+        .map_err(|e| format!("voiceprint status worker error: {e}"))
+}

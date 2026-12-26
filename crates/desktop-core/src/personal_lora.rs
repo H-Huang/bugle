@@ -1,0 +1,577 @@
+//! Thin subprocess + JSON bridge to the standalone `tools/whisper-lora` trainer.
+//!
+//! Keeps Python/PyTorch completely out of the Rust/Tauri workspace while letting
+//! users inspect readiness, trigger manual low-memory training, cancel a running
+//! job, promote/revert the resulting GGML `.bin`, or explicitly opt into the
+//! `launchd` background schedule.
+
+use parking_lot::Mutex;
+use shared_types::VoiceDatasetStats;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalLoraStatus {
+    pub tool_available: bool,
+    pub tool_source: Option<String>,
+    pub running: bool,
+    pub schedule_installed: bool,
+    pub work_dir: String,
+    pub tier: String,
+    pub trainable: bool,
+    pub tier_reason: String,
+    pub clip_count: usize,
+    pub gold_count: usize,
+    pub total_duration_secs: f64,
+    pub last_trained_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub promoted_model_path: Option<String>,
+    pub promoted_base_model: Option<String>,
+    pub promoted_at: Option<String>,
+    pub personal_base_wer: Option<f64>,
+    pub personal_lora_wer: Option<f64>,
+    pub using_personal_model: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrainerCommand {
+    UvProject { uv_bin: PathBuf, project_dir: PathBuf },
+    DirectBinary { bin: PathBuf },
+}
+
+impl TrainerCommand {
+    pub fn describe(&self) -> String {
+        match self {
+            TrainerCommand::UvProject { project_dir, .. } => {
+                format!("uv ({})", project_dir.display())
+            }
+            TrainerCommand::DirectBinary { bin } => bin.display().to_string(),
+        }
+    }
+
+    pub fn build_command(&self, extra_args: &[String]) -> Command {
+        match self {
+            TrainerCommand::UvProject {
+                uv_bin,
+                project_dir,
+            } => {
+                let mut cmd = Command::new(uv_bin);
+                cmd.arg("run")
+                    .arg("--project")
+                    .arg(project_dir)
+                    .arg("whisper-lora")
+                    .args(extra_args)
+                    .current_dir(project_dir);
+                cmd
+            }
+            TrainerCommand::DirectBinary { bin } => {
+                let mut cmd = Command::new(bin);
+                cmd.args(extra_args);
+                cmd
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct InnerState {
+    active_pid: Option<u32>,
+    last_status: Option<String>,
+    last_message: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct PersonalLoraManager {
+    inner: Arc<Mutex<InnerState>>,
+}
+
+impl PersonalLoraManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.inner.lock().active_pid.is_some()
+    }
+
+    pub fn set_active_pid(&self, pid: u32) {
+        let mut g = self.inner.lock();
+        g.active_pid = Some(pid);
+        g.last_status = Some("running".to_string());
+        g.last_message = Some("Training in low-memory mode…".to_string());
+    }
+
+    pub fn finish_run(&self, pid: u32, status: String, message: Option<String>) {
+        let mut g = self.inner.lock();
+        if g.active_pid == Some(pid) {
+            g.active_pid = None;
+        }
+        g.last_status = Some(status);
+        g.last_message = message;
+    }
+
+    pub fn cancel_active(&self) -> bool {
+        let pid = {
+            let mut g = self.inner.lock();
+            let p = g.active_pid.take();
+            if p.is_some() {
+                g.last_status = Some("cancelled".to_string());
+                g.last_message = Some("Training cancelled by user.".to_string());
+            }
+            p
+        };
+        if let Some(pid) = pid {
+            terminate_pid(pid);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn snapshot_status(
+        &self,
+        stats: &VoiceDatasetStats,
+        active_whisper_model_path: Option<&str>,
+    ) -> PersonalLoraStatus {
+        let work_dir = default_work_dir();
+        let trainer = discover_trainer_command();
+        let schedule_installed = launchd_plist_path().map(|p| p.exists()).unwrap_or(false);
+        let (tier, trainable, tier_reason) = compute_tier(stats);
+
+        let state_json = read_json_file(&work_dir.join("state.json"));
+        let latest_json = read_json_file(&work_dir.join("latest.json"));
+
+        let last_trained_at = state_json
+            .as_ref()
+            .and_then(|v| v.get("last_trained_at"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let promoted_model_path = latest_json
+            .as_ref()
+            .and_then(|v| v.get("model_path"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().to_string());
+
+        let promoted_base_model = latest_json
+            .as_ref()
+            .and_then(|v| v.get("base_model"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let promoted_at = latest_json
+            .as_ref()
+            .and_then(|v| v.get("promoted_at"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let gate = latest_json.as_ref().and_then(|v| v.get("eval_gate"));
+        let personal_base_wer = gate
+            .and_then(|g| g.get("personal_base_wer"))
+            .and_then(Value::as_f64);
+        let personal_lora_wer = gate
+            .and_then(|g| g.get("personal_lora_wer"))
+            .and_then(Value::as_f64);
+
+        let using_personal_model = match (active_whisper_model_path, promoted_model_path.as_deref())
+        {
+            (Some(active), Some(promoted)) => active.trim() == promoted.trim(),
+            _ => false,
+        };
+
+        let (running, mem_status, mem_message) = {
+            let g = self.inner.lock();
+            (
+                g.active_pid.is_some(),
+                g.last_status.clone(),
+                g.last_message.clone(),
+            )
+        };
+
+        let (last_status, last_message) = if mem_status.is_some() {
+            (mem_status, mem_message)
+        } else if let Some(attempt) = state_json.as_ref().and_then(|v| v.get("last_attempt")) {
+            (
+                attempt
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                attempt
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        } else if let Some(promoted) = state_json
+            .as_ref()
+            .and_then(|v| v.get("last_promoted"))
+            .and_then(Value::as_bool)
+        {
+            if promoted {
+                (
+                    Some("promoted".to_string()),
+                    gate.and_then(|g| g.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                )
+            } else {
+                (
+                    Some("trained_not_promoted".to_string()),
+                    Some("Last run did not beat base model WER gate; kept previous model.".to_string()),
+                )
+            }
+        } else {
+            (None, None)
+        };
+
+        PersonalLoraStatus {
+            tool_available: trainer.is_some(),
+            tool_source: trainer.map(|t| t.describe()),
+            running,
+            schedule_installed,
+            work_dir: work_dir.to_string_lossy().to_string(),
+            tier,
+            trainable,
+            tier_reason,
+            clip_count: stats.clip_count,
+            gold_count: stats.gold_count,
+            total_duration_secs: stats.total_duration_secs,
+            last_trained_at,
+            last_status,
+            last_message,
+            promoted_model_path,
+            promoted_base_model,
+            promoted_at,
+            personal_base_wer,
+            personal_lora_wer,
+            using_personal_model,
+        }
+    }
+}
+
+pub fn default_work_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home
+                .join("Library")
+                .join("Caches")
+                .join("computer-hud")
+                .join("whisper-lora");
+        }
+    }
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("computer-hud")
+        .join("whisper-lora")
+}
+
+pub fn launchd_plist_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir().map(|h| {
+            h.join("Library")
+                .join("LaunchAgents")
+                .join("com.computer-hud.whisper-lora.plist")
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Mirrors `tools/whisper-lora/whisper_lora/tiering.py` without spawning Python.
+pub fn compute_tier(stats: &VoiceDatasetStats) -> (String, bool, String) {
+    let total = stats.clip_count;
+    let gold = stats.gold_count;
+    let mins = stats.total_duration_secs / 60.0;
+
+    if total >= 300 && mins >= 30.0 && gold >= 30 {
+        return (
+            "full_personal".to_string(),
+            true,
+            format!("Tier 3 ready ({total} clips, {mins:.1} min, {gold} fixes)."),
+        );
+    }
+    if (total >= 150 && mins >= 15.0) || (gold >= 25 && total >= 100) {
+        return (
+            "small_standard".to_string(),
+            true,
+            format!("Tier 2 ready ({total} clips, {mins:.1} min, {gold} fixes)."),
+        );
+    }
+    if total >= 50 || (gold >= 15 && total >= 30) {
+        return (
+            "small_conservative".to_string(),
+            true,
+            format!("Tier 1 ready ({total} clips, {gold} fixes) — conservative small.en LoRA."),
+        );
+    }
+    let need_clips = 50usize.saturating_sub(total);
+    let need_gold = 15usize.saturating_sub(gold);
+    (
+        "vocab_only".to_string(),
+        false,
+        format!(
+            "Collect {need_clips} more clips (or {need_gold} more fixes with >=30 clips) to unlock Tier 1."
+        ),
+    )
+}
+
+fn find_executable_in_paths(name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for dir in extra_dirs {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn find_uv_binary() -> Option<PathBuf> {
+    let mut extra = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        extra.push(home.join(".local").join("bin"));
+        extra.push(home.join(".cargo").join("bin"));
+    }
+    #[cfg(target_os = "windows")]
+    let name = "uv.exe";
+    #[cfg(not(target_os = "windows"))]
+    let name = "uv";
+    find_executable_in_paths(name, &extra)
+}
+
+fn looks_like_whisper_lora_project(dir: &Path) -> bool {
+    dir.join("pyproject.toml").is_file()
+        && dir.join("whisper_lora").join("cli.py").is_file()
+}
+
+pub fn discover_trainer_command() -> Option<TrainerCommand> {
+    if let Ok(override_dir) = std::env::var("COMPUTER_HUD_WHISPER_LORA_DIR") {
+        let p = PathBuf::from(override_dir);
+        if looks_like_whisper_lora_project(&p) {
+            if let Some(uv_bin) = find_uv_binary() {
+                return Some(TrainerCommand::UvProject {
+                    uv_bin,
+                    project_dir: p,
+                });
+            }
+        }
+    }
+
+    let mut search_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        search_roots.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            search_roots.push(parent.to_path_buf());
+        }
+    }
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        search_roots.push(PathBuf::from(manifest_dir));
+    }
+
+    if let Some(uv_bin) = find_uv_binary() {
+        for root in search_roots {
+            let mut cur = Some(root.as_path());
+            for _ in 0..7 {
+                let Some(dir) = cur else { break };
+                let candidate = dir.join("tools").join("whisper-lora");
+                if looks_like_whisper_lora_project(&candidate) {
+                    return Some(TrainerCommand::UvProject {
+                        uv_bin,
+                        project_dir: candidate,
+                    });
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    let bin_name = "whisper-lora.exe";
+    #[cfg(not(target_os = "windows"))]
+    let bin_name = "whisper-lora";
+    let mut extra = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        extra.push(home.join(".local").join("bin"));
+    }
+    find_executable_in_paths(bin_name, &extra).map(|bin| TrainerCommand::DirectBinary { bin })
+}
+
+pub fn parse_background_run_output(stdout: &str, stderr: &str, success: bool) -> (String, String) {
+    // `whisper-lora background run` emits a JSON document on stdout.
+    let trimmed = stdout.trim();
+    if let Some(start) = trimmed.find('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..]) {
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or(if success { "completed" } else { "failed" })
+                .to_string();
+            let reason = val
+                .get("reason")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    val.get("readiness")
+                        .and_then(|r| r.get("reason"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| {
+                    val.get("eval")
+                        .and_then(|e| e.get("gate"))
+                        .and_then(|g| g.get("reason"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Background run finished with status: {status}"));
+            return (status, reason);
+        }
+    }
+
+    if success {
+        (
+            "completed".to_string(),
+            "Personal LoRA run finished.".to_string(),
+        )
+    } else {
+        let err_tail = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Trainer exited with an error.")
+            .trim()
+            .to_string();
+        ("failed".to_string(), err_tail)
+    }
+}
+
+pub fn run_schedule_command(enabled: bool, include_dev_recorder: bool) -> Result<String, String> {
+    let trainer = discover_trainer_command()
+        .ok_or_else(|| "tools/whisper-lora trainer not found on this machine.".to_string())?;
+    let mut args: Vec<String> = vec!["background".to_string()];
+    if enabled {
+        args.push("install-schedule".to_string());
+        if include_dev_recorder {
+            args.push("--include-dev-recorder".to_string());
+        }
+    } else {
+        args.push("uninstall-schedule".to_string());
+    }
+    let output = trainer
+        .build_command(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run whisper-lora schedule command: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("schedule command failed: {}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn terminate_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier_thresholds_match_python_policy() {
+        let mut stats = VoiceDatasetStats {
+            clip_count: 8,
+            gold_count: 2,
+            ..Default::default()
+        };
+        assert_eq!(compute_tier(&stats).0, "vocab_only");
+        assert!(!compute_tier(&stats).1);
+
+        stats.clip_count = 50;
+        stats.gold_count = 0;
+        assert_eq!(compute_tier(&stats).0, "small_conservative");
+        assert!(compute_tier(&stats).1);
+
+        stats.clip_count = 32;
+        stats.gold_count = 15;
+        assert_eq!(compute_tier(&stats).0, "small_conservative");
+
+        stats.clip_count = 160;
+        stats.total_duration_secs = 16.0 * 60.0;
+        assert_eq!(compute_tier(&stats).0, "small_standard");
+
+        stats.clip_count = 310;
+        stats.gold_count = 35;
+        stats.total_duration_secs = 32.0 * 60.0;
+        assert_eq!(compute_tier(&stats).0, "full_personal");
+    }
+
+    #[test]
+    fn parses_background_run_json_and_error_fallbacks() {
+        let skipped = r#"{"status":"skipped","readiness":{"reason":"Dataset below threshold"}}"#;
+        assert_eq!(
+            parse_background_run_output(skipped, "", true),
+            ("skipped".to_string(), "Dataset below threshold".to_string())
+        );
+
+        let promoted =
+            r#"{"status":"promoted","eval":{"gate":{"reason":"Personal WER improved by 3.2%"}}}"#;
+        assert_eq!(
+            parse_background_run_output(promoted, "", true),
+            (
+                "promoted".to_string(),
+                "Personal WER improved by 3.2%".to_string()
+            )
+        );
+
+        assert_eq!(
+            parse_background_run_output("", "traceback...\nMemoryError: low RAM\n", false),
+            ("failed".to_string(), "MemoryError: low RAM".to_string())
+        );
+    }
+}

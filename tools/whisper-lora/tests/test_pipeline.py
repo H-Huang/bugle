@@ -126,6 +126,33 @@ def test_dataset_ingestion_filtering_trimming_and_weighted_split(tmp_path: Path)
             "avgTokenProb": 0.42,
         }
     )
+    yt_wav = clips_dir / "yt-fix.wav"
+    _write_tone_wav(yt_wav, speech_secs=2.0)
+    rows.append(
+        {
+            "id": "yt-system-gold",
+            "audioPath": "clips/2026-12/yt-fix.wav",
+            "durationMs": 2000,
+            "speakerId": "system_audio",
+            "appCategory": "record_correction:YouTube",
+            "rawFinalText": "Today we build a Tory app.",
+            "userCorrectedText": "Today we build a Tauri app.",
+            "labelQuality": "gold_user_edit",
+        }
+    )
+    yt_flag_wav = clips_dir / "yt-flag.wav"
+    _write_tone_wav(yt_flag_wav, speech_secs=2.0)
+    rows.append(
+        {
+            "id": "yt-unfixed-flag",
+            "audioPath": "clips/2026-12/yt-flag.wav",
+            "durationMs": 2000,
+            "speakerId": "system_audio",
+            "appCategory": "record_flag:YouTube",
+            "rawFinalText": "Today we build a Tory app.",
+            "labelQuality": "pseudo_large_model",
+        }
+    )
     manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
     # Also create a dev-recorder clip and a flag with only a bug note (flag must be skipped).
@@ -145,9 +172,19 @@ def test_dataset_ingestion_filtering_trimming_and_weighted_split(tmp_path: Path)
     samples = collect_samples(hud_dir=hud, include_dev_recorder=True, min_pseudo_prob=0.70)
     ids = {s.clip_id for s in samples}
     assert "noisy-pseudo" not in ids
+    assert "yt-system-gold" not in ids
+    assert "yt-unfixed-flag" not in ids
     assert "devflag-f1" not in ids
     assert "devclip-c1" in ids
     assert len(samples) == 13  # 6 gold + 6 pseudo + 1 dev clip
+
+    # Opting into system audio includes corrected YouTube gold clips, never un-fixed record_flag clips.
+    with_sys = collect_samples(
+        hud_dir=hud, include_dev_recorder=True, include_system_audio=True, min_pseudo_prob=0.70
+    )
+    sys_ids = {s.clip_id for s in with_sys}
+    assert "yt-system-gold" in sys_ids
+    assert "yt-unfixed-flag" not in sys_ids
 
     # Silence trimming strips 10s of empty ring padding down to ~2.5s.
     raw_audio, sr = sf.read(str(dev_clip / "processed.wav"), dtype="float32")

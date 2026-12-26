@@ -38,7 +38,11 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     watch: {
-      ignored: ["**/src-tauri/**"],
+      // macOS FSEvents can stop delivering callbacks under Node 26 / fsevents@2.3.3,
+      // leaving Vite's in-memory module cache permanently stale until restart.
+      // kqueue-backed watching (`useFsEvents: false`) delivers instant HMR reliably.
+      useFsEvents: false,
+      ignored: ["**/src-tauri/**", "**/node_modules/**", "**/dist/**", "**/.git/**"],
     },
   },
 });

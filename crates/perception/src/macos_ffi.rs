@@ -71,6 +71,7 @@ extern "C" {
     fn hud_request_microphone_permission();
     fn hud_vision_ocr_image_bytes(bytes: *const u8, len: usize) -> *mut c_char;
     fn hud_macos_focused_window(self_pid: i32) -> *mut c_char;
+    fn hud_macos_computer_activity(self_pid: i32) -> *mut c_char;
     fn hud_macos_capture_display_bgra(
         has_point: bool,
         cx: f64,
@@ -254,6 +255,24 @@ pub fn macos_focused_window(self_pid: u32) -> Option<String> {
         let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
         hud_free_string(ptr);
         Some(result)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_computer_activity_json() -> Option<String> {
+    let self_pid = std::process::id() as i32;
+    unsafe {
+        let ptr = hud_macos_computer_activity(self_pid);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
     }
 }
 

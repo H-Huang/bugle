@@ -1,7 +1,15 @@
+pub mod adapters;
 pub mod leases;
 pub mod registry;
 pub mod tokens;
 
+pub use adapters::{
+    starter_custom_adapter_json, url_matches_pattern, AdapterActionSpec, AdapterBriefFormat,
+    AdapterCapability, AdapterCategory, AdapterContextPolicy, AdapterHudPolicy, AdapterManifest,
+    AdapterMatchRule, AdapterPromptStyle, AdapterRegistry, AdapterRuntime, AdapterSource,
+    AdapterSpeechMode, AdapterSubmitKey, AdapterSubmitMode, AdapterSubmitPolicy,
+    AdapterVoicePolicy, AdapterVoiceRoute, InstalledAdapter, ResolvedAdapter,
+};
 pub use leases::{
     AudioStreamKind, LeaseTransition, TranscriptionLeaseInfo, TranscriptionLeaseManager,
     TranscriptionLeaseRequest,

@@ -13,7 +13,9 @@ import {
   Sparkles,
   Terminal,
 } from "lucide-react";
-import type { PermissionStatus, VoiceState } from "../types";
+import type { OwnerVoiceprintStatus, PermissionStatus, VoiceState } from "../types";
+import { api } from "../lib/ipc";
+import { OwnerVoiceEnrollment } from "./OwnerVoiceEnrollment";
 
 export type WelcomeGoal = "voice" | "screen" | "calls";
 
@@ -126,7 +128,7 @@ export function classifyWelcomeMessage(raw: string): WelcomeIntentMatch {
     return { action: "hotkeys" };
   }
 
-  if (/\b(voice|dictat|type|typing|speak|mic|microphone|submit|auto-?submit|orca|slack|whisper)\b/.test(lower)) {
+  if (/\b(voice|voiceprint|voice\s*print|voice\s*lock|enroll|recognize\s+my\s+voice|dictat|type|typing|speak|mic|microphone|submit|auto-?submit|orca|slack|whisper)\b/.test(lower)) {
     return { action: "goal", goal: "voice" };
   }
 
@@ -211,8 +213,25 @@ export const WelcomeFlow = memo(
     const [triedVoice, setTriedVoice] = useState(false);
     const [triedCalls, setTriedCalls] = useState(false);
     const [wrapupShown, setWrapupShown] = useState(false);
+    const [ownerVoiceStatus, setOwnerVoiceStatus] =
+      useState<OwnerVoiceprintStatus | null>(null);
+    const [showWrapupVoiceEnroll, setShowWrapupVoiceEnroll] = useState(false);
     const bottomRef = useRef<HTMLDivElement | null>(null);
     const prevVoiceStateRef = useRef<VoiceState>(voiceState);
+
+    useEffect(() => {
+      let disposed = false;
+      if (typeof api.getOwnerVoiceprintStatus === "function") {
+        Promise.resolve(api.getOwnerVoiceprintStatus())
+          .then((status) => {
+            if (!disposed && status) setOwnerVoiceStatus(status);
+          })
+          .catch(() => {});
+      }
+      return () => {
+        disposed = true;
+      };
+    }, []);
 
     useEffect(() => {
       if (voiceState === "listening" && activeGoal === "voice") {
@@ -507,6 +526,16 @@ export const WelcomeFlow = memo(
                     </div>
                   )}
 
+                  <div className="mt-2.5">
+                    <OwnerVoiceEnrollment
+                      compact
+                      micGranted={micGranted}
+                      onRequestMicPermission={() => onRequestPermission("microphone")}
+                      initialStatus={ownerVoiceStatus}
+                      onStatusChange={setOwnerVoiceStatus}
+                    />
+                  </div>
+
                   <div className="mt-3 flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -794,6 +823,31 @@ export const WelcomeFlow = memo(
               </p>
 
               <div className="mt-3 flex flex-col gap-1.5">
+                {!ownerVoiceStatus?.enrolled && (
+                  showWrapupVoiceEnroll ? (
+                    <OwnerVoiceEnrollment
+                      compact
+                      micGranted={micGranted}
+                      onRequestMicPermission={() => onRequestPermission("microphone")}
+                      initialStatus={ownerVoiceStatus}
+                      onStatusChange={setOwnerVoiceStatus}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="welcome-wrapup-enroll-voice"
+                      onClick={() => setShowWrapupVoiceEnroll(true)}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-sky-400/30 bg-sky-500/12 px-3 py-2 text-[11.5px] font-medium text-sky-100 transition hover:bg-sky-500/20"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Mic className="h-3.5 w-3.5 text-sky-300" />
+                        <span>Enroll my voice (~10s · Voice Lock &amp; fine-tuning)</span>
+                      </span>
+                      <ArrowRight className="h-3 w-3 text-sky-300" />
+                    </button>
+                  )
+                )}
+
                 <button
                   type="button"
                   data-testid="welcome-finish-local"

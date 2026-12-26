@@ -138,6 +138,74 @@ export interface VoiceDatasetStats {
   correctionExampleCount: number;
 }
 
+export interface OwnerVoiceprintStatus {
+  enrolled: boolean;
+  sampleCount: number;
+  backendId: string;
+  activeBackendId: string;
+  needsReEnroll: boolean;
+  neuralAneReady: boolean;
+  threshold: number;
+  enabled: boolean;
+  strictManual: boolean;
+  enrollmentClipsSaved: number;
+  datasetDir: string;
+}
+
+export interface OwnerVoiceSampleResult {
+  status: OwnerVoiceprintStatus;
+  similarityToExisting?: number | null;
+  durationSecs: number;
+  clipId?: string | null;
+}
+
+export interface OwnerVoiceTestResult {
+  matched: boolean;
+  similarity: number;
+  threshold: number;
+  durationSecs: number;
+  backendId: string;
+}
+
+export interface RecordWordCorrectionResult {
+  clipId?: string | null;
+  audioSeconds: number;
+  corrected: boolean;
+  learnedTerms: string[];
+  correctedSegmentText?: string | null;
+  speakerId: string;
+  datasetStats: VoiceDatasetStats;
+}
+
+export type PersonalLoraTier =
+  | "vocab_only"
+  | "small_conservative"
+  | "small_standard"
+  | "full_personal";
+
+export interface PersonalLoraStatus {
+  toolAvailable: boolean;
+  toolSource?: string | null;
+  running: boolean;
+  scheduleInstalled: boolean;
+  workDir: string;
+  tier: PersonalLoraTier;
+  trainable: boolean;
+  tierReason: string;
+  clipCount: number;
+  goldCount: number;
+  totalDurationSecs: number;
+  lastTrainedAt?: string | null;
+  lastStatus?: string | null;
+  lastMessage?: string | null;
+  promotedModelPath?: string | null;
+  promotedBaseModel?: string | null;
+  promotedAt?: string | null;
+  personalBaseWer?: number | null;
+  personalLoraWer?: number | null;
+  usingPersonalModel: boolean;
+}
+
 export type DictationAutoSubmitMode = "timed" | "switchOnly";
 
 export type AlwaysOnVoiceScope = "allEditableInputs" | "aiAndCodingAppsOnly";
@@ -178,6 +246,9 @@ export interface SttConfig {
   alwaysOnVoiceType?: boolean;
   alwaysOnVoiceScope?: AlwaysOnVoiceScope;
   alwaysOnIdleStandbySecs?: number;
+  ownerVoiceLockEnabled?: boolean;
+  ownerVoiceLockStrictManual?: boolean;
+  ownerVoiceLockThreshold?: number;
   dataCollection?: VoiceDataCollectionConfig;
 }
 
@@ -547,6 +618,8 @@ export interface AppSettings {
   voiceAppRouting?: VoiceAppRoutingConfig;
   anchorPill?: AnchorPillSettings;
   enabledTools?: string[];
+  enabledAdapters?: string[];
+  disabledAdapters?: string[];
   inputContextMode?: InputContextMode;
   showContextSwitchesInActivityLog?: boolean;
   lastHudMode?: "input" | "ask" | "call" | null;
@@ -849,6 +922,9 @@ export type HudEvent =
     }
   | {
       type: "toolsUpdated";
+    }
+  | {
+      type: "adaptersUpdated";
     };
 
 export type ToolCapability =
@@ -915,6 +991,129 @@ export interface InstalledTool {
   running: boolean;
   sourceDir?: string | null;
   lastError?: string | null;
+}
+
+export type AdapterCapability =
+  | "context_enrich"
+  | "session_discover"
+  | "input_submit"
+  | "prompt_dispatch";
+
+export type AdapterCategory =
+  | "codingAgent"
+  | "terminal"
+  | "messaging"
+  | "browser"
+  | "meeting"
+  | "general";
+
+export type AdapterRuntime =
+  | { type: "builtin" }
+  | { type: "declarative" }
+  | {
+      type: "process";
+      command: string;
+      args: string[];
+      env: Record<string, string>;
+      timeoutMs?: number;
+    }
+  | { type: "external" };
+
+export interface AdapterMatchRule {
+  bundleIds: string[];
+  appNames: string[];
+  urlPatterns: string[];
+  titleRegex?: string | null;
+  requireTitleMatch?: boolean;
+  priority: number;
+}
+
+export interface AdapterContextPolicy {
+  titleRegex?: string | null;
+  contextKeyTemplate?: string | null;
+  contextLabelTemplate?: string | null;
+  preferOcrOverAx: boolean;
+  ignoreAudioCapture: boolean;
+}
+
+export type AdapterVoiceRoute = "auto" | "type" | "ask" | "meetingMic";
+export type AdapterSpeechMode = "naturalLanguage" | "commandTranslate" | "disabled";
+export type AdapterPromptStyle = "default" | "codeTechnical" | "casualChat" | "prose";
+
+export interface AdapterVoicePolicy {
+  defaultRoute: AdapterVoiceRoute;
+  speechMode?: AdapterSpeechMode;
+  alwaysOnEligible: boolean;
+  promptStyle: AdapterPromptStyle;
+}
+
+export type AdapterSubmitKey = "enter" | "cmdEnter" | "adapterCustom";
+export type AdapterSubmitMode = "autoSubmit" | "keywordOnly" | "disabled";
+
+export interface AdapterSubmitPolicy {
+  autoSubmitAllowed: boolean;
+  submitMode?: AdapterSubmitMode | null;
+  submitKey: AdapterSubmitKey;
+  accelerateOnSwitch: boolean;
+}
+
+export type AdapterBriefFormat = "richText" | "pointerSlim";
+
+export interface AdapterHudPolicy {
+  ambientSuggestions: boolean;
+  preferCollapsed: boolean;
+  briefFormat: AdapterBriefFormat;
+}
+
+export interface AdapterActionSpec {
+  id: string;
+  label: string;
+  prompt: string;
+  icon?: string | null;
+}
+
+export interface AdapterManifest {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  category: AdapterCategory;
+  capabilities: AdapterCapability[];
+  runtime: AdapterRuntime;
+  match: AdapterMatchRule;
+  context: AdapterContextPolicy;
+  voice: AdapterVoicePolicy;
+  submit: AdapterSubmitPolicy;
+  hud: AdapterHudPolicy;
+  actions: AdapterActionSpec[];
+}
+
+export type AdapterSource = "builtin" | "disk" | "external";
+
+export interface InstalledAdapter {
+  manifest: AdapterManifest;
+  enabled: boolean;
+  source: AdapterSource;
+  sourceDir?: string | null;
+  lastError?: string | null;
+}
+
+export interface ResolvedAdapter {
+  adapterId: string;
+  adapterName: string;
+  category: AdapterCategory;
+  score: number;
+  runtime: AdapterRuntime;
+  capabilities: AdapterCapability[];
+  sourceDir?: string | null;
+  context: AdapterContextPolicy;
+  voice: AdapterVoicePolicy;
+  submit: AdapterSubmitPolicy;
+  hud: AdapterHudPolicy;
+  actions: AdapterActionSpec[];
+  matchedContextKey?: string | null;
+  matchedContextLabel?: string | null;
 }
 
 export interface CustomTranscriptAction {

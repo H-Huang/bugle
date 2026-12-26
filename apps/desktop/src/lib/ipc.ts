@@ -1,12 +1,24 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  availableMonitors,
   currentMonitor,
   getCurrentWindow,
   LogicalSize,
   PhysicalPosition,
+  type Monitor,
 } from "@tauri-apps/api/window";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import {
+  buildSavedWindowPosition,
+  clampWindowToMonitor,
+  computeTargetWindowPosition,
+  loadSavedWindowPosition,
+  pickMonitorForPoint,
+  saveWindowPosition,
+  type PhysicalMonitorBounds,
+  type SavedWindowPosition,
+} from "./hudWindowPosition";
 import type {
   AgentBriefSummary,
   AlwaysOnVoiceStatus,
@@ -27,14 +39,21 @@ import type {
   EmbeddedLlmModelInfo,
   FastPreviewFrame,
   HudEvent,
+  InstalledAdapter,
   InstalledTool,
+  ResolvedAdapter,
   McpClientStatus,
   McpInstallResult,
   MyDataOverview,
   MyDataTimelineItem,
+  OwnerVoiceprintStatus,
+  OwnerVoiceSampleResult,
+  OwnerVoiceTestResult,
   PermissionStatus,
+  PersonalLoraStatus,
   RecentWindowEntry,
   RecordAssistMode,
+  RecordWordCorrectionResult,
   SavedDashcamClip,
   SavedTranscriptSummary,
   SaveTranscriptContextInput,
@@ -84,8 +103,39 @@ async function ensureSharedHudListener(): Promise<void> {
 
 let savedExpandedSize: { width: number; height: number } | null = null;
 let savedPreSettingsSize: { width: number; height: number } | null = null;
+let savedCompactPosition: SavedWindowPosition | null =
+  loadSavedWindowPosition("compact");
+let savedExpandedPosition: SavedWindowPosition | null =
+  loadSavedWindowPosition("expanded");
 let compactReqSeq = 0;
 let settingsExpandSeq = 0;
+let programmaticMoveDepth = 0;
+let programmaticMoveIgnoreUntilMs = 0;
+let lastKnownCompactMode = false;
+
+function toMonitorBounds(mon: Monitor | null): PhysicalMonitorBounds | null {
+  if (!mon) return null;
+  return {
+    x: mon.position.x,
+    y: mon.position.y,
+    width: mon.size.width,
+    height: mon.size.height,
+  };
+}
+
+function beginProgrammaticMove(): void {
+  programmaticMoveDepth += 1;
+  programmaticMoveIgnoreUntilMs = Date.now() + 260;
+}
+
+function endProgrammaticMove(): void {
+  programmaticMoveDepth = Math.max(0, programmaticMoveDepth - 1);
+  programmaticMoveIgnoreUntilMs = Date.now() + 260;
+}
+
+function isProgrammaticMoveActive(): boolean {
+  return programmaticMoveDepth > 0 || Date.now() < programmaticMoveIgnoreUntilMs;
+}
 
 export const api = {
   getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
@@ -102,6 +152,42 @@ export const api = {
     invoke<WhisperModelInfo[]>("delete_whisper_model", { modelId }),
   getVoiceDatasetStats: () =>
     invoke<VoiceDatasetStats>("get_voice_dataset_stats"),
+  getOwnerVoiceprintStatus: () =>
+    invoke<OwnerVoiceprintStatus>("get_owner_voiceprint_status"),
+  startOwnerVoiceCapture: () => invoke<void>("start_owner_voice_capture"),
+  cancelOwnerVoiceCapture: () => invoke<void>("cancel_owner_voice_capture"),
+  finishOwnerVoiceSample: (promptText: string, saveForTraining = true) =>
+    invoke<OwnerVoiceSampleResult>("finish_owner_voice_sample", {
+      promptText,
+      saveForTraining,
+    }),
+  testOwnerVoiceMatch: () =>
+    invoke<OwnerVoiceTestResult>("test_owner_voice_match"),
+  clearOwnerVoiceprint: () =>
+    invoke<OwnerVoiceprintStatus>("clear_owner_voiceprint"),
+  getPersonalLoraStatus: () =>
+    invoke<PersonalLoraStatus>("get_personal_lora_status"),
+  startPersonalLoraTraining: (args?: {
+    includeDevRecorder?: boolean;
+    allowBattery?: boolean;
+    force?: boolean;
+  }) =>
+    invoke<PersonalLoraStatus>("start_personal_lora_training", {
+      includeDevRecorder: args?.includeDevRecorder ?? false,
+      allowBattery: args?.allowBattery ?? true,
+      force: args?.force ?? false,
+    }),
+  cancelPersonalLoraTraining: () =>
+    invoke<PersonalLoraStatus>("cancel_personal_lora_training"),
+  setPersonalLoraSchedule: (enabled: boolean, includeDevRecorder = false) =>
+    invoke<PersonalLoraStatus>("set_personal_lora_schedule", {
+      enabled,
+      includeDevRecorder,
+    }),
+  onPersonalLoraStatus: (
+    cb: (status: PersonalLoraStatus) => void
+  ): Promise<UnlistenFn> =>
+    listen<PersonalLoraStatus>("personal-lora-status", (e) => cb(e.payload)),
   openVoiceDatasetFolder: () => invoke<void>("open_voice_dataset_folder"),
   clearVoiceDataset: () => invoke<VoiceDatasetStats>("clear_voice_dataset"),
   clearLearnedVocabulary: () =>
@@ -131,6 +217,22 @@ export const api = {
       expectedNote: args?.expectedNote ?? null,
       excerpt: args?.excerpt ?? null,
       seconds: args?.seconds ?? null,
+    }),
+  flagRecordWordCorrection: (args: {
+    segmentIds: string[];
+    speaker: "user" | "system";
+    excerpt: string;
+    fullSegmentText?: string | null;
+    correctedExcerpt?: string | null;
+    sourceContext?: string | null;
+  }) =>
+    invoke<RecordWordCorrectionResult>("flag_record_word_correction", {
+      segmentIds: args.segmentIds,
+      speaker: args.speaker,
+      excerpt: args.excerpt,
+      fullSegmentText: args.fullSegmentText ?? null,
+      correctedExcerpt: args.correctedExcerpt ?? null,
+      sourceContext: args.sourceContext ?? null,
     }),
   openDictationReprosFolder: () =>
     invoke<void>("open_dictation_repros_folder"),
@@ -231,6 +333,17 @@ export const api = {
     }),
   openToolsFolder: () => invoke<void>("open_tools_folder"),
   createStarterTool: () => invoke<InstalledTool[]>("create_starter_tool"),
+  listInstalledAdapters: () =>
+    invoke<InstalledAdapter[]>("list_installed_adapters"),
+  resolveActiveAdapter: () =>
+    invoke<ResolvedAdapter>("resolve_active_adapter"),
+  reloadInstalledAdapters: () =>
+    invoke<InstalledAdapter[]>("reload_installed_adapters"),
+  setAdapterEnabled: (adapterId: string, enabled: boolean) =>
+    invoke<InstalledAdapter[]>("set_adapter_enabled", { adapterId, enabled }),
+  openAdaptersFolder: () => invoke<void>("open_adapters_folder"),
+  createStarterAdapter: () =>
+    invoke<InstalledAdapter[]>("create_starter_adapter"),
   setCallMode: (enabled: boolean) => invoke<boolean>("set_call_mode", { enabled }),
   toggleCallMic: () => invoke<boolean>("toggle_call_mic"),
   setCallAutoAnswer: (enabled: boolean) =>
@@ -364,77 +477,219 @@ export const api = {
       await navigator.clipboard.writeText(text);
     }
   },
+  initWindowPositionPersistence: (
+    isCompactGetter: () => boolean
+  ): (() => void) => {
+    let disposed = false;
+    let unlistenMoved: UnlistenFn | null = null;
+    let moveSaveTimer: number | null = null;
+
+    const persistMovedPosition = (pos: { x: number; y: number }) => {
+      if (disposed || isProgrammaticMoveActive()) return;
+      if (moveSaveTimer !== null) {
+        window.clearTimeout(moveSaveTimer);
+      }
+      moveSaveTimer = window.setTimeout(async () => {
+        moveSaveTimer = null;
+        if (disposed || isProgrammaticMoveActive()) return;
+        try {
+          const win = getCurrentWindow();
+          const [physSize, curMon, allMons] = await Promise.all([
+            win.innerSize(),
+            currentMonitor().catch(() => null),
+            availableMonitors().catch(() => [] as Monitor[]),
+          ]);
+          if (disposed || isProgrammaticMoveActive()) return;
+          const monitors = allMons
+            .map(toMonitorBounds)
+            .filter((m): m is PhysicalMonitorBounds => m !== null);
+          const fallback = toMonitorBounds(curMon);
+          const slot = isCompactGetter() ? "compact" : "expanded";
+          const saved = buildSavedWindowPosition(
+            pos,
+            physSize.width,
+            monitors,
+            fallback
+          );
+          if (slot === "compact") {
+            savedCompactPosition = saved;
+          } else {
+            savedExpandedPosition = saved;
+          }
+          saveWindowPosition(slot, saved);
+        } catch {
+          // Ignore in non-Tauri browser preview
+        }
+      }, 120);
+    };
+
+    try {
+      const win = getCurrentWindow();
+      void win
+        .onMoved(({ payload }) => {
+          persistMovedPosition({ x: payload.x, y: payload.y });
+        })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenMoved = fn;
+          }
+        })
+        .catch(() => {});
+
+      // Restore the user's last expanded position on startup if we booted in expanded mode.
+      const initialPos = isCompactGetter()
+        ? savedCompactPosition
+        : savedExpandedPosition;
+      if (initialPos && compactReqSeq === 0) {
+        void (async () => {
+          try {
+            const [physSize, curMon, allMons] = await Promise.all([
+              win.innerSize(),
+              currentMonitor().catch(() => null),
+              availableMonitors().catch(() => [] as Monitor[]),
+            ]);
+            if (disposed || compactReqSeq > 0) return;
+            const monitors = allMons
+              .map(toMonitorBounds)
+              .filter((m): m is PhysicalMonitorBounds => m !== null);
+            const fallback = toMonitorBounds(curMon);
+            const mon = pickMonitorForPoint(
+              initialPos.x + (initialPos.width ?? physSize.width) / 2,
+              initialPos.y + 20,
+              monitors,
+              fallback
+            );
+            const clamped = clampWindowToMonitor(
+              initialPos.x,
+              initialPos.y,
+              physSize.width,
+              physSize.height,
+              mon
+            );
+            beginProgrammaticMove();
+            try {
+              await win.setPosition(
+                new PhysicalPosition(clamped.x, clamped.y)
+              );
+            } finally {
+              endProgrammaticMove();
+            }
+          } catch {
+            // Ignore in non-Tauri browser preview
+          }
+        })();
+      }
+    } catch {
+      // Ignore in non-Tauri browser preview
+    }
+
+    return () => {
+      disposed = true;
+      if (moveSaveTimer !== null) {
+        window.clearTimeout(moveSaveTimer);
+        moveSaveTimer = null;
+      }
+      unlistenMoved?.();
+    };
+  },
   setCompactMode: async (
     compact: boolean,
     compactHeight = 44,
     compactWidth = 248
   ) => {
     const reqId = ++compactReqSeq;
+    lastKnownCompactMode = compact;
     try {
       const win = getCurrentWindow();
-      const [physSize, physPos, scale, monitor] = await Promise.all([
+      const [physSize, physPos, scale, curMon, allMons] = await Promise.all([
         win.innerSize(),
         win.outerPosition().catch(() => null),
         win.scaleFactor(),
         currentMonitor().catch(() => null),
+        availableMonitors().catch(() => [] as Monitor[]),
       ]);
       if (reqId !== compactReqSeq) return;
       const logicalWidth = Math.max(220, Math.round(physSize.width / scale));
       const logicalHeight = Math.round(physSize.height / scale);
-      const monLeft = monitor ? monitor.position.x : 0;
-      const monWidth = monitor ? monitor.size.width : 0;
-      const anchorRight =
-        physPos !== null &&
-        monitor !== null &&
-        monWidth > 0 &&
-        physPos.x + physSize.width / 2 > monLeft + monWidth / 2;
-      const clampPhysX = (rawX: number, targetPhysWidth: number) => {
-        const maxX = Math.max(monLeft, monLeft + monWidth - targetPhysWidth);
-        return Math.max(monLeft, Math.min(maxX, Math.round(rawX)));
-      };
+      const monitors = allMons
+        .map(toMonitorBounds)
+        .filter((m): m is PhysicalMonitorBounds => m !== null);
+      const fallbackMon = toMonitorBounds(curMon);
 
-      if (compact) {
-        if (logicalHeight > 220) {
-          savedExpandedSize = { width: logicalWidth, height: logicalHeight };
-        }
-        const targetWidth = Math.max(220, Math.round(compactWidth));
-        const targetHeight = Math.max(38, Math.round(compactHeight));
-        const targetPhysWidth = Math.round(targetWidth * scale);
-        await win.setSize(new LogicalSize(targetWidth, targetHeight));
-        if (
-          anchorRight &&
-          physPos !== null &&
-          targetPhysWidth !== physSize.width
-        ) {
-          const nextPhysX = clampPhysX(
-            physPos.x + (physSize.width - targetPhysWidth),
-            targetPhysWidth
+      beginProgrammaticMove();
+      try {
+        if (compact) {
+          if (logicalHeight > 220) {
+            savedExpandedSize = { width: logicalWidth, height: logicalHeight };
+          }
+          const targetWidth = Math.max(220, Math.round(compactWidth));
+          const targetHeight = Math.max(38, Math.round(compactHeight));
+          const targetPhysSize = {
+            width: Math.round(targetWidth * scale),
+            height: Math.round(targetHeight * scale),
+          };
+          const targetPos = computeTargetWindowPosition({
+            compact: true,
+            currentPos: physPos ? { x: physPos.x, y: physPos.y } : null,
+            currentSize: { width: physSize.width, height: physSize.height },
+            targetSize: targetPhysSize,
+            savedCompact: savedCompactPosition,
+            savedExpanded: savedExpandedPosition,
+            monitors,
+            currentMonitor: fallbackMon,
+          });
+          await win.setSize(new LogicalSize(targetWidth, targetHeight));
+          if (
+            targetPos &&
+            (!physPos ||
+              targetPos.x !== physPos.x ||
+              targetPos.y !== physPos.y)
+          ) {
+            await win.setPosition(
+              new PhysicalPosition(targetPos.x, targetPos.y)
+            );
+          }
+        } else {
+          const targetWidth = Math.max(
+            360,
+            savedExpandedSize?.width ?? Math.max(logicalWidth, 488)
           );
-          await win.setPosition(new PhysicalPosition(nextPhysX, physPos.y));
+          const targetHeight = savedExpandedSize?.height ?? 620;
+          const targetPhysSize = {
+            width: Math.round(targetWidth * scale),
+            height: Math.round(targetHeight * scale),
+          };
+          const targetPos = computeTargetWindowPosition({
+            compact: false,
+            currentPos: physPos ? { x: physPos.x, y: physPos.y } : null,
+            currentSize: { width: physSize.width, height: physSize.height },
+            targetSize: targetPhysSize,
+            savedCompact: savedCompactPosition,
+            savedExpanded: savedExpandedPosition,
+            monitors,
+            currentMonitor: fallbackMon,
+          });
+          if (
+            targetPos &&
+            (!physPos ||
+              targetPos.x !== physPos.x ||
+              targetPos.y !== physPos.y)
+          ) {
+            await win.setPosition(
+              new PhysicalPosition(targetPos.x, targetPos.y)
+            );
+          }
+          await win.setSize(new LogicalSize(targetWidth, targetHeight));
         }
-      } else {
-        const targetWidth = Math.max(
-          360,
-          savedExpandedSize?.width ?? Math.max(logicalWidth, 488)
-        );
-        const targetHeight = savedExpandedSize?.height ?? 620;
-        const targetPhysWidth = Math.round(targetWidth * scale);
-        if (
-          anchorRight &&
-          physPos !== null &&
-          targetPhysWidth !== physSize.width
-        ) {
-          const nextPhysX = clampPhysX(
-            physPos.x + (physSize.width - targetPhysWidth),
-            targetPhysWidth
-          );
-          await win.setPosition(new PhysicalPosition(nextPhysX, physPos.y));
-        }
-        await win.setSize(new LogicalSize(targetWidth, targetHeight));
+      } finally {
+        endProgrammaticMove();
       }
     } catch {
       // Ignore in non-Tauri browser preview
     }
+    void lastKnownCompactMode;
   },
   setSettingsWindowExpanded: async (expanded: boolean) => {
     const reqId = ++settingsExpandSeq;

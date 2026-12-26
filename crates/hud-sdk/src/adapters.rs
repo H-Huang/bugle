@@ -1,0 +1,1138 @@
+//! Extensible App & Integration Adapter SDK for Computer HUD.
+//!
+//! Mirrors the 4-tier extensibility model of `ToolManifest` / `ToolRegistry`:
+//! - Tier 0 (`Builtin`): compiled-in core adapters (e.g. Orca, tmux, generic fallback).
+//! - Tier 1 (`Declarative`): zero-code `adapter.json` files on disk covering ~85% of apps
+//!   (Slack, Linear, Cursor, Notion, Jira, Gmail, etc.) with matching rules, regex context
+//!   extractors, voice/submit/HUD policies, and quick actions.
+//! - Tier 2 (`Process`): local CLI/script hook adapters (`enrich`, `discover`, `dispatch`,
+//!   `submit`) communicating via bounded-timeout JSON stdin/stdout; disabled by default until
+//!   explicitly enabled by the user.
+//! - Tier 3 (`External`): dynamic daemons / MCP bridges connecting over `agent-bus`.
+
+use anyhow::{Context, Result};
+use parking_lot::RwLock;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use shared_types::ActiveWindowInfo;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// Explicit capabilities that Tier 2 (`Process`) and Tier 3 (`External`) adapters declare.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterCapability {
+    ContextEnrich,
+    SessionDiscover,
+    InputSubmit,
+    PromptDispatch,
+}
+
+impl AdapterCapability {
+    pub fn is_sensitive(self) -> bool {
+        matches!(self, Self::InputSubmit | Self::PromptDispatch)
+    }
+}
+
+/// Broad integration family used for defaults and UI grouping.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterCategory {
+    CodingAgent,
+    Terminal,
+    Messaging,
+    Browser,
+    Meeting,
+    #[default]
+    General,
+}
+
+/// Runtime execution tier for an adapter (mirrors `ToolRuntime`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AdapterRuntime {
+    Builtin,
+    #[default]
+    Declarative,
+    Process {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: HashMap<String, String>,
+        #[serde(default = "default_process_timeout_ms")]
+        timeout_ms: u64,
+    },
+    External,
+}
+
+fn default_process_timeout_ms() -> u64 {
+    1500
+}
+
+/// Window/URL/title matching rules evaluated in-memory (<0.1 ms) by `AdapterRegistry::resolve`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterMatchRule {
+    /// Exact macOS bundle IDs or Linux desktop IDs (e.g. `"com.tinyspeck.slackmacgap"`).
+    #[serde(default)]
+    pub bundle_ids: Vec<String>,
+    /// Case-insensitive app names (exact match scores higher than substring match).
+    #[serde(default)]
+    pub app_names: Vec<String>,
+    /// Substring or glob-style URL patterns (e.g. `"app.slack.com/*"`, `"meet.google.com"`).
+    #[serde(default)]
+    pub url_patterns: Vec<String>,
+    /// Optional regex matched against `window_title` (and `context_label`).
+    #[serde(default)]
+    pub title_regex: Option<String>,
+    /// When `true`, `title_regex` acts as a required AND filter alongside `app_names`/`bundle_ids`
+    /// (e.g. matching a Terminal window ONLY when it is running Claude Code or Codex).
+    #[serde(default)]
+    pub require_title_match: bool,
+    /// Optional priority offset (-50..=50) to break ties between overlapping adapters.
+    #[serde(default)]
+    pub priority: i32,
+}
+
+/// Context extraction and capture preferences for a matched surface.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterContextPolicy {
+    /// Optional regex with named capture groups run against `window_title`
+    /// (e.g. `^(?<channel>#[^\s|]+)\s*[-|]\s*(?<workspace>.+?)\s*[-|]\s*Slack$`).
+    #[serde(default)]
+    pub title_regex: Option<String>,
+    /// Template for `context_key` using `{{group}}`, `{{app}}`, `{{title}}`, `{{url}}`.
+    #[serde(default)]
+    pub context_key_template: Option<String>,
+    /// Template for `context_label` using `{{group}}`, `{{app}}`, `{{title}}`, `{{url}}`.
+    #[serde(default)]
+    pub context_label_template: Option<String>,
+    /// Prefer Vision OCR over AX tree (useful for Chrome/Arc/Safari web pages).
+    #[serde(default)]
+    pub prefer_ocr_over_ax: bool,
+    /// Ignore system audio from this app (e.g. music players).
+    #[serde(default)]
+    pub ignore_audio_capture: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterVoiceRoute {
+    #[default]
+    Auto,
+    Type,
+    Ask,
+    MeetingMic,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterPromptStyle {
+    #[default]
+    Default,
+    CodeTechnical,
+    CasualChat,
+    Prose,
+}
+
+/// How spoken input interacts with this surface.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterSpeechMode {
+    /// Direct natural-language dictation into the app (AI agents, chat, editors, docs).
+    #[default]
+    NaturalLanguage,
+    /// Surface expects structured shell/CLI syntax rather than raw English prose (e.g. plain bash/zsh);
+    /// requires an NL-to-command translation layer or routes voice to Ask HUD instead of typing prose.
+    CommandTranslate,
+    /// Spoken dictation into this app is suppressed (meetings, system utilities, password managers).
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterVoicePolicy {
+    #[serde(default)]
+    pub default_route: AdapterVoiceRoute,
+    #[serde(default)]
+    pub speech_mode: AdapterSpeechMode,
+    #[serde(default = "default_true")]
+    pub always_on_eligible: bool,
+    #[serde(default)]
+    pub prompt_style: AdapterPromptStyle,
+}
+
+impl Default for AdapterVoicePolicy {
+    fn default() -> Self {
+        Self {
+            default_route: AdapterVoiceRoute::Auto,
+            speech_mode: AdapterSpeechMode::NaturalLanguage,
+            always_on_eligible: true,
+            prompt_style: AdapterPromptStyle::Default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterSubmitKey {
+    #[default]
+    Enter,
+    CmdEnter,
+    AdapterCustom,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterSubmitMode {
+    /// Silence / Smart Turn countdown + spoken keyword + explicit shortcut.
+    AutoSubmit,
+    /// Spoken keyword ("send it") + explicit shortcut only; never auto-submits on silence.
+    KeywordOnly,
+    /// Never auto-submit (raw shells, code editors, long-form docs, password managers).
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterSubmitPolicy {
+    /// Whether timed/turn-based dictation auto-submit is allowed by default in this app.
+    #[serde(default)]
+    pub auto_submit_allowed: bool,
+    /// Explicit 3-state submit mode (`autoSubmit` | `keywordOnly` | `disabled`).
+    /// When omitted in legacy `adapter.json`, derived from `auto_submit_allowed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_mode: Option<AdapterSubmitMode>,
+    /// Key or custom hook used to submit dictated text.
+    #[serde(default)]
+    pub submit_key: AdapterSubmitKey,
+    /// Whether switching away from this app should accelerate a pending auto-submit countdown.
+    #[serde(default)]
+    pub accelerate_on_switch: bool,
+}
+
+impl AdapterSubmitPolicy {
+    pub fn effective_submit_mode(&self) -> AdapterSubmitMode {
+        if let Some(mode) = self.submit_mode {
+            mode
+        } else if self.auto_submit_allowed {
+            AdapterSubmitMode::AutoSubmit
+        } else {
+            AdapterSubmitMode::Disabled
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterBriefFormat {
+    #[default]
+    RichText,
+    PointerSlim,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterHudPolicy {
+    #[serde(default = "default_true")]
+    pub ambient_suggestions: bool,
+    #[serde(default)]
+    pub prefer_collapsed: bool,
+    #[serde(default)]
+    pub brief_format: AdapterBriefFormat,
+}
+
+impl Default for AdapterHudPolicy {
+    fn default() -> Self {
+        Self {
+            ambient_suggestions: true,
+            prefer_collapsed: false,
+            brief_format: AdapterBriefFormat::RichText,
+        }
+    }
+}
+
+/// Optional contextual quick action surfaced by an adapter (e.g. "Draft reply" in Slack).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterActionSpec {
+    pub id: String,
+    pub label: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_version() -> String {
+    "0.1.0".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Complete manifest for a built-in, declarative disk (`adapter.json`), process, or external adapter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterManifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: AdapterCategory,
+    #[serde(default)]
+    pub capabilities: Vec<AdapterCapability>,
+    #[serde(default)]
+    pub runtime: AdapterRuntime,
+    #[serde(default, rename = "match")]
+    pub match_rule: AdapterMatchRule,
+    #[serde(default)]
+    pub context: AdapterContextPolicy,
+    #[serde(default)]
+    pub voice: AdapterVoicePolicy,
+    #[serde(default)]
+    pub submit: AdapterSubmitPolicy,
+    #[serde(default)]
+    pub hud: AdapterHudPolicy,
+    #[serde(default)]
+    pub actions: Vec<AdapterActionSpec>,
+}
+
+impl AdapterManifest {
+    pub fn has_capability(&self, cap: AdapterCapability) -> bool {
+        self.capabilities.contains(&cap)
+    }
+
+    pub fn requires_explicit_opt_in(&self) -> bool {
+        matches!(
+            self.runtime,
+            AdapterRuntime::Process { .. } | AdapterRuntime::External
+        )
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let id = self.id.trim();
+        if id.is_empty() || id.len() > 96 {
+            anyhow::bail!("adapter id must be 1..=96 characters");
+        }
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            anyhow::bail!("adapter id `{id}` contains invalid characters (allowed: a-zA-Z0-9._-)");
+        }
+        if self.name.trim().is_empty() {
+            anyhow::bail!("adapter `{id}` must have a non-empty name");
+        }
+        if let Some(ref pat) = self.match_rule.title_regex {
+            if !pat.trim().is_empty() {
+                Regex::new(pat)
+                    .with_context(|| format!("adapter `{id}` has invalid match.titleRegex"))?;
+            }
+        }
+        if let Some(ref pat) = self.context.title_regex {
+            if !pat.trim().is_empty() {
+                Regex::new(pat)
+                    .with_context(|| format!("adapter `{id}` has invalid context.titleRegex"))?;
+            }
+        }
+        if let AdapterRuntime::Process { command, .. } = &self.runtime {
+            if command.trim().is_empty() {
+                anyhow::bail!("process adapter `{id}` requires a non-empty `runtime.command`");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Source tier of an installed adapter entry.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterSource {
+    Builtin,
+    Disk,
+    External,
+}
+
+/// Installed adapter record returned to Settings UI and API consumers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledAdapter {
+    pub manifest: AdapterManifest,
+    pub enabled: bool,
+    pub source: AdapterSource,
+    #[serde(default)]
+    pub source_dir: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Result of resolving the active window against all enabled adapters in `AdapterRegistry`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedAdapter {
+    pub adapter_id: String,
+    pub adapter_name: String,
+    pub category: AdapterCategory,
+    pub score: i32,
+    pub runtime: AdapterRuntime,
+    #[serde(default)]
+    pub capabilities: Vec<AdapterCapability>,
+    #[serde(default)]
+    pub source_dir: Option<String>,
+    pub context: AdapterContextPolicy,
+    pub voice: AdapterVoicePolicy,
+    pub submit: AdapterSubmitPolicy,
+    pub hud: AdapterHudPolicy,
+    #[serde(default)]
+    pub actions: Vec<AdapterActionSpec>,
+    #[serde(default)]
+    pub matched_context_key: Option<String>,
+    #[serde(default)]
+    pub matched_context_label: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledAdapterEntry {
+    installed: InstalledAdapter,
+    match_title_re: Option<Regex>,
+    context_title_re: Option<Regex>,
+}
+
+impl CompiledAdapterEntry {
+    fn from_installed(installed: InstalledAdapter) -> Self {
+        let match_title_re = installed
+            .manifest
+            .match_rule
+            .title_regex
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|pat| Regex::new(pat).ok());
+        let context_title_re = installed
+            .manifest
+            .context
+            .title_regex
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|pat| Regex::new(pat).ok());
+        Self {
+            installed,
+            match_title_re,
+            context_title_re,
+        }
+    }
+
+    /// Evaluates match specificity for `win`. Returns `None` when the adapter does not match
+    /// (except the `"generic"` fallback which returns `Some(0)`).
+    fn match_score(&self, win: &ActiveWindowInfo) -> Option<i32> {
+        let rule = &self.installed.manifest.match_rule;
+        let is_generic = self.installed.manifest.id == "generic"
+            && rule.bundle_ids.is_empty()
+            && rule.app_names.is_empty()
+            && rule.url_patterns.is_empty()
+            && self.match_title_re.is_none();
+        if is_generic {
+            return Some(0);
+        }
+
+        let app_lower = win.app_name.trim().to_ascii_lowercase();
+        let bundle_lower = win
+            .bundle_id
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let url_lower = win
+            .url
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let title = win.window_title.trim();
+
+        let bundle_hit = !bundle_lower.is_empty()
+            && rule
+                .bundle_ids
+                .iter()
+                .any(|b| b.trim().eq_ignore_ascii_case(&bundle_lower));
+
+        let url_hit = !url_lower.is_empty()
+            && rule
+                .url_patterns
+                .iter()
+                .any(|pat| url_matches_pattern(&url_lower, pat));
+
+        let mut exact_app_hit = false;
+        let mut substr_app_hit = false;
+        if !app_lower.is_empty() {
+            for candidate in &rule.app_names {
+                let c = candidate.trim().to_ascii_lowercase();
+                if c.is_empty() {
+                    continue;
+                }
+                if app_lower == c {
+                    exact_app_hit = true;
+                    break;
+                }
+                if app_lower.contains(&c) {
+                    substr_app_hit = true;
+                }
+            }
+        }
+
+        let ctx_label = win.context_label.as_deref().map(str::trim).unwrap_or("");
+        let title_hit = self.match_title_re.as_ref().is_some_and(|re| {
+            (!title.is_empty() && re.is_match(title))
+                || (!ctx_label.is_empty() && re.is_match(ctx_label))
+        });
+
+        let has_app_or_bundle_filter = !rule.bundle_ids.is_empty() || !rule.app_names.is_empty();
+        let app_or_bundle_hit = bundle_hit || exact_app_hit || substr_app_hit;
+
+        if rule.require_title_match {
+            if !title_hit {
+                return None;
+            }
+            if has_app_or_bundle_filter && !app_or_bundle_hit && !url_hit {
+                return None;
+            }
+        }
+
+        let base = if bundle_hit && url_hit {
+            100
+        } else if rule.require_title_match && app_or_bundle_hit && title_hit {
+            95
+        } else if url_hit {
+            85
+        } else if bundle_hit {
+            75
+        } else if exact_app_hit {
+            70
+        } else if substr_app_hit {
+            60
+        } else if title_hit {
+            50
+        } else {
+            return None;
+        };
+
+        let bonus = rule.priority.clamp(-50, 50);
+        Some(base + bonus)
+    }
+
+    fn extract_context(&self, win: &ActiveWindowInfo) -> (Option<String>, Option<String>) {
+        let ctx = &self.installed.manifest.context;
+        if ctx.context_key_template.is_none() && ctx.context_label_template.is_none() {
+            return (None, None);
+        }
+        let mut vars: HashMap<String, String> = HashMap::new();
+        vars.insert("app".to_string(), win.app_name.trim().to_string());
+        vars.insert("title".to_string(), win.window_title.trim().to_string());
+        if let Some(ref url) = win.url {
+            vars.insert("url".to_string(), url.trim().to_string());
+        }
+
+        let mut regex_matched = false;
+        if let Some(ref re) = self.context_title_re {
+            if let Some(caps) = re.captures(win.window_title.trim()) {
+                regex_matched = true;
+                for name in re.capture_names().flatten() {
+                    if let Some(m) = caps.name(name) {
+                        vars.insert(name.to_string(), m.as_str().trim().to_string());
+                    }
+                }
+            } else {
+                // If a title regex was configured and didn't match this window, don't emit
+                // half-interpolated templates with unresolved `{{group}}` placeholders.
+                return (None, None);
+            }
+        }
+
+        let render = |tmpl: &str| -> Option<String> {
+            let mut out = tmpl.to_string();
+            for (k, v) in &vars {
+                out = out.replace(&format!("{{{{{k}}}}}"), v);
+            }
+            let trimmed = out.trim();
+            if trimmed.is_empty() || trimmed.contains("{{") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
+        let key = ctx
+            .context_key_template
+            .as_deref()
+            .and_then(render)
+            .map(|k| k.to_lowercase());
+        let label = ctx.context_label_template.as_deref().and_then(render);
+        if !regex_matched && self.context_title_re.is_some() {
+            return (None, None);
+        }
+        (key, label)
+    }
+}
+
+/// Simple wildcard/substring URL matcher (supports `*` globs and bare host/path substrings).
+pub fn url_matches_pattern(url_lower: &str, raw_pattern: &str) -> bool {
+    let pat = raw_pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    let stripped_url = url_lower
+        .strip_prefix("https://")
+        .or_else(|| url_lower.strip_prefix("http://"))
+        .unwrap_or(url_lower);
+    let stripped_pat = pat
+        .strip_prefix("https://")
+        .or_else(|| pat.strip_prefix("http://"))
+        .unwrap_or(&pat);
+
+    if !stripped_pat.contains('*') {
+        return stripped_url.contains(stripped_pat);
+    }
+
+    // Split on `*` and verify all non-empty literal segments appear in order.
+    let mut rest = stripped_url;
+    let parts: Vec<&str> = stripped_pat.split('*').collect();
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            if let Some(after) = rest.strip_prefix(part) {
+                rest = after;
+            } else if let Some(pos) = rest.find(part) {
+                // Allow leading `www.` or subdomain before first host segment.
+                rest = &rest[pos + part.len()..];
+            } else {
+                return false;
+            }
+        } else if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Thread-safe registry of built-in, disk-installed (`adapter.json`), and external adapters.
+#[derive(Debug)]
+pub struct AdapterRegistry {
+    adapters_dir: PathBuf,
+    builtins: RwLock<HashMap<String, AdapterManifest>>,
+    entries: RwLock<HashMap<String, CompiledAdapterEntry>>,
+}
+
+impl AdapterRegistry {
+    pub fn new(adapters_dir: PathBuf) -> Self {
+        Self {
+            adapters_dir,
+            builtins: RwLock::new(HashMap::new()),
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn adapters_dir(&self) -> &Path {
+        &self.adapters_dir
+    }
+
+    /// Registers a compiled-in / bundled built-in adapter manifest.
+    pub fn register_builtin(&self, manifest: AdapterManifest) -> Result<()> {
+        manifest.validate()?;
+        let id = manifest.id.clone();
+        self.builtins.write().insert(id.clone(), manifest.clone());
+        let mut entries = self.entries.write();
+        // Do not clobber a disk/external override with the same ID if already loaded.
+        if !entries
+            .get(&id)
+            .is_some_and(|e| e.installed.source != AdapterSource::Builtin)
+        {
+            entries.insert(
+                id,
+                CompiledAdapterEntry::from_installed(InstalledAdapter {
+                    manifest,
+                    enabled: true,
+                    source: AdapterSource::Builtin,
+                    source_dir: None,
+                    last_error: None,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    /// Registers or updates a dynamically connected Tier 3 (`External`) adapter.
+    pub fn register_external(&self, manifest: AdapterManifest, enabled: bool) -> Result<()> {
+        manifest.validate()?;
+        let id = manifest.id.clone();
+        self.entries.write().insert(
+            id,
+            CompiledAdapterEntry::from_installed(InstalledAdapter {
+                manifest,
+                enabled,
+                source: AdapterSource::External,
+                source_dir: None,
+                last_error: None,
+            }),
+        );
+        Ok(())
+    }
+
+    /// Reloads all `<adapters_dir>/<subdir>/adapter.json` and `<adapters_dir>/*.adapter.json`
+    /// files on top of the registered built-ins.
+    ///
+    /// Security & override rules:
+    /// - Built-in adapters default to `enabled = true` unless present in `disabled_ids`.
+    /// - Tier 1 (`Declarative`) disk adapters default to `enabled = true` unless in `disabled_ids`.
+    /// - Tier 2 (`Process`) & Tier 3 (`External`) disk adapters default to `enabled = false`
+    ///   unless explicitly present in `enabled_ids` (opt-in consent before executing code).
+    /// - A disk adapter with the same `id` as a built-in cleanly overrides it.
+    pub fn reload_from_disk(
+        &self,
+        enabled_ids: &HashSet<String>,
+        disabled_ids: &HashSet<String>,
+    ) -> Result<Vec<InstalledAdapter>> {
+        let mut next: HashMap<String, CompiledAdapterEntry> = HashMap::new();
+
+        // 1. Seed with registered built-ins.
+        for (id, manifest) in self.builtins.read().iter() {
+            let enabled = !disabled_ids.contains(id);
+            next.insert(
+                id.clone(),
+                CompiledAdapterEntry::from_installed(InstalledAdapter {
+                    manifest: manifest.clone(),
+                    enabled,
+                    source: AdapterSource::Builtin,
+                    source_dir: None,
+                    last_error: None,
+                }),
+            );
+        }
+
+        // 2. Preserve dynamically registered external adapters.
+        for (id, entry) in self.entries.read().iter() {
+            if entry.installed.source == AdapterSource::External {
+                let mut cloned = entry.installed.clone();
+                cloned.enabled = enabled_ids.contains(id) && !disabled_ids.contains(id);
+                next.insert(id.clone(), CompiledAdapterEntry::from_installed(cloned));
+            }
+        }
+
+        // 3. Scan disk directory if present.
+        if self.adapters_dir.exists() {
+            let read_dir = std::fs::read_dir(&self.adapters_dir).with_context(|| {
+                format!(
+                    "failed to read adapters dir {}",
+                    self.adapters_dir.display()
+                )
+            })?;
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let manifest_path = if path.is_dir() {
+                    let candidate = path.join("adapter.json");
+                    if candidate.is_file() {
+                        candidate
+                    } else {
+                        let fallback = path.join("manifest.json");
+                        if fallback.is_file() {
+                            fallback
+                        } else {
+                            continue;
+                        }
+                    }
+                } else if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".adapter.json"))
+                {
+                    path.clone()
+                } else {
+                    continue;
+                };
+
+                let raw = match std::fs::read_to_string(&manifest_path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        tracing::warn!(path = %manifest_path.display(), %err, "failed to read adapter manifest");
+                        continue;
+                    }
+                };
+                let manifest: AdapterManifest = match serde_json::from_str(&raw) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::warn!(path = %manifest_path.display(), %err, "invalid adapter.json syntax");
+                        continue;
+                    }
+                };
+                if let Err(err) = manifest.validate() {
+                    tracing::warn!(path = %manifest_path.display(), %err, "adapter manifest validation failed");
+                    continue;
+                }
+
+                let id = manifest.id.clone();
+                let enabled = if manifest.requires_explicit_opt_in() {
+                    enabled_ids.contains(&id) && !disabled_ids.contains(&id)
+                } else {
+                    !disabled_ids.contains(&id)
+                };
+                let source_dir = manifest_path
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string());
+
+                next.insert(
+                    id,
+                    CompiledAdapterEntry::from_installed(InstalledAdapter {
+                        manifest,
+                        enabled,
+                        source: AdapterSource::Disk,
+                        source_dir,
+                        last_error: None,
+                    }),
+                );
+            }
+        }
+
+        *self.entries.write() = next;
+        Ok(self.list())
+    }
+
+    pub fn list(&self) -> Vec<InstalledAdapter> {
+        let mut out: Vec<InstalledAdapter> = self
+            .entries
+            .read()
+            .values()
+            .map(|e| e.installed.clone())
+            .collect();
+        out.sort_by(|a, b| {
+            // Put disk/external custom adapters first, then built-ins alphabetically (generic last).
+            let rank = |item: &InstalledAdapter| -> u8 {
+                if item.manifest.id == "generic" {
+                    3
+                } else if item.source != AdapterSource::Builtin {
+                    0
+                } else {
+                    1
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.manifest.name.to_lowercase().cmp(&b.manifest.name.to_lowercase()))
+        });
+        out
+    }
+
+    pub fn get(&self, id: &str) -> Option<InstalledAdapter> {
+        self.entries.read().get(id).map(|e| e.installed.clone())
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Option<InstalledAdapter> {
+        let mut entries = self.entries.write();
+        let entry = entries.get_mut(id)?;
+        entry.installed.enabled = enabled;
+        Some(entry.installed.clone())
+    }
+
+    pub fn set_last_error(&self, id: &str, err: Option<String>) {
+        if let Some(entry) = self.entries.write().get_mut(id) {
+            entry.installed.last_error = err;
+        }
+    }
+
+    /// Resolves the highest-scoring enabled adapter for `win` in <0.1 ms (pure in-memory).
+    pub fn resolve(&self, win: &ActiveWindowInfo) -> ResolvedAdapter {
+        let entries = self.entries.read();
+        let mut best: Option<(i32, &CompiledAdapterEntry)> = None;
+
+        for entry in entries.values() {
+            if !entry.installed.enabled {
+                continue;
+            }
+            if let Some(score) = entry.match_score(win) {
+                let replace = match best {
+                    None => true,
+                    Some((best_score, best_entry)) => {
+                        score > best_score
+                            || (score == best_score
+                                && entry.installed.source == AdapterSource::Disk
+                                && best_entry.installed.source == AdapterSource::Builtin)
+                    }
+                };
+                if replace {
+                    best = Some((score, entry));
+                }
+            }
+        }
+
+        if let Some((score, entry)) = best {
+            let m = &entry.installed.manifest;
+            let (matched_key, matched_label) = entry.extract_context(win);
+            return ResolvedAdapter {
+                adapter_id: m.id.clone(),
+                adapter_name: m.name.clone(),
+                category: m.category,
+                score,
+                runtime: m.runtime.clone(),
+                capabilities: m.capabilities.clone(),
+                source_dir: entry.installed.source_dir.clone(),
+                context: m.context.clone(),
+                voice: m.voice.clone(),
+                submit: m.submit.clone(),
+                hud: m.hud.clone(),
+                actions: m.actions.clone(),
+                matched_context_key: matched_key,
+                matched_context_label: matched_label,
+            };
+        }
+
+        // Guaranteed fallback even if `"generic"` was disabled or not registered.
+        ResolvedAdapter {
+            adapter_id: "generic".to_string(),
+            adapter_name: "Generic App".to_string(),
+            category: AdapterCategory::General,
+            score: 0,
+            runtime: AdapterRuntime::Builtin,
+            capabilities: Vec::new(),
+            source_dir: None,
+            context: AdapterContextPolicy::default(),
+            voice: AdapterVoicePolicy::default(),
+            submit: AdapterSubmitPolicy::default(),
+            hud: AdapterHudPolicy::default(),
+            actions: Vec::new(),
+            matched_context_key: None,
+            matched_context_label: None,
+        }
+    }
+}
+
+/// Starter declarative `adapter.json` written when a user clicks "Create Starter Adapter".
+pub fn starter_custom_adapter_json() -> &'static str {
+    r#"{
+  "schemaVersion": 1,
+  "id": "starter.linear",
+  "name": "Linear (Custom Adapter)",
+  "version": "0.1.0",
+  "description": "Custom declarative adapter for Linear desktop & web: extracts issue keys, disables accidental auto-submit, and adds quick issue actions.",
+  "category": "messaging",
+  "runtime": { "type": "declarative" },
+  "match": {
+    "bundleIds": ["com.linear"],
+    "appNames": ["Linear"],
+    "urlPatterns": ["linear.app/*"],
+    "priority": 10
+  },
+  "context": {
+    "titleRegex": "(?<issue>[A-Z]{2,10}-\\d+)\\s*(?<summary>.*)",
+    "contextKeyTemplate": "linear:{{issue}}",
+    "contextLabelTemplate": "{{issue}} · {{summary}}",
+    "preferOcrOverAx": false
+  },
+  "voice": {
+    "defaultRoute": "type",
+    "alwaysOnEligible": true,
+    "promptStyle": "codeTechnical"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitKey": "cmdEnter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": true,
+    "preferCollapsed": false,
+    "briefFormat": "pointerSlim"
+  },
+  "actions": [
+    {
+      "id": "draft-spec",
+      "label": "Draft Acceptance Criteria",
+      "prompt": "Based on the visible Linear issue, write crisp, testable acceptance criteria as a markdown checklist."
+    }
+  ]
+}
+"#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_win(app: &str, bundle: Option<&str>, title: &str, url: Option<&str>) -> ActiveWindowInfo {
+        ActiveWindowInfo {
+            app_name: app.to_string(),
+            bundle_id: bundle.map(str::to_string),
+            window_title: title.to_string(),
+            url: url.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolves_url_specific_adapter_over_generic_browser_and_extracts_title_context() {
+        let dir = std::env::temp_dir().join(format!("hud-adapter-test-{}", uuid::Uuid::new_v4()));
+        let reg = AdapterRegistry::new(dir);
+
+        reg.register_builtin(AdapterManifest {
+            schema_version: 1,
+            id: "browser".to_string(),
+            name: "Web Browser".to_string(),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            category: AdapterCategory::Browser,
+            capabilities: Vec::new(),
+            runtime: AdapterRuntime::Declarative,
+            match_rule: AdapterMatchRule {
+                app_names: vec!["Google Chrome".to_string()],
+                ..Default::default()
+            },
+            context: AdapterContextPolicy {
+                prefer_ocr_over_ax: true,
+                ..Default::default()
+            },
+            voice: AdapterVoicePolicy::default(),
+            submit: AdapterSubmitPolicy::default(),
+            hud: AdapterHudPolicy::default(),
+            actions: Vec::new(),
+        })
+        .unwrap();
+
+        reg.register_builtin(AdapterManifest {
+            schema_version: 1,
+            id: "slack".to_string(),
+            name: "Slack".to_string(),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            category: AdapterCategory::Messaging,
+            capabilities: Vec::new(),
+            runtime: AdapterRuntime::Declarative,
+            match_rule: AdapterMatchRule {
+                bundle_ids: vec!["com.tinyspeck.slackmacgap".to_string()],
+                app_names: vec!["Slack".to_string()],
+                url_patterns: vec!["app.slack.com/*".to_string()],
+                ..Default::default()
+            },
+            context: AdapterContextPolicy {
+                title_regex: Some(
+                    r"^(?<channel>#[^\s|]+|[^|-]+?)\s*[-|]\s*(?<workspace>.+?)\s*[-|]\s*Slack$"
+                        .to_string(),
+                ),
+                context_key_template: Some("slack:{{workspace}}:{{channel}}".to_string()),
+                context_label_template: Some("{{channel}} · {{workspace}}".to_string()),
+                ..Default::default()
+            },
+            voice: AdapterVoicePolicy {
+                default_route: AdapterVoiceRoute::Type,
+                speech_mode: AdapterSpeechMode::NaturalLanguage,
+                always_on_eligible: true,
+                prompt_style: AdapterPromptStyle::CasualChat,
+            },
+            submit: AdapterSubmitPolicy {
+                auto_submit_allowed: false,
+                submit_mode: Some(AdapterSubmitMode::KeywordOnly),
+                submit_key: AdapterSubmitKey::Enter,
+                accelerate_on_switch: false,
+            },
+            hud: AdapterHudPolicy::default(),
+            actions: Vec::new(),
+        })
+        .unwrap();
+
+        // Chrome visiting app.slack.com matches Slack (URL score 85 > Chrome exact app score 70).
+        let web_slack = sample_win(
+            "Google Chrome",
+            Some("com.google.Chrome"),
+            "#eng-incidents - Acme - Slack",
+            Some("https://app.slack.com/client/T123/C456"),
+        );
+        let resolved = reg.resolve(&web_slack);
+        assert_eq!(resolved.adapter_id, "slack");
+        assert_eq!(resolved.category, AdapterCategory::Messaging);
+        assert!(!resolved.submit.auto_submit_allowed);
+        assert_eq!(
+            resolved.matched_context_key.as_deref(),
+            Some("slack:acme:#eng-incidents")
+        );
+        assert_eq!(
+            resolved.matched_context_label.as_deref(),
+            Some("#eng-incidents · Acme")
+        );
+
+        // Chrome visiting docs.rs falls back cleanly to browser.
+        let docs = sample_win(
+            "Google Chrome",
+            Some("com.google.Chrome"),
+            "tokio - Rust",
+            Some("https://docs.rs/tokio/latest/tokio/"),
+        );
+        let resolved_docs = reg.resolve(&docs);
+        assert_eq!(resolved_docs.adapter_id, "browser");
+        assert!(resolved_docs.context.prefer_ocr_over_ax);
+    }
+
+    #[test]
+    fn disk_reload_enforces_opt_in_for_process_adapters_and_allows_builtin_overrides() {
+        let dir = std::env::temp_dir().join(format!("hud-adapter-disk-{}", uuid::Uuid::new_v4()));
+        let linear_dir = dir.join("linear");
+        let proc_dir = dir.join("custom-term");
+        std::fs::create_dir_all(&linear_dir).unwrap();
+        std::fs::create_dir_all(&proc_dir).unwrap();
+
+        std::fs::write(linear_dir.join("adapter.json"), starter_custom_adapter_json()).unwrap();
+        std::fs::write(
+            proc_dir.join("adapter.json"),
+            r#"{
+              "schemaVersion": 1,
+              "id": "custom.wezterm",
+              "name": "WezTerm CLI",
+              "category": "terminal",
+              "capabilities": ["context_enrich", "input_submit"],
+              "runtime": { "type": "process", "command": "/bin/echo" },
+              "match": { "appNames": ["WezTerm"] }
+            }"#,
+        )
+        .unwrap();
+
+        let reg = AdapterRegistry::new(dir.clone());
+        let list = reg
+            .reload_from_disk(&HashSet::new(), &HashSet::new())
+            .unwrap();
+
+        // Declarative disk adapter auto-enables (zero code execution).
+        let linear = list.iter().find(|a| a.manifest.id == "starter.linear").unwrap();
+        assert!(linear.enabled);
+        assert_eq!(linear.source, AdapterSource::Disk);
+
+        // Process disk adapter stays disabled until explicitly opted in.
+        let wez = list.iter().find(|a| a.manifest.id == "custom.wezterm").unwrap();
+        assert!(!wez.enabled);
+
+        let linear_win = sample_win(
+            "Google Chrome",
+            Some("com.google.Chrome"),
+            "ENG-421 Fix dictation rollover",
+            Some("https://linear.app/acme/issue/ENG-421"),
+        );
+        let resolved = reg.resolve(&linear_win);
+        assert_eq!(resolved.adapter_id, "starter.linear");
+        assert_eq!(resolved.matched_context_key.as_deref(), Some("linear:eng-421"));
+
+        // Opt-in enables the process adapter.
+        let mut enabled = HashSet::new();
+        enabled.insert("custom.wezterm".to_string());
+        reg.reload_from_disk(&enabled, &HashSet::new()).unwrap();
+        assert!(reg.get("custom.wezterm").unwrap().enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

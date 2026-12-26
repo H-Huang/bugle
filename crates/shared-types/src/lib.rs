@@ -41,6 +41,49 @@ pub struct ActiveWindowInfo {
     pub focused_element_editable: Option<bool>,
 }
 
+/// Summary of a normal visible on-screen window across any display (used for multi-monitor
+/// computer-wide context awareness without capturing pixels or Accessibility trees).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VisibleWindowSummary {
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default)]
+    pub window_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// Non-self process currently holding an active OS audio input (mic) or output (speaker) stream.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveAudioApp {
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    pub pid: u32,
+    #[serde(default)]
+    pub is_running_input: bool,
+    #[serde(default)]
+    pub is_running_output: bool,
+}
+
+/// Lightweight, low-frequency (~1.5 s) computer-wide activity snapshot across all displays.
+/// Read in nanoseconds on the voice/dictation path so it adds 0 ms latency.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerActivitySnapshot {
+    #[serde(default)]
+    pub visible_windows: Vec<VisibleWindowSummary>,
+    #[serde(default)]
+    pub active_audio_apps: Vec<ActiveAudioApp>,
+    #[serde(default)]
+    pub external_mic_in_use: bool,
+    #[serde(default)]
+    pub camera_in_use: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TranscriptSpeaker {
@@ -264,7 +307,7 @@ fn default_final_pass_beam_size() -> u8 {
 }
 
 fn default_ask_send_keyword() -> String {
-    "submit, send it".to_string()
+    "submit, send, send it".to_string()
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -274,7 +317,7 @@ pub enum DictationAutoSubmitMode {
     #[default]
     Timed,
     /// Armed-on-switch only: never auto-submits on a passive timer; submits on context switch,
-    /// spoken keyword ("submit" / "send it"), or explicit Send Now shortcut.
+    /// spoken keyword ("submit" / "send" / "send it"), or explicit Send Now shortcut.
     SwitchOnly,
 }
 
@@ -309,6 +352,41 @@ pub struct VoiceDatasetStats {
     pub dataset_dir: String,
     pub learned_vocab_count: usize,
     pub correction_example_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerVoiceprintStatus {
+    pub enrolled: bool,
+    pub sample_count: u32,
+    pub backend_id: String,
+    pub active_backend_id: String,
+    pub needs_re_enroll: bool,
+    pub neural_ane_ready: bool,
+    pub threshold: f32,
+    pub enabled: bool,
+    pub strict_manual: bool,
+    pub enrollment_clips_saved: usize,
+    pub dataset_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerVoiceSampleResult {
+    pub status: OwnerVoiceprintStatus,
+    pub similarity_to_existing: Option<f32>,
+    pub duration_secs: f64,
+    pub clip_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerVoiceTestResult {
+    pub matched: bool,
+    pub similarity: f32,
+    pub threshold: f32,
+    pub duration_secs: f64,
+    pub backend_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +475,10 @@ fn default_always_on_idle_standby_secs() -> u64 {
     5
 }
 
+fn default_owner_voice_lock_threshold() -> f32 {
+    0.38
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SttConfig {
@@ -478,6 +560,17 @@ pub struct SttConfig {
     /// (freeing the Metal GPU for Anchor Pill and other local inference).
     #[serde(default = "default_always_on_idle_standby_secs")]
     pub always_on_idle_standby_secs: u64,
+    /// Only wake/dictate when incoming mic speech matches the enrolled device-owner voiceprint
+    /// (uses <2 ms Apple Neural Engine CAM++ speaker verification; zero Metal GPU impact).
+    #[serde(default)]
+    pub owner_voice_lock_enabled: bool,
+    /// When true, also enforce the enrolled owner voiceprint during manual `⌥Space` dictation.
+    /// Defaults to `false` so manual push-to-talk remains an instant escape hatch (e.g. hoarse voice).
+    #[serde(default)]
+    pub owner_voice_lock_strict_manual: bool,
+    /// Cosine-similarity threshold for owner voice verification (`0.25..=0.65`, default `0.38`).
+    #[serde(default = "default_owner_voice_lock_threshold")]
+    pub owner_voice_lock_threshold: f32,
     /// Local ML-ready voice dataset collection settings (defaults to Off).
     #[serde(default)]
     pub data_collection: VoiceDataCollectionConfig,
@@ -530,6 +623,9 @@ impl Default for SttConfig {
             always_on_voice_type: true,
             always_on_voice_scope: AlwaysOnVoiceScope::AllEditableInputs,
             always_on_idle_standby_secs: default_always_on_idle_standby_secs(),
+            owner_voice_lock_enabled: false,
+            owner_voice_lock_strict_manual: false,
+            owner_voice_lock_threshold: default_owner_voice_lock_threshold(),
             data_collection: VoiceDataCollectionConfig::default(),
         }
     }
@@ -653,7 +749,7 @@ fn default_cancel_auto_send_hotkey() -> String {
 }
 
 fn default_paste_screenshot_hotkey() -> String {
-    "Alt+S".to_string()
+    String::new()
 }
 
 fn default_mode_input_hotkey() -> String {
@@ -669,7 +765,7 @@ fn default_mode_call_hotkey() -> String {
 }
 
 fn default_toggle_shortcut_hints_hotkey() -> String {
-    "Alt+Slash".to_string()
+    "Alt+S".to_string()
 }
 
 fn default_flag_issue_hotkey() -> String {
@@ -1057,6 +1153,7 @@ pub enum HudEvent {
         card_id: Option<String>,
     },
     ToolsUpdated,
+    AdaptersUpdated,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1403,6 +1500,12 @@ pub struct AppSettings {
     /// User-approved IDs of installed disk tools (`<config>/computer-hud/tools/*`).
     #[serde(default)]
     pub enabled_tools: Vec<String>,
+    /// User-approved IDs of opt-in disk/external app adapters (`<config>/computer-hud/adapters/*`).
+    #[serde(default)]
+    pub enabled_adapters: Vec<String>,
+    /// IDs of built-in or declarative app adapters explicitly disabled by the user.
+    #[serde(default)]
+    pub disabled_adapters: Vec<String>,
     /// Whether the conversational first-run welcome flow has been completed or skipped.
     /// Defaults to `true` when deserializing existing settings files that predate this field,
     /// and `false` for brand-new installs (`AppSettings::default()`).
@@ -1429,7 +1532,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 4,
+            settings_version: 7,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),
@@ -1525,6 +1628,8 @@ impl Default for AppSettings {
             voice_app_routing: VoiceAppRoutingConfig::default(),
             anchor_pill: AnchorPillSettings::default(),
             enabled_tools: Vec::new(),
+            enabled_adapters: Vec::new(),
+            disabled_adapters: Vec::new(),
             onboarding_completed: false,
         }
     }
