@@ -184,6 +184,9 @@ function RichPre({ children, ...rest }: ComponentPropsWithoutRef<"pre">) {
 const MARKDOWN_COMPONENTS: Components = {
   a: SafeLink,
   pre: RichPre,
+  // Never emit <img> elements from LLM/tool markdown — prevents zero-click outbound network
+  // tracking pixels or prompt-injected data exfiltration via image URLs.
+  img: ({ alt }) => (alt ? <span>{alt}</span> : null),
 };
 
 /**

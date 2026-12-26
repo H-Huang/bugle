@@ -24,8 +24,11 @@ import {
   Send,
   ShieldAlert,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { HudCardItem } from "./cards/HudCardItem";
@@ -39,7 +42,11 @@ import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
 import { setAudioLevel } from "./lib/audioLevelStore";
 import { getContextPalette } from "./lib/contextColor";
 import { formatShortTime, useTransientFlag } from "./lib/hooks";
-import { computeCompactHudMetrics } from "./lib/hudSurface";
+import {
+  computeCompactHudMetrics,
+  isReadingAppName,
+  resolveDistinctSubContext,
+} from "./lib/hudSurface";
 import { api } from "./lib/ipc";
 import { getMcpAwarenessSuggestion } from "./lib/mcpDetection";
 import { useAmbientMorphingHud } from "./lib/useAmbientMorphingHud";
@@ -65,6 +72,7 @@ import type {
   FlaggedExcerpt,
   HudCard,
   HudCardAction,
+  HudWindowSizePreset,
   McpClientStatus,
   PermissionStatus,
   RecordAssistMode,
@@ -85,7 +93,13 @@ const LazyScreenPreviewPanel = lazy(
   () => import("./dashcam/ScreenPreviewPanel")
 );
 
+const PAGE_LOOKING_AT_PROMPT = "What am I looking at on this page?";
 const QUICK_PROMPTS = ["Explain screen", "Spot bugs", "Summarize"] as const;
+const READING_QUICK_PROMPTS = [
+  PAGE_LOOKING_AT_PROMPT,
+  "Summarize this page",
+  "Key takeaways",
+] as const;
 const COMMAND_DECK_VOICE_SCALES = [0.45, 0.9, 1.0, 0.7, 0.5] as const;
 const MAX_INSPECT_CARDS = 50;
 
@@ -172,6 +186,7 @@ export default function App() {
   const [compact, setCompact] = useState(false);
   const compactRef = useRef(false);
   compactRef.current = compact;
+  const markManualCompactOverrideRef = useRef<() => void>(() => {});
   const [autoFlagCardId, setAutoFlagCardId] = useState<string | null>(null);
   const [compactLiveText, setCompactLiveText] = useState("");
   const [compactDictationLinger, setCompactDictationLinger] = useState<
@@ -200,6 +215,7 @@ export default function App() {
   const [altHeld, setAltHeld] = useState(false);
   const [refreshingPreview, setRefreshingPreview] = useState(false);
   const [copiedAll, triggerCopiedAll] = useTransientFlag(1600);
+  const [ttsSpeakingCardId, setTtsSpeakingCardId] = useState<string | null>(null);
   const [compactFlagSaved, triggerCompactFlagSaved] = useTransientFlag(1600);
   const [toast, setToast] = useState<string | null>(null);
   const [devFlagCapture, setDevFlagCapture] =
@@ -214,6 +230,8 @@ export default function App() {
   const voiceStateRef = useRef<VoiceState>("idle");
   const voiceBusyRef = useRef(false);
   const callActiveRef = useRef(false);
+  const callToggleReqIdRef = useRef(0);
+  const callToggleInFlightRef = useRef(false);
   const lastVoiceListenEndRef = useRef<number>(0);
   const modeReqIdRef = useRef(0);
   const inspectReqIdRef = useRef(0);
@@ -226,8 +244,14 @@ export default function App() {
   const inspectCardOrderRef = useRef<string[]>([]);
   const inspectCacheRef = useRef<Record<string, string>>({});
   const showShortcutHintsRef = useRef(false);
+  showShortcutHintsRef.current = showShortcutHints;
   const showSettingsRef = useRef(false);
+  showSettingsRef.current = showSettings;
+  const prevShowSettingsRef = useRef(false);
   const showPreviewRef = useRef(false);
+  showPreviewRef.current = showPreview;
+  const shortcutsExpandedFromCompactRef = useRef(false);
+  const toggleShortcutHintsRef = useRef<() => void>(() => {});
   const hudLocalShortcutsRef = useRef<{
     isStreaming: boolean;
     hasVisibleCards: boolean;
@@ -280,10 +304,8 @@ export default function App() {
   }, [inspectCache]);
 
   useEffect(() => {
-    const wasOpen = showSettingsRef.current;
-    showShortcutHintsRef.current = showShortcutHints;
-    showSettingsRef.current = showSettings;
-    showPreviewRef.current = showPreview;
+    const wasOpen = prevShowSettingsRef.current;
+    prevShowSettingsRef.current = showSettings;
     if (wasOpen && !showSettings) {
       setSettingsInitialTab("dashcam");
       void api
@@ -295,7 +317,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [showShortcutHints, showSettings, showPreview]);
+  }, [showSettings]);
 
   useEffect(() => {
     if (voiceState === "listening" || voiceStateRef.current === "listening") {
@@ -442,13 +464,32 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === ",") {
         e.preventDefault();
-        setShowSettings((prev) => !prev);
+        const nextOpen = !showSettingsRef.current;
+        if (nextOpen) {
+          shortcutsExpandedFromCompactRef.current = false;
+          showShortcutHintsRef.current = false;
+          setShowShortcutHints(false);
+          if (compactRef.current) {
+            markManualCompactOverrideRef.current();
+            compactRef.current = false;
+            setCompact(false);
+            void api.setCompactMode(false).catch(() => {});
+          }
+        }
+        showSettingsRef.current = nextOpen;
+        setShowSettings(nextOpen);
         return;
       }
       if (e.key === "Escape" && !e.defaultPrevented) {
         if (showShortcutHintsRef.current) {
           e.preventDefault();
+          showShortcutHintsRef.current = false;
           setShowShortcutHints(false);
+          if (shortcutsExpandedFromCompactRef.current) {
+            shortcutsExpandedFromCompactRef.current = false;
+            compactRef.current = true;
+            setCompact(true);
+          }
         } else if (showSettingsRef.current) {
           e.preventDefault();
           setShowSettings(false);
@@ -1065,6 +1106,7 @@ export default function App() {
                 ) {
                   return prev;
                 }
+                saveSettingsSeqRef.current += 1;
                 return {
                   ...prev,
                   watchingEnabled: evt.data.watching,
@@ -1073,6 +1115,7 @@ export default function App() {
               });
               break;
             case "settingsUpdated":
+              saveSettingsSeqRef.current += 1;
               setSettings(evt.data);
               void refreshToolRoute();
               break;
@@ -1123,6 +1166,7 @@ export default function App() {
               );
               break;
             case "modeSwitched": {
+              saveSettingsSeqRef.current += 1;
               setSettings(evt.data.settings);
               const nextCall = evt.data.mode === "call";
               callActiveRef.current = nextCall;
@@ -1157,10 +1201,15 @@ export default function App() {
               break;
             }
             case "shortcutHintsToggled":
-              setShowShortcutHints((v) => !v);
+              toggleShortcutHintsRef.current();
               break;
             case "alwaysOnVoiceStatusChanged":
               setAlwaysOnVoice(evt.data);
+              break;
+            case "ttsSpeakingChanged":
+              setTtsSpeakingCardId(
+                evt.data.speaking ? (evt.data.cardId ?? "__tts__") : null
+              );
               break;
             default:
               break;
@@ -1428,14 +1477,18 @@ export default function App() {
     };
   }, [settings?.hotkeys, isMacPlatform]);
 
+  const saveSettingsSeqRef = useRef(0);
   const handleSaveSettings = useCallback(
     async (
       next: AppSettings,
       opts?: { close?: boolean; silent?: boolean }
     ) => {
+      const seq = ++saveSettingsSeqRef.current;
       try {
         const saved = await api.updateSettings(next);
-        setSettings(saved);
+        if (seq === saveSettingsSeqRef.current) {
+          setSettings(saved);
+        }
         if (opts?.close !== false) {
           setShowSettings(false);
         }
@@ -1477,6 +1530,7 @@ export default function App() {
   const handleToggleStealth = useCallback(async () => {
     try {
       const enabled = await api.toggleStealth();
+      saveSettingsSeqRef.current += 1;
       setSettings((prev) =>
         prev ? { ...prev, excludeFromCapture: enabled } : prev
       );
@@ -1928,12 +1982,15 @@ export default function App() {
     async (presetId: string) => {
       const current = settingsRef.current;
       if (!current) return;
+      const seq = ++saveSettingsSeqRef.current;
       try {
         const saved = await api.updateSettings({
           ...current,
           activePresetId: presetId,
         });
-        setSettings(saved);
+        if (seq === saveSettingsSeqRef.current) {
+          setSettings(saved);
+        }
       } catch (err) {
         notify(`Failed to update style: ${String(err)}`);
       }
@@ -2198,6 +2255,7 @@ export default function App() {
     async (kind: AgentTargetKind, session?: DiscoveredSession) => {
       if (!settings) return;
       const reqId = ++modeReqIdRef.current;
+      const seq = ++saveSettingsSeqRef.current;
       const prevSettings = settings;
       const nextTarget = {
         ...settings.activeTarget,
@@ -2236,17 +2294,17 @@ export default function App() {
               : kind);
       try {
         const saved = await api.updateSettings(nextSettings);
-        if (reqId !== modeReqIdRef.current) return;
+        if (reqId !== modeReqIdRef.current || seq !== saveSettingsSeqRef.current) return;
         setSettings(saved);
         notify(`Mode: ${targetLabel}`);
       } catch (err) {
-        if (reqId !== modeReqIdRef.current) return;
+        if (reqId !== modeReqIdRef.current || seq !== saveSettingsSeqRef.current) return;
         console.error("[handleSelectTarget] updateSettings failed:", err);
         setSettings(prevSettings);
         api
           .getBootstrapState()
           .then((boot) => {
-            if (reqId !== modeReqIdRef.current) return;
+            if (reqId !== modeReqIdRef.current || seq !== saveSettingsSeqRef.current) return;
             setSettings(boot.settings);
             callActiveRef.current = Boolean(boot.callActive);
             setCallActive(Boolean(boot.callActive));
@@ -2281,6 +2339,42 @@ export default function App() {
     },
     [handleToggleVoice, notify]
   );
+
+  const handleSpeakCard = useCallback(
+    async (cardId: string, text: string) => {
+      try {
+        await api.speakCardReply(cardId, text);
+      } catch (err) {
+        notify(`Speech playback failed: ${String(err)}`);
+      }
+    },
+    [notify]
+  );
+
+  const handleStopSpeaking = useCallback(() => {
+    setTtsSpeakingCardId(null);
+    void api.stopTtsSpeech().catch(() => {});
+  }, []);
+
+  const handleToggleSpeakAgentReplies = useCallback(async () => {
+    if (!settings) return;
+    const next = !(settings.speakAgentReplies ?? false);
+    const updated: AppSettings = { ...settings, speakAgentReplies: next };
+    setSettings(updated);
+    if (!next) {
+      setTtsSpeakingCardId(null);
+    }
+    try {
+      await api.updateSettings(updated);
+      notify(
+        next
+          ? "Voice replies ON — Ask HUD answers will be spoken aloud"
+          : "Voice replies muted"
+      );
+    } catch (err) {
+      notify(`Failed to update voice reply setting: ${String(err)}`);
+    }
+  }, [settings, notify]);
 
   const handleCopyAllLogs = async () => {
     if (visibleCards.length === 0) return;
@@ -2377,6 +2471,7 @@ export default function App() {
       if (nextStatus) {
         setDashcamStatus(nextStatus);
       }
+      saveSettingsSeqRef.current += 1;
       setSettings((prev) =>
         prev
           ? {
@@ -2488,18 +2583,28 @@ export default function App() {
           ? "directVlm"
           : current.activeTarget.kind;
       if (desiredTarget !== current.activeTarget.kind) {
+        modeReqIdRef.current += 1;
+        const seq = ++saveSettingsSeqRef.current;
         const updated: AppSettings = {
           ...current,
           activeTarget: { ...current.activeTarget, kind: desiredTarget },
         };
         setSettings(updated);
-        void api.updateSettings(updated).catch(() => {});
+        void api
+          .updateSettings(updated)
+          .then((saved) => {
+            if (seq === saveSettingsSeqRef.current) {
+              setSettings(saved);
+            }
+          })
+          .catch(() => {});
       }
     }
   }, [dictateArmed]);
 
   const handleToggleTranscriptTool = useCallback(() => {
     const next = !transcriptOpen;
+    const reqId = ++callToggleReqIdRef.current;
     setShowSettings(false);
     const nextOverrides: ToolOverrides = {
       ...toolOverridesRef.current,
@@ -2509,33 +2614,63 @@ export default function App() {
     void api
       .setToolOverrides(nextOverrides)
       .then((route) => {
-        if (route) setToolRoute(route);
+        if (reqId === callToggleReqIdRef.current && route) setToolRoute(route);
       })
       .catch(() => {});
     if (next) {
       setShowPreview(false);
-      if (!callActiveRef.current) {
+      if (!callActiveRef.current || callToggleInFlightRef.current) {
+        callToggleInFlightRef.current = true;
         void api
           .setCallMode(true)
           .then((active) => {
+            if (reqId !== callToggleReqIdRef.current) return;
+            callToggleInFlightRef.current = false;
             callActiveRef.current = Boolean(active);
             setCallActive(Boolean(active));
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (reqId !== callToggleReqIdRef.current) return;
+            callToggleInFlightRef.current = false;
+            const reverted: ToolOverrides = {
+              ...toolOverridesRef.current,
+              transcriptDrawer: false,
+            };
+            setToolOverrides(reverted);
+            void api.setToolOverrides(reverted).catch(() => {});
+            notify(
+              `Record Mode failed to start: ${err instanceof Error ? err.message : String(err)}`
+            );
+          });
       }
     } else {
       handleCloseInspect();
-      if (callActiveRef.current) {
+      if (callActiveRef.current || callToggleInFlightRef.current) {
+        callToggleInFlightRef.current = true;
         void api
           .setCallMode(false)
           .then((active) => {
+            if (reqId !== callToggleReqIdRef.current) return;
+            callToggleInFlightRef.current = false;
             callActiveRef.current = Boolean(active);
             setCallActive(Boolean(active));
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (reqId !== callToggleReqIdRef.current) return;
+            callToggleInFlightRef.current = false;
+            const reverted: ToolOverrides = {
+              ...toolOverridesRef.current,
+              transcriptDrawer: true,
+            };
+            setToolOverrides(reverted);
+            void api.setToolOverrides(reverted).catch(() => {});
+            notify(
+              `Record Mode failed to stop: ${err instanceof Error ? err.message : String(err)}`
+            );
+          });
       }
     }
-  }, [handleCloseInspect, transcriptOpen]);
+  }, [handleCloseInspect, notify, transcriptOpen]);
 
   const handleSaveRetroactiveClip = useCallback(
     async (lastMinutes: number) => {
@@ -2611,12 +2746,13 @@ export default function App() {
   const focusedContextPalette = getContextPalette(
     focusedContextKey || focusedContextLabel || focusedAppName
   );
-  const focusedSubContext =
-    focusedContextLabel && focusedContextLabel !== focusedAppName
-      ? focusedContextLabel
-      : focusedWindowTitle && focusedWindowTitle !== focusedAppName
-        ? focusedWindowTitle
-        : "";
+  const focusedSubContextInfo = resolveDistinctSubContext(
+    focusedAppName,
+    focusedContextLabel,
+    focusedWindowTitle
+  );
+  const focusedSubContext = focusedSubContextInfo.label;
+  const focusedSubContextIsStructured = focusedSubContextInfo.isStructured;
   const showContextSwitchesInActivityLog = Boolean(
     settings?.showContextSwitchesInActivityLog
   );
@@ -2718,16 +2854,63 @@ export default function App() {
     void handleToggleAlwaysOnMute();
   }, [handleToggleAlwaysOnMute]);
 
-  const handleCompactPrimaryAction = useCallback(() => {
-    void handleQuickPrompt();
+  const isReadingAppFocused = useMemo(
+    () => isReadingAppName(focusedAppName),
+    [focusedAppName]
+  );
+
+  const handleAskAboutPage = useCallback(() => {
+    handleQuickPrompt(PAGE_LOOKING_AT_PROMPT);
   }, [handleQuickPrompt]);
 
+  const handleCompactPrimaryAction = useCallback(() => {
+    if (isReadingAppName(focusedWindow?.appName)) {
+      handleQuickPrompt(PAGE_LOOKING_AT_PROMPT);
+      return;
+    }
+    void handleQuickPrompt();
+  }, [focusedWindow?.appName, handleQuickPrompt]);
+
   const handleToggleShortcutHints = useCallback(() => {
-    setShowShortcutHints((v) => !v);
+    const currentlyVisible =
+      showShortcutHintsRef.current &&
+      !compactRef.current &&
+      !showSettingsRef.current;
+    if (currentlyVisible) {
+      showShortcutHintsRef.current = false;
+      setShowShortcutHints(false);
+      if (shortcutsExpandedFromCompactRef.current) {
+        shortcutsExpandedFromCompactRef.current = false;
+        compactRef.current = true;
+        setCompact(true);
+      }
+      return;
+    }
+    if (compactRef.current) {
+      shortcutsExpandedFromCompactRef.current = true;
+      markManualCompactOverrideRef.current();
+      compactRef.current = false;
+      setCompact(false);
+      void api.setCompactMode(false).catch(() => {});
+    }
+    if (showSettingsRef.current) {
+      showSettingsRef.current = false;
+      setShowSettings(false);
+    }
+    showShortcutHintsRef.current = true;
+    setShowShortcutHints(true);
   }, []);
+  toggleShortcutHintsRef.current = handleToggleShortcutHints;
 
   const handleToggleSettings = useCallback(() => {
-    setShowSettings((v) => !v);
+    const next = !showSettingsRef.current;
+    if (next) {
+      shortcutsExpandedFromCompactRef.current = false;
+      showShortcutHintsRef.current = false;
+      setShowShortcutHints(false);
+    }
+    showSettingsRef.current = next;
+    setShowSettings(next);
   }, []);
 
   const handleAskDraft = useCallback(
@@ -2735,6 +2918,17 @@ export default function App() {
       void handleSubmitPrompt(draft);
     },
     [handleSubmitPrompt]
+  );
+
+  const handleRunFastAction = useCallback(
+    async (input: string, dryRun: boolean) => {
+      try {
+        await api.runFastAction(input, dryRun);
+      } catch (err) {
+        notify(`Action failed: ${String(err)}`);
+      }
+    },
+    [notify]
   );
 
   const handleClearAutoFlag = useCallback(() => {
@@ -2812,13 +3006,19 @@ export default function App() {
     showCompactDictationStrip,
     notify,
   });
+  markManualCompactOverrideRef.current = markManualCompactOverride;
 
   const handleToggleCompact = useCallback(async () => {
     const next = !compactRef.current;
+    shortcutsExpandedFromCompactRef.current = false;
     markManualCompactOverride();
+    compactRef.current = next;
     setCompact(next);
     if (next) {
+      showSettingsRef.current = false;
       setShowSettings(false);
+      showShortcutHintsRef.current = false;
+      setShowShortcutHints(false);
       return;
     }
     await api.setCompactMode(false);
@@ -2883,6 +3083,22 @@ export default function App() {
     if (!compact) return;
     void api.setCompactMode(true, compactMetrics.height, compactMetrics.width);
   }, [compact, compactMetrics.height, compactMetrics.width]);
+
+  const lastHudWindowSizeRef = useRef<HudWindowSizePreset | null>(null);
+  useEffect(() => {
+    if (!settings) return;
+    const preset: HudWindowSizePreset = settings.hudWindowSize ?? "standard";
+    const prev = lastHudWindowSizeRef.current;
+    if (prev === preset) return;
+    lastHudWindowSizeRef.current = preset;
+    // `tauri.conf.json` already launches at `"standard"` (560x720), so only
+    // resize on first hydration when a non-standard preset is saved; always
+    // resize immediately whenever the user switches presets during the session.
+    const shouldResizeNow = !compact && (prev !== null || preset !== "standard");
+    void api.applyHudWindowSizePreset?.(preset, {
+      applyImmediately: shouldResizeNow,
+    });
+  }, [settings, settings?.hudWindowSize, compact]);
 
   useEffect(() => {
     if (!showCompactDictationStrip) return;
@@ -2985,7 +3201,7 @@ export default function App() {
         {/* Focused App Band — shown when expanded; collapsed HUD merges app indicator into the single mini bar */}
         {!compact && (
           <div
-            className={`flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] transition-colors ${
+            className={`flex min-w-0 shrink-0 items-center justify-between gap-2 border-b px-2.5 py-1.5 text-[11px] transition-colors ${
             focusedWindowRedacted
               ? "border-amber-400/25 bg-amber-950/35 text-amber-100"
               : dictateArmed
@@ -3002,48 +3218,79 @@ export default function App() {
               : "Detecting focused app..."
           }
         >
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            {focusedWindowRedacted ? (
-              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-            ) : focusedSubContext ? (
-              <span
-                className={`h-2 w-2 shrink-0 rounded-full ${focusedContextPalette.dot}`}
-              />
-            ) : (
-              <AppWindow
-                className={`h-3.5 w-3.5 shrink-0 ${
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            {!focusedWindowRedacted &&
+            focusedAppName &&
+            !isBackgroundTerminalTarget ? (
+              <button
+                type="button"
+                data-testid="voice-app-action-toggle"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleToggleFocusedAppVoiceAction()}
+                title={
                   dictateArmed
-                    ? "text-amber-300"
-                    : transcriptOpen
-                      ? "text-emerald-300"
-                      : "text-sky-300"
+                    ? `Voice types into ${focusedAppName}. Click or press ${hotkeyLabels.toggleVoiceAction} to switch ${focusedAppName} to Ask HUD (with live page context).`
+                    : `Voice asks HUD about ${focusedAppName} using live page context. Click or press ${hotkeyLabels.toggleVoiceAction} to switch ${focusedAppName} to Type.`
+                }
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-[1px] text-[10px] font-semibold tracking-tight transition ${
+                  dictateArmed
+                    ? "border-amber-400/35 bg-amber-500/15 text-amber-100 hover:border-amber-400/55 hover:bg-amber-500/25"
+                    : "border-sky-400/35 bg-sky-500/15 text-sky-100 hover:border-sky-400/55 hover:bg-sky-500/25"
                 }`}
-              />
+              >
+                <span>{dictateArmed ? "⌨ Typing into" : "✦ Ask about"}</span>
+                {shortcutBadgesVisible && (
+                  <Keycap
+                    label={hotkeyLabels.toggleVoiceAction}
+                    size="xs"
+                    tone={dictateArmed ? "amber" : "sky"}
+                  />
+                )}
+              </button>
+            ) : (
+              <>
+                {focusedWindowRedacted ? (
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                ) : (
+                  <AppWindow
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      dictateArmed
+                        ? "text-amber-300"
+                        : transcriptOpen
+                          ? "text-emerald-300"
+                          : "text-sky-300"
+                    }`}
+                  />
+                )}
+                <span
+                  className={`shrink-0 whitespace-nowrap text-[10px] font-medium uppercase tracking-wide ${
+                    focusedWindowRedacted
+                      ? "text-amber-300"
+                      : dictateArmed
+                        ? "text-amber-200/90"
+                        : transcriptOpen
+                          ? "text-emerald-200/85"
+                          : "text-slate-400"
+                  }`}
+                >
+                  {focusedWindowRedacted
+                    ? "Private"
+                    : dictateArmed
+                      ? "Typing into"
+                      : settings?.activeTarget.kind === "focusedAppAiDraft"
+                        ? "Drafting to"
+                        : !transcriptOpen && focusedAppName
+                          ? "Ask about"
+                          : "Focused"}
+                </span>
+              </>
             )}
 
             <span
-              className={`shrink-0 text-[10px] font-medium uppercase tracking-wide ${
-                focusedWindowRedacted
-                  ? "text-amber-300"
-                  : dictateArmed
-                    ? "text-amber-200/90"
-                    : transcriptOpen
-                      ? "text-emerald-200/85"
-                      : "text-slate-400"
+              className={`truncate font-semibold text-white ${
+                focusedSubContext ? "max-w-[45%] shrink-0" : "min-w-0"
               }`}
             >
-              {focusedWindowRedacted
-                ? "Private"
-                : dictateArmed
-                  ? "Typing into"
-                  : settings?.activeTarget.kind === "focusedAppAiDraft"
-                    ? "Drafting to"
-                    : !transcriptOpen && focusedAppName
-                      ? "Ask about"
-                      : "Focused"}
-            </span>
-
-            <span className="shrink-0 font-semibold text-white">
               {focusedAppName || "No app detected"}
             </span>
 
@@ -3051,49 +3298,25 @@ export default function App() {
               <>
                 <span className="shrink-0 text-slate-600">·</span>
                 <span
-                  className={`min-w-0 truncate rounded px-1.5 py-[1px] text-[10.5px] font-medium ${
-                    focusedContextLabel
+                  className={`inline-flex min-w-0 flex-1 items-center gap-1 truncate rounded px-1.5 py-[1px] text-[10.5px] font-medium ${
+                    focusedSubContextIsStructured
                       ? `border ${focusedContextPalette.pill}`
                       : "text-slate-300"
                   }`}
                 >
-                  {focusedSubContext}
+                  {focusedSubContextIsStructured && (
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${focusedContextPalette.dot}`}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="truncate">{focusedSubContext}</span>
                 </span>
               </>
             )}
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {!focusedWindowRedacted &&
-              focusedAppName &&
-              !isBackgroundTerminalTarget && (
-                <button
-                  type="button"
-                  data-testid="voice-app-action-toggle"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void handleToggleFocusedAppVoiceAction()}
-                  title={
-                    dictateArmed
-                      ? `Voice types into ${focusedAppName}. Click or press ${hotkeyLabels.toggleVoiceAction} to switch ${focusedAppName} to Ask HUD (with live page context).`
-                      : `Voice asks HUD about ${focusedAppName} using live page context. Click or press ${hotkeyLabels.toggleVoiceAction} to switch ${focusedAppName} to Type.`
-                  }
-                  className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium transition ${
-                    dictateArmed
-                      ? "border-amber-400/40 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
-                      : "border-sky-400/40 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25"
-                  }`}
-                >
-                  <span>{dictateArmed ? "⌨ Type" : "✦ Ask HUD"}</span>
-                  {shortcutBadgesVisible && (
-                    <Keycap
-                      label={hotkeyLabels.toggleVoiceAction}
-                      size="xs"
-                      tone={dictateArmed ? "amber" : "sky"}
-                    />
-                  )}
-                </button>
-              )}
-
             {toolRoute &&
               toolRoute.scenario !== "general" &&
               !focusedWindowRedacted && (
@@ -3144,6 +3367,48 @@ export default function App() {
           </div>
         </div>
         )}
+
+        {/* 1-Click Browser Page Shortcut Bar — always reachable on Chrome / browsers */}
+        {!compact &&
+          !showSettings &&
+          !focusedWindowRedacted &&
+          isReadingAppFocused && (
+            <div
+              data-testid="browser-page-shortcut-bar"
+              className="flex shrink-0 items-center gap-1.5 border-b border-white/8 bg-sky-500/[0.06] px-2.5 py-1"
+            >
+              <button
+                type="button"
+                data-testid="ask-page-shortcut-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleAskAboutPage}
+                disabled={isStreaming}
+                title={`Ask what you're looking at on this page (${hotkeyLabels.captureAsk})`}
+                className="inline-flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg border border-sky-400/30 bg-sky-500/15 px-2 py-1 text-left text-[11px] font-medium text-sky-100 transition hover:border-sky-400/50 hover:bg-sky-500/25 hover:text-white disabled:opacity-50"
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <Sparkles className="h-3 w-3 shrink-0 text-sky-300" />
+                  <span className="truncate">{PAGE_LOOKING_AT_PROMPT}</span>
+                </span>
+                <Keycap
+                  label={hotkeyLabels.captureAsk}
+                  size="xs"
+                  tone="sky"
+                  className="shrink-0"
+                />
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleQuickPrompt("Summarize this page")}
+                disabled={isStreaming}
+                title="Summarize this page"
+                className="inline-flex shrink-0 items-center rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[10.5px] font-medium text-slate-300 transition hover:border-sky-400/35 hover:bg-sky-500/15 hover:text-sky-100 disabled:opacity-50"
+              >
+                Summarize
+              </button>
+            </div>
+          )}
 
         {/* Compact Live Dictation / Ask HUD Strip — shows live speech when HUD is collapsed */}
         {showCompactDictationStrip && (
@@ -3333,29 +3598,33 @@ export default function App() {
             <div className="grid grid-cols-2 gap-2">
               {(
                 [
-                  alwaysOnVoice?.enabled
-                    ? {
-                        label: alwaysOnVoice.muted
-                          ? "Unmute Always-On"
-                          : "Mute Always-On",
-                        hotkey: hotkeyLabels.toggleVoiceMute,
-                        tone: alwaysOnVoice.muted
-                          ? ("emerald" as const)
-                          : ("rose" as const),
-                        onClick: () => void handleToggleAlwaysOnMute(),
-                      }
-                    : {
-                        label: "Voice Type",
-                        hotkey: hotkeyLabels.modeInput,
-                        tone: "amber" as const,
-                        onClick: handleToggleDictateTool,
-                      },
-                  {
-                    label: "Push-to-Talk",
-                    hotkey: hotkeyLabels.ptt,
-                    tone: "rose" as const,
-                    onClick: () => void handleToggleVoice(),
-                  },
+                  ...(alwaysOnVoice?.enabled
+                    ? [
+                        {
+                          label: alwaysOnVoice.muted
+                            ? "Unmute Always-On"
+                            : "Mute Always-On",
+                          hotkey: hotkeyLabels.ptt,
+                          tone: alwaysOnVoice.muted
+                            ? ("emerald" as const)
+                            : ("rose" as const),
+                          onClick: () => void handleToggleAlwaysOnMute(),
+                        },
+                      ]
+                    : [
+                        {
+                          label: "Voice Type",
+                          hotkey: hotkeyLabels.modeInput,
+                          tone: "amber" as const,
+                          onClick: handleToggleDictateTool,
+                        },
+                        {
+                          label: "Push-to-Talk",
+                          hotkey: hotkeyLabels.ptt,
+                          tone: "rose" as const,
+                          onClick: () => void handleToggleVoice(),
+                        },
+                      ]),
                   {
                     label: "Transcript",
                     hotkey: hotkeyLabels.modeCall,
@@ -3396,7 +3665,7 @@ export default function App() {
                     label: "Settings",
                     hotkey: hotkeyLabels.toggleSettings,
                     tone: "neutral" as const,
-                    onClick: () => setShowSettings((v) => !v),
+                    onClick: handleToggleSettings,
                   },
                   {
                     label: "Collapse HUD",
@@ -3405,10 +3674,15 @@ export default function App() {
                     onClick: () => void handleToggleCompact(),
                   },
                   {
-                    label: "Ask Screen",
+                    label: isReadingAppFocused
+                      ? "What am I looking at?"
+                      : "Ask Screen",
                     hotkey: hotkeyLabels.captureAsk,
                     tone: "sky" as const,
-                    onClick: () => void handleQuickPrompt(),
+                    onClick: () =>
+                      isReadingAppFocused
+                        ? handleAskAboutPage()
+                        : void handleQuickPrompt(),
                   },
                   {
                     label: "Show / Hide HUD",
@@ -3905,7 +4179,7 @@ export default function App() {
                   !primaryNeedsApiKey &&
                   !showExpandedAmbientInsight
                 ) && (
-                  <div className="hud-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 py-3 select-text">
+                  <div className="hud-scroll min-h-0 min-w-0 flex-1 space-y-2.5 overflow-x-hidden overflow-y-auto px-3 py-3 select-text">
                   {onboardingActive ? (
                     <WelcomeFlow
                       ref={welcomeFlowRef}
@@ -4013,7 +4287,7 @@ export default function App() {
                           </p>
                           <p className="text-[12px] leading-relaxed text-slate-400">
                             {alwaysOnVoice?.enabled && alwaysOnVoice.muted
-                              ? `Microphone is closed. Unmute (${hotkeyLabels.toggleVoiceMute}) for hands-free dictation, or press ${hotkeyLabels.ptt} for one-off voice typing.`
+                              ? `Microphone is closed. Press ${hotkeyLabels.ptt} to unmute Always-On dictation.`
                               : "Everything you say types straight into your focused app, while Dashcam remembers your screen & audio for queries below."}
                           </p>
                         </div>
@@ -4036,7 +4310,10 @@ export default function App() {
                             </p>
                           </div>
                           <div className="flex flex-wrap justify-center gap-1.5">
-                            {QUICK_PROMPTS.map((q) => (
+                            {(isReadingAppFocused
+                              ? READING_QUICK_PROMPTS
+                              : QUICK_PROMPTS
+                            ).map((q) => (
                               <button
                                 type="button"
                                 key={q}
@@ -4052,27 +4329,32 @@ export default function App() {
                     </div>
                   ) : (
                     <>
-                      <div className="flex items-center justify-between px-0.5">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">
+                      <div
+                        data-testid="activity-log-toolbar"
+                        className={`flex min-w-0 items-center justify-between gap-2 px-0.5 ${
+                          shortcutBadgesVisible ? "flex-wrap gap-y-1" : ""
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="shrink-0 whitespace-nowrap text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">
                             {transcriptOpen
                               ? "Conversation"
                               : dictateArmed
                                 ? "Activity Log"
                                 : "Feed"}
                           </span>
-                          <span className="rounded-full bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                          <span className="shrink-0 rounded-full bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] leading-none text-slate-300">
                             {!transcriptOpen && feedContextFilter === "current"
                               ? `${visibleCards.length}/${modeCards.length}`
                               : modeCards.length}
                           </span>
                           {!transcriptOpen && focusedAppName && !focusedWindowRedacted && (
-                            <div className="inline-flex items-center rounded-md border border-white/10 bg-white/[0.03] p-0.5 text-[9.5px]">
+                            <div className="inline-flex shrink-0 items-center rounded-md border border-white/10 bg-white/[0.03] p-0.5 text-[10px]">
                               <button
                                 type="button"
                                 onMouseDown={(e) => e.preventDefault()}
                                 onClick={() => setFeedContextFilter("all")}
-                                className={`rounded px-1.5 py-0.5 font-medium transition ${
+                                className={`whitespace-nowrap rounded px-1.5 py-0.5 font-medium leading-none transition ${
                                   feedContextFilter === "all"
                                     ? "bg-white/12 text-white"
                                     : "text-slate-400 hover:text-slate-200"
@@ -4089,38 +4371,86 @@ export default function App() {
                                     ? `${focusedAppName} · ${focusedSubContext}`
                                     : focusedAppName
                                 }`}
-                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition ${
+                                className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 font-medium leading-none transition ${
                                   feedContextFilter === "current"
                                     ? "bg-white/12 text-white"
                                     : "text-slate-400 hover:text-slate-200"
                                 }`}
                               >
                                 <span
-                                  className={`h-1.5 w-1.5 rounded-full ${focusedContextPalette.dot}`}
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${focusedContextPalette.dot}`}
                                 />
-                                <span>This context</span>
+                                <span>Current</span>
                               </button>
                             </div>
                           )}
                         </div>
-                        <div className="flex items-center gap-1">
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          {ttsSpeakingCardId ? (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={handleStopSpeaking}
+                              aria-label="Stop spoken reply"
+                              title="Stop spoken reply"
+                              className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-400/40 bg-emerald-500/20 px-1.5 text-[10px] font-medium text-emerald-100 transition hover:bg-emerald-500/35"
+                            >
+                              <Volume2 className="h-3 w-3 shrink-0 animate-pulse text-emerald-300" />
+                              <span>Stop</span>
+                              <Square className="h-2 w-2 shrink-0 fill-current" />
+                            </button>
+                          ) : !transcriptOpen ? (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => void handleToggleSpeakAgentReplies()}
+                              aria-label={
+                                (settings?.speakAgentReplies ?? false)
+                                  ? "Mute spoken Ask replies"
+                                  : "Enable spoken Ask replies"
+                              }
+                              title={
+                                (settings?.speakAgentReplies ?? false)
+                                  ? "Voice replies ON — Ask HUD answers speak aloud automatically (muted in meetings). Click to mute."
+                                  : "Voice replies OFF — click to automatically hear Ask HUD answers spoken aloud."
+                              }
+                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition ${
+                                (settings?.speakAgentReplies ?? false)
+                                  ? "bg-sky-500/15 text-sky-300 hover:bg-sky-500/25 hover:text-sky-100"
+                                  : "text-slate-500 hover:bg-white/8 hover:text-slate-200"
+                              }`}
+                            >
+                              {(settings?.speakAgentReplies ?? false) ? (
+                                <Volume2 className="h-3.5 w-3.5" />
+                              ) : (
+                                <VolumeX className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          ) : null}
                           <button
                             type="button"
                             onClick={handleCopyAllLogs}
                             aria-label="Copy all log entries"
-                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-slate-400 transition hover:bg-white/8 hover:text-slate-100"
+                            className={`inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-md text-[10px] transition ${
+                              copiedAll || shortcutBadgesVisible
+                                ? "px-1.5"
+                                : "w-6"
+                            } ${
+                              copiedAll
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "text-slate-400 hover:bg-white/8 hover:text-slate-100"
+                            }`}
                             title={`Copy entire log to clipboard (${hotkeyLabels.copyLogs})`}
                           >
                             {copiedAll ? (
                               <>
-                                <Check className="h-3 w-3 text-emerald-400" />
-                                <span className="text-emerald-300">Copied</span>
+                                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                <span className="whitespace-nowrap font-medium">
+                                  Copied
+                                </span>
                               </>
                             ) : (
-                              <>
-                                <Copy className="h-3 w-3" />
-                                <span>Copy all</span>
-                              </>
+                              <Copy className="h-3.5 w-3.5 shrink-0" />
                             )}
                             {shortcutBadgesVisible && (
                               <Keycap label={hotkeyLabels.copyLogs} size="xs" />
@@ -4131,10 +4461,11 @@ export default function App() {
                             onClick={handleClearCards}
                             aria-label="Clear log"
                             title={`Clear log (${hotkeyLabels.clearLogs})`}
-                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-slate-500 transition hover:bg-white/8 hover:text-slate-200"
+                            className={`inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-md text-[10px] text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-200 ${
+                              shortcutBadgesVisible ? "px-1.5" : "w-6"
+                            }`}
                           >
-                            <Trash2 className="h-3 w-3" />
-                            <span>Clear</span>
+                            <Trash2 className="h-3.5 w-3.5 shrink-0" />
                             {shortcutBadgesVisible && (
                               <Keycap label={hotkeyLabels.clearLogs} size="xs" />
                             )}
@@ -4204,6 +4535,9 @@ export default function App() {
                               onSendAskVoice={handleSendActiveAskVoice}
                               onCancelAutoSend={handleCancelActiveAutoSend}
                               onAskDraft={handleAskDraft}
+                              isSpeaking={ttsSpeakingCardId === card.id}
+                              onSpeak={handleSpeakCard}
+                              onStopSpeaking={handleStopSpeaking}
                               autoFlag={autoFlagCardId === card.id}
                               onAutoFlagConsumed={handleClearAutoFlag}
                             />
@@ -4245,8 +4579,10 @@ export default function App() {
                       ? "Reply or ask what Computer HUD can do..."
                       : undefined
                   }
+                  focusedAppName={focusedAppName}
                   onToggleVoice={handleToggleVoice}
                   onSubmitPrompt={handlePromptBarSubmit}
+                  onRunFastAction={handleRunFastAction}
                   onCopyAgentBrief={handleCopyAgentBrief}
                   onCancelStream={handleCancelStream}
                   onSelectPreset={handleSelectPreset}

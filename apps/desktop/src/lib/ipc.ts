@@ -9,6 +9,7 @@ import {
   type Monitor,
 } from "@tauri-apps/api/window";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { getHudWindowSizeDimensions } from "./hudSurface";
 import {
   buildSavedWindowPosition,
   clampWindowToMonitor,
@@ -39,6 +40,7 @@ import type {
   EmbeddedLlmModelInfo,
   FastPreviewFrame,
   HudEvent,
+  HudWindowSizePreset,
   InstalledAdapter,
   InstalledTool,
   ResolvedAdapter,
@@ -51,6 +53,7 @@ import type {
   OwnerVoiceTestResult,
   PermissionStatus,
   PersonalLoraStatus,
+  PromptBarVoiceEvent,
   RecentWindowEntry,
   RecordAssistMode,
   RecordWordCorrectionResult,
@@ -101,8 +104,11 @@ async function ensureSharedHudListener(): Promise<void> {
   await sharedListenPromise;
 }
 
+let defaultExpandedSize: { width: number; height: number } =
+  getHudWindowSizeDimensions("standard");
 let savedExpandedSize: { width: number; height: number } | null = null;
 let savedPreSettingsSize: { width: number; height: number } | null = null;
+let windowSizePresetReqSeq = 0;
 let savedCompactPosition: SavedWindowPosition | null =
   loadSavedWindowPosition("compact");
 let savedExpandedPosition: SavedWindowPosition | null =
@@ -214,6 +220,8 @@ export const api = {
     }),
   testOwnerVoiceMatch: () =>
     invoke<OwnerVoiceTestResult>("test_owner_voice_match"),
+  getOwnerVoiceEnrollmentClipWav: (clipId: string) =>
+    invoke<string>("get_owner_voice_enrollment_clip_wav", { clipId }),
   clearOwnerVoiceprint: () =>
     invoke<OwnerVoiceprintStatus>("clear_owner_voiceprint"),
   getPersonalLoraStatus: () =>
@@ -497,11 +505,17 @@ export const api = {
     }),
   startVoiceRecording: () => invoke<void>("start_voice_recording"),
   stopVoiceAndSubmit: () => invoke<void>("stop_voice_and_submit"),
+  setPromptBarFocused: (focused: boolean) =>
+    invoke<void>("set_prompt_bar_focused", { focused }),
+  cancelPromptBarDictation: () => invoke<void>("cancel_prompt_bar_dictation"),
   sendActiveAskVoice: () => invoke<boolean>("send_active_ask_voice"),
   cancelActiveAutoSend: () => invoke<boolean>("cancel_active_auto_send"),
   getSmartTurnStatus: () =>
     invoke<{ available: boolean; filename: string }>("get_smart_turn_status"),
   cancelActiveStream: () => invoke<void>("cancel_active_stream"),
+  stopTtsSpeech: () => invoke<void>("stop_tts_speech"),
+  speakCardReply: (cardId: string, text: string) =>
+    invoke<boolean>("speak_card_reply", { cardId, text }),
   dismissCard: (cardId: string) => invoke<boolean>("dismiss_card", { cardId }),
   clearCards: (scope?: "all" | "call" | "activity") =>
     invoke<void>("clear_cards", { scope: scope ?? null }),
@@ -700,9 +714,11 @@ export const api = {
         } else {
           const targetWidth = Math.max(
             360,
-            savedExpandedSize?.width ?? Math.max(logicalWidth, 488)
+            savedExpandedSize?.width ??
+              Math.max(logicalWidth, defaultExpandedSize.width)
           );
-          const targetHeight = savedExpandedSize?.height ?? 620;
+          const targetHeight =
+            savedExpandedSize?.height ?? defaultExpandedSize.height;
           const targetPhysSize = {
             width: Math.round(targetWidth * scale),
             height: Math.round(targetHeight * scale),
@@ -764,6 +780,64 @@ export const api = {
       // Ignore in non-Tauri browser preview
     }
   },
+  applyHudWindowSizePreset: async (
+    preset: HudWindowSizePreset,
+    opts?: { applyImmediately?: boolean }
+  ) => {
+    const dims = getHudWindowSizeDimensions(preset);
+    defaultExpandedSize = { ...dims };
+    savedExpandedSize = { ...dims };
+    if (savedPreSettingsSize) {
+      savedPreSettingsSize = { ...dims };
+    }
+    if (
+      opts?.applyImmediately === false ||
+      lastKnownCompactMode ||
+      savedPreSettingsSize
+    ) {
+      return;
+    }
+    const reqId = ++windowSizePresetReqSeq;
+    try {
+      const win = getCurrentWindow();
+      const [physPos, layout] = await Promise.all([
+        win.outerPosition().catch(() => null),
+        getMonitorLayout(win),
+      ]);
+      if (reqId !== windowSizePresetReqSeq || lastKnownCompactMode) return;
+      const { scale, monitors, fallbackMon } = layout;
+      const targetPhysSize = {
+        width: Math.round(dims.width * scale),
+        height: Math.round(dims.height * scale),
+      };
+      beginProgrammaticMove();
+      try {
+        if (physPos) {
+          const mon = pickMonitorForPoint(
+            physPos.x + targetPhysSize.width / 2,
+            physPos.y + 20,
+            monitors,
+            fallbackMon
+          );
+          const clamped = clampWindowToMonitor(
+            physPos.x,
+            physPos.y,
+            targetPhysSize.width,
+            targetPhysSize.height,
+            mon
+          );
+          if (clamped.x !== physPos.x || clamped.y !== physPos.y) {
+            await win.setPosition(new PhysicalPosition(clamped.x, clamped.y));
+          }
+        }
+        await win.setSize(new LogicalSize(dims.width, dims.height));
+      } finally {
+        endProgrammaticMove();
+      }
+    } catch {
+      // Ignore in non-Tauri browser preview
+    }
+  },
   getAnchorPillState: () => invoke<AnchorPillPayload | null>("get_anchor_pill_state"),
   probeAnchorLocalModel: () =>
     invoke<AnchorLocalModelStatus>("probe_anchor_local_model"),
@@ -795,6 +869,26 @@ export const api = {
   anchorPillDismiss: () => invoke<void>("anchor_pill_dismiss"),
   anchorPillSendToHud: (question: string) =>
     invoke<void>("anchor_pill_send_to_hud", { question }),
+  runFastAction: (input: string, dryRun = false) =>
+    invoke<void>("run_fast_action", { input, dryRun }),
+  executeFastActionClick: (args: {
+    cardId: string;
+    targetPid?: number | null;
+    x: number;
+    y: number;
+    button?: "left" | "right" | null;
+    clickCount?: number | null;
+    label?: string | null;
+  }) =>
+    invoke<boolean>("execute_fast_action_click", {
+      cardId: args.cardId,
+      targetPid: args.targetPid ?? null,
+      x: args.x,
+      y: args.y,
+      button: args.button ?? "left",
+      clickCount: args.clickCount ?? 1,
+      label: args.label ?? null,
+    }),
   onAnchorPillState: (
     cb: (payload: AnchorPillPayload) => void
   ): Promise<UnlistenFn> =>
@@ -809,6 +903,12 @@ export const api = {
     cb: (evt: AnchorPillVoiceEvent) => void
   ): Promise<UnlistenFn> =>
     listen<AnchorPillVoiceEvent>("anchor-pill-voice", (e) => cb(e.payload)),
+  onPromptBarVoice: (
+    cb: (evt: PromptBarVoiceEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<PromptBarVoiceEvent>("prompt-bar-voice", (e) => cb(e.payload)),
+  onOwnerVoiceLevel: (cb: (level: number) => void): Promise<UnlistenFn> =>
+    listen<number>("owner-voice-level", (e) => cb(e.payload)),
   onHudEvent: async (cb: HudEventCallback): Promise<UnlistenFn> => {
     hudSubscribers.add(cb);
     try {

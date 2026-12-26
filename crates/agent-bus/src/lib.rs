@@ -8,7 +8,10 @@ pub use providers::{
     stream_completion, validate_local_open_source_model, VisionMessage,
 };
 pub use secrets::{load_or_create_mcp_token, SecretStore};
-pub use server::{build_router, fire_webhook, start_local_server, BusServerState, CaptureCallback};
+pub use server::{
+    build_router, fire_webhook, serve_local_server, start_local_server, BusServerState,
+    CaptureCallback,
+};
 pub use tools_api::{
     InvokeToolActionCallback, LlmCompleteCallback, ToolBusBridge, TranscriptionTransitionCallback,
     TypeTextCallback,

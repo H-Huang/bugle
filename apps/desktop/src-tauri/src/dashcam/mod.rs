@@ -1,6 +1,6 @@
 pub use hud_devtools::dev_recorder;
 
-use crate::{save_settings, AppState};
+use crate::{save_latest_settings, AppState};
 use context_engine::{
     default_clips_dir, export_pinned_session_clip, export_retroactive_clip, is_ignored_audio_app,
     ExportClipOptions,
@@ -112,8 +112,8 @@ pub async fn set_dashcam_paused(
         s.dashcam.paused = paused;
         s.clone()
     };
-    let settings_to_save = settings_snapshot.clone();
-    let _ = tokio::task::spawn_blocking(move || save_settings(&settings_to_save)).await;
+    let settings_lock = state.settings.clone();
+    let _ = tokio::task::spawn_blocking(move || save_latest_settings(&settings_lock)).await;
     let _ = state
         .events_tx
         .send(HudEvent::SettingsUpdated(Box::new(settings_snapshot.clone())));
@@ -184,8 +184,8 @@ pub async fn start_dashcam_session(
         }
     };
     if let Some(snap) = unpaused_snap {
-        let snap_to_save = snap.clone();
-        let _ = tokio::task::spawn_blocking(move || save_settings(&snap_to_save)).await;
+        let settings_lock = state.settings.clone();
+        let _ = tokio::task::spawn_blocking(move || save_latest_settings(&settings_lock)).await;
         let _ = state.events_tx.send(HudEvent::SettingsUpdated(Box::new(snap)));
         state.watcher_notify.notify_one();
     }
@@ -209,8 +209,8 @@ pub async fn stop_dashcam_session(
     };
     let store = state.store.clone();
     let flagged = flagged_excerpts.unwrap_or_default();
-    let clip = tokio::task::spawn_blocking(move || {
-        export_pinned_session_clip(
+    let export_res = tokio::task::spawn_blocking(move || {
+        let res = export_pinned_session_clip(
             &store,
             &session_id,
             &title,
@@ -221,11 +221,22 @@ pub async fn stop_dashcam_session(
                 base_dir,
                 flagged_excerpts: flagged,
             },
-        )
+        );
+        // Always unpin once `stop_pinned_session` has ended the active session so rows can never
+        // be permanently orphaned from `clear_all_unpinned` / `prune` if clip export fails.
+        store.unpin_session(&session_id);
+        res
     })
     .await
-    .map_err(|e| format!("session export task error: {e}"))?
-    .map_err(|e| format!("session export failed: {e}"))?;
+    .map_err(|e| format!("session export task error: {e}"))?;
+
+    let clip = match export_res {
+        Ok(clip) => clip,
+        Err(e) => {
+            let _ = emit_dashcam_status(state.inner());
+            return Err(format!("session export failed: {e}"));
+        }
+    };
 
     let _ = state
         .events_tx
@@ -248,7 +259,7 @@ pub async fn open_dashcam_clip(
     tokio::task::spawn_blocking(move || {
         let canonical_base = base_dir
             .canonicalize()
-            .unwrap_or_else(|_| base_dir.clone());
+            .map_err(|e| format!("clips directory not found: {e}"))?;
         let target = Path::new(&path)
             .canonicalize()
             .map_err(|e| format!("clip path not found: {e}"))?;
@@ -257,42 +268,7 @@ pub async fn open_dashcam_clip(
                 "refusing to open path outside Computer HUD clips directory".to_string(),
             );
         }
-        #[cfg(target_os = "macos")]
-        {
-            let mut cmd = std::process::Command::new("open");
-            if reveal {
-                cmd.arg("-R");
-            }
-            cmd.arg(&target).status().map_err(|e| e.to_string())?;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if reveal {
-                std::process::Command::new("explorer")
-                    .arg(format!("/select,{}", target.display()))
-                    .status()
-                    .map_err(|e| e.to_string())?;
-            } else {
-                std::process::Command::new("cmd")
-                    .args(["/C", "start", ""])
-                    .arg(&target)
-                    .status()
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let open_target = if reveal {
-                target.parent().unwrap_or(&target).to_path_buf()
-            } else {
-                target
-            };
-            std::process::Command::new("xdg-open")
-                .arg(&open_target)
-                .status()
-                .map_err(|e| e.to_string())?;
-        }
-        Ok::<(), String>(())
+        crate::open_or_reveal_path_blocking(&target, reveal)
     })
     .await
     .map_err(|e| format!("open clip join error: {e}"))?

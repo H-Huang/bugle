@@ -60,6 +60,16 @@ pub struct LeaseTransition {
     pub active_lease_count: usize,
 }
 
+#[derive(Debug, Default)]
+struct LeaseManagerInner {
+    leases: HashMap<String, TranscriptionLeaseInfo>,
+    /// Last aggregate demand reported to the host via a `LeaseTransition`.
+    /// Tracking this separately ensures read-only queries (`list_active`, `active_vocab_hints`)
+    /// or pre-operation expiry pruning can never silently drop a `true -> false` transition.
+    applied_mic: bool,
+    applied_sys: bool,
+}
+
 /// Thread-safe ref-counted manager for shared live transcription pipelines.
 ///
 /// Multiple tools can hold concurrent leases on Mic and/or SystemAudio transcription;
@@ -67,7 +77,7 @@ pub struct LeaseTransition {
 /// demand transitions across 0 <-> 1+.
 #[derive(Debug, Default)]
 pub struct TranscriptionLeaseManager {
-    leases: Mutex<HashMap<String, TranscriptionLeaseInfo>>,
+    inner: Mutex<LeaseManagerInner>,
 }
 
 impl TranscriptionLeaseManager {
@@ -87,6 +97,20 @@ impl TranscriptionLeaseManager {
 
     fn prune_expired_locked(leases: &mut HashMap<String, TranscriptionLeaseInfo>, now: DateTime<Utc>) {
         leases.retain(|_, info| info.expires_at > now);
+    }
+
+    fn compute_transition_locked(inner: &mut LeaseManagerInner) -> LeaseTransition {
+        let (mic_needed, system_audio_needed) = Self::aggregate_demand(&inner.leases);
+        let transition = LeaseTransition {
+            mic_needed,
+            system_audio_needed,
+            mic_changed: inner.applied_mic != mic_needed,
+            system_audio_changed: inner.applied_sys != system_audio_needed,
+            active_lease_count: inner.leases.len(),
+        };
+        inner.applied_mic = mic_needed;
+        inner.applied_sys = system_audio_needed;
+        transition
     }
 
     pub fn acquire(
@@ -117,18 +141,10 @@ impl TranscriptionLeaseManager {
             expires_at: now + Duration::seconds(ttl),
         };
 
-        let mut guard = self.leases.lock();
-        Self::prune_expired_locked(&mut guard, now);
-        let (prev_mic, prev_sys) = Self::aggregate_demand(&guard);
-        guard.insert(info.lease_id.clone(), info.clone());
-        let (mic_needed, system_audio_needed) = Self::aggregate_demand(&guard);
-        let transition = LeaseTransition {
-            mic_needed,
-            system_audio_needed,
-            mic_changed: prev_mic != mic_needed,
-            system_audio_changed: prev_sys != system_audio_needed,
-            active_lease_count: guard.len(),
-        };
+        let mut guard = self.inner.lock();
+        Self::prune_expired_locked(&mut guard.leases, now);
+        guard.leases.insert(info.lease_id.clone(), info.clone());
+        let transition = Self::compute_transition_locked(&mut guard);
         (info, transition)
     }
 
@@ -143,9 +159,9 @@ impl TranscriptionLeaseManager {
         let ttl = ttl_secs
             .unwrap_or(DEFAULT_LEASE_TTL_SECS)
             .clamp(10, MAX_LEASE_TTL_SECS) as i64;
-        let mut guard = self.leases.lock();
-        Self::prune_expired_locked(&mut guard, now);
-        let entry = guard.get_mut(lease_id)?;
+        let mut guard = self.inner.lock();
+        Self::prune_expired_locked(&mut guard.leases, now);
+        let entry = guard.leases.get_mut(lease_id)?;
         if let Some(expected_owner) = owner_tool_id {
             if entry.owner_tool_id != expected_owner {
                 return None;
@@ -161,79 +177,53 @@ impl TranscriptionLeaseManager {
         owner_tool_id: Option<&str>,
     ) -> (bool, LeaseTransition) {
         let now = Utc::now();
-        let mut guard = self.leases.lock();
-        Self::prune_expired_locked(&mut guard, now);
-        let (prev_mic, prev_sys) = Self::aggregate_demand(&guard);
-        let can_remove = match guard.get(lease_id) {
+        let mut guard = self.inner.lock();
+        Self::prune_expired_locked(&mut guard.leases, now);
+        let can_remove = match guard.leases.get(lease_id) {
             Some(existing) => owner_tool_id.is_none_or(|o| existing.owner_tool_id == o),
             None => false,
         };
         let removed = if can_remove {
-            guard.remove(lease_id).is_some()
+            guard.leases.remove(lease_id).is_some()
         } else {
             false
         };
-        let (mic_needed, system_audio_needed) = Self::aggregate_demand(&guard);
-        (
-            removed,
-            LeaseTransition {
-                mic_needed,
-                system_audio_needed,
-                mic_changed: prev_mic != mic_needed,
-                system_audio_changed: prev_sys != system_audio_needed,
-                active_lease_count: guard.len(),
-            },
-        )
+        let transition = Self::compute_transition_locked(&mut guard);
+        (removed, transition)
     }
 
     /// Releases all leases held by a tool (e.g., when a process tool exits or WS disconnects).
     pub fn release_all_for_owner(&self, owner_tool_id: &str) -> (usize, LeaseTransition) {
         let now = Utc::now();
-        let mut guard = self.leases.lock();
-        Self::prune_expired_locked(&mut guard, now);
-        let (prev_mic, prev_sys) = Self::aggregate_demand(&guard);
-        let before = guard.len();
-        guard.retain(|_, info| info.owner_tool_id != owner_tool_id);
-        let removed = before.saturating_sub(guard.len());
-        let (mic_needed, system_audio_needed) = Self::aggregate_demand(&guard);
-        (
-            removed,
-            LeaseTransition {
-                mic_needed,
-                system_audio_needed,
-                mic_changed: prev_mic != mic_needed,
-                system_audio_changed: prev_sys != system_audio_needed,
-                active_lease_count: guard.len(),
-            },
-        )
+        let mut guard = self.inner.lock();
+        Self::prune_expired_locked(&mut guard.leases, now);
+        let before = guard.leases.len();
+        guard
+            .leases
+            .retain(|_, info| info.owner_tool_id != owner_tool_id);
+        let removed = before.saturating_sub(guard.leases.len());
+        let transition = Self::compute_transition_locked(&mut guard);
+        (removed, transition)
     }
 
     pub fn sweep_expired_at(&self, now: DateTime<Utc>) -> LeaseTransition {
-        let mut guard = self.leases.lock();
-        let (prev_mic, prev_sys) = Self::aggregate_demand(&guard);
-        Self::prune_expired_locked(&mut guard, now);
-        let (mic_needed, system_audio_needed) = Self::aggregate_demand(&guard);
-        LeaseTransition {
-            mic_needed,
-            system_audio_needed,
-            mic_changed: prev_mic != mic_needed,
-            system_audio_changed: prev_sys != system_audio_needed,
-            active_lease_count: guard.len(),
-        }
+        let mut guard = self.inner.lock();
+        Self::prune_expired_locked(&mut guard.leases, now);
+        Self::compute_transition_locked(&mut guard)
     }
 
     pub fn list_active(&self) -> Vec<TranscriptionLeaseInfo> {
         let now = Utc::now();
-        let mut guard = self.leases.lock();
-        Self::prune_expired_locked(&mut guard, now);
-        guard.values().cloned().collect()
+        let mut guard = self.inner.lock();
+        Self::prune_expired_locked(&mut guard.leases, now);
+        guard.leases.values().cloned().collect()
     }
 
     pub fn active_vocab_hints(&self) -> Vec<String> {
         let now = Utc::now();
-        let mut guard = self.leases.lock();
-        Self::prune_expired_locked(&mut guard, now);
-        let mut ordered: Vec<&TranscriptionLeaseInfo> = guard.values().collect();
+        let mut guard = self.inner.lock();
+        Self::prune_expired_locked(&mut guard.leases, now);
+        let mut ordered: Vec<&TranscriptionLeaseInfo> = guard.leases.values().collect();
         ordered.sort_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
@@ -324,5 +314,33 @@ mod tests {
         let tr = mgr.sweep_expired_at(t0 + Duration::seconds(31));
         assert!(!tr.system_audio_needed && tr.system_audio_changed);
         assert_eq!(tr.active_lease_count, 0);
+    }
+
+    #[test]
+    fn expired_lease_pruned_by_list_or_release_still_reports_stop_transition() {
+        let mgr = TranscriptionLeaseManager::new();
+        let past = Utc::now() - Duration::seconds(60);
+        let (lease, tr_acq) = mgr.acquire_at(
+            "tool.short",
+            TranscriptionLeaseRequest {
+                sources: AudioStreamKind::SystemAudio,
+                diarize: false,
+                vocab_hints: vec![],
+                ttl_secs: Some(10),
+            },
+            past,
+        );
+        assert!(tr_acq.system_audio_needed && tr_acq.system_audio_changed);
+
+        // Read-only list_active prunes the expired entry, yet must NOT drop the stop transition.
+        assert!(mgr.list_active().is_empty());
+
+        let (removed, tr_rel) = mgr.release(&lease.lease_id, Some("tool.short"));
+        assert!(!removed);
+        assert!(!tr_rel.system_audio_needed);
+        assert!(
+            tr_rel.system_audio_changed,
+            "host must still be told system_audio transitioned true -> false"
+        );
     }
 }

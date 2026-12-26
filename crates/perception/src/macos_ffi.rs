@@ -70,6 +70,16 @@ extern "C" {
     fn hud_check_microphone_permission() -> bool;
     fn hud_request_microphone_permission();
     fn hud_vision_ocr_image_bytes(bytes: *const u8, len: usize) -> *mut c_char;
+    fn hud_vision_ocr_boxes_image_bytes(bytes: *const u8, len: usize) -> *mut c_char;
+    fn hud_macos_display_bounds_for_point(
+        has_point: bool,
+        cx: f64,
+        cy: f64,
+        out_x: *mut f64,
+        out_y: *mut f64,
+        out_w: *mut f64,
+        out_h: *mut f64,
+    ) -> bool;
     fn hud_macos_focused_window(self_pid: i32) -> *mut c_char;
     fn hud_macos_computer_activity(self_pid: i32) -> *mut c_char;
     fn hud_macos_capture_display_bgra(
@@ -99,6 +109,7 @@ extern "C" {
         max_nodes_per_window: c_int,
         max_chars_per_window: c_int,
     ) -> *mut c_char;
+    fn hud_ax_list_interactive_elements(pid: i32, max_nodes: c_int) -> *mut c_char;
     fn hud_ax_focused_context(pid: i32) -> *mut c_char;
     fn hud_ax_is_focused_element_editable(pid: i32) -> i32;
     fn hud_ax_selected_text(pid: i32) -> *mut c_char;
@@ -111,6 +122,14 @@ extern "C" {
     ) -> *mut c_char;
     fn hud_macos_activate_pid(target_pid: i32) -> bool;
     fn hud_macos_paste_to_pid(target_pid: i32, press_enter: bool) -> bool;
+    fn hud_macos_click_point(
+        target_pid: i32,
+        x: f64,
+        y: f64,
+        button: i32,
+        click_count: i32,
+    ) -> bool;
+    fn hud_macos_scroll_at_point(target_pid: i32, x: f64, y: f64, delta_y: i32) -> bool;
     fn hud_macos_press_submit_key_to_pid(
         target_pid: i32,
         use_cmd_enter: bool,
@@ -150,6 +169,10 @@ extern "C" {
         out_emb: *mut f32,
         max_out_len: usize,
     ) -> i32;
+    fn hud_tts_speak_chunk(utf8_text: *const c_char, rate_multiplier: f32) -> bool;
+    fn hud_tts_stop();
+    fn hud_tts_is_speaking() -> bool;
+    fn hud_tts_ms_since_last_speech() -> i64;
 }
 
 /// # Safety
@@ -809,4 +832,108 @@ pub fn macos_coreml_speaker_embed(pcm_16k: &[f32]) -> Option<Vec<f32>> {
     } else {
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn tts_speak_chunk(text: &str, rate_multiplier: f32) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(cstr) = CString::new(trimmed.replace('\0', " ")) else {
+        return false;
+    };
+    unsafe { hud_tts_speak_chunk(cstr.as_ptr(), rate_multiplier) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn tts_stop() {
+    unsafe { hud_tts_stop() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn tts_is_speaking() -> bool {
+    unsafe { hud_tts_is_speaking() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn tts_ms_since_last_speech() -> i64 {
+    unsafe { hud_tts_ms_since_last_speech() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn vision_ocr_boxes(image_bytes: &[u8]) -> Option<String> {
+    if image_bytes.is_empty() {
+        return None;
+    }
+    unsafe {
+        let ptr = hud_vision_ocr_boxes_image_bytes(image_bytes.as_ptr(), image_bytes.len());
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn display_bounds_for_point(point: Option<(f64, f64)>) -> Option<(f64, f64, f64, f64)> {
+    let (has_point, cx, cy) = match point {
+        Some((x, y)) => (true, x, y),
+        None => (false, 0.0, 0.0),
+    };
+    let (mut x, mut y, mut w, mut h) = (0.0, 0.0, 0.0, 0.0);
+    let ok = unsafe {
+        hud_macos_display_bounds_for_point(has_point, cx, cy, &mut x, &mut y, &mut w, &mut h)
+    };
+    if ok && w > 0.0 && h > 0.0 {
+        Some((x, y, w, h))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ax_list_interactive_elements(pid: u32, max_nodes: i32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let ptr = hud_ax_list_interactive_elements(pid as i32, max_nodes);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_click_point(
+    target_pid: Option<u32>,
+    x: f64,
+    y: f64,
+    right_button: bool,
+    click_count: u8,
+) -> bool {
+    let pid = target_pid.unwrap_or(0) as i32;
+    let button = if right_button { 1 } else { 0 };
+    let count = i32::from(click_count.clamp(1, 2));
+    unsafe { hud_macos_click_point(pid, x, y, button, count) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_scroll_at_point(target_pid: Option<u32>, x: f64, y: f64, delta_y: i32) -> bool {
+    let pid = target_pid.unwrap_or(0) as i32;
+    unsafe { hud_macos_scroll_at_point(pid, x, y, delta_y) }
 }

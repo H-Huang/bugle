@@ -28,10 +28,46 @@ pub fn default_tools_dir() -> PathBuf {
         .join("tools")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcessToolFingerprint {
+    command: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    capabilities: Vec<ToolCapability>,
+    source_dir: Option<String>,
+    mcp_port: u16,
+}
+
+impl ProcessToolFingerprint {
+    fn from_tool(tool: &InstalledTool, mcp_port: u16) -> Option<Self> {
+        let ToolRuntime::Process { command, args, env } = &tool.manifest.runtime else {
+            return None;
+        };
+        let mut env_pairs: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        env_pairs.sort();
+        Some(Self {
+            command: command.clone(),
+            args: args.clone(),
+            env: env_pairs,
+            capabilities: tool.manifest.capabilities.clone(),
+            source_dir: tool.source_dir.clone(),
+            mcp_port,
+        })
+    }
+}
+
+struct SupervisedChild {
+    child: tokio::process::Child,
+    fingerprint: ProcessToolFingerprint,
+}
+
 /// Manages local Tier 2 child-process tools (`runtime.type == "process"`).
 #[derive(Default)]
 pub struct ToolProcessSupervisor {
-    children: Mutex<HashMap<String, tokio::process::Child>>,
+    children: Mutex<HashMap<String, SupervisedChild>>,
 }
 
 impl ToolProcessSupervisor {
@@ -40,12 +76,12 @@ impl ToolProcessSupervisor {
     }
 
     pub fn stop_tool(&self, state: &AppState, tool_id: &str) {
-        if let Some(mut child) = self.children.lock().remove(tool_id) {
-            let _ = child.start_kill();
+        if let Some(mut entry) = self.children.lock().remove(tool_id) {
+            let _ = entry.child.start_kill();
         }
         state.tool_tokens.revoke(tool_id);
         let (released, transition) = state.transcription_leases.release_all_for_owner(tool_id);
-        if released > 0 {
+        if released > 0 || transition.mic_changed || transition.system_audio_changed {
             apply_transcription_lease_transition(state, transition);
         }
         state.tool_registry.set_runtime_status(tool_id, false, None);
@@ -60,47 +96,80 @@ impl ToolProcessSupervisor {
 
     /// Reconciles running Tier 2 process tools against the enabled tools in `ToolRegistry`.
     pub fn sync_with_registry(&self, state: &AppState) {
+        let (mcp_enabled, mcp_port) = {
+            let s = state.settings.read();
+            (s.mcp_enabled, s.mcp_port)
+        };
         let installed = state.tool_registry.list();
-        let wanted_ids: HashSet<String> = installed
-            .iter()
-            .filter(|t| t.enabled && matches!(t.manifest.runtime, ToolRuntime::Process { .. }))
-            .map(|t| t.manifest.id.clone())
-            .collect();
+        let wanted_fingerprints: HashMap<String, ProcessToolFingerprint> = if mcp_enabled {
+            installed
+                .iter()
+                .filter(|t| t.enabled)
+                .filter_map(|t| {
+                    ProcessToolFingerprint::from_tool(t, mcp_port)
+                        .map(|fp| (t.manifest.id.clone(), fp))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
-        // Stop any process tools that were removed or disabled.
-        let running_ids: Vec<String> = self.children.lock().keys().cloned().collect();
-        for id in running_ids {
-            if !wanted_ids.contains(&id) {
-                self.stop_tool(state, &id);
-            }
+        // Stop any process tools that were removed, disabled, or had their manifest changed
+        // (command/args/env/capabilities/source_dir) so tokens & processes stay in sync.
+        let to_stop: Vec<String> = {
+            let guard = self.children.lock();
+            guard
+                .iter()
+                .filter_map(|(id, entry)| match wanted_fingerprints.get(id) {
+                    Some(fp) if *fp == entry.fingerprint => None,
+                    _ => Some(id.clone()),
+                })
+                .collect()
+        };
+        for id in to_stop {
+            self.stop_tool(state, &id);
         }
 
-        // Reap any exited children so they can report errors or restart cleanly.
+        // Reap any exited children so they can report errors, release leases, or restart cleanly.
+        let mut exited: Vec<(String, Option<String>)> = Vec::new();
         {
             let mut guard = self.children.lock();
             let ids: Vec<String> = guard.keys().cloned().collect();
             for id in ids {
-                if let Some(child) = guard.get_mut(&id) {
-                    if let Ok(Some(status)) = child.try_wait() {
+                if let Some(entry) = guard.get_mut(&id) {
+                    if let Ok(Some(status)) = entry.child.try_wait() {
                         guard.remove(&id);
                         let err_msg = if status.success() {
                             None
                         } else {
                             Some(format!("process exited with {status}"))
                         };
-                        state.tool_registry.set_runtime_status(&id, false, err_msg);
+                        exited.push((id, err_msg));
                     }
                 }
             }
         }
+        for (id, err_msg) in exited {
+            state.tool_tokens.revoke(&id);
+            let (released, transition) = state.transcription_leases.release_all_for_owner(&id);
+            if released > 0 || transition.mic_changed || transition.system_audio_changed {
+                apply_transcription_lease_transition(state, transition);
+            }
+            state.tool_registry.set_runtime_status(&id, false, err_msg);
+        }
 
-        let mcp_port = state.settings.read().mcp_port;
+        if !mcp_enabled {
+            return;
+        }
         let bus_url = format!("http://127.0.0.1:{mcp_port}");
 
         for tool in installed {
             if !tool.enabled {
                 continue;
             }
+            let Some(fingerprint) = ProcessToolFingerprint::from_tool(&tool, mcp_port) else {
+                continue;
+            };
             let ToolRuntime::Process {
                 command,
                 args,
@@ -118,24 +187,40 @@ impl ToolProcessSupervisor {
                 .tool_tokens
                 .issue(id.clone(), &tool.manifest.capabilities);
             let mut cmd = tokio::process::Command::new(command);
-            cmd.args(args)
-                .env("COMPUTER_HUD_BUS_URL", &bus_url)
+            // Strip host secrets before spawning third-party process tools so a scoped tool
+            // never inherits master bus tokens or provider API keys from the parent environment.
+            for secret_var in [
+                "COMPUTER_HUD_MCP_TOKEN",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+                "DEEPGRAM_API_KEY",
+                "OPENAI_COMPATIBLE_API_KEY",
+                "ANTIGRAVITY_CSRF_TOKEN",
+            ] {
+                cmd.env_remove(secret_var);
+            }
+            cmd.args(args);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            // Apply host-injected bus variables *after* manifest env so a manifest cannot clobber them.
+            cmd.env("COMPUTER_HUD_BUS_URL", &bus_url)
                 .env("COMPUTER_HUD_TOOL_TOKEN", &scoped_token)
                 .env("COMPUTER_HUD_TOOL_ID", &id)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true);
-            for (k, v) in env {
-                cmd.env(k, v);
-            }
             if let Some(dir) = &tool.source_dir {
                 cmd.current_dir(dir);
             }
 
             match cmd.spawn() {
                 Ok(child) => {
-                    self.children.lock().insert(id.clone(), child);
+                    self.children
+                        .lock()
+                        .insert(id.clone(), SupervisedChild { child, fingerprint });
                     state.tool_registry.set_runtime_status(&id, true, None);
                     tracing::info!(tool_id = %id, command, "started Computer HUD process tool");
                 }
@@ -155,28 +240,94 @@ impl ToolProcessSupervisor {
 /// Applies ref-counted live transcription lease changes onto the desktop audio pipelines
 /// without disrupting active user Call Copilot or Dashcam recording sessions.
 pub fn apply_transcription_lease_transition(state: &AppState, transition: LeaseTransition) {
-    state
-        .tool_sys_audio_lease_active
-        .store(transition.system_audio_needed, Ordering::SeqCst);
-
-    if transition.system_audio_changed {
-        let sys_audio = state.sys_audio.clone();
-        let should_run = state.is_any_system_audio_session_active();
+    let needs_reconcile = transition.system_audio_changed
+        || state.tool_sys_audio_lease_active.load(Ordering::SeqCst)
+            != transition.system_audio_needed;
+    if needs_reconcile {
+        let st = state.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                if should_run {
+            let _mode_guard = st.mode_lock.lock().await;
+            // Recompute authoritative lease demand under `mode_lock` so concurrent acquire/release
+            // calls can never overwrite `tool_sys_audio_lease_active` out of order.
+            let lease_needs_sys = st
+                .transcription_leases
+                .list_active()
+                .iter()
+                .any(|l| l.sources.needs_system_audio());
+            st.tool_sys_audio_lease_active
+                .store(lease_needs_sys, Ordering::SeqCst);
+            let should_run = st.is_any_system_audio_session_active();
+            if should_run {
+                let sys_audio = st.sys_audio.clone();
+                let started_ok = tokio::task::spawn_blocking(move || {
                     if !sys_audio.is_active() {
-                        if let Err(err) = sys_audio.start() {
-                            tracing::warn!(%err, "failed to start system audio for tool lease");
+                        sys_audio.start()
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("audio worker join error: {e}")));
+                match started_ok {
+                    Ok(()) => {
+                        if !st.call_session.lock().is_active() {
+                            let stt_cfg = st.settings.read().stt.clone();
+                            crate::call_copilot::prepare_system_audio_transcription(&st, &stt_cfg)
+                                .await;
+                            st.call_session.lock().begin_session();
                         }
                     }
-                } else if sys_audio.is_active() {
-                    sys_audio.stop();
+                    Err(err) => {
+                        // Do not strand `tool_sys_audio_lease_active = true` when system audio
+                        // failed to start (e.g. missing Screen/System Audio permission).
+                        st.tool_sys_audio_lease_active.store(false, Ordering::SeqCst);
+                        tracing::warn!(%err, "failed to start system audio for tool lease");
+                    }
                 }
-            })
-            .await;
+            } else if st.sys_audio.is_active() || st.sys_audio.status().reconnecting.is_some() {
+                let draining_session = st.call_session.lock().begin_drain();
+                st.call_interim_abort.store(true, Ordering::SeqCst);
+                st.audio.set_external_sys_rms(0.0);
+                let sys_audio = st.sys_audio.clone();
+                let _ = tokio::task::spawn_blocking(move || sys_audio.stop()).await;
+                if let Some(sid) = draining_session {
+                    let state_drain = st.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(8);
+                        while state_drain.call_final_inflight.load(Ordering::SeqCst) > 0
+                            && std::time::Instant::now() < deadline
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        state_drain.call_session.lock().finish_drain(sid);
+                    });
+                }
+            }
         });
     }
+}
+
+/// Periodically sweeps expired tool transcription leases so lapsed leases never leave
+/// system audio capture running indefinitely.
+pub fn spawn_transcription_lease_sweeper(state: AppState) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let transition = state.transcription_leases.sweep_expired_at(Utc::now());
+            if transition.mic_changed || transition.system_audio_changed {
+                tracing::info!(
+                    mic_needed = transition.mic_needed,
+                    system_audio_needed = transition.system_audio_needed,
+                    "swept expired transcription leases"
+                );
+                apply_transcription_lease_transition(&state, transition);
+            }
+        }
+    });
 }
 
 /// Builds the host callback bridge passed to `BusServerState::with_tool_runtime`.
@@ -508,6 +659,15 @@ pub fn set_tool_enabled(
         s.clone()
     };
     spawn_save_settings(state.settings.clone());
+    if !enabled {
+        // Also revoke tokens and release transcription leases for External tools (which are
+        // not tracked in `tool_supervisor.children`).
+        state.tool_tokens.revoke(trimmed);
+        let (released, transition) = state.transcription_leases.release_all_for_owner(trimmed);
+        if released > 0 || transition.mic_changed || transition.system_audio_changed {
+            apply_transcription_lease_transition(state.inner(), transition);
+        }
+    }
     state.tool_supervisor.sync_with_registry(state.inner());
     let _ = state
         .events_tx

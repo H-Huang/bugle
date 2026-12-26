@@ -9,8 +9,11 @@ import {
   FolderOpen,
   Loader2,
   Mic,
+  MousePointerClick,
   Send,
   Sparkles,
+  Square,
+  Volume2,
   Webhook,
   X,
 } from "lucide-react";
@@ -18,7 +21,12 @@ import { AutoSendRing } from "../components/AutoSendRing";
 import { Keycap } from "../components/Keycap";
 import { getContextPalette } from "../lib/contextColor";
 import { formatShortTime, useTransientFlag } from "../lib/hooks";
+import {
+  isRedundantAppSubContext,
+  resolveDistinctSubContext,
+} from "../lib/hudSurface";
 import { detectIsMac, pasteShortcutLabel } from "../lib/platform";
+import { api } from "../lib/ipc";
 import type { AgentTargetKind, HudCard, HudCardAction } from "../types";
 
 const LazyMarkdownContent = lazy(() => import("./MarkdownContent"));
@@ -41,6 +49,9 @@ interface Props {
   onSendAskVoice?: () => void;
   onCancelAutoSend?: () => void;
   onAskDraft?: (prompt: string) => void;
+  isSpeaking?: boolean;
+  onSpeak?: (cardId: string, text: string) => void;
+  onStopSpeaking?: () => void;
   autoFlag?: boolean;
   onAutoFlagConsumed?: () => void;
 }
@@ -134,6 +145,9 @@ export const HudCardItem = memo(function HudCardItem({
   onSendAskVoice,
   onCancelAutoSend,
   onAskDraft,
+  isSpeaking = false,
+  onSpeak,
+  onStopSpeaking,
   autoFlag,
   onAutoFlagConsumed,
 }: Props) {
@@ -255,6 +269,8 @@ export const HudCardItem = memo(function HudCardItem({
       card.status !== "info");
   const meta = extractCompactMeta(card.subtitle);
   const ctxMeta = card.metadata ?? undefined;
+  const fastAction = ctxMeta?.fastAction ?? null;
+  const [clickingFastAction, setClickingFastAction] = useState(false);
   const autoSendArmedOnly = Boolean(
     (isAskListeningCard || card.source === "live-dictation") &&
       card.status === "streaming" &&
@@ -284,30 +300,32 @@ export const HudCardItem = memo(function HudCardItem({
       : null;
   const flaggedReproPath = ctxMeta?.dictationFlaggedPath ?? null;
   const flaggedAudioSecs = ctxMeta?.dictationFlaggedAudioSecs ?? null;
-  const appBadge = ctxMeta?.appName || meta.target;
-  const contextLabel =
-    ctxMeta?.contextLabel &&
-    ctxMeta.contextLabel.trim() &&
-    ctxMeta.contextLabel.trim() !== appBadge
-      ? ctxMeta.contextLabel.trim()
-      : undefined;
+  const appBadge = ctxMeta?.appName?.trim() || meta.target;
+  const distinctSubContext = resolveDistinctSubContext(
+    appBadge,
+    ctxMeta?.contextLabel,
+    ctxMeta?.windowTitle
+  );
+  const contextLabel = distinctSubContext.isStructured
+    ? distinctSubContext.label
+    : undefined;
   const contextPalette = getContextPalette(
     ctxMeta?.contextKey || contextLabel || appBadge
   );
   const windowSnippet =
-    !contextLabel &&
-    ctxMeta?.windowTitle &&
-    ctxMeta.windowTitle.trim() &&
-    ctxMeta.windowTitle.trim() !== appBadge
-      ? ctxMeta.windowTitle.trim()
+    !distinctSubContext.isStructured && distinctSubContext.label
+      ? distinctSubContext.label
       : undefined;
+  const rawTalkingTo = ctxMeta?.talkingTo?.trim();
+  const rawWindowTitle = ctxMeta?.windowTitle?.trim();
   const talkingTo =
-    ctxMeta?.talkingTo &&
-    ctxMeta.talkingTo.trim() &&
-    ctxMeta.talkingTo.trim() !== appBadge &&
-    ctxMeta.talkingTo.trim() !== `${appBadge} — ${windowSnippet}` &&
-    ctxMeta.talkingTo.trim() !== `${appBadge} · ${contextLabel}`
-      ? ctxMeta.talkingTo.trim()
+    rawTalkingTo &&
+    !isRedundantAppSubContext(appBadge, rawTalkingTo) &&
+    rawTalkingTo !== `${appBadge} — ${rawWindowTitle ?? ""}` &&
+    rawTalkingTo !== `${appBadge} · ${rawWindowTitle ?? ""}` &&
+    rawTalkingTo !== `${appBadge} — ${windowSnippet ?? ""}` &&
+    rawTalkingTo !== `${appBadge} · ${contextLabel ?? ""}`
+      ? rawTalkingTo
       : undefined;
   const timeLabel = formatShortTime(card.createdAt);
 
@@ -324,7 +342,7 @@ export const HudCardItem = memo(function HudCardItem({
 
     return (
       <article
-        className="group flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.025] px-2.5 py-1.5 text-[11px] text-slate-300 transition hover:border-white/[0.12] hover:bg-white/[0.045]"
+        className="group flex min-w-0 items-center justify-between gap-2 overflow-hidden rounded-lg border border-white/[0.06] bg-white/[0.025] px-2.5 py-1.5 text-[11px] text-slate-300 transition hover:border-white/[0.12] hover:bg-white/[0.045]"
         title={[switchTarget, triggerDetail, ctxMeta?.url].filter(Boolean).join(" — ")}
       >
         <div className="flex min-w-0 items-center gap-1.5">
@@ -429,73 +447,29 @@ export const HudCardItem = memo(function HudCardItem({
           ? "Screenshot"
           : card.title;
 
+  const showContextPill =
+    !isRecordCard && !hideContextBadge && Boolean(appBadge || contextLabel);
+  const showMetaChipRow = Boolean(
+    showContextPill || ctxMeta?.corrected || flaggedReproPath
+  );
+
   return (
     <article
-      className={`group rounded-xl border border-l-[3px] px-3.5 py-2.5 transition-colors ${accentBorder} ${
+      className={`group min-w-0 overflow-hidden rounded-xl border border-l-[3px] px-3 py-2.5 transition-colors ${accentBorder} ${
         card.status !== "streaming" ? "hud-card-idle" : ""
       }`}
     >
-      {/* Compact Single-Line Header: Icon + Label + Target/Speed + Timestamp + Quiet Inline Actions */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      {/* Row 1: Single-line Header — Icon + Label + Speed on left, Timestamp + Compact Actions on right */}
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           {kindIcon}
-          <span className="shrink-0 text-[11.5px] font-semibold tracking-tight text-slate-200">
+          <span className="min-w-0 truncate text-[11.5px] font-semibold tracking-tight text-slate-200">
             {labelText}
           </span>
-          {!isRecordCard && !hideContextBadge && (appBadge || contextLabel) && (
-            <span
-              className={`inline-flex max-w-[200px] items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
-                contextLabel
-                  ? contextPalette.pill
-                  : "border-white/10 bg-white/[0.08] text-slate-200"
-              }`}
-              title={[appBadge, contextLabel, windowSnippet, ctxMeta?.url]
-                .filter(Boolean)
-                .join(" · ")}
-            >
-              {contextLabel && (
-                <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${contextPalette.dot}`}
-                />
-              )}
-              <span className="truncate">
-                {contextLabel
-                  ? appBadge
-                    ? `${appBadge} · ${contextLabel}`
-                    : contextLabel
-                  : appBadge}
-              </span>
-            </span>
-          )}
           {!isRecordCard && meta.speed && (
-            <span className="shrink-0 font-mono text-[10px] text-slate-400">
+            <span className="shrink-0 font-mono text-[10px] text-slate-500">
               {meta.speed}
             </span>
-          )}
-          {ctxMeta?.corrected && (
-            <span
-              title="Transcript edit & diff saved for offline personalization"
-              className="shrink-0 rounded border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.2 text-[9.5px] font-medium text-emerald-300"
-            >
-              Edited
-            </span>
-          )}
-          {flaggedReproPath && (
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onOpenReprosFolder?.()}
-              title={`Saved audio clip, diff & log: ${flaggedReproPath}${ctxMeta?.dictationFlaggedNote ? ` · Note: "${ctxMeta.dictationFlaggedNote}"` : ""} (click to open folder)`}
-              className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.2 text-[9.5px] font-medium text-amber-200 transition hover:bg-amber-500/25"
-            >
-              <FolderOpen className="h-2.5 w-2.5" />
-              <span>
-                Flagged
-                {flaggedAudioSecs && flaggedAudioSecs > 0
-                  ? ` · ${flaggedAudioSecs.toFixed(1)}s`
-                  : ""}
-              </span>
-            </button>
           )}
         </div>
 
@@ -507,9 +481,9 @@ export const HudCardItem = memo(function HudCardItem({
               onClick={onSendAskVoice}
               aria-label={`Send spoken question${sendAskHotkeyLabel ? ` (${sendAskHotkeyLabel})` : ""}`}
               title={`Send spoken question to Ask HUD${sendAskHotkeyLabel ? ` (${sendAskHotkeyLabel})` : ""}`}
-              className="mr-1 inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/20 px-2 py-0.5 text-[10.5px] font-medium text-sky-100 transition hover:bg-sky-500/35"
+              className="mr-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-sky-400/40 bg-sky-500/20 px-2 py-0.5 text-[10px] font-medium text-sky-100 transition hover:bg-sky-500/35"
             >
-              <Send className="h-2.5 w-2.5" />
+              <Send className="h-2.5 w-2.5 shrink-0" />
               <span>Send</span>
               {sendAskHotkeyLabel && (
                 <Keycap label={sendAskHotkeyLabel} size="xs" tone="sky" />
@@ -524,15 +498,15 @@ export const HudCardItem = memo(function HudCardItem({
               onClick={() => onAskDraft(card.markdown.trim())}
               aria-label="Send draft to Ask HUD"
               title="Send this unsent draft to Ask HUD with current screen context"
-              className="mr-1 inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/18 px-2 py-0.5 text-[10.5px] font-medium text-sky-100 transition hover:bg-sky-500/30"
+              className="mr-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-sky-400/35 bg-sky-500/18 px-2 py-0.5 text-[10px] font-medium text-sky-100 transition hover:bg-sky-500/30"
             >
-              <Send className="h-2.5 w-2.5" />
+              <Send className="h-2.5 w-2.5 shrink-0" />
               <span>Ask HUD</span>
             </button>
           )}
 
           {timeLabel && (
-            <span className="mr-1 font-mono text-[10px] text-slate-500">
+            <span className="mr-0.5 shrink-0 whitespace-nowrap font-mono text-[10px] text-slate-500">
               {timeLabel}
             </span>
           )}
@@ -555,12 +529,42 @@ export const HudCardItem = memo(function HudCardItem({
                 className={`rounded-md p-1 transition ${
                   flagging || flaggedReproPath || ctxMeta?.corrected
                     ? "bg-amber-500/20 text-amber-300"
-                    : "text-slate-400 hover:bg-amber-500/20 hover:text-amber-200"
+                    : "text-slate-500 hover:bg-amber-500/20 hover:text-amber-200 group-hover:text-slate-300"
                 }`}
               >
-                <Flag className="h-3.5 w-3.5" />
+                <Flag className="h-3 w-3" />
               </button>
             )}
+
+          {kind === "ai" &&
+            !isAskListeningCard &&
+            !isAskDraftCard &&
+            card.markdown.trim() &&
+            (isSpeaking && onStopSpeaking ? (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={onStopSpeaking}
+                aria-label="Stop speaking reply"
+                title="Stop spoken reply"
+                className="mr-0.5 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-400/40 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-100 transition hover:bg-emerald-500/35"
+              >
+                <Volume2 className="h-3 w-3 shrink-0 animate-pulse text-emerald-300" />
+                <span>Stop</span>
+                <Square className="h-2 w-2 shrink-0 fill-current" />
+              </button>
+            ) : card.status !== "streaming" && onSpeak ? (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onSpeak(card.id, card.markdown)}
+                aria-label="Read reply aloud"
+                title="Listen to reply"
+                className="rounded-md p-1 text-slate-500 transition hover:bg-sky-500/20 hover:text-sky-200 group-hover:text-slate-300"
+              >
+                <Volume2 className="h-3 w-3" />
+              </button>
+            ) : null)}
 
           {card.status !== "streaming" && copyAction && (
             <button
@@ -571,12 +575,12 @@ export const HudCardItem = memo(function HudCardItem({
               }
               aria-label="Copy entry"
               title="Copy"
-              className="rounded-md p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
+              className="rounded-md p-1 text-slate-500 transition hover:bg-white/10 hover:text-white group-hover:text-slate-300"
             >
               {copied ? (
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                <Check className="h-3 w-3 text-emerald-400" />
               ) : (
-                <Copy className="h-3.5 w-3.5" />
+                <Copy className="h-3 w-3" />
               )}
             </button>
           )}
@@ -592,12 +596,12 @@ export const HudCardItem = memo(function HudCardItem({
                   ? `Re-paste into focused app (${pasteShortcutLabel(detectIsMac())})`
                   : pasteAction.label
               }
-              className="rounded-md p-1 text-slate-400 transition hover:bg-sky-500/20 hover:text-sky-200"
+              className="rounded-md p-1 text-slate-500 transition hover:bg-sky-500/20 hover:text-sky-200 group-hover:text-slate-300"
             >
               {isPasteTarget ? (
-                <ClipboardPaste className="h-3.5 w-3.5" />
+                <ClipboardPaste className="h-3 w-3" />
               ) : (
-                <Send className="h-3.5 w-3.5" />
+                <Send className="h-3 w-3" />
               )}
             </button>
           )}
@@ -610,25 +614,81 @@ export const HudCardItem = memo(function HudCardItem({
             title="Remove"
             className="rounded-md p-1 text-slate-500 transition hover:bg-white/10 hover:text-slate-200"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3 w-3" />
           </button>
         </div>
       </div>
 
-      {/* Subtle App Window / Talking-To Context Line */}
+      {/* Row 2: Context Badge + Edited/Flagged Chips (full card width so long workspace titles never collide with actions) */}
+      {showMetaChipRow && (
+        <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
+          {showContextPill && (
+            <span
+              className={`inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border px-1.5 py-[1px] text-[10px] font-medium ${
+                contextLabel
+                  ? contextPalette.pill
+                  : "border-white/10 bg-white/[0.06] text-slate-300"
+              }`}
+              title={[appBadge, contextLabel, windowSnippet, ctxMeta?.url]
+                .filter(Boolean)
+                .join(" · ")}
+            >
+              {contextLabel && (
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${contextPalette.dot}`}
+                />
+              )}
+              <span className="min-w-0 truncate">
+                {contextLabel
+                  ? appBadge
+                    ? `${appBadge} · ${contextLabel}`
+                    : contextLabel
+                  : appBadge}
+              </span>
+            </span>
+          )}
+          {ctxMeta?.corrected && (
+            <span
+              title="Transcript edit & diff saved for offline personalization"
+              className="shrink-0 rounded border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-[1px] text-[9.5px] font-medium text-emerald-300"
+            >
+              Edited
+            </span>
+          )}
+          {flaggedReproPath && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onOpenReprosFolder?.()}
+              title={`Saved audio clip, diff & log: ${flaggedReproPath}${ctxMeta?.dictationFlaggedNote ? ` · Note: "${ctxMeta.dictationFlaggedNote}"` : ""} (click to open folder)`}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-[1px] text-[9.5px] font-medium text-amber-200 transition hover:bg-amber-500/25"
+            >
+              <FolderOpen className="h-2.5 w-2.5 shrink-0" />
+              <span>
+                Flagged
+                {flaggedAudioSecs && flaggedAudioSecs > 0
+                  ? ` · ${flaggedAudioSecs.toFixed(1)}s`
+                  : ""}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Subtle App Window / Talking-To Context Line (only when genuinely distinct from appBadge) */}
       {!isRecordCard && (windowSnippet || talkingTo) && (
         <div
-          className="mt-1 flex items-center gap-1.5 truncate text-[10.5px] text-slate-400"
+          className="mt-1 flex min-w-0 items-center gap-1.5 overflow-hidden text-[10.5px] text-slate-400"
           title={[appBadge, windowSnippet, talkingTo, ctxMeta?.url]
             .filter(Boolean)
             .join(" · ")}
         >
-          {windowSnippet && <span className="truncate">{windowSnippet}</span>}
+          {windowSnippet && <span className="min-w-0 truncate">{windowSnippet}</span>}
           {windowSnippet && talkingTo && (
             <span className="shrink-0 text-slate-600">→</span>
           )}
           {talkingTo && (
-            <span className="truncate text-slate-300">{talkingTo}</span>
+            <span className="min-w-0 truncate text-slate-300">{talkingTo}</span>
           )}
         </div>
       )}
@@ -660,7 +720,7 @@ export const HudCardItem = memo(function HudCardItem({
       {/* Clean User Question / Triggering Transcript Quote for Ask HUD & Record Cards */}
       {promptSubtitle && (
         <div
-          className={`mt-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] leading-snug ${
+          className={`mt-1.5 min-w-0 break-words [overflow-wrap:anywhere] rounded-lg border px-2.5 py-1.5 text-[11.5px] leading-snug ${
             isRecordAutoAction
               ? "border-emerald-400/20 bg-emerald-500/[0.06] text-emerald-100/90"
               : "border-sky-400/25 bg-sky-500/[0.08] text-sky-100"
@@ -710,7 +770,7 @@ export const HudCardItem = memo(function HudCardItem({
           >
             {canEditTranscript && (
               <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2 text-[10px]">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
                   <span className="font-medium text-slate-300">
                     Edit transcript (optional)
                   </span>
@@ -763,7 +823,7 @@ export const HudCardItem = memo(function HudCardItem({
               />
             </div>
 
-            <div className="flex items-center justify-between gap-2 text-[10px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
               <span className="text-slate-400">
                 Saves audio, transcript{hasTranscriptEdit ? " + edit diff" : ""} &amp; note for offline learning
               </span>
@@ -908,16 +968,84 @@ export const HudCardItem = memo(function HudCardItem({
           ctxMeta?.autoSendStatus === "accelerated") && (
           <div
             data-testid="auto-send-status-pill"
-            className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200"
+            title={
+              ctxMeta.autoSendStatus === "accelerated"
+                ? `Sent to ${ctxMeta.autoSendTarget || "previous context"} on switch`
+                : `Submitted to ${ctxMeta.autoSendTarget || "app"}`
+            }
+            className="mt-1.5 inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200"
           >
-            <Check className="h-2.5 w-2.5" />
-            <span>
+            <Check className="h-2.5 w-2.5 shrink-0" />
+            <span className="min-w-0 truncate">
               {ctxMeta.autoSendStatus === "accelerated"
                 ? `Sent to ${ctxMeta.autoSendTarget || "previous context"} on switch`
                 : `Submitted to ${ctxMeta.autoSendTarget || "app"}`}
             </span>
           </div>
         )}
+
+      {/* Fast Visual Action execution & confirmation bar (AX / Vision OCR / VLM) */}
+      {fastAction && (
+        <div
+          data-testid="fast-action-bar"
+          className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-400/25 bg-sky-500/[0.08] px-2.5 py-1.5"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[10.5px] text-slate-200">
+            <span className="rounded border border-sky-400/35 bg-sky-500/20 px-1.5 py-0.5 font-semibold uppercase tracking-wide text-sky-100">
+              {fastAction.tier === "ax"
+                ? "AX Tree"
+                : fastAction.tier === "ocr"
+                  ? "Vision OCR"
+                  : "VLM"}
+            </span>
+            <span className="font-mono text-slate-300">
+              {Math.round(fastAction.confidence * 100)}%
+            </span>
+            <span className="font-mono text-slate-400">
+              ({Math.round(fastAction.x)}, {Math.round(fastAction.y)})
+            </span>
+            <span className="font-mono text-slate-400">
+              {fastAction.elapsedMs} ms
+            </span>
+          </div>
+          {fastAction.kind === "click" && (
+            <button
+              type="button"
+              data-testid="fast-action-click-btn"
+              disabled={clickingFastAction}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={async () => {
+                setClickingFastAction(true);
+                try {
+                  await api.executeFastActionClick({
+                    cardId: card.id,
+                    targetPid: fastAction.targetPid ?? null,
+                    x: fastAction.x,
+                    y: fastAction.y,
+                    button: fastAction.button ?? "left",
+                    clickCount: fastAction.clickCount ?? 1,
+                    label: fastAction.label,
+                  });
+                } finally {
+                  setClickingFastAction(false);
+                }
+              }}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition disabled:opacity-50 ${
+                fastAction.executed
+                  ? "border-white/15 bg-white/[0.06] text-slate-200 hover:bg-white/15 hover:text-white"
+                  : "border-emerald-400/45 bg-emerald-500/25 text-emerald-50 hover:bg-emerald-500/40"
+              }`}
+            >
+              {clickingFastAction ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <MousePointerClick className="h-3 w-3" />
+              )}
+              <span>{fastAction.executed ? "Re-click" : "Click Now"}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Extra non-standard actions (Webhooks, Reply by Voice) */}
       {extraActions.length > 0 && card.status !== "streaming" && (

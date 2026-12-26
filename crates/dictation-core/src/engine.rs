@@ -1997,7 +1997,10 @@ impl LiveDictationEngine {
                 {
                     self.pending_resume_onset = Some(conf_first);
                 }
-                if conf_last > self.last_speech_sample {
+                // Never advance `last_speech_sample` from an unverified post-pause candidate:
+                // if Step 3 rejects it as a cough/click false start, `last_speech_sample` must
+                // remain at the prior real speech end so idle-silence sleep & rollover stay intact.
+                if self.pending_resume_onset.is_none() && conf_last > self.last_speech_sample {
                     self.last_speech_sample = conf_last;
                 }
             }
@@ -2027,6 +2030,9 @@ impl LiveDictationEngine {
                     if self.count_active_frames(&pcm_slice[rel_resume..])
                         >= MIN_WINDOW_SPEECH_FRAMES
                     {
+                        if sample_count > self.last_speech_sample {
+                            self.last_speech_sample = sample_count;
+                        }
                         Some(resume_onset)
                     } else {
                         None
@@ -2706,7 +2712,11 @@ impl LiveDictationEngine {
                 || self.is_idle_silence(tail)
                 || !self.has_speech(tail)
             {
-                let fallback = if !self.typed_text.trim().is_empty() {
+                let prefix_words = self.committed_window_prefix.split_whitespace().count();
+                let typed_words = self.typed_text.split_whitespace().count();
+                let fallback = if prefix_words > typed_words {
+                    self.committed_window_prefix.clone()
+                } else if !self.typed_text.trim().is_empty() {
                     self.typed_text.clone()
                 } else {
                     self.committed_window_prefix.clone()
@@ -4242,5 +4252,67 @@ mod tests {
             resumed.len()
         );
         assert!(engine.window_start_sample >= resume_start.saturating_sub(6_400));
+    }
+
+    #[test]
+    fn plan_final_audio_preserves_held_back_word_from_pause_boundary_rollover() {
+        let mut engine = LiveDictationEngine::new(true);
+        engine.typed_text = "check the new".to_string();
+        engine.last_transcript = "check the new capture".to_string();
+        engine.commit_prefix_and_roll_window(48_000, RolloverKind::PauseBoundary, 48_000);
+        assert_eq!(engine.committed_window_prefix, "check the new capture");
+
+        // User stops during silent post-rollover tail: must reuse `committed_window_prefix`
+        // (preserving "capture") instead of returning shorter `typed_text`.
+        let silent_tail = vec![0.0f32; 8_000];
+        match engine.plan_final_audio_from(48_000, &silent_tail) {
+            FinalAudioPlan::ReuseText(text) => {
+                assert_eq!(text, "check the new capture");
+            }
+            other => panic!("expected ReuseText preserving held-back word, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn false_start_resume_click_does_not_advance_last_speech_sample() {
+        let mut engine = LiveDictationEngine::new(true);
+        // 1.5s speech + 3.125s silence (> PAUSE_ROLLOVER_SILENCE_SAMPLES = 48_000)
+        // -> stabilized utterance ending around 1.5s
+        let mut pcm: Vec<f32> = (0..24_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * (i as f32 / 16_000.0)).sin() * 0.14)
+            .collect();
+        pcm.extend(std::iter::repeat_n(0.0f32, 50_000));
+        let _ = engine.slice_window_from(0, &pcm);
+        let plan1 = engine.plan_pass(pcm.len(), "Hello world").expect("pass 1");
+        engine.commit_pass(&plan1, true);
+        let plan2 = engine.plan_pass(pcm.len(), "Hello world").expect("pass 2");
+        engine.commit_pass(&plan2, true);
+        let speech_end_before = engine.last_speech_sample;
+
+        // Inject a brief 60ms (3-frame = MIN_SUSTAINED_SPEECH_FRAMES) cough/click burst:
+        // Step 2 sets `pending_resume_onset`, then after >250ms silence Step 3 rejects it
+        // because total active frames (3) < MIN_WINDOW_SPEECH_FRAMES (4).
+        pcm.extend(
+            (0..960).map(|i| {
+                (2.0 * std::f32::consts::PI * 400.0 * (i as f32 / 16_000.0)).sin() * 0.15
+            }),
+        );
+        let _ = engine.slice_window_from(0, &pcm);
+        assert!(
+            engine.pending_resume_onset.is_some(),
+            "post-pause burst should enter pending_resume_onset verification"
+        );
+        assert_eq!(
+            engine.last_speech_sample, speech_end_before,
+            "unverified resume candidate must not advance last_speech_sample"
+        );
+        pcm.extend(std::iter::repeat_n(0.0f32, 5_000));
+        let res = engine.slice_window_from(0, &pcm);
+        assert!(res.is_none());
+        assert!(engine.pending_resume_onset.is_none());
+        assert_eq!(
+            engine.last_speech_sample, speech_end_before,
+            "rejected false start must leave last_speech_sample unchanged"
+        );
     }
 }

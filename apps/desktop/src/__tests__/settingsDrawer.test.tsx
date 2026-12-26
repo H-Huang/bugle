@@ -23,6 +23,7 @@ const mockApi = vi.hoisted(() => ({
   pickLocalPath: vi.fn(),
   revealLocalPath: vi.fn(),
   setSettingsWindowExpanded: vi.fn(),
+  applyHudWindowSizePreset: vi.fn(),
   copyToClipboard: vi.fn(),
   verifyStealth: vi.fn(),
   listInstalledTools: vi.fn(),
@@ -909,5 +910,334 @@ describe("SettingsDrawer (Orca-style UI)", () => {
         force: false,
       });
     });
+  });
+
+  it("preserves backend-mutated adapter and tool flags when saving unrelated settings", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    const initial = {
+      ...createSettings(),
+      mcpEnabled: true,
+      enabledTools: ["tool-a"],
+      enabledAdapters: ["adapter-a"],
+      disabledAdapters: [],
+      voiceAppRouting: {
+        mode: "codingApps" as const,
+        typeApps: [],
+        askApps: [],
+      },
+      anchorPill: {
+        enabled: true,
+        highlightToAsk: true,
+        ambientPill: true,
+        dwellMs: 1400,
+        preAnswer: true,
+      },
+    };
+
+    const commonProps = {
+      permissions: {
+        screenRecording: true,
+        microphone: true,
+        accessibility: true,
+        platform: "macos" as const,
+        details: "",
+      },
+      secretStatus: {
+        openai: false,
+        anthropic: false,
+        gemini: false,
+        deepgram: false,
+        openaiCompatible: false,
+      },
+      sessions: [],
+      mcpEndpoint: "http://127.0.0.1:38421",
+      mcpTokenPath: "/tmp/token",
+      systemAudioBackend: "CoreAudio",
+      onSaveSettings,
+      onSaveSecret: vi.fn().mockResolvedValue(undefined),
+      onRefreshSessions: vi.fn().mockResolvedValue(undefined),
+      onRequestPermission: vi.fn().mockResolvedValue(undefined),
+      onClose: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <SettingsDrawer settings={initial} {...commonProps} />
+    );
+
+    // Simulate backend toggling a tool/adapter/MCP/voiceAppRouting/anchorPill externally while open.
+    rerender(
+      <SettingsDrawer
+        settings={{
+          ...initial,
+          mcpEnabled: false,
+          enabledTools: ["tool-a", "tool-b"],
+          enabledAdapters: ["adapter-a", "adapter-b"],
+          disabledAdapters: ["adapter-c"],
+          voiceAppRouting: {
+            ...initial.voiceAppRouting,
+            askApps: ["Slack"],
+          },
+          anchorPill: {
+            ...initial.anchorPill,
+            enabled: false,
+          },
+        }}
+        {...commonProps}
+      />
+    );
+
+    // Save an unrelated setting in Voice tab — must NOT revert any externally-toggled flags.
+    await user.click(screen.getByRole("button", { name: /^Voice$/i }));
+    const alwaysOnSwitch = screen.getByRole("switch", {
+      name: /Always-On Voice Type/i,
+    });
+    await user.click(alwaysOnSwitch);
+
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mcpEnabled: false,
+          enabledTools: ["tool-a", "tool-b"],
+          enabledAdapters: ["adapter-a", "adapter-b"],
+          disabledAdapters: ["adapter-c"],
+          voiceAppRouting: expect.objectContaining({
+            askApps: ["Slack"],
+          }),
+          anchorPill: expect.objectContaining({
+            enabled: false,
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+  });
+
+  it("preserves external voiceAppRouting/anchorPill updates even while an unrelated save is in flight and serializes rapid local toggles", async () => {
+    const user = userEvent.setup();
+    const pendingSave: { resolve: (() => void) | null } = { resolve: null };
+    const savedPayloads: AppSettings[] = [];
+    const onSaveSettings = vi.fn().mockImplementation((payload: AppSettings) => {
+      savedPayloads.push(payload);
+      if (savedPayloads.length === 1) {
+        return new Promise<void>((resolve) => {
+          pendingSave.resolve = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+
+    const initial = {
+      ...createSettings(),
+      voiceAppRouting: {
+        mode: "codingApps" as const,
+        typeApps: [] as string[],
+        askApps: [] as string[],
+      },
+      anchorPill: {
+        enabled: true,
+        highlightToAsk: true,
+        ambientPill: true,
+        dwellMs: 1400,
+        preAnswer: true,
+      },
+    };
+
+    const commonProps = {
+      permissions: {
+        screenRecording: true,
+        microphone: true,
+        accessibility: true,
+        platform: "macos" as const,
+        details: "",
+      },
+      secretStatus: {
+        openai: false,
+        anthropic: false,
+        gemini: false,
+        deepgram: false,
+        openaiCompatible: false,
+      },
+      sessions: [],
+      mcpEndpoint: "http://127.0.0.1:38421",
+      mcpTokenPath: "/tmp/token",
+      systemAudioBackend: "CoreAudio",
+      onSaveSettings,
+      onSaveSecret: vi.fn().mockResolvedValue(undefined),
+      onRefreshSessions: vi.fn().mockResolvedValue(undefined),
+      onRequestPermission: vi.fn().mockResolvedValue(undefined),
+      onClose: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <SettingsDrawer settings={initial} {...commonProps} />
+    );
+
+    // Trigger an unrelated immediate save that stays in flight.
+    await user.click(screen.getByRole("button", { name: /^Voice$/i }));
+    const alwaysOnSwitch = screen.getByRole("switch", {
+      name: /Always-On Voice Type/i,
+    });
+    await user.click(alwaysOnSwitch);
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+
+    // While the first save is still in flight, external voiceAppRouting + anchorPill.enabled change
+    // AND the user clicks the same switch a second time (queued single-flight save).
+    rerender(
+      <SettingsDrawer
+        settings={{
+          ...initial,
+          voiceAppRouting: {
+            ...initial.voiceAppRouting,
+            askApps: ["Discord"],
+          },
+          anchorPill: {
+            ...initial.anchorPill,
+            enabled: false,
+          },
+        }}
+        {...commonProps}
+      />
+    );
+    await user.click(alwaysOnSwitch);
+
+    // Second save must NOT overlap the first (single-flight).
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+
+    // Resolve the first save -> queued second save must fire with the latest external flags preserved.
+    pendingSave.resolve?.();
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenCalledTimes(2);
+    });
+    expect(savedPayloads[1].voiceAppRouting?.askApps).toEqual(["Discord"]);
+    expect(savedPayloads[1].anchorPill?.enabled).toBe(false);
+  });
+
+  it("does not revert a locally toggled excludeFromCapture when a queued unrelated save drains before React re-renders", async () => {
+    const user = userEvent.setup();
+    const pendingSave: { resolve: (() => void) | null } = { resolve: null };
+    const savedPayloads: AppSettings[] = [];
+    // Simulate App.tsx NOT re-rendering SettingsDrawer synchronously before onSaveSettings resolves.
+    const onSaveSettings = vi.fn().mockImplementation((payload: AppSettings) => {
+      savedPayloads.push(payload);
+      if (savedPayloads.length === 1) {
+        return new Promise<void>((resolve) => {
+          pendingSave.resolve = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+
+    const initial = {
+      ...createSettings(),
+      anchorPill: {
+        enabled: true,
+        highlightToAsk: true,
+        ambientPill: true,
+        dwellMs: 1400,
+        preAnswer: true,
+      },
+    };
+
+    render(
+      <SettingsDrawer
+        settings={initial}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos" as const,
+          details: "",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="CoreAudio"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    // Toggle Stealth (excludeFromCapture) ON (Save #1 starts and stays in flight).
+    await user.click(screen.getByRole("button", { name: /^Privacy$/i }));
+    const stealthSwitch = screen.getByRole("switch", {
+      name: /Stealth Mode/i,
+    });
+    await user.click(stealthSwitch);
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+    expect(savedPayloads[0].excludeFromCapture).toBe(true);
+
+    // While Save #1 is in flight, toggle an unrelated switch (queues Save #2).
+    const incognitoSwitch = screen.getByRole("switch", {
+      name: /Pause on Incognito/i,
+    });
+    await user.click(incognitoSwitch);
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+
+    // Resolve Save #1 without re-rendering props — Save #2 must preserve excludeFromCapture: true!
+    pendingSave.resolve?.();
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenCalledTimes(2);
+    });
+    expect(savedPayloads[1].excludeFromCapture).toBe(true);
+    expect(savedPayloads[1].privacy.pauseOnIncognito).toBe(false);
+  });
+
+  it("persists and immediately applies the selected HUD Window Size preset", async () => {
+    const user = userEvent.setup();
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="CoreAudio"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    const standardRadio = screen.getByTestId("hud-window-size-standard");
+    const largeRadio = screen.getByTestId("hud-window-size-large");
+    expect(standardRadio).toHaveAttribute("aria-checked", "true");
+    expect(largeRadio).toHaveAttribute("aria-checked", "false");
+
+    await user.click(largeRadio);
+
+    expect(largeRadio).toHaveAttribute("aria-checked", "true");
+    expect(mockApi.applyHudWindowSizePreset).toHaveBeenCalledWith("large");
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenCalled();
+    });
+    const lastSaved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
+    expect(lastSaved.hudWindowSize).toBe("large");
   });
 });

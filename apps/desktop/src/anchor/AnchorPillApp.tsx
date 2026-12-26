@@ -10,6 +10,7 @@ import {
   Send,
   Sparkles,
   Square,
+  Volume2,
   X,
 } from "lucide-react";
 import { getFollowupQuestions } from "../lib/hudSurface";
@@ -38,6 +39,7 @@ export default function AnchorPillApp({
   );
   const [customInput, setCustomInput] = useState("");
   const [copied, setCopied] = useState(false);
+  const [ttsSpeakingId, setTtsSpeakingId] = useState<string | null>(null);
   const [voiceState, setVoiceState] = useState<AnchorPillVoiceEvent["state"]>("idle");
   const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -57,6 +59,7 @@ export default function AnchorPillApp({
       btn.style.boxShadow = "";
     }
   }, []);
+  const stateEpochRef = useRef(0);
 
   useEffect(() => {
     if (initialPayload !== null) {
@@ -67,11 +70,18 @@ export default function AnchorPillApp({
     let active = true;
     let unlistenState: (() => void) | null = null;
     let unlistenDelta: (() => void) | null = null;
+    let unlistenHud: (() => void) | null = null;
 
+    const initEpoch = ++stateEpochRef.current;
     api
       .getAnchorPillState()
       .then((st) => {
-        if (active && st && st.mode !== "hidden") {
+        if (
+          active &&
+          stateEpochRef.current === initEpoch &&
+          st &&
+          st.mode !== "hidden"
+        ) {
           setPayload(st);
         }
       })
@@ -79,28 +89,18 @@ export default function AnchorPillApp({
         // Ignore in non-Tauri preview
       });
 
-    api
-      .onAnchorPillState((next) => {
-        if (!active) return;
-        if (next.mode === "hidden") {
-          setPayload(null);
-          setCustomInput("");
-        } else {
-          setPayload(next);
-        }
-      })
-      .then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlistenState = fn;
-        }
-      })
-      .catch(() => {});
-
     let pendingDeltaId: string | null = null;
     let pendingDeltaBuf = "";
     let deltaRafId: number | null = null;
+
+    const clearPendingDelta = () => {
+      pendingDeltaId = null;
+      pendingDeltaBuf = "";
+      if (deltaRafId !== null) {
+        window.cancelAnimationFrame(deltaRafId);
+        deltaRafId = null;
+      }
+    };
 
     const flushPendingDelta = () => {
       deltaRafId = null;
@@ -119,8 +119,32 @@ export default function AnchorPillApp({
     };
 
     api
+      .onAnchorPillState((next) => {
+        if (!active) return;
+        stateEpochRef.current += 1;
+        // Drop any queued rAF delta chunks so an authoritative snapshot (especially a
+        // final `streaming: false` state) is never overwritten or duplicated by stale deltas.
+        clearPendingDelta();
+        if (next.mode === "hidden") {
+          setPayload(null);
+          setCustomInput("");
+        } else {
+          setPayload(next);
+        }
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenState = fn;
+        }
+      })
+      .catch(() => {});
+
+    api
       .onAnchorPillDelta(({ id, delta }) => {
         if (!active || !delta) return;
+        stateEpochRef.current += 1;
         if (pendingDeltaId !== null && pendingDeltaId !== id && pendingDeltaBuf) {
           flushPendingDelta();
         }
@@ -139,6 +163,20 @@ export default function AnchorPillApp({
       })
       .catch(() => {});
 
+    api
+      .onHudEvent?.((evt) => {
+        if (!active || evt.type !== "ttsSpeakingChanged") return;
+        setTtsSpeakingId(evt.data.speaking ? (evt.data.cardId ?? "__tts__") : null);
+      })
+      ?.then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenHud = fn;
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
       if (deltaRafId !== null) {
@@ -149,6 +187,7 @@ export default function AnchorPillApp({
       pendingDeltaBuf = "";
       unlistenState?.();
       unlistenDelta?.();
+      unlistenHud?.();
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -259,6 +298,7 @@ export default function AnchorPillApp({
   }, [updateMicGlow]);
 
   const handleDismiss = useCallback(() => {
+    stateEpochRef.current += 1;
     dictationBaseRef.current = null;
     setVoiceState("idle");
     updateMicGlow(0);
@@ -281,50 +321,44 @@ export default function AnchorPillApp({
 
   const handleExpandAmbient = useCallback(async () => {
     if (!payload) return;
+    const reqEpoch = ++stateEpochRef.current;
     if (payload.answerMarkdown.trim().length > 0 && payload.cached) {
       const next = await api.anchorPillSetExpanded(true, false);
-      if (next) setPayload(next);
+      if (next && stateEpochRef.current === reqEpoch) setPayload(next);
     } else {
       const next = await api.anchorPillAsk({
         question: payload.primaryQuestion,
         lens: "ambient",
       });
-      if (next) setPayload(next);
+      if (next && stateEpochRef.current === reqEpoch) setPayload(next);
     }
   }, [payload]);
 
   const handleCollapse = useCallback(async () => {
+    const reqEpoch = ++stateEpochRef.current;
     const next = await api.anchorPillSetExpanded(false, false);
-    if (next) setPayload(next);
+    if (next && stateEpochRef.current === reqEpoch) setPayload(next);
   }, []);
 
-  const handleHighlightAction = useCallback(
-    async (lens: "explain" | "inContext" | "custom") => {
-      if (!payload) return;
-      const sel = payload.selectedText?.trim() || "";
-      if (lens === "custom") {
-        const next = await api.anchorPillSetExpanded(true, true);
-        if (next) setPayload(next);
-        window.setTimeout(() => inputRef.current?.focus(), 40);
-        return;
-      }
-      const question =
-        lens === "explain"
-          ? `Explain "${sel}"`
-          : `How does "${sel}" apply in this context?`;
-      const next = await api.anchorPillAsk({ question, lens });
-      if (next) setPayload(next);
-    },
-    [payload]
-  );
+  const handleExplainSelection = useCallback(async () => {
+    if (!payload) return;
+    const reqEpoch = ++stateEpochRef.current;
+    const sel = payload.selectedText?.trim() || "";
+    const question =
+      payload.primaryQuestion.trim() ||
+      (sel ? `Explain "${sel}"` : "Explain this");
+    const next = await api.anchorPillAsk({ question, lens: "explain" });
+    if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+  }, [payload]);
 
   const handleAskQuestion = useCallback(
     async (question: string, lens: "ambient" | "custom" = "custom") => {
       const trimmed = question.trim();
       if (!trimmed) return;
       setCustomInput("");
+      const reqEpoch = ++stateEpochRef.current;
       const next = await api.anchorPillAsk({ question: trimmed, lens });
-      if (next) setPayload(next);
+      if (next && stateEpochRef.current === reqEpoch) setPayload(next);
     },
     []
   );
@@ -394,6 +428,16 @@ export default function AnchorPillApp({
     void api.anchorPillSendToHud(q);
   }, [customInput, payload]);
 
+  const handleSpeakAnswer = useCallback(() => {
+    if (!payload?.answerMarkdown.trim()) return;
+    void api.speakCardReply?.(payload.id, payload.answerMarkdown);
+  }, [payload]);
+
+  const handleStopSpeaking = useCallback(() => {
+    setTtsSpeakingId(null);
+    void api.stopTtsSpeech?.();
+  }, []);
+
   if (!payload || payload.mode === "hidden") {
     return null;
   }
@@ -406,65 +450,20 @@ export default function AnchorPillApp({
         data-tauri-drag-region="deep"
         className="flex h-full w-full items-center justify-center p-1 select-none"
       >
-        <div
+        <button
+          type="button"
           data-testid="anchor-highlight-pill"
-          data-tauri-drag-region="deep"
-          className="inline-flex max-w-full cursor-grab items-center gap-0.5 rounded-full border border-indigo-400/35 bg-[#0c0f16]/[0.96] px-1.5 py-1 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.62)] active:cursor-grabbing"
+          onClick={() => void handleExplainSelection()}
+          title={
+            snippetPreview
+              ? `Explain "${snippetPreview}"`
+              : "Explain selection"
+          }
+          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-indigo-400/40 bg-[#0c0f16]/[0.96] px-3 py-1.5 text-[12px] font-medium text-slate-100 shadow-[0_6px_18px_rgba(2,6,23,0.58)] transition hover:border-indigo-400/70 hover:bg-indigo-950/90 hover:text-white active:scale-[0.98]"
         >
-          <div
-            data-tauri-drag-region="deep"
-            title="Drag to move pill"
-            className="flex shrink-0 cursor-grab items-center pl-0.5 pr-0.5 text-slate-500 hover:text-slate-300 active:cursor-grabbing"
-          >
-            <GripVertical className="pointer-events-none h-3 w-3" />
-          </div>
-          <button
-            type="button"
-            onClick={() => void handleHighlightAction("explain")}
-            title={payload.primaryQuestion || "Explain"}
-            className="inline-flex min-w-0 items-center gap-1.5 rounded-full px-2.5 py-1 font-medium text-indigo-200 transition hover:bg-indigo-500/20 hover:text-white"
-          >
-            <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-            <span className="shrink-0">Explain</span>
-            {snippetPreview && (
-              <span
-                data-testid="anchor-highlight-snippet"
-                className="max-w-[92px] truncate text-[11px] font-normal text-indigo-300/80"
-              >
-                “{snippetPreview}”
-              </span>
-            )}
-          </button>
-          <span className="h-3.5 w-px shrink-0 bg-slate-700/70" />
-          <button
-            type="button"
-            onClick={() => void handleHighlightAction("inContext")}
-            title={
-              snippetPreview
-                ? `Explain "${snippetPreview}" in context of this page`
-                : "Explain in context"
-            }
-            className="shrink-0 rounded-full px-2.5 py-1 text-slate-300 transition hover:bg-slate-800/80 hover:text-white"
-          >
-            In context
-          </button>
-          <span className="h-3.5 w-px shrink-0 bg-slate-700/70" />
-          <button
-            type="button"
-            onClick={() => void handleHighlightAction("custom")}
-            className="shrink-0 rounded-full px-2.5 py-1 text-slate-300 transition hover:bg-slate-800/80 hover:text-white"
-          >
-            Ask…
-          </button>
-          <button
-            type="button"
-            onClick={handleDismiss}
-            aria-label="Dismiss highlight pill"
-            className="ml-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-100"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+          <span>Explain</span>
+        </button>
       </div>
     );
   }
@@ -574,7 +573,7 @@ export default function AnchorPillApp({
         {/* Body */}
         <div className="hud-scroll min-h-0 flex-1 overflow-y-auto px-3.5 py-3 select-text">
           {payload.selectedText && (
-            <div className="mb-2 rounded-lg border border-indigo-400/20 bg-indigo-500/10 px-2.5 py-1.5 font-mono text-[11px] text-indigo-200">
+            <div className="mb-2 line-clamp-3 rounded-lg border border-indigo-400/20 bg-indigo-500/10 px-2.5 py-1.5 font-mono text-[11px] text-indigo-200">
               “{payload.selectedText}”
             </div>
           )}
@@ -605,7 +604,9 @@ export default function AnchorPillApp({
             </div>
           ) : (
             <p className="text-[12px] text-slate-400">
-              Pick a quick question below or ask anything about what’s on screen.
+              {payload.mode === "highlight"
+                ? "Ask about this selection or pick a quick prompt."
+                : "Pick a quick question below or ask anything about what’s on screen."}
             </p>
           )}
 
@@ -639,7 +640,11 @@ export default function AnchorPillApp({
               onFocus={handleFocusInput}
               onBlur={handleBlurInput}
               onChange={handleInputChange}
-              placeholder="Ask a follow-up about this page…"
+              placeholder={
+                payload.mode === "highlight" && !payload.answerMarkdown.trim()
+                  ? "Ask about this selection…"
+                  : "Ask a follow-up about this page…"
+              }
               className={`min-w-0 flex-1 rounded-xl border bg-slate-900/90 px-2.5 py-1.5 text-[12px] text-slate-100 placeholder-slate-500 outline-none transition ${
                 voiceState === "listening"
                   ? "border-rose-400/70 ring-1 ring-rose-400/35"
@@ -717,6 +722,29 @@ export default function AnchorPillApp({
 
           <div className="mt-2 flex items-center justify-between text-[10.5px] text-slate-400">
             <div className="flex items-center gap-2">
+              {payload.answerMarkdown.trim().length > 0 &&
+                (ttsSpeakingId === payload.id ? (
+                  <button
+                    type="button"
+                    onClick={handleStopSpeaking}
+                    aria-label="Stop speaking"
+                    className="inline-flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-500/20 px-1.5 py-0.5 font-medium text-emerald-100 transition hover:bg-emerald-500/35"
+                  >
+                    <Volume2 className="h-3 w-3 animate-pulse text-emerald-300" />
+                    <span>Stop</span>
+                    <Square className="h-2 w-2 fill-current" />
+                  </button>
+                ) : !payload.streaming ? (
+                  <button
+                    type="button"
+                    onClick={handleSpeakAnswer}
+                    aria-label="Listen to explanation"
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition hover:bg-sky-500/20 hover:text-sky-200"
+                  >
+                    <Volume2 className="h-3 w-3" />
+                    <span>Listen</span>
+                  </button>
+                ) : null)}
               {payload.answerMarkdown.trim().length > 0 && (
                 <button
                   type="button"

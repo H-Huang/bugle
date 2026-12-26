@@ -13,9 +13,19 @@ apps/desktop/src-tauri/gen/
 *.db-wal
 *.db-shm
 *.ggml
+*.gguf
+*.onnx
 *.bin
+*.mlmodelc/
 .env
 .env.local
+
+# Python tooling (tools/whisper-lora)
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
 
 # OS / Editor
 .DS_Store

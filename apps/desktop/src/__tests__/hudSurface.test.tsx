@@ -8,7 +8,11 @@ import {
   computeAutoMorphCompact,
   computeCompactHudMetrics,
   getFollowupQuestions,
+  getHudWindowSizeDimensions,
+  isRedundantAppSubContext,
+  resolveDistinctSubContext,
   resolveHudContextScope,
+  stripLeadingTitleDecoration,
 } from "../lib/hudSurface";
 import type { AnchorPillPayload } from "../types";
 
@@ -437,6 +441,66 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
       hasBody: true,
       width: 340,
       height: 104,
+    });
+  });
+
+  it("suppresses redundant status-dot window titles like '● Orca' while keeping real sub-contexts", () => {
+    expect(stripLeadingTitleDecoration("● Orca")).toBe("Orca");
+    expect(stripLeadingTitleDecoration("• Slack")).toBe("Slack");
+    expect(stripLeadingTitleDecoration("(3) Messages")).toBe("Messages");
+
+    expect(isRedundantAppSubContext("Orca", "● Orca")).toBe(true);
+    expect(isRedundantAppSubContext("Slack", "(12) Slack")).toBe(true);
+    expect(
+      isRedundantAppSubContext("Orca", "computer-hud / main")
+    ).toBe(false);
+
+    expect(resolveDistinctSubContext("Orca", "", "● Orca")).toEqual({
+      label: "",
+      isStructured: false,
+    });
+    expect(resolveDistinctSubContext("Orca", "● Orca", "● Orca")).toEqual({
+      label: "",
+      isStructured: false,
+    });
+    expect(
+      resolveDistinctSubContext(
+        "Orca",
+        "computer-hud / main · Improving UI",
+        "● Orca"
+      )
+    ).toEqual({
+      label: "computer-hud / main · Improving UI",
+      isStructured: true,
+    });
+    expect(
+      resolveDistinctSubContext("Slack", "", "• #engineering")
+    ).toEqual({
+      label: "#engineering",
+      isStructured: false,
+    });
+  });
+
+  it("maps HUD window size presets to expected dimensions with Standard fallback", () => {
+    expect(getHudWindowSizeDimensions("compact")).toEqual({
+      width: 488,
+      height: 620,
+    });
+    expect(getHudWindowSizeDimensions("standard")).toEqual({
+      width: 560,
+      height: 720,
+    });
+    expect(getHudWindowSizeDimensions("large")).toEqual({
+      width: 660,
+      height: 820,
+    });
+    expect(getHudWindowSizeDimensions("extraLarge")).toEqual({
+      width: 760,
+      height: 860,
+    });
+    expect(getHudWindowSizeDimensions(undefined)).toEqual({
+      width: 560,
+      height: 720,
     });
   });
 });

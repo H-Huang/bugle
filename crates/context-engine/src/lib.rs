@@ -145,18 +145,22 @@ pub fn collect_context_snapshot(
     // preserve its redaction reason so focusing the HUD never bypasses PrivacyGuard!
     let mut hud_self_focused = false;
     let mut prev_redaction_reason: Option<String> = None;
-    if win_ctx.info.pid == Some(std::process::id()) {
+    if win_ctx.info.pid == Some(std::process::id())
+        || (pre_block_reason.is_none()
+            && win_ctx.info.app_name.trim().is_empty()
+            && win_ctx.info.window_title.trim().is_empty())
+    {
         hud_self_focused = true;
         // Never leak the HUD's own accessibility tree as the underlying app's text.
         win_ctx.ax_text = None;
         if let Some(prev) = store.latest_snapshot() {
+            if prev.redacted {
+                prev_redaction_reason = Some(
+                    prev.redaction_reason
+                        .unwrap_or_else(|| "Sensitive window".to_string()),
+                );
+            }
             if prev.window.pid != Some(std::process::id()) && !prev.window.app_name.is_empty() {
-                if prev.redacted {
-                    prev_redaction_reason = Some(
-                        prev.redaction_reason
-                            .unwrap_or_else(|| "Sensitive window".to_string()),
-                    );
-                }
                 win_ctx.info = prev.window;
             } else {
                 win_ctx.info.app_name = "Active Display".to_string();
@@ -301,6 +305,16 @@ pub fn collect_context_snapshot(
 
     if changed {
         store.push_snapshot(snapshot.clone());
+    } else if let Some(ref saved_path) = snapshot.screenshot_path {
+        // Avoid leaking an unstored freshly captured JPEG in `frames_dir` when a pass
+        // concludes `!changed`.
+        let is_same_as_prev = prev
+            .as_ref()
+            .and_then(|p| p.screenshot_path.as_deref())
+            == Some(saved_path.as_str());
+        if !is_same_as_prev {
+            let _ = std::fs::remove_file(saved_path);
+        }
     }
 
     Ok(CollectionResult {
@@ -599,5 +613,154 @@ mod tests {
             Some(now),
             false
         ));
+    }
+
+    #[test]
+    fn collect_context_snapshot_empty_window_preserves_previous_redaction() {
+        use perception::{
+            CaptureProbe, CapturedFrame, OcrEngine, ScreenCapturer, WindowContext, WindowInspector,
+        };
+
+        struct EmptyWindowInspector;
+        impl WindowInspector for EmptyWindowInspector {
+            fn inspect_active_window(&self) -> anyhow::Result<WindowContext> {
+                Ok(WindowContext {
+                    info: ActiveWindowInfo::default(),
+                    ax_text: None,
+                })
+            }
+        }
+
+        struct PanicCapturer;
+        impl ScreenCapturer for PanicCapturer {
+            fn capture_active(
+                &self,
+                _window: Option<&ActiveWindowInfo>,
+            ) -> anyhow::Result<CapturedFrame> {
+                panic!("capture_active must not run when window info is empty");
+            }
+            fn capture_if_changed(
+                &self,
+                _window: Option<&ActiveWindowInfo>,
+                _last_hash: Option<u64>,
+                _hash_threshold: u32,
+            ) -> anyhow::Result<CaptureProbe> {
+                panic!("capture_if_changed must not run when window info is empty");
+            }
+        }
+
+        struct NoopOcr;
+        impl OcrEngine for NoopOcr {
+            fn extract_text(&self, _image_bytes: &[u8]) -> anyhow::Result<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("ctx-empty-win-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContextStore::open_persistent(
+            dir.join("ctx.sqlite"),
+            dir.join("frames"),
+            dir.join("latest.json"),
+        )
+        .unwrap();
+        let redacted_prev = ContextSnapshot {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            window: ActiveWindowInfo {
+                app_name: "[Redacted]".into(),
+                window_title: "[Redacted]".into(),
+                ..Default::default()
+            },
+            ax_text: None,
+            ocr_text: None,
+            combined_text: String::new(),
+            image_hash: None,
+            screenshot_path: None,
+            screenshot_thumb_base64: None,
+            screenshot_mime: None,
+            screenshot_width: None,
+            screenshot_height: None,
+            recent_transcripts: Vec::new(),
+            redacted: true,
+            redaction_reason: Some("Blocked app: 1Password".into()),
+            watcher_summary: None,
+        };
+        store.push_snapshot(redacted_prev);
+
+        let privacy = PrivacyConfig::default();
+        let detector = ChangeDetector::default();
+        let result = collect_context_snapshot(
+            &EmptyWindowInspector,
+            &PanicCapturer,
+            &NoopOcr,
+            &privacy,
+            &store,
+            &detector,
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert!(result.snapshot.redacted);
+        assert_eq!(
+            result.snapshot.redaction_reason.as_deref(),
+            Some("Blocked app: 1Password")
+        );
+        assert!(!result.changed);
+
+        // Also verify that a live blocked window whose `app_name` & `window_title` are empty
+        // (matched via `bundle_id`) does NOT discard `pre_block_reason` by falling into the
+        // empty-window self-focus cache branch.
+        struct BlockedEmptyNameInspector;
+        impl WindowInspector for BlockedEmptyNameInspector {
+            fn inspect_active_window(&self) -> anyhow::Result<WindowContext> {
+                Ok(WindowContext {
+                    info: ActiveWindowInfo {
+                        app_name: String::new(),
+                        window_title: String::new(),
+                        bundle_id: Some("com.1password.1password".into()),
+                        ..Default::default()
+                    },
+                    ax_text: None,
+                })
+            }
+        }
+        // Push an unredacted prior snapshot first so discarding `pre_block_reason` would leak it.
+        store.push_snapshot(ContextSnapshot {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            window: ActiveWindowInfo {
+                app_name: "Notes".into(),
+                window_title: "Daily".into(),
+                ..Default::default()
+            },
+            ax_text: None,
+            ocr_text: None,
+            combined_text: String::new(),
+            image_hash: None,
+            screenshot_path: None,
+            screenshot_thumb_base64: None,
+            screenshot_mime: None,
+            screenshot_width: None,
+            screenshot_height: None,
+            recent_transcripts: Vec::new(),
+            redacted: false,
+            redaction_reason: None,
+            watcher_summary: None,
+        });
+        let blocked_res = collect_context_snapshot(
+            &BlockedEmptyNameInspector,
+            &PanicCapturer,
+            &NoopOcr,
+            &privacy,
+            &store,
+            &detector,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(blocked_res.snapshot.redacted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

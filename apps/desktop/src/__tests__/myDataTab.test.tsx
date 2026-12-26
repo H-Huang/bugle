@@ -328,4 +328,68 @@ describe("MyDataTab", () => {
       SAMPLE_OVERVIEW.dataRootDir
     );
   });
+
+  it("ignores stale out-of-order timeline responses when switching filters quickly", async () => {
+    const user = userEvent.setup();
+    let resolveFirst!: (items: typeof SAMPLE_TIMELINE) => void;
+    let resolveSecond!: (items: typeof SAMPLE_TIMELINE) => void;
+
+    mockApi.queryMyDataTimeline
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          })
+      );
+
+    render(
+      <MyDataTab
+        draft={makeSettings()}
+        commitDraft={vi.fn()}
+        highlightedSettingId={null}
+      />
+    );
+
+    await waitFor(() => {
+      expect(mockApi.queryMyDataTimeline).toHaveBeenCalledTimes(1);
+    });
+
+    // Switch filter before the first request resolves.
+    await user.click(screen.getByRole("button", { name: "Training-Ready" }));
+    await waitFor(() => {
+      expect(mockApi.queryMyDataTimeline).toHaveBeenCalledTimes(2);
+    });
+
+    // Newer ("training") response resolves FIRST, then stale ("all") response resolves LAST.
+    resolveSecond([
+      {
+        ...SAMPLE_TIMELINE[0],
+        id: "fresh-training-item",
+        text: "Fresh training item only",
+      },
+    ]);
+    await waitFor(() => {
+      expect(screen.getByText("Fresh training item only")).toBeInTheDocument();
+    });
+
+    resolveFirst([
+      {
+        ...SAMPLE_TIMELINE[1],
+        id: "stale-all-item",
+        text: "Stale item that must be ignored",
+      },
+    ]);
+    // Give microtasks a turn to settle and verify the stale payload did NOT overwrite state.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.getByText("Fresh training item only")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Stale item that must be ignored")
+    ).not.toBeInTheDocument();
+  });
 });

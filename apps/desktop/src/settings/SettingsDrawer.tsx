@@ -21,13 +21,19 @@ import {
   Search,
   Shield,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
+  Volume2,
   Wrench,
   X,
 } from "lucide-react";
+import { useWavPlayback } from "../lib/audioPlayback";
 import { useTransientFlag } from "../lib/hooks";
+import { HUD_WINDOW_SIZE_PRESETS } from "../lib/hudSurface";
 import { api } from "../lib/ipc";
+import { EnrolledVoiceClipsList } from "../components/EnrolledVoiceClipsList";
+import { LiveVoiceWaveform } from "../components/LiveVoiceWaveform";
 import { detectIsMac, formatHotkey, pasteShortcutLabel } from "../lib/platform";
 import type {
   AgentTargetKind,
@@ -153,14 +159,16 @@ const SHORTCUT_DEFINITIONS: Array<{
 }> = [
   {
     key: "pushToTalk",
-    label: "Voice Type (Tap / Hold)",
-    description: "Stream your voice straight into the focused input box",
+    label: "Mute / Unmute Voice (or Push-to-Talk)",
+    description:
+      "Toggle Always-On Voice mute/unmute (or tap/hold to dictate when Always-On is off)",
     defaultValue: "Alt+Space",
   },
   {
     key: "toggleVoiceMute",
-    label: "Mute / Unmute Dictation",
-    description: "Close or reopen the always-on dictation microphone",
+    label: "Secondary Mute / Unmute",
+    description:
+      "Optional alternate shortcut to close or reopen the always-on dictation microphone",
     defaultValue: "Alt+Shift+M",
   },
   {
@@ -335,7 +343,14 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const saveTimerRef = useRef<number | null>(null);
   const savedBadgeTimerRef = useRef<number | null>(null);
   const saveSeqRef = useRef(0);
+  const saveInFlightRef = useRef(false);
+  const queuedSaveRef = useRef(false);
   const pendingDebouncedRef = useRef(false);
+  const dirtyExternalRef = useRef({
+    excludeFromCapture: 0,
+    voiceAppRouting: 0,
+    anchorPillEnabled: 0,
+  });
 
   // Auxiliary data
   const [recentAppNames, setRecentAppNames] = useState<string[]>([]);
@@ -431,13 +446,60 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const ownerCaptureModeRef = useRef(ownerCaptureMode);
   ownerCaptureModeRef.current = ownerCaptureMode;
   const [ownerPromptIdx, setOwnerPromptIdx] = useState(0);
-  const [ownerSaveForTraining, setOwnerSaveForTraining] = useState(true);
   const [ownerVoiceFeedback, setOwnerVoiceFeedback] = useState<{
     text: string;
     tone: "ok" | "warn" | "err";
   } | null>(null);
   const [ownerTestResult, setOwnerTestResult] =
     useState<OwnerVoiceTestResult | null>(null);
+  const [ownerLastSampleWav, setOwnerLastSampleWav] = useState<string | null>(
+    null
+  );
+  const [ownerPreloadedClipWavs, setOwnerPreloadedClipWavs] = useState<
+    Record<string, string>
+  >({});
+  const [ownerTestCountdownSecs, setOwnerTestCountdownSecs] = useState(4);
+  const ownerWavPlayback = useWavPlayback();
+  const handleFinishOwnerVoiceTest = useCallback(async () => {
+    if (ownerCaptureModeRef.current !== "test") return;
+    ownerCaptureModeRef.current = "saving";
+    setOwnerCaptureMode("saving");
+    setOwnerVoiceFeedback(null);
+    try {
+      const res = await api.testOwnerVoiceMatch();
+      setOwnerTestResult(res);
+      if (res.playbackWavBase64) {
+        ownerWavPlayback.play(res.playbackWavBase64, "test");
+      }
+    } catch (err) {
+      setOwnerVoiceFeedback({
+        text: err instanceof Error ? err.message : String(err),
+        tone: "err",
+      });
+    } finally {
+      ownerCaptureModeRef.current = "idle";
+      setOwnerCaptureMode("idle");
+    }
+  }, [ownerWavPlayback]);
+  useEffect(() => {
+    if (ownerCaptureMode !== "test") {
+      setOwnerTestCountdownSecs(4);
+      return;
+    }
+    setOwnerTestCountdownSecs(4);
+    let remaining = 4;
+    const timer = window.setInterval(() => {
+      remaining -= 1;
+      setOwnerTestCountdownSecs(Math.max(0, remaining));
+      if (remaining <= 0) {
+        window.clearInterval(timer);
+        void handleFinishOwnerVoiceTest();
+      }
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [ownerCaptureMode, handleFinishOwnerVoiceTest]);
   const [personalLoraStatus, setPersonalLoraStatus] =
     useState<PersonalLoraStatus | null>(null);
   const [personalLoraBusy, setPersonalLoraBusy] = useState(false);
@@ -549,18 +611,61 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
   // Keep toolbar-toggled Stealth flag synced in draft if changed externally
   useEffect(() => {
-    setDraft((prev) =>
-      prev.excludeFromCapture === settings.excludeFromCapture
-        ? prev
-        : { ...prev, excludeFromCapture: settings.excludeFromCapture }
-    );
+    if (dirtyExternalRef.current.excludeFromCapture > 0) return;
+    setDraft((prev) => {
+      if (prev.excludeFromCapture === settings.excludeFromCapture) return prev;
+      const next = { ...prev, excludeFromCapture: settings.excludeFromCapture };
+      latestDraftRef.current = next;
+      return next;
+    });
     setStealthCheck(null);
   }, [settings.excludeFromCapture]);
 
+  // Keep Focused App Band voice-routing toggles and tray/hotkey Anchor Pill toggle synced
+  // when changed externally while Settings is open so unrelated saves never revert them.
+  useEffect(() => {
+    const syncRouting = dirtyExternalRef.current.voiceAppRouting === 0;
+    const syncAnchor = dirtyExternalRef.current.anchorPillEnabled === 0;
+    if (!syncRouting && !syncAnchor) return;
+    setDraft((prev) => {
+      const nextRouting = syncRouting
+        ? settings.voiceAppRouting
+        : prev.voiceAppRouting;
+      const sameRouting =
+        prev.voiceAppRouting === nextRouting ||
+        JSON.stringify(prev.voiceAppRouting) === JSON.stringify(nextRouting);
+      const nextAnchorEnabled = syncAnchor
+        ? settings.anchorPill?.enabled
+        : prev.anchorPill?.enabled;
+      const sameAnchor =
+        nextAnchorEnabled === undefined ||
+        prev.anchorPill?.enabled === nextAnchorEnabled;
+      if (sameRouting && sameAnchor) return prev;
+      const next: AppSettings = {
+        ...prev,
+        voiceAppRouting: nextRouting,
+        ...(nextAnchorEnabled !== undefined && prev.anchorPill
+          ? { anchorPill: { ...prev.anchorPill, enabled: nextAnchorEnabled } }
+          : {}),
+      };
+      latestDraftRef.current = next;
+      return next;
+    });
+  }, [settings.voiceAppRouting, settings.anchorPill?.enabled]);
+
   const persistNormalized = useCallback(
     async (candidate: AppSettings) => {
-      const seq = ++saveSeqRef.current;
       pendingDebouncedRef.current = false;
+      if (saveInFlightRef.current) {
+        queuedSaveRef.current = true;
+        setSaveState("saving");
+        setSaveError(null);
+        return;
+      }
+      const seq = ++saveSeqRef.current;
+      saveInFlightRef.current = true;
+      queuedSaveRef.current = false;
+      const dirtySnap = { ...dirtyExternalRef.current };
       setSaveState("saving");
       setSaveError(null);
       const live = latestSettingsRef.current;
@@ -568,6 +673,29 @@ export const SettingsDrawer = memo(function SettingsDrawer({
         ...candidate,
         watchingEnabled: live.watchingEnabled,
         clickThrough: live.clickThrough,
+        mcpEnabled: live.mcpEnabled,
+        enabledTools: live.enabledTools,
+        enabledAdapters: live.enabledAdapters,
+        disabledAdapters: live.disabledAdapters,
+        excludeFromCapture:
+          dirtySnap.excludeFromCapture > 0
+            ? candidate.excludeFromCapture
+            : live.excludeFromCapture,
+        voiceAppRouting:
+          dirtySnap.voiceAppRouting > 0
+            ? candidate.voiceAppRouting
+            : live.voiceAppRouting,
+        ...(candidate.anchorPill
+          ? {
+              anchorPill: {
+                ...candidate.anchorPill,
+                enabled:
+                  dirtySnap.anchorPillEnabled > 0
+                    ? candidate.anchorPill.enabled
+                    : (live.anchorPill?.enabled ?? candidate.anchorPill.enabled),
+              },
+            }
+          : {}),
         dashcam: {
           ...DEFAULT_DASHCAM_SETTINGS,
           ...(candidate.dashcam ?? {}),
@@ -597,7 +725,45 @@ export const SettingsDrawer = memo(function SettingsDrawer({
       };
       try {
         await onSaveSettings(payload, { close: false, silent: true });
-        if (seq === saveSeqRef.current) {
+        // Advance `latestSettingsRef.current` synchronously for locally saved fields that were
+        // not superseded by an external prop render during Save #1, so a queued Save #2 draining
+        // in `finally` (before React flushes `setSettings(saved)`) never reverts them.
+        const curLive = latestSettingsRef.current;
+        let updatedLive = curLive;
+        if (
+          dirtySnap.excludeFromCapture > 0 &&
+          curLive.excludeFromCapture === live.excludeFromCapture
+        ) {
+          updatedLive = {
+            ...updatedLive,
+            excludeFromCapture: payload.excludeFromCapture,
+          };
+        }
+        if (
+          dirtySnap.voiceAppRouting > 0 &&
+          (curLive.voiceAppRouting === live.voiceAppRouting ||
+            JSON.stringify(curLive.voiceAppRouting) ===
+              JSON.stringify(live.voiceAppRouting))
+        ) {
+          updatedLive = {
+            ...updatedLive,
+            voiceAppRouting: payload.voiceAppRouting,
+          };
+        }
+        if (
+          dirtySnap.anchorPillEnabled > 0 &&
+          payload.anchorPill &&
+          curLive.anchorPill?.enabled === live.anchorPill?.enabled
+        ) {
+          updatedLive = {
+            ...updatedLive,
+            anchorPill: curLive.anchorPill
+              ? { ...curLive.anchorPill, enabled: payload.anchorPill.enabled }
+              : payload.anchorPill,
+          };
+        }
+        latestSettingsRef.current = updatedLive;
+        if (!queuedSaveRef.current && seq === saveSeqRef.current) {
           setSaveState("saved");
           if (savedBadgeTimerRef.current !== null) {
             window.clearTimeout(savedBadgeTimerRef.current);
@@ -608,9 +774,74 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           }, 1800);
         }
       } catch (err) {
-        if (seq === saveSeqRef.current) {
+        if (!queuedSaveRef.current && seq === saveSeqRef.current) {
           setSaveState("error");
           setSaveError(String(err));
+        }
+      } finally {
+        dirtyExternalRef.current.excludeFromCapture = Math.max(
+          0,
+          dirtyExternalRef.current.excludeFromCapture -
+            dirtySnap.excludeFromCapture
+        );
+        dirtyExternalRef.current.voiceAppRouting = Math.max(
+          0,
+          dirtyExternalRef.current.voiceAppRouting - dirtySnap.voiceAppRouting
+        );
+        dirtyExternalRef.current.anchorPillEnabled = Math.max(
+          0,
+          dirtyExternalRef.current.anchorPillEnabled -
+            dirtySnap.anchorPillEnabled
+        );
+        saveInFlightRef.current = false;
+        if (queuedSaveRef.current) {
+          queuedSaveRef.current = false;
+          void persistNormalized(latestDraftRef.current);
+        } else {
+          // Reconcile any of the 3 externally-syncable fields whose local dirty count just
+          // cleared against `latestSettingsRef.current` (handles failed saves or external
+          // toggles that arrived while `dirty > 0`).
+          const latestLive = latestSettingsRef.current;
+          const syncStealth = dirtyExternalRef.current.excludeFromCapture === 0;
+          const syncRouting = dirtyExternalRef.current.voiceAppRouting === 0;
+          const syncAnchor = dirtyExternalRef.current.anchorPillEnabled === 0;
+          if (syncStealth || syncRouting || syncAnchor) {
+            setDraft((prev) => {
+              const nextStealth = syncStealth
+                ? latestLive.excludeFromCapture
+                : prev.excludeFromCapture;
+              const nextRouting = syncRouting
+                ? latestLive.voiceAppRouting
+                : prev.voiceAppRouting;
+              const nextAnchorEnabled = syncAnchor
+                ? latestLive.anchorPill?.enabled
+                : prev.anchorPill?.enabled;
+              const sameStealth = prev.excludeFromCapture === nextStealth;
+              const sameRouting =
+                prev.voiceAppRouting === nextRouting ||
+                JSON.stringify(prev.voiceAppRouting) ===
+                  JSON.stringify(nextRouting);
+              const sameAnchor =
+                nextAnchorEnabled === undefined ||
+                prev.anchorPill?.enabled === nextAnchorEnabled;
+              if (sameStealth && sameRouting && sameAnchor) return prev;
+              const reconciled: AppSettings = {
+                ...prev,
+                excludeFromCapture: nextStealth,
+                voiceAppRouting: nextRouting,
+                ...(nextAnchorEnabled !== undefined && prev.anchorPill
+                  ? {
+                      anchorPill: {
+                        ...prev.anchorPill,
+                        enabled: nextAnchorEnabled,
+                      },
+                    }
+                  : {}),
+              };
+              latestDraftRef.current = reconciled;
+              return reconciled;
+            });
+          }
         }
       }
     },
@@ -622,7 +853,21 @@ export const SettingsDrawer = memo(function SettingsDrawer({
       updater: (prev: AppSettings) => AppSettings,
       mode: "immediate" | "debounced" = "immediate"
     ) => {
-      const next = updater(latestDraftRef.current);
+      const prev = latestDraftRef.current;
+      const next = updater(prev);
+      if (next.excludeFromCapture !== prev.excludeFromCapture) {
+        dirtyExternalRef.current.excludeFromCapture += 1;
+      }
+      if (
+        next.voiceAppRouting !== prev.voiceAppRouting &&
+        JSON.stringify(next.voiceAppRouting) !==
+          JSON.stringify(prev.voiceAppRouting)
+      ) {
+        dirtyExternalRef.current.voiceAppRouting += 1;
+      }
+      if (next.anchorPill?.enabled !== prev.anchorPill?.enabled) {
+        dirtyExternalRef.current.anchorPillEnabled += 1;
+      }
       latestDraftRef.current = next;
       setDraft(next);
       if (saveTimerRef.current !== null) {
@@ -1573,6 +1818,72 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       }))
                     }
                   />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="HUD Window Size"
+                description="Choose the default expanded size for the HUD so your Activity Log and live Transcript are comfortable to read."
+                icon={<Maximize2 className="h-3.5 w-3.5 text-sky-400" />}
+              >
+                <SettingRow
+                  settingId="hud-window-size"
+                  highlighted={highlightedSettingId === "hud-window-size"}
+                  title="Default window size"
+                  description="Applies immediately and whenever you expand the HUD. You can still drag the edges to resize anytime."
+                  vertical
+                >
+                  <div
+                    role="radiogroup"
+                    aria-label="Default HUD window size"
+                    className="grid grid-cols-2 gap-1.5"
+                  >
+                    {HUD_WINDOW_SIZE_PRESETS.map((preset) => {
+                      const active =
+                        (draft.hudWindowSize ?? "standard") === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          data-testid={`hud-window-size-${preset.id}`}
+                          onClick={() => {
+                            commitDraft((prev) => ({
+                              ...prev,
+                              hudWindowSize: preset.id,
+                            }));
+                            void api.applyHudWindowSizePreset?.(preset.id);
+                          }}
+                          className={`flex flex-col items-start rounded-lg border px-2.5 py-2 text-left transition ${
+                            active
+                              ? "border-sky-400/55 bg-sky-500/18 text-sky-50 ring-1 ring-sky-400/30"
+                              : "border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/20 hover:bg-white/[0.06] hover:text-white"
+                          }`}
+                        >
+                          <div className="flex w-full items-center justify-between gap-1.5">
+                            <span className="text-[11px] font-semibold">
+                              {preset.label}
+                            </span>
+                            <span
+                              className={`font-mono text-[9.5px] ${
+                                active ? "text-sky-200" : "text-slate-400"
+                              }`}
+                            >
+                              {preset.width}×{preset.height}
+                            </span>
+                          </div>
+                          <span
+                            className={`mt-0.5 text-[9.5px] leading-snug ${
+                              active ? "text-sky-200/85" : "text-slate-500"
+                            }`}
+                          >
+                            {preset.hint}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </SettingRow>
               </SettingCard>
 
@@ -2811,19 +3122,11 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   title="Focus-Armed Always-On Voice Type"
                   description={
                     <span>
-                      Always on by default in silent local Silero VAD standby (0% GPU) — automatically dictates + Smart Auto-Submits whenever you speak inside an editable text field. Never types on reading pages, password fields, or during Call Mode. Mute anytime from the HUD, tray, or{" "}
+                      Always on by default in silent local Silero VAD standby (0% GPU) — automatically dictates + Smart Auto-Submits whenever you speak inside an editable text field. Never types on reading pages, password fields, or during Call Mode. Mute or unmute anytime from the HUD, tray, or{" "}
                       <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[9.5px] text-emerald-200">
-                        {formatHotkey(
-                          draft.hotkeys.toggleVoiceMute,
-                          "Alt+Shift+M",
-                          isMac
-                        )}
-                      </kbd>{" "}
-                      (closes mic completely);{" "}
-                      <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[9.5px] text-slate-200">
                         {formatHotkey(draft.hotkeys.pushToTalk, "Alt+Space", isMac)}
                       </kbd>{" "}
-                      always starts or stops manual dictation.
+                      (closes mic completely; turns back into Push-to-Talk if Always-On is turned off).
                     </span>
                   }
                   vertical
@@ -2987,7 +3290,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   title="My Voiceprint (Voice Lock)"
                   description={
                     <span>
-                      Recognize only your voice using Apple Neural Engine (&lt;2 ms, 0% GPU) so YouTube, podcasts, or nearby speakers never wake Always-On dictation or type into your apps. Enrollment clips can also be saved locally as gold data for Whisper LoRA fine-tuning.
+                      Recognize only your voice using Apple Neural Engine (&lt;2 ms, 0% GPU) so YouTube, podcasts, or nearby speakers never wake Always-On dictation or type into your apps.
                     </span>
                   }
                   vertical
@@ -3037,14 +3340,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             ? "Apple Neural Engine 192-D CAM++ ready (~1.7 ms)"
                             : `Active backend: ${
                                 ownerVoiceStatus?.activeBackendId ?? "initializing…"
-                              }`}{" "}
-                          ·{" "}
-                          {ownerVoiceStatus?.enrollmentClipsSaved ?? 0} gold
-                          fine-tuning{" "}
-                          {(ownerVoiceStatus?.enrollmentClipsSaved ?? 0) === 1
-                            ? "clip"
-                            : "clips"}{" "}
-                          saved
+                              }`}
                         </div>
                       </div>
                       {ownerVoiceStatus?.enrolled && (
@@ -3052,8 +3348,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           type="button"
                           disabled={ownerCaptureMode !== "idle"}
                           onClick={async () => {
+                            ownerWavPlayback.stop();
                             setOwnerVoiceFeedback(null);
                             setOwnerTestResult(null);
+                            setOwnerLastSampleWav(null);
                             try {
                               const next = await api.clearOwnerVoiceprint();
                               setOwnerVoiceStatus(next);
@@ -3066,7 +3364,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 },
                               }));
                               setOwnerVoiceFeedback({
-                                text: "Voiceprint cleared. Saved gold fine-tuning clips were kept in your local voice dataset.",
+                                text: "Voiceprint cleared.",
                                 tone: "ok",
                               });
                             } catch (err) {
@@ -3112,6 +3410,25 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         &ldquo;{OWNER_VOICE_PROMPTS[ownerPromptIdx]}&rdquo;
                       </div>
 
+                      {(ownerCaptureMode === "enroll" ||
+                        ownerCaptureMode === "test") && (
+                        <div className="mt-2">
+                          <LiveVoiceWaveform
+                            tone={ownerCaptureMode}
+                            idleLabel={
+                              ownerCaptureMode === "test"
+                                ? `Speak now… auto-playing back in ${ownerTestCountdownSecs}s`
+                                : "Recording… read the sentence above"
+                            }
+                            activeLabel={
+                              ownerCaptureMode === "test"
+                                ? `Hearing audio… playing back in ${ownerTestCountdownSecs}s`
+                                : "Hearing your voice — keep reading"
+                            }
+                          />
+                        </div>
+                      )}
+
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         {ownerCaptureMode === "enroll" ? (
                           <>
@@ -3123,7 +3440,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 try {
                                   const res = await api.finishOwnerVoiceSample(
                                     OWNER_VOICE_PROMPTS[ownerPromptIdx],
-                                    ownerSaveForTraining
+                                    true
                                   );
                                   setOwnerVoiceStatus(res.status);
                                   setOwnerPromptIdx(
@@ -3151,11 +3468,19 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                           res.similarityToExisting * 100
                                         )}% match to existing voiceprint`
                                       : "";
-                                  const clipText = res.clipId
-                                    ? " · saved as gold LoRA clip"
-                                    : "";
+                                  setOwnerLastSampleWav(
+                                    res.playbackWavBase64 ?? null
+                                  );
+                                  if (res.clipId && res.playbackWavBase64) {
+                                    const clipId = res.clipId;
+                                    const wavB64 = res.playbackWavBase64;
+                                    setOwnerPreloadedClipWavs((prev) => ({
+                                      ...prev,
+                                      [clipId]: wavB64,
+                                    }));
+                                  }
                                   setOwnerVoiceFeedback({
-                                    text: `Sample #${res.status.sampleCount} saved (${res.durationSecs.toFixed(1)}s${simText}${clipText}).`,
+                                    text: `Sample #${res.status.sampleCount} saved (${res.durationSecs.toFixed(1)}s${simText}).`,
                                     tone: "ok",
                                   });
                                 } catch (err) {
@@ -3190,37 +3515,16 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                               <X className="h-3 w-3" />
                               Cancel
                             </button>
-                            <span className="inline-flex items-center gap-1 text-[10px] text-rose-300">
-                              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />
-                              Recording… read the sentence above
-                            </span>
                           </>
                         ) : ownerCaptureMode === "test" ? (
                           <>
                             <button
                               type="button"
-                              onClick={async () => {
-                                setOwnerCaptureMode("saving");
-                                setOwnerVoiceFeedback(null);
-                                try {
-                                  const res = await api.testOwnerVoiceMatch();
-                                  setOwnerTestResult(res);
-                                } catch (err) {
-                                  setOwnerVoiceFeedback({
-                                    text:
-                                      err instanceof Error
-                                        ? err.message
-                                        : String(err),
-                                    tone: "err",
-                                  });
-                                } finally {
-                                  setOwnerCaptureMode("idle");
-                                }
-                              }}
+                              onClick={() => void handleFinishOwnerVoiceTest()}
                               className="inline-flex items-center gap-1.5 rounded-md border border-sky-400/50 bg-sky-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-sky-100 transition hover:bg-sky-500/30"
                             >
                               <Check className="h-3 w-3" />
-                              Stop &amp; Score Match
+                              Stop &amp; Play Now
                             </button>
                             <button
                               type="button"
@@ -3237,10 +3541,6 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                               <X className="h-3 w-3" />
                               Cancel
                             </button>
-                            <span className="inline-flex items-center gap-1 text-[10px] text-sky-300">
-                              <span className="h-2 w-2 animate-pulse rounded-full bg-sky-400" />
-                              Listening… say anything or play YouTube audio to test
-                            </span>
                           </>
                         ) : (
                           <>
@@ -3248,8 +3548,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                               type="button"
                               disabled={ownerCaptureMode === "saving"}
                               onClick={async () => {
+                                ownerWavPlayback.stop();
                                 setOwnerVoiceFeedback(null);
                                 setOwnerTestResult(null);
+                                setOwnerLastSampleWav(null);
                                 try {
                                   await api.startOwnerVoiceCapture();
                                   setOwnerCaptureMode("enroll");
@@ -3285,6 +3587,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 type="button"
                                 disabled={ownerCaptureMode === "saving"}
                                 onClick={async () => {
+                                  ownerWavPlayback.stop();
                                   setOwnerVoiceFeedback(null);
                                   setOwnerTestResult(null);
                                   try {
@@ -3310,21 +3613,9 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         )}
                       </div>
 
-                      <label className="mt-2 flex cursor-pointer items-center gap-2 text-[10px] text-slate-300">
-                        <input
-                          type="checkbox"
-                          checked={ownerSaveForTraining}
-                          onChange={(e) =>
-                            setOwnerSaveForTraining(e.target.checked)
-                          }
-                          className="h-3.5 w-3.5 rounded border-white/20 bg-black/40 accent-emerald-400"
-                        />
-                        Archive enrollment clips locally (0600 WAV + gold text) for future Whisper LoRA fine-tuning
-                      </label>
-
                       {ownerVoiceFeedback && (
                         <div
-                          className={`mt-2 rounded-md border px-2 py-1 text-[10px] ${
+                          className={`mt-2 flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10px] ${
                             ownerVoiceFeedback.tone === "ok"
                               ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
                               : ownerVoiceFeedback.tone === "warn"
@@ -3332,35 +3623,96 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 : "border-rose-400/30 bg-rose-500/10 text-rose-200"
                           }`}
                         >
-                          {ownerVoiceFeedback.text}
+                          <span className="min-w-0">{ownerVoiceFeedback.text}</span>
+                          {ownerVoiceFeedback.tone === "ok" &&
+                            ownerLastSampleWav && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  ownerWavPlayback.toggle(
+                                    ownerLastSampleWav,
+                                    "sample"
+                                  )
+                                }
+                                className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-300/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-100 transition hover:bg-emerald-500/25"
+                              >
+                                {ownerWavPlayback.playingKey === "sample" ? (
+                                  <>
+                                    <Square className="h-2.5 w-2.5 fill-current" />
+                                    Stop
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 className="h-2.5 w-2.5" />
+                                    Play
+                                  </>
+                                )}
+                              </button>
+                            )}
                         </div>
                       )}
 
                       {ownerTestResult && (
                         <div
-                          className={`mt-2 rounded-md border px-2 py-1.5 text-[10px] ${
+                          className={`mt-2 flex items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-[10px] ${
                             ownerTestResult.matched
                               ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-100"
                               : "border-amber-400/35 bg-amber-500/15 text-amber-100"
                           }`}
                         >
-                          <span className="font-semibold">
-                            {ownerTestResult.matched
-                              ? "Matched your voice"
-                              : "Did not match your voice"}
-                          </span>{" "}
-                          · similarity{" "}
-                          <span className="font-mono">
-                            {Math.round(ownerTestResult.similarity * 100)}%
-                          </span>{" "}
-                          (threshold{" "}
-                          <span className="font-mono">
-                            {Math.round(ownerTestResult.threshold * 100)}%
+                          <span className="min-w-0">
+                            <span className="font-semibold">
+                              {ownerTestResult.matched
+                                ? "Matched your voice"
+                                : "Did not match your voice"}
+                            </span>{" "}
+                            · similarity{" "}
+                            <span className="font-mono">
+                              {Math.round(ownerTestResult.similarity * 100)}%
+                            </span>{" "}
+                            (threshold{" "}
+                            <span className="font-mono">
+                              {Math.round(ownerTestResult.threshold * 100)}%
+                            </span>
+                            , {ownerTestResult.durationSecs.toFixed(1)}s)
                           </span>
-                          , {ownerTestResult.durationSecs.toFixed(1)}s)
+                          {ownerTestResult.playbackWavBase64 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                ownerWavPlayback.toggle(
+                                  ownerTestResult.playbackWavBase64!,
+                                  "test"
+                                )
+                              }
+                              className="inline-flex shrink-0 items-center gap-1 rounded border border-white/20 bg-white/10 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-white/20"
+                            >
+                              {ownerWavPlayback.playingKey === "test" ? (
+                                <>
+                                  <Square className="h-2.5 w-2.5 fill-current" />
+                                  Stop
+                                </>
+                              ) : (
+                                <>
+                                  <Volume2 className="h-2.5 w-2.5" />
+                                  Replay
+                                </>
+                              )}
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
+
+                    {ownerVoiceStatus?.enrollmentClips &&
+                      ownerVoiceStatus.enrollmentClips.length > 0 && (
+                        <EnrolledVoiceClipsList
+                          clips={ownerVoiceStatus.enrollmentClips}
+                          playback={ownerWavPlayback}
+                          preloadedWavs={ownerPreloadedClipWavs}
+                          disabled={ownerCaptureMode !== "idle"}
+                        />
+                      )}
 
                     {ownerVoiceStatus?.enrolled && (
                       <div className="space-y-2">
@@ -3448,6 +3800,25 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       commitDraft((prev) => ({
                         ...prev,
                         stt: { ...prev.stt, enableVad },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  settingId="voice-speak-replies"
+                  highlighted={highlightedSettingId === "voice-speak-replies"}
+                  title="Speak Ask HUD Replies Aloud (Local TTS)"
+                  description="Streams Ask HUD answers sentence-by-sentence to local speech so you can listen without reading the screen. Automatically muted during active meetings, and stops instantly when you start speaking."
+                >
+                  <ToggleSwitch
+                    tone="emerald"
+                    ariaLabel="Speak Ask HUD Replies Aloud"
+                    checked={draft.speakAgentReplies ?? false}
+                    onChange={(speakAgentReplies) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        speakAgentReplies,
                       }))
                     }
                   />
@@ -3594,11 +3965,12 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       </label>
                       <div>
                         <label className="mb-1 block text-[10px] font-medium text-slate-400">
-                          Allowlisted AI / prompt apps (comma-separated)
+                          Allowlisted AI / prompt apps
                         </label>
-                        <input
-                          type="text"
-                          value={(
+                        <ChipInput
+                          ariaLabel="Allowlisted AI / prompt apps"
+                          tone="slate"
+                          values={
                             draft.stt.dictationAutoSubmitApps ?? [
                               "Orca",
                               "Claude",
@@ -3610,19 +3982,26 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                               "Raycast",
                               "Spotlight",
                             ]
-                          ).join(", ")}
-                          onChange={(e) => {
-                            const list = e.target.value
-                              .split(",")
-                              .map((s) => s.trim())
-                              .filter(Boolean);
+                          }
+                          placeholder="Add app name (e.g. Orca, Claude, Cursor)…"
+                          suggestions={[
+                            "Orca",
+                            "Claude",
+                            "ChatGPT",
+                            "Cursor",
+                            "Antigravity",
+                            "Windsurf",
+                            "Perplexity",
+                            "Raycast",
+                            "Spotlight",
+                          ]}
+                          emptyHint="No allowlisted apps — auto-submit is inactive until at least one app is added."
+                          onChange={(dictationAutoSubmitApps) =>
                             commitDraft((prev) => ({
                               ...prev,
-                              stt: { ...prev.stt, dictationAutoSubmitApps: list },
-                            }));
-                          }}
-                          placeholder="Orca, Claude, ChatGPT, Cursor"
-                          className="w-full rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+                              stt: { ...prev.stt, dictationAutoSubmitApps },
+                            }))
+                          }
                         />
                       </div>
                     </div>

@@ -21,6 +21,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Computer HUD Contributors"]
+description = "Local-first floating desktop HUD for screen memory, hands-free voice typing, on-device explanations, and coding agent MCP integration."
+repository = "https://github.com/H-Huang/computer-hud"
+homepage = "https://h-huang.github.io/computer-hud/"
+readme = "README.md"
 
 [workspace.dependencies]
 anyhow = "1"

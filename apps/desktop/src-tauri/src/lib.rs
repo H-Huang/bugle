@@ -10,6 +10,7 @@ mod call_copilot;
 mod commands;
 pub mod dashcam;
 mod dictation;
+mod fast_action;
 pub mod my_data;
 pub mod owner_voice;
 mod prompt_routing;
@@ -73,7 +74,7 @@ pub(crate) use adapters::{
     format_agent_brief, format_agent_prompt, init_adapter_registry, AgentBriefOptions,
 };
 pub(crate) use agent_bus::{
-    complete_once, fire_webhook, load_or_create_mcp_token, start_local_server, stream_completion,
+    complete_once, fire_webhook, load_or_create_mcp_token, serve_local_server, stream_completion,
     BusServerState, SecretStore, VisionMessage,
 };
 pub(crate) use anyhow::Result;
@@ -193,6 +194,10 @@ pub struct AppState {
     pub active_stream_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub call_inspect_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub focused_window: Arc<RwLock<Option<shared_types::ActiveWindowInfo>>>,
+    /// PrivacyGuard redaction reason for `focused_window` *before* its sensitive fields
+    /// (title, URL, context_label) were scrubbed. Preserved so downstream privacy checks
+    /// still know a cached scrubbed window is redacted (e.g., blocked URL / Incognito).
+    pub focused_window_redaction: Arc<RwLock<Option<String>>>,
     /// Last focused video/podcast/media/meeting source so switching browser tabs to a different
     /// video automatically starts a fresh speaker scope without splitting when clicking HUD/IDE.
     pub active_media_scope: Arc<RwLock<Option<MediaSourceScope>>>,
@@ -202,6 +207,7 @@ pub struct AppState {
     pub computer_activity: Arc<RwLock<shared_types::ComputerActivitySnapshot>>,
     pub sent_context_tracker: Arc<Mutex<SentContextTracker>>,
     pub hud_focused: Arc<AtomicBool>,
+    pub prompt_bar_focused: Arc<AtomicBool>,
     pub last_system_speech_at: Arc<Mutex<Option<DateTime<Utc>>>>,
     pub tool_overrides: Arc<RwLock<ToolOverrides>>,
     pub tool_registry: Arc<hud_sdk::ToolRegistry>,
@@ -212,6 +218,8 @@ pub struct AppState {
     live_dictation: Arc<Mutex<Option<LiveDictationSession>>>,
     ask_keyword_listener: Arc<Mutex<Option<AskKeywordListenerSession>>>,
     anchor_pill_dictation: Arc<Mutex<Option<AnchorPillDictationSession>>>,
+    prompt_bar_dictation: Arc<Mutex<Option<PromptBarDictationSession>>>,
+    last_prompt_bar_session_gen: Arc<AtomicU64>,
     recent_dictation_repros: Arc<Mutex<Vec<RecentDictationRepro>>>,
     recent_record_segment_audio: Arc<Mutex<std::collections::VecDeque<RecentRecordSegmentAudio>>>,
     ptt_pressed_at: Arc<Mutex<Option<std::time::Instant>>>,
@@ -230,6 +238,8 @@ pub struct AppState {
     armed_cancel_auto_send_shortcut: Arc<Mutex<Option<Shortcut>>>,
     pub anchor_pill: Arc<Mutex<crate::anchor_pill::AnchorPillRuntime>>,
     pub voice_flag: Arc<Mutex<Option<crate::voice_flag::ActiveVoiceFlagSession>>>,
+    tts_active_card_id: Arc<Mutex<Option<String>>>,
+    tts_watch_gen: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -250,6 +260,58 @@ impl AppState {
 
     pub(crate) fn monotonic_ms(&self) -> u64 {
         self.app_boot_instant.elapsed().as_millis() as u64
+    }
+
+    /// Immediately stops any in-flight or queued local TTS playback and notifies the HUD UI.
+    pub(crate) fn stop_tts_playback(&self) {
+        self.tts_watch_gen.fetch_add(1, Ordering::SeqCst);
+        perception::stop_tts();
+        if self.tts_active_card_id.lock().take().is_some() {
+            let _ = self.events_tx.send(HudEvent::TtsSpeakingChanged {
+                speaking: false,
+                card_id: None,
+            });
+        }
+    }
+
+    /// Builds the TTS config using the user's OpenAI key for streaming neural voice (`gpt-4o-mini-tts`)
+    /// when configured, falling back automatically to native macOS `AVSpeechSynthesizer`.
+    pub(crate) fn tts_speak_config(&self) -> perception::TtsSpeakConfig {
+        perception::TtsSpeakConfig::with_openai_key(self.secrets.get_key("openai"))
+    }
+
+    /// Records the card currently being spoken aloud and watches for natural completion to clear UI state.
+    pub(crate) fn notify_tts_started(&self, card_id: Option<String>) {
+        *self.tts_active_card_id.lock() = card_id.clone();
+        let _ = self.events_tx.send(HudEvent::TtsSpeakingChanged {
+            speaking: true,
+            card_id,
+        });
+        let my_gen = self.tts_watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let state = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let started_at = std::time::Instant::now();
+            // Brief grace window so AVSpeechSynthesizer starts dequeuing on its serial queue.
+            tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+            loop {
+                if state.tts_watch_gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                if !perception::is_tts_speaking()
+                    || started_at.elapsed() > std::time::Duration::from_secs(120)
+                {
+                    if state.tts_watch_gen.load(Ordering::SeqCst) == my_gen {
+                        *state.tts_active_card_id.lock() = None;
+                        let _ = state.events_tx.send(HudEvent::TtsSpeakingChanged {
+                            speaking: false,
+                            card_id: None,
+                        });
+                    }
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+        });
     }
 
     /// Immediately claims the Metal GPU & Whisper priority floor for a starting foreground
@@ -691,84 +753,6 @@ impl Drop for DictationPriorityGuard {
     }
 }
 
-#[cfg(test)]
-mod dictation_priority_tests {
-    use super::*;
-
-    #[test]
-    fn dictation_priority_guard_sets_and_clears_abort_and_grace() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let grace = Arc::new(AtomicU64::new(0));
-        let call_final = Arc::new(AtomicUsize::new(0));
-        let interim_abort = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let boot = std::time::Instant::now();
-
-        {
-            let _g = DictationPriorityGuard::enter_raw(
-                count.clone(),
-                grace.clone(),
-                call_final.clone(),
-                interim_abort.clone(),
-                notify.clone(),
-                boot,
-                true,
-            );
-            assert_eq!(count.load(Ordering::SeqCst), 1);
-            assert!(interim_abort.load(Ordering::SeqCst));
-        }
-        // Streaming guard extends grace so inter-pass gap stays protected.
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-        assert!(grace.load(Ordering::SeqCst) > 0);
-
-        {
-            let _final_g = DictationPriorityGuard::enter_raw(
-                count.clone(),
-                grace.clone(),
-                call_final.clone(),
-                interim_abort.clone(),
-                notify.clone(),
-                boot,
-                false,
-            );
-            assert_eq!(count.load(Ordering::SeqCst), 1);
-            assert!(interim_abort.load(Ordering::SeqCst));
-        }
-        // Final stop guard clears grace and interim abort immediately so call transcription resumes.
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-        assert_eq!(grace.load(Ordering::SeqCst), 0);
-        assert!(!interim_abort.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn dictation_priority_guard_preserves_abort_while_call_final_inflight() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let grace = Arc::new(AtomicU64::new(0));
-        let call_final = Arc::new(AtomicUsize::new(1));
-        let interim_abort = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let boot = std::time::Instant::now();
-
-        {
-            let _g = DictationPriorityGuard::enter_raw(
-                count.clone(),
-                grace.clone(),
-                call_final.clone(),
-                interim_abort.clone(),
-                notify.clone(),
-                boot,
-                false,
-            );
-            assert!(interim_abort.load(Ordering::SeqCst));
-        }
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-        assert!(
-            interim_abort.load(Ordering::SeqCst),
-            "must keep call_interim_abort set while a call finalization is still in flight"
-        );
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use tracing_subscriber::layer::SubscriberExt;
@@ -874,11 +858,13 @@ pub fn run() {
         active_stream_task: Arc::new(Mutex::new(None)),
         call_inspect_task: Arc::new(Mutex::new(None)),
         focused_window: Arc::new(RwLock::new(None)),
+        focused_window_redaction: Arc::new(RwLock::new(None)),
         active_media_scope: Arc::new(RwLock::new(None)),
         recent_windows: Arc::new(Mutex::new(RecentWindowBuffer::new(6))),
         computer_activity: Arc::new(RwLock::new(shared_types::ComputerActivitySnapshot::default())),
         sent_context_tracker: Arc::new(Mutex::new(SentContextTracker::default())),
         hud_focused: Arc::new(AtomicBool::new(false)),
+        prompt_bar_focused: Arc::new(AtomicBool::new(false)),
         last_system_speech_at: Arc::new(Mutex::new(None)),
         tool_overrides: Arc::new(RwLock::new(ToolOverrides::default())),
         tool_registry: Arc::new(hud_sdk::ToolRegistry::new(
@@ -891,6 +877,8 @@ pub fn run() {
         live_dictation: Arc::new(Mutex::new(None)),
         ask_keyword_listener: Arc::new(Mutex::new(None)),
         anchor_pill_dictation: Arc::new(Mutex::new(None)),
+        prompt_bar_dictation: Arc::new(Mutex::new(None)),
+        last_prompt_bar_session_gen: Arc::new(AtomicU64::new(0)),
         recent_dictation_repros: Arc::new(Mutex::new(Vec::new())),
         recent_record_segment_audio: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         ptt_pressed_at: Arc::new(Mutex::new(None)),
@@ -909,6 +897,8 @@ pub fn run() {
         armed_cancel_auto_send_shortcut: Arc::new(Mutex::new(None)),
         anchor_pill: Arc::new(Mutex::new(crate::anchor_pill::AnchorPillRuntime::default())),
         voice_flag: Arc::new(Mutex::new(None)),
+        tts_active_card_id: Arc::new(Mutex::new(None)),
+        tts_watch_gen: Arc::new(AtomicU64::new(0)),
     };
 
     let setup_state = app_state.clone();
@@ -977,6 +967,7 @@ pub fn run() {
             let _ = setup_state.audio.set_input_device(input_device);
             spawn_background_watcher(setup_state.clone());
             crate::dashcam::spawn_dashcam_pruner(setup_state.clone());
+            crate::tools::extensibility::spawn_transcription_lease_sweeper(setup_state.clone());
             spawn_audio_level_poller(setup_state.clone());
             spawn_focused_window_poller(setup_state.clone());
             spawn_vad_consumer(setup_state.clone());
@@ -1018,6 +1009,10 @@ pub fn run() {
                 if let Some(state) = window.try_state::<AppState>() {
                     if window.label() == "main" {
                         state.hud_focused.store(*focused, Ordering::Relaxed);
+                        if !*focused {
+                            state.prompt_bar_focused.store(false, Ordering::Relaxed);
+                        }
+                        let _ = crate::always_on_voice::emit_always_on_voice_status(state.inner());
                     } else if window.label() == crate::anchor_pill::ANCHOR_PILL_WINDOW_LABEL {
                         crate::anchor_pill::on_anchor_window_focus_changed(
                             state.inner(),
@@ -1055,6 +1050,7 @@ pub fn run() {
             owner_voice::cancel_owner_voice_capture,
             owner_voice::finish_owner_voice_sample,
             owner_voice::test_owner_voice_match,
+            owner_voice::get_owner_voice_enrollment_clip_wav,
             owner_voice::clear_owner_voiceprint,
             commands::get_personal_lora_status,
             commands::start_personal_lora_training,
@@ -1103,10 +1099,14 @@ pub fn run() {
             commands::paste_context_to_app,
             commands::start_voice_recording,
             commands::stop_voice_and_submit,
+            commands::set_prompt_bar_focused,
+            commands::cancel_prompt_bar_dictation,
             commands::send_active_ask_voice,
             commands::cancel_active_auto_send,
             commands::get_smart_turn_status,
             commands::cancel_active_stream,
+            commands::stop_tts_speech,
+            commands::speak_card_reply,
             commands::dismiss_card,
             commands::clear_cards,
             commands::trigger_card_action,
@@ -1155,6 +1155,8 @@ pub fn run() {
             my_data::query_my_data_timeline,
             my_data::clear_my_data_store,
             my_data::open_my_data_path,
+            fast_action::run_fast_action,
+            fast_action::execute_fast_action_click,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Computer HUD")
@@ -1174,4 +1176,82 @@ pub fn run() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod dictation_priority_tests {
+    use super::*;
+
+    #[test]
+    fn dictation_priority_guard_sets_and_clears_abort_and_grace() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let grace = Arc::new(AtomicU64::new(0));
+        let call_final = Arc::new(AtomicUsize::new(0));
+        let interim_abort = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let boot = std::time::Instant::now();
+
+        {
+            let _g = DictationPriorityGuard::enter_raw(
+                count.clone(),
+                grace.clone(),
+                call_final.clone(),
+                interim_abort.clone(),
+                notify.clone(),
+                boot,
+                true,
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert!(interim_abort.load(Ordering::SeqCst));
+        }
+        // Streaming guard extends grace so inter-pass gap stays protected.
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(grace.load(Ordering::SeqCst) > 0);
+
+        {
+            let _final_g = DictationPriorityGuard::enter_raw(
+                count.clone(),
+                grace.clone(),
+                call_final.clone(),
+                interim_abort.clone(),
+                notify.clone(),
+                boot,
+                false,
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert!(interim_abort.load(Ordering::SeqCst));
+        }
+        // Final stop guard clears grace and interim abort immediately so call transcription resumes.
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(grace.load(Ordering::SeqCst), 0);
+        assert!(!interim_abort.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dictation_priority_guard_preserves_abort_while_call_final_inflight() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let grace = Arc::new(AtomicU64::new(0));
+        let call_final = Arc::new(AtomicUsize::new(1));
+        let interim_abort = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let boot = std::time::Instant::now();
+
+        {
+            let _g = DictationPriorityGuard::enter_raw(
+                count.clone(),
+                grace.clone(),
+                call_final.clone(),
+                interim_abort.clone(),
+                notify.clone(),
+                boot,
+                false,
+            );
+            assert!(interim_abort.load(Ordering::SeqCst));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(
+            interim_abort.load(Ordering::SeqCst),
+            "must keep call_interim_abort set while a call finalization is still in flight"
+        );
+    }
 }

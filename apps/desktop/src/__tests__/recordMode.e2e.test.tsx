@@ -1835,7 +1835,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
     });
   });
 
-  it("shows Focus-Armed Always-On Voice status pill and toggles mute cleanly across header pill, left rail, and compact mode", async () => {
+  it("shows Focus-Armed Always-On Voice status on the left rail and compact bar without duplicating a header listening chip", async () => {
     const user = userEvent.setup({ delay: null });
     mockApi.getBootstrapState.mockResolvedValue(
       createBootstrap({
@@ -1874,32 +1874,33 @@ describe("Record Mode End-to-End UI Workflows", () => {
 
     render(<App />);
 
-    // 1. Expanded header pill shows inline ⌥⇧M shortcut hint and mutes Always-On Voice
-    const pill = await screen.findByTestId("always-on-voice-pill");
-    expect(pill).toHaveTextContent("Voice Armed");
-    expect(screen.getByTestId("always-on-mute-kbd")).toHaveTextContent("⌥⇧M");
+    // 1. Expanded top header does NOT render the duplicate Always-On listening chip;
+    //    the left-rail Voice Type tile owns simple Mic On / Muted / Live state & 1-click mute toggle.
+    const railTile = await screen.findByTestId("rail-voice-type-btn");
+    expect(screen.queryByTestId("always-on-voice-pill")).not.toBeInTheDocument();
+    expect(railTile).toHaveTextContent("Mic On");
+    expect(railTile).toHaveAttribute("data-mic-state", "unmuted");
 
-    await user.click(pill);
+    await user.click(railTile);
     expect(mockApi.toggleAlwaysOnVoiceMute).toHaveBeenCalledTimes(1);
+    expect(mockApi.startVoiceRecording).not.toHaveBeenCalled();
     await waitFor(() => {
-      expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
-        "Mic Muted"
-      );
+      const tile = screen.getByTestId("rail-voice-type-btn");
+      expect(tile).toHaveTextContent("Muted");
+      expect(tile).toHaveAttribute("data-mic-state", "muted");
     });
 
-    // 2. Left-rail Voice Type tile unmutes Always-On Voice (does not trigger manual PTT)
-    const railTile = screen.getByTestId("rail-voice-type-btn");
-    expect(railTile).toHaveTextContent("Muted");
-    await user.click(railTile);
+    // 2. Clicking the left-rail tile again unmutes Always-On Voice
+    await user.click(screen.getByTestId("rail-voice-type-btn"));
     expect(mockApi.toggleAlwaysOnVoiceMute).toHaveBeenCalledTimes(2);
     expect(mockApi.startVoiceRecording).not.toHaveBeenCalled();
     await waitFor(() => {
-      expect(screen.getByTestId("rail-voice-type-btn")).toHaveTextContent(
-        "Armed"
-      );
+      const tile = screen.getByTestId("rail-voice-type-btn");
+      expect(tile).toHaveTextContent("Mic On");
+      expect(tile).toHaveAttribute("data-mic-state", "unmuted");
     });
 
-    // 3. Compact Mode exposes 1-click Mute/Unmute button
+    // 3. Compact Mode still exposes 1-click Mute/Unmute button
     const collapseBtn = screen.getByRole("button", { name: /Collapse HUD/i });
     await user.click(collapseBtn);
     const compactMuteBtn = await screen.findByTestId("compact-always-on-mute-btn");
@@ -1913,7 +1914,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
       );
     });
 
-    // 4. Expand back and verify live backend event transitions pill to specific Standby reason
+    // 4. Expand back and verify live backend events update the left-rail tile & tooltip reason
     await user.click(screen.getByRole("button", { name: /Expand HUD/i }));
     emitHudEvent({
       type: "alwaysOnVoiceStatusChanged",
@@ -1926,12 +1927,16 @@ describe("Record Mode End-to-End UI Workflows", () => {
       },
     });
     await waitFor(() => {
-      expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
-        "Focus text box"
+      const tile = screen.getByTestId("rail-voice-type-btn");
+      expect(tile).toHaveTextContent("Mic On");
+      expect(tile).not.toHaveTextContent("Standby");
+      expect(tile).toHaveAttribute("data-mic-state", "unmuted");
+      expect(tile).toHaveAttribute(
+        "title",
+        expect.stringContaining("Standby · Focus a text input")
       );
     });
 
-    // Also verify active meeting context shows explicit Meeting pause reason
     emitHudEvent({
       type: "alwaysOnVoiceStatusChanged",
       data: {
@@ -1943,12 +1948,12 @@ describe("Record Mode End-to-End UI Workflows", () => {
       },
     });
     await waitFor(() => {
-      expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
-        "Paused · Meeting"
+      expect(screen.getByTestId("rail-voice-type-btn")).toHaveAttribute(
+        "title",
+        expect.stringContaining("Paused · Active meeting")
       );
     });
 
-    // And Transcript "Your Mic" active shows Call mic pause reason
     emitHudEvent({
       type: "alwaysOnVoiceStatusChanged",
       data: {
@@ -1960,9 +1965,32 @@ describe("Record Mode End-to-End UI Workflows", () => {
       },
     });
     await waitFor(() => {
-      expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
-        "Paused · Transcript Mic"
+      const tile = screen.getByTestId("rail-voice-type-btn");
+      expect(tile).toHaveAttribute(
+        "title",
+        expect.stringContaining("Paused · Transcript mic active")
       );
+      expect(tile).toHaveAttribute("data-mic-state", "unmuted");
+      expect(tile).toHaveTextContent("Mic On");
+    });
+
+    // 5. Actively listening shows unmistakable LIVE waveform state (never MicOff)
+    emitHudEvent({
+      type: "alwaysOnVoiceStatusChanged",
+      data: {
+        enabled: true,
+        muted: false,
+        armed: true,
+        active: true,
+        reason: "Listening · Orca",
+      },
+    });
+    await waitFor(() => {
+      const tile = screen.getByTestId("rail-voice-type-btn");
+      expect(tile).toHaveAttribute("data-mic-state", "listening");
+      expect(tile).toHaveTextContent("Listening");
+      expect(tile).toHaveTextContent("Live");
+      expect(tile.querySelector('[title="Live microphone input"]')).not.toBeNull();
     });
   });
 
@@ -1982,7 +2010,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
     );
 
     render(<App />);
-    await screen.findByTestId("always-on-voice-pill");
+    await screen.findByTestId("rail-voice-type-btn");
 
     // Toggle shortcut hints via header Keyboard button
     await user.click(
@@ -1992,8 +2020,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
     const legend = await screen.findByTestId("shortcut-legend-strip");
     expect(legend).toHaveTextContent("Keyboard Shortcuts");
     expect(legend).toHaveTextContent("Mute Always-On");
-    expect(legend).toHaveTextContent("Push-to-Talk");
-    expect(legend).toHaveTextContent("⌥⇧M");
+    expect(legend).toHaveTextContent("⌥Space");
     expect(legend).toHaveTextContent("Pause Dashcam");
     expect(legend).toHaveTextContent("⌥P");
     expect(legend).toHaveTextContent("Save Clip");
@@ -2008,7 +2035,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
     expect(legend).toHaveTextContent("⌥C");
 
     // Left rail tiles and PromptBar buttons show crisp inline <Keycap> hints without cluttering narrow top-bar icons
-    expect(screen.getByTestId("rail-voice-type-btn")).toHaveTextContent("⌥⇧M");
+    expect(screen.getByTestId("rail-voice-type-btn")).toHaveTextContent("⌥Space");
     expect(
       screen.getByRole("button", { name: "Save Dashcam clip or session" })
     ).toHaveTextContent("⌥B");
@@ -2030,6 +2057,60 @@ describe("Record Mode End-to-End UI Workflows", () => {
 
     fireEvent.keyDown(window, { altKey: true, code: "KeyB", key: "∫" });
     expect(await screen.findByTestId("dashcam-save-popover")).toBeInTheDocument();
+  });
+
+  it("expands from compact mode (or closes Settings) on global shortcutHintsToggled (Option+S) and restores compact on close", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    await screen.findByRole("button", { name: /Collapse HUD/i });
+
+    // Collapse to compact pill first
+    await user.click(screen.getByRole("button", { name: /Collapse HUD/i }));
+    await waitFor(() => {
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 44, 248);
+    });
+    mockApi.setCompactMode.mockClear();
+
+    // Global ⌥S while compact expands HUD and reveals shortcut legend + badges
+    act(() => {
+      emitHudEvent({ type: "shortcutHintsToggled" });
+    });
+    await waitFor(() => {
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(false);
+    });
+    expect(await screen.findByTestId("shortcut-legend-strip")).toBeInTheDocument();
+
+    // Pressing ⌥S again hides shortcuts and collapses back to compact pill
+    mockApi.setCompactMode.mockClear();
+    act(() => {
+      emitHudEvent({ type: "shortcutHintsToggled" });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("shortcut-legend-strip")).not.toBeInTheDocument();
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 44, 248);
+    });
+
+    // Expanding via ⌥S from compact and dismissing with Escape also restores compact mode
+    mockApi.setCompactMode.mockClear();
+    act(() => {
+      emitHudEvent({ type: "shortcutHintsToggled" });
+    });
+    expect(await screen.findByTestId("shortcut-legend-strip")).toBeInTheDocument();
+    mockApi.setCompactMode.mockClear();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("shortcut-legend-strip")).not.toBeInTheDocument();
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 44, 248);
+    });
+
+    // Expand manually, open Settings, then press ⌥S -> closes Settings & shows shortcuts
+    await user.click(screen.getByRole("button", { name: /Expand HUD/i }));
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.queryByTestId("shortcut-legend-strip")).not.toBeInTheDocument();
+    act(() => {
+      emitHudEvent({ type: "shortcutHintsToggled" });
+    });
+    expect(await screen.findByTestId("shortcut-legend-strip")).toBeInTheDocument();
   });
 
   it("renders the hybrid Voice Flag capture pill (speak or type override) and shows transcribed note in saved toast", async () => {
@@ -2138,6 +2219,148 @@ describe("Record Mode End-to-End UI Workflows", () => {
     await user.click(screen.getByRole("button", { name: "Expand HUD" }));
     await waitFor(() => {
       expect(mockApi.setCompactMode).toHaveBeenCalledWith(false);
+    });
+  });
+
+  it("preserves expanded or collapsed HUD state across Chrome and workspace focus switches without auto-collapsing", async () => {
+    const user = userEvent.setup({ delay: null });
+    const chromeWindow = {
+      appName: "Google Chrome",
+      bundleId: "com.google.Chrome",
+      windowTitle: "MDN Web Docs",
+      url: "https://developer.mozilla.org/",
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    };
+    const orcaWindow = {
+      appName: "Orca",
+      bundleId: "com.stablyai.orca",
+      windowTitle: "Orca",
+      url: null,
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    };
+
+    const boot = createBootstrap({ focusedWindow: chromeWindow });
+    boot.settings.anchorPill = {
+      enabled: true,
+      highlightToAsk: true,
+      ambientPill: true,
+      dwellMs: 1200,
+      preAnswer: false,
+      ...(boot.settings.anchorPill ?? {}),
+    };
+    mockApi.getBootstrapState.mockResolvedValue(boot);
+
+    render(<App />);
+
+    // Starts expanded on Chrome — must NOT auto-collapse.
+    const collapseBtn = await screen.findByRole("button", {
+      name: "Collapse HUD",
+    });
+    expect(mockApi.setCompactMode).not.toHaveBeenCalled();
+
+    // Switching Orca -> Chrome while expanded stays expanded.
+    act(() => {
+      emitHudEvent({
+        type: "focusedWindowChanged",
+        data: { window: orcaWindow, redacted: false, redactionReason: null },
+      });
+      emitHudEvent({
+        type: "focusedWindowChanged",
+        data: { window: chromeWindow, redacted: false, redactionReason: null },
+      });
+    });
+    expect(screen.getByRole("button", { name: "Collapse HUD" })).toBeInTheDocument();
+    expect(mockApi.setCompactMode).not.toHaveBeenCalled();
+
+    // Manually collapsing stays collapsed even when switching Chrome -> Orca -> Chrome.
+    await user.click(collapseBtn);
+    await waitFor(() => {
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 44, 248);
+    });
+    mockApi.setCompactMode.mockClear();
+
+    act(() => {
+      emitHudEvent({
+        type: "focusedWindowChanged",
+        data: { window: orcaWindow, redacted: false, redactionReason: null },
+      });
+      emitHudEvent({
+        type: "focusedWindowChanged",
+        data: { window: chromeWindow, redacted: false, redactionReason: null },
+      });
+    });
+
+    expect(screen.getByRole("button", { name: "Expand HUD" })).toBeInTheDocument();
+    expect(mockApi.setCompactMode).not.toHaveBeenCalledWith(false);
+  });
+
+  it("shows a 1-click 'What am I looking at on this page?' shortcut on Chrome (expanded & compact) and hides it on non-browser apps", async () => {
+    const user = userEvent.setup({ delay: null });
+    const chromeWindow = {
+      appName: "Google Chrome",
+      bundleId: "com.google.Chrome",
+      windowTitle: "Stripe Billing Docs",
+      url: "https://docs.stripe.com/billing",
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    };
+    const orcaWindow = {
+      appName: "Orca",
+      bundleId: "com.stablyai.orca",
+      windowTitle: "Orca",
+      url: null,
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    };
+
+    mockApi.getBootstrapState.mockResolvedValue(
+      createBootstrap({ focusedWindow: chromeWindow, callActive: false })
+    );
+
+    render(<App />);
+
+    // Expanded on Chrome shows the dedicated 1-click shortcut bar.
+    const shortcutBtn = await screen.findByTestId("ask-page-shortcut-btn");
+    expect(shortcutBtn).toHaveTextContent("What am I looking at on this page?");
+
+    await user.click(shortcutBtn);
+    expect(mockApi.captureAndAsk).toHaveBeenCalledWith(
+      "What am I looking at on this page?",
+      undefined
+    );
+
+    // Collapsing on Chrome still exposes the same page shortcut on the compact Camera button.
+    mockApi.captureAndAsk.mockClear();
+    await user.click(screen.getByRole("button", { name: "Collapse HUD" }));
+    const compactPageBtn = await screen.findByRole("button", {
+      name: "What am I looking at on this page?",
+    });
+    await user.click(compactPageBtn);
+    expect(mockApi.captureAndAsk).toHaveBeenCalledWith(
+      "What am I looking at on this page?",
+      undefined
+    );
+
+    // Expanding and switching to Orca hides the browser page shortcut bar.
+    await user.click(screen.getByRole("button", { name: "Expand HUD" }));
+    act(() => {
+      emitHudEvent({
+        type: "focusedWindowChanged",
+        data: { window: orcaWindow, redacted: false, redactionReason: null },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("browser-page-shortcut-bar")).toBeNull();
     });
   });
 

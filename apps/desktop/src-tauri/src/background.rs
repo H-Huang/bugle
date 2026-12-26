@@ -39,10 +39,37 @@ pub(crate) fn emit_whisper_download_progress(
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn is_macos_bundle_path(target: &std::path::Path) -> bool {
+    let Some(ext) = target.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "app"
+            | "pkg"
+            | "mpkg"
+            | "bundle"
+            | "prefpane"
+            | "workflow"
+            | "action"
+            | "plugin"
+            | "component"
+            | "kext"
+            | "framework"
+            | "xpc"
+            | "scptd"
+            | "appex"
+    )
+}
+
 pub(crate) fn open_or_reveal_path_blocking(target: &std::path::Path, reveal_in_folder: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let status = if reveal_in_folder && !target.is_dir() {
+        // Never pass a macOS bundle (.app/.pkg/.bundle/etc.) directly to `open`, because macOS
+        // treats bundles as directories (`is_dir() == true`) and `open <bundle>` executes them.
+        let use_reveal = is_macos_bundle_path(target) || (reveal_in_folder && !target.is_dir());
+        let status = if use_reveal {
             std::process::Command::new("open")
                 .arg("-R")
                 .arg(target)
@@ -107,6 +134,8 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
         prev.abort();
     }
     abort_ask_keyword_listener(state);
+    cancel_anchor_pill_dictation(state, false);
+    cancel_prompt_bar_dictation(state, false);
     set_ask_send_hotkey_armed(state, false);
     if let Some(prev) = state.live_dictation.lock().take() {
         prev.stop_flag.store(true, Ordering::Relaxed);
@@ -244,6 +273,7 @@ pub(crate) fn spawn_idle_model_evictor(state: AppState) {
                 )
             } || state.live_dictation.lock().is_some()
                 || state.anchor_pill_dictation.lock().is_some()
+                || state.prompt_bar_dictation.lock().is_some()
                 || state.ask_keyword_listener.lock().is_some();
 
             let _ = tokio::task::spawn_blocking(move || {
@@ -437,6 +467,7 @@ pub(crate) fn spawn_audio_level_poller(state: AppState) {
         let mut last_sys_status_msg: Option<String> = None;
         let mut was_reconnecting = false;
         let mut last_voice_level: f32 = -1.0;
+        let mut last_enroll_active = false;
         let mut last_call_level: f32 = -1.0;
         let mut last_call_mic = false;
         let mut last_call_auto = false;
@@ -449,6 +480,12 @@ pub(crate) fn spawn_audio_level_poller(state: AppState) {
                 was_reconnecting = false;
                 last_voice_level = -1.0;
                 last_call_level = -1.0;
+                if last_enroll_active {
+                    last_enroll_active = false;
+                    if let Some(app) = state.app_handle.lock().clone() {
+                        let _ = app.emit("owner-voice-level", 0.0_f32);
+                    }
+                }
                 state.audio.set_external_sys_rms(0.0);
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 continue;
@@ -456,34 +493,55 @@ pub(crate) fn spawn_audio_level_poller(state: AppState) {
 
             tokio::time::sleep(std::time::Duration::from_millis(65)).await;
             tick = tick.wrapping_add(1);
-            if state.audio.is_recording() && !state.voice_stopping.load(Ordering::Relaxed) {
+            let enroll_active = state.audio.is_recording()
+                && !state.voice_stopping.load(Ordering::Relaxed)
+                && state.owner_enroll_capture_active.load(Ordering::Relaxed);
+            if enroll_active {
+                last_voice_level = -1.0;
+                last_enroll_active = true;
                 let level = state.audio.current_level();
-                // Skip redundant silent 15 Hz VoiceStateChanged IPC events during quiet pauses.
-                if (level - last_voice_level).abs() >= 0.01 {
-                    last_voice_level = level;
-                    if state.anchor_pill_dictation.lock().is_some() {
-                        if let Some(app) = state.app_handle.lock().clone() {
-                            crate::anchor_pill::emit_anchor_voice(
-                                &app,
-                                &crate::anchor_pill::AnchorPillVoicePayload {
-                                    state: "listening".to_string(),
-                                    level: Some(level),
-                                    partial_text: None,
-                                    final_text: None,
-                                    message: None,
-                                },
-                            );
-                        }
-                    } else {
-                        let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
-                            state: VoiceState::Listening,
-                            level,
-                            message: None,
-                        });
-                    }
+                if let Some(app) = state.app_handle.lock().clone() {
+                    let _ = app.emit("owner-voice-level", level);
                 }
             } else {
-                last_voice_level = -1.0;
+                if last_enroll_active {
+                    last_enroll_active = false;
+                    if let Some(app) = state.app_handle.lock().clone() {
+                        let _ = app.emit("owner-voice-level", 0.0_f32);
+                    }
+                }
+                if state.audio.is_recording()
+                    && !state.voice_stopping.load(Ordering::Relaxed)
+                    && state.voice_flag.lock().is_none()
+                {
+                    let level = state.audio.current_level();
+                    // Skip redundant silent 15 Hz VoiceStateChanged IPC events during quiet pauses.
+                    if (level - last_voice_level).abs() >= 0.01 {
+                        last_voice_level = level;
+                        if state.anchor_pill_dictation.lock().is_some() {
+                            if let Some(app) = state.app_handle.lock().clone() {
+                                crate::anchor_pill::emit_anchor_voice(
+                                    &app,
+                                    &crate::anchor_pill::AnchorPillVoicePayload {
+                                        state: "listening".to_string(),
+                                        level: Some(level),
+                                        partial_text: None,
+                                        final_text: None,
+                                        message: None,
+                                    },
+                                );
+                            }
+                        } else {
+                            let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                                state: VoiceState::Listening,
+                                level,
+                                message: None,
+                            });
+                        }
+                    }
+                } else {
+                    last_voice_level = -1.0;
+                }
             }
             if tick.is_multiple_of(2) && state.is_any_system_audio_session_active() {
                 let sys_status = state.sys_audio.status();
@@ -631,6 +689,7 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                         );
                         if last_key.as_ref() != Some(&key) {
                             *state.focused_window.write() = Some(scrubbed.clone());
+                            *state.focused_window_redaction.write() = redaction_reason.clone();
                             if !redacted {
                                 if let Some(media_scope) = extract_media_source_scope(&scrubbed) {
                                     let scope_changed = {
@@ -1050,40 +1109,74 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
         let app_h = app.clone();
         move |sc_state| match sc_state {
             ShortcutState::Pressed => {
+                if st.voice_flag.lock().is_some()
+                    || st.owner_enroll_capture_active.load(Ordering::SeqCst)
+                {
+                    return;
+                }
                 let is_recording = st.audio.is_recording();
                 let is_auto_armed = st
                     .live_dictation
                     .lock()
                     .as_ref()
-                    .is_some_and(|s| s.auto_armed);
+                    .is_some_and(|s| s.auto_armed)
+                    || st
+                        .prompt_bar_dictation
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|s| s.auto_armed);
                 let anchor_pill_target = !is_recording
                     && crate::anchor_pill::is_dictation_target_active(&st, Some(&app_h));
-                let route_action = if !is_recording && !anchor_pill_target {
+                let prompt_bar_target = !is_recording
+                    && !anchor_pill_target
+                    && is_prompt_bar_dictation_target_active(&st);
+                let route_action = if !is_recording && !anchor_pill_target && !prompt_bar_target {
                     crate::tools::compute_tool_route_state(&st).voice_hotkey_action
                 } else {
                     VoiceHotkeyAction::DictateApp
                 };
 
+                let always_on_enabled = st.settings.read().stt.always_on_voice_type;
+
                 // Context-aware voice hotkey routing:
-                // - When already recording (manual tap-to-dictate or Always-On auto-armed),
-                //   tapping ⌥Space stops & finalizes the active dictation cleanly.
                 // - When the Anchor Pill's follow-up text box is open & focused, ⌥Space dictates
                 //   straight into the Anchor Pill (never stealing attention to the main HUD).
-                // - In a Meeting window (e.g. Zoom) without a manual Dictate override, ⌥Space
-                //   toggles the Meeting Mic instead of accidentally typing into the call app.
-                // - Otherwise, ⌥Space ALWAYS starts Push-to-Talk / Tap-to-Dictate — even when
-                //   Focus-Armed Always-On Voice Type is enabled or muted.
+                // - In a Meeting window (e.g. Zoom) without Anchor Pill focus, ⌥Space toggles
+                //   the Meeting Mic instead of accidentally typing into the call app.
+                // - When Focus-Armed Always-On Voice Type is enabled, ⌥Space is the fast 2-key
+                //   Mute / Unmute toggle (muting also cleanly stops any active auto-armed turn
+                //   and closes the OS microphone immediately).
+                // - When Always-On Voice Type is disabled, ⌥Space starts/stops Push-to-Talk.
                 match resolve_ptt_press_action(
                     is_recording,
                     is_auto_armed,
                     st.ptt_toggle_active.load(Ordering::Relaxed),
                     anchor_pill_target,
+                    always_on_enabled,
                     route_action,
                 ) {
                     PttPressAction::StopActiveDictation => {
                         st.ptt_toggle_active.store(false, Ordering::Relaxed);
                         *st.ptt_pressed_at.lock() = None;
-                        spawn_stop_voice_and_route(st.clone());
+                        request_ptt_stop_or_defer(&st);
+                        return;
+                    }
+                    PttPressAction::ToggleAlwaysOnMute => {
+                        let st_mute = st.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let next = !st_mute.always_on_voice_muted.load(Ordering::Relaxed);
+                            if let Err(err) =
+                                crate::always_on_voice::set_always_on_voice_muted_internal(
+                                    &st_mute, next,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    %err,
+                                    "⌥Space always-on voice mute toggle failed"
+                                );
+                            }
+                        });
                         return;
                     }
                     PttPressAction::IgnoreWhileHeld => {
@@ -1110,6 +1203,7 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                 // Record press timestamp & bump session generation immediately BEFORE showing the
                 // HUD or starting CoreAudio so shortcut thread never blocks and hold vs tap timing stays exact.
                 let pressed_at = std::time::Instant::now();
+                st.stop_tts_playback();
                 *st.ptt_pressed_at.lock() = Some(pressed_at);
                 st.ptt_toggle_active.store(false, Ordering::Relaxed);
                 st.ptt_release_pending.store(false, Ordering::SeqCst);
@@ -1135,18 +1229,25 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                     // hotkey press or UI click cannot race live session creation.
                     match start_res {
                         Ok(()) => {
-                            if st_bg.ptt_release_pending.swap(false, Ordering::SeqCst) {
-                                // User finished a hold-release while CoreAudio was still opening.
-                                drop(_start_guard);
-                                spawn_stop_voice_and_route(st_bg.clone());
+                            if st_bg.voice_session_gen.load(Ordering::SeqCst) != my_gen
+                                || st_bg.voice_flag.lock().is_some()
+                                || st_bg.owner_enroll_capture_active.load(Ordering::SeqCst)
+                            {
+                                st_bg.ptt_release_pending.store(false, Ordering::SeqCst);
+                                if st_bg.voice_flag.lock().is_none()
+                                    && !st_bg.owner_enroll_capture_active.load(Ordering::SeqCst)
+                                {
+                                    let audio = st_bg.audio.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = audio.stop_and_take_pcm_16khz();
+                                    })
+                                    .await;
+                                }
                                 return;
                             }
-                            if st_bg.voice_session_gen.load(Ordering::SeqCst) != my_gen {
-                                let audio = st_bg.audio.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = audio.stop_and_take_pcm_16khz();
-                                })
-                                .await;
+                            if st_bg.ptt_release_pending.load(Ordering::SeqCst) {
+                                // User finished a hold-release while CoreAudio was still opening.
+                                let _ = finish_ptt_start_and_check_release(&st_bg, _start_guard);
                                 return;
                             }
                             let route_to_anchor = anchor_pill_target
@@ -1157,10 +1258,15 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                             if route_to_anchor {
                                 let toggled = st_bg.ptt_toggle_active.load(Ordering::Relaxed);
                                 start_anchor_pill_dictation(&st_bg, &app_bg, my_gen, 0, toggled);
-                                if st_bg.ptt_release_pending.swap(false, Ordering::SeqCst) {
-                                    drop(_start_guard);
-                                    spawn_stop_voice_and_route(st_bg.clone());
-                                }
+                                let _ = finish_ptt_start_and_check_release(&st_bg, _start_guard);
+                                return;
+                            }
+                            let route_to_prompt_bar = prompt_bar_target
+                                || is_prompt_bar_dictation_target_active(&st_bg);
+                            if route_to_prompt_bar {
+                                let toggled = st_bg.ptt_toggle_active.load(Ordering::Relaxed);
+                                start_prompt_bar_dictation(&st_bg, my_gen, 0, toggled, false);
+                                let _ = finish_ptt_start_and_check_release(&st_bg, _start_guard);
                                 return;
                             }
                             let (target_win, force_ask_hud) = resolve_voice_start_target(
@@ -1188,9 +1294,8 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                                     Some(target_win),
                                 );
                             }
-                            if st_bg.ptt_release_pending.swap(false, Ordering::SeqCst) {
-                                drop(_start_guard);
-                                spawn_stop_voice_and_route(st_bg.clone());
+                            if st_bg.ptt_release_pending.load(Ordering::SeqCst) {
+                                let _ = finish_ptt_start_and_check_release(&st_bg, _start_guard);
                                 return;
                             }
                             let toggled = st_bg.ptt_toggle_active.load(Ordering::Relaxed);
@@ -1218,6 +1323,7 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                                     )
                                 }),
                             });
+                            let _ = finish_ptt_start_and_check_release(&st_bg, _start_guard);
                         }
                         Err(err) => {
                             *st_bg.ptt_pressed_at.lock() = None;
@@ -1267,6 +1373,28 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                             );
                             return;
                         }
+                        if st.prompt_bar_dictation.lock().is_some() {
+                            let msg = "Listening · Ask HUD — tap ⌥Space, click mic, or press Enter"
+                                .to_string();
+                            let session_gen = st.last_prompt_bar_session_gen.load(Ordering::SeqCst);
+                            emit_prompt_bar_voice(
+                                &st,
+                                &PromptBarVoicePayload {
+                                    session_gen,
+                                    state: "listening".to_string(),
+                                    partial_text: None,
+                                    final_text: None,
+                                    auto_submit: false,
+                                    message: Some(msg.clone()),
+                                },
+                            );
+                            let _ = st.events_tx.send(HudEvent::VoiceStateChanged {
+                                state: VoiceState::Listening,
+                                level: 0.0,
+                                message: Some(msg),
+                            });
+                            return;
+                        }
                         let is_live = st.live_dictation.lock().is_some();
                         let (stt_cfg, hotkeys) = {
                             let s = st.settings.read();
@@ -1296,11 +1424,7 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                     }
                 } else {
                     st.ptt_toggle_active.store(false, Ordering::Relaxed);
-                    if st.ptt_start_in_flight.load(Ordering::SeqCst) {
-                        st.ptt_release_pending.store(true, Ordering::SeqCst);
-                    } else {
-                        spawn_stop_voice_and_route(st.clone());
-                    }
+                    request_ptt_stop_or_defer(&st);
                 }
             }
         }
@@ -1415,16 +1539,30 @@ pub(crate) fn resolve_ptt_press_action(
     is_auto_armed: bool,
     ptt_toggle_active: bool,
     anchor_pill_target: bool,
+    always_on_voice_enabled: bool,
     route_action: VoiceHotkeyAction,
 ) -> PttPressAction {
+    if anchor_pill_target && !is_recording {
+        return PttPressAction::StartDictation;
+    }
+    if !is_recording && !anchor_pill_target && route_action == VoiceHotkeyAction::ToggleMeetingMic {
+        return PttPressAction::ToggleMeetingMic;
+    }
+    if always_on_voice_enabled {
+        if is_recording && !is_auto_armed {
+            return if ptt_toggle_active {
+                PttPressAction::StopActiveDictation
+            } else {
+                PttPressAction::IgnoreWhileHeld
+            };
+        }
+        return PttPressAction::ToggleAlwaysOnMute;
+    }
     if is_recording {
         if is_auto_armed || ptt_toggle_active {
             return PttPressAction::StopActiveDictation;
         }
         return PttPressAction::IgnoreWhileHeld;
-    }
-    if !anchor_pill_target && route_action == VoiceHotkeyAction::ToggleMeetingMic {
-        return PttPressAction::ToggleMeetingMic;
     }
     PttPressAction::StartDictation
 }

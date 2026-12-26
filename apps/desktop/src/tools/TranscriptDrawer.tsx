@@ -1557,7 +1557,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         if (!activeRef.current) return;
         setMishearError(`Save mishear failed: ${String(err)}`);
       } finally {
-        if (activeRef.current) setSavingWordFix(false);
+        setSavingWordFix(false);
       }
     },
     [onFlagPhrase, recordingContext, savingWordFix, showMishearNotice]
@@ -1642,7 +1642,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       if (!activeRef.current) return;
       setMishearError(`Save correction failed: ${String(err)}`);
     } finally {
-      if (activeRef.current) setSavingWordFix(false);
+      setSavingWordFix(false);
     }
   };
 
@@ -1934,6 +1934,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     setEditingSpeaker(null);
     setSpeakerError(null);
     setReportingMishear(false);
+    setSavingWordFix(false);
     setWordFixTarget(null);
     setWordFixDraft("");
     setWordReplacements([]);
@@ -3281,7 +3282,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         onScroll={handleScroll}
         data-testid="record-transcript-viewport"
         className={`hud-scroll hud-scroll-stable mt-1.5 space-y-1.5 overflow-y-auto rounded-xl border border-white/8 bg-slate-950/65 px-2.5 py-2 select-text ${
-          expandToFill ? "min-h-0 flex-1" : "h-[176px] min-h-[88px] flex-1"
+          expandToFill ? "min-h-0 flex-1" : "h-[220px] min-h-[100px] flex-1"
         }`}
       >
         {viewFilter === "flagged" && flagCount > 0 ? (

@@ -1,8 +1,8 @@
-//! Idempotent schema migrations (v1 -> v7) and startup safety resets for `AppSettings`.
+//! Idempotent schema migrations (v1 -> v8) and startup safety resets for `AppSettings`.
 
 use shared_types::{AppSettings, PromptPreset, SttProviderKind};
 
-/// Applies idempotent schema migrations (v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7) and startup
+/// Applies idempotent schema migrations (v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7 -> v8) and startup
 /// safety resets to a loaded `AppSettings` instance. Returns `true` if any field was modified.
 pub fn migrate_settings_in_place_with_model(
     settings: &mut AppSettings,
@@ -101,6 +101,15 @@ pub fn migrate_settings_in_place_with_model(
         dirty = true;
     }
 
+    // One-time migration for v8: make automatic TTS replies (`speak_agent_replies`) strictly
+    // opt-in so installs that briefly saved `true` during prototyping start muted while still
+    // honoring any explicit user opt-in afterward.
+    if settings.settings_version < 8 {
+        settings.speak_agent_replies = false;
+        settings.settings_version = 8;
+        dirty = true;
+    }
+
     if !settings.presets.iter().any(|p| p.id == "call-copilot") {
         settings.presets.push(PromptPreset {
             id: "call-copilot".to_string(),
@@ -124,10 +133,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrates_v1_through_v7_and_is_idempotent_afterward() {
+    fn migrates_v1_through_v8_and_is_idempotent_afterward() {
         let mut s = AppSettings {
             settings_version: 1,
             click_through: true,
+            speak_agent_replies: true,
             ..Default::default()
         };
         s.stt.provider = SttProviderKind::AppleSpeech;
@@ -141,8 +151,9 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(s.settings_version, 7);
+        assert_eq!(s.settings_version, 8);
         assert!(!s.click_through);
+        assert!(!s.speak_agent_replies);
         assert_eq!(s.stt.provider, SttProviderKind::LocalWhisper);
         assert_eq!(s.stt.model, "large-v3-turbo-q8_0");
         assert_eq!(s.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
@@ -150,11 +161,13 @@ mod tests {
         assert!(s.hotkeys.paste_screenshot.is_empty());
         assert_eq!(s.stt.ask_send_keyword, "submit, send, send it");
 
-        // Second pass is a strict no-op.
+        // Second pass is a strict no-op, even after explicit user opt-in at v8.
+        s.speak_agent_replies = true;
         assert!(!migrate_settings_in_place_with_model(
             &mut s,
             false,
             "large-v3-turbo-q8_0"
         ));
+        assert!(s.speak_agent_replies);
     }
 }

@@ -339,6 +339,13 @@ where
         });
     }
 
+    struct ActiveDownloadGuard(String);
+    impl Drop for ActiveDownloadGuard {
+        fn drop(&mut self) {
+            active_downloads().lock().remove(&self.0);
+        }
+    }
+
     active_downloads().lock().insert(
         spec.id.to_string(),
         DownloadProgress {
@@ -346,6 +353,7 @@ where
             total_bytes: Some(spec.size_mb * 1024 * 1024),
         },
     );
+    let _download_guard = ActiveDownloadGuard(spec.id.to_string());
 
     let result = async {
         let client = reqwest::Client::builder()
@@ -380,7 +388,7 @@ where
     }
     .await;
 
-    active_downloads().lock().remove(spec.id);
+    drop(_download_guard);
     result?;
 
     Ok(EmbeddedLlmModelInfo {
@@ -747,9 +755,7 @@ where
         .map_err(|e| anyhow!("token sampling error: {e}"))?;
 
     let mut generated_tokens: Vec<u32> = Vec::with_capacity(max_tokens);
-    let mut decode_stream = loaded
-        .tokenizer
-        .decode_stream(Vec::new(), DecodeOptions::default());
+    let decode_opts = DecodeOptions::default();
     let mut out = String::new();
 
     for step in 0..max_tokens {
@@ -761,10 +767,17 @@ where
         }
 
         generated_tokens.push(next_token);
-        if let Ok(Some(piece)) = decode_stream.step(&[next_token]) {
-            if !piece.is_empty() {
-                out.push_str(&piece);
-                on_delta(&piece);
+        if let Ok(decoded) = loaded.tokenizer.decode(&generated_tokens, &decode_opts) {
+            if !decoded.ends_with(char::REPLACEMENT_CHARACTER)
+                && decoded.len() > out.len()
+                && decoded.is_char_boundary(out.len())
+                && decoded.starts_with(&out)
+            {
+                let piece = &decoded[out.len()..];
+                if !piece.is_empty() {
+                    on_delta(piece);
+                    out.push_str(piece);
+                }
             }
         }
 
@@ -791,6 +804,23 @@ where
         next_token = logits_processor
             .sample(&logits)
             .map_err(|e| anyhow!("token sampling error: {e}"))?;
+    }
+
+    // Flush any remaining valid decoded suffix (e.g. if generation ended right after a multi-byte sequence).
+    if !generated_tokens.is_empty() {
+        if let Ok(decoded) = loaded.tokenizer.decode(&generated_tokens, &decode_opts) {
+            let clean = decoded.trim_end_matches(char::REPLACEMENT_CHARACTER);
+            if clean.len() > out.len()
+                && clean.is_char_boundary(out.len())
+                && clean.starts_with(&out)
+            {
+                let piece = &clean[out.len()..];
+                if !piece.is_empty() {
+                    on_delta(piece);
+                    out.push_str(piece);
+                }
+            }
+        }
     }
 
     let elapsed = started.elapsed().as_secs_f64().max(0.001);

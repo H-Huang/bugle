@@ -573,6 +573,126 @@ char *hud_vision_ocr_image_bytes(const uint8_t *bytes, size_t len) {
     return NULL;
 }
 
+// Runs Apple Vision OCR on PNG/JPEG image bytes and returns JSON array of text boxes
+// in normalized top-left (0..1) image coordinates for fast visual click targeting.
+char *hud_vision_ocr_boxes_image_bytes(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL || len == 0) {
+        return NULL;
+    }
+
+    if (@available(macOS 10.15, *)) {
+        @autoreleasepool {
+            NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
+            if (!data) {
+                return NULL;
+            }
+
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithData:data options:@{}];
+            if (!handler) {
+                return NULL;
+            }
+
+            NSMutableArray<VNRecognizedTextObservation *> *observations = [NSMutableArray array];
+            VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *req, NSError *err) {
+                if (err != nil) {
+                    return;
+                }
+                for (VNRecognizedTextObservation *obs in req.results) {
+                    [observations addObject:obs];
+                }
+            }];
+
+            request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            request.usesLanguageCorrection = NO;
+            request.minimumTextHeight = 0.008f;
+            if (@available(macOS 13.0, *)) {
+                request.automaticallyDetectsLanguage = YES;
+            } else {
+                request.recognitionLanguages = @[@"en-US"];
+            }
+
+            NSError *performError = nil;
+            [handler performRequests:@[request] error:&performError];
+            if (performError != nil || observations.count == 0) {
+                return NULL;
+            }
+
+            NSMutableArray<NSDictionary *> *out = [NSMutableArray arrayWithCapacity:observations.count];
+            for (VNRecognizedTextObservation *obs in observations) {
+                VNRecognizedText *candidate = [[obs topCandidates:1] firstObject];
+                if (!candidate || candidate.confidence < 0.45f) {
+                    continue;
+                }
+                NSString *trimmed = [candidate.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trimmed.length == 0) {
+                    continue;
+                }
+                CGRect box = obs.boundingBox;
+                // Convert Vision bottom-left normalized coords -> top-left normalized coords.
+                double nx = box.origin.x;
+                double ny = 1.0 - (box.origin.y + box.size.height);
+                double nw = box.size.width;
+                double nh = box.size.height;
+                [out addObject:@{
+                    @"text": trimmed,
+                    @"confidence": @((double)candidate.confidence),
+                    @"x": @(nx),
+                    @"y": @(ny),
+                    @"w": @(nw),
+                    @"h": @(nh)
+                }];
+            }
+
+            if (out.count == 0) {
+                return NULL;
+            }
+
+            NSError *jsonError = nil;
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:&jsonError];
+            if (!jsonData || jsonError) {
+                return NULL;
+            }
+            NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+            const char *utf8 = [jsonStr UTF8String];
+            return utf8 ? strdup(utf8) : NULL;
+        }
+    }
+    return NULL;
+}
+
+// Returns the logical screen-point bounds (CGDisplayBounds) of the display containing (cx, cy)
+// (or the main display when has_point is false) for mapping normalized OCR/VLM coordinates.
+bool hud_macos_display_bounds_for_point(
+    bool has_point,
+    double cx,
+    double cy,
+    double *out_x,
+    double *out_y,
+    double *out_w,
+    double *out_h
+) {
+    if (!out_x || !out_y || !out_w || !out_h) {
+        return false;
+    }
+    CGDirectDisplayID displayId = CGMainDisplayID();
+    if (has_point) {
+        CGDirectDisplayID matched = 0;
+        uint32_t count = 0;
+        if (CGGetDisplaysWithPoint(CGPointMake(cx, cy), 1, &matched, &count) == kCGErrorSuccess && count > 0) {
+            displayId = matched;
+        }
+    }
+    CGRect bounds = CGDisplayBounds(displayId);
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        return false;
+    }
+    *out_x = bounds.origin.x;
+    *out_y = bounds.origin.y;
+    *out_w = bounds.size.width;
+    *out_h = bounds.size.height;
+    return true;
+}
+
 // Helper to serialize a CGWindowList window entry into JSON with real NSRunningApplication.bundleIdentifier.
 static char *hud_serialize_window_entry(
     NSString *ownerName,
@@ -690,7 +810,10 @@ char *hud_macos_focused_window(int32_t self_pid) {
             }
         }
 
-        NSDictionary *chosen = frontMatch ?: otherMatch;
+        // When HUD is NOT frontmost, never fall back to a background window (`otherMatch`) if the
+        // frontmost app only has a floating/modal/quick-access window (`layer != 0`, e.g. 1Password
+        // Quick Access) — falling through to `frontApp` below ensures PrivacyGuard still sees it.
+        NSDictionary *chosen = hudIsFront ? otherMatch : frontMatch;
         if (chosen != nil) {
             NSDictionary *bounds = chosen[(id)kCGWindowBounds];
             int32_t pid = [chosen[(id)kCGWindowOwnerPID] intValue];
@@ -2100,6 +2223,219 @@ char *hud_ax_extract_app_windows(int32_t pid, int max_nodes_per_window, int max_
     }
 }
 
+static bool hud_ax_extract_cgpoint(CFTypeRef val, CGPoint *out_pt) {
+    if (!val || CFGetTypeID(val) != AXValueGetTypeID()) {
+        return false;
+    }
+    return AXValueGetValue((AXValueRef)val, kAXValueTypeCGPoint, out_pt);
+}
+
+static bool hud_ax_extract_cgsize(CFTypeRef val, CGSize *out_sz) {
+    if (!val || CFGetTypeID(val) != AXValueGetTypeID()) {
+        return false;
+    }
+    return AXValueGetValue((AXValueRef)val, kAXValueTypeCGSize, out_sz);
+}
+
+static NSString *hud_ax_clean_short_str(CFTypeRef val, NSUInteger maxLen) {
+    if (!val || CFGetTypeID(val) != CFStringGetTypeID()) {
+        return @"";
+    }
+    NSString *s = [(__bridge NSString *)val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length == 0) {
+        return @"";
+    }
+    if (s.length > maxLen) {
+        s = [s substringToIndex:maxLen];
+    }
+    return s;
+}
+
+static void walkAXInteractiveElements(
+    AXUIElementRef element,
+    NSMutableArray<NSDictionary *> *outElements,
+    int depth,
+    int maxDepth,
+    int *visited,
+    int maxNodes,
+    CFAbsoluteTime deadline
+) {
+    if (!element || CFGetTypeID(element) != AXUIElementGetTypeID() ||
+        depth > maxDepth || *visited >= maxNodes ||
+        outElements.count >= 240) {
+        return;
+    }
+    double remaining = deadline - CFAbsoluteTimeGetCurrent();
+    if (remaining <= 0.0) {
+        return;
+    }
+    AXUIElementSetMessagingTimeout(element, (float)fmax(0.03, fmin(0.15, remaining)));
+    (*visited)++;
+
+    static CFArrayRef queryAttrs = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        const void *keys[] = {
+            kAXRoleAttribute,
+            kAXTitleAttribute,
+            kAXDescriptionAttribute,
+            kAXHelpAttribute,
+            kAXValueAttribute,
+            kAXPositionAttribute,
+            kAXSizeAttribute,
+            kAXEnabledAttribute,
+            kAXChildrenAttribute,
+        };
+        queryAttrs = CFArrayCreate(kCFAllocatorDefault, keys, 9, &kCFTypeArrayCallBacks);
+    });
+
+    CFArrayRef values = NULL;
+    AXError err = AXUIElementCopyMultipleAttributeValues(element, queryAttrs, 0, &values);
+    if (err != kAXErrorSuccess || values == NULL) {
+        return;
+    }
+    CFIndex count = CFArrayGetCount(values);
+    if (count < 9) {
+        CFRelease(values);
+        return;
+    }
+
+    NSString *role = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 0), 64);
+    NSString *title = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 1), 160);
+    NSString *desc = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 2), 160);
+    NSString *help = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 3), 160);
+    NSString *valStr = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 4), 120);
+
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    bool hasBounds = hud_ax_extract_cgpoint(CFArrayGetValueAtIndex(values, 5), &pt)
+        && hud_ax_extract_cgsize(CFArrayGetValueAtIndex(values, 6), &sz);
+
+    BOOL enabled = YES;
+    CFTypeRef enabledVal = CFArrayGetValueAtIndex(values, 7);
+    if (enabledVal && CFGetTypeID(enabledVal) == CFBooleanGetTypeID()) {
+        enabled = CFBooleanGetValue((CFBooleanRef)enabledVal) ? YES : NO;
+    }
+
+    bool hasText = (title.length > 0 || desc.length > 0 || help.length > 0 || valStr.length > 0);
+    bool isUsefulRole =
+        [role isEqualToString:@"AXButton"] ||
+        [role isEqualToString:@"AXLink"] ||
+        [role isEqualToString:@"AXMenuItem"] ||
+        [role isEqualToString:@"AXMenuButton"] ||
+        [role isEqualToString:@"AXMenuBarItem"] ||
+        [role isEqualToString:@"AXTab"] ||
+        [role isEqualToString:@"AXRadioButton"] ||
+        [role isEqualToString:@"AXCheckBox"] ||
+        [role isEqualToString:@"AXPopUpButton"] ||
+        [role isEqualToString:@"AXComboBox"] ||
+        [role isEqualToString:@"AXTextField"] ||
+        [role isEqualToString:@"AXTextArea"] ||
+        [role isEqualToString:@"AXSearchField"] ||
+        [role isEqualToString:@"AXToolbarButton"] ||
+        [role isEqualToString:@"AXDisclosureTriangle"] ||
+        [role isEqualToString:@"AXRow"] ||
+        [role isEqualToString:@"AXCell"] ||
+        [role isEqualToString:@"AXStaticText"] ||
+        ([role isEqualToString:@"AXGroup"] && (title.length > 0 || desc.length > 0));
+
+    if (hasBounds && hasText && isUsefulRole &&
+        sz.width >= 6.0 && sz.height >= 6.0 &&
+        sz.width <= 3200.0 && sz.height <= 1800.0) {
+        [outElements addObject:@{
+            @"role": role,
+            @"title": title,
+            @"description": desc,
+            @"help": help,
+            @"value": valStr,
+            @"x": @(pt.x),
+            @"y": @(pt.y),
+            @"w": @(sz.width),
+            @"h": @(sz.height),
+            @"enabled": @(enabled)
+        }];
+    }
+
+    CFTypeRef childrenVal = CFArrayGetValueAtIndex(values, 8);
+    if (childrenVal && CFGetTypeID(childrenVal) == CFArrayGetTypeID()) {
+        CFArrayRef children = (CFArrayRef)childrenVal;
+        CFIndex childCount = CFArrayGetCount(children);
+        CFIndex limit = childCount > 64 ? 64 : childCount;
+        for (CFIndex i = 0; i < limit; i++) {
+            if (*visited >= maxNodes || outElements.count >= 240 ||
+                CFAbsoluteTimeGetCurrent() >= deadline) {
+                break;
+            }
+            const void *childRef = CFArrayGetValueAtIndex(children, i);
+            if (!childRef || CFGetTypeID(childRef) != AXUIElementGetTypeID()) {
+                continue;
+            }
+            walkAXInteractiveElements(
+                (AXUIElementRef)childRef,
+                outElements,
+                depth + 1,
+                maxDepth,
+                visited,
+                maxNodes,
+                deadline
+            );
+        }
+    }
+
+    CFRelease(values);
+}
+
+// Lists interactive/labeled AX UI elements with exact screen-point bounds in the focused window
+// of `pid` (never queries self pid). Bounded by a 260ms wall-clock budget.
+char *hud_ax_list_interactive_elements(int32_t pid, int max_nodes) {
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
+        return NULL;
+    }
+
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) {
+            return NULL;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.20f);
+
+        CFTypeRef windowRef = NULL;
+        AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &windowRef);
+        if (err != kAXErrorSuccess || windowRef == NULL) {
+            CFRelease(app);
+            return NULL;
+        }
+
+        AXUIElementRef win = (AXUIElementRef)windowRef;
+        AXUIElementSetMessagingTimeout(win, 0.20f);
+
+        NSMutableArray<NSDictionary *> *elements = [NSMutableArray array];
+        int visited = 0;
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.26;
+        walkAXInteractiveElements(
+            win,
+            elements,
+            0,
+            12,
+            &visited,
+            max_nodes > 0 ? max_nodes : 450,
+            deadline
+        );
+
+        CFRelease(windowRef);
+        CFRelease(app);
+
+        NSError *jsonError = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:elements options:0 error:&jsonError];
+        if (!jsonData || jsonError) {
+            return NULL;
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
+    }
+}
+
 static NSString *trimConciseAX(NSString *raw) {
     if (raw == nil) return nil;
     NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -2795,6 +3131,143 @@ bool hud_macos_paste_to_pid(int32_t target_pid, bool press_enter) {
             if (retUp) CFRelease(retUp);
         }
 
+        CFRelease(source);
+        return true;
+    }
+}
+
+// Moves cursor to logical screen point (x, y) and performs a left (button=0) or right (button=1)
+// click (`click_count` = 1 or 2). Activates `target_pid` first when > 0 and not self.
+bool hud_macos_click_point(
+    int32_t target_pid,
+    double x,
+    double y,
+    int32_t button,
+    int32_t click_count
+) {
+    if (!AXIsProcessTrusted()) {
+        return false;
+    }
+    if (!isfinite(x) || !isfinite(y)) {
+        return false;
+    }
+
+    @autoreleasepool {
+        if (target_pid > 0 && target_pid != (int32_t)getpid()) {
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
+            if (app != nil && !app.isActive) {
+                dispatch_block_t activateBlock = ^{
+                    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                };
+                if ([NSThread isMainThread]) {
+                    activateBlock();
+                } else {
+                    dispatch_sync(dispatch_get_main_queue(), activateBlock);
+                }
+                usleep(80000);
+            }
+        }
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!source) {
+            return false;
+        }
+
+        CGPoint pt = CGPointMake(x, y);
+        CGEventType downType = (button == 1) ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+        CGEventType upType = (button == 1) ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
+        CGMouseButton cgBtn = (button == 1) ? kCGMouseButtonRight : kCGMouseButtonLeft;
+        int count = (click_count >= 2 && button == 0) ? 2 : 1;
+
+        CGEventRef move = CGEventCreateMouseEvent(source, kCGEventMouseMoved, pt, cgBtn);
+        if (move) {
+            CGEventPost(kCGHIDEventTap, move);
+            CFRelease(move);
+            usleep(18000);
+        }
+
+        for (int i = 1; i <= count; i++) {
+            CGEventRef down = CGEventCreateMouseEvent(source, downType, pt, cgBtn);
+            CGEventRef up = CGEventCreateMouseEvent(source, upType, pt, cgBtn);
+            if (!down || !up) {
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+                CFRelease(source);
+                return false;
+            }
+            CGEventSetIntegerValueField(down, kCGMouseEventClickState, i);
+            CGEventSetIntegerValueField(up, kCGMouseEventClickState, i);
+            CGEventPost(kCGHIDEventTap, down);
+            usleep(12000);
+            CGEventPost(kCGHIDEventTap, up);
+            CFRelease(down);
+            CFRelease(up);
+            if (i < count) {
+                usleep(35000);
+            }
+        }
+
+        CFRelease(source);
+        return true;
+    }
+}
+
+// Moves cursor to logical screen point (x, y) and posts a vertical scroll wheel event
+// (`delta_y > 0` scrolls up, `delta_y < 0` scrolls down in line units).
+bool hud_macos_scroll_at_point(
+    int32_t target_pid,
+    double x,
+    double y,
+    int32_t delta_y
+) {
+    if (!AXIsProcessTrusted()) {
+        return false;
+    }
+    if (!isfinite(x) || !isfinite(y) || delta_y == 0) {
+        return false;
+    }
+
+    @autoreleasepool {
+        if (target_pid > 0 && target_pid != (int32_t)getpid()) {
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
+            if (app != nil && !app.isActive) {
+                dispatch_block_t activateBlock = ^{
+                    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                };
+                if ([NSThread isMainThread]) {
+                    activateBlock();
+                } else {
+                    dispatch_sync(dispatch_get_main_queue(), activateBlock);
+                }
+                usleep(70000);
+            }
+        }
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!source) {
+            return false;
+        }
+
+        CGPoint pt = CGPointMake(x, y);
+        CGEventRef move = CGEventCreateMouseEvent(source, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+        if (move) {
+            CGEventPost(kCGHIDEventTap, move);
+            CFRelease(move);
+            usleep(15000);
+        }
+
+        CGEventRef scroll = CGEventCreateScrollWheelEvent(
+            source,
+            kCGScrollEventUnitLine,
+            1,
+            delta_y
+        );
+        if (!scroll) {
+            CFRelease(source);
+            return false;
+        }
+        CGEventPost(kCGHIDEventTap, scroll);
+        CFRelease(scroll);
         CFRelease(source);
         return true;
     }
@@ -4579,6 +5052,19 @@ char *hud_ax_text_at_position(double ax_x, double ax_y, int32_t self_pid) {
                 cur = NULL;
             }
         }
+        NSString *hitAppName = app.localizedName ?: @"";
+        NSString *hitBundleId = app.bundleIdentifier ?: @"";
+        NSString *hitWindowTitle = @"";
+        CFTypeRef hitWinRef = NULL;
+        if (AXUIElementCopyAttributeValue(hit, kAXWindowAttribute, &hitWinRef) == kAXErrorSuccess && hitWinRef != NULL) {
+            if (CFGetTypeID(hitWinRef) == AXUIElementGetTypeID()) {
+                NSString *t = copyAXStringAttr((AXUIElementRef)hitWinRef, kAXTitleAttribute);
+                if (t != nil) {
+                    hitWindowTitle = t;
+                }
+            }
+            CFRelease(hitWinRef);
+        }
         if (cur != NULL) {
             CFRelease(cur);
         }
@@ -4599,7 +5085,11 @@ char *hud_ax_text_at_position(double ax_x, double ax_y, int32_t self_pid) {
             @"width": @(hasBounds ? bestBounds.size.width : 0.0),
             @"height": @(hasBounds ? bestBounds.size.height : 0.0),
             @"mouseX": @(ax_x),
-            @"mouseY": @(ax_y)
+            @"mouseY": @(ax_y),
+            @"hitPid": @((uint32_t)elemPid),
+            @"hitAppName": hitAppName,
+            @"hitBundleId": hitBundleId,
+            @"hitWindowTitle": hitWindowTitle
         };
         NSError *jsonError = nil;
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
@@ -5587,4 +6077,211 @@ int32_t hud_macos_coreml_speaker_embed(
         }
     }
     return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Native macOS Local Text-to-Speech (AVSpeechSynthesizer)
+// ---------------------------------------------------------------------------
+
+static _Atomic int32_t g_hud_tts_pending = 0;
+static _Atomic uint64_t g_hud_tts_gen = 0;
+static _Atomic int64_t g_hud_tts_last_finished_ms = 0;
+static AVSpeechSynthesizer *g_hud_tts_synth = nil;
+static AVSpeechSynthesisVoice *g_hud_tts_cached_voice = nil;
+static bool g_hud_tts_voice_resolved = false;
+
+static int64_t hud_tts_now_ms(void) {
+    return (int64_t)([[NSProcessInfo processInfo] systemUptime] * 1000.0);
+}
+
+@interface HudTtsDelegate : NSObject <AVSpeechSynthesizerDelegate>
+@end
+
+@implementation HudTtsDelegate
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+  didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
+    (void)synthesizer;
+    (void)utterance;
+    int32_t prev = atomic_fetch_sub(&g_hud_tts_pending, 1);
+    if (prev <= 1) {
+        atomic_store(&g_hud_tts_pending, 0);
+        atomic_store(&g_hud_tts_last_finished_ms, hud_tts_now_ms());
+    }
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+  didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
+    (void)synthesizer;
+    (void)utterance;
+    int32_t prev = atomic_fetch_sub(&g_hud_tts_pending, 1);
+    if (prev <= 1) {
+        atomic_store(&g_hud_tts_pending, 0);
+        atomic_store(&g_hud_tts_last_finished_ms, hud_tts_now_ms());
+    }
+}
+
+@end
+
+static HudTtsDelegate *g_hud_tts_delegate = nil;
+
+static dispatch_queue_t hud_tts_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("com.computerhud.tts", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+static AVSpeechSynthesisVoice *hud_tts_select_best_voice(void) {
+    if (g_hud_tts_voice_resolved) {
+        return g_hud_tts_cached_voice;
+    }
+    g_hud_tts_voice_resolved = true;
+
+    NSArray<AVSpeechSynthesisVoice *> *voices = [AVSpeechSynthesisVoice speechVoices];
+    NSSet<NSString *> *preferredNames = [NSSet setWithArray:@[
+        @"Zoe", @"Ava", @"Samantha", @"Nicky", @"Allison", @"Alex", @"Daniel", @"Evan", @"Karen"
+    ]];
+    NSSet<NSString *> *noveltyNames = [NSSet setWithArray:@[
+        @"Albert", @"Bad News", @"Bahh", @"Bells", @"Boing", @"Bubbles", @"Cellos",
+        @"Eddy", @"Flo", @"Good News", @"Grandma", @"Grandpa", @"Jester", @"Kathy",
+        @"Organ", @"Ralph", @"Reed", @"Rocko", @"Sandy", @"Shelley", @"Superstar",
+        @"Trinoids", @"Whisper", @"Wobble", @"Zarvox"
+    ]];
+
+    AVSpeechSynthesisVoice *best = nil;
+    int bestScore = -1;
+
+    for (AVSpeechSynthesisVoice *voice in voices) {
+        NSString *lang = voice.language ?: @"";
+        if (![lang hasPrefix:@"en"]) {
+            continue;
+        }
+        NSString *name = voice.name ?: @"";
+        if ([noveltyNames containsObject:name]) {
+            continue;
+        }
+
+        int score = 0;
+        if ([lang isEqualToString:@"en-US"]) {
+            score += 40;
+        } else if ([lang hasPrefix:@"en-"]) {
+            score += 20;
+        }
+
+        // Default = 1, Enhanced = 2, Premium = 3 (on macOS 13+).
+        NSInteger quality = (NSInteger)voice.quality;
+        score += (int)quality * 30;
+
+        if ([preferredNames containsObject:name]) {
+            score += 18;
+        }
+        if ([name isEqualToString:@"Zoe"] || [name isEqualToString:@"Ava"] ||
+            [name isEqualToString:@"Samantha"]) {
+            score += 8;
+        }
+
+        if (score > bestScore) {
+            bestScore = score;
+            best = voice;
+        }
+    }
+
+    if (best == nil) {
+        best = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
+    }
+    g_hud_tts_cached_voice = best;
+    return best;
+}
+
+static AVSpeechSynthesizer *hud_tts_ensure_synth(void) {
+    if (g_hud_tts_synth == nil) {
+        g_hud_tts_synth = [[AVSpeechSynthesizer alloc] init];
+        g_hud_tts_delegate = [[HudTtsDelegate alloc] init];
+        g_hud_tts_synth.delegate = g_hud_tts_delegate;
+    }
+    return g_hud_tts_synth;
+}
+
+bool hud_tts_speak_chunk(const char *utf8_text, float rate_multiplier) {
+    if (utf8_text == NULL || utf8_text[0] == '\0') {
+        return false;
+    }
+    NSString *text = [[NSString alloc] initWithUTF8String:utf8_text];
+    if (text == nil || text.length == 0) {
+        return false;
+    }
+
+    uint64_t expectedGen = atomic_load(&g_hud_tts_gen);
+    atomic_fetch_add(&g_hud_tts_pending, 1);
+
+    dispatch_async(hud_tts_queue(), ^{
+        @autoreleasepool {
+            if (atomic_load(&g_hud_tts_gen) != expectedGen) {
+                int32_t prev = atomic_fetch_sub(&g_hud_tts_pending, 1);
+                if (prev <= 1) {
+                    atomic_store(&g_hud_tts_pending, 0);
+                }
+                return;
+            }
+            AVSpeechSynthesizer *synth = hud_tts_ensure_synth();
+            AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:text];
+            AVSpeechSynthesisVoice *voice = hud_tts_select_best_voice();
+            if (voice != nil) {
+                utterance.voice = voice;
+            }
+            float mult = rate_multiplier > 0.1f ? rate_multiplier : 1.08f;
+            float rate = AVSpeechUtteranceDefaultSpeechRate * mult;
+            if (rate < AVSpeechUtteranceMinimumSpeechRate) {
+                rate = AVSpeechUtteranceMinimumSpeechRate;
+            } else if (rate > AVSpeechUtteranceMaximumSpeechRate) {
+                rate = AVSpeechUtteranceMaximumSpeechRate;
+            }
+            utterance.rate = rate;
+            utterance.pitchMultiplier = 1.0f;
+            utterance.volume = 1.0f;
+            utterance.preUtteranceDelay = 0.0;
+            utterance.postUtteranceDelay = 0.03;
+            [synth speakUtterance:utterance];
+        }
+    });
+    return true;
+}
+
+void hud_tts_stop(void) {
+    atomic_fetch_add(&g_hud_tts_gen, 1);
+    bool wasSpeaking = atomic_exchange(&g_hud_tts_pending, 0) > 0;
+    if (wasSpeaking) {
+        atomic_store(&g_hud_tts_last_finished_ms, hud_tts_now_ms());
+    }
+    dispatch_async(hud_tts_queue(), ^{
+        @autoreleasepool {
+            if (g_hud_tts_synth != nil && g_hud_tts_synth.isSpeaking) {
+                [g_hud_tts_synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                atomic_store(&g_hud_tts_last_finished_ms, hud_tts_now_ms());
+            }
+            atomic_store(&g_hud_tts_pending, 0);
+        }
+    });
+}
+
+bool hud_tts_is_speaking(void) {
+    if (atomic_load(&g_hud_tts_pending) > 0) {
+        return true;
+    }
+    return g_hud_tts_synth != nil && g_hud_tts_synth.isSpeaking;
+}
+
+int64_t hud_tts_ms_since_last_speech(void) {
+    if (hud_tts_is_speaking()) {
+        return 0;
+    }
+    int64_t last = atomic_load(&g_hud_tts_last_finished_ms);
+    if (last <= 0) {
+        return INT64_MAX;
+    }
+    int64_t now = hud_tts_now_ms();
+    return now >= last ? (now - last) : 0;
 }

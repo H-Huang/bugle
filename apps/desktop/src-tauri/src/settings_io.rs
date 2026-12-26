@@ -276,7 +276,7 @@ pub(crate) fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
-/// Applies idempotent schema migrations (v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7) and startup safety resets
+/// Applies idempotent schema migrations (v1 -> v8) and startup safety resets
 /// to a loaded `AppSettings` instance. Returns `true` if any field was modified.
 pub fn migrate_settings_in_place(settings: &mut AppSettings, has_openai_key: bool) -> bool {
     desktop_core::settings_migration::migrate_settings_in_place_with_model(
@@ -286,18 +286,49 @@ pub fn migrate_settings_in_place(settings: &mut AppSettings, has_openai_key: boo
     )
 }
 
+pub(crate) fn load_settings_from_path(path: &std::path::Path, has_openai_key: bool) -> (AppSettings, bool) {
+    let had_file = path.exists();
+    let (mut settings, parsed_ok) = if had_file {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<AppSettings>(&raw) {
+                Ok(parsed) => (parsed, true),
+                Err(err) => {
+                    tracing::error!(
+                        path = %path.display(),
+                        %err,
+                        "failed to parse settings.json; preserving corrupt file instead of wiping"
+                    );
+                    let ts = chrono::Utc::now().timestamp();
+                    let backup = path.with_file_name(format!("settings.json.corrupt-{ts}"));
+                    if !backup.exists() {
+                        let _ = std::fs::copy(path, &backup);
+                    }
+                    (AppSettings::default(), false)
+                }
+            },
+            Err(err) => {
+                tracing::error!(
+                    path = %path.display(),
+                    %err,
+                    "failed to read settings.json; falling back to in-memory defaults without overwriting disk"
+                );
+                (AppSettings::default(), false)
+            }
+        }
+    } else {
+        (AppSettings::default(), false)
+    };
+    let dirty = migrate_settings_in_place(&mut settings, has_openai_key);
+    (settings, parsed_ok && dirty)
+}
+
 pub(crate) fn load_settings(secrets: &SecretStore) -> AppSettings {
     let path = settings_path();
-    let had_file = path.exists();
-    let mut settings = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
-        .unwrap_or_default();
     let has_openai_key = secrets.get_key("openai").is_some()
         || secrets.get_key("openai_compatible").is_some();
-    let dirty = migrate_settings_in_place(&mut settings, has_openai_key);
+    let (settings, should_save) = load_settings_from_path(&path, has_openai_key);
 
-    if dirty && had_file {
+    if should_save {
         let _ = save_settings(&settings);
     }
     settings
@@ -339,6 +370,14 @@ pub(crate) fn save_settings(settings: &AppSettings) -> Result<()> {
     save_settings_unlocked(settings)
 }
 
+/// Synchronously persists the *latest* in-memory `AppSettings` under `SETTINGS_IO_LOCK`
+/// so callers inside `spawn_blocking` never write a stale pre-lock snapshot out of order.
+pub(crate) fn save_latest_settings(settings_lock: &Arc<RwLock<AppSettings>>) -> Result<()> {
+    let _io_guard = SETTINGS_IO_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let latest = settings_lock.read().clone();
+    save_settings_unlocked(&latest)
+}
+
 /// Persists the *latest* in-memory `AppSettings` under `SETTINGS_IO_LOCK` so rapid concurrent
 /// hotkey toggles or settings edits can never clobber `settings.json` out of order.
 pub(crate) fn spawn_save_settings(settings_lock: Arc<RwLock<AppSettings>>) {
@@ -351,19 +390,23 @@ pub(crate) fn spawn_save_settings(settings_lock: Arc<RwLock<AppSettings>>) {
     });
 }
 
+pub(crate) fn scrub_sensitive_window_fields(win: &mut shared_types::ActiveWindowInfo) {
+    win.window_title.clear();
+    win.url = None;
+    win.context_label = None;
+    win.context_key = None;
+    win.focused_element_role = None;
+    win.focused_element_label = None;
+    win.active_child_process = None;
+}
+
 pub(crate) fn scrub_window_if_redacted(
     mut win: shared_types::ActiveWindowInfo,
     privacy: &shared_types::PrivacyConfig,
 ) -> (shared_types::ActiveWindowInfo, Option<String>) {
     let reason = context_engine::PrivacyGuard::check(&win, privacy);
     if reason.is_some() {
-        win.window_title.clear();
-        win.url = None;
-        win.context_label = None;
-        win.context_key = None;
-        win.focused_element_role = None;
-        win.focused_element_label = None;
-        win.active_child_process = None;
+        scrub_sensitive_window_fields(&mut win);
     }
     (win, reason)
 }

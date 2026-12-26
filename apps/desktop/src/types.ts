@@ -141,6 +141,13 @@ export interface VoiceDatasetStats {
   correctionExampleCount: number;
 }
 
+export interface OwnerVoiceEnrollmentClip {
+  id: string;
+  promptText: string;
+  durationSecs: number;
+  createdAt: string;
+}
+
 export interface OwnerVoiceprintStatus {
   enrolled: boolean;
   sampleCount: number;
@@ -153,6 +160,7 @@ export interface OwnerVoiceprintStatus {
   strictManual: boolean;
   enrollmentClipsSaved: number;
   datasetDir: string;
+  enrollmentClips?: OwnerVoiceEnrollmentClip[];
 }
 
 export interface OwnerVoiceSampleResult {
@@ -160,6 +168,7 @@ export interface OwnerVoiceSampleResult {
   similarityToExisting?: number | null;
   durationSecs: number;
   clipId?: string | null;
+  playbackWavBase64?: string | null;
 }
 
 export interface OwnerVoiceTestResult {
@@ -168,6 +177,7 @@ export interface OwnerVoiceTestResult {
   threshold: number;
   durationSecs: number;
   backendId: string;
+  playbackWavBase64?: string | null;
 }
 
 export interface RecordWordCorrectionResult {
@@ -486,6 +496,26 @@ export interface HudCardAction {
   payload?: string | null;
 }
 
+export interface FastActionCardMetadata {
+  kind: "click" | "scroll";
+  query?: string | null;
+  label: string;
+  role?: string | null;
+  tier: "ax" | "ocr" | "vlm";
+  confidence: number;
+  x: number;
+  y: number;
+  targetPid?: number | null;
+  appName?: string | null;
+  button?: "left" | "right" | null;
+  clickCount?: number | null;
+  executed: boolean;
+  dryRun?: boolean | null;
+  elapsedMs: number;
+  axCount?: number | null;
+  ocrCount?: number | null;
+}
+
 export interface HudCardContextMetadata {
   appName?: string | null;
   windowTitle?: string | null;
@@ -516,6 +546,7 @@ export interface HudCardContextMetadata {
   autoSendCanAccelerate?: boolean | null;
   autoSendArmedOnly?: boolean | null;
   autoSendStatus?: string | null;
+  fastAction?: FastActionCardMetadata | null;
 }
 
 export interface DictationReproSummary {
@@ -597,6 +628,21 @@ export interface AnchorPillVoiceEvent {
   message?: string | null;
 }
 
+export interface PromptBarVoiceEvent {
+  sessionGen?: number;
+  state: "listening" | "transcribing" | "idle" | "error";
+  partialText?: string | null;
+  finalText?: string | null;
+  autoSubmit?: boolean;
+  message?: string | null;
+}
+
+export type HudWindowSizePreset =
+  | "compact"
+  | "standard"
+  | "large"
+  | "extraLarge";
+
 export interface AppSettings {
   settingsVersion?: number;
   primaryModel: ModelConfig;
@@ -627,6 +673,8 @@ export interface AppSettings {
   showContextSwitchesInActivityLog?: boolean;
   lastHudMode?: "input" | "ask" | "call" | null;
   onboardingCompleted?: boolean;
+  speakAgentReplies?: boolean;
+  hudWindowSize?: HudWindowSizePreset;
 }
 
 export interface SecretKeyStatus {
@@ -928,6 +976,13 @@ export type HudEvent =
     }
   | {
       type: "adaptersUpdated";
+    }
+  | {
+      type: "ttsSpeakingChanged";
+      data: {
+        speaking: boolean;
+        cardId?: string | null;
+      };
     };
 
 export type ToolCapability =

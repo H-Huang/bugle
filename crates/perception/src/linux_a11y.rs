@@ -520,6 +520,8 @@ mod runtime {
     }
 
     fn run_cli_capture_with_timeout(bin: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
+        const MAX_STDOUT_BYTES: u64 = 256 * 1024;
+
         let mut child = Command::new(bin)
             .args(args)
             .stdin(Stdio::null())
@@ -527,6 +529,17 @@ mod runtime {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
+
+        // Drain stdout concurrently before polling `try_wait()` so selections >64 KB never
+        // deadlock on a full OS pipe buffer.
+        let stdout_pipe = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(out) = stdout_pipe {
+                let _ = out.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+            }
+            buf
+        });
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let status = loop {
@@ -536,6 +549,7 @@ mod runtime {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = reader.join();
                         return None;
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -543,19 +557,17 @@ mod runtime {
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = reader.join();
                     return None;
                 }
             }
         };
 
+        let bytes = reader.join().ok()?;
         if !status.success() {
             return None;
         }
-        let mut buf = String::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_string(&mut buf);
-        }
-        Some(buf)
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub fn inspect_selected_text(pid: u32) -> Option<SelectedTextInfo> {

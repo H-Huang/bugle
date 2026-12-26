@@ -101,7 +101,7 @@ describe("AnchorPillApp", () => {
     ).toBeInTheDocument();
   });
 
-  it("renders Highlight-to-Ask pill and invokes explain lens", async () => {
+  it("renders compact Highlight-to-Explain pill and invokes explain lens directly", async () => {
     const answered: AnchorPillPayload = {
       ...HIGHLIGHT_PAYLOAD,
       expanded: true,
@@ -113,11 +113,12 @@ describe("AnchorPillApp", () => {
 
     render(<AnchorPillApp initialPayload={HIGHLIGHT_PAYLOAD} />);
 
-    expect(screen.getByTestId("anchor-highlight-pill")).toBeInTheDocument();
-    expect(screen.getByTestId("anchor-highlight-snippet")).toHaveTextContent(
-      "“Merkle DAG”"
-    );
-    fireEvent.click(screen.getByText("Explain"));
+    const pill = screen.getByTestId("anchor-highlight-pill");
+    expect(pill).toBeInTheDocument();
+    expect(pill).toHaveTextContent("Explain");
+    expect(screen.queryByText("In context")).not.toBeInTheDocument();
+
+    fireEvent.click(pill);
 
     await waitFor(() => {
       expect(mockedApi.anchorPillAsk).toHaveBeenCalledWith({
@@ -251,5 +252,138 @@ describe("AnchorPillApp", () => {
 
     fireEvent.blur(input);
     expect(mockedApi.anchorPillSetInputFocused).toHaveBeenCalledWith(false);
+  });
+
+  it("drops queued rAF delta chunks when an authoritative final anchor state arrives", async () => {
+    let stateHandler: ((payload: AnchorPillPayload) => void) | null = null;
+    let deltaHandler: ((evt: { id: string; delta: string }) => void) | null = null;
+    mockedApi.onAnchorPillState.mockImplementationOnce(async (cb) => {
+      stateHandler = cb;
+      return () => {};
+    });
+    mockedApi.onAnchorPillDelta.mockImplementationOnce(async (cb) => {
+      deltaHandler = cb;
+      return () => {};
+    });
+
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextRafId++;
+        rafCallbacks.set(id, cb);
+        return id;
+      });
+    const cancelSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        rafCallbacks.delete(id);
+      });
+
+    try {
+      const streamingPayload: AnchorPillPayload = {
+        ...AMBIENT_PAYLOAD,
+        expanded: true,
+        streaming: true,
+        answerMarkdown: "Hello ",
+      };
+      mockedApi.getAnchorPillState.mockResolvedValueOnce(streamingPayload);
+      render(<AnchorPillApp />);
+      await waitFor(() => {
+        expect(stateHandler).not.toBeNull();
+        expect(deltaHandler).not.toBeNull();
+      });
+
+      // Queue a trailing token delta (buffered for next animation frame).
+      act(() => {
+        deltaHandler?.({ id: streamingPayload.id, delta: "world!" });
+      });
+      expect(rafCallbacks.size).toBe(1);
+
+      // Final authoritative state arrives BEFORE the rAF fires.
+      act(() => {
+        stateHandler?.({
+          ...streamingPayload,
+          streaming: false,
+          answerMarkdown: "Hello world!",
+        });
+      });
+
+      // Pending rAF was cancelled; even if any remaining callback ran, text is not duplicated.
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      act(() => {
+        for (const cb of Array.from(rafCallbacks.values())) {
+          cb(performance.now());
+        }
+      });
+
+      expect(screen.getByText("Hello world!")).toBeInTheDocument();
+      expect(screen.queryByText(/Hello world!world!/)).not.toBeInTheDocument();
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("ignores stale anchorPillAsk response if a newer state event or dismiss arrived first", async () => {
+    let stateHandler: ((payload: AnchorPillPayload) => void) | null = null;
+    mockedApi.onAnchorPillState.mockImplementationOnce(async (cb) => {
+      stateHandler = cb;
+      return () => {};
+    });
+
+    let resolveAsk!: (payload: AnchorPillPayload) => void;
+    mockedApi.anchorPillAsk.mockImplementationOnce(
+      () =>
+        new Promise<AnchorPillPayload>((resolve) => {
+          resolveAsk = resolve;
+        })
+    );
+
+    const uncachedAmbient: AnchorPillPayload = {
+      ...AMBIENT_PAYLOAD,
+      cached: false,
+      answerMarkdown: "",
+      expanded: false,
+    };
+    mockedApi.getAnchorPillState.mockResolvedValueOnce(uncachedAmbient);
+
+    render(<AnchorPillApp />);
+    await waitFor(() => {
+      expect(screen.getByTestId("anchor-ambient-pill")).toBeInTheDocument();
+      expect(stateHandler).not.toBeNull();
+    });
+
+    fireEvent.click(screen.getByText(uncachedAmbient.primaryQuestion));
+    await waitFor(() => {
+      expect(mockedApi.anchorPillAsk).toHaveBeenCalledTimes(1);
+    });
+
+    // Authoritative final state arrives before the invoke promise resolves.
+    act(() => {
+      stateHandler?.({
+        ...uncachedAmbient,
+        expanded: true,
+        streaming: false,
+        answerMarkdown: "Authoritative completed answer.",
+      });
+    });
+    expect(
+      screen.getByText("Authoritative completed answer.")
+    ).toBeInTheDocument();
+
+    // Delayed invoke resolves with the initial streaming snapshot — must NOT overwrite.
+    await act(async () => {
+      resolveAsk({
+        ...uncachedAmbient,
+        expanded: true,
+        streaming: true,
+        answerMarkdown: "",
+      });
+    });
+    expect(
+      screen.getByText("Authoritative completed answer.")
+    ).toBeInTheDocument();
   });
 });

@@ -55,7 +55,7 @@ impl ToolCapability {
 
 /// Declarative UI surfaces where an installed tool can appear in the HUD shell.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum UiSlot {
     /// Pinned button in the HUD rail / top action bar.
     Rail {
@@ -76,13 +76,14 @@ pub enum UiSlot {
     /// Global shortcut trigger (reserved for future shortcut binding).
     Hotkey {
         id: String,
+        #[serde(alias = "default_shortcut")]
         default_shortcut: String,
     },
     /// Auto-surfaces when focused app or URL matches.
     ContextRule {
         #[serde(default)]
         apps: Vec<String>,
-        #[serde(default)]
+        #[serde(default, alias = "url_patterns")]
         url_patterns: Vec<String>,
     },
 }
@@ -238,7 +239,7 @@ impl ToolManifest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let id = self.id.trim();
+        let id = self.id.as_str();
         if id.is_empty() || id.len() > 96 {
             anyhow::bail!("tool id must be 1..=96 characters");
         }
@@ -247,6 +248,9 @@ impl ToolManifest {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         {
             anyhow::bail!("tool id `{id}` contains invalid characters (allowed: a-zA-Z0-9._-)");
+        }
+        if id.eq_ignore_ascii_case("master") {
+            anyhow::bail!("tool id `{id}` is reserved");
         }
         if self.name.trim().is_empty() {
             anyhow::bail!("tool `{id}` must have a non-empty name");
@@ -341,4 +345,75 @@ pub trait HudTool: Send + Sync {
         payload: ToolActionPayload,
         host: &dyn HudHostApi,
     ) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_manifest_rejects_reserved_master_id() {
+        let manifest = ToolManifest {
+            schema_version: 1,
+            id: "Master".into(),
+            name: "Spoof".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            capabilities: vec![ToolCapability::TranscriptionLease],
+            slots: vec![],
+            runtime: ToolRuntime::External,
+            declarative: None,
+        };
+        assert!(manifest.validate().is_err());
+
+        // Whitespace-padded IDs must also be rejected (not trimmed away during validation).
+        let padded = ToolManifest {
+            id: " valid-tool ".into(),
+            ..manifest
+        };
+        assert!(padded.validate().is_err());
+    }
+
+    #[test]
+    fn ui_slot_serializes_camel_case_and_accepts_legacy_snake_case_aliases() {
+        let hotkey = UiSlot::Hotkey {
+            id: "hk".into(),
+            default_shortcut: "Alt+Shift+K".into(),
+        };
+        let json_hk = serde_json::to_value(&hotkey).unwrap();
+        assert_eq!(json_hk["defaultShortcut"], "Alt+Shift+K");
+        assert!(json_hk.get("default_shortcut").is_none());
+
+        let legacy_hk: UiSlot = serde_json::from_str(
+            r#"{"type":"hotkey","id":"hk","default_shortcut":"Alt+K"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_hk,
+            UiSlot::Hotkey {
+                id: "hk".into(),
+                default_shortcut: "Alt+K".into(),
+            }
+        );
+
+        let ctx_rule = UiSlot::ContextRule {
+            apps: vec!["Chrome".into()],
+            url_patterns: vec!["linear.app/*".into()],
+        };
+        let json_ctx = serde_json::to_value(&ctx_rule).unwrap();
+        assert_eq!(json_ctx["urlPatterns"][0], "linear.app/*");
+        assert!(json_ctx.get("url_patterns").is_none());
+
+        let legacy_ctx: UiSlot = serde_json::from_str(
+            r#"{"type":"contextRule","apps":["Chrome"],"url_patterns":["github.com/*"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_ctx,
+            UiSlot::ContextRule {
+                apps: vec!["Chrome".into()],
+                url_patterns: vec!["github.com/*".into()],
+            }
+        );
+    }
 }

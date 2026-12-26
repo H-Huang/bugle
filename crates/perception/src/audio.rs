@@ -566,6 +566,85 @@ pub fn passes_silero_speech_gate(pcm_16k: &[f32]) -> bool {
     passes_silero_record_gate(pcm_16k)
 }
 
+/// Pure near-field RMS & continuity check for Focus-Armed Always-On standby wake.
+///
+/// Rejects brief single-frame clicks/coughs (`< 4` active 32 ms frames) and quiet across-the-room
+/// or laptop-speaker bleed so only sustained close-mic speech wakes Always-On Live Dictation.
+/// When `system_audio_active` is `true` (e.g. YouTube/video playing without Owner Voice Lock),
+/// raises the near-field floor so speaker bleed does not trigger accidental wakes.
+pub fn check_always_on_wake_rms(
+    pcm_16k: &[f32],
+    vad_threshold: f32,
+    system_audio_active: bool,
+) -> bool {
+    const FRAME: usize = crate::silero_vad::SILERO_VAD_FRAME_SAMPLES; // 512 samples = 32 ms
+    if pcm_16k.len() < FRAME * 4 {
+        return false;
+    }
+    let base_floor = (vad_threshold * 0.45).clamp(0.004, 0.025);
+    let peak_floor = if system_audio_active {
+        (base_floor * 1.7).min(0.035)
+    } else {
+        base_floor
+    };
+    let sustained_floor = peak_floor * 0.7;
+    let min_active_frames = if system_audio_active { 6usize } else { 4usize };
+
+    let mut peak_rms = 0.0f32;
+    let mut active_frames = 0usize;
+    for chunk in pcm_16k.as_chunks::<FRAME>().0 {
+        let rms = compute_rms(chunk);
+        if rms > peak_rms {
+            peak_rms = rms;
+        }
+        if rms >= sustained_floor {
+            active_frames += 1;
+        }
+    }
+    peak_rms >= peak_floor && active_frames >= min_active_frames
+}
+
+/// Stricter speech gate for Always-On standby wake combining:
+/// 1. Near-field sliding-frame RMS & duration floor (`check_always_on_wake_rms`)
+/// 2. Higher-continuity Silero VAD check (`4` consecutive 32 ms frames @ 0.45 normal;
+///    `6` frames @ 0.55 when system audio is actively speaking without Owner Voice Lock).
+pub fn passes_always_on_wake_gate(
+    pcm_16k: &[f32],
+    vad_threshold: f32,
+    system_audio_active: bool,
+) -> bool {
+    if !check_always_on_wake_rms(pcm_16k, vad_threshold, system_audio_active) {
+        tracing::debug!(
+            samples = pcm_16k.len(),
+            vad_threshold,
+            system_audio_active,
+            "Always-On wake rejected by near-field RMS/duration gate"
+        );
+        return false;
+    }
+    if !crate::silero_vad::is_silero_vad_available() {
+        return true;
+    }
+    let (prob_threshold, min_frames) = if system_audio_active {
+        (0.55_f32, 6usize)
+    } else {
+        (0.45_f32, 4usize)
+    };
+    match crate::silero_vad::has_human_speech(pcm_16k, prob_threshold, min_frames) {
+        Some(false) => {
+            tracing::debug!(
+                samples = pcm_16k.len(),
+                prob_threshold,
+                min_frames,
+                system_audio_active,
+                "Always-On wake rejected by Silero continuity gate"
+            );
+            false
+        }
+        _ => true,
+    }
+}
+
 fn passes_silero_record_gate(pcm_16k: &[f32]) -> bool {
     if !crate::silero_vad::is_silero_vad_available() {
         return true;
@@ -938,7 +1017,12 @@ fn audio_thread_loop(
                 // Rolling buffer compaction: keep 30s before `window_start` for repros & safe
                 // rollovers, and trim older audio once >=60s of excess accumulates so always-on
                 // dictation runs indefinitely with bounded RAM (~3 MB) and monotonic sample indices.
-                let keep_from = window_start.saturating_sub(TARGET_SAMPLE_RATE as usize * 30);
+                // Clamp `window_start` to the current total sample count so a sentinel value (e.g.
+                // `usize::MAX`) can never accidentally drain active unconsumed audio.
+                let total_before_trim = ptt_pcm_base_sample.saturating_add(ptt_pcm_16k.len());
+                let clamped_window_start = window_start.min(total_before_trim);
+                let keep_from =
+                    clamped_window_start.saturating_sub(TARGET_SAMPLE_RATE as usize * 30);
                 if keep_from > ptt_pcm_base_sample + TARGET_SAMPLE_RATE as usize * 60 {
                     let drop_count = (keep_from - ptt_pcm_base_sample).min(ptt_pcm_16k.len());
                     if drop_count > 0 {
@@ -1117,8 +1201,10 @@ fn audio_thread_loop(
                 );
                 vad_hpf.reset();
                 vad_epoch = next_epoch(vad_epoch);
-                mic_recovery.reset();
-                mic_retry_at = None;
+                if vad_enabled || !dev_ring_active || active_stream.is_some() {
+                    mic_recovery.reset();
+                    mic_retry_at = None;
+                }
                 next_vad_tick = std::time::Instant::now() + vad_tick;
 
                 if active_stream.as_ref().is_some_and(|s| !s.is_alive()) {
@@ -1439,6 +1525,40 @@ fn audio_thread_loop(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    } else {
+                        // Stream is already `None` with no retry scheduled (e.g. after a failed
+                        // `Start` / `StartFromVad` while device switching): schedule reconnect so
+                        // continuous VAD / Dev Ring never wedges silently.
+                        match mic_recovery.on_unexpected_drop(now_ms) {
+                            RecoveryAction::RetryAfter {
+                                delay_ms,
+                                attempt,
+                                max_attempts,
+                            } => {
+                                tracing::info!(
+                                    attempt,
+                                    max_attempts,
+                                    delay_ms,
+                                    "scheduling microphone stream reconnect for missing stream"
+                                );
+                                mic_retry_at = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(delay_ms),
+                                );
+                            }
+                            RecoveryAction::Exhausted { attempts } => {
+                                tracing::error!(
+                                    attempts,
+                                    "microphone stream recovery exhausted; disabling VAD and Dev Ring"
+                                );
+                                vad_enabled = false;
+                                dev_ring_active = false;
+                                dev_ring_enabled_flag.store(false, Ordering::Relaxed);
+                                dev_ring.set_enabled(false);
+                                dev_ring_len_samples.store(0, Ordering::Relaxed);
+                                mic_retry_at = None;
                             }
                         }
                     }
@@ -1835,6 +1955,20 @@ pub fn encode_pcm_16khz_to_wav(pcm_16k: &[f32]) -> Result<Vec<u8>> {
 pub fn encode_pcm_to_wav_16khz(samples: &[f32], sample_rate: u32, channels: u16) -> Result<Vec<u8>> {
     let resampled = resample_pcm_to_mono_16khz(samples, sample_rate, channels)?;
     encode_pcm_16khz_to_wav(&resampled)
+}
+
+/// Encodes up to `max_secs` of trailing 16 kHz mono PCM into a base64 WAV string
+/// for lightweight in-app mic test / voiceprint playback (Zoom-style loopback).
+pub fn encode_pcm_16khz_to_wav_base64(samples: &[f32], max_secs: usize) -> Result<String> {
+    use base64::Engine as _;
+    let max_samples = max_secs.clamp(1, 30).saturating_mul(16_000);
+    let tail = if samples.len() > max_samples {
+        &samples[samples.len() - max_samples..]
+    } else {
+        samples
+    };
+    let wav = encode_pcm_16khz_to_wav(tail)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(wav))
 }
 
 /// Dispatches WAV bytes to the configured local or cloud STT provider.
@@ -3242,6 +3376,17 @@ mod tests {
         assert!(wav.len() > 44);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
+
+        // Base64 loopback helper caps trailing audio to `max_secs` and produces valid RIFF/WAVE.
+        let long_pcm = vec![0.1f32; 16_000 * 5];
+        let b64 = encode_pcm_16khz_to_wav_base64(&long_pcm, 2).expect("base64 wav");
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        assert_eq!(&decoded[0..4], b"RIFF");
+        assert_eq!(&decoded[8..12], b"WAVE");
+        assert_eq!(decoded.len(), 44 + 16_000 * 2 * 2);
     }
 
     #[test]
@@ -3808,5 +3953,36 @@ mod tests {
             .snapshot_recent_pcm_16khz(16_000 * 60)
             .expect("snapshot after stop");
         assert_eq!(post_stop.len(), 8_000);
+    }
+
+    #[test]
+    fn always_on_wake_rms_gate_rejects_room_chatter_clicks_and_speaker_bleed_but_passes_close_speech()
+    {
+        // 1. Quiet across-the-room / ambient chatter (~0.005 RMS) is rejected at default 0.025 VAD.
+        let room_noise = vec![0.005_f32; 8_000];
+        assert!(!check_always_on_wake_rms(&room_noise, 0.025, false));
+
+        // 2. Short 2-frame (~64 ms) cough/click spike is rejected (needs >= 4 active 32 ms frames).
+        let mut click = vec![0.0_f32; 8_000];
+        for s in &mut click[1_024..2_048] {
+            *s = 0.08;
+        }
+        assert!(!check_always_on_wake_rms(&click, 0.025, false));
+
+        // 3. Sustained close-mic speech (~0.03 RMS across 6 frames = 192 ms) passes cleanly.
+        let mut close_speech = vec![0.0_f32; 8_000];
+        for s in &mut close_speech[1_024..4_096] {
+            *s = 0.03;
+        }
+        assert!(check_always_on_wake_rms(&close_speech, 0.025, false));
+
+        // 4. Laptop speaker bleed (~0.013 RMS) passes normal floor marginally, but is rejected
+        // when system audio is actively speaking (`system_audio_active = true`).
+        let speaker_bleed = vec![0.013_f32; 8_000];
+        assert!(check_always_on_wake_rms(&speaker_bleed, 0.025, false));
+        assert!(!check_always_on_wake_rms(&speaker_bleed, 0.025, true));
+        // Close-mic speech (~0.035 RMS across >= 6 frames) still passes even with video playing.
+        let loud_close = vec![0.035_f32; 8_000];
+        assert!(check_always_on_wake_rms(&loud_close, 0.025, true));
     }
 }

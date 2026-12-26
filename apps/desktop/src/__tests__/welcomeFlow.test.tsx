@@ -285,7 +285,7 @@ describe("WelcomeFlow", () => {
     await waitFor(() => {
       expect(finishSpy).toHaveBeenCalledWith(expect.any(String), true);
       expect(screen.getByText(/Voice Lock active \(1\/3 samples\)/i)).toBeInTheDocument();
-      expect(screen.getByText(/saved for fine-tuning/i)).toBeInTheDocument();
+      expect(screen.getByText(/Sample 1\/3 saved/i)).toBeInTheDocument();
     });
   });
 

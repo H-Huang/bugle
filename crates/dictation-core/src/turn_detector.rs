@@ -234,6 +234,99 @@ const PURE_FILLER_PHRASES: &[&str] = &[
     "thank you",
 ];
 
+/// Minimum average Whisper token probability required before an Always-On (`auto_armed`) wake
+/// can automatically press Enter. Off-mic/room/hallucinated utterances ("Oi, oh shonada",
+/// "BLEH BLEH BLEH") typically have low token probabilities; close-mic English speech sits
+/// comfortably above 0.70.
+pub const AUTO_ARMED_MIN_TOKEN_PROB: f32 = 0.52;
+
+/// Pure non-directive vocalizations / coughs / throat-clears / nonsense sounds that should NEVER
+/// trigger auto-submit (whether Always-On or manual dictation).
+const NON_DIRECTIVE_VOCALIZATIONS: &[&str] = &[
+    "ahem", "hem", "cough", "bleh", "blah", "oof", "oops", "whoa", "woah", "ouch", "ow", "ugh",
+    "argh", "yikes", "huh", "haha", "hahaha", "hehe", "lol", "phew", "shh", "psst", "oi", "yo",
+];
+
+/// Short conversational / room-transition self-talk phrases that frequently trigger accidental
+/// Always-On auto-submits ("There we go.", "Here we go.", "Oh boy", etc.) when spoken aloud at
+/// a desk rather than directed as a prompt to a coding agent.
+const AUTO_ARMED_EXCLAMATION_PHRASES: &[&str] = &[
+    "there we go",
+    "here we go",
+    "there you go",
+    "here you go",
+    "all set",
+    "oh boy",
+    "oh man",
+    "oh god",
+    "oh no",
+    "oh well",
+    "oh shoot",
+    "oh snap",
+    "oh yeah",
+    "my bad",
+    "excuse me",
+    "bless you",
+    "good boy",
+    "good girl",
+    "come here",
+    "stop it",
+    "hey stop",
+    "what the",
+    "no way",
+];
+
+/// Guards external Auto-Submit against accidental room speech, throat clears, speaker bleed,
+/// and low-confidence off-mic hallucinations. Returns `Some(reason)` when Auto-Submit should be
+/// suppressed (keeping the text typed-only without pressing Enter).
+pub fn auto_submit_accidental_guard_reason(
+    transcript: &str,
+    auto_armed: bool,
+    avg_token_prob: Option<f32>,
+) -> Option<&'static str> {
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() {
+        return Some("empty");
+    }
+
+    if auto_armed && avg_token_prob.is_some_and(|p| p < AUTO_ARMED_MIN_TOKEN_PROB) {
+        return Some("low_confidence_auto_armed");
+    }
+
+    let words: Vec<String> = trimmed
+        .split_whitespace()
+        .map(normalize_word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return Some("empty");
+    }
+
+    let joined = words.join(" ");
+
+    // Reject pure vocalizations / repeated nonsense tokens ("Ahem.", "BLEH BLEH BLEH", "Oh").
+    if words
+        .iter()
+        .all(|w| NON_DIRECTIVE_VOCALIZATIONS.contains(&w.as_str()))
+    {
+        return Some("non_directive_vocalization");
+    }
+
+    if auto_armed {
+        if AUTO_ARMED_EXCLAMATION_PHRASES.contains(&joined.as_str()) {
+            return Some("room_exclamation_auto_armed");
+        }
+        // Repeated identical short word 3+ times ("blah blah blah", "walk walk walk").
+        if words.len() >= 3
+            && words.iter().all(|w| w == &words[0] && w.len() <= 6)
+        {
+            return Some("repeated_noise_auto_armed");
+        }
+    }
+
+    None
+}
+
 /// Trailing words that virtually never end a grammatical English clause without a following head
 /// or complement (articles, possessives, pure conjunctions, pre-modifiers, hesitations).
 /// These always apply a hard syntactic Hold (`<= 0.25`) so prosody alone never cuts off mid-clause.
@@ -2247,5 +2340,52 @@ mod tests {
         let aligned = slice_smart_turn_audio_window(&pcm, 0, 100_000);
         assert_eq!(aligned.len(), 100_000 + SMART_TURN_TRAILING_SILENCE_SAMPLES);
         assert!(aligned[aligned.len() - SMART_TURN_TRAILING_SILENCE_SAMPLES - 1] > 0.2);
+    }
+
+    #[test]
+    fn accidental_auto_submit_guard_blocks_vocalizations_exclamations_and_low_conf_without_hurting_prompts() {
+        // Real misfires from 2026-12-26 activity log & YouTube bleed flag
+        assert_eq!(
+            auto_submit_accidental_guard_reason("Ahem.", true, Some(0.82)),
+            Some("non_directive_vocalization")
+        );
+        assert_eq!(
+            auto_submit_accidental_guard_reason("BLEH BLEH BLEH", true, Some(0.65)),
+            Some("non_directive_vocalization")
+        );
+        assert_eq!(
+            auto_submit_accidental_guard_reason("There we go.", true, Some(0.91)),
+            Some("room_exclamation_auto_armed")
+        );
+        assert_eq!(
+            auto_submit_accidental_guard_reason("Oi, oh shonada", true, Some(0.39)),
+            Some("low_confidence_auto_armed")
+        );
+        assert_eq!(
+            auto_submit_accidental_guard_reason("ha ha ha", true, Some(0.75)),
+            Some("repeated_noise_auto_armed")
+        );
+
+        // Legitimate AI directives & prompts remain completely unaffected!
+        for valid in [
+            "Yes, go ahead.",
+            "Yes, implement these.",
+            "Does this work very well?",
+            "Fix the bug in useState and run tests.",
+            "Can we commit and push these changes?",
+            "Looks good",
+            "Do it",
+        ] {
+            assert_eq!(
+                auto_submit_accidental_guard_reason(valid, true, Some(0.88)),
+                None,
+                "valid prompt `{valid}` should not be suppressed"
+            );
+        }
+        // Manual Push-to-Talk allows "There we go." if the user explicitly invoked PTT
+        assert_eq!(
+            auto_submit_accidental_guard_reason("There we go.", false, Some(0.91)),
+            None
+        );
     }
 }

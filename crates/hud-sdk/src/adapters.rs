@@ -50,7 +50,7 @@ pub enum AdapterCategory {
 
 /// Runtime execution tier for an adapter (mirrors `ToolRuntime`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AdapterRuntime {
     Builtin,
     #[default]
@@ -61,7 +61,7 @@ pub enum AdapterRuntime {
         args: Vec<String>,
         #[serde(default)]
         env: HashMap<String, String>,
-        #[serde(default = "default_process_timeout_ms")]
+        #[serde(default = "default_process_timeout_ms", alias = "timeout_ms")]
         timeout_ms: u64,
     },
     External,
@@ -342,7 +342,7 @@ impl AdapterManifest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let id = self.id.trim();
+        let id = self.id.as_str();
         if id.is_empty() || id.len() > 96 {
             anyhow::bail!("adapter id must be 1..=96 characters");
         }
@@ -587,7 +587,7 @@ impl CompiledAdapterEntry {
             if !secondary_title_or_proc_hit {
                 return None;
             }
-            if has_app_or_bundle_filter && !app_or_bundle_hit && !url_hit {
+            if has_host_filter && !app_or_bundle_hit && !url_hit {
                 return None;
             }
         }
@@ -608,7 +608,10 @@ impl CompiledAdapterEntry {
             && focused_el_hit
         {
             98
-        } else if rule.require_title_match && app_or_bundle_hit && secondary_title_or_proc_hit {
+        } else if rule.require_title_match
+            && (app_or_bundle_hit || url_hit)
+            && secondary_title_or_proc_hit
+        {
             95
         } else if url_hit {
             85
@@ -657,12 +660,20 @@ impl CompiledAdapterEntry {
         }
 
         let render = |tmpl: &str| -> Option<String> {
-            let mut out = tmpl.to_string();
-            for (k, v) in &vars {
-                out = out.replace(&format!("{{{{{k}}}}}"), v);
+            let mut out = String::with_capacity(tmpl.len());
+            let mut rest = tmpl;
+            while let Some(open) = rest.find("{{") {
+                out.push_str(&rest[..open]);
+                let after_open = &rest[open + 2..];
+                let close = after_open.find("}}")?;
+                let key = &after_open[..close];
+                let val = vars.get(key)?;
+                out.push_str(val);
+                rest = &after_open[close + 2..];
             }
+            out.push_str(rest);
             let trimmed = out.trim();
-            if trimmed.is_empty() || trimmed.contains("{{") {
+            if trimmed.is_empty() {
                 None
             } else {
                 Some(trimmed.to_string())
@@ -682,41 +693,24 @@ impl CompiledAdapterEntry {
     }
 }
 
-/// Simple wildcard/substring URL matcher (supports `*` globs and bare host/path substrings).
-pub fn url_matches_pattern(url_lower: &str, raw_pattern: &str) -> bool {
-    let pat = raw_pattern.trim().to_ascii_lowercase();
-    if pat.is_empty() {
-        return false;
+fn glob_match_anchored(text: &str, pattern: &str) -> bool {
+    if !pattern.contains('*') {
+        return text == pattern;
     }
-    let stripped_url = url_lower
-        .strip_prefix("https://")
-        .or_else(|| url_lower.strip_prefix("http://"))
-        .unwrap_or(url_lower);
-    let stripped_pat = pat
-        .strip_prefix("https://")
-        .or_else(|| pat.strip_prefix("http://"))
-        .unwrap_or(&pat);
-
-    if !stripped_pat.contains('*') {
-        return stripped_url.contains(stripped_pat);
-    }
-
-    // Split on `*` and verify all non-empty literal segments appear in order.
-    let mut rest = stripped_url;
-    let parts: Vec<&str> = stripped_pat.split('*').collect();
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = text;
+    let last_idx = parts.len() - 1;
     for (idx, part) in parts.iter().enumerate() {
         if part.is_empty() {
             continue;
         }
         if idx == 0 {
-            if let Some(after) = rest.strip_prefix(part) {
-                rest = after;
-            } else if let Some(pos) = rest.find(part) {
-                // Allow leading `www.` or subdomain before first host segment.
-                rest = &rest[pos + part.len()..];
-            } else {
-                return false;
+            match rest.strip_prefix(part) {
+                Some(after) => rest = after,
+                None => return false,
             }
+        } else if idx == last_idx {
+            return rest.ends_with(part);
         } else if let Some(pos) = rest.find(part) {
             rest = &rest[pos + part.len()..];
         } else {
@@ -724,6 +718,88 @@ pub fn url_matches_pattern(url_lower: &str, raw_pattern: &str) -> bool {
         }
     }
     true
+}
+
+fn split_host_and_path(stripped: &str) -> (&str, &str) {
+    match stripped.find(['/', '\\', '?', '#']) {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, ""),
+    }
+}
+
+fn normalize_url_host(authority: &str) -> &str {
+    // Strip optional userinfo (`user:pass@host`)
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    // Strip optional `:port` (preserving IPv6 bracketed hosts `[::1]:8080`)
+    if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => &host_port[..=end],
+            None => host_port,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    }
+}
+
+fn host_matches_pattern(url_host: &str, pat_host: &str) -> bool {
+    if url_host.is_empty() || pat_host.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = pat_host.strip_prefix("*.") {
+        if suffix.is_empty() {
+            return false;
+        }
+        if !suffix.contains('*') {
+            return url_host == suffix
+                || (url_host.len() > suffix.len()
+                    && url_host.ends_with(suffix)
+                    && url_host.as_bytes()[url_host.len() - suffix.len() - 1] == b'.');
+        }
+        return glob_match_anchored(url_host, pat_host);
+    }
+    if pat_host.contains('*') {
+        return glob_match_anchored(url_host, pat_host);
+    }
+    url_host == pat_host
+        || (url_host.len() > pat_host.len()
+            && url_host.ends_with(pat_host)
+            && url_host.as_bytes()[url_host.len() - pat_host.len() - 1] == b'.')
+}
+
+/// Host-aware wildcard URL matcher (supports `*` globs in host and path without matching
+/// host patterns inside arbitrary query strings, paths, or spoofed domain suffixes).
+pub fn url_matches_pattern(url_lower: &str, raw_pattern: &str) -> bool {
+    let pat = raw_pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    let stripped_url = url_lower
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url_lower.trim().strip_prefix("http://"))
+        .unwrap_or_else(|| url_lower.trim());
+    let stripped_pat = pat
+        .strip_prefix("https://")
+        .or_else(|| pat.strip_prefix("http://"))
+        .unwrap_or(&pat);
+
+    let (url_authority, url_rest) = split_host_and_path(stripped_url);
+    let url_host = normalize_url_host(url_authority);
+    let (pat_authority, pat_rest) = split_host_and_path(stripped_pat);
+    let pat_host = normalize_url_host(pat_authority);
+
+    if !host_matches_pattern(url_host, pat_host) {
+        return false;
+    }
+    if pat_rest.is_empty() || pat_rest == "/" || pat_rest == "/*" {
+        return true;
+    }
+    let normalized_url_rest = if url_rest.is_empty() { "/" } else { url_rest };
+    if pat_rest.contains('*') {
+        glob_match_anchored(normalized_url_rest, pat_rest)
+    } else {
+        normalized_url_rest.starts_with(pat_rest)
+    }
 }
 
 /// Thread-safe registry of built-in, disk-installed (`adapter.json`), and external adapters.
@@ -1372,5 +1448,144 @@ mod tests {
         assert!(!resolved_editor.submit.auto_submit_allowed);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn url_matches_pattern_blocks_query_path_and_spoofed_domain_matches() {
+        assert!(url_matches_pattern(
+            "https://chatgpt.com/c/123",
+            "chatgpt.com/*"
+        ));
+        assert!(url_matches_pattern(
+            "https://www.chatgpt.com",
+            "chatgpt.com/*"
+        ));
+        assert!(url_matches_pattern(
+            "https://us02web.zoom.us/j/12345",
+            "*.zoom.us/*"
+        ));
+        assert!(url_matches_pattern(
+            "https://open.spotify.com/episode/abc",
+            "open.spotify.com/episode/*"
+        ));
+        assert!(!url_matches_pattern(
+            "https://open.spotify.com/track/abc",
+            "open.spotify.com/episode/*"
+        ));
+        assert!(!url_matches_pattern(
+            "https://www.google.com/search?q=https://chatgpt.com/foo",
+            "chatgpt.com/*"
+        ));
+        assert!(!url_matches_pattern(
+            "https://accounts.google.com/signin?continue=https://meet.google.com/abc",
+            "meet.google.com/*"
+        ));
+        assert!(!url_matches_pattern(
+            "https://evil-chatgpt.com/page",
+            "chatgpt.com/*"
+        ));
+        assert!(!url_matches_pattern(
+            "https://evil.com\\@chatgpt.com/",
+            "chatgpt.com/*"
+        ));
+    }
+
+    #[test]
+    fn require_title_match_with_url_only_adapter_enforces_url_patterns() {
+        let dir = std::env::temp_dir().join(format!("hud-adapter-urltitle-{}", uuid::Uuid::new_v4()));
+        let reg = AdapterRegistry::new(dir.clone());
+        reg.register_builtin(AdapterManifest {
+            schema_version: 1,
+            id: "url-title-only".to_string(),
+            name: "URL Title Only".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            category: AdapterCategory::General,
+            capabilities: Vec::new(),
+            runtime: AdapterRuntime::Declarative,
+            match_rule: AdapterMatchRule {
+                url_patterns: vec!["linear.app/*".to_string()],
+                title_regex: Some(r"(?i)ENG-\d+".to_string()),
+                require_title_match: true,
+                priority: 20,
+                ..Default::default()
+            },
+            context: AdapterContextPolicy {
+                title_regex: Some(r"^(?P<ticket>ENG-\d+)\s+(?P<rest>.+)$".to_string()),
+                context_key_template: Some("linear:{{ticket}}".to_string()),
+                context_label_template: Some("{{ticket}}: {{rest}}".to_string()),
+                ..Default::default()
+            },
+            voice: AdapterVoicePolicy::default(),
+            submit: AdapterSubmitPolicy::default(),
+            hud: AdapterHudPolicy::default(),
+            actions: Vec::new(),
+        })
+        .unwrap();
+
+        let non_linear = sample_win(
+            "Google Chrome",
+            Some("com.google.Chrome"),
+            "ENG-42 random page",
+            Some("https://example.com/notes"),
+        );
+        assert_eq!(reg.resolve(&non_linear).adapter_id, "generic");
+
+        let linear_braces = sample_win(
+            "Google Chrome",
+            Some("com.google.Chrome"),
+            "ENG-42 fix {{template}} escaping",
+            Some("https://linear.app/acme/issue/ENG-42"),
+        );
+        let resolved = reg.resolve(&linear_braces);
+        assert_eq!(resolved.adapter_id, "url-title-only");
+        assert_eq!(
+            resolved.matched_context_label.as_deref(),
+            Some("ENG-42: fix {{template}} escaping")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adapter_runtime_process_serializes_timeout_ms_camel_case_and_accepts_snake_case() {
+        let rt = AdapterRuntime::Process {
+            command: "/bin/echo".into(),
+            args: vec![],
+            env: HashMap::new(),
+            timeout_ms: 900,
+        };
+        let v = serde_json::to_value(&rt).unwrap();
+        assert_eq!(v["timeoutMs"], 900);
+        assert!(v.get("timeout_ms").is_none());
+
+        let legacy: AdapterRuntime =
+            serde_json::from_str(r#"{"type":"process","command":"/bin/echo","timeout_ms":750}"#)
+                .unwrap();
+        match legacy {
+            AdapterRuntime::Process { timeout_ms, .. } => assert_eq!(timeout_ms, 750),
+            other => panic!("expected Process, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn adapter_manifest_rejects_whitespace_padded_id() {
+        let padded = AdapterManifest {
+            schema_version: 1,
+            id: " padded-adapter ".into(),
+            name: "Padded".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            category: AdapterCategory::General,
+            capabilities: Vec::new(),
+            runtime: AdapterRuntime::Declarative,
+            match_rule: AdapterMatchRule::default(),
+            context: AdapterContextPolicy::default(),
+            voice: AdapterVoicePolicy::default(),
+            submit: AdapterSubmitPolicy::default(),
+            hud: AdapterHudPolicy::default(),
+            actions: Vec::new(),
+        };
+        assert!(padded.validate().is_err());
     }
 }

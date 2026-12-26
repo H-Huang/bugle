@@ -65,6 +65,20 @@ impl AdapterRegistryEnricher {
         let registry = Arc::clone(&self.registry);
 
         std::thread::spawn(move || {
+            struct InFlightGuard {
+                in_flight: Arc<Mutex<HashSet<String>>>,
+                adapter_id: String,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    self.in_flight.lock().remove(&self.adapter_id);
+                }
+            }
+            let _guard = InFlightGuard {
+                in_flight,
+                adapter_id: adapter_id.clone(),
+            };
+
             let result = run_process_hook_blocking(
                 &cfg,
                 &ProcessHookRequest {
@@ -98,6 +112,9 @@ impl AdapterRegistryEnricher {
                     );
                     registry.set_last_error(&adapter_id, Some(err.to_string()));
                     let mut guard = cache.lock();
+                    if guard.len() >= MAX_CACHE_ENTRIES {
+                        guard.clear();
+                    }
                     guard.insert(
                         cache_key,
                         CachedProcessContext {
@@ -108,7 +125,6 @@ impl AdapterRegistryEnricher {
                     );
                 }
             }
-            in_flight.lock().remove(&adapter_id);
         });
     }
 }
@@ -147,7 +163,10 @@ impl ContextEnricher for AdapterRegistryEnricher {
             .capabilities
             .contains(&AdapterCapability::ContextEnrich)
         {
-            if let Some(cfg) = ProcessExecConfig::from_runtime(&resolved.runtime) {
+            if let Some(cfg) = ProcessExecConfig::from_runtime_with_dir(
+                &resolved.runtime,
+                resolved.source_dir.as_deref().map(std::path::PathBuf::from),
+            ) {
                 let cache_key = CacheKey {
                     adapter_id: resolved.adapter_id.clone(),
                     app_name: info.app_name.clone(),

@@ -238,17 +238,17 @@ mod win32_backend {
         0 // stop enumeration at top-most matching window
     }
 
-    pub fn activate_pid(target_pid: Option<u32>) {
+    pub fn activate_pid(target_pid: Option<u32>) -> bool {
         let Some(pid) = target_pid.filter(|&p| p != 0 && p != std::process::id()) else {
-            return;
+            return false;
         };
-        unsafe {
+        let activated = unsafe {
             let fg = GetForegroundWindow();
             if !fg.is_null() {
                 let mut fg_pid = 0u32;
                 GetWindowThreadProcessId(fg, &mut fg_pid);
                 if fg_pid == pid {
-                    return;
+                    return true;
                 }
             }
 
@@ -258,7 +258,7 @@ mod win32_backend {
             };
             let _ = EnumWindows(enum_windows_for_pid, (&mut ctx as *mut FindPidCtx) as isize);
             if ctx.found.is_null() {
-                return;
+                return false;
             }
 
             let cur_tid = GetCurrentThreadId();
@@ -279,7 +279,7 @@ mod win32_backend {
             if IsIconic(ctx.found) != 0 {
                 let _ = ShowWindow(ctx.found, SW_RESTORE);
             }
-            let _ = SetForegroundWindow(ctx.found);
+            let ok = SetForegroundWindow(ctx.found) != 0;
 
             if attached_target {
                 let _ = AttachThreadInput(cur_tid, target_tid, 0);
@@ -287,8 +287,12 @@ mod win32_backend {
             if attached_fg {
                 let _ = AttachThreadInput(cur_tid, fg_tid, 0);
             }
+            ok
+        };
+        if activated {
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        activated
     }
 
     pub fn paste(target_pid: Option<u32>, press_enter: bool) -> bool {
@@ -1332,7 +1336,12 @@ pub fn activate_app_by_pid(target_pid: Option<u32>) -> bool {
         linux_backend::activate_x11_pid(target_pid)
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        win32_backend::activate_pid(target_pid)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = target_pid;
         false

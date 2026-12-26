@@ -67,6 +67,8 @@ let healthyTimer = null;
 let appRunning = false;
 
 let debounceTimer = null;
+let rustPollTimer = null;
+let lastAttemptedRustMtimeMs = 0;
 let buildQueued = false;
 let pendingChangedFiles = new Set();
 let watchers = [];
@@ -662,6 +664,88 @@ function getBuildOutputSignature() {
   return paths.map((p) => `${p}=${getFileSignature(p) ?? "missing"}`).join("|");
 }
 
+function scanNewestRustFile() {
+  const dirs = [
+    path.join(ROOT_DIR, "crates"),
+    path.join(ROOT_DIR, "apps", "desktop", "src-tauri"),
+  ];
+  let newestMtimeMs = 0;
+  let newestRelPath = "";
+
+  function walk(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(ROOT_DIR, full);
+      if (entry.isDirectory()) {
+        if (
+          entry.name === "node_modules" ||
+          entry.name === "target" ||
+          entry.name.startsWith("target-") ||
+          entry.name === "tests" ||
+          entry.name === "examples" ||
+          entry.name === "benches" ||
+          entry.name === "gen" ||
+          entry.name.startsWith(".")
+        ) {
+          continue;
+        }
+        walk(full);
+      } else if (entry.isFile() && !isIgnoredRustPath(rel)) {
+        try {
+          const st = fs.statSync(full);
+          if (st.mtimeMs > newestMtimeMs) {
+            newestMtimeMs = st.mtimeMs;
+            newestRelPath = rel;
+          }
+        } catch {
+          // ignore transient races
+        }
+      }
+    }
+  }
+
+  for (const d of dirs) walk(d);
+  for (const rootFile of ["Cargo.toml", "Cargo.lock"]) {
+    const full = path.join(ROOT_DIR, rootFile);
+    try {
+      const st = fs.statSync(full);
+      if (st.mtimeMs > newestMtimeMs) {
+        newestMtimeMs = st.mtimeMs;
+        newestRelPath = rootFile;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { mtimeMs: newestMtimeMs, relPath: newestRelPath };
+}
+
+function startRustMtimeFallbackPoller() {
+  if (rustPollTimer) clearInterval(rustPollTimer);
+  const pollMs = Number.parseInt(process.env.DEV_RUST_POLL_MS || "2500", 10);
+  if (!(pollMs > 0)) return;
+  rustPollTimer = setInterval(() => {
+    if (stopping || buildChild || debounceTimer || fixerRunning) return;
+    const newest = scanNewestRustFile();
+    if (newest.mtimeMs > lastAttemptedRustMtimeMs) {
+      if (newest.relPath) {
+        pendingChangedFiles.add(newest.relPath);
+        const full = path.join(ROOT_DIR, newest.relPath);
+        const sig = getFileSignature(full);
+        if (sig !== null) watchedFileSignatures.set(full, sig);
+      }
+      scheduleDebouncedBuild("mtime poll fallback", 400);
+    }
+  }, pollMs);
+  rustPollTimer.unref?.();
+}
+
 function startRustWatchers() {
   const dirsToWatch = [
     path.join(ROOT_DIR, "crates"),
@@ -726,6 +810,10 @@ function scheduleDebouncedBuild(reason, customDelayMs = REBUILD_DEBOUNCE_MS) {
     return;
   }
   if (debounceTimer) clearTimeout(debounceTimer);
+  if (rustPollTimer) {
+    clearInterval(rustPollTimer);
+    rustPollTimer = null;
+  }
   debounceTimer = setTimeout(() => {
     debounceTimer = null;
     runDebouncedBuild(reason);
@@ -875,6 +963,10 @@ function runDebouncedBuild(reason) {
   }
 
   const preBuildOutputSig = getBuildOutputSignature();
+  const newestAtStart = scanNewestRustFile();
+  if (newestAtStart.mtimeMs > lastAttemptedRustMtimeMs) {
+    lastAttemptedRustMtimeMs = newestAtStart.mtimeMs;
+  }
   const startTs = Date.now();
   log(
     `Building desktop binary (${summary})${appChild ? " [keeping running HUD alive]" : ""}...`
@@ -956,6 +1048,10 @@ function shutdown(signal) {
   cancelPendingFix();
   clearHealthyTimer();
   if (debounceTimer) clearTimeout(debounceTimer);
+  if (rustPollTimer) {
+    clearInterval(rustPollTimer);
+    rustPollTimer = null;
+  }
 
   for (const w of watchers) {
     try {
@@ -1075,6 +1171,7 @@ async function runDebouncedSupervisor() {
     viteReadyPromise = null;
   });
   startRustWatchers();
+  startRustMtimeFallbackPoller();
   runDebouncedBuild("startup");
   // Keep process alive until SIGINT/SIGTERM
   await new Promise(() => {});

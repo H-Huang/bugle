@@ -199,7 +199,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     let mut v1: AppSettings =
         serde_json::from_value(v1_json).expect("v1 settings JSON must deserialize cleanly");
     assert!(migrate_settings_in_place(&mut v1, false));
-    assert_eq!(v1.settings_version, 7);
+    assert_eq!(v1.settings_version, 8);
     assert!(!v1.click_through, "click_through must reset on startup");
     assert_eq!(v1.stt.provider, SttProviderKind::LocalWhisper);
     assert_eq!(v1.anchor_pill.local_model.provider, ProviderKind::Embedded);
@@ -214,7 +214,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v3_default.anchor_pill.local_model.provider = ProviderKind::Ollama;
     v3_default.anchor_pill.local_model.model = "qwen2.5:3b".to_string();
     assert!(migrate_settings_in_place(&mut v3_default, false));
-    assert_eq!(v3_default.settings_version, 7);
+    assert_eq!(v3_default.settings_version, 8);
     assert_eq!(
         v3_default.anchor_pill.local_model.provider,
         ProviderKind::Embedded
@@ -229,7 +229,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v3_custom.anchor_pill.local_model.provider = ProviderKind::Ollama;
     v3_custom.anchor_pill.local_model.model = "llama3.2:3b".to_string();
     assert!(migrate_settings_in_place(&mut v3_custom, false));
-    assert_eq!(v3_custom.settings_version, 7);
+    assert_eq!(v3_custom.settings_version, 8);
     assert_eq!(
         v3_custom.anchor_pill.local_model.provider,
         ProviderKind::Ollama
@@ -246,7 +246,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v4_default.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
     v4_default.hotkeys.paste_screenshot = "Alt+S".to_string();
     assert!(migrate_settings_in_place(&mut v4_default, false));
-    assert_eq!(v4_default.settings_version, 7);
+    assert_eq!(v4_default.settings_version, 8);
     assert_eq!(v4_default.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
     assert_eq!(v4_default.hotkeys.toggle_shortcut_hints, "Alt+S");
     assert!(v4_default.hotkeys.paste_screenshot.is_empty());
@@ -259,7 +259,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v4_custom.hotkeys.toggle_shortcut_hints = "Alt+K".to_string();
     v4_custom.hotkeys.paste_screenshot = "Alt+S".to_string();
     assert!(migrate_settings_in_place(&mut v4_custom, false));
-    assert_eq!(v4_custom.settings_version, 7);
+    assert_eq!(v4_custom.settings_version, 8);
     assert_eq!(v4_custom.hotkeys.toggle_hud, "Alt+H");
     assert_eq!(v4_custom.hotkeys.toggle_shortcut_hints, "Alt+K");
     assert!(v4_custom.hotkeys.paste_screenshot.is_empty());
@@ -275,7 +275,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v5_default.hotkeys.toggle_hud = "Alt+S".to_string();
     v5_default.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
     assert!(migrate_settings_in_place(&mut v5_default, false));
-    assert_eq!(v5_default.settings_version, 7);
+    assert_eq!(v5_default.settings_version, 8);
     assert_eq!(v5_default.stt.ask_send_keyword, "submit, send, send it");
     assert_eq!(v5_default.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
     assert_eq!(v5_default.hotkeys.toggle_shortcut_hints, "Alt+S");
@@ -286,10 +286,23 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     };
     v5_custom.stt.ask_send_keyword = "over".to_string();
     assert!(migrate_settings_in_place(&mut v5_custom, false));
-    assert_eq!(v5_custom.settings_version, 7);
+    assert_eq!(v5_custom.settings_version, 8);
     assert_eq!(v5_custom.stt.ask_send_keyword, "over");
 
-    // 6. Migration is idempotent once at v7.
+    // 6. v7 -> v8 resets prototype auto-speech opt-in to false once, then preserves explicit opt-in.
+    let mut v7_tts = AppSettings {
+        settings_version: 7,
+        speak_agent_replies: true,
+        ..Default::default()
+    };
+    assert!(migrate_settings_in_place(&mut v7_tts, false));
+    assert_eq!(v7_tts.settings_version, 8);
+    assert!(!v7_tts.speak_agent_replies);
+
+    // 7. Migration is idempotent once at v8 and preserves user opt-in.
+    v7_tts.speak_agent_replies = true;
+    assert!(!migrate_settings_in_place(&mut v7_tts, false));
+    assert!(v7_tts.speak_agent_replies);
     assert!(!migrate_settings_in_place(&mut v5_custom, false));
 }
 
@@ -422,6 +435,12 @@ fn owner_voiceprint_json_contract_and_legacy_settings_defaults_match_ts() {
         strict_manual: false,
         enrollment_clips_saved: 3,
         dataset_dir: "/tmp/voice-dataset".to_string(),
+        enrollment_clips: vec![shared_types::OwnerVoiceEnrollmentClip {
+            id: "clip-1".to_string(),
+            prompt_text: "Deploy the quantized Whisper service.".to_string(),
+            duration_secs: 3.2,
+            created_at: "2026-12-26T18:00:00Z".to_string(),
+        }],
     };
     let val = serde_json::to_value(&status).unwrap();
     assert_eq!(val["enrolled"], true);
@@ -432,6 +451,11 @@ fn owner_voiceprint_json_contract_and_legacy_settings_defaults_match_ts() {
     assert_eq!(val["neuralAneReady"], true);
     assert_eq!(val["enrollmentClipsSaved"], 3);
     assert_eq!(val["strictManual"], false);
+    assert_eq!(val["enrollmentClips"][0]["id"], "clip-1");
+    assert_eq!(
+        val["enrollmentClips"][0]["promptText"],
+        "Deploy the quantized Whisper service."
+    );
 
     // Legacy settings.json without ownerVoiceLock* fields deserializes cleanly with defaults.
     let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
