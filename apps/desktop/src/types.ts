@@ -137,6 +137,18 @@ export interface VoiceDatasetStats {
   correctionExampleCount: number;
 }
 
+export type DictationAutoSubmitMode = "timed" | "switchOnly";
+
+export type AlwaysOnVoiceScope = "allEditableInputs" | "aiAndCodingAppsOnly";
+
+export interface AlwaysOnVoiceStatus {
+  enabled: boolean;
+  muted: boolean;
+  armed: boolean;
+  active: boolean;
+  reason: string;
+}
+
 export interface SttConfig {
   provider: SttProviderKind;
   model: string;
@@ -159,8 +171,12 @@ export interface SttConfig {
   askSendKeyword?: string;
   askAutoSendEnabled?: boolean;
   dictationAutoSubmitEnabled?: boolean;
+  dictationAutoSubmitMode?: DictationAutoSubmitMode;
   autoSubmitAccelerateOnSwitch?: boolean;
   dictationAutoSubmitApps?: string[];
+  alwaysOnVoiceType?: boolean;
+  alwaysOnVoiceScope?: AlwaysOnVoiceScope;
+  alwaysOnIdleStandbySecs?: number;
   dataCollection?: VoiceDataCollectionConfig;
 }
 
@@ -408,6 +424,7 @@ export interface HudCardContextMetadata {
   autoSendKind?: string | null;
   autoSendTarget?: string | null;
   autoSendCanAccelerate?: boolean | null;
+  autoSendArmedOnly?: boolean | null;
   autoSendStatus?: string | null;
 }
 
@@ -517,6 +534,7 @@ export interface AppSettings {
   inputContextMode?: InputContextMode;
   showContextSwitchesInActivityLog?: boolean;
   lastHudMode?: "input" | "ask" | "call" | null;
+  onboardingCompleted?: boolean;
 }
 
 export interface SecretKeyStatus {
@@ -621,6 +639,7 @@ export interface BootstrapState {
   systemAudioSupported: boolean;
   dashcamStatus?: DashcamStatus | null;
   toolRoute?: ToolRouteState | null;
+  alwaysOnVoice?: AlwaysOnVoiceStatus | null;
 }
 
 export interface SaveTranscriptSectionInput {
@@ -793,6 +812,10 @@ export type HudEvent =
   | {
       type: "dashcamClipSaved";
       data: SavedDashcamClip;
+    }
+  | {
+      type: "alwaysOnVoiceStatusChanged";
+      data: AlwaysOnVoiceStatus;
     }
   | {
       type: "toolActionInvoked";

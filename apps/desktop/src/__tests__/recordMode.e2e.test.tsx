@@ -202,6 +202,16 @@ const mockApi = vi.hoisted(() => ({
   copyToClipboard: vi.fn(),
   setCompactMode: vi.fn(),
   setSettingsWindowExpanded: vi.fn(),
+  getAlwaysOnVoiceStatus: vi.fn(),
+  setAlwaysOnVoiceMuted: vi.fn(),
+  toggleAlwaysOnVoiceMute: vi.fn(),
+  getAnchorPillState: vi.fn(),
+  anchorPillSetExpanded: vi.fn(),
+  anchorPillAsk: vi.fn(),
+  anchorPillDismiss: vi.fn(),
+  anchorPillSendToHud: vi.fn(),
+  onAnchorPillState: vi.fn(),
+  onAnchorPillDelta: vi.fn(),
   onHudEvent: vi.fn(),
 }));
 
@@ -242,6 +252,13 @@ describe("Record Mode End-to-End UI Workflows", () => {
 
     mockApi.listInstalledTools.mockResolvedValue([]);
     mockApi.invokeCustomToolAction.mockResolvedValue(undefined);
+    mockApi.getAnchorPillState.mockResolvedValue(null);
+    mockApi.anchorPillSetExpanded.mockResolvedValue(null);
+    mockApi.anchorPillAsk.mockResolvedValue(null);
+    mockApi.anchorPillDismiss.mockResolvedValue(undefined);
+    mockApi.anchorPillSendToHud.mockResolvedValue(undefined);
+    mockApi.onAnchorPillState.mockResolvedValue(() => {});
+    mockApi.onAnchorPillDelta.mockResolvedValue(() => {});
     mockApi.getBootstrapState.mockResolvedValue(createBootstrap());
     mockApi.discoverSessions.mockResolvedValue([]);
     mockApi.getPermissions.mockResolvedValue({
@@ -562,7 +579,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("supports flagging sections and phrases, filtering Flagged, and passing flags into Q&A", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<App />);
     await screen.findByTestId("record-transcript-viewport");
 
@@ -668,7 +685,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("expands inline action tray on section click (no auto-AI), runs Critique or custom question, switches lenses, and closes on Esc", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<App />);
     await screen.findByTestId("record-transcript-viewport");
 
@@ -750,7 +767,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("renames & merges diarized speakers and re-merges adjacent sections automatically", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<App />);
     await screen.findByTestId("record-transcript-viewport");
 
@@ -809,7 +826,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("supports reporting misheard audio and clearing transcripts + flags cleanly", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<App />);
     await screen.findByTestId("record-transcript-viewport");
 
@@ -849,7 +866,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("copies slim agent briefs from PromptBar without rendering auto-context chip clutter", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<App />);
     await screen.findByTestId("record-transcript-viewport");
 
@@ -881,7 +898,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("saves the recording transcript to Markdown, updates the same file on re-save, and opens/reveals it", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<App />);
     await screen.findByTestId("record-transcript-viewport");
 
@@ -973,7 +990,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("supports timed recording with page context capture and auto-saves + stops on Save & Stop", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<App />);
     await screen.findByTestId("record-transcript-viewport");
 
@@ -1110,7 +1127,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("supports fast 3-bullet Define lookup on highlighted transcript terms and rich code blocks in cards", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     mockApi.inspectCallTranscript.mockImplementation(
       async (args: { segmentId: string; excerpt: string; lens: string }) => {
         const cardId = `inspect-${args.segmentId}-${args.lens}`;
@@ -1191,7 +1208,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("renders unified Dashcam HUD without legacy mode tabs, supports 1-click Pause/Resume, retroactive clip save, and pinned session", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     mockApi.getBootstrapState.mockResolvedValueOnce(
       createBootstrap({
         callActive: false,
@@ -1311,7 +1328,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("composes Transcript + Dictate simultaneously in Interview scenario and persists Dashcam Settings", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     mockApi.getBootstrapState.mockResolvedValueOnce(
       createBootstrap({
         callActive: true,
@@ -1371,7 +1388,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("flags an MCP enable banner when using an unwired coding agent and wires it in 1 click", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     window.localStorage.removeItem("computerHud.dismissedMcpBannerIds");
 
     mockApi.getBootstrapState.mockResolvedValueOnce(
@@ -1450,7 +1467,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("lets you click a transcript box, dial in on a phrase by clicking words, and click it to clarify", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     mockApi.getBootstrapState.mockResolvedValueOnce(
       createBootstrap({
         callActive: true,
@@ -1496,7 +1513,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("renders exact Rust DashcamStatus fields (activeSessionId, diskBytes) and passes folderPath on Reveal", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     mockApi.getBootstrapState.mockResolvedValueOnce(
       createBootstrap({
         dashcamStatus: {
@@ -1543,7 +1560,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("closing the Transcript tool stops Call Mode and cancels an in-flight transcript inspect", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     mockApi.inspectCallTranscript.mockResolvedValueOnce("inspect-streaming-1");
     mockApi.getBootstrapState.mockResolvedValueOnce(
       createBootstrap({
@@ -1587,7 +1604,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("Escape dismisses the Dashcam Save popover without closing Settings underneath", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<App />);
 
     // Open Settings drawer first
@@ -1682,7 +1699,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("merges Flag and Edit on dictation cards into a single composer that saves transcript edits, diff, and note", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     mockApi.flagDictationDrop.mockResolvedValue({
       jsonPath: "/tmp/drop-card-flag-1.json",
       wavPath: "/tmp/drop-card-flag-1.wav",
@@ -1754,7 +1771,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
   });
 
   it("renders enabled custom tool transcriptAction chips in the inline excerpt tray and invokes them", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     mockApi.listInstalledTools.mockResolvedValue([
       {
         manifest: {
@@ -1811,6 +1828,58 @@ describe("Record Mode End-to-End UI Workflows", () => {
       toolId: "starter.action-items",
       actionId: "extract",
       selectedText: "Let's ship the extensible tool SDK by Friday.",
+    });
+  });
+
+  it("shows Focus-Armed Always-On Voice status pill and toggles mute cleanly via IPC", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.getBootstrapState.mockResolvedValue(
+      createBootstrap({
+        alwaysOnVoice: {
+          enabled: true,
+          muted: false,
+          armed: true,
+          active: false,
+          reason: "Armed · Orca",
+        },
+      })
+    );
+    mockApi.toggleAlwaysOnVoiceMute.mockResolvedValue({
+      enabled: true,
+      muted: true,
+      armed: false,
+      active: false,
+      reason: "Muted (⌥Space)",
+    });
+
+    render(<App />);
+
+    const pill = await screen.findByTestId("always-on-voice-pill");
+    expect(pill).toHaveTextContent("Voice Armed");
+
+    await user.click(pill);
+    expect(mockApi.toggleAlwaysOnVoiceMute).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
+        "Mic Muted"
+      );
+    });
+
+    // Live backend event transitions pill back to Standby when unmuted on non-editable page
+    emitHudEvent({
+      type: "alwaysOnVoiceStatusChanged",
+      data: {
+        enabled: true,
+        muted: false,
+        armed: false,
+        active: false,
+        reason: "Standby · Focus a text input",
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
+        "Voice Standby"
+      );
     });
   });
 });

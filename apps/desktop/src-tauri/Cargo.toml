@@ -16,6 +16,9 @@ test = false
 
 [features]
 default = []
+# Dev-only dynamic linking of heavy third-party deps via `libhud_dev_dylib`.
+# Enabled by `pnpm dev` (`scripts/dev-watch.mjs`); NEVER enabled in release builds.
+dev-dylib = ["dep:hud-dev-dylib"]
 cuda = ["perception/cuda"]
 vulkan = ["perception/vulkan"]
 hipblas = ["perception/hipblas"]
@@ -32,6 +35,9 @@ context-engine = { path = "../../../crates/context-engine" }
 dictation-core = { path = "../../../crates/dictation-core" }
 dirs = { workspace = true }
 embedded-llm = { path = "../../../crates/embedded-llm" }
+hud-dev-dylib = { path = "../../../crates/hud-dev-dylib", optional = true }
+hud-devtools = { path = "../../../crates/hud-devtools" }
+hud-mcp-installer = { path = "../../../crates/hud-mcp-installer" }
 hud-sdk = { path = "../../../crates/hud-sdk" }
 parking_lot = { workspace = true }
 perception = { path = "../../../crates/perception" }

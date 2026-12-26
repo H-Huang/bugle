@@ -1,0 +1,11 @@
+[package]
+name = "hud-mcp-installer"
+version.workspace = true
+edition.workspace = true
+description = "MCP client discovery, config installation, and auto-context rule management for Computer HUD."
+
+[dependencies]
+dirs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }

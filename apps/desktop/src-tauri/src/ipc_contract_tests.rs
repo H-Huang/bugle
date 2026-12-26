@@ -8,10 +8,10 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use computer_hud_desktop_lib::migrate_settings_in_place;
+use crate::migrate_settings_in_place;
 use shared_types::{
-    AnchorLocalModelStatus, AnchorPillMode, AnchorPillPayload, AppSettings, EmbeddedLlmModelInfo,
-    HudEvent, ProviderKind, SttProviderKind,
+    AlwaysOnVoiceScope, AlwaysOnVoiceStatus, AnchorLocalModelStatus, AnchorPillMode,
+    AnchorPillPayload, AppSettings, EmbeddedLlmModelInfo, HudEvent, ProviderKind, SttProviderKind,
 };
 
 fn tauri_root() -> PathBuf {
@@ -307,4 +307,46 @@ fn embedded_llm_and_anchor_pill_ipc_json_contracts_match_typescript() {
     assert_eq!(pill["mode"], "highlight");
     assert_eq!(pill["selectedText"], "Mutex");
     assert_eq!(pill["primaryQuestion"], "Explain Mutex");
+}
+
+#[test]
+fn always_on_voice_type_json_contract_and_legacy_defaults_match_ts() {
+    let status = AlwaysOnVoiceStatus {
+        enabled: true,
+        muted: false,
+        armed: true,
+        active: false,
+        reason: "Armed · Orca".to_string(),
+    };
+    let evt = serde_json::to_value(HudEvent::AlwaysOnVoiceStatusChanged(status)).unwrap();
+    assert_eq!(evt["type"], "alwaysOnVoiceStatusChanged");
+    assert_eq!(evt["data"]["enabled"], true);
+    assert_eq!(evt["data"]["muted"], false);
+    assert_eq!(evt["data"]["armed"], true);
+    assert_eq!(evt["data"]["active"], false);
+    assert_eq!(evt["data"]["reason"], "Armed · Orca");
+
+    assert_eq!(
+        serde_json::to_value(AlwaysOnVoiceScope::AllEditableInputs).unwrap(),
+        "allEditableInputs"
+    );
+    assert_eq!(
+        serde_json::to_value(AlwaysOnVoiceScope::AiAndCodingAppsOnly).unwrap(),
+        "aiAndCodingAppsOnly"
+    );
+
+    // Legacy settings.json without the new Always-On fields deserializes cleanly with defaults.
+    let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+    if let Some(stt) = legacy.get_mut("stt").and_then(|v| v.as_object_mut()) {
+        stt.remove("alwaysOnVoiceType");
+        stt.remove("alwaysOnVoiceScope");
+        stt.remove("alwaysOnIdleStandbySecs");
+    }
+    let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+    assert!(parsed.stt.always_on_voice_type);
+    assert_eq!(
+        parsed.stt.always_on_voice_scope,
+        AlwaysOnVoiceScope::AllEditableInputs
+    );
+    assert_eq!(parsed.stt.always_on_idle_standby_secs, 5);
 }

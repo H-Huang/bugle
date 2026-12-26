@@ -262,7 +262,18 @@ fn default_final_pass_beam_size() -> u8 {
 }
 
 fn default_ask_send_keyword() -> String {
-    "send it".to_string()
+    "submit, send it".to_string()
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DictationAutoSubmitMode {
+    /// Asymmetric slow circular countdown (2.5–3.8s) + instant context-switch acceleration.
+    #[default]
+    Timed,
+    /// Armed-on-switch only: never auto-submits on a passive timer; submits on context switch,
+    /// spoken keyword ("submit" / "send it"), or explicit Send Now shortcut.
+    SwitchOnly,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +307,32 @@ pub struct VoiceDatasetStats {
     pub dataset_dir: String,
     pub learned_vocab_count: usize,
     pub correction_example_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AlwaysOnVoiceScope {
+    /// Auto-arm whenever the cursor is focused inside any non-password editable text field
+    /// (respecting Privacy Guard, Call Mode, and per-app Voice App Routing).
+    #[default]
+    AllEditableInputs,
+    /// Auto-arm only inside editable text fields of AI/agent and coding apps (Orca, Claude,
+    /// ChatGPT, Cursor, Antigravity, Windsurf, VS Code, Terminal, and configured auto-submit apps).
+    AiAndCodingAppsOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AlwaysOnVoiceStatus {
+    pub enabled: bool,
+    pub muted: bool,
+    pub armed: bool,
+    pub active: bool,
+    pub reason: String,
+}
+
+fn default_always_on_idle_standby_secs() -> u64 {
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +391,10 @@ pub struct SttConfig {
     /// ChatGPT) using Smart Turn v3 countdowns and spoken submit keywords.
     #[serde(default = "default_true")]
     pub dictation_auto_submit_enabled: bool,
+    /// Whether external app auto-submit runs a calm circular timer (`timed`) or stays armed for
+    /// context-switch / keyword / shortcut submission only (`switchOnly`, zero timer cutoffs).
+    #[serde(default)]
+    pub dictation_auto_submit_mode: DictationAutoSubmitMode,
     /// Accelerate an active Smart Turn countdown and submit to the previous context immediately
     /// when the user switches to another app or pane.
     #[serde(default = "default_true")]
@@ -362,6 +403,18 @@ pub struct SttConfig {
     /// dictation mode. Human chat apps & terminals stay keyword-only; editors stay disabled.
     #[serde(default = "default_dictation_auto_submit_apps")]
     pub dictation_auto_submit_apps: Vec<String>,
+    /// Focus-Armed Always-On Voice Type: keep silent Silero VAD standby running and auto-wake
+    /// live dictation + Smart Turn auto-submit whenever speech begins inside an editable input.
+    /// Pressing `⌥Space` toggles Mute/Unmute (releasing the mic completely when muted).
+    #[serde(default = "default_true")]
+    pub always_on_voice_type: bool,
+    /// Which editable inputs Focus-Armed Always-On Voice Type arms for.
+    #[serde(default)]
+    pub always_on_voice_scope: AlwaysOnVoiceScope,
+    /// Seconds of silence before an auto-armed Voice Type session returns to silent VAD standby
+    /// (freeing the Metal GPU for Anchor Pill and other local inference).
+    #[serde(default = "default_always_on_idle_standby_secs")]
+    pub always_on_idle_standby_secs: u64,
     /// Local ML-ready voice dataset collection settings (defaults to Off).
     #[serde(default)]
     pub data_collection: VoiceDataCollectionConfig,
@@ -388,7 +441,7 @@ impl Default for SttConfig {
     fn default() -> Self {
         Self {
             provider: SttProviderKind::LocalWhisper,
-            model: "base.en".to_string(),
+            model: "base.en-q5_1".to_string(),
             streaming_model: None,
             base_url: None,
             whisper_bin_path: None,
@@ -408,8 +461,12 @@ impl Default for SttConfig {
             ask_send_keyword: default_ask_send_keyword(),
             ask_auto_send_enabled: true,
             dictation_auto_submit_enabled: true,
+            dictation_auto_submit_mode: DictationAutoSubmitMode::Timed,
             auto_submit_accelerate_on_switch: true,
             dictation_auto_submit_apps: default_dictation_auto_submit_apps(),
+            always_on_voice_type: true,
+            always_on_voice_scope: AlwaysOnVoiceScope::AllEditableInputs,
+            always_on_idle_standby_secs: default_always_on_idle_standby_secs(),
             data_collection: VoiceDataCollectionConfig::default(),
         }
     }
@@ -884,6 +941,7 @@ pub enum HudEvent {
     DevFlagSaved(DevFlagSummary),
     DashcamStatusChanged(DashcamStatus),
     DashcamClipSaved(SavedDashcamClip),
+    AlwaysOnVoiceStatusChanged(AlwaysOnVoiceStatus),
     ToolActionInvoked {
         tool_id: String,
         action_id: String,
@@ -1238,6 +1296,11 @@ pub struct AppSettings {
     /// User-approved IDs of installed disk tools (`<config>/computer-hud/tools/*`).
     #[serde(default)]
     pub enabled_tools: Vec<String>,
+    /// Whether the conversational first-run welcome flow has been completed or skipped.
+    /// Defaults to `true` when deserializing existing settings files that predate this field,
+    /// and `false` for brand-new installs (`AppSettings::default()`).
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
 }
 
 impl AppSettings {
@@ -1355,6 +1418,7 @@ impl Default for AppSettings {
             voice_app_routing: VoiceAppRoutingConfig::default(),
             anchor_pill: AnchorPillSettings::default(),
             enabled_tools: Vec::new(),
+            onboarding_completed: false,
         }
     }
 }

@@ -258,6 +258,7 @@ interface Props {
   onSaveSecret: (provider: string, key: string) => Promise<void>;
   onRefreshSessions: () => Promise<void>;
   onRequestPermission: (kind: string) => Promise<void>;
+  onReplayWelcome?: () => void;
   onClose: () => void;
 }
 
@@ -275,6 +276,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   onSaveSecret,
   onRefreshSessions,
   onRequestPermission,
+  onReplayWelcome,
   onClose,
 }: Props) {
   const [tab, setTab] = useState<SettingsTabKey>(initialTab);
@@ -1132,6 +1134,17 @@ export const SettingsDrawer = memo(function SettingsDrawer({
         </div>
 
         <div className="flex items-center gap-1">
+          {onReplayWelcome && (
+            <button
+              type="button"
+              onClick={onReplayWelcome}
+              title="Replay the interactive conversational welcome tour"
+              className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-1 text-[10px] font-medium text-sky-200 transition hover:bg-sky-500/20 hover:text-white"
+            >
+              <Sparkles className="h-3 w-3 text-sky-300" />
+              <span>Welcome Tour</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handleToggleExpand()}
@@ -2347,19 +2360,28 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             }}
                           >
                             <option value="auto">
-                              Auto Dual-Model (base.en live ~30ms → primary final)
+                              Auto Dual-Model (base.en-q5_1 live ~30ms → primary final)
                             </option>
-                            <option value="tiny.en">
-                              Tiny English (tiny.en) — Ultra-Fast Live
+                            <option value="tiny.en-q5_1">
+                              Tiny Q5 English (tiny.en-q5_1, 31 MB) — Ultra-Light Live
                             </option>
-                            <option value="base.en">
-                              Base English (base.en) — Ultra-Fast Live (~70ms)
+                            <option value="base.en-q5_1">
+                              Base Q5 English (base.en-q5_1, 57 MB) — Compact Fast Live
                             </option>
                             <option value="small.en-q5_1">
-                              Small Q5 English (small.en-q5_1) — Fast &amp; Accurate
+                              Small Q5 English (small.en-q5_1, 181 MB) — Fast &amp; Accurate
+                            </option>
+                            <option value="base-q5_1">
+                              Base Q5 Multilingual (base-q5_1, 57 MB) — Multilingual Live
+                            </option>
+                            <option value="tiny.en">
+                              Tiny FP16 English (tiny.en, 75 MB)
+                            </option>
+                            <option value="base.en">
+                              Base FP16 English (base.en, 142 MB)
                             </option>
                             <option value="base">
-                              Base Multilingual (base) — Multilingual Live
+                              Base FP16 Multilingual (base, 142 MB)
                             </option>
                             <option value="same">
                               Same as Primary Model (Single-Model)
@@ -2553,6 +2575,127 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
 
                 <SettingRow
+                  settingId="voice-always-on"
+                  highlighted={highlightedSettingId === "voice-always-on"}
+                  title="Focus-Armed Always-On Voice Type"
+                  description="Stay in silent local Silero VAD standby (0% GPU) and automatically dictate + Smart Auto-Submit whenever you speak inside an editable text field. Never types on reading pages, password fields, or during Call Mode. Click the Always-On status pill to Mute (closes mic) or Unmute — ⌥Space always starts or stops manual dictation anytime."
+                  vertical
+                  badge={
+                    <ToggleSwitch
+                      tone="emerald"
+                      ariaLabel="Focus-Armed Always-On Voice Type"
+                      checked={draft.stt.alwaysOnVoiceType ?? true}
+                      onChange={(alwaysOnVoiceType) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          stt: { ...prev.stt, alwaysOnVoiceType },
+                        }))
+                      }
+                    />
+                  }
+                >
+                  {(draft.stt.alwaysOnVoiceType ?? true) && (
+                    <div className="space-y-2.5 pt-1">
+                      <div className="rounded-lg border border-white/8 bg-white/[0.03] p-2">
+                        <div className="mb-1.5 text-[11px] font-medium text-slate-200">
+                          Auto-arm scope
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {(
+                            [
+                              {
+                                value: "allEditableInputs" as const,
+                                label: "All editable inputs",
+                                desc: "Any non-password text field in apps routed to Type",
+                              },
+                              {
+                                value: "aiAndCodingAppsOnly" as const,
+                                label: "AI & coding apps only",
+                                desc: "Orca, Claude, ChatGPT, Cursor, VS Code, Terminal",
+                              },
+                            ] as const
+                          ).map((opt) => {
+                            const selected =
+                              (draft.stt.alwaysOnVoiceScope ?? "allEditableInputs") ===
+                              opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() =>
+                                  commitDraft((prev) => ({
+                                    ...prev,
+                                    stt: {
+                                      ...prev.stt,
+                                      alwaysOnVoiceScope: opt.value,
+                                    },
+                                  }))
+                                }
+                                className={`rounded-md border px-2 py-1.5 text-left transition ${
+                                  selected
+                                    ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-100"
+                                    : "border-white/10 bg-black/20 text-slate-300 hover:bg-white/[0.06]"
+                                }`}
+                              >
+                                <div className="text-[11px] font-semibold">
+                                  {opt.label}
+                                </div>
+                                <div className="mt-0.5 text-[9.5px] leading-snug text-slate-400">
+                                  {opt.desc}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-2">
+                        <div>
+                          <div className="text-[11px] font-medium text-slate-200">
+                            Return to silent standby after pause
+                          </div>
+                          <div className="text-[9.5px] text-slate-400">
+                            Releases Metal GPU immediately after auto-submit or quiet pauses
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {[3, 5, 8, 12].map((secs) => {
+                            const active =
+                              (draft.stt.alwaysOnIdleStandbySecs ?? 5) === secs;
+                            return (
+                              <button
+                                key={secs}
+                                type="button"
+                                onClick={() =>
+                                  commitDraft((prev) => ({
+                                    ...prev,
+                                    stt: {
+                                      ...prev.stt,
+                                      alwaysOnIdleStandbySecs: secs,
+                                    },
+                                  }))
+                                }
+                                className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition ${
+                                  active
+                                    ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
+                                    : "border-white/10 bg-black/25 text-slate-400 hover:text-slate-200"
+                                }`}
+                              >
+                                {secs}s
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="text-[10px] leading-relaxed text-slate-400">
+                        Tip: Using your MacBook&apos;s built-in mic (or a USB mic) keeps AirPods/Bluetooth headphones in full-quality stereo while Always-On standby is running.
+                      </div>
+                    </div>
+                  )}
+                </SettingRow>
+
+                <SettingRow
                   title="Hands-Free Voice Activity Detection (VAD)"
                   description="Listen continuously with a 0.5s pre-roll buffer and auto-transcribe completed utterances."
                 >
@@ -2635,6 +2778,58 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 >
                   {(draft.stt.dictationAutoSubmitEnabled ?? true) && (
                     <div className="space-y-2.5 pt-1">
+                      <div className="rounded-lg border border-white/8 bg-white/[0.03] p-2">
+                        <div className="mb-1.5 text-[11px] font-medium text-slate-200">
+                          Trigger mode
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {(
+                            [
+                              {
+                                value: "timed" as const,
+                                label: "Slow ring + switch",
+                                hint: "2.5–3.8s ring, instant on switch",
+                              },
+                              {
+                                value: "switchOnly" as const,
+                                label: "Switch / keyword only",
+                                hint: "No passive timer (0% cutoffs)",
+                              },
+                            ] as const
+                          ).map((opt) => {
+                            const active =
+                              (draft.stt.dictationAutoSubmitMode ?? "timed") ===
+                              opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() =>
+                                  commitDraft((prev) => ({
+                                    ...prev,
+                                    stt: {
+                                      ...prev.stt,
+                                      dictationAutoSubmitMode: opt.value,
+                                    },
+                                  }))
+                                }
+                                className={`rounded-md border px-2 py-1.5 text-left transition ${
+                                  active
+                                    ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
+                                    : "border-white/10 bg-black/20 text-slate-300 hover:bg-white/[0.06]"
+                                }`}
+                              >
+                                <div className="text-[10.5px] font-medium">
+                                  {opt.label}
+                                </div>
+                                <div className="text-[9.5px] text-slate-400">
+                                  {opt.hint}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                       <label className="flex items-center justify-between gap-3 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-2">
                         <div className="min-w-0">
                           <div className="text-[11px] font-medium text-slate-200">
@@ -2696,13 +2891,13 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 <SettingRow
                   settingId="voice-ask-send-keyword"
                   highlighted={highlightedSettingId === "voice-ask-send-keyword"}
-                  title="Ask Mode Voice Send Keyword"
-                  description="Say this phrase at the end of a question in Ask mode to stop listening and send without touching the keyboard."
+                  title="Voice Submit Keyword"
+                  description='Say this word or phrase at the end of a prompt (e.g. "submit") to strip it and press Enter in Orca, Claude, Slack, terminals, or Ask HUD without touching the keyboard.'
                   vertical
                   badge={
                     <ToggleSwitch
                       tone="sky"
-                      ariaLabel="Ask Mode Voice Send Keyword"
+                      ariaLabel="Voice Submit Keyword"
                       checked={draft.stt.askSendKeywordEnabled ?? true}
                       onChange={(askSendKeywordEnabled) =>
                         commitDraft((prev) => ({
@@ -2719,8 +2914,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         type="text"
                         aria-label="Ask send keyword"
                         className={inputClass}
-                        placeholder="e.g. send it, over, submit"
-                        value={draft.stt.askSendKeyword ?? "send it"}
+                        placeholder="e.g. submit, send it"
+                        value={draft.stt.askSendKeyword ?? "submit, send it"}
                         onChange={(e) =>
                           commitDraft(
                             (prev) => ({
@@ -2736,43 +2931,47 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         onBlur={flushPendingSave}
                       />
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {["send it", "over", "submit", "go ahead", "ask hud"].map(
-                          (preset) => {
-                            const current = (
-                              draft.stt.askSendKeyword ?? "send it"
-                            )
-                              .trim()
-                              .toLowerCase();
-                            const active = current === preset;
-                            return (
-                              <button
-                                key={preset}
-                                type="button"
-                                onClick={() =>
-                                  commitDraft((prev) => ({
-                                    ...prev,
-                                    stt: {
-                                      ...prev.stt,
-                                      askSendKeyword: preset,
-                                    },
-                                  }))
-                                }
-                                className={`rounded-md border px-2 py-0.5 text-[10px] transition ${
-                                  active
-                                    ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
-                                    : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.08]"
-                                }`}
-                              >
-                                &ldquo;{preset}&rdquo;
-                              </button>
-                            );
-                          }
-                        )}
+                        {[
+                          "submit, send it",
+                          "submit",
+                          "send it",
+                          "over",
+                          "go ahead",
+                        ].map((preset) => {
+                          const current = (
+                            draft.stt.askSendKeyword ?? "submit, send it"
+                          )
+                            .trim()
+                            .toLowerCase();
+                          const active = current === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() =>
+                                commitDraft((prev) => ({
+                                  ...prev,
+                                  stt: {
+                                    ...prev.stt,
+                                    askSendKeyword: preset,
+                                  },
+                                }))
+                              }
+                              className={`rounded-md border px-2 py-0.5 text-[10px] transition ${
+                                active
+                                  ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
+                                  : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.08]"
+                              }`}
+                            >
+                              &ldquo;{preset}&rdquo;
+                            </button>
+                          );
+                        })}
                       </div>
                       <p className="text-[9.5px] leading-snug text-slate-500">
                         Comma-separated aliases supported (e.g.{" "}
-                        <code className="text-slate-300">send it, over</code>).
-                        Stripped before sending; never interrupts Voice Type.
+                        <code className="text-slate-300">submit, send it</code>
+                        ). Stripped cleanly before hitting Enter or sending.
                       </p>
                       {draft.stt.provider !== "localWhisper" && (
                         <p className="text-[9.5px] leading-snug text-amber-300/90">

@@ -22,12 +22,51 @@ pub const SMART_TURN_N_FRAMES: usize = SMART_TURN_WINDOW_SAMPLES / SMART_TURN_HO
 pub const SMART_TURN_FREQ_BINS: usize = SMART_TURN_N_FFT / 2 + 1; // 201
 
 /// Wait duration (ms) when turn completion confidence is high (`score >= 0.82`).
-pub const FAST_SEND_WAIT_MS: u64 = 1_150;
+pub const FAST_SEND_WAIT_MS: u64 = 900;
 /// Wait duration (ms) when turn completion confidence is moderate (`0.55 <= score < 0.82`).
-pub const BREATHING_ROOM_WAIT_MS: u64 = 2_600;
+pub const BREATHING_ROOM_WAIT_MS: u64 = 1_900;
 /// Slightly more conservative wait durations when running without ONNX `p_eou` fallback.
-pub const FALLBACK_FAST_SEND_WAIT_MS: u64 = 1_350;
-pub const FALLBACK_BREATHING_ROOM_WAIT_MS: u64 = 2_800;
+pub const FALLBACK_FAST_SEND_WAIT_MS: u64 = 1_100;
+pub const FALLBACK_BREATHING_ROOM_WAIT_MS: u64 = 2_100;
+/// Snappy passive countdown windows (ms) for external app submits (Orca, Claude, etc.).
+/// Context-switch acceleration still fires in 0ms on pane/app switch, and speaking or pressing
+/// Esc cancels immediately.
+pub const EXTERNAL_FAST_SEND_WAIT_MS: u64 = 1_500;
+pub const EXTERNAL_BREATHING_ROOM_WAIT_MS: u64 = 2_400;
+/// Minimum visible cancellable countdown window (ms) for external app submits even when
+/// substantial speech silence has already elapsed (e.g. during pause-polish or hold-retry).
+pub const EXTERNAL_MIN_COUNTDOWN_MS: u64 = 650;
+
+/// Maps an adaptive turn decision into a calm passive countdown window for irreversible external
+/// app submission (Orca, Claude, ChatGPT, Cursor).
+pub fn external_dictation_countdown_ms(decision: TurnDecision, combined_score: f32) -> Option<u64> {
+    match decision {
+        TurnDecision::Hold => None,
+        TurnDecision::WaitMs(_) => {
+            if combined_score >= 0.82 {
+                Some(EXTERNAL_FAST_SEND_WAIT_MS)
+            } else {
+                Some(EXTERNAL_BREATHING_ROOM_WAIT_MS)
+            }
+        }
+    }
+}
+
+/// Computes the remaining visible countdown duration (ms) for external app auto-submit after
+/// subtracting already-elapsed speech silence, while preserving at least
+/// `EXTERNAL_MIN_COUNTDOWN_MS` so the user can still cancel by speaking or pressing Esc.
+pub fn external_dictation_remaining_ms(
+    decision: TurnDecision,
+    combined_score: f32,
+    elapsed_silence_ms: u64,
+) -> Option<u64> {
+    let target = external_dictation_countdown_ms(decision, combined_score)?;
+    Some(
+        target
+            .saturating_sub(elapsed_silence_ms)
+            .max(EXTERNAL_MIN_COUNTDOWN_MS),
+    )
+}
 
 /// Context signals gathered from the user's desktop interaction and audio session.
 #[derive(Debug, Clone, Copy, Default)]
@@ -107,16 +146,16 @@ const PURE_FILLER_PHRASES: &[&str] = &[
     "thank you",
 ];
 
-/// Trailing words that almost always indicate an unfinished clause in English speech.
-const TRAILING_INCOMPLETE_WORDS: &[&str] = &[
+/// Trailing words that virtually never end a grammatical English clause without a following head
+/// or complement (articles, possessives, pure conjunctions, pre-modifiers, hesitations).
+/// These always apply a hard syntactic Hold (`<= 0.25`) so prosody alone never cuts off mid-clause.
+const HARD_TRAILING_INCOMPLETE_WORDS: &[&str] = &[
     "and",
     "or",
     "but",
-    "so",
     "because",
     "since",
     "although",
-    "though",
     "while",
     "if",
     "when",
@@ -124,8 +163,6 @@ const TRAILING_INCOMPLETE_WORDS: &[&str] = &[
     "whether",
     "unless",
     "until",
-    "before",
-    "after",
     "that",
     "which",
     "who",
@@ -140,6 +177,24 @@ const TRAILING_INCOMPLETE_WORDS: &[&str] = &[
     "their",
     "his",
     "her",
+    "into",
+    "onto",
+    "by",
+    "as",
+    "than",
+    "just",
+    "very",
+    "um",
+    "uh",
+    "hmm",
+];
+
+/// Trailing words that often signal an incomplete clause mid-speech ("I want to", "This is"),
+/// but are completely grammatical endings in embedded wh-clauses ("what the flow looks like",
+/// "where the bug is", "what it does"), phrasal verbs ("turn it on", "sign in"), elliptical
+/// confirmations ("I think so", "why not", "yes we can"), or punctuated turns with high acoustic
+/// end-of-turn probability.
+const AMBIGUOUS_TRAILING_WORDS: &[&str] = &[
     "to",
     "of",
     "in",
@@ -149,12 +204,7 @@ const TRAILING_INCOMPLETE_WORDS: &[&str] = &[
     "with",
     "from",
     "about",
-    "into",
-    "onto",
-    "by",
-    "as",
     "like",
-    "than",
     "is",
     "are",
     "was",
@@ -177,16 +227,351 @@ const TRAILING_INCOMPLETE_WORDS: &[&str] = &[
     "might",
     "must",
     "not",
-    "just",
-    "really",
-    "very",
+    "so",
     "also",
+    "before",
+    "after",
     "still",
-    "already",
-    "um",
-    "uh",
-    "hmm",
+    "really",
 ];
+
+const DISCOURSE_PREFIXES: &[&str] = &[
+    "yeah", "yes", "yep", "ok", "okay", "alright", "sure", "so", "well", "hey", "actually",
+    "great", "nice", "cool", "right", "now", "then", "also", "oh",
+];
+
+fn effective_clause_starter(words: &[String]) -> &str {
+    if words.len() >= 3 && DISCOURSE_PREFIXES.contains(&words[0].as_str()) {
+        words[1].as_str()
+    } else {
+        words.first().map(String::as_str).unwrap_or("")
+    }
+}
+
+fn is_wh_word(word: &str) -> bool {
+    matches!(
+        word,
+        "what"
+            | "what's"
+            | "whats"
+            | "who"
+            | "who's"
+            | "whos"
+            | "whom"
+            | "where"
+            | "where's"
+            | "wheres"
+            | "which"
+            | "how"
+            | "how's"
+            | "hows"
+            | "when"
+            | "why"
+    )
+}
+
+/// Checks whether a trailing word from `AMBIGUOUS_TRAILING_WORDS` forms a genuinely complete
+/// English clause ending (embedded/direct wh-clause stranding, phrasal verb particle, preference
+/// predicate, or elliptical pro-form).
+fn is_valid_ambiguous_ending(
+    final_sentence: &[String],
+    ends_question: bool,
+    ends_terminal_punct: bool,
+) -> bool {
+    let n = final_sentence.len();
+    if n < 2 {
+        return false;
+    }
+    let last = final_sentence[n - 1].as_str();
+    let prev = final_sentence[n - 2].as_str();
+
+    // 1. Direct or embedded wh-clause stranding & predicate closure:
+    //    e.g. "What am I looking at?", "...to see what the flow looks like.",
+    //    "Can we envision what it would look like", "Check what the options are.",
+    //    "See what it does.", "Tell me what this is about."
+    let wh_clause_span = final_sentence
+        .iter()
+        .rposition(|w| is_wh_word(w.as_str()))
+        .map(|pos| n - pos);
+    if let Some(span) = wh_clause_span {
+        if (3..=14).contains(&span) {
+            if last == "to" {
+                // Allow stranded "to" in wh-questions ("Who are you talking to?"), never infinitive
+                // tails ("What is the best way to", "Tell me how to").
+                let is_infinitive_head = matches!(
+                    prev,
+                    "way"
+                        | "able"
+                        | "ready"
+                        | "time"
+                        | "plan"
+                        | "have"
+                        | "has"
+                        | "had"
+                        | "want"
+                        | "need"
+                        | "going"
+                        | "trying"
+                        | "used"
+                        | "supposed"
+                        | "likely"
+                        | "ought"
+                        | "how"
+                        | "me"
+                        | "you"
+                        | "us"
+                        | "him"
+                        | "her"
+                        | "them"
+                );
+                if ends_question && !is_infinitive_head {
+                    return true;
+                }
+            } else if matches!(
+                last,
+                "at" | "for" | "about" | "with" | "from" | "in" | "on" | "of" | "like"
+            ) {
+                return true;
+            } else if matches!(
+                last,
+                "is" | "are"
+                    | "was"
+                    | "were"
+                    | "be"
+                    | "been"
+                    | "do"
+                    | "does"
+                    | "did"
+                    | "have"
+                    | "has"
+                    | "had"
+                    | "can"
+                    | "could"
+                    | "will"
+                    | "would"
+                    | "should"
+            ) {
+                let prev_is_dangling_func = matches!(
+                    prev,
+                    "the"
+                        | "a"
+                        | "an"
+                        | "my"
+                        | "your"
+                        | "our"
+                        | "their"
+                        | "his"
+                        | "her"
+                        | "to"
+                        | "and"
+                        | "or"
+                        | "but"
+                        | "of"
+                        | "for"
+                        | "with"
+                        | "in"
+                        | "on"
+                        | "at"
+                );
+                if !prev_is_dangling_func {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Fronted-object preference verb + "like" ("whichever you like", "anything you'd like").
+    if last == "like"
+        && n >= 3
+        && matches!(
+            prev,
+            "i" | "we"
+                | "you"
+                | "they"
+                | "he"
+                | "she"
+                | "i'd"
+                | "we'd"
+                | "you'd"
+                | "they'd"
+                | "would"
+                | "don't"
+                | "doesn't"
+                | "didn't"
+        )
+    {
+        return true;
+    }
+
+    // 3. Common phrasal verb particles ("Sign in.", "Move on.", "Turn it on.", "What's going on?").
+    if matches!(last, "in" | "on") {
+        let is_phrasal_stem = matches!(
+            prev,
+            "sign"
+                | "signed"
+                | "signing"
+                | "log"
+                | "logged"
+                | "logging"
+                | "check"
+                | "checked"
+                | "checking"
+                | "zoom"
+                | "zoomed"
+                | "zooming"
+                | "opt"
+                | "opted"
+                | "plug"
+                | "plugged"
+                | "fill"
+                | "filled"
+                | "drop"
+                | "dropped"
+                | "step"
+                | "jump"
+                | "tune"
+                | "tap"
+                | "fit"
+                | "come"
+                | "coming"
+                | "go"
+                | "going"
+                | "went"
+                | "gone"
+                | "move"
+                | "moving"
+                | "moved"
+                | "hold"
+                | "holding"
+                | "carry"
+                | "hang"
+                | "hanging"
+                | "work"
+                | "working"
+                | "keep"
+                | "stay"
+                | "live"
+                | "pass"
+                | "switch"
+                | "turn"
+                | "click"
+                | "focus"
+                | "depend"
+                | "depends"
+                | "rely"
+                | "count"
+                | "build"
+                | "run"
+                | "running"
+        );
+        if is_phrasal_stem {
+            return true;
+        }
+        // Separable phrasal verb with pronoun object: "turn it on", "switch that on", "log me in".
+        if n >= 3
+            && matches!(
+                prev,
+                "it" | "that" | "this" | "them" | "me" | "us" | "him" | "her"
+            )
+            && matches!(
+                final_sentence[n - 3].as_str(),
+                "turn"
+                    | "turned"
+                    | "turning"
+                    | "switch"
+                    | "switched"
+                    | "keep"
+                    | "leave"
+                    | "check"
+                    | "pass"
+                    | "plug"
+                    | "fill"
+                    | "log"
+                    | "sign"
+            )
+        {
+            return true;
+        }
+    }
+
+    // 4. Elliptical pro-forms & short auxiliary closures:
+    //    "Why not?", "Should we do this or not?", "I think so.", "Not really.", "Yes, we can."
+    if last == "not"
+        && matches!(
+            prev,
+            "why"
+                | "or"
+                | "probably"
+                | "guess"
+                | "suppose"
+                | "hope"
+                | "think"
+                | "better"
+                | "rather"
+                | "maybe"
+                | "definitely"
+                | "certainly"
+        )
+    {
+        return true;
+    }
+    if last == "so"
+        && matches!(
+            prev,
+            "think"
+                | "hope"
+                | "guess"
+                | "suppose"
+                | "believe"
+                | "seems"
+                | "looks"
+                | "do"
+                | "doing"
+                | "did"
+                | "make"
+                | "made"
+                | "assume"
+                | "say"
+                | "said"
+                | "told"
+                | "not"
+                | "even"
+        )
+    {
+        return true;
+    }
+    if last == "really" && prev == "not" {
+        return true;
+    }
+    if ends_terminal_punct
+        && matches!(
+            last,
+            "do" | "does"
+                | "did"
+                | "can"
+                | "could"
+                | "will"
+                | "would"
+                | "should"
+                | "have"
+                | "has"
+                | "had"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+        )
+        && matches!(
+            prev,
+            "i" | "we" | "you" | "they" | "it" | "he" | "she" | "that" | "there"
+        )
+        && n >= 3
+    {
+        return true;
+    }
+
+    false
+}
 
 const TRAILING_INCOMPLETE_BIGRAMS: &[&str] = &[
     "let me",
@@ -261,6 +646,75 @@ const IMPERATIVE_STARTERS: &[&str] = &[
     "audit",
     "analyze",
     "analyse",
+    "implement",
+    "build",
+    "run",
+    "test",
+    "deploy",
+    "commit",
+    "push",
+    "merge",
+    "refactor",
+    "update",
+    "add",
+    "remove",
+    "delete",
+    "create",
+    "make",
+    "open",
+    "close",
+    "start",
+    "restart",
+    "ship",
+    "try",
+    "use",
+    "switch",
+    "continue",
+    "proceed",
+    "apply",
+    "install",
+    "revert",
+    "rollback",
+    "search",
+    "inspect",
+    "read",
+    "edit",
+    "change",
+    "move",
+    "rename",
+    "clean",
+    "prune",
+    "format",
+    "lint",
+    "go",
+    "do",
+    "let's",
+    "lets",
+    "please",
+];
+
+/// Short complete confirmations / directives frequently spoken to AI coding agents (Orca, Claude, Cursor).
+const COMPLETE_SHORT_DIRECTIVES: &[&str] = &[
+    "yes go ahead",
+    "yeah go ahead",
+    "ok go ahead",
+    "okay go ahead",
+    "alright go ahead",
+    "all right go ahead",
+    "go ahead",
+    "go for it",
+    "sounds good",
+    "looks good",
+    "looks great",
+    "do it",
+    "ship it",
+    "yes please",
+    "yes do it",
+    "yeah do it",
+    "works for me",
+    "that works",
+    "all good",
+    "lgtm",
 ];
 
 const SETUP_DECLARATIVE_STARTERS: &[&str] = &[
@@ -302,6 +756,43 @@ fn normalize_word(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Detects mid-sentence restarts or abrupt pauses where an unfinished clause is immediately
+/// followed by a fresh capitalized sentence starter without terminal punctuation
+/// (e.g. `"for auto-submit, can we What do they say?"`).
+pub fn has_mid_sentence_restart(transcript: &str) -> bool {
+    let raw_tokens: Vec<&str> = transcript.split_whitespace().collect();
+    if raw_tokens.len() < 4 {
+        return false;
+    }
+    const HANGING_PREV: &[&str] = &[
+        "we", "you", "they", "can", "could", "should", "would", "will", "to", "for", "and",
+        "but", "or", "if", "when", "because", "that", "the", "a", "an", "with", "about",
+    ];
+    const FRESH_RESTART: &[&str] = &[
+        "what", "how", "why", "where", "when", "who", "wait", "actually", "never", "hold",
+        "sorry", "can", "could", "do", "does", "is", "are",
+    ];
+    for pair in raw_tokens.windows(2) {
+        let prev = pair[0];
+        let next = pair[1];
+        if prev.ends_with('.') || prev.ends_with('?') || prev.ends_with('!') {
+            continue;
+        }
+        let next_first_alpha = next.chars().find(|c| c.is_alphabetic());
+        if !next_first_alpha.is_some_and(|c| c.is_ascii_uppercase()) {
+            continue;
+        }
+        let prev_norm = normalize_word(prev);
+        let next_norm = normalize_word(next);
+        if HANGING_PREV.contains(&prev_norm.as_str())
+            && FRESH_RESTART.contains(&next_norm.as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `transcript` is empty or consists solely of filler/hesitation/backchannel
 /// speech that should never trigger an automatic Ask HUD send.
 pub fn is_filler_or_empty(transcript: &str) -> bool {
@@ -328,6 +819,40 @@ pub fn is_filler_or_empty(transcript: &str) -> bool {
             "um" | "uh" | "umm" | "uhh" | "hmm" | "hm" | "mm" | "ah" | "oh" | "er" | "err"
         )
     })
+}
+
+/// Extracts the normalized words of the final sentence in a multi-sentence transcript
+/// (splitting on single `.`, `!`, `?`, or newline, while keeping `...` ellipses intact).
+fn last_sentence_words(trimmed: &str) -> Vec<String> {
+    let bytes = trimmed.as_bytes();
+    let mut last_boundary = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            last_boundary = i + 1;
+            i += 1;
+            continue;
+        }
+        if b == b'.' || b == b'!' || b == b'?' {
+            // Skip runs of `...` ellipses so mid-sentence hesitation doesn't split a clause.
+            if b == b'.' && i + 1 < bytes.len() && bytes[i + 1] == b'.' {
+                while i < bytes.len() && bytes[i] == b'.' {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace() {
+                last_boundary = i + 1;
+            }
+        }
+        i += 1;
+    }
+    trimmed[last_boundary..]
+        .split_whitespace()
+        .map(normalize_word)
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
 /// Estimates linguistic completeness of an Ask HUD utterance in `[0.0, 1.0]`.
@@ -365,8 +890,12 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
 
     let n = words.len();
     let first = words[0].as_str();
+    let effective_first = effective_clause_starter(&words);
     let last = words[n - 1].as_str();
     let joined = words.join(" ");
+    let final_sentence = last_sentence_words(trimmed);
+    let final_n = final_sentence.len();
+    let final_first = effective_clause_starter(&final_sentence);
 
     // Check incomplete trailing bigrams first ("can you", "what is", "let me", etc.).
     if n >= 2 {
@@ -376,20 +905,33 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
         }
     }
 
-    // Single-word trailing incomplete function word ("...and", "...because", "...the", "...to").
-    // Exception: questions ending in a preposition after >= 4 words ("What am I looking at?",
-    // "What is this about?", "Who is this for?", "Where does this come from?") ARE syntactically
-    // complete in natural spoken English!
-    let is_stranding_prep = matches!(
-        last,
-        "at" | "for" | "about" | "with" | "from" | "in" | "on" | "to" | "of"
-    );
     let ends_question = trimmed.ends_with('?');
-    let starts_interrogative = INTERROGATIVE_STARTERS.contains(&first);
-    let valid_preposition_stranding =
-        is_stranding_prep && n >= 4 && (ends_question || starts_interrogative);
+    let ends_terminal_punct =
+        ends_question || trimmed.ends_with('.') || trimmed.ends_with('!');
+    let starts_interrogative = INTERROGATIVE_STARTERS.contains(&effective_first)
+        || (final_n >= 3 && INTERROGATIVE_STARTERS.contains(&final_first));
+    let starts_imperative = IMPERATIVE_STARTERS.contains(&effective_first)
+        || (final_n >= 3 && IMPERATIVE_STARTERS.contains(&final_first));
 
-    if TRAILING_INCOMPLETE_WORDS.contains(&last) && !valid_preposition_stranding {
+    // Hard incomplete trailing word (articles, possessives, pure conjunctions, hesitations):
+    // never let acoustic prosody alone cut off a speaker mid-clause.
+    if HARD_TRAILING_INCOMPLETE_WORDS.contains(&last) {
+        return 0.18;
+    }
+
+    // Ambiguous trailing word (prepositions, auxiliaries, "like", temporal adverbs):
+    // - Allow genuinely complete English constructions (embedded/direct wh-clauses, phrasal verbs,
+    //   elliptical confirmations) to score normally.
+    // - When punctuated at the end of a multi-word sentence (excluding bare infinitive "to"), apply
+    //   a soft penalty (0.42) so Smart Turn v3 prosody (`p_eou`) breaks the tie instead of
+    //   permanently deadlocking auto-submit.
+    // - When unpunctuated or bare infinitive "to", hold cleanly (`0.18`).
+    if AMBIGUOUS_TRAILING_WORDS.contains(&last)
+        && !is_valid_ambiguous_ending(&final_sentence, ends_question, ends_terminal_punct)
+    {
+        if ends_terminal_punct && final_n >= 4 && last != "to" {
+            return 0.42;
+        }
         return 0.18;
     }
 
@@ -401,6 +943,17 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
         return 0.22;
     }
 
+    // Mid-sentence restart guard (e.g. "for auto-submit, can we What do they say?"):
+    // never treat a broken/restarted clause as high-confidence fast-send.
+    if has_mid_sentence_restart(trimmed) {
+        return 0.50;
+    }
+
+    // Complete short directives & confirmations ("Yes, go ahead.", "Sounds good", "Ship it").
+    if COMPLETE_SHORT_DIRECTIVES.contains(&joined.as_str()) {
+        return 0.88;
+    }
+
     // Trailing question mark with complete clause -> strong completion!
     if ends_question {
         if n >= 3 || starts_interrogative {
@@ -409,8 +962,8 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
         return 0.78;
     }
 
-    // Clear imperative command ("Explain this", "Summarize this page", "Compare these two options").
-    if IMPERATIVE_STARTERS.contains(&first) {
+    // Clear imperative command ("Explain this", "Summarize this page", "The build failed. Fix the import").
+    if starts_imperative {
         if n >= 3 {
             return 0.90;
         }
@@ -458,7 +1011,10 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
     // General declarative utterance ending on sentence punctuation or >= 5 words.
     if trimmed.ends_with('.') || trimmed.ends_with('!') {
         if n >= 5 {
-            return 0.66;
+            return 0.70;
+        }
+        if n >= 3 {
+            return 0.64;
         }
         return 0.54;
     }
@@ -1060,6 +1616,185 @@ mod tests {
         );
         let incomplete = compute_adaptive_turn_score(None, "Summarize this and", &signals);
         assert_eq!(incomplete.decision, TurnDecision::Hold);
+    }
+
+    #[test]
+    fn short_ai_agent_directives_and_confirmations_trigger_auto_submit() {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 1.0,
+            ..Default::default()
+        };
+        for phrase in [
+            "Yes, go ahead.",
+            "Implement this.",
+            "Run the tests",
+            "Commit and push",
+            "Sounds good.",
+            "Go ahead",
+        ] {
+            let eval_onnx = compute_adaptive_turn_score(Some(0.85), phrase, &signals);
+            assert!(
+                matches!(eval_onnx.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for AI agent directive `{phrase}` with ONNX, got {eval_onnx:?}"
+            );
+            let eval_fallback = compute_adaptive_turn_score(None, phrase, &signals);
+            assert!(
+                matches!(eval_fallback.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for AI agent directive `{phrase}` in fallback mode, got {eval_fallback:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_sentence_questions_and_imperatives_score_complete_even_before_terminal_question_mark() {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 5.0,
+            ..Default::default()
+        };
+        // Exact repro from session 00d6aa2b: streaming held back `?` after a multi-sentence prompt.
+        let unpunctuated = "the... pill for... summarization on Chrome is not very good right now. Is there any way to improve this";
+        assert!(
+            syntactic_closure_score(unpunctuated) >= 0.85,
+            "expected trailing interrogative sentence to score >= 0.85, got {}",
+            syntactic_closure_score(unpunctuated)
+        );
+        let eval_q = compute_adaptive_turn_score(Some(0.60), unpunctuated, &signals);
+        assert!(
+            matches!(eval_q.decision, TurnDecision::WaitMs(_)),
+            "expected WaitMs for multi-sentence question without `?`, got {eval_q:?}"
+        );
+
+        let imperative_tail = "The build failed on CI. Fix the unused import in lib.rs";
+        assert!(syntactic_closure_score(imperative_tail) >= 0.85);
+
+        // Incomplete trailing sentence must still Hold.
+        let incomplete_tail = "The pill on Chrome is slow. Is there any way to";
+        let eval_inc = compute_adaptive_turn_score(Some(0.95), incomplete_tail, &signals);
+        assert_eq!(eval_inc.decision, TurnDecision::Hold);
+    }
+
+    #[test]
+    fn mid_sentence_restart_never_fast_fires_and_external_timing_is_calm() {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 2.0,
+            ..Default::default()
+        };
+        assert!(has_mid_sentence_restart(
+            "for auto-submit, can we What do they say?"
+        ));
+        let eval = compute_adaptive_turn_score(
+            Some(0.70),
+            "for auto-submit, can we What do they say?",
+            &signals,
+        );
+        assert_ne!(
+            eval.decision,
+            TurnDecision::WaitMs(FAST_SEND_WAIT_MS),
+            "mid-sentence restart must never fast-fire: {eval:?}"
+        );
+        assert_eq!(
+            external_dictation_countdown_ms(TurnDecision::WaitMs(FAST_SEND_WAIT_MS), 0.90),
+            Some(EXTERNAL_FAST_SEND_WAIT_MS)
+        );
+        assert_eq!(
+            external_dictation_countdown_ms(TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS), 0.65),
+            Some(EXTERNAL_BREATHING_ROOM_WAIT_MS)
+        );
+        assert_eq!(external_dictation_countdown_ms(TurnDecision::Hold, 0.3), None);
+        assert_eq!(
+            external_dictation_remaining_ms(TurnDecision::WaitMs(FAST_SEND_WAIT_MS), 0.90, 400),
+            Some(EXTERNAL_FAST_SEND_WAIT_MS - 400)
+        );
+        assert_eq!(
+            external_dictation_remaining_ms(TurnDecision::WaitMs(FAST_SEND_WAIT_MS), 0.90, 1_800),
+            Some(EXTERNAL_MIN_COUNTDOWN_MS)
+        );
+        assert_eq!(
+            external_dictation_remaining_ms(
+                TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS),
+                0.65,
+                1_650
+            ),
+            Some(EXTERNAL_BREATHING_ROOM_WAIT_MS - 1_650)
+        );
+        assert_eq!(
+            external_dictation_remaining_ms(TurnDecision::Hold, 0.3, 1_000),
+            None
+        );
+    }
+
+    #[test]
+    fn generalized_wh_clauses_phrasal_verbs_and_terminal_adverbs_submit_cleanly() {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 3.0,
+            ..Default::default()
+        };
+
+        // Real-world utterances with embedded wh-clauses, phrasal verbs, elliptical closures,
+        // and valid terminal adverbs that previously deadlocked on TRAILING_INCOMPLETE_WORDS.
+        for complete in [
+            "Yeah, let's make this and let me try it out also to see what the flow looks like.",
+            "Can we kind of envision this workflow and what it would look like",
+            "Check what the options are.",
+            "See what it does.",
+            "Tell me what this is about.",
+            "Tell me where the bug is.",
+            "Show me what we have.",
+            "Looks good though.",
+            "We fixed that already.",
+            "Turn it on.",
+            "Sign in.",
+            "What's going on?",
+            "Should we do this or not?",
+            "I think so.",
+            "Yes, we can.",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.86), complete, &signals);
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for complete utterance `{complete}`, got {eval:?}"
+            );
+        }
+
+        // Genuinely incomplete clauses MUST still Hold even with high acoustic p_eou.
+        for incomplete in [
+            "Yeah, let's make this and",
+            "It looks like",
+            "Let's run the tests before",
+            "Tell me about",
+            "What is the best way to",
+            "Can you help me to",
+            "I think we should",
+            "Check the",
+            "Put this in",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "expected Hold for incomplete utterance `{incomplete}`, got {eval:?}"
+            );
+        }
+
+        // Soft-ambiguous punctuated sentence: acoustic prosody breaks the tie!
+        // High p_eou -> calm breathing-room countdown; low p_eou -> Hold.
+        let punctuated_ambiguous = "We tried that approach before.";
+        let high_eou = compute_adaptive_turn_score(Some(0.92), punctuated_ambiguous, &signals);
+        assert_eq!(
+            high_eou.decision,
+            TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS),
+            "high p_eou should allow breathing-room send for `{punctuated_ambiguous}`, got {high_eou:?}"
+        );
+        let low_eou = compute_adaptive_turn_score(Some(0.35), punctuated_ambiguous, &signals);
+        assert_eq!(
+            low_eou.decision,
+            TurnDecision::Hold,
+            "low p_eou should Hold for `{punctuated_ambiguous}`, got {low_eou:?}"
+        );
     }
 
     #[test]

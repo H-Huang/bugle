@@ -14,9 +14,9 @@ pub mod window;
 
 pub use audio::{
     compute_rms, dedup_overlap_prefix, effective_mic_vad_threshold, encode_pcm_16khz_to_wav,
-    encode_pcm_to_wav_16khz, is_record_stt_noise, list_input_devices, process_mic_pcm,
-    process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample, transcribe_wav,
-    transcribe_wav_with_context, transcribe_wav_with_progress, AudioRecorderHandle,
+    encode_pcm_to_wav_16khz, is_record_stt_noise, list_input_devices, passes_silero_speech_gate,
+    process_mic_pcm, process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample,
+    transcribe_wav, transcribe_wav_with_context, transcribe_wav_with_progress, AudioRecorderHandle,
     CallSessionState, CallSessionTracker, DefaultSystemAudioCapturer, EchoDeduplicator,
     MicLevelTracker, RecordAudioChunker, RecoveryAction, SegmentDisposition, StreamRecoveryPolicy,
     SystemAudioCapturer, SystemAudioHandle, SystemAudioStatus, DEV_RING_CAPACITY_SAMPLES,
@@ -57,9 +57,10 @@ pub use voice_prompt::{
     extract_rare_spoken_terms, extract_screen_terms, extract_window_terms,
 };
 pub use whisper::{
-    clear_whisper_cache, delete_whisper_model, download_whisper_model, is_dual_model_active,
-    list_whisper_models,
-    prewarm_whisper_model, resolve_streaming_whisper_model_target, resolve_whisper_model_target,
+    clear_whisper_cache, delete_whisper_model, download_whisper_model,
+    evict_idle_whisper_engines, is_dual_model_active, list_whisper_models,
+    prewarm_primary_whisper_model, prewarm_streaming_whisper_model, prewarm_whisper_model,
+    resolve_streaming_whisper_model_target, resolve_whisper_model_target,
     transcribe_embedded_whisper_pcm, transcribe_embedded_whisper_pcm_detailed,
     transcribe_embedded_whisper_pcm_with_options, transcribe_embedded_whisper_pcm_with_prompt,
     DownloadProgress, WhisperTimedSegment, WhisperTranscriptionResult, DEFAULT_WHISPER_MODEL_ID,

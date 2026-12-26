@@ -28,6 +28,7 @@ interface Props {
   askSendKeyword?: string | null;
   codePresets: PromptPreset[];
   activePresetId?: string;
+  placeholderOverride?: string;
   onToggleVoice: () => void;
   onSubmitPrompt: (text?: string) => Promise<void>;
   onCopyAgentBrief?: (text?: string) => Promise<void>;
@@ -51,6 +52,7 @@ export const PromptBar = memo(function PromptBar({
   askSendKeyword,
   codePresets,
   activePresetId,
+  placeholderOverride,
   onToggleVoice,
   onSubmitPrompt,
   onCopyAgentBrief,
@@ -199,13 +201,15 @@ export const PromptBar = memo(function PromptBar({
                 : sendAskHotkeyLabel
                   ? `Listening... press ${sendAskHotkeyLabel} to send (${pttHotkeyLabel} to stop)`
                   : `Listening... tap ${pttHotkeyLabel} to stop`
-              : flaggedCount > 0
-                ? "Ask about your flagged phrases or transcript..."
-                : callActive
-                  ? "Ask a question against the transcript or Dashcam memory..."
-                  : activeTargetKind === "focusedAppAiDraft"
-                    ? "Describe what AI should draft & paste..."
-                    : "Ask about your screen or Dashcam memory..."
+              : placeholderOverride
+                ? placeholderOverride
+                : flaggedCount > 0
+                  ? "Ask about your flagged phrases or transcript..."
+                  : callActive
+                    ? "Ask a question against the transcript or Dashcam memory..."
+                    : activeTargetKind === "focusedAppAiDraft"
+                      ? "Describe what AI should draft & paste..."
+                      : "Ask about your screen or Dashcam memory..."
           }
           value={promptInput}
           onChange={(e) => setPromptInput(e.target.value)}

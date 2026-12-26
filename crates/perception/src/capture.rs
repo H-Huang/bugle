@@ -176,14 +176,11 @@ impl DefaultScreenCapturer {
         })
     }
 
-    /// Capture a single specific window cropped to its bounds (works for focused apps,
-    /// recent background windows like Chrome behind Orca, and Computer HUD itself).
-    pub fn capture_target_window(
-        &self,
+    fn find_target_window(
         target_pid: Option<u32>,
         app_name_hint: Option<&str>,
         title_hint: Option<&str>,
-    ) -> Result<CapturedFrame> {
+    ) -> Result<xcap::Window> {
         let windows = xcap::Window::all().context("failed to enumerate windows via xcap")?;
         let app_hint_lower = app_name_hint
             .map(str::trim)
@@ -237,7 +234,19 @@ impl DefaultScreenCapturer {
             }
         }
 
-        let (_, chosen) = best.ok_or_else(|| anyhow!("target window not found for capture"))?;
+        best.map(|(_, chosen)| chosen)
+            .ok_or_else(|| anyhow!("target window not found for capture"))
+    }
+
+    /// Capture a single specific window cropped to its bounds (works for focused apps,
+    /// recent background windows like Chrome behind Orca, and Computer HUD itself).
+    pub fn capture_target_window(
+        &self,
+        target_pid: Option<u32>,
+        app_name_hint: Option<&str>,
+        title_hint: Option<&str>,
+    ) -> Result<CapturedFrame> {
+        let chosen = Self::find_target_window(target_pid, app_name_hint, title_hint)?;
         let rgba = chosen
             .capture_image()
             .context("failed to capture target window image")?;
@@ -246,6 +255,72 @@ impl DefaultScreenCapturer {
         let stride = orig_w as usize * 4;
         let image_hash = compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
         self.encode_captured_pixels(raw, orig_w, orig_h, stride, false, image_hash)
+    }
+
+    /// Lightweight pure-in-memory window capture for on-demand OCR (e.g. Anchor Pill browser
+    /// page summarization). Skips thumbnail generation and never writes to disk or clobbers
+    /// `latest.jpg`.
+    pub fn capture_target_window_jpeg_in_memory(
+        &self,
+        target_pid: Option<u32>,
+        app_name_hint: Option<&str>,
+        title_hint: Option<&str>,
+        active_window: Option<&ActiveWindowInfo>,
+    ) -> Result<Vec<u8>> {
+        if let Ok(chosen) = Self::find_target_window(target_pid, app_name_hint, title_hint) {
+            if let Ok(rgba) = chosen.capture_image() {
+                let (orig_w, orig_h) = rgba.dimensions();
+                let raw = rgba.as_raw();
+                let stride = orig_w as usize * 4;
+                let (rgb, width, height) = downsample_strided_pixels_to_rgb(
+                    raw,
+                    orig_w,
+                    orig_h,
+                    4,
+                    stride,
+                    false,
+                    self.max_dimension,
+                );
+                return encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = crate::macos_ffi::macos_capture_display_bgra(
+            active_window_center(active_window),
+            self.max_dimension,
+        ) {
+            let (rgb, width, height) = downsample_strided_pixels_to_rgb(
+                frame.as_bytes(),
+                frame.width(),
+                frame.height(),
+                4,
+                frame.bytes_per_row(),
+                frame.is_bgra(),
+                self.max_dimension,
+            );
+            return encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality);
+        }
+
+        let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;
+        if monitors.is_empty() {
+            return Err(anyhow!("no displays found"));
+        }
+        let chosen = select_monitor(&monitors, active_window);
+        let rgba = chosen
+            .capture_image()
+            .context("failed to capture display image for OCR")?;
+        let (orig_w, orig_h) = rgba.dimensions();
+        let (rgb, width, height) = downsample_strided_pixels_to_rgb(
+            rgba.as_raw(),
+            orig_w,
+            orig_h,
+            4,
+            orig_w as usize * 4,
+            false,
+            self.max_dimension,
+        );
+        encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality)
     }
 }
 

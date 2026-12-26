@@ -779,6 +779,19 @@ pub fn match_trailing_send_keyword(
             continue;
         }
 
+        // Grammar guard for single-word keywords (e.g. "submit"):
+        // Never fire when the word is part of a hyphenated compound ("auto-submit"),
+        // preceded without a pause/comma by a grammatical connector ("to submit", "on submit",
+        // "the submit", "we submit", "and submit"), or acting as the verb of a question
+        // ("Did the form submit?", "Why didn't it submit?").
+        if k == 1 && start_idx > 0 {
+            let prev_span = &spans[start_idx - 1];
+            let gap = &text[prev_span.end..spans[start_idx].start];
+            if is_grammatically_attached_single_keyword(text, &spans, start_idx, gap) {
+                continue;
+            }
+        }
+
         let prefix = clean_prompt_before_keyword(&text[..spans[start_idx].start]);
         return Some(TrailingKeywordMatch {
             stripped_prompt: prefix,
@@ -787,6 +800,76 @@ pub fn match_trailing_send_keyword(
     }
 
     None
+}
+
+fn is_grammatically_attached_single_keyword(
+    text: &str,
+    spans: &[WordSpan],
+    kw_idx: usize,
+    gap: &str,
+) -> bool {
+    // Hyphenated compound word like "auto-submit" or "pre-submit" is never a standalone command.
+    if gap.contains('-') && !gap.chars().any(char::is_whitespace) {
+        return true;
+    }
+
+    // Explicit clause/sentence punctuation before the keyword (", ", ". ", "? ", "! ", "; ", "\n")
+    // indicates a deliberate command boundary (e.g. "Yes, submit." or "What is this? Submit.").
+    let has_boundary_punct = gap.chars().any(|c| {
+        matches!(
+            c,
+            ',' | '.' | '?' | '!' | ';' | ':' | '…' | '\n' | '\r' | '—' | '–'
+        )
+    });
+    if has_boundary_punct {
+        return false;
+    }
+
+    let prev = spans[kw_idx - 1].lower.as_str();
+    const GRAMMAR_CONNECTORS: &[&str] = &[
+        // Infinitive & prepositions
+        "to", "on", "for", "of", "in", "at", "by", "with", "without", "before", "after", "upon",
+        "about", "from", "into",
+        // Articles, determiners & possessives
+        "a", "an", "the", "this", "that", "my", "your", "our", "their", "its", "each", "every",
+        "any", "no",
+        // Modals, auxiliaries, negators & prefixes
+        "can", "cannot", "can't", "cant", "could", "couldn't", "will", "won't", "wont", "would",
+        "wouldn't", "should", "shouldn't", "must", "may", "might", "do", "don't", "dont", "does",
+        "doesn't", "did", "didn't", "not", "never", "always", "also", "just", "still", "only",
+        "even", "auto", "re", "pre",
+        // Subject pronouns (verb usage: "when we submit", "before you submit")
+        "i", "we", "you", "they", "he", "she",
+        // Conjunctions continuing a verb phrase ("fix the PR and submit")
+        "and", "or", "but", "then", "if", "when", "while", "until", "unless", "as",
+    ];
+    if GRAMMAR_CONNECTORS.contains(&prev) {
+        return true;
+    }
+
+    // Question verb guard: "Did the form submit?", "Why didn't it submit?", "Does Orca submit?"
+    // When `?` is attached directly to the keyword with no prior pause/comma and the current
+    // clause starts with a question/auxiliary word, the keyword is the sentence's verb.
+    let trailing = &text[spans[kw_idx].end..];
+    if trailing.trim_start().starts_with('?') {
+        let mut clause_start = 0usize;
+        for idx in (0..kw_idx).rev() {
+            let g = &text[spans[idx].end..spans[idx + 1].start];
+            if g.chars().any(|c| matches!(c, '.' | '?' | '!' | '\n' | '\r')) {
+                clause_start = idx + 1;
+                break;
+            }
+        }
+        const QUESTION_AUX_STARTERS: &[&str] = &[
+            "did", "does", "do", "didn't", "doesn't", "don't", "is", "are", "was", "were", "will",
+            "won't", "would", "can", "could", "should", "why", "how", "when", "if", "whether",
+        ];
+        if QUESTION_AUX_STARTERS.contains(&spans[clause_start].lower.as_str()) {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn clean_prompt_before_keyword(raw_prefix: &str) -> String {
@@ -1186,5 +1269,48 @@ mod tests {
         assert_eq!(match_trailing_send_keyword("Hello send it.", "   "), None);
         assert_eq!(primary_send_keyword("  send it , over "), Some("send it".into()));
         assert_eq!(primary_send_keyword("   "), None);
+    }
+
+    #[test]
+    fn single_word_submit_grammar_guard_avoids_natural_english_false_triggers() {
+        let spec = "submit, send it";
+
+        // Natural English sentences ending in "submit" must NOT false-trigger
+        for natural in [
+            "Click the button to submit.",
+            "What happens on submit?",
+            "Turn on auto-submit.",
+            "Turn on auto submit.",
+            "Check the submit.",
+            "Fix the PR and submit.",
+            "Wait until we submit.",
+            "Did the form submit?",
+            "Why didn't it submit?",
+            "Does Orca submit?",
+            "Please don't submit.",
+        ] {
+            assert_eq!(
+                match_trailing_send_keyword(natural, spec),
+                None,
+                "natural sentence `{natural}` should NOT trigger submit"
+            );
+        }
+
+        // Intentional trailing "submit" commands MUST still trigger and strip cleanly
+        let m = match_trailing_send_keyword("Run the unit tests submit", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "Run the unit tests");
+        assert_eq!(m.matched_keyword, "submit");
+
+        let m = match_trailing_send_keyword("Run the unit tests, submit.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "Run the unit tests");
+
+        let m = match_trailing_send_keyword("What is this error? Submit.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "What is this error?");
+
+        let m = match_trailing_send_keyword("Yes, submit.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "Yes");
+
+        let m = match_trailing_send_keyword("Check it submit.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "Check it");
     }
 }

@@ -3,15 +3,20 @@ use agent_bus::{
     complete_once, probe_local_open_source_model, stream_completion,
     validate_local_open_source_model, VisionMessage,
 };
+use context_engine::{
+    is_browser_app_name, is_meeting_window, routing::tool_router::resolve_voice_app_dictate,
+};
 use parking_lot::Mutex;
 use perception::{
     activate_app_by_pid, configure_anchor_window, extract_window_ax_text, inspect_selected_text,
-    show_anchor_window_without_focus, SelectedTextInfo,
+    show_anchor_window_without_focus, DefaultOcrEngine, DefaultScreenCapturer, OcrEngine,
+    SelectedTextInfo,
 };
 use serde::{Deserialize, Serialize};
 use shared_types::{
     ActiveWindowInfo, AnchorLocalModelStatus, AnchorPillMode, AnchorPillPayload,
     AnchorPillSettings, EmbeddedLlmModelInfo, HudEvent, ModelConfig, ProviderKind,
+    VoiceAppRoutingConfig,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -194,6 +199,31 @@ pub fn should_skip_ambient_app(app_name: &str, window_title: &str) -> bool {
         return true;
     }
     title == "desktop" || title == "new tab" || title == "start page"
+}
+
+/// Scope predicate for the Single Morphing HUD: ambient page suggestions belong ONLY to
+/// reading/browsing contexts (e.g. Chrome, Safari, Arc, PDFs) where the Main HUD morphs into
+/// its compact pill. Creation/agent workspaces (Orca, Cursor, VS Code, Terminals) and active
+/// calls/meetings use the Full HUD instead and never show ambient pill suggestions.
+pub fn should_offer_ambient_suggestion(
+    win: &ActiveWindowInfo,
+    voice_routing: &VoiceAppRoutingConfig,
+    call_active: bool,
+) -> bool {
+    if call_active || should_skip_ambient_app(&win.app_name, &win.window_title) {
+        return false;
+    }
+    if is_meeting_window(win) {
+        return false;
+    }
+    // Check app-level workspace routing while ignoring transient editable-element focus
+    // (clicking Chrome's URL bar or a webpage search box should not drop reading-mode suggestions).
+    let mut app_level_win = win.clone();
+    app_level_win.focused_element_editable = None;
+    if resolve_voice_app_dictate(&app_level_win, voice_routing) {
+        return false;
+    }
+    true
 }
 
 /// Computes `(x, y, width, height)` in top-left screen coordinates for the Ambient Pill
@@ -588,15 +618,14 @@ pub fn hide_anchor_window(app: &AppHandle) {
 }
 
 fn emit_anchor_state(app: &AppHandle, payload: &AnchorPillPayload) {
+    let _ = app.emit_to("main", "anchor-pill-state", payload);
     let _ = app.emit_to(ANCHOR_PILL_WINDOW_LABEL, "anchor-pill-state", payload);
 }
 
 fn emit_anchor_delta(app: &AppHandle, id: &str, delta: &str) {
-    let _ = app.emit_to(
-        ANCHOR_PILL_WINDOW_LABEL,
-        "anchor-pill-delta",
-        serde_json::json!({ "id": id, "delta": delta }),
-    );
+    let body = serde_json::json!({ "id": id, "delta": delta });
+    let _ = app.emit_to("main", "anchor-pill-delta", &body);
+    let _ = app.emit_to(ANCHOR_PILL_WINDOW_LABEL, "anchor-pill-delta", &body);
 }
 
 pub fn emit_anchor_voice(app: &AppHandle, payload: &AnchorPillVoicePayload) {
@@ -757,7 +786,120 @@ pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool)
     }
 }
 
-fn gather_lightweight_page_context(state: &AppState, win: &ActiveWindowInfo) -> String {
+/// Decides whether the Anchor Pill should capture on-device Vision OCR of the browser viewport
+/// instead of relying on macOS Accessibility text (which on Chrome/Arc/Safari without
+/// `AXEnhancedUserInterface` mostly exposes tabs, bookmarks, and toolbar chrome rather than the
+/// rendered webpage DOM).
+pub fn should_use_browser_ocr(app_name: &str, ax_text: Option<&str>, force_fresh: bool) -> bool {
+    if !is_browser_app_name(app_name) {
+        return false;
+    }
+    if force_fresh {
+        return true;
+    }
+    ax_text.map(str::len).unwrap_or(0) < 1600
+}
+
+/// Extracts only the `[Selected Text]` block (if present) from AX output so browser toolbar/tab
+/// chrome noise does not pollute webpage OCR context.
+pub fn extract_selected_text_block(ax_text: &str) -> Option<String> {
+    let rest = ax_text.strip_prefix("[Selected Text]\n")?;
+    let mut lines = Vec::new();
+    for line in rest.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            break;
+        }
+        lines.push(t);
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// Cleans raw Vision OCR text from a browser window by dropping single-character/symbol toolbar
+/// artifacts and consecutive duplicate lines while preserving paragraph structure.
+pub fn clean_browser_ocr_text(raw: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut last_norm = String::new();
+    let mut total_chars = 0usize;
+    const MAX_OCR_CHARS: usize = 5600;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+        if alnum_count < 2 {
+            continue;
+        }
+        let norm = trimmed.to_ascii_lowercase();
+        if norm == last_norm {
+            continue;
+        }
+        last_norm = norm;
+        let line_len = trimmed.chars().count();
+        if total_chars + line_len + 1 > MAX_OCR_CHARS {
+            let remaining = MAX_OCR_CHARS.saturating_sub(total_chars);
+            if remaining >= 24 {
+                let partial: String = trimmed.chars().take(remaining).collect();
+                out.push(partial);
+            }
+            break;
+        }
+        total_chars += line_len + 1;
+        out.push(trimmed.to_string());
+    }
+
+    out.join("\n")
+}
+
+/// Returns `true` when the user's Anchor Pill request is asking to summarize a page or thread.
+pub fn is_summarization_question(question: &str, lens: &str) -> bool {
+    if lens.eq_ignore_ascii_case("summarize") {
+        return true;
+    }
+    let q = question.trim().to_ascii_lowercase();
+    q.contains("summarize")
+        || q.contains("summary")
+        || q.contains("key concepts")
+        || q.contains("tl;dr")
+        || q.contains("tldr")
+        || q.contains("key takeaways")
+}
+
+fn capture_browser_window_ocr(win: &ActiveWindowInfo) -> Option<String> {
+    let capturer = DefaultScreenCapturer {
+        max_dimension: 1600,
+        jpeg_quality: 82,
+        ..Default::default()
+    };
+    let jpeg = capturer
+        .capture_target_window_jpeg_in_memory(
+            win.pid,
+            Some(&win.app_name),
+            Some(&win.window_title),
+            Some(win),
+        )
+        .ok()?;
+    let ocr = DefaultOcrEngine;
+    let raw = ocr.extract_text(&jpeg).ok()??;
+    let cleaned = clean_browser_ocr_text(&raw);
+    if cleaned.trim().is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn gather_lightweight_page_context(
+    state: &AppState,
+    win: &ActiveWindowInfo,
+    force_fresh_ocr: bool,
+) -> String {
     let mut parts = Vec::new();
     if !win.app_name.trim().is_empty() {
         parts.push(format!("App: {}", win.app_name.trim()));
@@ -780,17 +922,65 @@ fn gather_lightweight_page_context(state: &AppState, win: &ActiveWindowInfo) -> 
     let ax_text = win
         .pid
         .and_then(|pid| extract_window_ax_text(pid, 240, 2600));
+
+    // 2. Web browsers (Chrome, Arc, Safari, etc.): AX trees without `AXEnhancedUserInterface`
+    //    only expose tab strips & toolbar buttons, NOT the rendered DOM body. Capture real
+    //    visible webpage text via on-device Vision OCR instead of feeding toolbar chrome to the LLM.
+    if should_use_browser_ocr(&win.app_name, ax_text.as_deref(), force_fresh_ocr) {
+        if let Some(sel) = ax_text
+            .as_deref()
+            .and_then(extract_selected_text_block)
+        {
+            parts.push(format!("\n[Selected Text]\n{sel}"));
+        }
+
+        // Reuse very fresh (<15s) cached snapshot OCR if it matches the exact same browser tab.
+        let cached_ocr = if !force_fresh_ocr {
+            state.store.latest_snapshot().and_then(|snap| {
+                let same_app = snap.window.app_name.eq_ignore_ascii_case(&win.app_name);
+                let same_title = snap.window.window_title == win.window_title;
+                let fresh = chrono::Utc::now()
+                    .signed_duration_since(snap.timestamp)
+                    .num_seconds()
+                    <= 15;
+                if same_app && same_title && fresh {
+                    snap.ocr_text
+                        .as_deref()
+                        .map(clean_browser_ocr_text)
+                        .filter(|s| s.len() >= 80)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let browser_ocr = cached_ocr.or_else(|| {
+            if state.settings.read().enable_ocr {
+                capture_browser_window_ocr(win)
+            } else {
+                None
+            }
+        });
+
+        if let Some(ocr_text) = browser_ocr {
+            parts.push(format!("\n[Visible Webpage Text (OCR)]\n{ocr_text}"));
+            return parts.join("\n");
+        }
+    }
+
+    // 3. Non-browser apps (or fallback if browser OCR is unavailable): use AX text or recent OCR.
     if let Some(ax) = ax_text {
         parts.push(format!("\n[Visible Window Text]\n{ax}"));
     } else if let Some(snap) = state.store.latest_snapshot() {
-        // 2. Reuse fresh cached snapshot OCR if it matches the same app/window (<30s old).
         let same_app = snap.window.app_name.eq_ignore_ascii_case(&win.app_name);
         let fresh = chrono::Utc::now()
             .signed_duration_since(snap.timestamp)
             .num_seconds()
             <= 30;
         if same_app && fresh && !snap.combined_text.trim().is_empty() {
-            let excerpt: String = snap.combined_text.chars().take(2400).collect();
+            let excerpt: String = snap.combined_text.chars().take(4000).collect();
             parts.push(format!("\n[Recent Screen Text]\n{excerpt}"));
         }
     }
@@ -804,7 +994,11 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
         return;
     };
 
-    let anchor_cfg: AnchorPillSettings = state.settings.read().anchor_pill.clone();
+    let (anchor_cfg, voice_routing): (AnchorPillSettings, VoiceAppRoutingConfig) = {
+        let s = state.settings.read();
+        (s.anchor_pill.clone(), s.voice_app_routing.clone())
+    };
+    let call_active = state.call_mode_active.load(Ordering::Relaxed);
     if !anchor_cfg.enabled || redacted || window.pid == Some(std::process::id()) {
         clear_and_hide(state, &app, false);
         return;
@@ -847,8 +1041,11 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
         rt.generation
     };
     hide_anchor_window(&app);
+    emit_anchor_state(&app, &hidden_payload());
 
-    if !anchor_cfg.ambient_pill || should_skip_ambient_app(&window.app_name, &window.window_title) {
+    if !anchor_cfg.ambient_pill
+        || !should_offer_ambient_suggestion(window, &voice_routing, call_active)
+    {
         return;
     }
     if compute_ambient_rect(window, false).is_none() {
@@ -898,9 +1095,11 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
         let context_text = {
             let st_ctx = state_bg.clone();
             let win_ctx = win_bg.clone();
-            tokio::task::spawn_blocking(move || gather_lightweight_page_context(&st_ctx, &win_ctx))
-                .await
-                .unwrap_or_default()
+            tokio::task::spawn_blocking(move || {
+                gather_lightweight_page_context(&st_ctx, &win_ctx, false)
+            })
+            .await
+            .unwrap_or_default()
         };
         if state_bg.anchor_pill.lock().generation != gen {
             return;
@@ -989,8 +1188,8 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
                 primary_question: suggestion.primary_question.clone(),
                 secondary_questions: suggestion.secondary_questions,
                 active_question: suggestion.primary_question,
-                answer_markdown: suggestion.answer_markdown,
-                cached: from_cache,
+                answer_markdown: suggestion.answer_markdown.clone(),
+                cached: from_cache && !suggestion.answer_markdown.trim().is_empty(),
                 streaming: false,
                 expanded: false,
                 api_key_configured: local_ready,
@@ -1000,10 +1199,10 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
             p
         };
 
-        if let Some(rect) = compute_ambient_rect(&win_bg, false) {
-            emit_anchor_state(&app_bg, &payload);
-            position_and_show_anchor_window(&app_bg, rect, true, false);
-        }
+        // Single Morphing HUD: ambient page suggestions render directly inside the Main HUD
+        // (compact pill -> expanded insight card), while the secondary `anchor-pill` window is
+        // reserved exclusively for cursor-anchored Highlight-to-Ask text selections.
+        emit_anchor_state(&app_bg, &payload);
     });
 
     state.anchor_pill.lock().dwell_task = Some(handle);
@@ -1093,9 +1292,11 @@ pub fn on_mouse_up(state: &AppState, _ax_x: f64, _ax_y: f64, current_redacted: b
         let context_text = {
             let st_ctx = state_bg.clone();
             let win_ctx = win.clone();
-            tokio::task::spawn_blocking(move || gather_lightweight_page_context(&st_ctx, &win_ctx))
-                .await
-                .unwrap_or_default()
+            tokio::task::spawn_blocking(move || {
+                gather_lightweight_page_context(&st_ctx, &win_ctx, false)
+            })
+            .await
+            .unwrap_or_default()
         };
 
         let ctx_key = win
@@ -1166,12 +1367,13 @@ Return ONLY valid JSON with these exact keys:
   "worthShowing": true,
   "contextBadge": "Short app + topic badge (<= 38 chars)",
   "primaryQuestion": "One concrete, specific question about this exact code/article/thread (<= 68 chars)",
-  "answerMarkdown": "Ultra-scannable 3-bullet markdown answer (<= 95 words total). Use bold lead-ins.",
+  "answerMarkdown": "Ultra-scannable 3-bullet markdown answer (<= 110 words total). Use bold lead-ins.",
   "secondaryQuestions": ["Follow-up question 1 (<= 60 chars)", "Follow-up question 2 (<= 60 chars)"]
 }
 Rules:
-- If the window is empty, trivial, a launcher, or lacks enough text to say anything specific, set "worthShowing": false.
-- Be concrete: reference exact symbols, errors, concepts, or topics from the text. Never be generic.
+- If the window is empty, trivial, a launcher, or only contains browser tab/navigation labels with no real body content, set "worthShowing": false.
+- Ignore browser chrome (tab names, bookmarks, URL bar, sidebar menus) and focus strictly on the main article, document, code, or thread content.
+- Be concrete: cite exact names, facts, symbols, errors, or claims from the visible text. Never give generic filler.
 - Keep answerMarkdown tight: 3 crisp bullets max, easy to glance in 3 seconds."#
         .to_string();
 
@@ -1179,7 +1381,7 @@ Rules:
         "Active app: {}\nWindow title: {}\nContext:\n{}",
         win.app_name,
         win.window_title,
-        truncate_clean(context_text, 2400)
+        truncate_clean(context_text, 4200)
     );
 
     let msg = VisionMessage {
@@ -1259,9 +1461,11 @@ pub fn set_expanded(
         crate::cancel_anchor_pill_dictation(state, true);
     }
 
-    if let Some(r) = rect {
-        emit_anchor_state(app, &payload);
-        position_and_show_anchor_window(app, r, true, focus_input);
+    emit_anchor_state(app, &payload);
+    if payload.mode == AnchorPillMode::Highlight {
+        if let Some(r) = rect {
+            position_and_show_anchor_window(app, r, true, focus_input);
+        }
     }
     Some(payload)
 }
@@ -1280,7 +1484,7 @@ pub fn ask_question(
 
     let local_model_cfg = state.settings.read().anchor_pill.local_model.clone();
 
-    let (payload, rect, gen, context_text, selected_text, app_name, win_title) = {
+    let (payload, rect, gen, context_text, selected_text, app_name, win_title, anchor_win) = {
         let mut rt = state.anchor_pill.lock();
         if let Some(h) = rt.ask_task.take() {
             h.abort();
@@ -1311,9 +1515,11 @@ pub fn ask_question(
                 .as_ref()
                 .and_then(|win| compute_ambient_rect(win, true));
             drop(rt);
-            if let Some(rect) = r {
-                emit_anchor_state(app, &p);
-                position_and_show_anchor_window(app, rect, true, false);
+            emit_anchor_state(app, &p);
+            if p.mode == AnchorPillMode::Highlight {
+                if let Some(rect) = r {
+                    position_and_show_anchor_window(app, rect, true, false);
+                }
             }
             return Some(p);
         }
@@ -1339,6 +1545,7 @@ pub fn ask_question(
         let sel_text = p.selected_text.clone();
         let app_name = p.app_name.clone();
         let win_title = p.window_title.clone();
+        let anchor_win = rt.anchor_window.clone();
         (
             p,
             r,
@@ -1347,12 +1554,15 @@ pub fn ask_question(
             sel_text,
             app_name,
             win_title,
+            anchor_win,
         )
     };
 
-    if let Some(r) = rect {
-        emit_anchor_state(app, &payload);
-        position_and_show_anchor_window(app, r, true, false);
+    emit_anchor_state(app, &payload);
+    if payload.mode == AnchorPillMode::Highlight {
+        if let Some(r) = rect {
+            position_and_show_anchor_window(app, r, true, false);
+        }
     }
 
     let state_bg = state.clone();
@@ -1382,26 +1592,58 @@ pub fn ask_question(
             return;
         };
 
-        cfg.max_tokens = cfg.max_tokens.min(520);
+        cfg.max_tokens = cfg.max_tokens.min(600);
         cfg.temperature = 0.25;
 
-        let lens_hint = match lens.as_str() {
-            "explain" => "Explain the highlighted term or snippet clearly in plain language first, then tie it directly to the surrounding page.",
-            "inContext" => "Focus strictly on why this highlighted snippet matters in the specific file, article, or thread shown.",
-            _ => "Answer the user's question directly using the visible page context.",
+        // Refresh visible webpage OCR on demand for browsers so scrolled viewports or
+        // late-loading pages are summarized accurately rather than from stale dwell context.
+        let effective_context = if let Some(ref win) = anchor_win {
+            if is_browser_app_name(&win.app_name) {
+                let st_ctx = state_bg.clone();
+                let win_ctx = win.clone();
+                let fresh = tokio::task::spawn_blocking(move || {
+                    gather_lightweight_page_context(&st_ctx, &win_ctx, true)
+                })
+                .await
+                .unwrap_or_default();
+                if fresh.contains("[Visible Webpage Text (OCR)]") {
+                    let mut rt = state_bg.anchor_pill.lock();
+                    if rt.generation == gen {
+                        rt.anchor_context_text = fresh.clone();
+                    }
+                    fresh
+                } else {
+                    context_text
+                }
+            } else {
+                context_text
+            }
+        } else {
+            context_text
         };
 
-        let system_prompt = format!(
-            "You are a fast, ultra-scannable local Anchor Pill assistant. {lens_hint}\nFormat: 3 crisp markdown bullets (<= 110 words total) with **bold** lead-ins and inline `code` when helpful. No preamble or filler."
-        );
+        let is_summary = is_summarization_question(&trimmed_q, &lens);
+        let system_prompt = if is_summary {
+            "You are a fast, ultra-scannable local Anchor Pill summarizer.\nSummarize the actual main content of the page (ignore browser tabs, bookmarks, nav menus, and UI chrome). Cite concrete facts, claims, or figures directly from the visible text.\nFormat: 3-4 crisp markdown bullets (<= 135 words total) with **bold** lead-ins covering: main thesis, key details/evidence, and takeaway. No preamble or filler.".to_string()
+        } else {
+            let lens_hint = match lens.as_str() {
+                "explain" => "Explain the highlighted term or snippet clearly in plain language first, then tie it directly to the surrounding page.",
+                "inContext" => "Focus strictly on why this highlighted snippet matters in the specific file, article, or thread shown.",
+                _ => "Answer the user's question directly using the visible page content (ignore browser chrome/tabs/menus).",
+            };
+            format!(
+                "You are a fast, ultra-scannable local Anchor Pill assistant. {lens_hint}\nFormat: 3 crisp markdown bullets (<= 120 words total) with **bold** lead-ins and inline `code` when helpful. No preamble or filler."
+            )
+        };
 
-        let mut user_text = format!("Question: {trimmed_q}\nActive App: {app_name}\nWindow: {win_title}");
+        let mut user_text =
+            format!("Question: {trimmed_q}\nActive App: {app_name}\nWindow: {win_title}");
         if let Some(sel) = selected_text {
             user_text.push_str(&format!("\nHighlighted Text: \"{}\"", sel));
         }
-        if !context_text.trim().is_empty() {
+        if !effective_context.trim().is_empty() {
             user_text.push_str("\n\n[Page Context]\n");
-            user_text.push_str(&truncate_clean(&context_text, 2400));
+            user_text.push_str(&truncate_clean(&effective_context, 5200));
         }
 
         let msg = VisionMessage {
@@ -1563,10 +1805,12 @@ pub fn spawn_embedded_llm_preload(state: AppState, delay_startup: bool) {
     let events_tx = state.events_tx.clone();
     let handle = tauri::async_runtime::spawn(async move {
         if delay_startup {
+            // Defer embedded 1GB Metal GGUF LLM prewarm until after Whisper streaming & primary
+            // Metal shaders finish warming so first-start live dictation never contends on GPU.
             let wait_ms = if embedded_llm::is_model_downloaded(&model_id) {
-                1200
+                4500
             } else {
-                2500
+                5000
             };
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
@@ -1618,6 +1862,10 @@ pub fn spawn_embedded_llm_preload(state: AppState, delay_startup: bool) {
             }
         }
 
+        // Never load/compile the ~1 GB embedded LLM onto Metal while voice dictation is active.
+        while state_bg.audio.is_recording() || state_bg.live_dictation.lock().is_some() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         if let Err(err) = embedded_llm::prewarm_embedded_llm_model(&model_id).await {
             tracing::warn!(model = %model_id, %err, "embedded LLM Metal prewarm skipped");
         }
@@ -1978,5 +2226,118 @@ mod tests {
         assert!(should_defer_ambient_llm_for_audio(false, true, false));
         assert!(should_defer_ambient_llm_for_audio(false, false, true));
         assert!(should_defer_ambient_llm_for_audio(true, true, true));
+    }
+
+    #[test]
+    fn browser_ocr_bypasses_chrome_toolbar_ax_noise_and_cleans_text() {
+        let chrome_toolbar_ax = "Back\nForward\nReload\nAddress and search bar\nBookmarks\n".repeat(12);
+        assert!(should_use_browser_ocr(
+            "Google Chrome",
+            Some(&chrome_toolbar_ax),
+            false
+        ));
+        assert!(should_use_browser_ocr("Arc", None, false));
+        assert!(should_use_browser_ocr(
+            "Google Chrome",
+            Some(&"x".repeat(2200)),
+            true
+        ));
+        assert!(!should_use_browser_ocr(
+            "Google Chrome",
+            Some(&"x".repeat(2200)),
+            false
+        ));
+        assert!(!should_use_browser_ocr("Visual Studio Code", Some(&chrome_toolbar_ax), true));
+
+        let with_sel = "[Selected Text]\nCRDT causal stability\n\nBack\nBookmarks";
+        assert_eq!(
+            extract_selected_text_block(with_sel).as_deref(),
+            Some("CRDT causal stability")
+        );
+        assert_eq!(extract_selected_text_block("Back\nBookmarks"), None);
+
+        let cleaned = clean_browser_ocr_text(
+            "x\n+\n•\nDesigning Local-First CRDTs\nDesigning Local-First CRDTs\nReal article paragraph with concrete facts.\n",
+        );
+        assert_eq!(
+            cleaned,
+            "Designing Local-First CRDTs\nReal article paragraph with concrete facts."
+        );
+
+        assert!(is_summarization_question(
+            "Summarize the key concepts on this page",
+            "custom"
+        ));
+        assert!(is_summarization_question("Give me a TL;DR", "custom"));
+        assert!(is_summarization_question("Overview", "summarize"));
+        assert!(!is_summarization_question(
+            "Why does this Rust borrow fail?",
+            "explain"
+        ));
+    }
+
+    #[test]
+    fn ambient_suggestions_skip_workspace_apps_and_calls_but_allow_reading_apps() {
+        let routing = VoiceAppRoutingConfig::default();
+
+        // Coding / agent / terminal workspaces should stay Full HUD (no ambient pill).
+        for (app, title) in [
+            ("Orca", "computer-hud — agent"),
+            ("Cursor", "anchor_pill.rs — computer-hud"),
+            ("Visual Studio Code", "App.tsx"),
+            ("Ghostty", "zsh — cargo t-unit"),
+            ("Finder", "Downloads"),
+            ("zoom.us", "Weekly Sync"),
+        ] {
+            let win = sample_window(app, title, 1440, 900);
+            assert!(
+                !should_offer_ambient_suggestion(&win, &routing, false),
+                "expected no ambient suggestion for workspace/utility/meeting app {app}"
+            );
+        }
+
+        // Reading / browsing contexts should offer ambient suggestions (shown inside Main HUD).
+        for (app, title) in [
+            ("Google Chrome", "Designing Local-First CRDTs"),
+            ("Safari", "Rust Async Book"),
+            ("Arc", "Linear — Roadmap"),
+            ("Preview", "architecture-spec.pdf"),
+        ] {
+            let win = sample_window(app, title, 1440, 900);
+            assert!(
+                should_offer_ambient_suggestion(&win, &routing, false),
+                "expected ambient suggestion for reading app {app}"
+            );
+            // Active call always suppresses ambient suggestions even on a browser tab.
+            assert!(
+                !should_offer_ambient_suggestion(&win, &routing, true),
+                "expected call_active to suppress ambient suggestion for {app}"
+            );
+        }
+
+        // Meeting tab inside Chrome is suppressed.
+        let mut meet = sample_window("Google Chrome", "Meet - abc-defg-hij", 1440, 900);
+        meet.url = Some("https://meet.google.com/abc-defg-hij".to_string());
+        assert!(!should_offer_ambient_suggestion(&meet, &routing, false));
+
+        // Transient focus in Chrome's URL bar / search input must NOT suppress reading suggestions.
+        let mut chrome_search = sample_window("Google Chrome", "Desilu - Wikipedia", 1440, 900);
+        chrome_search.focused_element_editable = Some(true);
+        assert!(should_offer_ambient_suggestion(
+            &chrome_search,
+            &routing,
+            false
+        ));
+
+        // Explicit user voice routing overrides take effect:
+        // adding Chrome to type_apps turns it into a dictation workspace (no ambient pill).
+        let mut custom_routing = VoiceAppRoutingConfig::default();
+        custom_routing.type_apps.push("Google Chrome".to_string());
+        let chrome = sample_window("Google Chrome", "Docs", 1440, 900);
+        assert!(!should_offer_ambient_suggestion(
+            &chrome,
+            &custom_routing,
+            false
+        ));
     }
 }

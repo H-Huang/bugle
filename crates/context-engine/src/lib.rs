@@ -41,7 +41,7 @@ pub struct CollectionResult {
 
 /// Returns true when the focused app is a web browser whose macOS Accessibility tree
 /// typically exposes only toolbar/tab chrome (~500–1200 chars) rather than the rendered DOM body.
-fn is_browser_app_name(app_name: &str) -> bool {
+pub fn is_browser_app_name(app_name: &str) -> bool {
     let lower = app_name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),

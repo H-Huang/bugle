@@ -4,6 +4,7 @@ import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type {
   AgentBriefSummary,
+  AlwaysOnVoiceStatus,
   AnchorLocalModelStatus,
   AnchorPillPayload,
   AnchorPillVoiceEvent,
@@ -172,6 +173,12 @@ export const api = {
     invoke<ToolRouteState>("set_tool_overrides", { overrides }),
   setVoiceAppAction: (appName: string, action: "type" | "ask" | "auto") =>
     invoke<ToolRouteState>("set_voice_app_action", { appName, action }),
+  getAlwaysOnVoiceStatus: () =>
+    invoke<AlwaysOnVoiceStatus>("get_always_on_voice_status"),
+  setAlwaysOnVoiceMuted: (muted: boolean) =>
+    invoke<AlwaysOnVoiceStatus>("set_always_on_voice_muted", { muted }),
+  toggleAlwaysOnVoiceMute: () =>
+    invoke<AlwaysOnVoiceStatus>("toggle_always_on_voice_mute"),
   listInstalledTools: () => invoke<InstalledTool[]>("list_installed_tools"),
   reloadInstalledTools: () => invoke<InstalledTool[]>("reload_installed_tools"),
   setToolEnabled: (toolId: string, enabled: boolean) =>

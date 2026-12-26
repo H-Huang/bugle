@@ -1,8 +1,10 @@
 use std::env;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use perception::{
-    analyze_silero_vad_speech, ensure_silero_vad_model, transcribe_embedded_whisper_pcm_detailed,
-    DEFAULT_SILERO_SPEECH_THRESHOLD,
+    analyze_silero_vad_speech, ensure_silero_vad_model, evict_idle_whisper_engines,
+    transcribe_embedded_whisper_pcm_detailed, DEFAULT_SILERO_SPEECH_THRESHOLD,
 };
 use shared_types::SttConfig;
 
@@ -42,13 +44,315 @@ fn load_wav_16k(path: &str) -> Vec<f32> {
         .collect()
 }
 
+fn normalize_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '\'')
+                .flat_map(|c| c.to_lowercase())
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn word_edit_distance(a: &[String], b: &[String]) -> usize {
+    let m = a.len();
+    let n = b.len();
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+struct ParityRun {
+    text: String,
+    inference_ms: f64,
+    avg_prob: Option<f32>,
+}
+
+async fn run_model_over_wavs(
+    model_id: &str,
+    beam: u8,
+    clips: &[(String, Vec<f32>, f64)],
+) -> (f64, Vec<ParityRun>) {
+    let cfg = SttConfig {
+        model: model_id.to_string(),
+        final_pass_beam_size: beam,
+        language: "en-US".to_string(),
+        ..SttConfig::default()
+    };
+    let warmup_pcm = clips
+        .first()
+        .map(|(_, pcm, _)| pcm[..pcm.len().min(32_000)].to_vec())
+        .unwrap_or_else(|| vec![0.0; 16_000]);
+    let t0 = Instant::now();
+    let _ = transcribe_embedded_whisper_pcm_detailed(
+        &cfg,
+        warmup_pcm,
+        None,
+        false,
+        beam == 1,
+        None,
+        |_| {},
+    )
+    .await
+    .expect("warmup");
+    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut runs = Vec::with_capacity(clips.len());
+    for (_, pcm, _) in clips {
+        let res = transcribe_embedded_whisper_pcm_detailed(
+            &cfg,
+            pcm.clone(),
+            None,
+            false,
+            beam == 1,
+            None,
+            |_| {},
+        )
+        .await
+        .expect("parity transcribe");
+        runs.push(ParityRun {
+            text: res.text,
+            inference_ms: res.inference_ms,
+            avg_prob: res.avg_token_prob,
+        });
+    }
+    (cold_ms, runs)
+}
+
+async fn run_parity_pair(
+    label: &str,
+    ref_model: &str,
+    quant_model: &str,
+    beam: u8,
+    clips: &[(String, Vec<f32>, f64)],
+) {
+    println!(
+        "\n================================================================================\n\
+         PARITY: {label} ({ref_model} vs {quant_model}, beam={beam}, {} clips)\n\
+         ================================================================================",
+        clips.len()
+    );
+    let evicted_before = evict_idle_whisper_engines(Duration::ZERO, false);
+    if evicted_before > 0 {
+        println!("  (evicted {evicted_before} cached engine(s) before reference run)");
+    }
+    let (ref_cold_ms, ref_runs) = run_model_over_wavs(ref_model, beam, clips).await;
+    let evicted_mid = evict_idle_whisper_engines(Duration::ZERO, false);
+    println!(
+        "  {ref_model}: cold load+warmup = {:.0}ms | evicted {evicted_mid} Metal engine(s) via idle evictor",
+        ref_cold_ms
+    );
+
+    let (q_cold_ms, q_runs) = run_model_over_wavs(quant_model, beam, clips).await;
+    println!("  {quant_model}: cold load+warmup = {:.0}ms", q_cold_ms);
+
+    println!(
+        "\n  {:42} {:>6} {:>8} {:>8} {:>7} {:>6} {:>6} {:>8}",
+        "Clip", "Dur(s)", "FP16ms", "Q5ms", "Ratio", "Exact", "Norm", "WordDiff"
+    );
+    let mut exact_matches = 0usize;
+    let mut norm_matches = 0usize;
+    let mut total_ref_words = 0usize;
+    let mut total_word_edits = 0usize;
+    let mut ref_times = Vec::with_capacity(clips.len());
+    let mut q_times = Vec::with_capacity(clips.len());
+    let mut diffs: Vec<(String, String, String, usize, usize)> = Vec::new();
+
+    for ((name, _, dur), (r, q)) in clips.iter().zip(ref_runs.iter().zip(q_runs.iter())) {
+        let exact = r.text.trim() == q.text.trim();
+        let rw = normalize_words(&r.text);
+        let qw = normalize_words(&q.text);
+        let norm = rw == qw;
+        let edits = word_edit_distance(&rw, &qw);
+        if exact {
+            exact_matches += 1;
+        }
+        if norm {
+            norm_matches += 1;
+        }
+        total_ref_words += rw.len();
+        total_word_edits += edits;
+        ref_times.push(r.inference_ms);
+        q_times.push(q.inference_ms);
+
+        let ratio = if q.inference_ms > 0.0 {
+            r.inference_ms / q.inference_ms
+        } else {
+            1.0
+        };
+        println!(
+            "  {:42} {:>6.2} {:>7.0}ms {:>7.0}ms {:>6.2}x {:>6} {:>6} {:>3}/{:<4}",
+            name,
+            dur,
+            r.inference_ms,
+            q.inference_ms,
+            ratio,
+            if exact { "YES" } else { "no" },
+            if norm { "YES" } else { "no" },
+            edits,
+            rw.len()
+        );
+        if !exact {
+            diffs.push((name.clone(), r.text.clone(), q.text.clone(), edits, rw.len()));
+        }
+    }
+
+    let mut ref_sorted = ref_times.clone();
+    let mut q_sorted = q_times.clone();
+    ref_sorted.sort_by(|a, b| a.total_cmp(b));
+    q_sorted.sort_by(|a, b| a.total_cmp(b));
+
+    let ref_mean = ref_times.iter().sum::<f64>() / ref_times.len().max(1) as f64;
+    let q_mean = q_times.iter().sum::<f64>() / q_times.len().max(1) as f64;
+    let ref_med = percentile(&ref_sorted, 0.50);
+    let q_med = percentile(&q_sorted, 0.50);
+    let ref_p95 = percentile(&ref_sorted, 0.95);
+    let q_p95 = percentile(&q_sorted, 0.95);
+    let wer_pct = if total_ref_words > 0 {
+        (total_word_edits as f64 / total_ref_words as f64) * 100.0
+    } else {
+        0.0
+    };
+    let ref_prob_avg: f32 = {
+        let vals: Vec<f32> = ref_runs.iter().filter_map(|r| r.avg_prob).collect();
+        if vals.is_empty() { 0.0 } else { vals.iter().sum::<f32>() / vals.len() as f32 }
+    };
+    let q_prob_avg: f32 = {
+        let vals: Vec<f32> = q_runs.iter().filter_map(|r| r.avg_prob).collect();
+        if vals.is_empty() { 0.0 } else { vals.iter().sum::<f32>() / vals.len() as f32 }
+    };
+
+    println!("\n  Summary ({label}, beam={beam}):");
+    println!(
+        "    Cold load:    FP16={:.0}ms  |  Q5={:.0}ms  ({:.2}x)",
+        ref_cold_ms,
+        q_cold_ms,
+        ref_cold_ms / q_cold_ms.max(1.0)
+    );
+    println!(
+        "    Warm latency: FP16 mean={:.0}ms med={:.0}ms p95={:.0}ms  |  Q5 mean={:.0}ms med={:.0}ms p95={:.0}ms  ({:.2}x mean)",
+        ref_mean,
+        ref_med,
+        ref_p95,
+        q_mean,
+        q_med,
+        q_p95,
+        ref_mean / q_mean.max(1.0)
+    );
+    println!(
+        "    Confidence:   FP16 avg_prob={:.4}  |  Q5 avg_prob={:.4}",
+        ref_prob_avg, q_prob_avg
+    );
+    println!(
+        "    Parity:       exact={}/{} ({:.1}%)  |  normalized(words)={}/{} ({:.1}%)  |  WER={:.2}% ({}/{} words)",
+        exact_matches,
+        clips.len(),
+        exact_matches as f64 * 100.0 / clips.len().max(1) as f64,
+        norm_matches,
+        clips.len(),
+        norm_matches as f64 * 100.0 / clips.len().max(1) as f64,
+        wer_pct,
+        total_word_edits,
+        total_ref_words
+    );
+
+    if !diffs.is_empty() {
+        println!("\n  Transcript differences ({}):", diffs.len());
+        for (name, r_txt, q_txt, edits, r_words) in diffs {
+            println!("    [{name}] (word edits: {edits}/{r_words})");
+            println!("      FP16: {r_txt}");
+            println!("      Q5  : {q_txt}");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: cargo run --release -p perception --example replay_wav -- <wav_path> [prompt]");
+        eprintln!("Usage:\n  replay_wav <wav_path> [prompt | --bench]\n  replay_wav --parity <wav1> [wav2 ...]");
         std::process::exit(1);
     }
+
+    if args[1] == "--parity" {
+        // Optional repeatable `--pair <ref_model>:<quant_model>:<beam>` before WAV paths.
+        let mut pairs: Vec<(String, String, u8)> = Vec::new();
+        let mut wav_paths: Vec<&String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            if args[i] == "--pair" {
+                if i + 1 >= args.len() {
+                    eprintln!("--pair requires <ref_model>:<quant_model>:<beam>");
+                    std::process::exit(1);
+                }
+                let spec = &args[i + 1];
+                let parts: Vec<&str> = spec.split(':').collect();
+                if parts.len() != 3 {
+                    eprintln!("Invalid --pair '{spec}', expected <ref>:<quant>:<beam>");
+                    std::process::exit(1);
+                }
+                let beam: u8 = parts[2].parse().expect("valid beam size u8");
+                pairs.push((parts[0].to_string(), parts[1].to_string(), beam));
+                i += 2;
+            } else {
+                wav_paths.push(&args[i]);
+                i += 1;
+            }
+        }
+        if wav_paths.is_empty() {
+            eprintln!("Usage: replay_wav --parity [--pair <ref>:<quant>:<beam>]... <wav1> [wav2 ...]");
+            std::process::exit(1);
+        }
+        if pairs.is_empty() {
+            pairs.push((
+                "large-v3-turbo".to_string(),
+                "large-v3-turbo-q5_0".to_string(),
+                3,
+            ));
+            pairs.push((
+                "large-v3-turbo".to_string(),
+                "large-v3-turbo-q5_0".to_string(),
+                1,
+            ));
+        }
+        let mut clips = Vec::with_capacity(wav_paths.len());
+        for path in wav_paths {
+            let pcm = load_wav_16k(path);
+            let dur = pcm.len() as f64 / 16_000.0;
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path)
+                .to_string();
+            clips.push((name, pcm, dur));
+        }
+        for (ref_model, quant_model, beam) in &pairs {
+            let mode = if *beam == 1 { "STREAMING" } else { "FINAL" };
+            let label = format!("{ref_model} vs {quant_model} {mode}");
+            run_parity_pair(&label, ref_model, quant_model, *beam, &clips).await;
+        }
+        perception::clear_whisper_cache();
+        return;
+    }
+
     let wav_path = &args[1];
     let prompt = args.get(2).map(|s| s.as_str());
     let pcm = load_wav_16k(wav_path);

@@ -135,6 +135,10 @@ fn next_epoch(epoch: u64) -> u64 {
 
 enum AudioCmd {
     Start(mpsc::Sender<Result<()>>),
+    /// Promote an in-progress VAD speech capture (including its 0.5s pre-roll buffer) directly
+    /// into active PTT streaming with zero clipped first syllables, resetting VAD so no duplicate
+    /// batch segment is emitted.
+    StartFromVad(mpsc::Sender<Result<usize>>),
     Snapshot(mpsc::Sender<Result<(Vec<u8>, f32)>>),
     SnapshotPcm(mpsc::Sender<Result<Vec<f32>>>),
     SnapshotPcmTail {
@@ -408,6 +412,19 @@ impl AudioRecorderHandle {
             .map_err(|_| anyhow!("timed out opening microphone input stream"))?
     }
 
+    /// Seamlessly promotes an active VAD standby speech capture (pre-roll + onset syllables)
+    /// into live streaming dictation (`manual_ptt_active = true`) without reopening CoreAudio
+    /// or clipping the first word. Returns the number of 16 kHz seed samples carried over.
+    pub fn start_from_vad(&self) -> Result<usize> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(AudioCmd::StartFromVad(reply_tx))
+            .map_err(|_| anyhow!("audio capture thread stopped"))?;
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| anyhow!("timed out promoting VAD stream into live dictation"))?
+    }
+
     pub fn snapshot_wav(&self) -> Result<(Vec<u8>, f32)> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
@@ -541,6 +558,12 @@ impl ActiveInputStream {
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
+}
+
+/// Fast on-device Silero VAD speech gate (~1 ms CPU, 0% Metal GPU).
+/// Returns `true` when Silero confirms human speech (or if the Silero ONNX model isn't loaded yet).
+pub fn passes_silero_speech_gate(pcm_16k: &[f32]) -> bool {
+    passes_silero_record_gate(pcm_16k)
 }
 
 fn passes_silero_record_gate(pcm_16k: &[f32]) -> bool {
@@ -718,6 +741,69 @@ fn audio_thread_loop(
                 } else {
                     recording.store(true, Ordering::Relaxed);
                     let _ = reply_tx.send(Ok(()));
+                }
+            }
+            Ok(AudioCmd::StartFromVad(reply_tx)) => {
+                // Capture the active VAD speech buffer (including its 0.5s pre-roll) BEFORE
+                // resetting `vad_chunker`, then append any freshly queued CoreAudio samples so
+                // focus-armed always-on wake never clips the opening syllable.
+                let mut seed = vad_chunker.snapshot_speech();
+                if active_stream.is_some() {
+                    let effective_sr = active_stream
+                        .as_ref()
+                        .map(|s| s.effective_sample_rate(sample_rate))
+                        .unwrap_or(sample_rate);
+                    flush_ptt_tail(
+                        &buffer,
+                        &mut drain_scratch,
+                        &mut seed,
+                        &mut dev_ring,
+                        dev_ring_privacy_paused.load(Ordering::Relaxed),
+                        &dev_ring_len_samples,
+                        effective_sr,
+                        channels,
+                        true,
+                    );
+                } else {
+                    buffer.lock().clear();
+                }
+                let seed_len = seed.len();
+                manual_ptt_active = true;
+                vad_chunker.reset();
+                vad_hpf.reset();
+                vad_epoch = next_epoch(vad_epoch);
+                ptt_pcm_16k = seed;
+                ptt_pcm_base_sample = 0;
+                mic_recovery.reset();
+                mic_retry_at = None;
+                if active_stream.as_ref().is_some_and(|s| !s.is_alive()) {
+                    active_stream = None;
+                }
+                if active_stream.is_none() {
+                    mic_level_tracker.reset();
+                    match start_input_stream(
+                        selected_device.as_deref(),
+                        buffer.clone(),
+                        rms_bits.clone(),
+                    ) {
+                        Ok((stream, sr, ch)) => {
+                            sample_rate = sr;
+                            channels = ch;
+                            active_stream = Some(stream);
+                            recording.store(true, Ordering::Relaxed);
+                            let _ = reply_tx.send(Ok(seed_len));
+                        }
+                        Err(err) => {
+                            tracing::error!(%err, "failed to open microphone stream during VAD handoff");
+                            manual_ptt_active = false;
+                            ptt_pcm_16k.clear();
+                            recording.store(false, Ordering::Relaxed);
+                            let _ = reply_tx.send(Err(err));
+                        }
+                    }
+                } else {
+                    recording.store(true, Ordering::Relaxed);
+                    let _ = reply_tx.send(Ok(seed_len));
                 }
             }
             Ok(AudioCmd::Snapshot(reply_tx)) => {

@@ -1108,6 +1108,9 @@ dependencies = [
  "dictation-core",
  "dirs 6.0.0",
  "embedded-llm",
+ "hud-dev-dylib",
+ "hud-devtools",
+ "hud-mcp-installer",
  "hud-sdk",
  "parking_lot",
  "perception",
@@ -2917,6 +2920,74 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
+name = "hud-dev-dylib"
+version = "0.1.0"
+dependencies = [
+ "active-win-pos-rs",
+ "anyhow",
+ "arboard",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "candle-core",
+ "candle-transformers",
+ "chrono",
+ "cpal",
+ "dirs 6.0.0",
+ "futures-util",
+ "hound",
+ "image",
+ "keyring",
+ "ort",
+ "parking_lot",
+ "rand 0.9.5",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin-clipboard-manager",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-opener",
+ "tokenizers 1.0.1",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "whisper-rs",
+ "xcap",
+]
+
+[[package]]
+name = "hud-devtools"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dictation-core",
+ "dirs 6.0.0",
+ "parking_lot",
+ "perception",
+ "serde",
+ "serde_json",
+ "shared-types",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "hud-mcp-installer"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "serde",
+ "serde_json",
+ "uuid",
+]
 
 [[package]]
 name = "hud-sdk"

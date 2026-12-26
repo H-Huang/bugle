@@ -1,0 +1,57 @@
+[package]
+name = "hud-dev-dylib"
+version.workspace = true
+edition.workspace = true
+description = "Dev-only dynamic library bundling heavy unchanging third-party dependencies for fast incremental linking."
+
+[lib]
+# Bevy-style dynamic linking container: links heavy unchanging third-party crates
+# (ort, whisper-rs, candle, tauri, tokio, reqwest, rusqlite, image, xcap, etc.)
+# once into a shared dylib so incremental `pnpm dev` rebuilds only link workspace crates.
+# NEVER enabled in default or release (`tauri build`) profiles.
+crate-type = ["dylib"]
+test = false
+doctest = false
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+cpal = { workspace = true }
+dirs = { workspace = true }
+futures-util = { workspace = true }
+hound = { workspace = true }
+image = { workspace = true }
+keyring = { workspace = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-opener = "2"
+tokenizers = { version = "1.0", default-features = false, features = ["bpe", "convert", "regex", "normalizers", "unicode-scripts"] }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+xcap = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11", features = ["metal", "accelerate"] }
+candle-transformers = { version = "0.11", features = ["metal", "accelerate"] }
+whisper-rs = { version = "0.16", features = ["metal", "tracing_backend"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+active-win-pos-rs = { workspace = true }
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
+candle-core = "0.11"
+candle-transformers = "0.11"
+whisper-rs = { version = "0.16", features = ["tracing_backend"] }

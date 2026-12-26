@@ -82,7 +82,7 @@ describe("MarkdownContent rich code blocks", () => {
   });
 
   it("renders a language header, syntax spans, line count, and working Copy button while keeping inline code inline", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const md = [
       "Use `O(n)` space with a hash map:",
       "",
