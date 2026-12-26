@@ -1,23 +1,8 @@
 use std::collections::VecDeque;
 
-use crate::dsp::compute_rms;
-
-/// Replaces `NaN`/`±Inf` with `0.0` and clamps finite PCM samples to `[-1.0, 1.0]`.
-#[inline]
-pub fn sanitize_sample(sample: f32) -> f32 {
-    if sample.is_finite() {
-        sample.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    }
-}
-
-/// Sanitizes an entire PCM slice in place (no NaNs/Infs, clamped to `[-1.0, 1.0]`).
-pub fn sanitize_pcm_in_place(pcm: &mut [f32]) {
-    for s in pcm.iter_mut() {
-        *s = sanitize_sample(*s);
-    }
-}
+use dictation_core::dsp::{compute_rms, sanitize_sample};
+#[cfg(test)]
+use dictation_core::dsp::sanitize_pcm_in_place;
 
 /// Energy-based VAD transition emitted by [`RecordVadStateMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +83,7 @@ pub struct RecordAudioChunker {
     vad: RecordVadStateMachine,
     capturing: bool,
     speech_buf: Vec<f32>,
-    preroll: Vec<f32>,
+    preroll: VecDeque<f32>,
     voiced_samples: usize,
     max_chunk_secs: usize,
     preroll_ms: usize,
@@ -133,7 +118,7 @@ impl RecordAudioChunker {
             ),
             capturing: false,
             speech_buf: Vec::new(),
-            preroll: Vec::new(),
+            preroll: VecDeque::new(),
             voiced_samples: 0,
             max_chunk_secs: max_chunk_secs.max(3),
             preroll_ms,
@@ -202,8 +187,8 @@ impl RecordAudioChunker {
         let ch = channels.max(1) as usize;
         let sr = sample_rate.max(8_000) as usize;
         let samples_per_sec = sr * ch;
-        let preroll_cap = (samples_per_sec * self.preroll_ms) / 1000;
-        let overlap_samples = (samples_per_sec * self.overlap_ms) / 1000;
+        let preroll_cap = (((samples_per_sec * self.preroll_ms) / 1000) / ch) * ch;
+        let overlap_samples = (((samples_per_sec * self.overlap_ms) / 1000) / ch) * ch;
         let max_speech_samples = samples_per_sec * self.max_chunk_secs;
         let min_speech_samples = (samples_per_sec * self.min_speech_ms) / 1000;
         let effective_rms = if rms.is_finite() {
@@ -225,7 +210,10 @@ impl RecordAudioChunker {
             RecordVadEvent::SpeechStart => {
                 self.capturing = true;
                 self.speech_buf.clear();
-                self.speech_buf.extend_from_slice(&self.preroll);
+                let (head, tail) = self.preroll.as_slices();
+                self.speech_buf.reserve(head.len() + tail.len() + chunk.len());
+                self.speech_buf.extend_from_slice(head);
+                self.speech_buf.extend_from_slice(tail);
                 self.preroll.clear();
                 self.speech_buf
                     .extend(chunk.iter().copied().map(sanitize_sample));
@@ -264,15 +252,16 @@ impl RecordAudioChunker {
                             max_speech_samples,
                             overlap_samples,
                         );
-                        self.voiced_samples = self.speech_buf.len();
+                        // Carry only the overlap's voiced budget (not trailing silence) so pure
+                        // post-split silence doesn't flush a duplicate empty chunk.
+                        self.voiced_samples = self.speech_buf.len().min(overlap_samples);
                         return Some(emitted);
                     }
                 } else {
                     self.preroll
                         .extend(chunk.iter().copied().map(sanitize_sample));
-                    if self.preroll.len() > preroll_cap {
-                        let excess = self.preroll.len() - preroll_cap;
-                        self.preroll.drain(0..excess);
+                    while self.preroll.len() > preroll_cap {
+                        self.preroll.pop_front();
                     }
                 }
                 None
@@ -343,7 +332,7 @@ impl RecordAudioChunker {
     /// Flushes any in-progress speech on explicit stop or unexpected stream disconnect.
     pub fn drain_remaining(&mut self, sample_rate: u32, channels: u16) -> Option<Vec<f32>> {
         let samples_per_sec = sample_rate.max(8_000) as usize * channels.max(1) as usize;
-        let min_samples = (samples_per_sec * 350) / 1000;
+        let min_samples = (samples_per_sec * self.min_speech_ms.max(300)) / 1000;
         let min_voiced = (samples_per_sec * (self.min_speech_ms / 2).max(150)) / 1000;
         let voiced = self.voiced_samples;
         let raw = std::mem::take(&mut self.speech_buf);
@@ -358,8 +347,12 @@ impl RecordAudioChunker {
 
 /// Normalizes text into lowercase alphanumeric words for robust echo & noise matching.
 pub fn normalize_record_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .map(|w| w.trim_matches('\'').to_lowercase())
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
+        .map(|w| {
+            w.replace('\u{2019}', "'")
+                .trim_matches('\'')
+                .to_lowercase()
+        })
         .filter(|w| !w.is_empty())
         .collect()
 }
@@ -456,8 +449,14 @@ impl EchoDeduplicator {
                 return false;
             }
             let needle = &mic_tokens[0];
+            // Only suppress a 1-word mic token when a recent remote utterance was itself short
+            // (<=3 words) or ended/started on that exact word — never drop a user's genuine
+            // "Yes" / "Right" reply just because that word appeared mid-sentence in remote speech.
             return self.recent_system.iter().any(|(ts, sys_tokens)| {
-                now_ms.saturating_sub(*ts) <= 1_800 && sys_tokens.iter().any(|t| t == needle)
+                now_ms.saturating_sub(*ts) <= 1_800
+                    && ((sys_tokens.len() <= 3 && sys_tokens.iter().any(|t| t == needle))
+                        || sys_tokens.first() == Some(needle)
+                        || sys_tokens.last() == Some(needle))
             });
         }
 
@@ -707,45 +706,9 @@ impl CallSessionTracker {
 /// Unified noise & Whisper hallucination filter for both interim captions and finalized Record
 /// Mode segments (system audio & call mic).
 pub fn is_record_stt_noise(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
-    if alnum_count < 2 {
-        return true;
-    }
-    // Reject music-note-only or bracketed/parenthesized Whisper stage directions
-    if trimmed.chars().any(|c| matches!(c, '♪' | '♫' | '🎵' | '🎶')) && alnum_count < 8 {
-        return true;
-    }
-    if ((trimmed.starts_with('[') && trimmed.ends_with(']'))
-        || (trimmed.starts_with('(') && trimmed.ends_with(')')))
-        && trimmed.len() < 32
-    {
-        return true;
-    }
-    let lower = trimmed
-        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
-        .to_lowercase();
-    matches!(
-        lower.as_str(),
-        "blank_audio"
-            | "blank audio"
-            | "silence"
-            | "music"
-            | "applause"
-            | "laughter"
-            | "thank you"
-            | "thanks for watching"
-            | "thank you for watching"
-            | "subscribe"
-            | "you"
-            | "hmm"
-            | "hm"
-            | "uh"
-            | "um"
-            | "mm"
+    dictation_core::hallucination::is_stt_noise_with_profile(
+        text,
+        dictation_core::hallucination::SttNoiseProfile::CallRecord,
     )
 }
 
@@ -761,10 +724,11 @@ pub fn is_record_stt_noise(text: &str) -> bool {
 /// 3. Anchors new tail words against `confirmed` so confirmed words never flicker or duplicate.
 #[derive(Debug, Clone, Default)]
 pub struct CallInterimStabilizer {
-    epoch: u64,
+    epoch: Option<u64>,
     confirmed: Vec<String>,
     last_raw: Vec<String>,
     last_emitted: String,
+    last_emitted_word_count: usize,
 }
 
 impl CallInterimStabilizer {
@@ -773,10 +737,11 @@ impl CallInterimStabilizer {
     }
 
     pub fn reset(&mut self) {
-        self.epoch = 0;
+        self.epoch = None;
         self.confirmed.clear();
         self.last_raw.clear();
         self.last_emitted.clear();
+        self.last_emitted_word_count = 0;
     }
 
     fn norm_word(w: &str) -> String {
@@ -803,16 +768,17 @@ impl CallInterimStabilizer {
             return None;
         }
 
-        if epoch != self.epoch {
-            self.epoch = epoch;
+        if self.epoch != Some(epoch) {
+            self.epoch = Some(epoch);
             self.confirmed.clear();
             self.last_raw = cand_words.clone();
+            self.last_emitted_word_count = cand_words.len();
             let out = cand_words.join(" ");
             self.last_emitted = out.clone();
             return Some(out);
         }
 
-        let prev_word_count = self.last_emitted.split_whitespace().count();
+        let prev_word_count = self.last_emitted_word_count;
         // Anti-collapse guard: ignore mid-syllable Whisper glitches that abruptly wipe out >=40%
         // of an already-established caption within the same speech epoch.
         if prev_word_count >= 4 && cand_words.len() * 10 < prev_word_count * 6 {
@@ -843,7 +809,9 @@ impl CallInterimStabilizer {
                         .zip(cand_words.iter())
                         .all(|(a, b)| Self::words_match(a, b)));
             if prefix_consistent {
-                self.confirmed = cand_words[..lock_len].to_vec();
+                // Append only newly promoted words so already-confirmed words never mutate casing/punct.
+                self.confirmed
+                    .extend_from_slice(&cand_words[self.confirmed.len()..lock_len]);
             }
         }
 
@@ -910,6 +878,7 @@ impl CallInterimStabilizer {
         if out == self.last_emitted {
             return None;
         }
+        self.last_emitted_word_count = out_words.len();
         self.last_emitted = out.clone();
         Some(out)
     }

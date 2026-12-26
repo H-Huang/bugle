@@ -13,7 +13,7 @@
 #
 # Usage:
 #   ./scripts/cargo-fast.sh core [cargo-test-args...]          # dictation-core in target-core
-#   ./scripts/cargo-fast.sh light [cargo-test-args...]         # dictation-core + desktop-core + shared-types + hud-sdk in target-core
+#   ./scripts/cargo-fast.sh light [cargo-test-args...]         # dictation-core + call-core + desktop-core + shared-types + hud-sdk in target-core
 #   ./scripts/cargo-fast.sh desktop [cargo-test-args...]       # computer-hud-desktop --features dev-dylib --lib
 #   ./scripts/cargo-fast.sh desktop-clippy [args...]           # clippy -p computer-hud-desktop --features dev-dylib --lib
 #   ./scripts/cargo-fast.sh desktop-check [args...]            # check -p computer-hud-desktop --features dev-dylib --lib --tests
@@ -80,7 +80,7 @@ case "$cmd" in
     ;;
   light)
     target_dir="${CARGO_TARGET_DIR:-target-core}"
-    exec env CARGO_TARGET_DIR="$target_dir" cargo test -p dictation-core -p desktop-core -p shared-types -p hud-sdk --lib "$@"
+    exec env CARGO_TARGET_DIR="$target_dir" cargo test -p dictation-core -p call-core -p desktop-core -p shared-types -p hud-sdk --lib "$@"
     ;;
   desktop)
     target_dir="$(pick_heavy_target_dir)"

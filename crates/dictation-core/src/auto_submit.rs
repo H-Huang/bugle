@@ -38,20 +38,27 @@ pub struct AdapterSubmitHint {
     pub policy: DictationSubmitPolicy,
     pub submit_key: SubmitKeyKind,
     pub accelerate_on_switch: bool,
+    /// True when the adapter matched a specific AI prompt surface inside a host app (e.g.
+    /// `code-editor-chat` in VS Code Copilot Chat or `terminal-agent` running `aider` in Ghostty),
+    /// so it does not require the host app name itself to appear in `dictation_auto_submit_apps`.
+    pub is_surface_specific: bool,
 }
 
 /// Default allowlist of AI agent, chat prompt, and launcher apps eligible for Smart Turn auto-submit.
+/// Kept in sync with `crates/adapters/src/builtin_manifests.rs` (`orca`, `antigravity`, `ai-chat-agent`).
+/// Note: `Spotlight` is intentionally excluded because `system-utility` disables auto-submit there.
 pub fn default_auto_submit_apps() -> Vec<String> {
     [
         "Orca",
         "Claude",
+        "Codex",
         "ChatGPT",
         "Cursor",
         "Antigravity",
         "Windsurf",
         "Perplexity",
+        "Gemini",
         "Raycast",
-        "Spotlight",
     ]
     .iter()
     .map(|s| (*s).to_string())
@@ -71,8 +78,16 @@ pub fn resolve_dictation_submit_policy_with_adapter(
     adapter_hint: Option<AdapterSubmitHint>,
 ) -> DictationSubmitResolution {
     let app = app_name.trim().to_lowercase();
-    const PASSWORD_MANAGERS: &[&str] = &["1password", "bitwarden", "keychain access", "passwords"];
-    if PASSWORD_MANAGERS.iter().any(|s| app == *s) {
+    const PASSWORD_MANAGERS: &[&str] = &[
+        "1password",
+        "bitwarden",
+        "keychain access",
+        "passwords",
+        "keepass",
+        "lastpass",
+        "dashlane",
+    ];
+    if PASSWORD_MANAGERS.iter().any(|s| app == *s || app.starts_with(s)) {
         return DictationSubmitResolution {
             policy: DictationSubmitPolicy::Disabled,
             submit_key: SubmitKeyKind::Return,
@@ -91,17 +106,58 @@ pub fn resolve_dictation_submit_policy_with_adapter(
         );
     };
 
+    const BROWSER_APPS: &[&str] = &[
+        "google chrome",
+        "chrome",
+        "arc",
+        "safari",
+        "firefox",
+        "brave browser",
+        "microsoft edge",
+        "dia",
+        "comet",
+    ];
+    let is_browser = BROWSER_APPS.iter().any(|b| app == *b);
     let title = window_title.trim().to_lowercase();
     let url_l = url.unwrap_or("").trim().to_lowercase();
-    let matches_allowlist = allowlist.iter().any(|entry| {
+    let is_keyword_only_web = is_browser
+        && (url_l.contains("slack.com")
+            || url_l.contains("discord.com")
+            || url_l.contains("github.com")
+            || url_l.contains("linear.app"));
+
+    // For `KeywordOnly` adapters (Slack, Terminals, GitHub/Linear web), never upgrade via window
+    // `title` substring — otherwise Slack `#claude-code` or a shell titled `~/mycode/claude`
+    // would silently auto-submit! Only match `app_name`, or browser `url` when not on a
+    // keyword-only web domain.
+    // For `AutoSubmit` adapters (e.g. Orca, Cursor, Ghostty running Claude Code), honor user
+    // opt-out when `allowlist` is non-empty (an empty allowlist trusts the adapter hint directly).
+    let matches_allowlist_for_upgrade = allowlist.iter().any(|entry| {
         let needle = entry.trim().to_lowercase();
-        !needle.is_empty()
-            && (app.contains(&needle) || url_l.contains(&needle) || title.contains(&needle))
+        if needle.is_empty() {
+            return false;
+        }
+        if app.contains(&needle) {
+            return true;
+        }
+        if is_browser && !is_keyword_only_web && url_l.contains(&needle) {
+            return true;
+        }
+        false
     });
+    let matches_allowlist_for_opt_in = hint.is_surface_specific
+        || allowlist.is_empty()
+        || allowlist.iter().any(|entry| {
+            let needle = entry.trim().to_lowercase();
+            !needle.is_empty()
+                && (app.contains(&needle)
+                    || url_l.contains(&needle)
+                    || title.contains(&needle))
+        });
 
     let effective_policy = match hint.policy {
         DictationSubmitPolicy::AutoSubmit => {
-            if auto_submit_enabled {
+            if auto_submit_enabled && matches_allowlist_for_opt_in {
                 DictationSubmitPolicy::AutoSubmit
             } else if keyword_enabled {
                 DictationSubmitPolicy::KeywordOnly
@@ -110,7 +166,7 @@ pub fn resolve_dictation_submit_policy_with_adapter(
             }
         }
         DictationSubmitPolicy::KeywordOnly => {
-            if matches_allowlist && auto_submit_enabled {
+            if matches_allowlist_for_upgrade && auto_submit_enabled {
                 DictationSubmitPolicy::AutoSubmit
             } else if keyword_enabled {
                 DictationSubmitPolicy::KeywordOnly
@@ -143,11 +199,9 @@ pub fn resolve_dictation_submit_policy(
     let url_l = url.unwrap_or("").trim().to_lowercase();
 
     // Never auto-submit in password managers, mail clients, or long-form document/code editors.
-    const NEVER_APPS: &[&str] = &[
-        "1password",
-        "bitwarden",
-        "keychain access",
+    const NEVER_EXACT_APPS: &[&str] = &[
         "passwords",
+        "spotlight",
         "mail",
         "superhuman",
         "outlook",
@@ -158,16 +212,28 @@ pub fn resolve_dictation_submit_policy(
         "pages",
         "microsoft word",
         "xcode",
-        "intellij",
         "goland",
         "pycharm",
         "rustrover",
+        "code",
+    ];
+    const NEVER_PREFIX_APPS: &[&str] = &[
+        "1password",
+        "bitwarden",
+        "keychain access",
+        "keepass",
+        "lastpass",
+        "dashlane",
+        "intellij",
         "zed",
         "sublime text",
         "visual studio code",
-        "code",
     ];
-    if NEVER_APPS.iter().any(|s| app == *s) {
+    if NEVER_EXACT_APPS.iter().any(|s| app == *s)
+        || NEVER_PREFIX_APPS
+            .iter()
+            .any(|s| app == *s || app.starts_with(s))
+    {
         return DictationSubmitResolution {
             policy: DictationSubmitPolicy::Disabled,
             submit_key: SubmitKeyKind::Return,
@@ -199,19 +265,28 @@ pub fn resolve_dictation_submit_policy(
     ];
     let is_browser = BROWSER_APPS.iter().any(|b| app == *b);
 
-    let matches_allowlist = allowlist.iter().any(|entry| {
-        let needle = entry.trim().to_lowercase();
-        if needle.is_empty() {
-            return false;
-        }
-        if app.contains(&needle) {
-            return true;
-        }
-        if is_browser && (url_l.contains(&needle) || title.contains(&needle)) {
-            return true;
-        }
-        false
-    });
+    // Keyword-only web domains (GitHub PRs, Slack web, Discord web, Linear web) must NOT be
+    // upgraded to AutoSubmit merely because a PR or channel title mentions "Claude" or "Orca".
+    let is_keyword_only_web = is_browser
+        && (url_l.contains("slack.com")
+            || url_l.contains("discord.com")
+            || url_l.contains("github.com")
+            || url_l.contains("linear.app"));
+
+    let matches_allowlist = !is_keyword_only_web
+        && allowlist.iter().any(|entry| {
+            let needle = entry.trim().to_lowercase();
+            if needle.is_empty() {
+                return false;
+            }
+            if app.contains(&needle) {
+                return true;
+            }
+            if is_browser && (url_l.contains(&needle) || title.contains(&needle)) {
+                return true;
+            }
+            false
+        });
 
     if matches_allowlist {
         let policy = if auto_submit_enabled {
@@ -248,11 +323,6 @@ pub fn resolve_dictation_submit_policy(
         "wezterm",
         "linear",
     ];
-    let is_keyword_only_web = is_browser
-        && (url_l.contains("slack.com")
-            || url_l.contains("discord.com")
-            || url_l.contains("github.com")
-            || url_l.contains("linear.app"));
 
     if KEYWORD_ONLY_APPS.iter().any(|k| app.contains(k)) || is_keyword_only_web {
         return DictationSubmitResolution {
@@ -273,7 +343,7 @@ pub fn resolve_dictation_submit_policy(
     }
 }
 
-/// Computes the number of UTF-16 code units / characters to backspace when stripping a trailing
+/// Computes the number of Unicode characters to backspace when stripping a trailing
 /// spoken submit keyword from live-typed text in an external app.
 ///
 /// Returns `Some((backspace_count, replacement_suffix, cleaned_text))` when `typed_text` ends
@@ -287,8 +357,16 @@ pub fn plan_external_keyword_strip(
     if cleaned.is_empty() {
         return None;
     }
+    // Preserve any leading whitespace that was already typed into the target app so we only
+    // backspace the trailing keyword instead of backspacing & retyping the entire prompt.
+    let leading_ws_len = typed_text.len() - typed_text.trim_start().len();
+    let target_in_app = if leading_ws_len > 0 {
+        format!("{}{}", &typed_text[..leading_ws_len], cleaned)
+    } else {
+        cleaned.clone()
+    };
     let old_chars: Vec<char> = typed_text.chars().collect();
-    let new_chars: Vec<char> = cleaned.chars().collect();
+    let new_chars: Vec<char> = target_in_app.chars().collect();
     let mut common = 0usize;
     while common < old_chars.len()
         && common < new_chars.len()
@@ -331,7 +409,7 @@ pub fn detect_voice_flag_phrase(
             let words: Vec<String> = raw
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|w| !w.is_empty())
-                .map(|w| w.to_ascii_lowercase())
+                .map(|w| w.to_lowercase())
                 .collect();
             (words.join(" "), words)
         })
@@ -352,22 +430,19 @@ pub fn detect_voice_flag_phrase(
                 cur_start = Some(idx);
             }
         } else if let Some(start) = cur_start.take() {
-            tokens.push((start, idx, typed_text[start..idx].to_ascii_lowercase()));
+            tokens.push((start, idx, typed_text[start..idx].to_lowercase()));
         }
     }
     if let Some(start) = cur_start {
-        tokens.push((
-            start,
-            typed_text.len(),
-            typed_text[start..].to_ascii_lowercase(),
-        ));
+        tokens.push((start, typed_text.len(), typed_text[start..].to_lowercase()));
     }
     if tokens.is_empty() {
         return None;
     }
 
     const CODE_PREFIX_GUARDS: &[&str] = &[
-        "feature", "boolean", "cli", "debug", "launch", "experiment", "rollout", "config",
+        "feature", "boolean", "cli", "debug", "launch", "experiment", "rollout", "config", "a",
+        "the", "this", "that",
     ];
 
     // Scan right-to-left so the latest spoken flag command in an utterance wins.
@@ -384,12 +459,27 @@ pub fn detect_voice_flag_phrase(
             if !matches {
                 continue;
             }
-            // Guard against technical phrases like "fix the feature flag bug".
-            if phrase_words[0] == "flag"
-                && i > 0
-                && CODE_PREFIX_GUARDS.contains(&tokens[i - 1].2.as_str())
-            {
+            // Require strictly horizontal whitespace between words of a multi-word flag phrase so
+            // sentence boundaries ("Look at that flag. Bug is...") or identifiers ("flag-bug",
+            // "flag/bug") never false-trigger and delete user text.
+            let internal_gaps_ok = (0..phrase_words.len().saturating_sub(1)).all(|k| {
+                let gap = &typed_text[tokens[i + k].1..tokens[i + k + 1].0];
+                !gap.is_empty() && gap.chars().all(|c| c == ' ' || c == '\t')
+            });
+            if !internal_gaps_ok {
                 continue;
+            }
+            // Guard against technical phrases like "fix the feature flag bug" or "we have a flag bug".
+            if phrase_words[0] == "flag" && i > 0 {
+                let prev_gap = &typed_text[tokens[i - 1].1..tokens[i].0];
+                let separated_by_boundary = prev_gap.chars().any(|c| {
+                    matches!(c, ',' | '.' | '?' | '!' | ';' | ':' | '\n' | '\r' | '—' | '–')
+                });
+                if !separated_by_boundary
+                    && CODE_PREFIX_GUARDS.contains(&tokens[i - 1].2.as_str())
+                {
+                    continue;
+                }
             }
             let start_byte = tokens[i].0;
             let end_byte = tokens[i + phrase_words.len() - 1].1;
@@ -541,5 +631,122 @@ mod tests {
             m3.is_none(),
             "technical 'feature flag bug' must not false-trigger voice flagging"
         );
+
+        // Sentence boundaries, hyphenated/slashed tokens, and prose ("a flag bug") must not false-trigger.
+        for benign in [
+            "Look at that flag. Bug is in parser.",
+            "Fix the flag-bug handler.",
+            "Open flag/bug in the repo.",
+            "We have a flag bug in prod.",
+        ] {
+            assert!(
+                detect_voice_flag_phrase(benign, spec).is_none(),
+                "benign prose `{benign}` must not false-trigger voice flagging"
+            );
+        }
+    }
+
+    #[test]
+    fn slack_terminal_and_github_titles_never_upgrade_to_auto_submit_and_opt_out_works() {
+        let allow = default_auto_submit_apps();
+
+        // Slack channel `#claude-code` with KeywordOnly adapter hint must stay KeywordOnly!
+        let slack_claude = resolve_dictation_submit_policy_with_adapter(
+            "Slack",
+            "#claude-code",
+            None,
+            &allow,
+            true,
+            true,
+            Some(AdapterSubmitHint {
+                policy: DictationSubmitPolicy::KeywordOnly,
+                submit_key: SubmitKeyKind::Return,
+                accelerate_on_switch: false,
+                is_surface_specific: false,
+            }),
+        );
+        assert_eq!(slack_claude.policy, DictationSubmitPolicy::KeywordOnly);
+
+        // Terminal titled `~/mycode/orca` with KeywordOnly adapter hint must stay KeywordOnly!
+        let term_orca = resolve_dictation_submit_policy_with_adapter(
+            "Ghostty",
+            "~/mycode/orca",
+            None,
+            &allow,
+            true,
+            true,
+            Some(AdapterSubmitHint {
+                policy: DictationSubmitPolicy::KeywordOnly,
+                submit_key: SubmitKeyKind::Return,
+                accelerate_on_switch: false,
+                is_surface_specific: false,
+            }),
+        );
+        assert_eq!(term_orca.policy, DictationSubmitPolicy::KeywordOnly);
+
+        // GitHub PR in Chrome titled "Fix Claude bug" must stay KeywordOnly!
+        let gh_claude = resolve_dictation_submit_policy(
+            "Google Chrome",
+            "Fix Claude bug · Pull Request #42",
+            Some("https://github.com/acme/repo/pull/42"),
+            &allow,
+            true,
+            true,
+        );
+        assert_eq!(gh_claude.policy, DictationSubmitPolicy::KeywordOnly);
+        assert_eq!(gh_claude.submit_key, SubmitKeyKind::CmdReturn);
+
+        // Removing an app from a non-empty Settings allowlist opts it out even with an AutoSubmit adapter.
+        let without_cursor: Vec<String> = allow
+            .iter()
+            .filter(|a| !a.eq_ignore_ascii_case("Cursor"))
+            .cloned()
+            .collect();
+        let cursor_opt_out = resolve_dictation_submit_policy_with_adapter(
+            "Cursor",
+            "main.rs",
+            None,
+            &without_cursor,
+            true,
+            true,
+            Some(AdapterSubmitHint {
+                policy: DictationSubmitPolicy::AutoSubmit,
+                submit_key: SubmitKeyKind::Return,
+                accelerate_on_switch: true,
+                is_surface_specific: false,
+            }),
+        );
+        assert_eq!(cursor_opt_out.policy, DictationSubmitPolicy::KeywordOnly);
+
+        // Surface-specific adapter (e.g. VS Code Copilot Chat) honors AutoSubmit without
+        // requiring "Visual Studio Code" to be allowlisted.
+        let vscode_chat = resolve_dictation_submit_policy_with_adapter(
+            "Visual Studio Code",
+            "app.rs — computer-hud",
+            None,
+            &allow,
+            true,
+            true,
+            Some(AdapterSubmitHint {
+                policy: DictationSubmitPolicy::AutoSubmit,
+                submit_key: SubmitKeyKind::Return,
+                accelerate_on_switch: true,
+                is_surface_specific: true,
+            }),
+        );
+        assert_eq!(vscode_chat.policy, DictationSubmitPolicy::AutoSubmit);
+
+        // Spotlight is excluded from default allowlist and disabled (matching `system-utility`).
+        assert!(!allow.iter().any(|a| a.eq_ignore_ascii_case("Spotlight")));
+        let spotlight =
+            resolve_dictation_submit_policy("Spotlight", "", None, &allow, true, true);
+        assert_eq!(spotlight.policy, DictationSubmitPolicy::Disabled);
+
+        // Leading space in `typed_text` must only backspace the trailing keyword, not the entire prompt.
+        let (bs, suffix, cleaned) =
+            plan_external_keyword_strip(" Run cargo tests, send it.", "send it").unwrap();
+        assert_eq!(cleaned, "Run cargo tests");
+        assert_eq!(suffix, "");
+        assert_eq!(bs, ", send it.".chars().count());
     }
 }

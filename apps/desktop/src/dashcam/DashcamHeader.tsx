@@ -676,7 +676,7 @@ export const DashcamHeader = memo(function DashcamHeader({
             ? `Dashcam paused — click or press ${hotkeyLabels.pauseDashcam} to resume rolling screen & audio memory`
             : pinnedSessionActive
               ? `Pinned session recording (${sessionElapsed}) — click or press ${hotkeyLabels.pauseDashcam} to pause Dashcam`
-              : `Pause Dashcam rolling screen & audio memory (${dashcamStatus?.retentionHours ?? 4}h ring · ${hotkeyLabels.pauseDashcam})`
+              : `Pause Dashcam rolling screen & audio memory (${dashcamStatus?.retentionHours ?? 4}h history · ${hotkeyLabels.pauseDashcam})`
         }
         className={`relative inline-flex shrink-0 items-center justify-center gap-1 border transition disabled:opacity-60 ${
           dashcamPaused || !dashcamEnabled

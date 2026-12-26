@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use dictation_core::diarization::{
+use dictation_core::voiceprint::{
     cosine_similarity, merge_voiceprint_centroid, AcousticVoiceprintEmbedder, SavedVoiceprint,
     SpeakerEmbedder, ACOUSTIC_EMBEDDING_DIM, OWNER_VOICEPRINT_ID, OWNER_VOICEPRINT_NAME,
 };
 #[cfg(target_os = "macos")]
-use dictation_core::diarization::{l2_normalize, KALDI_FBANK_BINS};
+use dictation_core::voiceprint::{l2_normalize, KALDI_FBANK_BINS};
 #[cfg(target_os = "macos")]
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -1106,7 +1106,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "downloads 14 MB CamPlusPlus CoreML model and invokes macOS say + Apple Neural Engine"]
     async fn coreml_campplus_ane_separates_real_voices() {
-        use dictation_core::diarization::{cosine_similarity, SpeakerClusterer};
+        use call_core::{cosine_similarity, SpeakerClusterer};
         use std::process::Command;
         use std::time::Instant;
 

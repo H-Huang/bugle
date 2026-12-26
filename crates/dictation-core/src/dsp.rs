@@ -1,3 +1,20 @@
+/// Replaces `NaN`/`±Inf` with `0.0` and clamps finite PCM samples to `[-1.0, 1.0]`.
+#[inline]
+pub fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Sanitizes an entire PCM slice in place (no NaNs/Infs, clamped to `[-1.0, 1.0]`).
+pub fn sanitize_pcm_in_place(pcm: &mut [f32]) {
+    for s in pcm.iter_mut() {
+        *s = sanitize_sample(*s);
+    }
+}
+
 /// Stateful 1st-order high-pass filter (~100 Hz cutoff at 16 kHz) that removes DC offset,
 /// laptop fan hum, AC rumble, and desk thumps while leaving human speech (300–4000 Hz) intact.
 #[derive(Debug, Default, Clone, Copy)]
@@ -79,6 +96,8 @@ pub fn compute_rms(samples: &[f32]) -> f32 {
 pub struct MicLevelTracker {
     noise_floor_rms: Option<f32>,
     speech_rms: Option<f32>,
+    standby_high_streak: u8,
+    floor_high_streak: u8,
 }
 
 impl MicLevelTracker {
@@ -89,6 +108,8 @@ impl MicLevelTracker {
     pub fn reset(&mut self) {
         self.noise_floor_rms = None;
         self.speech_rms = None;
+        self.standby_high_streak = 0;
+        self.floor_high_streak = 0;
     }
 
     pub fn noise_floor_rms(&self) -> Option<f32> {
@@ -110,17 +131,28 @@ impl MicLevelTracker {
         match self.noise_floor_rms {
             None => {
                 self.noise_floor_rms = Some(clamped);
+                self.standby_high_streak = 0;
                 clamped
             }
             Some(prev) => {
                 // Fast downward adaptation when the room gets quieter; very slow upward drift
-                // for mild ambient hum changes, completely ignoring >2.2x speech spikes.
+                // for mild ambient hum changes. Ignore transient >2.2x speech spikes, but if the
+                // elevated floor persists for >=25 consecutive idle frames (~1.0s, e.g. AC/fan
+                // turns on or mic unmutes from digital silence), recover upward smoothly instead
+                // of ratcheting permanently at the old floor.
                 let next = if clamped < prev {
+                    self.standby_high_streak = 0;
                     prev + 0.30 * (clamped - prev)
                 } else if clamped <= prev * 2.2 {
+                    self.standby_high_streak = 0;
                     prev + 0.02 * (clamped - prev)
                 } else {
-                    prev
+                    self.standby_high_streak = self.standby_high_streak.saturating_add(1);
+                    if self.standby_high_streak >= 25 {
+                        prev + 0.05 * (clamped - prev)
+                    } else {
+                        prev
+                    }
                 };
                 self.noise_floor_rms = Some(next);
                 next
@@ -136,7 +168,12 @@ impl MicLevelTracker {
     /// hands-free Always-On dictation on the first syllable while keeping room noise below the
     /// gate and respecting strict (`> 0.035`) noisy-room slider settings.
     pub fn adaptive_vad_threshold(&self, base_threshold: f32) -> f32 {
-        let base = base_threshold.clamp(0.002, 0.25);
+        let base_in = if base_threshold.is_finite() {
+            base_threshold
+        } else {
+            0.025
+        };
+        let base = base_in.clamp(0.002, 0.25);
         if base > 0.035 {
             return base;
         }
@@ -156,20 +193,31 @@ impl MicLevelTracker {
         match self.noise_floor_rms {
             None => {
                 self.noise_floor_rms = Some(clamped);
+                self.floor_high_streak = 0;
                 clamped
             }
             Some(prev) => {
                 // Fast downward adaptation when the room gets quieter; very slow upward drift
                 // so speech-heavy windows never pull the noise floor estimate up into speech.
+                // Because `observe_floor` only receives closed (non-speech) frame medians,
+                // >=2 consecutive observations above 2.5x indicate a genuine room-floor shift
+                // (e.g. mic unmuted from digital 0 or fan started) and recover upward gently.
                 let next = if clamped < prev {
+                    self.floor_high_streak = 0;
                     prev + 0.25 * (clamped - prev)
                 } else if clamped <= prev * 2.5 {
+                    self.floor_high_streak = 0;
                     prev + 0.04 * (clamped - prev)
                 } else {
-                    prev
+                    self.floor_high_streak = self.floor_high_streak.saturating_add(1);
+                    if self.floor_high_streak >= 2 {
+                        prev + 0.12 * (clamped - prev)
+                    } else {
+                        prev
+                    }
                 };
                 self.noise_floor_rms = Some(next);
-                clamped.min(next)
+                next
             }
         }
     }
@@ -229,11 +277,14 @@ pub fn process_mic_pcm_with_tracker(
     if pcm.is_empty() {
         return;
     }
+    let vad_threshold = if vad_threshold.is_finite() {
+        vad_threshold
+    } else {
+        0.025
+    };
 
-    // 1. Strip sub-100 Hz rumble and DC offset.
-    let mut hpf = HighPass16k::default();
-    hpf.process_in_place(pcm);
-
+    // 1. Strip sub-100 Hz rumble and DC offset, fused with per-20ms frame RMS computation
+    //    so we only traverse the full audio buffer once instead of twice.
     // 2. Soft 20ms-frame noise gate with 240ms pre-roll & 320ms post-roll hangover.
     //    560ms combined bridge keeps natural inter-word pauses (e.g. 450ms between words)
     //    100% intact so Whisper never hears unnatural digital cuts mid-sentence, while
@@ -248,9 +299,11 @@ pub fn process_mic_pcm_with_tracker(
 
     let base_gate_rms = (vad_threshold.clamp(0.005, 0.4) * 0.42).clamp(0.004, 0.080);
     let num_frames = pcm.len().div_ceil(FRAME_SAMPLES);
-    let mut frame_rms = vec![0.0f32; num_frames];
-    for (idx, chunk) in pcm.chunks(FRAME_SAMPLES).enumerate() {
-        frame_rms[idx] = compute_rms(chunk);
+    let mut frame_rms = Vec::with_capacity(num_frames);
+    let mut hpf = HighPass16k::default();
+    for chunk in pcm.chunks_mut(FRAME_SAMPLES) {
+        hpf.process_in_place(chunk);
+        frame_rms.push(compute_rms(chunk));
     }
 
     // Estimate ambient room floor (20th percentile of clip frames, stabilized by the streaming
@@ -286,7 +339,7 @@ pub fn process_mic_pcm_with_tracker(
     //   louder background chatter stays rejected.
     let gate_rms = if vad_threshold <= 0.035 {
         if let Some(floor) = gate_floor {
-            let snr_mult = (2.8 + ((vad_threshold - 0.015).max(0.0) / 0.020) * 1.4).clamp(2.8, 5.0);
+            let snr_mult = (2.8 + ((vad_threshold - 0.015).max(0.0) / 0.020) * 1.4).clamp(2.8, 4.2);
             let snr_gate = (floor * snr_mult).max(MIN_SNR_GATE_RMS);
             base_gate_rms.min(snr_gate)
         } else {
@@ -298,19 +351,24 @@ pub fn process_mic_pcm_with_tracker(
 
     // Require >= 2 consecutive 20ms frames (40ms) above `gate_rms` (or 1 strong frame >= 2.2x)
     // so isolated 20ms keyboard clicks / mouse clicks don't open the gate.
+    // Track `open_until` watermark so consecutive active frames only write newly opened slots.
     let mut open = vec![false; num_frames];
     let mut any_open = false;
     let mut run = 0usize;
+    let mut open_until = 0usize;
     for (i, &rms) in frame_rms.iter().enumerate() {
         if rms >= gate_rms {
             run += 1;
             if run >= 2 || rms >= gate_rms * 2.2 {
                 any_open = true;
                 let run_start = i.saturating_sub(if run == 2 { 1 } else { 0 });
-                let start = run_start.saturating_sub(PRE_HANGOVER_FRAMES);
+                let start = run_start.saturating_sub(PRE_HANGOVER_FRAMES).max(open_until);
                 let end = (i + POST_HANGOVER_FRAMES + 1).min(num_frames);
-                for flag in &mut open[start..end] {
-                    *flag = true;
+                if start < end {
+                    open[start..end].fill(true);
+                }
+                if end > open_until {
+                    open_until = end;
                 }
             }
         } else {
@@ -331,11 +389,12 @@ pub fn process_mic_pcm_with_tracker(
     };
     let mut open_peak = 0.0f32;
     let mut open_max_rms = 0.0f32;
-    let mut speech_frame_rms_vals: Vec<f32> = Vec::new();
-    let mut closed_frame_rms_vals: Vec<f32> = Vec::new();
+    let mut speech_frame_rms_vals: Vec<f32> = Vec::with_capacity(if any_open { num_frames } else { 0 });
+    let mut closed_frame_rms_vals: Vec<f32> = Vec::with_capacity(num_frames);
     for (idx, chunk) in pcm.chunks_mut(FRAME_SAMPLES).enumerate() {
-        let target = if open[idx] { 1.0 } else { closed_gain };
-        if open[idx] {
+        let is_open = open[idx];
+        let target = if is_open { 1.0 } else { closed_gain };
+        if is_open {
             if frame_rms[idx] > open_max_rms {
                 open_max_rms = frame_rms[idx];
             }
@@ -352,7 +411,7 @@ pub fn process_mic_pcm_with_tracker(
                 gain = (gain - step).max(target);
             }
             *s *= gain;
-            if open[idx] {
+            if is_open {
                 let a = s.abs();
                 if a > open_peak {
                     open_peak = a;
@@ -368,8 +427,6 @@ pub fn process_mic_pcm_with_tracker(
         let (_, median, _) =
             closed_frame_rms_vals.select_nth_unstable_by(mid_idx, |a, b| a.total_cmp(b));
         Some(*median)
-    } else if !any_open {
-        clip_floor
     } else {
         None
     };
@@ -417,7 +474,7 @@ pub fn process_mic_pcm_with_tracker(
             .min(peak_cap)
             .min(noise_cap)
             .clamp(1.0, MAX_AGC_GAIN);
-        if boost > 1.001 {
+        if boost > 1.001 || open_peak > 0.85 {
             for s in pcm.iter_mut() {
                 *s = soft_limit_sample(*s * boost);
             }
@@ -428,6 +485,7 @@ pub fn process_mic_pcm_with_tracker(
 /// Removes overlapping leading words in `next` that already appeared at the tail of `prev`
 /// due to rolling audio-chunk overlap (case- and punctuation-insensitive).
 pub fn dedup_overlap_prefix(prev: &str, next: &str) -> String {
+    const MAX_OVERLAP_WORDS: usize = 8;
     let normalize_word = |w: &str| -> String {
         w.chars()
             .filter(|c| c.is_alphanumeric())
@@ -435,12 +493,18 @@ pub fn dedup_overlap_prefix(prev: &str, next: &str) -> String {
             .collect()
     };
 
-    let prev_words: Vec<String> = prev
+    // Only the last MAX_OVERLAP_WORDS non-empty words of `prev` can participate in overlap.
+    let mut prev_tail_words: Vec<String> = prev
         .split_whitespace()
+        .rev()
         .map(normalize_word)
         .filter(|w| !w.is_empty())
+        .take(MAX_OVERLAP_WORDS)
         .collect();
+    prev_tail_words.reverse();
+
     let next_raw: Vec<&str> = next.split_whitespace().collect();
+    // Only the first MAX_OVERLAP_WORDS non-empty tokens of `next` can participate in overlap.
     // Skip punctuation-only tokens (e.g. "...", "—", "-") while preserving raw token indices
     // so leading punctuation does not defeat overlap deduplication.
     let next_non_empty: Vec<(usize, String)> = next_raw
@@ -454,16 +518,17 @@ pub fn dedup_overlap_prefix(prev: &str, next: &str) -> String {
                 Some((idx, norm))
             }
         })
+        .take(MAX_OVERLAP_WORDS)
         .collect();
 
-    if prev_words.is_empty() || next_non_empty.is_empty() {
+    if prev_tail_words.is_empty() || next_non_empty.is_empty() {
         return next.trim().to_string();
     }
 
-    let max_k = prev_words.len().min(next_non_empty.len()).min(8);
+    let max_k = prev_tail_words.len().min(next_non_empty.len());
     let mut best_k = 0usize;
     for k in (1..=max_k).rev() {
-        let prev_tail = &prev_words[prev_words.len() - k..];
+        let prev_tail = &prev_tail_words[prev_tail_words.len() - k..];
         if prev_tail
             .iter()
             .zip(next_non_empty[..k].iter())
@@ -771,5 +836,54 @@ mod tests {
 
         // Strict noisy-room slider (> 0.035) enforces full configured threshold.
         assert!((tracker.adaptive_vad_threshold(0.05) - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mic_level_tracker_recovers_upward_after_mute_or_fan_startup() {
+        let mut tracker = MicLevelTracker::new();
+        // Hardware mute drives floor down to minimum clamp (~0.00005).
+        for _ in 0..20 {
+            tracker.observe_standby_frame(0.0);
+        }
+        assert!(tracker.noise_floor_rms().unwrap() <= 0.00006);
+
+        // Sustained ambient room noise (0.0012, >20x higher) after unmuting or fan startup
+        // must recover upward instead of permanently freezing near zero.
+        for _ in 0..60 {
+            tracker.observe_standby_frame(0.0012);
+        }
+        let recovered = tracker.noise_floor_rms().unwrap();
+        assert!(
+            recovered > 0.0008,
+            "standby noise floor should recover upward after sustained ambient shift, got {recovered:.6}"
+        );
+
+        // Closed-frame floor observations also recover upward after >=2 consecutive higher readings.
+        let mut tracker2 = MicLevelTracker::new();
+        tracker2.observe_floor(0.00003);
+        for _ in 0..20 {
+            tracker2.observe_floor(0.0012);
+        }
+        assert!(
+            tracker2.noise_floor_rms().unwrap() > 0.0008,
+            "observe_floor should recover upward after sustained shift, got {:?}",
+            tracker2.noise_floor_rms()
+        );
+    }
+
+    #[test]
+    fn process_mic_pcm_handles_nan_vad_threshold_gracefully() {
+        let mut tracker = MicLevelTracker::new();
+        assert!((tracker.adaptive_vad_threshold(f32::NAN) - 0.025).abs() < 1e-6);
+
+        let mut speech: Vec<f32> = (0..16_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin() * 0.04)
+            .collect();
+        process_mic_pcm_with_tracker(&mut speech, f32::NAN, Some(&mut tracker));
+        let rms = compute_rms(&speech);
+        assert!(
+            rms.is_finite() && rms > 0.02,
+            "NaN vad_threshold must fall back to default 0.025 instead of gating speech out: rms={rms}"
+        );
     }
 }

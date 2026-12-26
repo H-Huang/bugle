@@ -26,6 +26,11 @@ import {
   resolveDistinctSubContext,
 } from "../lib/hudSurface";
 import { detectIsMac, pasteShortcutLabel } from "../lib/platform";
+import {
+  DEFAULT_ASK_SEND_KEYWORD,
+  formatSaySendKeywords,
+  parseSendKeywordOptions,
+} from "../lib/sendKeywords";
 import { api } from "../lib/ipc";
 import type { AgentTargetKind, HudCard, HudCardAction } from "../types";
 
@@ -46,6 +51,7 @@ interface Props {
   onOpenReprosFolder?: () => void;
   sendAskHotkeyLabel?: string;
   cancelAutoSendHotkeyLabel?: string;
+  sendKeywords?: string[];
   onSendAskVoice?: () => void;
   onCancelAutoSend?: () => void;
   onAskDraft?: (prompt: string) => void;
@@ -142,6 +148,7 @@ export const HudCardItem = memo(function HudCardItem({
   onOpenReprosFolder,
   sendAskHotkeyLabel,
   cancelAutoSendHotkeyLabel,
+  sendKeywords,
   onSendAskVoice,
   onCancelAutoSend,
   onAskDraft,
@@ -291,6 +298,9 @@ export const HudCardItem = memo(function HudCardItem({
       : null;
   const hasTimedAutoSend =
     autoSendTotalMs !== null && autoSendStartedAtMs !== null;
+  const resolvedSendKeywords =
+    sendKeywords ?? parseSendKeywordOptions(DEFAULT_ASK_SEND_KEYWORD, 2);
+  const saySendKeywordHint = formatSaySendKeywords(resolvedSendKeywords);
   const dictationAlert =
     kind === "dictation"
       ? summarizeDictationAlert(
@@ -449,6 +459,23 @@ export const HudCardItem = memo(function HudCardItem({
 
   const showContextPill =
     !isRecordCard && !hideContextBadge && Boolean(appBadge || contextLabel);
+  const contextPillText = contextLabel
+    ? appBadge
+      ? `${appBadge} · ${contextLabel}`
+      : contextLabel
+    : appBadge || "";
+  const showAutoSendStatusPill =
+    !hasTimedAutoSend &&
+    !autoSendArmedOnly &&
+    (ctxMeta?.autoSendStatus === "sent" ||
+      ctxMeta?.autoSendStatus === "accelerated");
+  const autoSendTargetRepeatsContext = Boolean(
+    showContextPill &&
+      ctxMeta?.autoSendTarget &&
+      contextPillText &&
+      ctxMeta.autoSendTarget.trim().toLowerCase() ===
+        contextPillText.trim().toLowerCase()
+  );
   const showMetaChipRow = Boolean(
     showContextPill || ctxMeta?.corrected || flaggedReproPath
   );
@@ -459,13 +486,31 @@ export const HudCardItem = memo(function HudCardItem({
         card.status !== "streaming" ? "hud-card-idle" : ""
       }`}
     >
-      {/* Row 1: Single-line Header — Icon + Label + Speed on left, Timestamp + Compact Actions on right */}
+      {/* Row 1: Single-line Header — Icon + Label + Status/Speed on left, Timestamp + Compact Actions on right */}
       <div className="flex min-w-0 items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           {kindIcon}
           <span className="min-w-0 truncate text-[11.5px] font-semibold tracking-tight text-slate-200">
             {labelText}
           </span>
+          {showAutoSendStatusPill && (
+            <span
+              data-testid="auto-send-status-pill"
+              title={
+                ctxMeta?.autoSendStatus === "accelerated"
+                  ? `Sent to ${ctxMeta.autoSendTarget || contextPillText || "previous context"} on switch`
+                  : `Submitted to ${ctxMeta?.autoSendTarget || contextPillText || "app"}`
+              }
+              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-[1px] text-[9.5px] font-medium text-emerald-200"
+            >
+              <Check className="h-2.5 w-2.5 shrink-0" />
+              <span>
+                {ctxMeta?.autoSendStatus === "accelerated"
+                  ? "Sent on switch"
+                  : "Sent"}
+              </span>
+            </span>
+          )}
           {!isRecordCard && meta.speed && (
             <span className="shrink-0 font-mono text-[10px] text-slate-500">
               {meta.speed}
@@ -638,13 +683,7 @@ export const HudCardItem = memo(function HudCardItem({
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${contextPalette.dot}`}
                 />
               )}
-              <span className="min-w-0 truncate">
-                {contextLabel
-                  ? appBadge
-                    ? `${appBadge} · ${contextLabel}`
-                    : contextLabel
-                  : appBadge}
-              </span>
+              <span className="min-w-0 truncate">{contextPillText}</span>
             </span>
           )}
           {ctxMeta?.corrected && (
@@ -903,10 +942,10 @@ export const HudCardItem = memo(function HudCardItem({
                   }`}
                 >
                   {autoSendArmedOnly
-                    ? ctxMeta?.autoSendTarget
+                    ? ctxMeta?.autoSendTarget && !autoSendTargetRepeatsContext
                       ? `Ready to send to ${ctxMeta.autoSendTarget}`
                       : "Ready to send"
-                    : ctxMeta?.autoSendTarget
+                    : ctxMeta?.autoSendTarget && !autoSendTargetRepeatsContext
                       ? `Auto-sending to ${ctxMeta.autoSendTarget}…`
                       : "Auto-sending…"}
                 </span>
@@ -917,10 +956,16 @@ export const HudCardItem = memo(function HudCardItem({
                 }`}
               >
                 {autoSendArmedOnly
-                  ? 'Switch context, say "submit", or send now'
+                  ? saySendKeywordHint
+                    ? `Switch context · ${saySendKeywordHint} · or send now`
+                    : "Switch context or send now"
                   : ctxMeta?.autoSendCanAccelerate
-                    ? 'Speak to pause · switch context or say "submit"'
-                    : 'Keep speaking to pause · or say "submit"'}
+                    ? saySendKeywordHint
+                      ? `Speak to pause · switch context · ${saySendKeywordHint}`
+                      : "Speak to pause · or switch context"
+                    : saySendKeywordHint
+                      ? `Keep speaking to pause · ${saySendKeywordHint}`
+                      : "Keep speaking to pause"}
               </span>
             </div>
           </div>
@@ -961,29 +1006,6 @@ export const HudCardItem = memo(function HudCardItem({
         </div>
       )}
 
-      {/* Confirmation pill when Smart Turn or context-switch acceleration submitted a prompt */}
-      {!hasTimedAutoSend &&
-        !autoSendArmedOnly &&
-        (ctxMeta?.autoSendStatus === "sent" ||
-          ctxMeta?.autoSendStatus === "accelerated") && (
-          <div
-            data-testid="auto-send-status-pill"
-            title={
-              ctxMeta.autoSendStatus === "accelerated"
-                ? `Sent to ${ctxMeta.autoSendTarget || "previous context"} on switch`
-                : `Submitted to ${ctxMeta.autoSendTarget || "app"}`
-            }
-            className="mt-1.5 inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200"
-          >
-            <Check className="h-2.5 w-2.5 shrink-0" />
-            <span className="min-w-0 truncate">
-              {ctxMeta.autoSendStatus === "accelerated"
-                ? `Sent to ${ctxMeta.autoSendTarget || "previous context"} on switch`
-                : `Submitted to ${ctxMeta.autoSendTarget || "app"}`}
-            </span>
-          </div>
-        )}
-
       {/* Fast Visual Action execution & confirmation bar (AX / Vision OCR / VLM) */}
       {fastAction && (
         <div
@@ -993,10 +1015,10 @@ export const HudCardItem = memo(function HudCardItem({
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[10.5px] text-slate-200">
             <span className="rounded border border-sky-400/35 bg-sky-500/20 px-1.5 py-0.5 font-semibold uppercase tracking-wide text-sky-100">
               {fastAction.tier === "ax"
-                ? "AX Tree"
+                ? "UI Element"
                 : fastAction.tier === "ocr"
-                  ? "Vision OCR"
-                  : "VLM"}
+                  ? "Screen Text"
+                  : "Visual AI"}
             </span>
             <span className="font-mono text-slate-300">
               {Math.round(fastAction.confidence * 100)}%

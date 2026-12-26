@@ -1675,7 +1675,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       setMishearExcerpt(null);
       const secs =
         summary.audioSeconds > 0 ? ` (${summary.audioSeconds.toFixed(1)}s)` : "";
-      setSavedMishearLabel(`Flagged for watcher${secs}`);
+      setSavedMishearLabel(`Issue flagged${secs}`);
       mishearTimerRef.current = window.setTimeout(() => {
         mishearTimerRef.current = null;
         setSavedMishearLabel(null);
@@ -2417,7 +2417,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           {latencyMs !== null && (
             <span
               className="min-w-[38px] shrink-0 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-[1px] text-center text-[9px] font-medium text-emerald-300/90 tabular-nums"
-              title="Local Whisper Metal GPU inference latency per pass"
+              title="Local speech recognition latency per pass"
             >
               {latencyMs}ms
             </span>
@@ -2522,7 +2522,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 ? "border-amber-400/50 bg-amber-500/20 text-amber-100"
                 : "border-white/10 bg-white/[0.04] text-slate-400 hover:border-amber-400/35 hover:text-amber-200"
             }`}
-            title="Report misheard audio to watcher (saves last 60s system+mic WAV & transcript · or press ⌘⌥⇧F)"
+            title="Flag misheard audio (saves last 60s of audio & transcript · or press ⌘⌥⇧F)"
           >
             <Bug className="h-2.5 w-2.5" />
           </button>

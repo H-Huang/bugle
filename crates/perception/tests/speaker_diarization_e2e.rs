@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
-use dictation_core::diarization::{
+use call_core::{
     cosine_similarity, diarize_timed_turns, DiarizedTurn, SpeakerClusterer, SpeakerEmbedder,
 };
 #[cfg(target_os = "macos")]

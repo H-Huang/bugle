@@ -555,7 +555,7 @@ pub(crate) fn spawn_upsert_voiceprint(
     call_diarizer: Arc<Mutex<SpeakerClusterer>>,
     voiceprints: Arc<VoiceprintStore>,
     profile_id: String,
-    fallback_vp: dictation_core::diarization::SavedVoiceprint,
+    fallback_vp: dictation_core::SavedVoiceprint,
 ) {
     tauri::async_runtime::spawn_blocking(move || {
         let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1060,12 +1060,12 @@ pub(crate) fn spawn_call_live_interim_worker(state: AppState) {
         let mut last_sys_epoch: u64 = 0;
         let mut last_sys_samples: usize = 0;
         let mut sys_has_interim = false;
-        let mut sys_stabilizer = dictation_core::CallInterimStabilizer::new();
+        let mut sys_stabilizer = call_core::CallInterimStabilizer::new();
 
         let mut last_mic_epoch: u64 = 0;
         let mut last_mic_samples: usize = 0;
         let mut mic_has_interim = false;
-        let mut mic_stabilizer = dictation_core::CallInterimStabilizer::new();
+        let mut mic_stabilizer = call_core::CallInterimStabilizer::new();
 
         let mut last_chosen_speaker: Option<TranscriptSpeaker> = None;
 

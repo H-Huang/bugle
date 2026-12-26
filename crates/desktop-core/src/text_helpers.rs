@@ -414,15 +414,15 @@ pub fn format_ask_card_hint(
 ) -> String {
     let send_key = format_hotkey_label_for_platform(&hotkeys.send_ask);
     let ptt_key = format_hotkey_label_for_platform(&hotkeys.push_to_talk);
-    let primary_kw = active_ask_send_keyword(stt)
-        .and_then(|spec| dictation_core::primary_send_keyword(&spec));
+    let kw_options = active_ask_send_keyword(stt)
+        .and_then(|spec| dictation_core::format_send_keyword_options(&spec, 2));
     if stt.ask_auto_send_enabled && stt.provider == SttProviderKind::LocalWhisper {
-        return match (primary_kw, !send_key.is_empty()) {
+        return match (kw_options, !send_key.is_empty()) {
             (Some(kw), true) => format!(
-                "Listening about {ask_display} · auto-sends on pause, {send_key}, or say \"{kw}\""
+                "Listening about {ask_display} · auto-sends on pause, {send_key}, or say {kw}"
             ),
             (Some(kw), false) => format!(
-                "Listening about {ask_display} · auto-sends on pause or say \"{kw}\""
+                "Listening about {ask_display} · auto-sends on pause or say {kw}"
             ),
             (None, true) => format!(
                 "Listening about {ask_display} · auto-sends on pause (or {send_key})"
@@ -430,12 +430,12 @@ pub fn format_ask_card_hint(
             (None, false) => format!("Listening about {ask_display} · auto-sends on pause"),
         };
     }
-    match (primary_kw, !send_key.is_empty()) {
+    match (kw_options, !send_key.is_empty()) {
         (Some(kw), true) => {
-            format!("Listening about {ask_display} · press {send_key} or say \"{kw}\" to send")
+            format!("Listening about {ask_display} · press {send_key} or say {kw} to send")
         }
         (Some(kw), false) => {
-            format!("Listening about {ask_display} · say \"{kw}\" or tap {ptt_key} to send")
+            format!("Listening about {ask_display} · say {kw} or tap {ptt_key} to send")
         }
         (None, true) => {
             format!("Listening about {ask_display} · press {send_key} or tap {ptt_key} to send")
@@ -458,12 +458,12 @@ pub fn format_ask_listening_message(
     } else {
         format!("tap {ptt_key}")
     };
-    let primary_kw = active_ask_send_keyword(stt)
-        .and_then(|spec| dictation_core::primary_send_keyword(&spec));
+    let kw_options = active_ask_send_keyword(stt)
+        .and_then(|spec| dictation_core::format_send_keyword_options(&spec, 2));
     let can_auto_stop = stt.provider == SttProviderKind::LocalWhisper;
     if stt.ask_auto_send_enabled && can_auto_stop {
-        let suffix = match primary_kw {
-            Some(kw) => format!("auto-sends on pause, {send_hint}, or say \"{kw}\""),
+        let suffix = match kw_options {
+            Some(kw) => format!("auto-sends on pause, {send_hint}, or say {kw}"),
             None => format!("auto-sends on pause ({send_hint} to send now)"),
         };
         if !ask_app_label.is_empty() {
@@ -471,13 +471,13 @@ pub fn format_ask_listening_message(
         }
         return format!("Ask HUD — {suffix}");
     }
-    if let Some(kw) = primary_kw.filter(|_| can_auto_stop) {
+    if let Some(kw) = kw_options.filter(|_| can_auto_stop) {
         if !ask_app_label.is_empty() {
             return format!(
-                "Ask HUD ({ask_app_label}) — {send_hint} or say \"{kw}\" to send"
+                "Ask HUD ({ask_app_label}) — {send_hint} or say {kw} to send"
             );
         }
-        return format!("Ask HUD — {send_hint} or say \"{kw}\" to send");
+        return format!("Ask HUD — {send_hint} or say {kw} to send");
     }
     if clicked_mic {
         if !ask_app_label.is_empty() {
@@ -499,24 +499,7 @@ pub fn format_ask_listening_message(
 }
 
 pub fn is_stt_noise(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.len() < 3 || !trimmed.chars().any(|c| c.is_alphanumeric()) {
-        return true;
-    }
-    let lower = trimmed.to_lowercase();
-    matches!(
-        lower.as_str(),
-        "[blank_audio]"
-            | "(blank audio)"
-            | "[silence]"
-            | "(silence)"
-            | "[music]"
-            | "(music)"
-            | "[applause]"
-            | "thank you."
-            | "thanks for watching."
-            | "you"
-    ) || (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() < 28)
+    dictation_core::is_stt_noise_with_profile(text, dictation_core::SttNoiseProfile::DesktopGeneral)
 }
 
 pub fn looks_like_call_question(text: &str) -> bool {
@@ -1383,16 +1366,20 @@ mod tests {
         stt.ask_send_keyword = "over, submit".to_string();
         let enabled_msg =
             format_ask_listening_message(&stt, &hotkeys, "Google Chrome", true, false);
-        assert!(enabled_msg.contains("say \"over\""));
+        assert!(enabled_msg.contains("say \"over\" or \"submit\""));
         assert!(enabled_msg.contains(&send_label));
         let card_hint = format_ask_card_hint(&stt, &hotkeys, "Google Chrome");
-        assert!(card_hint.contains("say \"over\""));
+        assert!(card_hint.contains("say \"over\" or \"submit\""));
         assert!(card_hint.contains("auto-sends on pause"));
 
         stt.ask_auto_send_enabled = false;
         let manual_hint = format_ask_card_hint(&stt, &hotkeys, "Google Chrome");
         assert!(!manual_hint.contains("auto-sends"));
-        assert!(manual_hint.contains("say \"over\""));
+        assert!(manual_hint.contains("say \"over\" or \"submit\""));
+
+        stt.ask_send_keyword = "submit, send, send it".to_string();
+        let default_hint = format_ask_card_hint(&stt, &hotkeys, "Google Chrome");
+        assert!(default_hint.contains("say \"submit\" or \"send\""));
 
         assert_eq!(
             combine_ask_amend_prompt(Some("What am I looking at?"), "Specifically the top chart."),

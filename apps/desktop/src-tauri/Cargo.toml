@@ -30,6 +30,7 @@ tauri-build = { version = "2", features = [] }
 adapters = { path = "../../../crates/adapters" }
 agent-bus = { path = "../../../crates/agent-bus" }
 anyhow = { workspace = true }
+call-core = { path = "../../../crates/call-core" }
 chrono = { workspace = true }
 context-engine = { path = "../../../crates/context-engine" }
 desktop-core = { path = "../../../crates/desktop-core" }

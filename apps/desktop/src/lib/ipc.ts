@@ -869,8 +869,6 @@ export const api = {
   anchorPillDismiss: () => invoke<void>("anchor_pill_dismiss"),
   anchorPillSendToHud: (question: string) =>
     invoke<void>("anchor_pill_send_to_hud", { question }),
-  runFastAction: (input: string, dryRun = false) =>
-    invoke<void>("run_fast_action", { input, dryRun }),
   executeFastActionClick: (args: {
     cardId: string;
     targetPid?: number | null;

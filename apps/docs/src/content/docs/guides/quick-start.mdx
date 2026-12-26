@@ -1,0 +1,30 @@
+---
+title: Quick Start
+description: Get local-first hands-free voice typing running in under two minutes.
+---
+
+import { Aside, Steps } from "@astrojs/starlight/components";
+
+Computer HUD runs **100% locally** by default — no API key is required for voice typing, Silero speech detection, or Smart Auto-Submit.
+
+<Steps>
+
+1. **Install & launch Computer HUD**
+   Download the latest release from the [Computer HUD landing page](/computer-hud/) or GitHub Releases and launch the app.
+
+2. **Grant Microphone & Accessibility permissions**
+   - **Microphone** lets local Whisper transcribe your speech on-device.
+   - **Accessibility** lets Focus-Armed Always-On verify that your cursor is inside a real, non-password text field before waking.
+
+3. **Click any text input and start speaking**
+   Focus Orca, Claude, Cursor, Slack, or the HUD's own chat bar and speak naturally. Live partials appear immediately and self-correct smoothly when you pause.
+
+4. **Mute or toggle anytime with `⌥Space`**
+   - When **Always-On Voice Type** is enabled, tapping `⌥Space` mutes/unmutes standby listening (and releases your microphone completely when muted).
+   - When Always-On is turned off, `⌥Space` acts as classic Push-to-Talk.
+
+</Steps>
+
+<Aside type="tip">
+  Using Bluetooth headphones like AirPods? See [Environments & Mic Recipes](/computer-hud/guide/guides/environments-and-mics/) to keep stereo music quality crisp while keeping Always-On instant.
+</Aside>

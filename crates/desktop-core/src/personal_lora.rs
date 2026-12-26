@@ -265,7 +265,7 @@ impl PersonalLoraManager {
             } else {
                 (
                     Some("trained_not_promoted".to_string()),
-                    Some("Last run did not beat base model WER gate; kept previous model.".to_string()),
+                    Some("Last run did not improve accuracy over the default model; kept previous model.".to_string()),
                 )
             }
         } else {
@@ -339,21 +339,21 @@ pub fn compute_tier(stats: &VoiceDatasetStats) -> (String, bool, String) {
         return (
             "full_personal".to_string(),
             true,
-            format!("Tier 3 ready ({total} clips, {mins:.1} min, {gold} fixes)."),
+            format!("Full personal model ready ({total} clips, {mins:.1} min, {gold} fixes)."),
         );
     }
     if (total >= 150 && mins >= 15.0) || (gold >= 25 && total >= 100) {
         return (
             "small_standard".to_string(),
             true,
-            format!("Tier 2 ready ({total} clips, {mins:.1} min, {gold} fixes)."),
+            format!("Standard personal model ready ({total} clips, {mins:.1} min, {gold} fixes)."),
         );
     }
     if total >= 50 || (gold >= 15 && total >= 30) {
         return (
             "small_conservative".to_string(),
             true,
-            format!("Tier 1 ready ({total} clips, {gold} fixes) — conservative small.en LoRA."),
+            format!("Starter personal model ready ({total} clips, {gold} fixes)."),
         );
     }
     let need_clips = 50usize.saturating_sub(total);
@@ -362,7 +362,7 @@ pub fn compute_tier(stats: &VoiceDatasetStats) -> (String, bool, String) {
         "vocab_only".to_string(),
         false,
         format!(
-            "Collect {need_clips} more clips (or {need_gold} more fixes with >=30 clips) to unlock Tier 1."
+            "Collect {need_clips} more clips (or {need_gold} more fixes with >=30 clips) to unlock personal model training."
         ),
     )
 }
@@ -514,7 +514,7 @@ pub fn parse_background_run_output(stdout: &str, stderr: &str, success: bool) ->
     if success {
         (
             "completed".to_string(),
-            "Personal LoRA run finished.".to_string(),
+            "Personal voice model training finished.".to_string(),
         )
     } else {
         let err_tail = stderr

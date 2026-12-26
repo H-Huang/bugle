@@ -1,0 +1,44 @@
+---
+title: Voice Typing & Always-On
+description: How Focus-Armed Always-On Voice Type, HUD PromptBar dictation, and safety guards work.
+---
+
+import { Aside, Card, CardGrid } from "@astrojs/starlight/components";
+
+## Focus-Armed Always-On Voice Type
+
+Instead of leaving transcription running blindly, Computer HUD stays in a lightweight **Silero VAD standby** (~1% CPU, 0% GPU) and only promotes to live Whisper dictation when **every safety guard passes**:
+
+- **Real text field check:** A fresh `<2 ms` Accessibility check at speech onset confirms your cursor is inside an editable input. Reading a webpage or scrolling never wakes dictation.
+- **Password & privacy protection:** Password fields (`AXSecureTextField`) and Privacy-Guarded windows (e.g. 1Password) are never armed.
+- **Away-from-keyboard (AFK) disarm:** After **90 seconds** of zero keyboard, mouse, or scroll activity, Always-On automatically disarms until you return.
+- **Active call & TTS guards:** Pauses automatically during active meetings and for 500 ms after spoken HUD replies so speakers never trigger feedback loops.
+
+## Where Your Voice Can Go
+
+<CardGrid>
+  <Card title="Any External App" icon="laptop">
+    Click into Orca, Claude, Cursor, Slack, terminals, or browser inputs and speak. Text streams in live and polishes on pauses.
+  </Card>
+  <Card title="HUD Chat Bar (PromptBar)" icon="comment">
+    Click the bottom Ask HUD chat box and speak — partials stream directly into the box over local IPC without stealing window focus.
+  </Card>
+  <Card title="Anchor Pill Follow-Ups" icon="sparkle">
+    When explaining highlighted text in the floating Anchor Pill, click the inline mic or press `⌥Space` to dictate follow-up questions.
+  </Card>
+  <Card title="Ask HUD Voice" icon="magnifier">
+    Trigger `⌥Space` while reading a non-editable page or document to ask questions about what's on your screen.
+  </Card>
+</CardGrid>
+
+## Controlling Scope & Standby
+
+In **Settings → Voice**, you can tailor how aggressively Always-On arms:
+
+- **Scope (`allEditableInputs` vs `aiAndCodingAppsOnly`):** Narrow Always-On to AI/agent and coding apps if you prefer manual `⌥Space` inside emails or documents.
+- **Idle Return (`alwaysOnIdleStandbySecs`, default `5 s`):** After you stop speaking, live dictation automatically releases the GPU and drops back to silent standby.
+- **Instant Mute (`⌥Space`):** Closes the OS microphone stream completely — the macOS orange mic indicator turns off and Bluetooth headphones switch back to full-quality stereo A2DP.
+
+<Aside type="note">
+  Want to understand the acoustic layers behind Always-On? Explore the [Interactive 3D Voice Pipeline](/computer-hud/guide/architecture/voice-pipeline/).
+</Aside>

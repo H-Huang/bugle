@@ -4,6 +4,7 @@ members = [
     "crates/shared-types",
     "crates/hud-sdk",
     "crates/dictation-core",
+    "crates/call-core",
     "crates/desktop-core",
     "crates/embedded-llm",
     "crates/perception",
@@ -73,6 +74,9 @@ opt-level = 2
 # Optimize pure-Rust audio DSP / FFT / Kaldi 80-Mel filterbank loops in dev/test builds
 # without touching third-party dep caches (~10x faster fbank & diarization in `tauri dev` + tests).
 [profile.dev.package.dictation-core]
+opt-level = 2
+
+[profile.dev.package.call-core]
 opt-level = 2
 
 # Compile whisper.cpp (whisper-rs-sys) in true Release mode (-O3, no -DWHISPER_DEBUG) even during

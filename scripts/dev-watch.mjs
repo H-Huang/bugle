@@ -743,7 +743,6 @@ function startRustMtimeFallbackPoller() {
       scheduleDebouncedBuild("mtime poll fallback", 400);
     }
   }, pollMs);
-  rustPollTimer.unref?.();
 }
 
 function startRustWatchers() {
@@ -810,10 +809,9 @@ function scheduleDebouncedBuild(reason, customDelayMs = REBUILD_DEBOUNCE_MS) {
     return;
   }
   if (debounceTimer) clearTimeout(debounceTimer);
-  if (rustPollTimer) {
-    clearInterval(rustPollTimer);
-    rustPollTimer = null;
-  }
+  // Keep `rustPollTimer` alive across builds (its tick already no-ops while
+  // `buildChild || debounceTimer || fixerRunning`) so missed macOS `fs.watch`
+  // events are always caught after the first rebuild too.
   debounceTimer = setTimeout(() => {
     debounceTimer = null;
     runDebouncedBuild(reason);

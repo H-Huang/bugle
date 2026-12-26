@@ -172,4 +172,44 @@ describe("PromptBar focus-aware voice dictation", () => {
     });
     expect(input.value).toBe("Next question");
   });
+
+  it("re-syncs backend prompt focus on window focus and mousedown when input stays activeElement", () => {
+    render(
+      <PromptBar
+        voiceState="idle"
+        callActive={false}
+        isStreaming={false}
+        pttHotkeyLabel="⌥Space"
+        captureAskHotkeyLabel="⌘⇧A"
+        codePresets={[]}
+        onToggleVoice={vi.fn()}
+        onSubmitPrompt={vi.fn().mockResolvedValue(undefined)}
+        onCancelStream={vi.fn()}
+        onSelectPreset={vi.fn()}
+      />
+    );
+
+    const input = screen.getByLabelText("Prompt input") as HTMLInputElement;
+    input.focus();
+    setPromptBarFocusedMock.mockClear();
+
+    // Simulate returning to the HUD window in WKWebView where `input` remained `activeElement`
+    // (so `<input onFocus>` does NOT re-fire, only `window` focus / mousedown fires).
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(setPromptBarFocusedMock).toHaveBeenCalledWith(true);
+
+    setPromptBarFocusedMock.mockClear();
+    fireEvent.mouseDown(input);
+    expect(setPromptBarFocusedMock).toHaveBeenCalledWith(true);
+
+    // When input is NOT activeElement, window focus reports false.
+    input.blur();
+    setPromptBarFocusedMock.mockClear();
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(setPromptBarFocusedMock).toHaveBeenCalledWith(false);
+  });
 });

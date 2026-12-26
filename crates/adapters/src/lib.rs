@@ -114,6 +114,13 @@ pub async fn dispatch_submit_via_adapter(
         if let Some((wt_id, pane_key)) = cached_orca_pane {
             return Some(send_enter_to_orca_pane(wt_id, pane_key).await);
         }
+        if let Some((wt_id, pane_key)) = win
+            .context_key
+            .as_deref()
+            .and_then(orca::parse_orca_pane_from_context_key)
+        {
+            return Some(send_enter_to_orca_pane(&wt_id, pane_key.as_deref()).await);
+        }
         return Some(false);
     }
 

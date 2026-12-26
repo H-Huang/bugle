@@ -1,0 +1,35 @@
+---
+title: Wake Gates & Owner Voice Lock
+description: Stage 03 — Context eligibility checks, pre-AGC near-field SNR gating, Silero VAD continuity, and Apple Neural Engine speaker verification.
+---
+
+## Context Eligibility (Before Any Audio Wakes Whisper)
+
+**Source:** `apps/desktop/src-tauri/src/always_on_voice.rs`
+
+Focus-Armed Always-On stays in silent standby unless **every** guard passes:
+
+- Always-On is enabled, unmuted, and using Local Whisper.
+- Not already dictating, Transcript "Your Mic" is inactive, and no active meeting/call context is detected.
+- Focused window is not Privacy-Guarded / redacted (e.g. password managers) and outside the `500 ms` TTS echo cooldown.
+- User is not AFK (`<= 90 s` since last OS keyboard, mouse, or scroll event).
+- A fresh `<2 ms` Accessibility probe at speech onset confirms the cursor is in a non-password editable input (`AXSecureTextField` always returns `false`), or inside HUD `PromptBar`.
+- Focused app satisfies `stt.alwaysOnVoiceScope` (`allEditableInputs` vs `aiAndCodingAppsOnly`).
+
+## Four-Layer Acoustic Wake Gate
+
+**Sources:** `crates/perception/src/audio.rs`, `apps/desktop/src-tauri/src/owner_voice.rs`
+
+1. **Adaptive Standby VAD (`MicLevelTracker::adaptive_vad_threshold`):**
+   - Computes an onset threshold relative to the active mic's room floor (`floor * 2.4..3.8`, clamped `0.0020..base`), dynamically ducked when system speakers are active.
+   - Buffers at least **`300 ms`** (`4,800` samples) while preserving pre-roll so leading syllables are never clipped.
+2. **Pre-AGC Near-Field SNR & Distance Gate (`check_always_on_raw_near_field`):**
+   - Measures raw 32 ms peak RMS **before** AGC normalizes loudness (and probes using a cloned `MicLevelTracker` so rejected sounds never drag down the mic's learned close-mic speech RMS).
+   - **Normal:** Requires `raw_peak >= max(floor * 2.4, 0.0012)` and, once close-mic speech is learned on hot mics (`>= 0.015`), rejects far-field voices `< 0.16×` learned close speech (`-16 dB`).
+   - **System audio playing (without Voice Lock):** Tightens to `>= max(floor * 3.5, 0.0025)` and `>= 0.28×` learned close speech to reject laptop speaker bleed.
+3. **Post-AGC Continuity + Silero VAD (`passes_always_on_wake_gate`):**
+   - Requires sustained energy across `>= 4` 32 ms frames (blocking clicks, desk bumps, and coughs) plus **4 consecutive Silero VAD frames @ `0.45`** (`6` frames @ `0.55` during speaker playback).
+4. **Optional Owner Voice Lock (`stt.ownerVoiceLockEnabled`):**
+   - Runs **`CamPlusPlus` 192-D CoreML** on the **Apple Neural Engine** (~1.7 ms, 0% Metal GPU contention).
+   - Compares incoming speech against your cached owner voiceprint (`>= 0.38` cosine similarity) and active rival YouTube/call speaker centroids to reject speaker bleed decisively.
+   - By default (`ownerVoiceLockStrictManual: false`), manual `⌥Space` remains an instant escape hatch if your voice is hoarse or you switch microphones.

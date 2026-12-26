@@ -1,0 +1,17 @@
+---
+title: Environments & Mic Recipes
+description: Interactive configuration recipes for quiet desks, open offices, AirPods, low-gain USB mics, and slower speaking cadences.
+---
+
+import PresetConfigurator from "../../../components/PresetConfigurator";
+
+Pick the setup that best matches your desk, microphone, and speaking style to see the recommended settings and why each knob helps.
+
+<PresetConfigurator client:load />
+
+## Quick Troubleshooting Rules of Thumb
+
+- **Quiet USB / XLR mic (e.g. Fifine, Shure SM7B, audio interface):** Keep `vadThreshold` at **`0.025`** (or `<= 0.035`). Adaptive floor tracking + `+20 dB` continuous AGC automatically lift low-gain mics without choking soft word endings.
+- **Plugging in a new USB mic or docking at a monitor:** If `inputDevice` is set to **System Default**, Computer HUD detects OS default input changes every 2 seconds while idle and hot-swaps automatically.
+- **Coworkers or loud YouTube speakers waking Always-On:** Enroll **Owner Voice Lock** in Settings → Voice (takes ~10 seconds, runs in ~1.7 ms on Apple Neural Engine with zero GPU impact).
+- **Accidental mid-thought submits:** Switch `dictationAutoSubmitMode` to **`switchOnly`** — you keep instant Switch-to-Submit and spoken `"submit"` / `"send"` with zero countdown timers.

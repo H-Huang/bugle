@@ -973,6 +973,8 @@ fn enrich_window_with_ax_and_url(mut info: ActiveWindowInfo) -> WindowContext {
         }
     }
 
+    enrich_granular_context(&mut info);
+
     WindowContext { info, ax_text }
 }
 

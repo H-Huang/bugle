@@ -187,6 +187,7 @@ const mockApi = vi.hoisted(() => ({
   captureFastPreview: vi.fn(),
   capturePreviewNow: vi.fn(),
   captureAndAsk: vi.fn(),
+  executeFastActionClick: vi.fn(),
   getRecentWindows: vi.fn(),
   copyAgentBrief: vi.fn(),
   pasteContextToApp: vi.fn(),
@@ -256,6 +257,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
 
     mockApi.listInstalledTools.mockResolvedValue([]);
     mockApi.invokeCustomToolAction.mockResolvedValue(undefined);
+    mockApi.executeFastActionClick.mockResolvedValue(undefined);
     mockApi.getAnchorPillState.mockResolvedValue(null);
     mockApi.anchorPillSetExpanded.mockResolvedValue(null);
     mockApi.anchorPillAsk.mockResolvedValue(null);
@@ -853,7 +855,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
         excerpt: null,
       });
     });
-    await screen.findByText(/Flagged for watcher \(18.4s\)/i);
+    await screen.findByText(/Issue flagged \(18.4s\)/i);
 
     // Flag section then click Clear transcript -> clears both transcript and flags
     await user.click(screen.getByRole("button", { name: "Flag section" }));
@@ -1634,13 +1636,14 @@ describe("Record Mode End-to-End UI Workflows", () => {
     expect(screen.getByRole("button", { name: "8h" })).toBeInTheDocument();
   });
 
-  it("omits redundant Recording signal and hides duplicate focused-app badge on matching cards", async () => {
+  it("preserves submitted context pills on dictation cards across focus and snapshots while hiding duplicate badges on matching non-dictation cards", async () => {
     mockApi.getBootstrapState.mockResolvedValueOnce(
       createBootstrap({
         callActive: false,
         focusedWindow: {
           appName: "Orca",
-          windowTitle: "computer-hud",
+          windowTitle: "● Orca",
+          pid: 9354,
           contextKey: "orca:computer-hud:antigravity",
           contextLabel: "computer-hud / main · Antigravity",
           x: 0,
@@ -1650,10 +1653,10 @@ describe("Record Mode End-to-End UI Workflows", () => {
         },
         cards: [
           {
-            id: "card-same-ctx",
+            id: "card-dictation-same-ctx",
             title: "Dictation",
             subtitle: "Typed into Orca · 82ms",
-            markdown: "This matches the focused Orca context.",
+            markdown: "Dictation submitted into the focused Orca tab.",
             source: "live-dictation",
             status: "done",
             createdAt: isoAt(-5_000),
@@ -1667,11 +1670,45 @@ describe("Record Mode End-to-End UI Workflows", () => {
             },
           },
           {
-            id: "card-other-ctx",
+            id: "card-dictation-other-orca-tab",
             title: "Dictation",
-            subtitle: "Typed into Google Chrome · 95ms",
-            markdown: "This came from another app earlier.",
+            subtitle: "Typed into Orca · 75ms",
+            markdown: "Dictation submitted into another Orca tab earlier.",
             source: "live-dictation",
+            status: "done",
+            createdAt: isoAt(-15_000),
+            updatedAt: isoAt(-15_000),
+            actions: [],
+            metadata: {
+              appName: "Orca",
+              contextKey: "orca:computer-hud:audit-loop",
+              contextLabel: "computer-hud / main · Audit Loop",
+              targetMode: "focusedAppPaste",
+            },
+          },
+          {
+            id: "card-ask-same-ctx",
+            title: "Ask HUD",
+            subtitle: "Explain this tab",
+            markdown: "Ask answer matching the focused Orca context.",
+            source: "voice",
+            status: "done",
+            createdAt: isoAt(-20_000),
+            updatedAt: isoAt(-20_000),
+            actions: [],
+            metadata: {
+              appName: "Orca",
+              contextKey: "orca:computer-hud:antigravity",
+              contextLabel: "computer-hud / main · Antigravity",
+              targetMode: "directVlm",
+            },
+          },
+          {
+            id: "card-other-ctx",
+            title: "Ask HUD",
+            subtitle: "Check traces",
+            markdown: "This came from another app earlier.",
+            source: "voice",
             status: "done",
             createdAt: isoAt(-30_000),
             updatedAt: isoAt(-30_000),
@@ -1680,7 +1717,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
               appName: "Google Chrome",
               contextKey: "chrome:grafana",
               contextLabel: "Grafana Traces",
-              targetMode: "focusedAppPaste",
+              targetMode: "directVlm",
             },
           },
         ],
@@ -1689,17 +1726,58 @@ describe("Record Mode End-to-End UI Workflows", () => {
 
     render(<App />);
 
-    await screen.findByText("This matches the focused Orca context.");
-    // Top bar shows Orca once; matching card should not repeat "Orca · computer-hud / main · Antigravity"
+    await screen.findByText("Dictation submitted into the focused Orca tab.");
+    // Dictation cards ALWAYS preserve the context pill showing where they were submitted,
+    // even while that exact Orca tab is focused, whereas the matching Ask HUD card omits
+    // the duplicate badge (so exactly 1 "Orca · computer-hud / main · Antigravity" pill renders).
     expect(
-      screen.queryByText("Orca · computer-hud / main · Antigravity")
-    ).not.toBeInTheDocument();
-    // Card from a different app still displays its context pill
+      screen.getAllByText("Orca · computer-hud / main · Antigravity")
+    ).toHaveLength(1);
+    expect(
+      screen.getByText("Orca · computer-hud / main · Audit Loop")
+    ).toBeInTheDocument();
     expect(
       screen.getByText("Google Chrome · Grafana Traces")
     ).toBeInTheDocument();
     // Transcript drawer no longer renders the always-on "Recording" label
     expect(screen.queryByText("Recording")).not.toBeInTheDocument();
+
+    // A periodic un-enriched contextChanged snapshot for the same Orca window must NOT
+    // strip the context pill off any Orca dictation card or wipe the focused sub-context.
+    act(() => {
+      emitHudEvent({
+        type: "contextChanged",
+        data: {
+          id: "snap-1",
+          timestamp: isoAt(-1_000),
+          window: {
+            appName: "Orca",
+            windowTitle: "● Orca",
+            pid: 9354,
+            contextKey: null,
+            contextLabel: null,
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+          },
+          combinedText: "",
+          recentTranscripts: [],
+          redacted: false,
+          redactionReason: null,
+          axText: null,
+          ocrText: null,
+          screenshotPath: null,
+        },
+      });
+    });
+
+    expect(
+      screen.getAllByText("Orca · computer-hud / main · Antigravity")
+    ).toHaveLength(1);
+    expect(
+      screen.getByText("Orca · computer-hud / main · Audit Loop")
+    ).toBeInTheDocument();
   });
 
   it("merges Flag and Edit on dictation cards into a single composer that saves transcript edits, diff, and note", async () => {
@@ -2777,6 +2855,37 @@ describe("Record Mode End-to-End UI Workflows", () => {
         )
       ).not.toBeInTheDocument();
       expect(screen.queryByText("282ms")).not.toBeInTheDocument();
+    });
+  });
+
+  it("uses a single unified PromptBar without manual Ask/Act mode tabs and routes prompts seamlessly", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: false,
+        focusedWindow: {
+          appName: "Orca",
+          windowTitle: "computer-hud",
+          x: 0,
+          y: 0,
+          width: 1440,
+          height: 900,
+        },
+      })
+    );
+
+    render(<App />);
+    const input = await screen.findByLabelText("Prompt input");
+
+    // No manual Ask / Act mode tabs cluttering the composer
+    expect(screen.queryByTestId("composer-mode-ask")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-mode-act")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("act-dry-run-toggle")).not.toBeInTheDocument();
+
+    // Unified submission routes through captureAndAsk (where Rust runs conservative auto-routing)
+    await user.type(input, "Toggle sidebar{enter}");
+    await waitFor(() => {
+      expect(mockApi.captureAndAsk).toHaveBeenCalledWith("Toggle sidebar", undefined);
     });
   });
 });

@@ -1,12 +1,11 @@
 use anyhow::{anyhow, Context, Result};
-pub use dictation_core::dsp::{
-    compute_rms, dedup_overlap_prefix, process_mic_pcm, process_mic_pcm_with_tracker, HighPass16k,
-    MicLevelTracker,
+pub use call_core::record::{
+    effective_mic_vad_threshold, is_record_stt_noise, CallSessionState, CallSessionTracker,
+    EchoDeduplicator, RecordAudioChunker, RecoveryAction, SegmentDisposition, StreamRecoveryPolicy,
 };
-pub use dictation_core::record::{
-    effective_mic_vad_threshold, is_record_stt_noise, sanitize_pcm_in_place, sanitize_sample,
-    CallSessionState, CallSessionTracker, EchoDeduplicator, RecordAudioChunker, RecoveryAction,
-    SegmentDisposition, StreamRecoveryPolicy,
+pub use dictation_core::dsp::{
+    compute_rms, dedup_overlap_prefix, process_mic_pcm, process_mic_pcm_with_tracker,
+    sanitize_pcm_in_place, sanitize_sample, HighPass16k, MicLevelTracker,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
@@ -154,6 +153,7 @@ enum AudioCmd {
         reply_tx: mpsc::Sender<Result<(usize, Option<Vec<f32>>)>>,
     },
     SnapshotVadPcm(mpsc::Sender<Result<(u64, Vec<f32>)>>),
+    SnapshotVadWake(mpsc::Sender<Result<VadWakeSnapshot>>),
     Stop(mpsc::Sender<Result<Vec<u8>>>),
     StopPcm(mpsc::Sender<Result<Vec<f32>>>),
     StopPcmWithOffset(mpsc::Sender<Result<(usize, Vec<f32>)>>),
@@ -511,6 +511,16 @@ impl AudioRecorderHandle {
             .map_err(|_| anyhow!("timed out snapshotting live VAD PCM"))?
     }
 
+    pub fn snapshot_vad_wake_16khz(&self) -> Result<VadWakeSnapshot> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(AudioCmd::SnapshotVadWake(reply_tx))
+            .map_err(|_| anyhow!("audio capture thread stopped"))?;
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| anyhow!("timed out snapshotting live VAD wake PCM"))?
+    }
+
     pub fn stop_and_encode_wav(&self) -> Result<Vec<u8>> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
@@ -545,9 +555,24 @@ impl AudioRecorderHandle {
     }
 }
 
+/// Snapshot of standby VAD audio plus pre-AGC acoustic statistics so the Always-On wake gate
+/// can reject distant across-the-room voices or speaker bleed before AGC normalizes loudness.
+#[derive(Debug, Clone)]
+pub struct VadWakeSnapshot {
+    pub epoch: u64,
+    pub pcm_16k: Vec<f32>,
+    /// Peak 32 ms frame RMS measured on the raw (post-HPF, pre-AGC) standby speech buffer.
+    pub raw_peak_rms: f32,
+    /// Tracked ambient room noise floor for the current microphone, if observed.
+    pub noise_floor_rms: Option<f32>,
+    /// Tracked close-mic speech RMS for the current microphone, if observed.
+    pub learned_speech_rms: Option<f32>,
+}
+
 struct ActiveInputStream {
     _stream: cpal::Stream,
     alive: Arc<AtomicBool>,
+    device_name: Option<String>,
 }
 
 impl ActiveInputStream {
@@ -558,6 +583,77 @@ impl ActiveInputStream {
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
+}
+
+pub(crate) fn should_hot_swap_default_input(
+    selected_device: Option<&str>,
+    current_device: Option<&str>,
+    os_default_device: Option<&str>,
+    busy: bool,
+) -> bool {
+    if selected_device.is_some() || busy {
+        return false;
+    }
+    match (current_device, os_default_device) {
+        (Some(cur), Some(def)) => !def.is_empty() && cur != def,
+        _ => false,
+    }
+}
+
+fn peak_32ms_frame_rms(pcm_16k: &[f32]) -> f32 {
+    const FRAME: usize = crate::silero_vad::SILERO_VAD_FRAME_SAMPLES;
+    if pcm_16k.is_empty() {
+        return 0.0;
+    }
+    if pcm_16k.len() < FRAME {
+        return compute_rms(pcm_16k);
+    }
+    let mut peak = 0.0f32;
+    for chunk in pcm_16k.chunks(FRAME) {
+        let r = compute_rms(chunk);
+        if r > peak {
+            peak = r;
+        }
+    }
+    peak
+}
+
+/// Pre-AGC near-field SNR & distance check for Focus-Armed Always-On wake.
+///
+/// Because wake snapshots apply up to +20 dB AGC for downstream Silero VAD and neural voiceprint
+/// checks, a distant voice or loud laptop speaker can look full-scale post-AGC. Comparing raw
+/// pre-AGC peak RMS against the active mic's observed room floor and learned close-mic speech
+/// level preserves full sensitivity for quiet USB/XLR mics while rejecting far-field voices and
+/// speaker bleed.
+pub fn check_always_on_raw_near_field(
+    raw_peak_rms: f32,
+    noise_floor_rms: Option<f32>,
+    learned_speech_rms: Option<f32>,
+    system_audio_active: bool,
+) -> bool {
+    if !raw_peak_rms.is_finite() || raw_peak_rms <= 0.0 {
+        return false;
+    }
+    if let Some(floor) = noise_floor_rms.filter(|f| f.is_finite() && *f > 0.0) {
+        let min_raw = if system_audio_active {
+            (floor * 3.5).max(0.0025)
+        } else {
+            (floor * 2.4).max(0.0012)
+        };
+        if raw_peak_rms < min_raw {
+            return false;
+        }
+    }
+    if let Some(speech) = learned_speech_rms.filter(|s| s.is_finite()) {
+        if system_audio_active && speech >= 0.005 {
+            if raw_peak_rms < speech * 0.28 {
+                return false;
+            }
+        } else if !system_audio_active && speech >= 0.015 && raw_peak_rms < speech * 0.16 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Fast on-device Silero VAD speech gate (~1 ms CPU, 0% Metal GPU).
@@ -645,6 +741,31 @@ pub fn passes_always_on_wake_gate(
     }
 }
 
+/// Full Always-On wake gate combining pre-AGC near-field SNR/distance filtering, post-AGC
+/// continuity check, and Silero VAD human-speech confirmation.
+pub fn passes_always_on_wake_gate_with_stats(
+    snapshot: &VadWakeSnapshot,
+    vad_threshold: f32,
+    system_audio_active: bool,
+) -> bool {
+    if !check_always_on_raw_near_field(
+        snapshot.raw_peak_rms,
+        snapshot.noise_floor_rms,
+        snapshot.learned_speech_rms,
+        system_audio_active,
+    ) {
+        tracing::debug!(
+            raw_peak_rms = snapshot.raw_peak_rms,
+            noise_floor_rms = ?snapshot.noise_floor_rms,
+            learned_speech_rms = ?snapshot.learned_speech_rms,
+            system_audio_active,
+            "Always-On wake rejected by pre-AGC near-field SNR/distance gate"
+        );
+        return false;
+    }
+    passes_always_on_wake_gate(&snapshot.pcm_16k, vad_threshold, system_audio_active)
+}
+
 fn passes_silero_record_gate(pcm_16k: &[f32]) -> bool {
     if !crate::silero_vad::is_silero_vad_available() {
         return true;
@@ -691,12 +812,15 @@ fn audio_thread_loop(
     let mut vad_chunker = RecordAudioChunker::with_timing(0.025, 10, 2, 11, 500, 750, 300, 1500);
     let mut vad_hpf = HighPass16k::default();
     let mut mic_level_tracker = MicLevelTracker::new();
+    let mut last_tracker_update_sample: usize = 0;
     let mut vad_epoch: u64 = 1;
     let mut ptt_pcm_16k: Vec<f32> = Vec::new();
     let mut ptt_pcm_base_sample: usize = 0;
     let mut vad_chunk_16k: Vec<f32> = Vec::with_capacity(2048);
+    let mut vad_hpf_scratch: Vec<f32> = Vec::with_capacity(2048);
     let mut mic_recovery = StreamRecoveryPolicy::default();
     let mut mic_retry_at: Option<std::time::Instant> = None;
+    let mut last_default_device_probe = std::time::Instant::now();
     let boot_instant = std::time::Instant::now();
 
     // Pre-allocate producer buffer + consumer swap scratch so the real-time CoreAudio/cpal
@@ -790,6 +914,7 @@ fn audio_thread_loop(
                 vad_epoch = next_epoch(vad_epoch);
                 ptt_pcm_16k.clear();
                 ptt_pcm_base_sample = 0;
+                last_tracker_update_sample = 0;
                 buffer.lock().clear();
                 mic_recovery.reset();
                 mic_retry_at = None;
@@ -853,6 +978,7 @@ fn audio_thread_loop(
                 vad_epoch = next_epoch(vad_epoch);
                 ptt_pcm_16k = seed;
                 ptt_pcm_base_sample = 0;
+                last_tracker_update_sample = 0;
                 mic_recovery.reset();
                 mic_retry_at = None;
                 if active_stream.as_ref().is_some_and(|s| !s.is_alive()) {
@@ -1043,11 +1169,26 @@ fn audio_thread_loop(
                     .saturating_sub(ptt_pcm_base_sample)
                     .min(ptt_pcm_16k.len());
                 let mut boosted = ptt_pcm_16k[rel_start..].to_vec();
-                process_mic_pcm_with_tracker(
-                    &mut boosted,
-                    base_vad_threshold,
-                    Some(&mut mic_level_tracker),
-                );
+                // Rate-limit live EMA updates to `mic_level_tracker` to at most once per 1s of
+                // genuinely new audio (or first initialization) so 20-40ms overlapping snapshots
+                // never bias the tracker with 25x repeated historical frames.
+                let should_update_tracker = mic_level_tracker.noise_floor_rms().is_none()
+                    || total_len >= last_tracker_update_sample.saturating_add(TARGET_SAMPLE_RATE as usize);
+                if should_update_tracker {
+                    last_tracker_update_sample = total_len;
+                    process_mic_pcm_with_tracker(
+                        &mut boosted,
+                        base_vad_threshold,
+                        Some(&mut mic_level_tracker),
+                    );
+                } else {
+                    let mut tracker_probe = mic_level_tracker.clone();
+                    process_mic_pcm_with_tracker(
+                        &mut boosted,
+                        base_vad_threshold,
+                        Some(&mut tracker_probe),
+                    );
+                }
                 let _ = reply_tx.send(Ok((total_len, Some(boosted))));
             }
             Ok(AudioCmd::SnapshotVadPcm(reply_tx)) => {
@@ -1060,12 +1201,62 @@ fn audio_thread_loop(
                     let _ = reply_tx.send(Ok((vad_epoch, Vec::new())));
                     continue;
                 }
+                let mut tracker_probe = mic_level_tracker.clone();
                 process_mic_pcm_with_tracker(
                     &mut boosted,
                     base_vad_threshold,
-                    Some(&mut mic_level_tracker),
+                    Some(&mut tracker_probe),
                 );
                 let _ = reply_tx.send(Ok((vad_epoch, boosted)));
+            }
+            Ok(AudioCmd::SnapshotVadWake(reply_tx)) => {
+                if !vad_enabled || manual_ptt_active || !vad_chunker.is_capturing() {
+                    let _ = reply_tx.send(Ok(VadWakeSnapshot {
+                        epoch: vad_epoch,
+                        pcm_16k: Vec::new(),
+                        raw_peak_rms: 0.0,
+                        noise_floor_rms: mic_level_tracker.noise_floor_rms(),
+                        learned_speech_rms: mic_level_tracker.speech_rms(),
+                    }));
+                    continue;
+                }
+                let mut boosted = vad_chunker.snapshot_speech();
+                let noise_floor_rms = mic_level_tracker.noise_floor_rms();
+                let learned_speech_rms = mic_level_tracker.speech_rms();
+                if boosted.is_empty() {
+                    let _ = reply_tx.send(Ok(VadWakeSnapshot {
+                        epoch: vad_epoch,
+                        pcm_16k: Vec::new(),
+                        raw_peak_rms: 0.0,
+                        noise_floor_rms,
+                        learned_speech_rms,
+                    }));
+                    continue;
+                }
+                // Measure raw near-field peak after sub-100 Hz HPF so fan/DC hum doesn't inflate
+                // `raw_peak_rms`, while keeping `vad_chunker` raw so `process_mic_pcm_with_tracker`
+                // and `StartFromVad` never double-apply the high-pass filter.
+                let raw_peak_rms = {
+                    let mut hpf = HighPass16k::default();
+                    let mut hpf_probe = boosted.clone();
+                    hpf.process_in_place(&mut hpf_probe);
+                    peak_32ms_frame_rms(&hpf_probe)
+                };
+                // Clone tracker so rejected far-field/speaker-bleed probes never corrupt the
+                // microphone's learned close-mic speech RMS.
+                let mut tracker_probe = mic_level_tracker.clone();
+                process_mic_pcm_with_tracker(
+                    &mut boosted,
+                    base_vad_threshold,
+                    Some(&mut tracker_probe),
+                );
+                let _ = reply_tx.send(Ok(VadWakeSnapshot {
+                    epoch: vad_epoch,
+                    pcm_16k: boosted,
+                    raw_peak_rms,
+                    noise_floor_rms,
+                    learned_speech_rms,
+                }));
             }
             Ok(AudioCmd::Stop(reply_tx)) => {
                 manual_ptt_active = false;
@@ -1566,6 +1757,63 @@ fn audio_thread_loop(
                 }
                 mic_recovery.on_healthy_tick(now_ms);
 
+                // When following "System Default" (`selected_device.is_none()`) and strictly idle
+                // (not recording PTT or mid-speech), probe every 2s so plugging in a USB mic or
+                // switching the OS default input automatically hot-swaps the live standby stream.
+                if selected_device.is_none()
+                    && !manual_ptt_active
+                    && !vad_chunker.is_capturing()
+                    && last_default_device_probe.elapsed() >= std::time::Duration::from_secs(2)
+                {
+                    last_default_device_probe = std::time::Instant::now();
+                    let current_name = active_stream
+                        .as_ref()
+                        .and_then(|s| s.device_name.as_deref());
+                    let os_default = cpal::default_host()
+                        .default_input_device()
+                        .and_then(|d| d.name().ok())
+                        .and_then(|n| normalize_device_name(Some(n)));
+                    if should_hot_swap_default_input(
+                        selected_device.as_deref(),
+                        current_name,
+                        os_default.as_deref(),
+                        false,
+                    ) {
+                        let prev_label = current_name.unwrap_or("unknown").to_string();
+                        let next_label = os_default.clone().unwrap_or_default();
+                        active_stream = None;
+                        buffer.lock().clear();
+                        vad_chunker.reset();
+                        vad_hpf.reset();
+                        mic_level_tracker.reset();
+                        match start_input_stream(None, buffer.clone(), rms_bits.clone()) {
+                            Ok((stream, sr, ch)) => {
+                                active_stream = Some(stream);
+                                sample_rate = sr;
+                                channels = ch;
+                                mic_recovery.reset();
+                                mic_retry_at = None;
+                                tracing::info!(
+                                    from = %prev_label,
+                                    to = %next_label,
+                                    sample_rate = sr,
+                                    channels = ch,
+                                    "hot-swapped standby microphone stream to new OS default input device"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    from = %prev_label,
+                                    to = %next_label,
+                                    "failed to hot-swap standby microphone stream to new OS default input"
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+
                 // Process hands-free / Record Mode mic VAD chunks incrementally in 16kHz mono
                 // (10s pause-seeking rolling flush + 0.75s overlap + Silero VAD gate).
                 let effective_sr = active_stream
@@ -1612,11 +1860,15 @@ fn audio_thread_loop(
                 if !vad_enabled {
                     continue;
                 }
-                // Strip sub-100 Hz fan/AC/desk rumble before VAD energy detection so background
-                // hum doesn't falsely trigger hands-free or call-mode mic capture.
-                vad_hpf.process_in_place(&mut vad_chunk_16k);
+                // Strip sub-100 Hz fan/AC/desk rumble in a scratch buffer for VAD energy detection
+                // so background hum doesn't falsely trigger capture, while buffering raw pre-HPF
+                // samples in `vad_chunker` so `StartFromVad` and `process_mic_pcm_with_tracker`
+                // never double-apply the high-pass filter or splice HPF + raw audio.
+                vad_hpf_scratch.clear();
+                vad_hpf_scratch.extend_from_slice(&vad_chunk_16k);
+                vad_hpf.process_in_place(&mut vad_hpf_scratch);
                 // Compute RMS over the full ~40ms resampled chunk so brief syllables aren't missed.
-                let rms = compute_rms(&vad_chunk_16k);
+                let rms = compute_rms(&vad_hpf_scratch);
                 // Track ambient room noise floor while idle so low-gain USB/XLR mics (e.g. Fifine)
                 // adapt their standby wake threshold cleanly instead of requiring raw RMS >= 0.025.
                 if !vad_chunker.is_capturing() {
@@ -1690,6 +1942,7 @@ fn start_input_stream(
         host.default_input_device()
             .ok_or_else(|| anyhow!("no default microphone input device found"))?
     };
+    let resolved_device_name = normalize_device_name(device.name().ok());
     let supported = device
         .default_input_config()
         .context("failed to query microphone input config")?;
@@ -1732,6 +1985,7 @@ fn start_input_stream(
         ActiveInputStream {
             _stream: stream,
             alive: stream_alive,
+            device_name: resolved_device_name,
         },
         sr,
         ch,
@@ -3984,5 +4238,82 @@ mod tests {
         // Close-mic speech (~0.035 RMS across >= 6 frames) still passes even with video playing.
         let loud_close = vec![0.035_f32; 8_000];
         assert!(check_always_on_wake_rms(&loud_close, 0.025, true));
+    }
+
+    #[test]
+    fn pre_agc_near_field_gate_blocks_distant_voices_and_bleed_without_hurting_quiet_usb_mics() {
+        // 1. Cold start (no tracked floor or speech level yet) passes cleanly.
+        assert!(check_always_on_raw_near_field(0.004, None, None, false));
+
+        // 2. Quiet USB/XLR mic (0.0011 room floor, 0.0058 close-mic speech = 5.3x SNR) passes.
+        assert!(check_always_on_raw_near_field(
+            0.0058,
+            Some(0.0011),
+            Some(0.0085),
+            false
+        ));
+
+        // 3. Hot MacBook mic (0.002 floor, 0.055 learned close speech): distant coworker at 0.005
+        //    would be AGC-boosted to 0.065, but raw pre-AGC check rejects it (< 0.16 * 0.055).
+        assert!(!check_always_on_raw_near_field(
+            0.005,
+            Some(0.002),
+            Some(0.055),
+            false
+        ));
+        // Soft close-mic voice on the same MacBook mic (0.014 = 25% of learned speech) still passes.
+        assert!(check_always_on_raw_near_field(
+            0.014,
+            Some(0.002),
+            Some(0.055),
+            false
+        ));
+
+        // 4. Laptop speaker bleed during YouTube (`system_audio_active = true`, 0.0015 floor,
+        //    0.040 learned close speech): 0.008 bleed is rejected (< 0.28 * 0.040), while
+        //    close-mic speech (0.025) passes.
+        assert!(!check_always_on_raw_near_field(
+            0.008,
+            Some(0.0015),
+            Some(0.040),
+            true
+        ));
+        assert!(check_always_on_raw_near_field(
+            0.025,
+            Some(0.0015),
+            Some(0.040),
+            true
+        ));
+    }
+
+    #[test]
+    fn default_input_hot_swap_triggers_only_when_following_system_default_and_idle() {
+        assert!(should_hot_swap_default_input(
+            None,
+            Some("MacBook Pro Microphone"),
+            Some("FIFINE Microphone"),
+            false
+        ));
+        // Never hot-swap while busy (recording or mid-speech).
+        assert!(!should_hot_swap_default_input(
+            None,
+            Some("MacBook Pro Microphone"),
+            Some("FIFINE Microphone"),
+            true
+        ));
+        // Never hot-swap when user explicitly pinned a microphone in Settings.
+        assert!(!should_hot_swap_default_input(
+            Some("MacBook Pro Microphone"),
+            Some("MacBook Pro Microphone"),
+            Some("FIFINE Microphone"),
+            false
+        ));
+        // Same device -> no-op.
+        assert!(!should_hot_swap_default_input(
+            None,
+            Some("MacBook Pro Microphone"),
+            Some("MacBook Pro Microphone"),
+            false
+        ));
     }
 }

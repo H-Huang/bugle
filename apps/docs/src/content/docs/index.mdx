@@ -1,0 +1,209 @@
+---
+title: Computer HUD Documentation
+description: Guides and interactive 3D architecture docs for local-first hands-free voice typing, Smart Auto-Submit, and desktop context workflows.
+template: splash
+head:
+  - tag: style
+    content: ".content-panel:first-of-type { display: none; }"
+---
+
+<div class="hud-docs-home not-content">
+  <section class="hud-hero">
+    <div>
+      <div class="hud-eyebrow">
+        <span class="hud-eyebrow-dot" aria-hidden="true"></span>
+        <span>100% Local-First · Rust + Tauri v2 · Metal &amp; ANE</span>
+      </div>
+      <h1 class="hud-hero-title">
+        <span class="hud-gradient-text">Docs &amp; Voice</span><br />
+        Architecture.
+      </h1>
+      <p class="hud-hero-lead">
+        Everything you need to run hands-free voice typing, tune microphone &amp;
+        room presets, and inspect every stage of the local-first audio, VAD,
+        Whisper, and Smart Auto-Submit pipeline.
+      </p>
+      <div class="hud-hero-actions">
+        <a
+          class="hud-btn hud-btn-primary"
+          href="/computer-hud/guide/guides/quick-start/"
+        >
+          <span>Quick Start</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+        </a>
+        <a
+          class="hud-btn hud-btn-secondary"
+          href="/computer-hud/guide/architecture/voice-pipeline/"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+          <span>Launch 3D Pipeline Explorer</span>
+        </a>
+      </div>
+    </div>
+
+    <div class="hud-pipeline-preview">
+      <div class="hud-preview-header">
+        <span class="hud-preview-title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+          7-Stage Local Voice Pipeline
+        </span>
+        <span class="hud-preview-tag">0 ms cloud hop</span>
+      </div>
+
+      <div class="hud-preview-stages">
+        <a class="hud-preview-row" href="/computer-hud/guide/architecture/capture-and-dsp/">
+          <span class="hud-preview-num" style="color:#38bdf8">01</span>
+          <span class="hud-preview-name">Audio Capture &amp; Hot-Swap</span>
+          <span class="hud-preview-meta">16 kHz cpal</span>
+        </a>
+        <a class="hud-preview-row" href="/computer-hud/guide/architecture/capture-and-dsp/">
+          <span class="hud-preview-num" style="color:#22d3ee">02</span>
+          <span class="hud-preview-name">Pre-Processing DSP &amp; AGC</span>
+          <span class="hud-preview-meta">+20 dB floor</span>
+        </a>
+        <a class="hud-preview-row" href="/computer-hud/guide/architecture/wake-gates-and-voice-lock/">
+          <span class="hud-preview-num" style="color:#a78bfa">03</span>
+          <span class="hud-preview-name">Wake Gates &amp; Voice Lock</span>
+          <span class="hud-preview-meta">Silero + ANE</span>
+        </a>
+        <a class="hud-preview-row" href="/computer-hud/guide/architecture/streaming-stt-and-text/">
+          <span class="hud-preview-num" style="color:#60a5fa">04</span>
+          <span class="hud-preview-name">Zero-Clip Target Router</span>
+          <span class="hud-preview-meta">IPC / OS keys</span>
+        </a>
+        <a class="hud-preview-row" href="/computer-hud/guide/architecture/streaming-stt-and-text/">
+          <span class="hud-preview-num" style="color:#34d399">05</span>
+          <span class="hud-preview-name">Dual-Model Whisper STT</span>
+          <span class="hud-preview-meta">Metal GPU</span>
+        </a>
+        <a class="hud-preview-row" href="/computer-hud/guide/architecture/streaming-stt-and-text/">
+          <span class="hud-preview-num" style="color:#fbbf24">06</span>
+          <span class="hud-preview-name">Deterministic &amp; Smart Polish</span>
+          <span class="hud-preview-meta">&lt;1 ms / LLM</span>
+        </a>
+        <a class="hud-preview-row" href="/computer-hud/guide/architecture/end-of-turn-and-settings/">
+          <span class="hud-preview-num" style="color:#fb7185">07</span>
+          <span class="hud-preview-name">Smart Turn &amp; Auto-Submit</span>
+          <span class="hud-preview-meta">Ring / Switch</span>
+        </a>
+      </div>
+
+      <a class="hud-preview-cta" href="/computer-hud/guide/architecture/voice-pipeline/">
+        <span>Inspect interactively in Three.js 3D</span>
+        <span>→</span>
+      </a>
+    </div>
+  </section>
+
+  <section class="hud-section">
+    <div class="hud-section-head">
+      <div>
+        <p class="hud-section-kicker">User Guide</p>
+        <h2 class="hud-section-title">Start dictating in two minutes</h2>
+      </div>
+    </div>
+
+    <div class="hud-card-grid">
+      <a class="hud-doc-card" href="/computer-hud/guide/guides/quick-start/">
+        <div class="hud-doc-card-top">
+          <span class="hud-doc-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg>
+          </span>
+          <span class="hud-doc-tag">2 min setup</span>
+        </div>
+        <h3>Quick Start</h3>
+        <p>
+          Install Computer HUD, grant Microphone &amp; Accessibility permissions,
+          and speak into any app or the HUD chat bar with zero cloud API keys.
+        </p>
+        <span class="hud-doc-card-foot">Read Quick Start →</span>
+      </a>
+
+      <a class="hud-doc-card" href="/computer-hud/guide/guides/voice-typing/">
+        <div class="hud-doc-card-top">
+          <span class="hud-doc-icon" data-tone="emerald">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+          </span>
+          <span class="hud-doc-tag">Always-On</span>
+        </div>
+        <h3>Voice Typing &amp; Always-On</h3>
+        <p>
+          How Focus-Armed Always-On wakes only inside real editable fields,
+          blocks password inputs, ignores distant voices, and hot-swaps mics.
+        </p>
+        <span class="hud-doc-card-foot">Read Voice Typing →</span>
+      </a>
+
+      <a class="hud-doc-card" href="/computer-hud/guide/guides/auto-submit-and-keywords/">
+        <div class="hud-doc-card-top">
+          <span class="hud-doc-icon" data-tone="rose">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+          </span>
+          <span class="hud-doc-tag">Hands-Free</span>
+        </div>
+        <h3>Auto-Submit &amp; Keywords</h3>
+        <p>
+          Master Smart Turn rings, Switch-to-Submit (“Fire &amp; Walk Away”), and
+          spoken submit keywords guarded against accidental quotes.
+        </p>
+        <span class="hud-doc-card-foot">Explore Auto-Submit →</span>
+      </a>
+
+      <a class="hud-doc-card" href="/computer-hud/guide/guides/environments-and-mics/">
+        <div class="hud-doc-card-top">
+          <span class="hud-doc-icon" data-tone="amber">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          </span>
+          <span class="hud-doc-tag">Interactive</span>
+        </div>
+        <h3>Environments &amp; Mic Recipes</h3>
+        <p>
+          Copy-paste JSON presets for quiet solo desks, open offices, AirPods
+          stereo preservation, quiet USB/XLR mics, and slow thinkers.
+        </p>
+        <span class="hud-doc-card-foot">Browse Recipes →</span>
+      </a>
+    </div>
+  </section>
+
+  <section class="hud-section">
+    <div class="hud-section-head">
+      <div>
+        <p class="hud-section-kicker" style="color:#a78bfa">Voice Architecture</p>
+        <h2 class="hud-section-title">Under the hood &amp; degrees of freedom</h2>
+      </div>
+    </div>
+
+    <div class="hud-card-grid">
+      <a class="hud-doc-card" href="/computer-hud/guide/architecture/voice-pipeline/">
+        <div class="hud-doc-card-top">
+          <span class="hud-doc-icon" data-tone="purple">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+          </span>
+          <span class="hud-doc-tag">Three.js 3D</span>
+        </div>
+        <h3>Interactive 3D Voice Pipeline</h3>
+        <p>
+          Orbit all 7 stages in WebGL, simulate quiet USB mics, speaker bleed,
+          or quoted keywords, and toggle optional modules live.
+        </p>
+        <span class="hud-doc-card-foot">Open 3D Diagram →</span>
+      </a>
+
+      <a class="hud-doc-card" href="/computer-hud/guide/architecture/end-of-turn-and-settings/">
+        <div class="hud-doc-card-top">
+          <span class="hud-doc-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="21" y2="21"/><line x1="4" x2="20" y1="14" y2="14"/><line x1="4" x2="20" y1="7" y2="7"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="14" r="2"/><circle cx="11" cy="21" r="2"/></svg>
+          </span>
+          <span class="hud-doc-tag">Reference</span>
+        </div>
+        <h3>Settings &amp; Optional Modules Matrix</h3>
+        <p>
+          Complete reference of every <code>settings.stt.*</code> degree of
+          freedom, opt-in module (Voice Lock, Smart Polish, LoRA), and internal constant.
+        </p>
+        <span class="hud-doc-card-foot">View Full Reference →</span>
+      </a>
+    </div>
+  </section>
+</div>

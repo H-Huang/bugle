@@ -51,7 +51,7 @@ pub struct EmbeddedLlmSpec {
 pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
     EmbeddedLlmSpec {
         id: "qwen2.5-0.5b-q4",
-        label: "Qwen2.5 0.5B Instruct Q4 (Ultra-Light, ~491 MB)",
+        label: "Qwen2.5 0.5B (Ultra-Light, ~491 MB)",
         filename: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
         tokenizer_filename: "qwen2.5-0.5b-q4.tokenizer.json",
         size_mb: 491,
@@ -61,7 +61,7 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
     },
     EmbeddedLlmSpec {
         id: "qwen2.5-1.5b-q3",
-        label: "Qwen2.5 1.5B Instruct Q3 (Compact, ~924 MB)",
+        label: "Qwen2.5 1.5B Compact (~924 MB)",
         filename: "qwen2.5-1.5b-instruct-q3_k_m.gguf",
         tokenizer_filename: "qwen2.5-1.5b-q3.tokenizer.json",
         size_mb: 924,
@@ -71,7 +71,7 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
     },
     EmbeddedLlmSpec {
         id: "qwen2.5-1.5b-q4",
-        label: "Qwen2.5 1.5B Instruct Q4 (Recommended, ~1.1 GB)",
+        label: "Qwen2.5 1.5B (Recommended, ~1.1 GB)",
         filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
         tokenizer_filename: "qwen2.5-1.5b-q4.tokenizer.json",
         size_mb: 1120,
@@ -81,7 +81,7 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
     },
     EmbeddedLlmSpec {
         id: "qwen2.5-3b-q4",
-        label: "Qwen2.5 3B Instruct (Higher Quality, ~2.1 GB)",
+        label: "Qwen2.5 3B (Higher Quality, ~2.1 GB)",
         filename: "qwen2.5-3b-instruct-q4_k_m.gguf",
         tokenizer_filename: "qwen2.5-3b-q4.tokenizer.json",
         size_mb: 2100,

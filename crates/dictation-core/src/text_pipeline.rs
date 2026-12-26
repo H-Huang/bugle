@@ -9,6 +9,8 @@
 //!    - conservative phonetic + edit-distance near-miss matching (terms >= 5 ASCII letters,
 //!      guarded by a common-English-word protection filter so ordinary words are never rewritten).
 
+use std::collections::{HashMap, HashSet};
+
 /// Parsed personal vocabulary entry (`"Term"` or `"Term = alias 1 | alias 2"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VocabEntry {
@@ -54,12 +56,10 @@ pub fn parse_vocabulary_entry(raw: &str) -> Option<VocabEntry> {
 /// Extracts clean canonical terms (stripping any `= alias1 | alias2` suffix) for Whisper's `initial_prompt`.
 pub fn extract_canonical_terms(raw_entries: &[String]) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for raw in raw_entries {
         if let Some(entry) = parse_vocabulary_entry(raw) {
-            if !out
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(&entry.term))
-            {
+            if seen.insert(entry.term.to_lowercase()) {
                 out.push(entry.term);
             }
         }
@@ -74,6 +74,10 @@ pub struct DictationTextPipeline {
     entries: Vec<CompiledEntry>,
     aliases: Vec<CompiledAlias>,
     single_word_terms: Vec<CompiledNearMissTerm>,
+    entries_by_first: HashMap<String, Vec<usize>>,
+    aliases_by_first: HashMap<String, Vec<usize>>,
+    compound_by_joined: HashMap<String, usize>,
+    exact_single_words: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,11 +162,38 @@ impl DictationTextPipeline {
                 .then_with(|| b.term.len().cmp(&a.term.len()))
         });
 
+        let mut aliases_by_first: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, alias) in aliases.iter().enumerate() {
+            if let Some(first) = alias.alias_tokens.first() {
+                aliases_by_first.entry(first.clone()).or_default().push(idx);
+            }
+        }
+        let mut entries_by_first: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut compound_by_joined: HashMap<String, usize> = HashMap::new();
+        let mut exact_single_words: HashSet<String> = HashSet::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some(first) = entry.lower_tokens.first() {
+                entries_by_first.entry(first.clone()).or_default().push(idx);
+            }
+            if entry.lower_tokens.len() == 1 {
+                exact_single_words.insert(entry.lower_tokens[0].clone());
+                if entry.lower_joined.len() >= 6 {
+                    compound_by_joined
+                        .entry(entry.lower_joined.clone())
+                        .or_insert(idx);
+                }
+            }
+        }
+
         Self {
             remove_fillers,
             entries,
             aliases,
             single_word_terms,
+            entries_by_first,
+            aliases_by_first,
+            compound_by_joined,
+            exact_single_words,
         }
     }
 
@@ -220,20 +251,21 @@ impl DictationTextPipeline {
             }
 
             // 3. Exact 2-word compound join for single-word terms len >= 6 (e.g. "type script" -> "TypeScript")
-            if i + 1 < spans.len() && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start]) {
-                let joined = format!("{}{}", spans[i].lower, spans[i + 1].lower);
-                if joined.len() >= 6 {
-                    if let Some(entry) = self
-                        .entries
-                        .iter()
-                        .find(|e| e.lower_tokens.len() == 1 && e.lower_joined == joined)
-                    {
-                        out.push_str(&text[byte_cursor..spans[i].start]);
-                        out.push_str(&entry.term);
-                        byte_cursor = spans[i + 1].end;
-                        i += 2;
-                        continue;
-                    }
+            if !self.compound_by_joined.is_empty()
+                && i + 1 < spans.len()
+                && spans[i].lower.len() + spans[i + 1].lower.len() >= 6
+                && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start])
+            {
+                let mut joined =
+                    String::with_capacity(spans[i].lower.len() + spans[i + 1].lower.len());
+                joined.push_str(&spans[i].lower);
+                joined.push_str(&spans[i + 1].lower);
+                if let Some(&entry_idx) = self.compound_by_joined.get(&joined) {
+                    out.push_str(&text[byte_cursor..spans[i].start]);
+                    out.push_str(&self.entries[entry_idx].term);
+                    byte_cursor = spans[i + 1].end;
+                    i += 2;
+                    continue;
                 }
             }
 
@@ -259,20 +291,26 @@ impl DictationTextPipeline {
         spans: &[WordSpan],
         idx: usize,
     ) -> Option<(usize, &'a str)> {
-        for alias in &self.aliases {
+        let indices = self.aliases_by_first.get(&spans[idx].lower)?;
+        for &alias_idx in indices {
+            let alias = &self.aliases[alias_idx];
             let n = alias.alias_tokens.len();
             if idx + n > spans.len() {
                 continue;
             }
             let mut matched = true;
-            for k in 0..n {
+            for k in 1..n {
                 if spans[idx + k].lower != alias.alias_tokens[k] {
                     matched = false;
                     break;
                 }
-                if k + 1 < n && !is_simple_word_gap(&text[spans[idx + k].end..spans[idx + k + 1].start]) {
-                    matched = false;
-                    break;
+            }
+            if matched {
+                for k in 0..n.saturating_sub(1) {
+                    if !is_simple_word_gap(&text[spans[idx + k].end..spans[idx + k + 1].start]) {
+                        matched = false;
+                        break;
+                    }
                 }
             }
             if matched {
@@ -288,20 +326,26 @@ impl DictationTextPipeline {
         spans: &[WordSpan],
         idx: usize,
     ) -> Option<(usize, &'a str)> {
-        for entry in &self.entries {
+        let indices = self.entries_by_first.get(&spans[idx].lower)?;
+        for &entry_idx in indices {
+            let entry = &self.entries[entry_idx];
             let n = entry.lower_tokens.len();
             if idx + n > spans.len() {
                 continue;
             }
             let mut matched = true;
-            for k in 0..n {
+            for k in 1..n {
                 if spans[idx + k].lower != entry.lower_tokens[k] {
                     matched = false;
                     break;
                 }
-                if k + 1 < n && !is_simple_word_gap(&text[spans[idx + k].end..spans[idx + k + 1].start]) {
-                    matched = false;
-                    break;
+            }
+            if matched {
+                for k in 0..n.saturating_sub(1) {
+                    if !is_simple_word_gap(&text[spans[idx + k].end..spans[idx + k + 1].start]) {
+                        matched = false;
+                        break;
+                    }
                 }
             }
             if matched {
@@ -316,14 +360,7 @@ impl DictationTextPipeline {
             || word_lower.len() < 4
             || !word_lower.bytes().all(|b| b.is_ascii_alphabetic())
             || is_common_english_word(word_lower)
-        {
-            return None;
-        }
-        // Never near-miss rewrite a word that is already an exact dictionary term.
-        if self
-            .entries
-            .iter()
-            .any(|e| e.lower_tokens.len() == 1 && e.lower_tokens[0] == word_lower)
+            || self.exact_single_words.contains(word_lower)
         {
             return None;
         }
@@ -382,9 +419,10 @@ pub fn remove_filler_words(text: &str) -> String {
     for (idx, span) in spans.iter().enumerate() {
         let raw = &text[span.start..span.end];
         if is_filler_token(&span.lower) {
-            // Preserve ALL-CAPS acronyms like "ER" or "UM" in normal mixed-case text.
+            // Preserve ALL-CAPS acronyms like "ER" or "UM" (including standalone `"ER"` or all-caps
+            // sentences like `"GO TO THE ER NOW."`, where 2-letter acronyms stay intact).
             let is_all_caps = raw.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
-            if !caseless && is_all_caps && raw.len() >= 2 {
+            if is_all_caps && raw.len() >= 2 && (!caseless || raw.len() == 2) {
                 continue;
             }
             // Don't strip if glued to a hyphenated compound (e.g. "um-hmm" or "er-diagram").
@@ -460,11 +498,14 @@ pub fn remove_filler_words(text: &str) -> String {
             }
         }
 
-        // Ensure a single space remains when joining two words across a mid-sentence removed filler.
+        // Ensure a single space remains when joining two words across a mid-sentence removed filler,
+        // without injecting a spurious space right after an opening bracket/quote (`(um, check)` -> `(check)`).
         if next_cursor < text.len() {
             let next_ch = text[next_cursor..].chars().next().unwrap();
             if !out.is_empty()
-                && !out.ends_with(|c: char| c.is_whitespace())
+                && !out.ends_with(|c: char| {
+                    c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\u{201c}')
+                })
                 && !matches!(next_ch, '.' | ',' | '?' | '!' | ';' | ':' | ')' | ']')
             {
                 out.push(' ');
@@ -536,14 +577,28 @@ fn consume_filler_trailing_punct(rest: &str, at_sentence_start: bool) -> (usize,
 fn normalize_cleaned_spacing(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = false;
-    for ch in s.trim().chars() {
+    let trimmed = s.trim();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
         if ch == ' ' || ch == '\t' {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
             }
         } else {
-            if prev_space && matches!(ch, '.' | ',' | '?' | '!' | ';' | ':') && out.ends_with(' ') {
+            let next_ch = chars.peek().copied();
+            // Do NOT collapse the space before dotfiles (`.env`), relative paths (`./foo`),
+            // ellipses (`...`), or `:port` tokens (`:8080`). Only remove stray spaces before
+            // standalone punctuation (followed by whitespace, closing punct, or end-of-string).
+            let should_pull_left = match ch {
+                ',' | '?' | '!' | ';' => true,
+                '.' | ':' => match next_ch {
+                    None => true,
+                    Some(nc) => nc.is_whitespace() || matches!(nc, ')' | ']' | '"' | '\u{201d}'),
+                },
+                _ => false,
+            };
+            if prev_space && should_pull_left && out.ends_with(' ') {
                 out.pop();
             }
             out.push(ch);
@@ -623,58 +678,55 @@ fn is_simple_word_gap(gap: &str) -> bool {
 
 /// Rough English phonetic sound key (inspired by Orca's `dictation-near-miss.ts`):
 /// normalizes common equivalent consonant spellings (`ph->f`, `c(e/i/y)->s`, `c/q->k`, `x->ks`,
-/// `z->s`, non-rhotic trailing `r`), collapses vowels to `a`, and deduplicates repeated letters.
-pub fn sound_key(lower_ascii: &str) -> String {
-    let bytes = lower_ascii.as_bytes();
-    let mut step1 = String::with_capacity(bytes.len());
+/// `z->s`, non-rhotic trailing `r`), collapses ASCII vowels to `a`, and deduplicates repeated chars.
+/// Unicode-safe on arbitrary UTF-8 input.
+pub fn sound_key(input: &str) -> String {
+    let lowered = input.to_lowercase();
+    let chars: Vec<char> = lowered.chars().collect();
+    let mut step1: Vec<char> = Vec::with_capacity(chars.len());
     let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'p' && i + 1 < bytes.len() && bytes[i + 1] == b'h' {
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == 'p' && i + 1 < chars.len() && chars[i + 1] == 'h' {
             step1.push('f');
             i += 2;
-        } else if b == b'c' {
-            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'e' | b'i' | b'y') {
+        } else if ch == 'c' {
+            if i + 1 < chars.len() && matches!(chars[i + 1], 'e' | 'i' | 'y') {
                 step1.push('s');
             } else {
                 step1.push('k');
             }
             i += 1;
-        } else if b == b'q' {
+        } else if ch == 'q' {
             step1.push('k');
             i += 1;
-        } else if b == b'x' {
-            step1.push_str("ks");
+        } else if ch == 'x' {
+            step1.push('k');
+            step1.push('s');
             i += 1;
-        } else if b == b'z' {
+        } else if ch == 'z' {
             step1.push('s');
             i += 1;
         } else {
-            step1.push(b as char);
+            step1.push(ch);
             i += 1;
         }
     }
 
-    // Drop non-rhotic `r` after vowel when not followed by another vowel.
-    let s1 = step1.as_bytes();
-    let mut step2 = String::with_capacity(s1.len());
-    for idx in 0..s1.len() {
-        let cur = s1[idx];
-        if cur == b'r'
+    // Drop non-rhotic `r` after ASCII vowel when not followed by another ASCII vowel,
+    // collapse ASCII vowel runs to 'a', and deduplicate consecutive characters in one pass.
+    let mut out = String::with_capacity(lowered.len());
+    let mut prev: Option<char> = None;
+    for idx in 0..step1.len() {
+        let cur = step1[idx];
+        if cur == 'r'
             && idx > 0
-            && is_ascii_vowel(s1[idx - 1])
-            && (idx + 1 >= s1.len() || !is_ascii_vowel(s1[idx + 1]))
+            && is_ascii_vowel_char(step1[idx - 1])
+            && (idx + 1 >= step1.len() || !is_ascii_vowel_char(step1[idx + 1]))
         {
             continue;
         }
-        step2.push(cur as char);
-    }
-
-    // Collapse vowel runs to 'a' and deduplicate consecutive characters.
-    let mut out = String::with_capacity(step2.len());
-    let mut prev: Option<char> = None;
-    for ch in step2.chars() {
-        let mapped = if is_ascii_vowel(ch as u8) { 'a' } else { ch };
+        let mapped = if is_ascii_vowel_char(cur) { 'a' } else { cur };
         if prev != Some(mapped) {
             out.push(mapped);
             prev = Some(mapped);
@@ -683,8 +735,8 @@ pub fn sound_key(lower_ascii: &str) -> String {
     out
 }
 
-fn is_ascii_vowel(b: u8) -> bool {
-    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+fn is_ascii_vowel_char(ch: char) -> bool {
+    matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'y')
 }
 
 fn levenshtein_ascii(a: &str, b: &str) -> usize {
@@ -739,6 +791,37 @@ pub fn primary_send_keyword(keyword_spec: &str) -> Option<String> {
         .into_iter()
         .next()
         .map(|(phrase, _)| phrase)
+}
+
+/// Formats up to `max_options` distinct configured spoken send keywords for UI hints
+/// (e.g. `"\"submit\" or \"send\""` for `"submit, send, send it"` with `max_options = 2`).
+pub fn format_send_keyword_options(keyword_spec: &str, max_options: usize) -> Option<String> {
+    if max_options == 0 {
+        return None;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut phrases: Vec<String> = Vec::new();
+    for (phrase, _) in parse_send_keywords(keyword_spec) {
+        let lower = phrase.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            continue;
+        }
+        seen.push(lower);
+        phrases.push(phrase);
+        if phrases.len() >= max_options {
+            break;
+        }
+    }
+    match phrases.as_slice() {
+        [] => None,
+        [only] => Some(format!("\"{only}\"")),
+        [first, second] => Some(format!("\"{first}\" or \"{second}\"")),
+        many => {
+            let quoted: Vec<String> = many.iter().map(|p| format!("\"{p}\"")).collect();
+            let last = quoted.last().cloned().unwrap_or_default();
+            Some(format!("{}, or {last}", quoted[..quoted.len() - 1].join(", ")))
+        }
+    }
 }
 
 fn parse_send_keywords(keyword_spec: &str) -> Vec<(String, Vec<String>)> {
@@ -798,15 +881,15 @@ pub fn match_trailing_send_keyword(
             continue;
         }
 
-        // Grammar guard for single-word keywords (e.g. "submit"):
-        // Never fire when the word is part of a hyphenated compound ("auto-submit"),
-        // preceded without a pause/comma by a grammatical connector ("to submit", "on submit",
-        // "the submit", "we submit", "and submit"), or acting as the verb of a question
-        // ("Did the form submit?", "Why didn't it submit?").
-        if k == 1 && start_idx > 0 {
+        // Grammar guard for both single-word ("submit", "send") and multi-word ("send it") keywords:
+        // Never fire when the keyword is part of a hyphenated compound ("auto-submit"),
+        // preceded without a pause/comma by a grammatical connector ("to send it", "don't send it",
+        // "we send it", "on submit", "and submit"), or acting as the verb of a question
+        // ("Did the form submit?", "Did you send it?").
+        if start_idx > 0 {
             let prev_span = &spans[start_idx - 1];
             let gap = &text[prev_span.end..spans[start_idx].start];
-            if is_grammatically_attached_single_keyword(text, &spans, start_idx, gap) {
+            if is_grammatically_attached_keyword(text, &spans, start_idx, spans.len() - 1, gap) {
                 continue;
             }
         }
@@ -821,14 +904,20 @@ pub fn match_trailing_send_keyword(
     None
 }
 
-fn is_grammatically_attached_single_keyword(
+fn is_grammatically_attached_keyword(
     text: &str,
     spans: &[WordSpan],
-    kw_idx: usize,
+    kw_start_idx: usize,
+    kw_end_idx: usize,
     gap: &str,
 ) -> bool {
     // Hyphenated compound word like "auto-submit" or "pre-submit" is never a standalone command.
     if gap.contains('-') && !gap.chars().any(char::is_whitespace) {
+        return true;
+    }
+
+    // Quoted mention like `say "submit"` or `“submit”` is referencing the word, not invoking it.
+    if gap.contains('"') || gap.contains('\u{201c}') {
         return true;
     }
 
@@ -844,7 +933,7 @@ fn is_grammatically_attached_single_keyword(
         return false;
     }
 
-    let prev = spans[kw_idx - 1].lower.as_str();
+    let prev = spans[kw_start_idx - 1].lower.as_str();
     const GRAMMAR_CONNECTORS: &[&str] = &[
         // Infinitive & prepositions
         "to", "on", "for", "of", "in", "at", "by", "with", "without", "before", "after", "upon",
@@ -855,6 +944,9 @@ fn is_grammatically_attached_single_keyword(
         "any", "no",
         // UI action verbs ("click send", "hit submit", "press send")
         "click", "clicks", "hit", "hits", "press", "presses", "tap", "taps",
+        // Speech, quoting & typing verbs / meta-mention nouns ("say submit", "saying send", "word submit")
+        "say", "says", "said", "saying", "speak", "speaks", "spoke", "spoken", "speaking",
+        "called", "type", "types", "typed", "typing", "word", "keyword", "keywords", "phrase",
         // Modals, auxiliaries, negators & prefixes
         "can", "cannot", "can't", "cant", "could", "couldn't", "will", "won't", "wont", "would",
         "wouldn't", "should", "shouldn't", "must", "may", "might", "do", "don't", "dont", "does",
@@ -869,13 +961,13 @@ fn is_grammatically_attached_single_keyword(
         return true;
     }
 
-    // Question verb guard: "Did the form submit?", "Why didn't it submit?", "Does Orca submit?"
+    // Question verb guard: "Did the form submit?", "Did you send it?", "Does Orca submit?"
     // When `?` is attached directly to the keyword with no prior pause/comma and the current
     // clause starts with a question/auxiliary word, the keyword is the sentence's verb.
-    let trailing = &text[spans[kw_idx].end..];
+    let trailing = &text[spans[kw_end_idx].end..];
     if trailing.trim_start().starts_with('?') {
         let mut clause_start = 0usize;
-        for idx in (0..kw_idx).rev() {
+        for idx in (0..kw_start_idx).rev() {
             let g = &text[spans[idx].end..spans[idx + 1].start];
             if g.chars().any(|c| matches!(c, '.' | '?' | '!' | '\n' | '\r')) {
                 clause_start = idx + 1;
@@ -1291,6 +1383,19 @@ mod tests {
         assert_eq!(match_trailing_send_keyword("Hello send it.", "   "), None);
         assert_eq!(primary_send_keyword("  send it , over "), Some("send it".into()));
         assert_eq!(primary_send_keyword("   "), None);
+        assert_eq!(
+            format_send_keyword_options("submit, send, send it", 2),
+            Some("\"submit\" or \"send\"".into())
+        );
+        assert_eq!(
+            format_send_keyword_options("submit, Submit, send", 2),
+            Some("\"submit\" or \"send\"".into())
+        );
+        assert_eq!(
+            format_send_keyword_options("over", 2),
+            Some("\"over\"".into())
+        );
+        assert_eq!(format_send_keyword_options("   ", 2), None);
     }
 
     #[test]
@@ -1324,6 +1429,15 @@ mod tests {
             "Wait until I click send.",
             "Don't hit submit.",
             "When I press send.",
+            "Before we're about to submit in the auto submission, it says like the way those do submit is say submit",
+            "The banner says submit.",
+            "She said send.",
+            "When saying submit.",
+            "Speak submit.",
+            "Type send.",
+            "The word submit.",
+            "The keyword send.",
+            "You can say \"submit\".",
         ] {
             assert_eq!(
                 match_trailing_send_keyword(natural, spec),
@@ -1342,6 +1456,9 @@ mod tests {
 
         let m = match_trailing_send_keyword("What is this error? Submit.", spec).unwrap();
         assert_eq!(m.stripped_prompt, "What is this error?");
+
+        let m = match_trailing_send_keyword("What did he say? Submit.", spec).unwrap();
+        assert_eq!(m.stripped_prompt, "What did he say?");
 
         let m = match_trailing_send_keyword("Yes, submit.", spec).unwrap();
         assert_eq!(m.stripped_prompt, "Yes");
@@ -1375,5 +1492,43 @@ mod tests {
         let m = match_trailing_send_keyword("Run the unit tests, send it.", spec).unwrap();
         assert_eq!(m.stripped_prompt, "Run the unit tests");
         assert_eq!(m.matched_keyword, "send it");
+
+        // Multi-word "send it" must ALSO respect the grammar guard in natural prose!
+        for natural_multi in [
+            "Please don't send it.",
+            "Did you send it?",
+            "I forgot to send it.",
+            "Wait until we send it.",
+            "Why didn't you send it?",
+        ] {
+            assert_eq!(
+                match_trailing_send_keyword(natural_multi, spec),
+                None,
+                "natural sentence `{natural_multi}` must NOT trigger 'send it'"
+            );
+        }
+    }
+
+    #[test]
+    fn filler_removal_preserves_dotfiles_paths_ports_acronyms_and_parens_and_sound_key_is_utf8_safe()
+    {
+        assert_eq!(
+            remove_filler_words("Um, edit .env and ./scripts/test.sh"),
+            "Edit .env and ./scripts/test.sh"
+        );
+        assert_eq!(
+            remove_filler_words("Um, check :8080 please."),
+            "Check :8080 please."
+        );
+        assert_eq!(remove_filler_words("ER"), "ER");
+        assert_eq!(remove_filler_words("GO TO THE ER NOW."), "GO TO THE ER NOW.");
+        assert_eq!(
+            remove_filler_words("We should (um, check) this."),
+            "We should (check) this."
+        );
+        // UTF-8 safety in sound_key (no mojibake or byte truncation)
+        let key = sound_key("Café");
+        assert!(key.contains('é'), "expected preserved UTF-8 char in `{key}`");
+        assert_eq!(sound_key("PHARMACY"), sound_key("pharmacy"));
     }
 }

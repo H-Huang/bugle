@@ -87,8 +87,9 @@ pub(crate) use context_engine::{
     SentContextTracker, ToolOverrides, ToolRouteState, TranscriptAttachment, TriggerEngine,
     VoiceHotkeyAction,
 };
-pub use dictation_core::diarization::{diarize_timed_turns, DiarizedTurn};
-pub(crate) use dictation_core::diarization::{SpeakerClusterer, SpeakerEmbedder};
+pub use call_core::{diarize_timed_turns, DiarizedTurn};
+pub(crate) use call_core::SpeakerClusterer;
+pub(crate) use dictation_core::SpeakerEmbedder;
 pub(crate) use parking_lot::{Mutex, RwLock};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) use perception::configure_hud_window;
@@ -1009,8 +1010,14 @@ pub fn run() {
                 if let Some(state) = window.try_state::<AppState>() {
                     if window.label() == "main" {
                         state.hud_focused.store(*focused, Ordering::Relaxed);
-                        if !*focused {
-                            state.prompt_bar_focused.store(false, Ordering::Relaxed);
+                        // Keep `prompt_bar_focused` intact across window blur/focus transitions:
+                        // `is_prompt_bar_dictation_target_active` already gates on `hud_focused`,
+                        // and macOS WKWebView preserves `document.activeElement === input` across
+                        // window reactivation without re-firing `<input onFocus>`.
+                        if *focused && state.prompt_bar_focused.load(Ordering::Relaxed) {
+                            crate::always_on_voice::release_auto_armed_live_dictation_for_prompt_bar(
+                                state.inner(),
+                            );
                         }
                         let _ = crate::always_on_voice::emit_always_on_voice_status(state.inner());
                     } else if window.label() == crate::anchor_pill::ANCHOR_PILL_WINDOW_LABEL {
@@ -1155,7 +1162,6 @@ pub fn run() {
             my_data::query_my_data_timeline,
             my_data::clear_my_data_store,
             my_data::open_my_data_path,
-            fast_action::run_fast_action,
             fast_action::execute_fast_action_click,
         ])
         .build(tauri::generate_context!())

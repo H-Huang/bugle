@@ -227,13 +227,13 @@ pub(crate) fn spawn_whisper_preload(state: AppState, delay_startup: bool) {
         let _ = tokio::task::spawn_blocking(move || prewarm_streaming_whisper_model(&stream_cfg))
             .await;
 
-        // Step 2: Ensure lightweight CPU helpers (Silero VAD + Smart Turn v3.2).
+        // Step 2: Ensure lightweight CPU helpers (Silero VAD + Smart Turn).
         if let Err(err) = ensure_silero_vad_model().await {
             tracing::warn!(%err, "background Silero VAD model setup skipped (falling back to energy VAD)");
         }
         if stt_cfg.ask_auto_send_enabled {
             if let Err(err) = ensure_smart_turn_model().await {
-                tracing::warn!(%err, "background Smart Turn v3 model setup skipped (falling back to linguistic scoring)");
+                tracing::warn!(%err, "background Smart Turn model setup skipped (falling back to linguistic scoring)");
             }
         }
 
@@ -604,6 +604,29 @@ pub(crate) fn spawn_audio_level_poller(state: AppState) {
     });
 }
 
+/// Preserves previously enriched granular sub-context (`context_label` / `context_key`) when a
+/// poll for the exact same non-redacted `(pid, app_name, window_title, url)` transiently misses
+/// enrichment (e.g. brief CLI/AX timeout), preventing focused-context flicker in the HUD.
+pub(crate) fn preserve_granular_context_on_transient_miss(
+    prev: Option<&shared_types::ActiveWindowInfo>,
+    next: &mut shared_types::ActiveWindowInfo,
+) {
+    let Some(prev) = prev else {
+        return;
+    };
+    if next.context_key.is_some() || next.context_label.is_some() {
+        return;
+    }
+    let same_window = prev.pid == next.pid
+        && prev.app_name == next.app_name
+        && prev.window_title == next.window_title
+        && prev.url == next.url;
+    if same_window {
+        next.context_label = prev.context_label.clone();
+        next.context_key = prev.context_key.clone();
+    }
+}
+
 pub(crate) fn spawn_focused_window_poller(state: AppState) {
     struct PendingContextLog {
         window: shared_types::ActiveWindowInfo,
@@ -657,10 +680,18 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                 })
                 .await;
 
-                if let Ok((scrubbed, redaction_reason)) = win_res {
+                if let Ok((mut scrubbed, redaction_reason)) = win_res {
                     if !scrubbed.app_name.trim().is_empty()
                         || !scrubbed.window_title.trim().is_empty()
                     {
+                        let redacted = redaction_reason.is_some();
+                        if !redacted {
+                            let prev_focused = state.focused_window.read().clone();
+                            preserve_granular_context_on_transient_miss(
+                                prev_focused.as_ref(),
+                                &mut scrubbed,
+                            );
+                        }
                         let now_enricher = matched_context_enricher_id(&scrubbed);
                         if now_enricher.is_some() && now_enricher != last_enricher_id {
                             // Switching INTO an app backed by a cached context enricher adapter:
@@ -673,7 +704,6 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                             );
                         }
                         last_enricher_id = now_enricher;
-                        let redacted = redaction_reason.is_some();
                         current_redacted = redacted;
                         state.audio.set_dev_ring_privacy_paused(redacted);
                         let key = (
@@ -844,7 +874,7 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                 }
                                 followup_check_at = Some(
                                     tokio::time::Instant::now()
-                                        + std::time::Duration::from_millis(420),
+                                        + std::time::Duration::from_millis(250),
                                 );
                                 run_now = true;
                             }
@@ -856,7 +886,7 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                 }
                                 followup_check_at = Some(
                                     tokio::time::Instant::now()
-                                        + std::time::Duration::from_millis(420),
+                                        + std::time::Duration::from_millis(250),
                                 );
                                 run_now = true;
                             }
@@ -868,7 +898,7 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                 }
                                 followup_check_at = Some(
                                     tokio::time::Instant::now()
-                                        + std::time::Duration::from_millis(420),
+                                        + std::time::Duration::from_millis(250),
                                 );
                                 run_now = true;
                             }
@@ -1617,5 +1647,78 @@ pub(crate) fn show_window(app: &AppHandle) {
             let cfg = st.settings.read().clone();
             apply_window_platform_flags(app, &win, &cfg);
         }
+    }
+}
+
+#[cfg(test)]
+mod focused_window_tests {
+    use super::preserve_granular_context_on_transient_miss;
+    use shared_types::ActiveWindowInfo;
+
+    fn orca_window(label: Option<&str>, key: Option<&str>) -> ActiveWindowInfo {
+        ActiveWindowInfo {
+            app_name: "Orca".to_string(),
+            window_title: "● Orca".to_string(),
+            pid: Some(9354),
+            context_label: label.map(str::to_string),
+            context_key: key.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preserves_granular_context_on_transient_enricher_miss_for_same_window() {
+        let prev = orca_window(
+            Some("computer-hud / main · Improving UI"),
+            Some("orca:wt-1|pane:tab-a"),
+        );
+        let mut next = orca_window(None, None);
+        preserve_granular_context_on_transient_miss(Some(&prev), &mut next);
+        assert_eq!(
+            next.context_label.as_deref(),
+            Some("computer-hud / main · Improving UI")
+        );
+        assert_eq!(next.context_key.as_deref(), Some("orca:wt-1|pane:tab-a"));
+    }
+
+    #[test]
+    fn does_not_carry_stale_context_when_window_or_tab_title_changes() {
+        let prev = ActiveWindowInfo {
+            app_name: "Slack".to_string(),
+            window_title: "#general - Acme - Slack".to_string(),
+            pid: Some(42),
+            context_label: Some("Acme / #general".to_string()),
+            context_key: Some("slack:acme:general".to_string()),
+            ..Default::default()
+        };
+        let mut next = ActiveWindowInfo {
+            app_name: "Slack".to_string(),
+            window_title: "#random - Acme - Slack".to_string(),
+            pid: Some(42),
+            context_label: None,
+            context_key: None,
+            ..Default::default()
+        };
+        preserve_granular_context_on_transient_miss(Some(&prev), &mut next);
+        assert_eq!(next.context_label, None);
+        assert_eq!(next.context_key, None);
+    }
+
+    #[test]
+    fn does_not_overwrite_new_granular_context() {
+        let prev = orca_window(
+            Some("computer-hud / main · Tab A"),
+            Some("orca:wt-1|pane:tab-a"),
+        );
+        let mut next = orca_window(
+            Some("computer-hud / main · Tab B"),
+            Some("orca:wt-1|pane:tab-b"),
+        );
+        preserve_granular_context_on_transient_miss(Some(&prev), &mut next);
+        assert_eq!(
+            next.context_label.as_deref(),
+            Some("computer-hud / main · Tab B")
+        );
+        assert_eq!(next.context_key.as_deref(), Some("orca:wt-1|pane:tab-b"));
     }
 }

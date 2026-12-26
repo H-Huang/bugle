@@ -552,38 +552,20 @@ pub(crate) fn maybe_start_live_dictation(
         let mut last_injected_at: Option<std::time::Instant> = None;
         let mut last_word_injected_at: Option<std::time::Instant> = None;
         let mut current_dictates_to_app = true;
-        let mut pending_ask_keyword_confirm: Option<(usize, String, String)> = None;
-        let mut ask_first_speech_samples: Option<usize> = None;
-        let mut ask_last_speech_samples: usize = 0;
-        let mut ask_last_speech_at: Option<std::time::Instant> = None;
-        let mut ask_last_transcribed_samples: usize = 0;
-        let mut ask_last_eval_samples: usize = 0;
-        let mut ask_last_eval_text = String::new();
-        let mut ask_hold_retry_at_ms: Option<u64> = None;
-        let mut ask_countdown: Option<AskAutoSendCountdown> = None;
-        let mut ask_amend_prefix: Option<String> = None;
-        let mut last_auto_sent_ask: Option<LastAutoSentAsk> = None;
-        let mut dictation_countdown: Option<DictationAutoSubmitCountdown> = None;
-        let mut recently_interrupted_dictation_countdown: Option<(
-            DictationAutoSubmitCountdown,
-            std::time::Instant,
-        )> = None;
-        let mut first_user_interaction_at: Option<std::time::Instant> = None;
-        let mut explicit_auto_send_cancel = false;
-        let mut pending_dictation_keyword_confirm: Option<(usize, usize, String, String, dictation_core::SubmitKeyKind)> = None;
-        let mut dictation_first_speech_samples: Option<usize> = None;
-        let mut dictation_last_speech_samples: usize = 0;
-        let mut dictation_last_speech_at: Option<std::time::Instant> = None;
-        let mut dictation_last_transcribed_samples: usize = 0;
-        let mut dictation_last_eval_samples: usize = 0;
-        let mut dictation_last_eval_text = String::new();
-        let mut last_avg_token_prob: Option<f32> = None;
-        let mut dictation_hold_retry_at_ms: Option<u64> = None;
-        let mut auto_send_suppressed_until_speech = false;
+        let mut auto_fsm: dictation_core::AutoSubmitStateMachine<
+            ExternalSubmitTarget,
+            std::collections::HashSet<String>,
+        > = dictation_core::AutoSubmitStateMachine::new();
         let mut auto_armed_last_activity_at = std::time::Instant::now();
         let mut current_win = initial_win;
+        let mut last_engine_snapshot_sig: (usize, usize, usize, usize, usize) =
+            (usize::MAX, 0, 0, 0, 0);
         let mut current_orca_pane = if adapters::orca::is_orca_app(&current_win) {
-            adapters::current_cached_orca_pane_target()
+            current_win
+                .context_key
+                .as_deref()
+                .and_then(adapters::orca::parse_orca_pane_from_context_key)
+                .or_else(adapters::current_cached_orca_pane_target)
         } else {
             None
         };
@@ -610,23 +592,12 @@ pub(crate) fn maybe_start_live_dictation(
 
         while !stop_clone.load(Ordering::Relaxed) {
             if cancel_auto_send_clone.swap(false, Ordering::SeqCst) {
-                let mut cancelled = false;
-                if ask_countdown.take().is_some() {
+                let cleared = auto_fsm.cancel_explicit();
+                if cleared.ask {
                     set_ask_card_countdown_metadata(&st, &current_card_id, None);
-                    cancelled = true;
                 }
-                if dictation_countdown.take().is_some() {
+                if cleared.external {
                     set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
-                    cancelled = true;
-                }
-                pending_ask_keyword_confirm = None;
-                pending_dictation_keyword_confirm = None;
-                recently_interrupted_dictation_countdown = None;
-                ask_hold_retry_at_ms = None;
-                dictation_hold_retry_at_ms = None;
-                if cancelled {
-                    auto_send_suppressed_until_speech = true;
-                    explicit_auto_send_cancel = true;
                 }
             }
             if split_episode_clone.swap(false, Ordering::SeqCst) {
@@ -700,15 +671,57 @@ pub(crate) fn maybe_start_live_dictation(
                 engine.reset_for_context_switch(split_sample_count);
                 last_injected_at = None;
                 last_word_injected_at = None;
-                recently_interrupted_dictation_countdown = None;
-                first_user_interaction_at = None;
-                explicit_auto_send_cancel = false;
+                auto_fsm.recently_interrupted_external = None;
+                auto_fsm.first_user_interaction_at = None;
+                auto_fsm.explicit_cancel = false;
                 user_touched_clone.store(false, Ordering::Relaxed);
                 last_sample_count = split_sample_count;
                 typed_clone.lock().clear();
                 *engine_snapshot_clone.lock() = engine.clone();
             }
             if st.hud_focused.load(Ordering::Relaxed) {
+                // If this is an auto-armed external session and the user focused the HUD's
+                // PromptBar (or left the HUD focused past the idle standby timeout), release
+                // the external session back to VAD standby immediately instead of holding the
+                // microphone hostage in a pause loop.
+                if auto_armed {
+                    let prompt_bar_wants_mic = is_prompt_bar_dictation_target_active(&st);
+                    let standby_secs = st
+                        .settings
+                        .read()
+                        .stt
+                        .always_on_idle_standby_secs
+                        .clamp(2, 30);
+                    let idle_timed_out = auto_fsm.is_external_idle_for_standby()
+                        && auto_armed_last_activity_at.elapsed()
+                            >= std::time::Duration::from_secs(standby_secs);
+                    if prompt_bar_wants_mic || idle_timed_out {
+                        let typed = engine.typed_text.trim().to_string();
+                        if typed.is_empty() {
+                            st.dismiss_card(&current_card_id);
+                        } else {
+                            {
+                                let mut guard = st.cards.write();
+                                if let Some(c) =
+                                    guard.iter_mut().find(|c| c.id == current_card_id)
+                                {
+                                    c.subtitle = Some(format!("Dictated into {current_display}"));
+                                }
+                            }
+                            st.finish_card_if_streaming(
+                                &current_card_id,
+                                HudCardStatus::Done,
+                                Some(typed),
+                            );
+                        }
+                        stop_clone.store(true, Ordering::Relaxed);
+                        crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                            st.clone(),
+                            stop_clone.clone(),
+                        );
+                        break;
+                    }
+                }
                 // Pause live dictation while the user has keyboard focus inside the HUD itself
                 // (e.g., typing a Flag comment, fixing a transcript, or editing Settings) so
                 // mechanical keyclicks never wake Whisper and OS injection never steals focus.
@@ -752,10 +765,20 @@ pub(crate) fn maybe_start_live_dictation(
                         current_meta = next_meta.clone();
                         current_win = latest_win.clone();
                         if adapters::orca::is_orca_app(&current_win) {
-                            current_orca_pane = adapters::current_cached_orca_pane_target();
+                            current_orca_pane = current_win
+                                .context_key
+                                .as_deref()
+                                .and_then(adapters::orca::parse_orca_pane_from_context_key)
+                                .or_else(adapters::current_cached_orca_pane_target);
                         }
                         current_display = next_display.clone();
                         current_context_key = latest_key;
+                        if let Some(cd) = auto_fsm.external_countdown.as_mut() {
+                            cd.target.target_display = current_display.clone();
+                            if cd.target.orca_pane.is_none() {
+                                cd.target.orca_pane = current_orca_pane.clone();
+                            }
+                        }
                         *target_app_name_clone.lock() = current_display.clone();
                         *target_context_key_clone.lock() = current_context_key.clone();
                         let updated = {
@@ -767,6 +790,12 @@ pub(crate) fn maybe_start_live_dictation(
                                 {
                                     for (k, v) in src {
                                         dst.insert(k.clone(), v.clone());
+                                    }
+                                    if dst.contains_key("autoSendTarget") {
+                                        dst.insert(
+                                            "autoSendTarget".to_string(),
+                                            json!(next_display),
+                                        );
                                     }
                                 } else {
                                     c.metadata = next_meta;
@@ -835,7 +864,7 @@ pub(crate) fn maybe_start_live_dictation(
                     // context immediately instead of dropping the countdown!
                     let mut accelerated_status: Option<(&'static str, String)> = None;
                     if !current_dictates_to_app {
-                        if let Some(fired) = ask_countdown.take() {
+                        if let Some(fired) = auto_fsm.ask_countdown.take() {
                             set_ask_card_countdown_metadata(&st, &current_card_id, None);
                             if cur_stt_cfg.auto_submit_accelerate_on_switch
                                 && !fired.prompt.trim().is_empty()
@@ -871,33 +900,15 @@ pub(crate) fn maybe_start_live_dictation(
                             }
                         }
                     } else if cur_stt_cfg.auto_submit_accelerate_on_switch
-                        && !explicit_auto_send_cancel
+                        && !auto_fsm.explicit_cancel
                     {
-                        const SWITCH_GESTURE_GRACE_MS: u128 = 650;
-                        let recovered_cd = dictation_countdown.take().or_else(|| {
-                            recently_interrupted_dictation_countdown
-                                .take()
-                                .filter(|(_, at)| at.elapsed().as_millis() <= SWITCH_GESTURE_GRACE_MS)
-                                .map(|(cd, _)| cd)
-                        });
+                        let now = std::time::Instant::now();
+                        let recovered_cd = auto_fsm.take_external_countdown_for_switch(now);
                         if recovered_cd.is_some() {
                             set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
                         }
-                        // Also accelerate when the user finished a syntactically complete prompt
-                        // in an AutoSubmit target and immediately switched panes/apps before the
-                        // 400ms silence gate or pause-polish finished arming the countdown.
                         let switch_cd = recovered_cd.or_else(|| {
-                            if !had_prev_text {
-                                return None;
-                            }
-                            let interaction_was_prior_edit = first_user_interaction_at
-                                .is_some_and(|at| at.elapsed().as_millis() > SWITCH_GESTURE_GRACE_MS);
-                            if interaction_was_prior_edit {
-                                return None;
-                            }
-                            let recent_speech_ok = dictation_last_speech_at
-                                .is_some_and(|t| t.elapsed().as_secs() <= 8);
-                            if !recent_speech_ok {
+                            if !had_prev_text || !auto_fsm.eligible_for_switch_fallback(now) {
                                 return None;
                             }
                             let prev_submit_res =
@@ -917,7 +928,7 @@ pub(crate) fn maybe_start_live_dictation(
                                 return None;
                             }
                             Some(DictationAutoSubmitCountdown {
-                                started_at: std::time::Instant::now(),
+                                started_at: now,
                                 total_ms: 0,
                                 armed_only: true,
                                 typed_text: prev_text.clone(),
@@ -925,9 +936,11 @@ pub(crate) fn maybe_start_live_dictation(
                                 used_smart_turn: false,
                                 submit_key: prev_submit_res.submit_key,
                                 can_accelerate_on_switch: true,
-                                target_pid: current_pid,
-                                target_display: current_display.clone(),
-                                orca_pane: current_orca_pane.clone(),
+                                target: ExternalSubmitTarget {
+                                    target_pid: current_pid,
+                                    target_display: current_display.clone(),
+                                    orca_pane: current_orca_pane.clone(),
+                                },
                             })
                         });
                         if let Some(cd) = switch_cd {
@@ -938,18 +951,18 @@ pub(crate) fn maybe_start_live_dictation(
                                     dispatch_submit_via_adapter(
                                         &st.adapter_registry,
                                         &current_win,
-                                        cd.orca_pane
+                                        cd.target
+                                            .orca_pane
                                             .as_ref()
                                             .map(|(wt, pk)| (wt.as_str(), pk.as_deref())),
                                     )
                                     .await
                                 {
                                     adapter_delivered
-                                } else if cd.target_pid.is_some() && cd.target_pid != latest_win.pid
+                                } else if cd.target.target_pid.is_some()
+                                    && cd.target.target_pid != latest_win.pid
                                 {
-                                    // Cross-app switch: post Return strictly to prev_pid without
-                                    // stealing focus from the newly selected app.
-                                    let pid = cd.target_pid;
+                                    let pid = cd.target.target_pid;
                                     tokio::task::spawn_blocking(move || {
                                         press_submit_key_in_app(pid, use_cmd_enter, true)
                                     })
@@ -959,10 +972,10 @@ pub(crate) fn maybe_start_live_dictation(
                                     false
                                 };
                                 tracing::info!(
-                                    target = %cd.target_display,
+                                    target = %cd.target.target_display,
                                     delivered,
-                                    same_pid = cd.target_pid == latest_win.pid,
-                                    had_orca_pane = cd.orca_pane.is_some(),
+                                    same_pid = cd.target.target_pid == latest_win.pid,
+                                    had_orca_pane = cd.target.orca_pane.is_some(),
                                     "accelerated external dictation submit on context switch"
                                 );
                                 if delivered {
@@ -978,7 +991,7 @@ pub(crate) fn maybe_start_live_dictation(
                                 }
                             }
                         }
-                    } else if dictation_countdown.take().is_some() {
+                    } else if auto_fsm.external_countdown.take().is_some() {
                         set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
                     }
 
@@ -1126,7 +1139,7 @@ pub(crate) fn maybe_start_live_dictation(
                             })
                             .await
                             .unwrap_or_default();
-                            let pcm_for_dev = tail_repro_pcm(&pcm_tail);
+                            let pcm_for_dev = pcm_tail.clone();
                             let dev_typed = rec.typed_text.clone();
                             let dev_raw = rec.last_transcript.clone();
                             let dev_dropped = rec.dropped_words.clone();
@@ -1204,35 +1217,13 @@ pub(crate) fn maybe_start_live_dictation(
                     engine.reset_for_context_switch(live_sample_count);
                     last_injected_at = None;
                     last_word_injected_at = None;
-                    pending_ask_keyword_confirm = None;
-                    ask_first_speech_samples = None;
-                    ask_last_speech_samples = 0;
-                    ask_last_speech_at = None;
-                    ask_last_transcribed_samples = 0;
-                    ask_last_eval_samples = 0;
-                    ask_last_eval_text.clear();
-                    ask_hold_retry_at_ms = None;
-                    if ask_countdown.take().is_some() {
+                    let cleared = auto_fsm.reset_all();
+                    if cleared.ask {
                         set_ask_card_countdown_metadata(&st, &current_card_id, None);
                     }
-                    if dictation_countdown.take().is_some() {
+                    if cleared.external {
                         set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
                     }
-                    recently_interrupted_dictation_countdown = None;
-                    first_user_interaction_at = None;
-                    explicit_auto_send_cancel = false;
-                    pending_dictation_keyword_confirm = None;
-                    dictation_first_speech_samples = None;
-                    dictation_last_speech_samples = 0;
-                    dictation_last_speech_at = None;
-                    dictation_last_transcribed_samples = 0;
-                    dictation_last_eval_samples = 0;
-                    dictation_last_eval_text.clear();
-                    last_avg_token_prob = None;
-                    dictation_hold_retry_at_ms = None;
-                    auto_send_suppressed_until_speech = false;
-                    ask_amend_prefix = None;
-                    last_auto_sent_ask = None;
                     send_ask_requested_clone.store(false, Ordering::SeqCst);
                     cancel_auto_send_clone.store(false, Ordering::SeqCst);
                     user_touched_clone.store(false, Ordering::Relaxed);
@@ -1246,7 +1237,11 @@ pub(crate) fn maybe_start_live_dictation(
 
                     current_win = latest_win.clone();
                     current_orca_pane = if adapters::orca::is_orca_app(&current_win) {
-                        adapters::current_cached_orca_pane_target()
+                        current_win
+                            .context_key
+                            .as_deref()
+                            .and_then(adapters::orca::parse_orca_pane_from_context_key)
+                            .or_else(adapters::current_cached_orca_pane_target)
                     } else {
                         None
                     };
@@ -1292,11 +1287,11 @@ pub(crate) fn maybe_start_live_dictation(
                     &current_win,
                     &cur_stt_cfg,
                 );
-                let had_cd = dictation_countdown.take().is_some();
+                let had_cd = auto_fsm.external_countdown.take().is_some();
                 if had_cd {
                     set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
                 }
-                pending_dictation_keyword_confirm = None;
+                auto_fsm.pending_external_keyword = None;
                 let draft = engine.typed_text.trim().to_string();
                 if !draft.is_empty() || had_cd {
                     let strip_plan = active_ask_send_keyword(&cur_stt_cfg).and_then(|kw| {
@@ -1315,18 +1310,7 @@ pub(crate) fn maybe_start_live_dictation(
                     if delivered {
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
-                        recently_interrupted_dictation_countdown = None;
-                        first_user_interaction_at = None;
-                        explicit_auto_send_cancel = false;
-                        dictation_first_speech_samples = None;
-                        dictation_last_speech_samples = 0;
-                        dictation_last_speech_at = None;
-                        dictation_last_transcribed_samples = 0;
-                        dictation_last_eval_samples = 0;
-                        dictation_last_eval_text.clear();
-                        last_avg_token_prob = None;
-                        dictation_hold_retry_at_ms = None;
-                        auto_send_suppressed_until_speech = false;
+                        auto_fsm.reset_external_episode();
                         let send_now_prompt = initial_prompt_clone.lock().clone();
                         if auto_armed {
                             seal_submitted_dictation_card_only(
@@ -1428,7 +1412,7 @@ pub(crate) fn maybe_start_live_dictation(
                     AskKeywordStripOutcome::Unchanged(t) => t,
                 };
                 let final_question =
-                    combine_ask_amend_prompt(ask_amend_prefix.as_deref(), &final_question);
+                    combine_ask_amend_prompt(auto_fsm.ask_amend_prefix.as_deref(), &final_question);
                 if !final_question.trim().is_empty() {
                     let sent_prompt = final_question.trim().to_string();
                     let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
@@ -1451,19 +1435,10 @@ pub(crate) fn maybe_start_live_dictation(
                     );
                     last_sample_count = reset_sample_count;
                     engine.reset_for_context_switch(reset_sample_count);
-                    pending_ask_keyword_confirm = None;
-                    ask_first_speech_samples = None;
-                    ask_last_speech_samples = 0;
-                    ask_last_speech_at = None;
-                    ask_last_transcribed_samples = 0;
-                    ask_last_eval_samples = 0;
-                    ask_last_eval_text.clear();
-                    ask_hold_retry_at_ms = None;
-                    if ask_countdown.take().is_some() {
+                    if auto_fsm.reset_ask_episode() {
                         set_ask_card_countdown_metadata(&st, &current_card_id, None);
                     }
-                    ask_amend_prefix = None;
-                    last_auto_sent_ask = None;
+                    auto_fsm.last_auto_sent_ask = None;
                     typed_clone.lock().clear();
                     *engine_snapshot_clone.lock() = engine.clone();
                     let updated = {
@@ -1552,7 +1527,7 @@ pub(crate) fn maybe_start_live_dictation(
 
             // Continuous Ask HUD mode (e.g., Orca -> Chrome):
             // 1. Confirm trailing voice send keyword after 250ms quiet tail.
-            // 2. Smart Auto-Send (Smart Turn v3 + linguistic completeness + desktop cues) with
+            // 2. Smart Auto-Send (Smart Turn + linguistic completeness + desktop cues) with
             //    cancellable countdown and 1.8s Continue-to-Amend recovery.
             if !current_dictates_to_app {
                 let (cur_stt_cfg, cur_hotkeys) = {
@@ -1568,68 +1543,41 @@ pub(crate) fn maybe_start_live_dictation(
                     && dictation_core::compute_rms(recent_chunk) >= speech_gate)
                     || (!recent_scan.is_empty() && engine.has_speech_in_slice(recent_scan));
 
+                let now = std::time::Instant::now();
                 if recent_is_speech {
-                    auto_armed_last_activity_at = std::time::Instant::now();
-                    auto_send_suppressed_until_speech = false;
-                    if ask_first_speech_samples.is_none() {
-                        ask_first_speech_samples = Some(sample_count);
-                    }
-                    ask_last_speech_samples = sample_count;
-                    ask_last_speech_at = Some(std::time::Instant::now());
-                    ask_hold_retry_at_ms = None;
-                    if ask_countdown.take().is_some() {
+                    auto_armed_last_activity_at = now;
+                    let (cleared_ask_cd, amend_win) = auto_fsm.on_ask_speech(sample_count, now);
+                    if cleared_ask_cd {
                         set_ask_card_countdown_metadata(&st, &current_card_id, None);
                     }
-                    // Continue-to-Amend: if the user resumes speaking within 1.8s of an
-                    // automatic send, abort the partial LLM stream and combine the prompt!
-                    if let Some(prev_sent) = last_auto_sent_ask.take() {
-                        if prev_sent.sent_at.elapsed().as_millis()
-                            <= ASK_AUTO_SEND_AMEND_WINDOW_MS as u128
-                        {
-                            tracing::info!(
-                                prev_prompt = %prev_sent.prompt,
-                                "continuous Ask Continue-to-Amend triggered — aborting partial stream"
-                            );
-                            abort_recent_auto_sent_ask(&st, &prev_sent.pre_send_card_ids);
-                            ask_amend_prefix = Some(prev_sent.prompt);
-                        }
+                    if let Some(prev_sent) = amend_win {
+                        tracing::info!(
+                            prev_prompt = %prev_sent.prompt,
+                            "continuous Ask Continue-to-Amend triggered — aborting partial stream"
+                        );
+                        abort_recent_auto_sent_ask(&st, &prev_sent.meta);
+                        auto_fsm.ask_amend_prefix = Some(prev_sent.prompt);
                     }
-                } else if let Some(ref prev_sent) = last_auto_sent_ask {
-                    if prev_sent.sent_at.elapsed().as_millis()
-                        > ASK_AUTO_SEND_AMEND_WINDOW_MS as u128
-                    {
-                        last_auto_sent_ask = None;
-                    }
+                } else {
+                    auto_fsm.expire_ask_amend_window(now);
                 }
 
-                if let Some((seen_at_samples, ref _matched_kw, ref stripped_prompt)) =
-                    pending_ask_keyword_confirm.clone()
+                let ask_tail_quiet = pcm_slice.len() >= dictation_core::KEYWORD_QUIET_TAIL_SAMPLES
+                    && dictation_core::compute_rms(
+                        &pcm_slice[pcm_slice.len() - dictation_core::KEYWORD_QUIET_TAIL_SAMPLES..],
+                    ) < speech_gate;
+                if let Some(confirmed_kw) =
+                    auto_fsm.poll_pending_ask_keyword(sample_count, ask_tail_quiet)
                 {
-                    let tail_quiet_samples: usize = 4_000;
-                    let tail_start = pcm_slice.len().saturating_sub(tail_quiet_samples);
-                    let tail_is_quiet = pcm_slice.len() >= tail_quiet_samples
-                        && dictation_core::compute_rms(&pcm_slice[tail_start..]) < speech_gate;
-                    if tail_is_quiet
-                        && sample_count.saturating_sub(seen_at_samples) >= tail_quiet_samples
-                        && !stripped_prompt.trim().is_empty()
-                    {
+                    if !confirmed_kw.prompt.trim().is_empty() {
                         let prompt = combine_ask_amend_prompt(
-                            ask_amend_prefix.as_deref(),
-                            stripped_prompt.trim(),
+                            auto_fsm.ask_amend_prefix.as_deref(),
+                            confirmed_kw.prompt.trim(),
                         );
-                        pending_ask_keyword_confirm = None;
-                        ask_first_speech_samples = None;
-                        ask_last_speech_samples = 0;
-                        ask_last_speech_at = None;
-                        ask_last_transcribed_samples = 0;
-                        ask_last_eval_samples = 0;
-                        ask_last_eval_text.clear();
-                        ask_hold_retry_at_ms = None;
-                        if ask_countdown.take().is_some() {
+                        if auto_fsm.reset_ask_episode() {
                             set_ask_card_countdown_metadata(&st, &current_card_id, None);
                         }
-                        ask_amend_prefix = None;
-                        last_auto_sent_ask = None;
+                        auto_fsm.last_auto_sent_ask = None;
                         let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
                             TranscriptSegment::new(
                                 TranscriptSpeaker::User,
@@ -1677,82 +1625,71 @@ pub(crate) fn maybe_start_live_dictation(
                 }
 
                 // Active Smart Auto-Send countdown check: fire once the timer completes cleanly.
-                if let Some(cd) = ask_countdown.as_ref() {
-                    if cd.started_at.elapsed().as_millis() >= cd.total_ms as u128 {
-                        let fired = ask_countdown.take().unwrap();
-                        set_ask_card_countdown_metadata(&st, &current_card_id, None);
-                        let pre_send_card_ids: std::collections::HashSet<String> =
-                            st.cards.read().iter().map(|c| c.id.clone()).collect();
-                        tracing::info!(
-                            score = format!("{:.2}", fired.score),
-                            smart_turn = fired.used_smart_turn,
-                            prompt = %fired.prompt,
-                            "continuous Ask Smart Auto-Send firing"
-                        );
-                        let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
-                            TranscriptSegment::new(
-                                TranscriptSpeaker::User,
-                                TranscriptSource::PushToTalk,
-                                fired.prompt.clone(),
-                            ),
-                        ));
-                        spawn_route_prompt_with_capture(
-                            st.clone(),
-                            Some(fired.prompt.clone()),
-                            None,
-                            Some(AgentTargetKind::DirectVlm),
-                            None,
-                            "voice".to_string(),
-                            None,
-                            Vec::new(),
-                            None,
-                        );
-                        last_auto_sent_ask = Some(LastAutoSentAsk {
-                            sent_at: std::time::Instant::now(),
-                            prompt: fired.prompt,
-                            pre_send_card_ids,
-                        });
-                        ask_amend_prefix = None;
-                        ask_first_speech_samples = None;
-                        ask_last_speech_samples = 0;
-                        ask_last_speech_at = None;
-                        ask_last_transcribed_samples = 0;
-                        ask_last_eval_samples = 0;
-                        ask_last_eval_text.clear();
-                        ask_hold_retry_at_ms = None;
-                        pending_ask_keyword_confirm = None;
-                        engine.reset_for_context_switch(sample_count);
-                        typed_clone.lock().clear();
-                        *engine_snapshot_clone.lock() = engine.clone();
-                        let updated = {
-                            let mut guard = st.cards.write();
-                            if let Some(c) =
-                                guard.iter_mut().find(|c| c.id == current_card_id)
-                            {
-                                c.markdown.clear();
-                                c.subtitle = Some(format_ask_card_hint(
-                                    &cur_stt_cfg,
-                                    &cur_hotkeys,
-                                    &current_display,
-                                ));
-                                c.updated_at = Utc::now();
-                                Some(c.clone())
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(c) = updated {
-                            let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                if let Some(fired) = auto_fsm.poll_expired_ask_countdown(now) {
+                    set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                    let pre_send_card_ids: std::collections::HashSet<String> =
+                        st.cards.read().iter().map(|c| c.id.clone()).collect();
+                    tracing::info!(
+                        score = format!("{:.2}", fired.score),
+                        smart_turn = fired.used_smart_turn,
+                        prompt = %fired.prompt,
+                        "continuous Ask Smart Auto-Send firing"
+                    );
+                    let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
+                        TranscriptSegment::new(
+                            TranscriptSpeaker::User,
+                            TranscriptSource::PushToTalk,
+                            fired.prompt.clone(),
+                        ),
+                    ));
+                    spawn_route_prompt_with_capture(
+                        st.clone(),
+                        Some(fired.prompt.clone()),
+                        None,
+                        Some(AgentTargetKind::DirectVlm),
+                        None,
+                        "voice".to_string(),
+                        None,
+                        Vec::new(),
+                        None,
+                    );
+                    auto_fsm.reset_ask_episode();
+                    auto_fsm.last_auto_sent_ask = Some(LastAutoSentAsk {
+                        sent_at: std::time::Instant::now(),
+                        prompt: fired.prompt,
+                        meta: pre_send_card_ids,
+                    });
+                    engine.reset_for_context_switch(sample_count);
+                    typed_clone.lock().clear();
+                    *engine_snapshot_clone.lock() = engine.clone();
+                    let updated = {
+                        let mut guard = st.cards.write();
+                        if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id) {
+                            c.markdown.clear();
+                            c.subtitle = Some(format_ask_card_hint(
+                                &cur_stt_cfg,
+                                &cur_hotkeys,
+                                &current_display,
+                            ));
+                            c.updated_at = Utc::now();
+                            Some(c.clone())
+                        } else {
+                            None
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        continue;
+                    };
+                    if let Some(c) = updated {
+                        let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
                     }
-                } else if cur_stt_cfg.ask_auto_send_enabled
-                    && !auto_send_suppressed_until_speech
-                    && pending_ask_keyword_confirm.is_none()
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                } else if auto_fsm.ask_countdown.is_none()
+                    && cur_stt_cfg.ask_auto_send_enabled
+                    && !auto_fsm.suppressed_until_speech
+                    && auto_fsm.pending_ask_keyword.is_none()
                     && !recent_is_speech
                 {
-                    let silence_ms = ask_last_speech_at
+                    let silence_ms = auto_fsm
+                        .ask_last_speech_at
                         .map(|t| t.elapsed().as_millis() as u64)
                         .unwrap_or(0);
                     let raw_draft = if !engine.typed_text.trim().is_empty() {
@@ -1760,28 +1697,35 @@ pub(crate) fn maybe_start_live_dictation(
                     } else {
                         engine.last_transcript.trim().to_string()
                     };
-                    let candidate =
-                        combine_ask_amend_prompt(ask_amend_prefix.as_deref(), &raw_draft);
+                    let candidate = combine_ask_amend_prompt(
+                        auto_fsm.ask_amend_prefix.as_deref(),
+                        &raw_draft,
+                    );
                     let has_unevaluated_ask = !candidate.trim().is_empty()
-                        && (candidate != ask_last_eval_text
-                            || (ask_last_speech_samples > 0
-                                && ask_last_transcribed_samples >= ask_last_speech_samples
-                                && ask_last_eval_samples < ask_last_speech_samples));
-                    let due_hold_retry = ask_hold_retry_at_ms
+                        && (candidate != auto_fsm.ask_last_eval_text
+                            || (auto_fsm.ask_last_speech_samples > 0
+                                && auto_fsm.ask_last_transcribed_samples
+                                    >= auto_fsm.ask_last_speech_samples
+                                && auto_fsm.ask_last_eval_samples
+                                    < auto_fsm.ask_last_speech_samples));
+                    let due_hold_retry = auto_fsm
+                        .ask_hold_retry_at_ms
                         .is_some_and(|target_ms| silence_ms >= target_ms)
                         && !candidate.trim().is_empty();
                     if (has_unevaluated_ask && silence_ms >= 400) || due_hold_retry {
-                        ask_last_eval_samples = ask_last_speech_samples
-                            .max(ask_last_transcribed_samples)
+                        auto_fsm.ask_last_eval_samples = auto_fsm
+                            .ask_last_speech_samples
+                            .max(auto_fsm.ask_last_transcribed_samples)
                             .max(sample_count);
-                        ask_last_eval_text = candidate.clone();
-                        ask_hold_retry_at_ms = None;
+                        auto_fsm.ask_last_eval_text = candidate.clone();
+                        auto_fsm.ask_hold_retry_at_ms = None;
                         let tail_8s = dictation_core::slice_smart_turn_audio_window(
                             &pcm_slice,
                             base_sample,
-                            ask_last_speech_samples,
+                            auto_fsm.ask_last_speech_samples,
                         );
-                        let speech_secs = ask_first_speech_samples
+                        let speech_secs = auto_fsm
+                            .ask_first_speech_samples
                             .map(|s| sample_count.saturating_sub(s) as f32 / 16_000.0)
                             .unwrap_or(0.0);
                         let focused_editable = st
@@ -1812,7 +1756,7 @@ pub(crate) fn maybe_start_live_dictation(
                                 &current_card_id,
                                 Some((remaining_ms, eval.combined_score, used_smart_turn)),
                             );
-                            ask_countdown = Some(AskAutoSendCountdown {
+                            auto_fsm.ask_countdown = Some(AskAutoSendCountdown {
                                 started_at: std::time::Instant::now(),
                                 total_ms: remaining_ms,
                                 prompt: candidate,
@@ -1820,9 +1764,7 @@ pub(crate) fn maybe_start_live_dictation(
                                 used_smart_turn,
                             });
                         } else {
-                            // Schedule a genuine sustained-silence re-check so early acoustic Holds
-                            // or mid-silence pause-polish updates never stall finished questions.
-                            ask_hold_retry_at_ms =
+                            auto_fsm.ask_hold_retry_at_ms =
                                 dictation_core::next_hold_retry_silence_ms(&eval, silence_ms);
                         }
                     }
@@ -1834,7 +1776,7 @@ pub(crate) fn maybe_start_live_dictation(
                 // 2. Confirm trailing spoken submit keyword ("send it") after 250ms quiet tail,
                 //    backspace-strip the trigger phrase, and press Enter / Cmd+Enter.
                 // 3. For allowlisted Safe Auto-Submit apps (Orca, Claude, ChatGPT, etc.), run
-                //    Smart Turn v3 end-of-turn detection with a visible, cancellable countdown.
+                //    Smart Turn end-of-turn detection with a visible, cancellable countdown.
                 let cur_stt_cfg = st.settings.read().stt.clone();
                 let submit_res = crate::adapters_ext::resolve_dictation_submit_for_window(
                     &st,
@@ -1853,237 +1795,201 @@ pub(crate) fn maybe_start_live_dictation(
                     && dictation_core::compute_rms(recent_chunk) >= speech_gate)
                     || (!recent_scan.is_empty() && engine.has_speech_in_slice(recent_scan));
 
+                let now = std::time::Instant::now();
                 if recent_is_speech {
-                    auto_armed_last_activity_at = std::time::Instant::now();
-                    auto_send_suppressed_until_speech = false;
-                    explicit_auto_send_cancel = false;
-                    recently_interrupted_dictation_countdown = None;
-                    first_user_interaction_at = None;
+                    auto_armed_last_activity_at = now;
                     if current_orca_pane.is_none() && adapters::orca::is_orca_app(&current_win) {
-                        current_orca_pane = adapters::current_cached_orca_pane_target();
+                        current_orca_pane = current_win
+                            .context_key
+                            .as_deref()
+                            .and_then(adapters::orca::parse_orca_pane_from_context_key)
+                            .or_else(adapters::current_cached_orca_pane_target);
                     }
-                    if dictation_first_speech_samples.is_none() {
-                        dictation_first_speech_samples = Some(sample_count);
-                    }
-                    dictation_last_speech_samples = sample_count;
-                    dictation_last_speech_at = Some(std::time::Instant::now());
-                    dictation_hold_retry_at_ms = None;
-                    if dictation_countdown.take().is_some() {
+                    if auto_fsm.on_external_speech(sample_count, now) {
                         set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
                     }
-                } else if user_interacted_since(last_injected_at) {
-                    first_user_interaction_at.get_or_insert_with(std::time::Instant::now);
-                    if let Some(cd) = dictation_countdown.take() {
-                        set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
-                        // Preserve briefly so a click/Cmd+Tab that triggers SwitchContext ~50-250ms
-                        // later still completes "Fire & Walk Away" instead of dropping the submit.
-                        recently_interrupted_dictation_countdown =
-                            Some((cd, std::time::Instant::now()));
-                        auto_send_suppressed_until_speech = true;
-                    }
-                    pending_dictation_keyword_confirm = None;
+                } else if user_interacted_since(last_injected_at)
+                    && auto_fsm.on_external_user_interaction(now)
+                {
+                    set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
                 }
 
                 // Confirm pending trailing spoken submit keyword after 250ms quiet tail.
-                if let Some((seen_at_samples, bs, ref suffix, ref cleaned, submit_key)) =
-                    pending_dictation_keyword_confirm.clone()
+                let ext_tail_quiet = if auto_fsm.pending_external_keyword.is_some()
+                    && pcm_slice.len() >= dictation_core::KEYWORD_QUIET_TAIL_SAMPLES
                 {
-                    let tail_quiet_samples: usize = 4_000;
-                    let tail_start = pcm_slice.len().saturating_sub(tail_quiet_samples);
-                    let tail_is_quiet = pcm_slice.len() >= tail_quiet_samples
-                        && dictation_core::compute_rms(&pcm_slice[tail_start..]) < speech_gate
-                        && !engine.has_speech_in_slice(&pcm_slice[tail_start..]);
-                    if tail_is_quiet
-                        && sample_count.saturating_sub(seen_at_samples) >= tail_quiet_samples
-                        && !cleaned.trim().is_empty()
-                    {
-                        pending_dictation_keyword_confirm = None;
-                        if dictation_countdown.take().is_some() {
-                            set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
-                        }
-                        let delivered = execute_external_dictation_submit(
-                            current_pid,
-                            submit_key,
-                            Some((bs, suffix.clone())),
-                        )
-                        .await;
-                        if delivered {
-                            last_injected_at = Some(std::time::Instant::now());
-                            last_word_injected_at = None;
-                            recently_interrupted_dictation_countdown = None;
-                            first_user_interaction_at = None;
-                            explicit_auto_send_cancel = false;
-                            dictation_first_speech_samples = None;
-                            dictation_last_speech_samples = 0;
-                            dictation_last_speech_at = None;
-                            dictation_last_transcribed_samples = 0;
-                            dictation_last_eval_samples = 0;
-                            dictation_last_eval_text.clear();
-                            last_avg_token_prob = None;
-                            dictation_hold_retry_at_ms = None;
-                            auto_send_suppressed_until_speech = false;
-                            let wants_kw_pcm = cur_stt_cfg.data_collection.mode
-                                == VoiceDataCollectionMode::LocalOnly
-                                || effective_dev_recorder_enabled(&st.settings.read().dev_recorder);
-                            let kw_pcm = if wants_kw_pcm {
-                                Some(slice_live_utterance_pcm(
-                                    base_sample,
-                                    &pcm_slice,
-                                    engine.window_start_sample,
-                                ))
-                            } else {
-                                None
-                            };
-                            let kw_prompt = initial_prompt_clone.lock().clone();
-                            if auto_armed {
-                                seal_submitted_dictation_card_only(
-                                    &st,
-                                    &current_card_id,
-                                    &current_display,
-                                    cleaned,
-                                    "sent",
-                                    format!("✓ Sent to {current_display}"),
-                                    engine.window_start_sample,
-                                    sample_count,
-                                    kw_prompt,
-                                    kw_pcm,
-                                );
-                                stop_clone.store(true, Ordering::Relaxed);
-                                crate::always_on_voice::spawn_return_auto_armed_to_standby(
-                                    st.clone(),
-                                    stop_clone.clone(),
-                                );
-                                break;
-                            }
-                            seal_submitted_dictation_and_open_next(
+                    let tail = &pcm_slice
+                        [pcm_slice.len() - dictation_core::KEYWORD_QUIET_TAIL_SAMPLES..];
+                    dictation_core::compute_rms(tail) < speech_gate
+                        && !engine.has_speech_in_slice(tail)
+                } else {
+                    false
+                };
+                if let Some(confirmed_kw) =
+                    auto_fsm.poll_pending_external_keyword(sample_count, ext_tail_quiet)
+                {
+                    if auto_fsm.external_countdown.take().is_some() {
+                        set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                    }
+                    let delivered = execute_external_dictation_submit(
+                        current_pid,
+                        confirmed_kw.submit_key,
+                        Some((confirmed_kw.backspaces, confirmed_kw.suffix_insert.clone())),
+                    )
+                    .await;
+                    if delivered {
+                        last_injected_at = Some(std::time::Instant::now());
+                        last_word_injected_at = None;
+                        auto_fsm.reset_external_episode();
+                        let cleaned = &confirmed_kw.cleaned_text;
+                        let wants_kw_pcm = cur_stt_cfg.data_collection.mode
+                            == VoiceDataCollectionMode::LocalOnly
+                            || effective_dev_recorder_enabled(&st.settings.read().dev_recorder);
+                        let kw_pcm = if wants_kw_pcm {
+                            Some(slice_live_utterance_pcm(
+                                base_sample,
+                                &pcm_slice,
+                                engine.window_start_sample,
+                            ))
+                        } else {
+                            None
+                        };
+                        let kw_prompt = initial_prompt_clone.lock().clone();
+                        if auto_armed {
+                            seal_submitted_dictation_card_only(
                                 &st,
-                                &mut current_card_id,
-                                &card_id_clone,
+                                &current_card_id,
                                 &current_display,
-                                &current_meta,
                                 cleaned,
                                 "sent",
                                 format!("✓ Sent to {current_display}"),
-                                &trace_clone,
-                                &mut engine,
-                                &typed_clone,
-                                &engine_snapshot_clone,
+                                engine.window_start_sample,
                                 sample_count,
                                 kw_prompt,
                                 kw_pcm,
                             );
-                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                            continue;
+                            stop_clone.store(true, Ordering::Relaxed);
+                            crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                st.clone(),
+                                stop_clone.clone(),
+                            );
+                            break;
                         }
+                        seal_submitted_dictation_and_open_next(
+                            &st,
+                            &mut current_card_id,
+                            &card_id_clone,
+                            &current_display,
+                            &current_meta,
+                            cleaned,
+                            "sent",
+                            format!("✓ Sent to {current_display}"),
+                            &trace_clone,
+                            &mut engine,
+                            &typed_clone,
+                            &engine_snapshot_clone,
+                            sample_count,
+                            kw_prompt,
+                            kw_pcm,
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        continue;
                     }
                 }
 
                 // Active Smart Turn auto-submit countdown expiry check (skipped in SwitchOnly armed mode).
-                if let Some(cd) = dictation_countdown.as_ref() {
-                    if !cd.armed_only
-                        && cd.started_at.elapsed().as_millis() >= cd.total_ms as u128
-                    {
-                        let fired = dictation_countdown.take().unwrap();
-                        set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
-                        tracing::info!(
-                            score = format!("{:.2}", fired.score),
-                            smart_turn = fired.used_smart_turn,
-                            target = %fired.target_display,
-                            "external dictation Smart Auto-Submit firing"
-                        );
-                        let delivered = execute_external_dictation_submit(
-                            fired.target_pid,
-                            fired.submit_key,
-                            None,
-                        )
-                        .await;
-                        if delivered {
-                            let final_submitted = if !engine.typed_text.trim().is_empty() {
-                                engine.typed_text.trim().to_string()
-                            } else {
-                                fired.typed_text.clone()
-                            };
-                            last_injected_at = Some(std::time::Instant::now());
-                            last_word_injected_at = None;
-                            recently_interrupted_dictation_countdown = None;
-                            first_user_interaction_at = None;
-                            explicit_auto_send_cancel = false;
-                            dictation_first_speech_samples = None;
-                            dictation_last_speech_samples = 0;
-                            dictation_last_speech_at = None;
-                            dictation_last_transcribed_samples = 0;
-                            dictation_last_eval_samples = 0;
-                            dictation_last_eval_text.clear();
-                            last_avg_token_prob = None;
-                            dictation_hold_retry_at_ms = None;
-                            auto_send_suppressed_until_speech = false;
-                            let wants_auto_pcm = cur_stt_cfg.data_collection.mode
-                                == VoiceDataCollectionMode::LocalOnly
-                                || effective_dev_recorder_enabled(&st.settings.read().dev_recorder);
-                            let auto_pcm = if wants_auto_pcm {
-                                Some(slice_live_utterance_pcm(
-                                    base_sample,
-                                    &pcm_slice,
-                                    engine.window_start_sample,
-                                ))
-                            } else {
-                                None
-                            };
-                            let auto_prompt = initial_prompt_clone.lock().clone();
-                            if auto_armed {
-                                seal_submitted_dictation_card_only(
-                                    &st,
-                                    &current_card_id,
-                                    &current_display,
-                                    &final_submitted,
-                                    "sent",
-                                    format!("✓ Auto-sent to {current_display}"),
-                                    engine.window_start_sample,
-                                    sample_count,
-                                    auto_prompt,
-                                    auto_pcm,
-                                );
-                                stop_clone.store(true, Ordering::Relaxed);
-                                crate::always_on_voice::spawn_return_auto_armed_to_standby(
-                                    st.clone(),
-                                    stop_clone.clone(),
-                                );
-                                break;
-                            }
-                            seal_submitted_dictation_and_open_next(
+                if let Some(fired) = auto_fsm.poll_expired_external_countdown(now) {
+                    set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                    tracing::info!(
+                        score = format!("{:.2}", fired.score),
+                        smart_turn = fired.used_smart_turn,
+                        target = %fired.target.target_display,
+                        "external dictation Smart Auto-Submit firing"
+                    );
+                    let delivered = execute_external_dictation_submit(
+                        fired.target.target_pid,
+                        fired.submit_key,
+                        None,
+                    )
+                    .await;
+                    if delivered {
+                        let final_submitted = if !engine.typed_text.trim().is_empty() {
+                            engine.typed_text.trim().to_string()
+                        } else {
+                            fired.typed_text.clone()
+                        };
+                        last_injected_at = Some(std::time::Instant::now());
+                        last_word_injected_at = None;
+                        auto_fsm.reset_external_episode();
+                        let wants_auto_pcm = cur_stt_cfg.data_collection.mode
+                            == VoiceDataCollectionMode::LocalOnly
+                            || effective_dev_recorder_enabled(&st.settings.read().dev_recorder);
+                        let auto_pcm = if wants_auto_pcm {
+                            Some(slice_live_utterance_pcm(
+                                base_sample,
+                                &pcm_slice,
+                                engine.window_start_sample,
+                            ))
+                        } else {
+                            None
+                        };
+                        let auto_prompt = initial_prompt_clone.lock().clone();
+                        if auto_armed {
+                            seal_submitted_dictation_card_only(
                                 &st,
-                                &mut current_card_id,
-                                &card_id_clone,
+                                &current_card_id,
                                 &current_display,
-                                &current_meta,
                                 &final_submitted,
                                 "sent",
                                 format!("✓ Auto-sent to {current_display}"),
-                                &trace_clone,
-                                &mut engine,
-                                &typed_clone,
-                                &engine_snapshot_clone,
+                                engine.window_start_sample,
                                 sample_count,
                                 auto_prompt,
                                 auto_pcm,
                             );
-                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                            continue;
+                            stop_clone.store(true, Ordering::Relaxed);
+                            crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                st.clone(),
+                                stop_clone.clone(),
+                            );
+                            break;
                         }
+                        seal_submitted_dictation_and_open_next(
+                            &st,
+                            &mut current_card_id,
+                            &card_id_clone,
+                            &current_display,
+                            &current_meta,
+                            &final_submitted,
+                            "sent",
+                            format!("✓ Auto-sent to {current_display}"),
+                            &trace_clone,
+                            &mut engine,
+                            &typed_clone,
+                            &engine_snapshot_clone,
+                            sample_count,
+                            auto_prompt,
+                            auto_pcm,
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        continue;
                     }
-                } else if submit_res.policy == dictation_core::DictationSubmitPolicy::AutoSubmit
-                    && !auto_send_suppressed_until_speech
-                    && pending_dictation_keyword_confirm.is_none()
+                } else if auto_fsm.external_countdown.is_none()
+                    && submit_res.policy == dictation_core::DictationSubmitPolicy::AutoSubmit
+                    && !auto_fsm.suppressed_until_speech
+                    && auto_fsm.pending_external_keyword.is_none()
                     && !recent_is_speech
                     && !user_interacted_since(last_injected_at)
                 {
                     let candidate = engine.typed_text.trim().to_string();
                     let has_unevaluated_update = !candidate.is_empty()
-                        && (candidate != dictation_last_eval_text
-                            || dictation_last_eval_samples
-                                < dictation_last_speech_samples
-                                    .max(dictation_last_transcribed_samples));
-                    let speech_silence_ms = dictation_last_speech_at
+                        && (candidate != auto_fsm.external_last_eval_text
+                            || auto_fsm.external_last_eval_samples
+                                < auto_fsm
+                                    .external_last_speech_samples
+                                    .max(auto_fsm.external_last_transcribed_samples));
+                    let speech_silence_ms = auto_fsm
+                        .external_last_speech_at
                         .map(|t| t.elapsed().as_millis() as u64)
                         .unwrap_or(u64::MAX);
                     let word_type_silence_ms = last_word_injected_at
@@ -2093,158 +1999,174 @@ pub(crate) fn maybe_start_live_dictation(
                         .map(|t| t.elapsed().as_millis() >= 120)
                         .unwrap_or(true);
                     let silence_ms = speech_silence_ms.min(word_type_silence_ms);
-                    let due_hold_retry = dictation_hold_retry_at_ms
+                    let due_hold_retry = auto_fsm
+                        .external_hold_retry_at_ms
                         .is_some_and(|target_ms| silence_ms >= target_ms)
                         && !candidate.is_empty();
                     if inject_settle_ok
                         && ((has_unevaluated_update && (400..u64::MAX).contains(&silence_ms))
                             || due_hold_retry)
                     {
-                        dictation_last_eval_samples = dictation_last_speech_samples
-                            .max(dictation_last_transcribed_samples)
+                        auto_fsm.external_last_eval_samples = auto_fsm
+                            .external_last_speech_samples
+                            .max(auto_fsm.external_last_transcribed_samples)
                             .max(sample_count);
-                        dictation_last_eval_text = candidate.clone();
-                        dictation_hold_retry_at_ms = None;
+                        auto_fsm.external_last_eval_text = candidate.clone();
+                        auto_fsm.external_hold_retry_at_ms = None;
                         let accidental_guard = dictation_core::auto_submit_accidental_guard_reason(
                             &candidate,
                             auto_armed,
-                            last_avg_token_prob,
+                            auto_fsm.last_avg_token_prob,
                         );
                         if let Some(guard_reason) = accidental_guard {
                             tracing::info!(
                                 target = %current_display,
                                 candidate = %candidate,
                                 auto_armed,
-                                avg_token_prob = ?last_avg_token_prob,
+                                avg_token_prob = ?auto_fsm.last_avg_token_prob,
                                 reason = guard_reason,
                                 "external dictation auto-submit suppressed by accidental-utterance guard"
                             );
                         } else {
-                        let can_accel = cur_stt_cfg.auto_submit_accelerate_on_switch
-                            && submit_res.can_accelerate_on_switch;
-                        if cur_stt_cfg.dictation_auto_submit_mode
-                            == shared_types::DictationAutoSubmitMode::SwitchOnly
-                        {
-                            if can_accel {
-                                if adapters::orca::is_orca_app(&current_win) {
-                                    current_orca_pane = adapters::current_cached_orca_pane_target();
+                            let can_accel = cur_stt_cfg.auto_submit_accelerate_on_switch
+                                && submit_res.can_accelerate_on_switch;
+                            if cur_stt_cfg.dictation_auto_submit_mode
+                                == shared_types::DictationAutoSubmitMode::SwitchOnly
+                            {
+                                if can_accel {
+                                    if current_orca_pane.is_none()
+                                        && adapters::orca::is_orca_app(&current_win)
+                                    {
+                                        current_orca_pane = current_win
+                                            .context_key
+                                            .as_deref()
+                                            .and_then(
+                                                adapters::orca::parse_orca_pane_from_context_key,
+                                            )
+                                            .or_else(adapters::current_cached_orca_pane_target);
+                                    }
+                                    set_dictation_card_countdown_metadata(
+                                        &st,
+                                        &current_card_id,
+                                        &current_display,
+                                        true,
+                                        true,
+                                        Some((0, 1.0, false)),
+                                    );
+                                    auto_fsm.external_countdown =
+                                        Some(DictationAutoSubmitCountdown {
+                                            started_at: std::time::Instant::now(),
+                                            total_ms: 0,
+                                            armed_only: true,
+                                            typed_text: candidate,
+                                            score: 1.0,
+                                            used_smart_turn: false,
+                                            submit_key: submit_res.submit_key,
+                                            can_accelerate_on_switch: true,
+                                            target: ExternalSubmitTarget {
+                                                target_pid: current_pid,
+                                                target_display: current_display.clone(),
+                                                orca_pane: current_orca_pane.clone(),
+                                            },
+                                        });
                                 }
-                                set_dictation_card_countdown_metadata(
-                                    &st,
-                                    &current_card_id,
-                                    &current_display,
-                                    true,
-                                    true,
-                                    Some((0, 1.0, false)),
-                                );
-                                dictation_countdown = Some(DictationAutoSubmitCountdown {
-                                    started_at: std::time::Instant::now(),
-                                    total_ms: 0,
-                                    armed_only: true,
-                                    typed_text: candidate,
-                                    score: 1.0,
-                                    used_smart_turn: false,
-                                    submit_key: submit_res.submit_key,
-                                    can_accelerate_on_switch: true,
-                                    target_pid: current_pid,
-                                    target_display: current_display.clone(),
-                                    orca_pane: current_orca_pane.clone(),
-                                });
-                            }
-                        } else {
-                            let tail_8s = dictation_core::slice_smart_turn_audio_window(
-                                &pcm_slice,
-                                base_sample,
-                                dictation_last_speech_samples,
-                            );
-                            let speech_secs = dictation_first_speech_samples
-                                .map(|s| sample_count.saturating_sub(s) as f32 / 16_000.0)
-                                .unwrap_or(1.0);
-                            // In external dictation mode, the user is intentionally dictating into
-                            // an editable prompt box (e.g. Orca / Claude), so pass `focused_editable: false`
-                            // to turn_detector's suppression guard which otherwise assumes editing a doc.
-                            let eval = dictation_core::apply_sustained_silence_override(
-                                evaluate_ask_auto_send_turn(
-                                    &st,
-                                    tail_8s,
-                                    candidate.clone(),
-                                    current_pid,
-                                    false,
-                                    speech_secs,
-                                )
-                                .await,
-                                silence_ms,
-                            );
-                            let remaining_ms_opt = dictation_core::external_dictation_remaining_ms(
-                                eval.decision,
-                                eval.combined_score,
-                                silence_ms,
-                            );
-                            trace_clone.lock().record_turn_eval(
-                                &candidate,
-                                &eval,
-                                silence_ms,
-                                due_hold_retry,
-                                remaining_ms_opt,
-                            );
-                            tracing::info!(
-                                target = %current_display,
-                                candidate = %candidate,
-                                decision = ?eval.decision,
-                                combined = format!("{:.2}", eval.combined_score),
-                                syntactic = format!("{:.2}", eval.syntactic_score),
-                                acoustic_eou = ?eval.acoustic_eou,
-                                suppressed = ?eval.suppressed_reason,
-                                silence_ms,
-                                remaining_ms = ?remaining_ms_opt,
-                                due_hold_retry,
-                                "external dictation Smart Turn evaluated"
-                            );
-                            if let Some(remaining_ms) = remaining_ms_opt {
-                                let used_smart_turn = eval.acoustic_eou.is_some();
-                                if adapters::orca::is_orca_app(&current_win) {
-                                    current_orca_pane = adapters::current_cached_orca_pane_target();
-                                }
-                                set_dictation_card_countdown_metadata(
-                                    &st,
-                                    &current_card_id,
-                                    &current_display,
-                                    can_accel,
-                                    false,
-                                    Some((remaining_ms, eval.combined_score, used_smart_turn)),
-                                );
-                                dictation_countdown = Some(DictationAutoSubmitCountdown {
-                                    started_at: std::time::Instant::now(),
-                                    total_ms: remaining_ms,
-                                    armed_only: false,
-                                    typed_text: candidate,
-                                    score: eval.combined_score,
-                                    used_smart_turn,
-                                    submit_key: submit_res.submit_key,
-                                    can_accelerate_on_switch: can_accel,
-                                    target_pid: current_pid,
-                                    target_display: current_display.clone(),
-                                    orca_pane: current_orca_pane.clone(),
-                                });
                             } else {
-                                // Schedule a genuine sustained-silence re-check so early acoustic
-                                // Holds or mid-silence pause-polish updates never stall finished
-                                // questions/imperatives.
-                                dictation_hold_retry_at_ms =
-                                    dictation_core::next_hold_retry_silence_ms(&eval, silence_ms);
+                                let tail_8s = dictation_core::slice_smart_turn_audio_window(
+                                    &pcm_slice,
+                                    base_sample,
+                                    auto_fsm.external_last_speech_samples,
+                                );
+                                let speech_secs = auto_fsm
+                                    .external_first_speech_samples
+                                    .map(|s| sample_count.saturating_sub(s) as f32 / 16_000.0)
+                                    .unwrap_or(1.0);
+                                let eval = dictation_core::apply_sustained_silence_override(
+                                    evaluate_ask_auto_send_turn(
+                                        &st,
+                                        tail_8s,
+                                        candidate.clone(),
+                                        current_pid,
+                                        false,
+                                        speech_secs,
+                                    )
+                                    .await,
+                                    silence_ms,
+                                );
+                                let remaining_ms_opt =
+                                    dictation_core::external_dictation_remaining_ms(
+                                        eval.decision,
+                                        eval.combined_score,
+                                        silence_ms,
+                                    );
+                                trace_clone.lock().record_turn_eval(
+                                    &candidate,
+                                    &eval,
+                                    silence_ms,
+                                    due_hold_retry,
+                                    remaining_ms_opt,
+                                );
+                                tracing::info!(
+                                    target = %current_display,
+                                    candidate = %candidate,
+                                    decision = ?eval.decision,
+                                    combined = format!("{:.2}", eval.combined_score),
+                                    syntactic = format!("{:.2}", eval.syntactic_score),
+                                    acoustic_eou = ?eval.acoustic_eou,
+                                    suppressed = ?eval.suppressed_reason,
+                                    silence_ms,
+                                    remaining_ms = ?remaining_ms_opt,
+                                    due_hold_retry,
+                                    "external dictation Smart Turn evaluated"
+                                );
+                                if let Some(remaining_ms) = remaining_ms_opt {
+                                    let used_smart_turn = eval.acoustic_eou.is_some();
+                                    if current_orca_pane.is_none()
+                                        && adapters::orca::is_orca_app(&current_win)
+                                    {
+                                        current_orca_pane = current_win
+                                            .context_key
+                                            .as_deref()
+                                            .and_then(
+                                                adapters::orca::parse_orca_pane_from_context_key,
+                                            )
+                                            .or_else(adapters::current_cached_orca_pane_target);
+                                    }
+                                    set_dictation_card_countdown_metadata(
+                                        &st,
+                                        &current_card_id,
+                                        &current_display,
+                                        can_accel,
+                                        false,
+                                        Some((remaining_ms, eval.combined_score, used_smart_turn)),
+                                    );
+                                    auto_fsm.external_countdown =
+                                        Some(DictationAutoSubmitCountdown {
+                                            started_at: std::time::Instant::now(),
+                                            total_ms: remaining_ms,
+                                            armed_only: false,
+                                            typed_text: candidate,
+                                            score: eval.combined_score,
+                                            used_smart_turn,
+                                            submit_key: submit_res.submit_key,
+                                            can_accelerate_on_switch: can_accel,
+                                            target: ExternalSubmitTarget {
+                                                target_pid: current_pid,
+                                                target_display: current_display.clone(),
+                                                orca_pane: current_orca_pane.clone(),
+                                            },
+                                        });
+                                } else {
+                                    auto_fsm.external_hold_retry_at_ms =
+                                        dictation_core::next_hold_retry_silence_ms(
+                                            &eval,
+                                            silence_ms,
+                                        );
+                                }
                             }
-                        }
                         }
                     }
                 }
-                // Focus-Armed Always-On idle standby return: after sustained silence with no
-                // pending auto-submit countdown or keyword confirmation, return cleanly to silent
-                // Silero VAD standby so the Metal GPU is freed immediately for Anchor Pill.
-                if auto_armed
-                    && dictation_countdown.is_none()
-                    && pending_dictation_keyword_confirm.is_none()
-                    && !recent_is_speech
-                {
+                if auto_armed && auto_fsm.is_external_idle_for_standby() && !recent_is_speech {
                     let standby_secs = cur_stt_cfg.always_on_idle_standby_secs.clamp(2, 30);
                     if auto_armed_last_activity_at.elapsed()
                         >= std::time::Duration::from_secs(standby_secs)
@@ -2449,43 +2371,41 @@ pub(crate) fn maybe_start_live_dictation(
                                     if res.avg_token_prob.is_some()
                                         && !polished_cleaned.trim().is_empty()
                                     {
-                                        last_avg_token_prob = res.avg_token_prob;
+                                        auto_fsm.last_avg_token_prob = res.avg_token_prob;
                                     }
                                     *typed_clone.lock() = engine.typed_text.clone();
                                     *engine_snapshot_clone.lock() = engine.clone();
-                                    // Keep Smart Turn auto-submit / Ask auto-send in sync after
-                                    // pause-polish (e.g. when `large-v3-turbo` appends terminal
-                                    // `?` or fixes trailing words after a slow streaming pass).
                                     if current_dictates_to_app {
-                                        dictation_last_transcribed_samples =
-                                            dictation_last_transcribed_samples.max(sample_count);
+                                        auto_fsm.external_last_transcribed_samples = auto_fsm
+                                            .external_last_transcribed_samples
+                                            .max(sample_count);
                                         if !engine.typed_text.trim().is_empty() {
-                                            if dictation_first_speech_samples.is_none() {
-                                                dictation_first_speech_samples =
+                                            if auto_fsm.external_first_speech_samples.is_none() {
+                                                auto_fsm.external_first_speech_samples =
                                                     Some(engine.window_start_sample);
                                             }
-                                            if dictation_last_speech_at.is_none() {
-                                                dictation_last_speech_at =
+                                            if auto_fsm.external_last_speech_at.is_none() {
+                                                auto_fsm.external_last_speech_at =
                                                     Some(std::time::Instant::now());
                                             }
                                             if plan.delta.is_some() {
-                                                dictation_hold_retry_at_ms = None;
+                                                auto_fsm.external_hold_retry_at_ms = None;
                                             }
                                         }
                                     } else {
-                                        ask_last_transcribed_samples =
-                                            ask_last_transcribed_samples.max(sample_count);
+                                        auto_fsm.ask_last_transcribed_samples =
+                                            auto_fsm.ask_last_transcribed_samples.max(sample_count);
                                         if !engine.typed_text.trim().is_empty() {
-                                            if ask_first_speech_samples.is_none() {
-                                                ask_first_speech_samples =
+                                            if auto_fsm.ask_first_speech_samples.is_none() {
+                                                auto_fsm.ask_first_speech_samples =
                                                     Some(engine.window_start_sample);
                                             }
-                                            if ask_last_speech_at.is_none() {
-                                                ask_last_speech_at =
+                                            if auto_fsm.ask_last_speech_at.is_none() {
+                                                auto_fsm.ask_last_speech_at =
                                                     Some(std::time::Instant::now());
                                             }
                                             if plan.delta.is_some() {
-                                                ask_hold_retry_at_ms = None;
+                                                auto_fsm.ask_hold_retry_at_ms = None;
                                             }
                                         }
                                     }
@@ -2564,7 +2484,17 @@ pub(crate) fn maybe_start_live_dictation(
                     }
                 }
                 if post_pass_hud_preview.is_none() {
-                    *engine_snapshot_clone.lock() = engine.clone();
+                    let sig = (
+                        engine.window_start_sample,
+                        engine.last_speech_sample,
+                        engine.last_transcribed_samples,
+                        engine.typed_text.len(),
+                        engine.committed_window_prefix.len(),
+                    );
+                    if sig != last_engine_snapshot_sig {
+                        *engine_snapshot_clone.lock() = engine.clone();
+                        last_engine_snapshot_sig = sig;
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     continue;
                 }
@@ -2739,7 +2669,7 @@ pub(crate) fn maybe_start_live_dictation(
 
                     let hud_preview = engine.commit_pass(&plan, typed_ok);
                     if pass_avg_token_prob.is_some() && !cleaned_transcript.trim().is_empty() {
-                        last_avg_token_prob = pass_avg_token_prob;
+                        auto_fsm.last_avg_token_prob = pass_avg_token_prob;
                     }
                     if typed_ok || !cleaned_transcript.trim().is_empty() {
                         auto_armed_last_activity_at = std::time::Instant::now();
@@ -2813,18 +2743,20 @@ pub(crate) fn maybe_start_live_dictation(
                     // Update streaming-pass speech/transcription timestamps (pause-polish
                     // updates its own timestamps without resetting Smart Turn silence_ms).
                     if !current_dictates_to_app {
-                        ask_last_transcribed_samples = sample_count;
+                        auto_fsm.ask_last_transcribed_samples = sample_count;
                     } else {
-                        dictation_last_transcribed_samples = sample_count;
+                        auto_fsm.external_last_transcribed_samples = sample_count;
                         if !engine.typed_text.trim().is_empty() {
-                            if dictation_first_speech_samples.is_none() {
-                                dictation_first_speech_samples = Some(engine.window_start_sample);
+                            if auto_fsm.external_first_speech_samples.is_none() {
+                                auto_fsm.external_first_speech_samples =
+                                    Some(engine.window_start_sample);
                             }
-                            dictation_last_speech_samples = dictation_last_speech_samples
+                            auto_fsm.external_last_speech_samples = auto_fsm
+                                .external_last_speech_samples
                                 .max(engine.last_speech_sample)
                                 .max(sample_count);
-                            if dictation_last_speech_at.is_none() {
-                                dictation_last_speech_at = Some(std::time::Instant::now());
+                            if auto_fsm.external_last_speech_at.is_none() {
+                                auto_fsm.external_last_speech_at = Some(std::time::Instant::now());
                             }
                         }
                     }
@@ -2841,7 +2773,7 @@ pub(crate) fn maybe_start_live_dictation(
             // the idle pause-polish pass).
             if let Some(hud_preview) = post_pass_hud_preview {
                 if !current_dictates_to_app {
-                    if let Some(ref prefix) = ask_amend_prefix {
+                    if let Some(ref prefix) = auto_fsm.ask_amend_prefix {
                             let combined_preview =
                                 combine_ask_amend_prompt(Some(prefix.as_str()), &hud_preview);
                             let updated = {
@@ -2882,36 +2814,30 @@ pub(crate) fn maybe_start_live_dictation(
                                     if tail_is_quiet {
                                         auto_submit_prompt = Some(m.stripped_prompt);
                                     } else {
-                                        pending_ask_keyword_confirm = Some((
-                                            sample_count,
-                                            m.matched_keyword,
-                                            m.stripped_prompt,
-                                        ));
+                                        auto_fsm.pending_ask_keyword =
+                                            Some(dictation_core::PendingAskKeywordConfirm {
+                                                seen_at_samples: sample_count,
+                                                matched_keyword: m.matched_keyword,
+                                                prompt: m.stripped_prompt,
+                                            });
                                     }
                                 }
                             } else {
-                                pending_ask_keyword_confirm = None;
+                                auto_fsm.pending_ask_keyword = None;
                             }
                         } else {
-                            pending_ask_keyword_confirm = None;
+                            auto_fsm.pending_ask_keyword = None;
                         }
 
                         if let Some(prompt) = auto_submit_prompt {
-                            let prompt =
-                                combine_ask_amend_prompt(ask_amend_prefix.as_deref(), &prompt);
-                            pending_ask_keyword_confirm = None;
-                            ask_first_speech_samples = None;
-                            ask_last_speech_samples = 0;
-                            ask_last_speech_at = None;
-                            ask_last_transcribed_samples = 0;
-                            ask_last_eval_samples = 0;
-                            ask_last_eval_text.clear();
-                            ask_hold_retry_at_ms = None;
-                            if ask_countdown.take().is_some() {
+                            let prompt = combine_ask_amend_prompt(
+                                auto_fsm.ask_amend_prefix.as_deref(),
+                                &prompt,
+                            );
+                            if auto_fsm.reset_ask_episode() {
                                 set_ask_card_countdown_metadata(&st, &current_card_id, None);
                             }
-                            ask_amend_prefix = None;
-                            last_auto_sent_ask = None;
+                            auto_fsm.last_auto_sent_ask = None;
                             let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
                                 TranscriptSegment::new(
                                     TranscriptSpeaker::User,
@@ -2976,7 +2902,7 @@ pub(crate) fn maybe_start_live_dictation(
                                     &engine.typed_text,
                                     &dev_rec_cfg.voice_flag_phrases,
                                 ) {
-                                    if dictation_countdown.take().is_some() {
+                                    if auto_fsm.external_countdown.take().is_some() {
                                         set_card_auto_send_countdown_metadata(
                                             &st,
                                             &current_card_id,
@@ -3015,13 +2941,7 @@ pub(crate) fn maybe_start_live_dictation(
                                         engine.reset_for_context_switch(sample_count);
                                         *typed_clone.lock() = String::new();
                                         *engine_snapshot_clone.lock() = engine.clone();
-                                        dictation_first_speech_samples = None;
-                                        dictation_last_speech_samples = 0;
-                                        dictation_last_speech_at = None;
-                                        dictation_last_transcribed_samples = 0;
-                                        dictation_last_eval_samples = 0;
-                                        dictation_last_eval_text.clear();
-                                        last_avg_token_prob = None;
+                                        auto_fsm.reset_external_episode();
                                         tauri::async_runtime::spawn(async move {
                                             if let Err(err) =
                                                 crate::voice_flag::save_spoken_phrase_flag(
@@ -3065,8 +2985,8 @@ pub(crate) fn maybe_start_live_dictation(
                                     )
                                 {
                                     if tail_is_quiet {
-                                        pending_dictation_keyword_confirm = None;
-                                        if dictation_countdown.take().is_some() {
+                                        auto_fsm.pending_external_keyword = None;
+                                        if auto_fsm.external_countdown.take().is_some() {
                                             set_card_auto_send_countdown_metadata(
                                                 &st,
                                                 &current_card_id,
@@ -3082,18 +3002,7 @@ pub(crate) fn maybe_start_live_dictation(
                                         if delivered {
                                             last_injected_at = Some(std::time::Instant::now());
                                             last_word_injected_at = None;
-                                            recently_interrupted_dictation_countdown = None;
-                                            first_user_interaction_at = None;
-                                            explicit_auto_send_cancel = false;
-                                            dictation_first_speech_samples = None;
-                                            dictation_last_speech_samples = 0;
-                                            dictation_last_speech_at = None;
-                                            dictation_last_transcribed_samples = 0;
-                                            dictation_last_eval_samples = 0;
-                                            dictation_last_eval_text.clear();
-                                            last_avg_token_prob = None;
-                                            dictation_hold_retry_at_ms = None;
-                                            auto_send_suppressed_until_speech = false;
+                                            auto_fsm.reset_external_episode();
                                             let wants_post_kw_pcm = cur_stt_cfg
                                                 .data_collection
                                                 .mode
@@ -3151,22 +3060,23 @@ pub(crate) fn maybe_start_live_dictation(
                                             );
                                         }
                                     } else {
-                                        pending_dictation_keyword_confirm = Some((
-                                            sample_count,
-                                            bs,
-                                            suffix,
-                                            cleaned,
-                                            submit_res.submit_key,
-                                        ));
+                                        auto_fsm.pending_external_keyword =
+                                            Some(dictation_core::PendingExternalKeywordConfirm {
+                                                seen_at_samples: sample_count,
+                                                backspaces: bs,
+                                                suffix_insert: suffix,
+                                                cleaned_text: cleaned,
+                                                submit_key: submit_res.submit_key,
+                                            });
                                     }
                                 } else {
-                                    pending_dictation_keyword_confirm = None;
+                                    auto_fsm.pending_external_keyword = None;
                                 }
                             } else {
-                                pending_dictation_keyword_confirm = None;
+                                auto_fsm.pending_external_keyword = None;
                             }
                         } else {
-                            pending_dictation_keyword_confirm = None;
+                            auto_fsm.pending_external_keyword = None;
                         }
                     }
             }
@@ -3197,31 +3107,19 @@ pub(crate) fn maybe_start_live_dictation(
     true
 }
 
-pub(crate) const ASK_AUTO_SEND_AMEND_WINDOW_MS: u64 = 1_800;
+pub(crate) const ASK_AUTO_SEND_AMEND_WINDOW_MS: u64 = dictation_core::ASK_AUTO_SEND_AMEND_WINDOW_MS;
+
+pub(crate) type AskAutoSendCountdown = dictation_core::AskAutoSendCountdown;
 
 #[derive(Debug, Clone)]
-pub(crate) struct AskAutoSendCountdown {
-    pub(crate) started_at: std::time::Instant,
-    pub(crate) total_ms: u64,
-    pub(crate) prompt: String,
-    pub(crate) score: f32,
-    pub(crate) used_smart_turn: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct DictationAutoSubmitCountdown {
-    pub(crate) started_at: std::time::Instant,
-    pub(crate) total_ms: u64,
-    pub(crate) armed_only: bool,
-    pub(crate) typed_text: String,
-    pub(crate) score: f32,
-    pub(crate) used_smart_turn: bool,
-    pub(crate) submit_key: dictation_core::SubmitKeyKind,
-    pub(crate) can_accelerate_on_switch: bool,
+pub(crate) struct ExternalSubmitTarget {
     pub(crate) target_pid: Option<u32>,
     pub(crate) target_display: String,
     pub(crate) orca_pane: Option<(String, Option<String>)>,
 }
+
+pub(crate) type DictationAutoSubmitCountdown =
+    dictation_core::ExternalAutoSubmitCountdown<ExternalSubmitTarget>;
 
 pub(crate) struct AutoSendCountdownUiMeta<'a> {
     pub(crate) total_ms: u64,
@@ -3233,12 +3131,7 @@ pub(crate) struct AutoSendCountdownUiMeta<'a> {
     pub(crate) armed_only: bool,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct LastAutoSentAsk {
-    pub(crate) sent_at: std::time::Instant,
-    pub(crate) prompt: String,
-    pub(crate) pre_send_card_ids: std::collections::HashSet<String>,
-}
+pub(crate) type LastAutoSentAsk = dictation_core::AskAmendWindow<std::collections::HashSet<String>>;
 
 pub(crate) fn set_card_auto_send_countdown_metadata(
     state: &AppState,
@@ -3288,12 +3181,16 @@ pub(crate) fn set_card_auto_send_countdown_metadata(
                     Some(c.clone())
                 }
                 None => {
+                    let keep_submitted_target = obj
+                        .get("autoSendStatus")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| matches!(s, "sent" | "accelerated" | "kept"));
                     let removed = obj.remove("autoSendTotalMs").is_some()
                         | obj.remove("autoSendStartedAtMs").is_some()
                         | obj.remove("autoSendScore").is_some()
                         | obj.remove("autoSendMode").is_some()
                         | obj.remove("autoSendKind").is_some()
-                        | obj.remove("autoSendTarget").is_some()
+                        | (!keep_submitted_target && obj.remove("autoSendTarget").is_some())
                         | obj.remove("autoSendCanAccelerate").is_some()
                         | obj.remove("autoSendArmedOnly").is_some();
                     if removed {
@@ -3714,13 +3611,10 @@ pub(crate) async fn evaluate_ask_auto_send_turn(
             .is_some();
     let in_active_call =
         is_live_call_suppressing_auto_send(call_mic_active, focused_is_meeting || computer_meeting_active);
-    let vad_threshold = state.settings.read().stt.vad_threshold;
     tokio::task::spawn_blocking(move || {
-        // Apply high-pass filter + AGC before Smart Turn v3 so low-gain USB microphones
-        // (e.g. ~0.001 raw RMS) produce clean speech prosody features just like Whisper sees.
-        let mut processed_tail = pcm_tail_8s;
-        dictation_core::process_mic_pcm(&mut processed_tail, vad_threshold);
-        let p_eou = predict_smart_turn_eou(&processed_tail);
+        // `pcm_tail_8s` is sliced from `snapshot_pcm_16khz_window_if_ready`, which already ran
+        // `process_mic_pcm_with_tracker` (HPF + soft noise gate + AGC) — do not double-DSP it.
+        let p_eou = predict_smart_turn_eou(&pcm_tail_8s);
         let has_selected_text = target_pid.and_then(inspect_selected_text).is_some();
         let idle_keyboard_secs = seconds_since_last_user_input().unwrap_or(2.0) as f32;
         let signals = dictation_core::TurnContextSignals {
@@ -4078,7 +3972,6 @@ pub(crate) fn maybe_start_ask_keyword_listener(
         const MIN_POLL_DELTA_SAMPLES: usize = 2_400; // 150ms
         const TAIL_QUIET_SAMPLES: usize = 4_000; // 250ms post-keyword pause guard
 
-        let speech_gate = (stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
         let text_pipeline = dictation_core::DictationTextPipeline::new(
             stt_cfg.remove_filler_words,
             &stt_cfg.custom_vocabulary,
@@ -4116,13 +4009,17 @@ pub(crate) fn maybe_start_ask_keyword_listener(
 
             let audio = st.audio.clone();
             let prev_samples = last_seen_samples;
+            let req_start = last_seen_samples
+                .saturating_sub(PREVIEW_WINDOW_SAMPLES)
+                .max(amend_pcm_offset);
+            let max_snap_samples = PREVIEW_WINDOW_SAMPLES + 16_000 * 4;
             let snap = tokio::task::spawn_blocking(move || {
                 audio.snapshot_pcm_16khz_window_if_ready(
-                    0,
+                    req_start,
                     MIN_TOTAL_SAMPLES,
                     prev_samples,
                     MIN_POLL_DELTA_SAMPLES,
-                    usize::MAX,
+                    max_snap_samples,
                 )
             })
             .await;
@@ -4156,22 +4053,11 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                 }
             };
 
-            let prev_len = prev_samples.min(pcm_slice.len());
-            let new_chunk = &pcm_slice[prev_len..];
-            let new_rms = dictation_core::compute_rms(new_chunk);
-            let recent_is_speech = if new_rms >= speech_gate {
-                true
-            } else if !new_chunk.is_empty() && pcm_slice.len() >= 3_200 {
-                // Support low-gain USB mics (e.g. ~0.001 raw RMS) by checking DSP-leveled RMS
-                // against the trailing 1s noise floor.
-                let ctx_start = pcm_slice.len().saturating_sub(16_000);
-                let mut ctx = pcm_slice[ctx_start..].to_vec();
-                dictation_core::process_mic_pcm(&mut ctx, stt_cfg.vad_threshold);
-                let tail_len = new_chunk.len().min(ctx.len());
-                dictation_core::compute_rms(&ctx[ctx.len() - tail_len..]) >= speech_gate
-            } else {
-                false
-            };
+            let new_len = sample_count
+                .saturating_sub(prev_samples)
+                .min(pcm_slice.len());
+            let recent_is_speech =
+                detect_recent_dictation_speech(&pcm_slice, new_len, stt_cfg.vad_threshold);
             last_seen_samples = sample_count;
 
             if recent_is_speech {
@@ -4195,7 +4081,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                         prev_prompt = %prev_sent.prompt,
                         "standalone Ask Continue-to-Amend triggered — aborting partial stream"
                     );
-                    abort_recent_auto_sent_ask(&st, &prev_sent.pre_send_card_ids);
+                    abort_recent_auto_sent_ask(&st, &prev_sent.meta);
                     amend_prefix = Some(prev_sent.prompt.clone());
                     amend_pcm_offset = sample_count.saturating_sub(3_200);
                     last_clean_transcript.clear();
@@ -4240,9 +4126,12 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                 continue;
             }
 
-            let tail_start = pcm_slice.len().saturating_sub(TAIL_QUIET_SAMPLES);
             let tail_is_quiet = pcm_slice.len() >= TAIL_QUIET_SAMPLES
-                && dictation_core::compute_rms(&pcm_slice[tail_start..]) < speech_gate;
+                && !detect_recent_dictation_speech(
+                    &pcm_slice,
+                    TAIL_QUIET_SAMPLES,
+                    stt_cfg.vad_threshold,
+                );
 
             // Fast-path: we already saw the trailing keyword on the previous pass while the
             // user's final syllable was still decaying; now 250ms of quiet has settled with no
@@ -4328,7 +4217,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                     pending_amend_window = Some(LastAutoSentAsk {
                         sent_at: std::time::Instant::now(),
                         prompt: fired.prompt,
-                        pre_send_card_ids,
+                        meta: pre_send_card_ids,
                     });
                     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                     continue;
@@ -4401,10 +4290,14 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                 continue;
             }
 
-            let effective_start = amend_pcm_offset.min(pcm_slice.len());
+            let base_sample = sample_count.saturating_sub(pcm_slice.len());
+            let effective_start = amend_pcm_offset
+                .saturating_sub(base_sample)
+                .min(pcm_slice.len());
             let active_slice = &pcm_slice[effective_start..];
             let whisper_start = active_slice.len().saturating_sub(PREVIEW_WINDOW_SAMPLES);
-            let clipped_prefix = whisper_start > 0;
+            let clipped_prefix = base_sample.saturating_add(effective_start) > amend_pcm_offset
+                || whisper_start > 0;
             let pcm_window = active_slice[whisper_start..].to_vec();
             last_whisper_speech_samples = last_speech_samples;
 
@@ -4582,7 +4475,6 @@ pub(crate) fn start_anchor_pill_dictation(
             const MIN_NEW_SAMPLES: usize = 4_800; // 0.3s
             const MIN_POLL_DELTA_SAMPLES: usize = 2_400; // 150ms
 
-            let speech_gate = (stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
             let text_pipeline = dictation_core::DictationTextPipeline::new(
                 stt_cfg.remove_filler_words,
                 &stt_cfg.custom_vocabulary,
@@ -4599,15 +4491,18 @@ pub(crate) fn start_anchor_pill_dictation(
                 && st.audio.is_recording()
             {
                 let audio = st.audio.clone();
-                let req_start = start_sample_offset;
+                let req_start = last_seen_samples
+                    .saturating_sub(PREVIEW_WINDOW_SAMPLES)
+                    .max(start_sample_offset);
                 let req_last = last_seen_samples;
+                let max_snap_samples = PREVIEW_WINDOW_SAMPLES + 16_000 * 4;
                 let snap = tokio::task::spawn_blocking(move || {
                     audio.snapshot_pcm_16khz_window_if_ready(
                         req_start,
                         start_sample_offset.saturating_add(MIN_NEW_SAMPLES),
                         req_last,
                         MIN_POLL_DELTA_SAMPLES,
-                        usize::MAX,
+                        max_snap_samples,
                     )
                 })
                 .await
@@ -4623,9 +4518,7 @@ pub(crate) fn start_anchor_pill_dictation(
                 last_seen_samples = sample_count;
 
                 let recent_len = delta_samples.clamp(1_600, pcm_slice.len().max(1));
-                let recent_start = pcm_slice.len().saturating_sub(recent_len);
-                let recent_rms = dictation_core::compute_rms(&pcm_slice[recent_start..]);
-                if recent_rms >= speech_gate {
+                if detect_recent_dictation_speech(&pcm_slice, recent_len, stt_cfg.vad_threshold) {
                     last_speech_samples = sample_count;
                 }
 
@@ -4725,6 +4618,118 @@ pub(crate) fn is_prompt_bar_dictation_target_active(state: &AppState) -> bool {
     state.hud_focused.load(Ordering::Relaxed) && state.prompt_bar_focused.load(Ordering::Relaxed)
 }
 
+/// Computes the peak RMS across fixed-length frames (e.g. 100 ms = 1,600 samples at 16 kHz)
+/// so leading VAD pre-roll silence or inter-word pauses never dilute real speech energy below
+/// the transcription gate.
+pub(crate) fn peak_frame_rms(pcm: &[f32], frame_len: usize) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let chunk_size = frame_len.max(1);
+    if pcm.len() <= chunk_size {
+        return dictation_core::compute_rms(pcm);
+    }
+    pcm.chunks(chunk_size)
+        .map(dictation_core::compute_rms)
+        .fold(0.0f32, f32::max)
+}
+
+/// Unified recent-speech detector for Standalone Ask HUD, PromptBar, and Anchor Pill dictation.
+///
+/// Combines 100 ms peak-frame RMS, trailing-window DSP leveling (for low-gain USB/XLR mics at
+/// ~0.001–0.007 raw RMS), and Silero VAD confirmation (so steady noisy-room fan/AC hum above
+/// `0.008` RMS never stalls silence/auto-submit timers).
+pub(crate) fn detect_recent_dictation_speech(
+    pcm_slice: &[f32],
+    recent_len: usize,
+    vad_threshold: f32,
+) -> bool {
+    if perception::is_silero_vad_available() {
+        detect_recent_dictation_speech_with_vad(
+            pcm_slice,
+            recent_len,
+            vad_threshold,
+            Some(|scan: &[f32]| {
+                perception::silero_has_human_speech(
+                    scan,
+                    perception::DEFAULT_SILERO_SPEECH_THRESHOLD,
+                    1,
+                )
+                .unwrap_or(true)
+            }),
+        )
+    } else {
+        detect_recent_dictation_speech_with_vad::<fn(&[f32]) -> bool>(
+            pcm_slice,
+            recent_len,
+            vad_threshold,
+            None,
+        )
+    }
+}
+
+pub(crate) fn detect_recent_dictation_speech_with_vad<F>(
+    pcm_slice: &[f32],
+    recent_len: usize,
+    vad_threshold: f32,
+    mut silero_check: Option<F>,
+) -> bool
+where
+    F: FnMut(&[f32]) -> bool,
+{
+    if pcm_slice.is_empty() || recent_len == 0 {
+        return false;
+    }
+    let speech_gate = (vad_threshold * 0.6).clamp(0.008, 0.04);
+    let tail_len = recent_len.min(pcm_slice.len());
+    let tail = &pcm_slice[pcm_slice.len() - tail_len..];
+    let raw_peak = peak_frame_rms(tail, 1_600);
+
+    // 1. Standard / hot mic path: raw audio already exceeds `speech_gate`.
+    if raw_peak >= speech_gate {
+        if let Some(ref mut check) = silero_check {
+            let scan_len = tail_len.max(5_120).min(pcm_slice.len());
+            let scan = &pcm_slice[pcm_slice.len() - scan_len..];
+            return check(scan);
+        }
+        return true;
+    }
+
+    // 2. Low-gain USB/XLR mic or soft post-DSP speech path (~0.0025–0.015 RMS):
+    //    Check SNR relative to the trailing 1 s ambient floor WITHOUT re-running
+    //    `process_mic_pcm` (live `pcm_slice` is already post-DSP, so re-running DSP would
+    //    double-gate and amplify quiet background noise by up to another +20 dB).
+    if pcm_slice.len() < 3_200 || raw_peak < 0.0025 {
+        return false;
+    }
+    let ctx_start = pcm_slice.len().saturating_sub(16_000);
+    let ctx = &pcm_slice[ctx_start..];
+    let mut frame_rms: [f32; 50] = [0.0; 50];
+    let mut n_frames = 0usize;
+    for chunk in ctx.chunks(320) {
+        if n_frames < frame_rms.len() {
+            frame_rms[n_frames] = dictation_core::compute_rms(chunk);
+            n_frames += 1;
+        }
+    }
+    if n_frames < 5 {
+        return false;
+    }
+    let frames = &mut frame_rms[..n_frames];
+    let p20_idx = n_frames / 5;
+    let (_, floor, _) = frames.select_nth_unstable_by(p20_idx, |a, b| a.total_cmp(b));
+    let snr_gate = (*floor * 3.5).max(0.0025);
+    if raw_peak < snr_gate {
+        return false;
+    }
+    if let Some(ref mut check) = silero_check {
+        let scan_len = tail_len.max(5_120).min(pcm_slice.len());
+        let scan = &pcm_slice[pcm_slice.len() - scan_len..];
+        return check(scan);
+    }
+    true
+}
+
 pub(crate) fn emit_prompt_bar_voice(state: &AppState, payload: &PromptBarVoicePayload) {
     if let Some(app) = state.app_handle.lock().clone() {
         let _ = app.emit_to("main", "prompt-bar-voice", payload);
@@ -4796,7 +4801,6 @@ pub(crate) fn start_prompt_bar_dictation(
             const AUTO_ARMED_PAUSE_MS: u64 = 1_550;
             const AUTO_ARMED_EMPTY_TIMEOUT_MS: u64 = 4_000;
 
-            let speech_gate = (stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
             let text_pipeline = dictation_core::DictationTextPipeline::new(
                 stt_cfg.remove_filler_words,
                 &stt_cfg.custom_vocabulary,
@@ -4807,6 +4811,8 @@ pub(crate) fn start_prompt_bar_dictation(
             let mut last_whisper_speech_samples: usize = start_sample_offset;
             let mut last_speech_at = std::time::Instant::now();
             let mut last_emitted = String::new();
+            let mut seed_transcribe_pending = auto_armed;
+            let mut handoff_to_stop = false;
 
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
@@ -4815,15 +4821,18 @@ pub(crate) fn start_prompt_bar_dictation(
                 && st.audio.is_recording()
             {
                 let audio = st.audio.clone();
-                let req_start = start_sample_offset;
+                let req_start = last_seen_samples
+                    .saturating_sub(PREVIEW_WINDOW_SAMPLES)
+                    .max(start_sample_offset);
                 let req_last = last_seen_samples;
+                let max_snap_samples = PREVIEW_WINDOW_SAMPLES + 16_000 * 4;
                 let snap = tokio::task::spawn_blocking(move || {
                     audio.snapshot_pcm_16khz_window_if_ready(
                         req_start,
                         start_sample_offset.saturating_add(MIN_NEW_SAMPLES),
                         req_last,
                         MIN_POLL_DELTA_SAMPLES,
-                        usize::MAX,
+                        max_snap_samples,
                     )
                 })
                 .await
@@ -4835,11 +4844,19 @@ pub(crate) fn start_prompt_bar_dictation(
                     last_seen_samples = sample_count;
 
                     let recent_len = delta_samples.clamp(1_600, pcm_slice.len().max(1));
-                    let recent_start = pcm_slice.len().saturating_sub(recent_len);
-                    let recent_rms = dictation_core::compute_rms(&pcm_slice[recent_start..]);
-                    if recent_rms >= speech_gate {
+                    if detect_recent_dictation_speech(&pcm_slice, recent_len, stt_cfg.vad_threshold)
+                    {
                         last_speech_samples = sample_count;
                         last_speech_at = std::time::Instant::now();
+                    }
+
+                    // Always transcribe the initial VAD-promoted seed buffer once for auto-armed
+                    // sessions (already verified by Silero VAD + wake gate + Owner Voiceprint) so
+                    // soft or short utterances are never dropped before the first Whisper pass.
+                    let force_seed_pass = seed_transcribe_pending && sample_count > start_sample_offset;
+                    if force_seed_pass {
+                        seed_transcribe_pending = false;
+                        last_speech_samples = last_speech_samples.max(sample_count);
                     }
 
                     if last_speech_samples > last_whisper_speech_samples {
@@ -4891,6 +4908,7 @@ pub(crate) fn start_prompt_bar_dictation(
                                             },
                                         );
                                         auto_submit_clone.store(true, Ordering::SeqCst);
+                                        handoff_to_stop = true;
                                         spawn_stop_voice_and_route(st.clone());
                                         break;
                                     }
@@ -4926,12 +4944,15 @@ pub(crate) fn start_prompt_bar_dictation(
                             let should_auto_send = st.settings.read().stt.dictation_auto_submit_enabled
                                 && is_prompt_bar_dictation_target_active(&st);
                             auto_submit_clone.store(should_auto_send, Ordering::SeqCst);
+                            handoff_to_stop = true;
                             spawn_stop_voice_and_route(st.clone());
                             break;
                         }
-                    } else if started_at.elapsed()
-                        >= std::time::Duration::from_millis(AUTO_ARMED_EMPTY_TIMEOUT_MS)
-                        && last_speech_at.elapsed() >= std::time::Duration::from_millis(1_800)
+                    } else if (!is_prompt_bar_dictation_target_active(&st)
+                        && started_at.elapsed() >= std::time::Duration::from_millis(350))
+                        || (started_at.elapsed()
+                            >= std::time::Duration::from_millis(AUTO_ARMED_EMPTY_TIMEOUT_MS)
+                            && last_speech_at.elapsed() >= std::time::Duration::from_millis(1_800))
                     {
                         cancel_prompt_bar_dictation(&st, true);
                         break;
@@ -4941,8 +4962,13 @@ pub(crate) fn start_prompt_bar_dictation(
                 tokio::time::sleep(std::time::Duration::from_millis(90)).await;
             }
 
-            // Defense-in-depth self-cleanup if terminated without an explicit stopper.
-            let cleared_self = {
+            // Defense-in-depth self-cleanup ONLY when terminated without handing off to
+            // `spawn_stop_voice_and_route`; otherwise clearing `prompt_bar_dictation` here
+            // races the newly spawned stop task and drops it into legacy `push_to_talk`
+            // (which submits directly on the backend without clearing the PromptBar input).
+            let cleared_self = if handoff_to_stop {
+                false
+            } else {
                 let mut guard = st.prompt_bar_dictation.lock();
                 if guard
                     .as_ref()
@@ -6747,4 +6773,57 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod speech_gate_tests {
+    use super::detect_recent_dictation_speech_with_vad;
+
+    fn sine_wave(len: usize, freq_hz: f32, amp: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| (2.0 * std::f32::consts::PI * freq_hz * i as f32 / 16_000.0).sin() * amp)
+            .collect()
+    }
+
+    #[test]
+    fn unified_recent_speech_detector_supports_quiet_usb_mics_and_rejects_steady_room_hum() {
+        // 1. Quiet USB/XLR mic: 0.75s ambient floor (~0.0004 RMS) + 0.25s close speech (~0.005 RMS,
+        //    which sits well below the raw 0.015 `speech_gate` at default 0.025 VAD).
+        let mut quiet_mic = sine_wave(12_000, 300.0, 0.0005);
+        quiet_mic.extend(sine_wave(4_000, 420.0, 0.007));
+        assert!(detect_recent_dictation_speech_with_vad(
+            &quiet_mic,
+            4_000,
+            0.025,
+            Some(|_: &[f32]| true)
+        ));
+
+        // 2. Pure quiet room floor (~0.0004 RMS) never wakes or invokes Silero.
+        let pure_floor = sine_wave(16_000, 300.0, 0.0005);
+        let mut vad_called = false;
+        assert!(!detect_recent_dictation_speech_with_vad(
+            &pure_floor,
+            4_000,
+            0.025,
+            Some(|_: &[f32]| {
+                vad_called = true;
+                true
+            })
+        ));
+        assert!(!vad_called, "pure room floor should fail DSP gate before Silero");
+
+        // 3. Noisy-room steady hum (0.022 RMS > 0.015 raw gate) rejected when Silero sees non-speech.
+        let room_hum = sine_wave(16_000, 180.0, 0.032);
+        assert!(!detect_recent_dictation_speech_with_vad(
+            &room_hum,
+            4_000,
+            0.025,
+            Some(|_: &[f32]| false)
+        ));
+
+        // 4. Fallback without Silero model still detects standard close-mic speech cleanly.
+        assert!(detect_recent_dictation_speech_with_vad::<fn(&[f32]) -> bool>(
+            &room_hum, 4_000, 0.025, None
+        ));
+    }
 }
