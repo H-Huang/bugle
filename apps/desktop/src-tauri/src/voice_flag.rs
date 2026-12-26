@@ -220,6 +220,7 @@ async fn transcribe_voice_note(state: &AppState, pcm_16k: Vec<f32>) -> Result<St
     let stt_cfg = state.settings.read().stt.clone();
     let progress_tx = state.events_tx.clone();
     if stt_cfg.provider == SttProviderKind::LocalWhisper {
+        let _prio = state.enter_dictation_priority(false);
         let res = transcribe_embedded_whisper_pcm_detailed(
             &stt_cfg,
             trimmed,

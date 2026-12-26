@@ -373,31 +373,71 @@ impl ScreenCapturer for DefaultScreenCapturer {
         hash_threshold: u32,
     ) -> Result<CaptureProbe> {
         #[cfg(target_os = "macos")]
-        if let Some(frame) = crate::macos_ffi::macos_capture_display_bgra(
-            active_window_center(active_window),
-            self.max_dimension,
-        ) {
-            let raw = frame.as_bytes();
-            let w = frame.width();
-            let h = frame.height();
-            let orig_w = frame.orig_width();
-            let orig_h = frame.orig_height();
-            let stride = frame.bytes_per_row();
-            let is_bgra = frame.is_bgra();
-            let image_hash = compute_dhash_strided_pixels(raw, w, h, 4, stride, is_bgra);
+        {
+            const TIER0_PROBE_MAX_DIM: u32 = 128;
+            let center = active_window_center(active_window);
 
+            // Fast Tier-0 change probe: capture a tiny 128px GPU-downscaled frame (~64 KB vs
+            // ~10.5 MB full-res) whenever we have a prior hash so unchanged background polls avoid
+            // allocating/copying full 2048px BGRA buffers just to sample 144 dHash pixels.
+            let mut probe_hash_override: Option<u64> = None;
             if let Some(prev) = prev_hash {
-                if hamming_distance(prev, image_hash) < hash_threshold {
-                    return Ok(CaptureProbe::Unchanged {
-                        image_hash,
-                        width: orig_w,
-                        height: orig_h,
-                    });
+                if self.max_dimension > TIER0_PROBE_MAX_DIM {
+                    if let Some(probe) =
+                        crate::macos_ffi::macos_capture_display_bgra(center, TIER0_PROBE_MAX_DIM)
+                    {
+                        let p_hash = compute_dhash_strided_pixels(
+                            probe.as_bytes(),
+                            probe.width(),
+                            probe.height(),
+                            4,
+                            probe.bytes_per_row(),
+                            probe.is_bgra(),
+                        );
+                        if hamming_distance(prev, p_hash) < hash_threshold {
+                            return Ok(CaptureProbe::Unchanged {
+                                image_hash: p_hash,
+                                width: probe.orig_width(),
+                                height: probe.orig_height(),
+                            });
+                        }
+                        // Store the 128px probe hash on the captured snapshot so subsequent
+                        // 128px Tier-0 probes compare against an identically scaled hash (0 drift).
+                        probe_hash_override = Some(p_hash);
+                    }
                 }
             }
 
-            let captured = self.encode_captured_pixels(raw, w, h, stride, is_bgra, image_hash)?;
-            return Ok(CaptureProbe::Captured(captured));
+            if let Some(frame) =
+                crate::macos_ffi::macos_capture_display_bgra(center, self.max_dimension)
+            {
+                let raw = frame.as_bytes();
+                let w = frame.width();
+                let h = frame.height();
+                let orig_w = frame.orig_width();
+                let orig_h = frame.orig_height();
+                let stride = frame.bytes_per_row();
+                let is_bgra = frame.is_bgra();
+                let image_hash = probe_hash_override.unwrap_or_else(|| {
+                    compute_dhash_strided_pixels(raw, w, h, 4, stride, is_bgra)
+                });
+
+                if probe_hash_override.is_none() {
+                    if let Some(prev) = prev_hash {
+                        if hamming_distance(prev, image_hash) < hash_threshold {
+                            return Ok(CaptureProbe::Unchanged {
+                                image_hash,
+                                width: orig_w,
+                                height: orig_h,
+                            });
+                        }
+                    }
+                }
+
+                let captured =
+                    self.encode_captured_pixels(raw, w, h, stride, is_bgra, image_hash)?;
+                return Ok(CaptureProbe::Captured(captured));
+            }
         }
 
         let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;

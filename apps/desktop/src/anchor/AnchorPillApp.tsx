@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Check,
@@ -16,6 +15,8 @@ import {
 import { getFollowupQuestions } from "../lib/hudSurface";
 import { api } from "../lib/ipc";
 import type { AnchorPillPayload, AnchorPillVoiceEvent } from "../types";
+
+const LazyMarkdownContent = lazy(() => import("../cards/MarkdownContent"));
 
 function mergeDictatedText(base: string, spoken: string): string {
   const trimmed = spoken.trim();
@@ -38,14 +39,24 @@ export default function AnchorPillApp({
   const [customInput, setCustomInput] = useState("");
   const [copied, setCopied] = useState(false);
   const [voiceState, setVoiceState] = useState<AnchorPillVoiceEvent["state"]>("idle");
-  const [voiceLevel, setVoiceLevel] = useState(0);
   const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const micBtnRef = useRef<HTMLButtonElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const voiceMsgTimerRef = useRef<number | null>(null);
   const dictationBaseRef = useRef<string | null>(null);
   const customInputRef = useRef("");
   customInputRef.current = customInput;
+
+  const updateMicGlow = useCallback((level: number) => {
+    const btn = micBtnRef.current;
+    if (!btn) return;
+    if (level > 0) {
+      btn.style.boxShadow = `0 0 ${Math.round(6 + Math.min(level * 60, 14))}px rgba(244, 63, 94, 0.55)`;
+    } else {
+      btn.style.boxShadow = "";
+    }
+  }, []);
 
   useEffect(() => {
     if (initialPayload !== null) {
@@ -87,17 +98,37 @@ export default function AnchorPillApp({
       })
       .catch(() => {});
 
+    let pendingDeltaId: string | null = null;
+    let pendingDeltaBuf = "";
+    let deltaRafId: number | null = null;
+
+    const flushPendingDelta = () => {
+      deltaRafId = null;
+      if (!active || !pendingDeltaId || !pendingDeltaBuf) return;
+      const targetId = pendingDeltaId;
+      const chunk = pendingDeltaBuf;
+      pendingDeltaBuf = "";
+      setPayload((prev) => {
+        if (!prev || prev.id !== targetId) return prev;
+        return {
+          ...prev,
+          streaming: true,
+          answerMarkdown: prev.answerMarkdown + chunk,
+        };
+      });
+    };
+
     api
       .onAnchorPillDelta(({ id, delta }) => {
-        if (!active) return;
-        setPayload((prev) => {
-          if (!prev || prev.id !== id) return prev;
-          return {
-            ...prev,
-            streaming: true,
-            answerMarkdown: prev.answerMarkdown + delta,
-          };
-        });
+        if (!active || !delta) return;
+        if (pendingDeltaId !== null && pendingDeltaId !== id && pendingDeltaBuf) {
+          flushPendingDelta();
+        }
+        pendingDeltaId = id;
+        pendingDeltaBuf += delta;
+        if (deltaRafId === null) {
+          deltaRafId = window.requestAnimationFrame(flushPendingDelta);
+        }
       })
       .then((fn) => {
         if (!active) {
@@ -110,6 +141,12 @@ export default function AnchorPillApp({
 
     return () => {
       active = false;
+      if (deltaRafId !== null) {
+        window.cancelAnimationFrame(deltaRafId);
+        deltaRafId = null;
+      }
+      pendingDeltaId = null;
+      pendingDeltaBuf = "";
       unlistenState?.();
       unlistenDelta?.();
       if (copyTimerRef.current !== null) {
@@ -125,16 +162,19 @@ export default function AnchorPillApp({
   useEffect(() => {
     let active = true;
     let unlistenVoice: (() => void) | null = null;
+    let scrollRafId: number | null = null;
 
     const scrollInputToEnd = () => {
-      window.setTimeout(() => {
+      if (scrollRafId !== null) return;
+      scrollRafId = window.requestAnimationFrame(() => {
+        scrollRafId = null;
         const el = inputRef.current;
         if (!el) return;
         if (document.activeElement !== el) {
           el.focus();
         }
         el.scrollLeft = el.scrollWidth;
-      }, 0);
+      });
     };
 
     const scheduleClearVoiceMessage = (ms: number) => {
@@ -159,7 +199,7 @@ export default function AnchorPillApp({
           }
           setVoiceState("listening");
           if (typeof evt.level === "number") {
-            setVoiceLevel(evt.level);
+            updateMicGlow(evt.level);
           }
           if (evt.message !== undefined) {
             setVoiceMessage(evt.message ?? null);
@@ -174,7 +214,7 @@ export default function AnchorPillApp({
           }
         } else if (evt.state === "transcribing") {
           setVoiceState("transcribing");
-          setVoiceLevel(0);
+          updateMicGlow(0);
           setVoiceMessage(evt.message ?? "Finishing…");
         } else if (evt.state === "idle") {
           const base = dictationBaseRef.current ?? customInputRef.current;
@@ -185,7 +225,7 @@ export default function AnchorPillApp({
           }
           dictationBaseRef.current = null;
           setVoiceState("idle");
-          setVoiceLevel(0);
+          updateMicGlow(0);
           const msg = evt.message ?? null;
           setVoiceMessage(msg);
           if (msg) {
@@ -194,7 +234,7 @@ export default function AnchorPillApp({
         } else if (evt.state === "error") {
           dictationBaseRef.current = null;
           setVoiceState("error");
-          setVoiceLevel(0);
+          updateMicGlow(0);
           setVoiceMessage(evt.message ?? "Dictation failed");
           scheduleClearVoiceMessage(3600);
         }
@@ -210,19 +250,23 @@ export default function AnchorPillApp({
 
     return () => {
       active = false;
+      if (scrollRafId !== null) {
+        window.cancelAnimationFrame(scrollRafId);
+        scrollRafId = null;
+      }
       unlistenVoice?.();
     };
-  }, []);
+  }, [updateMicGlow]);
 
   const handleDismiss = useCallback(() => {
     dictationBaseRef.current = null;
     setVoiceState("idle");
-    setVoiceLevel(0);
+    updateMicGlow(0);
     setVoiceMessage(null);
     setPayload(null);
     setCustomInput("");
     void api.anchorPillDismiss();
-  }, []);
+  }, [updateMicGlow]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -291,13 +335,13 @@ export default function AnchorPillApp({
       if (voiceState === "listening" || voiceState === "transcribing") {
         dictationBaseRef.current = null;
         setVoiceState("idle");
-        setVoiceLevel(0);
+        updateMicGlow(0);
         setVoiceMessage(null);
         void api.anchorPillCancelDictation();
       }
       void handleAskQuestion(customInput, "custom");
     },
-    [customInput, handleAskQuestion, voiceState]
+    [customInput, handleAskQuestion, updateMicGlow, voiceState]
   );
 
   const handleFocusInput = useCallback(() => {
@@ -313,13 +357,13 @@ export default function AnchorPillApp({
       if (voiceState === "listening") {
         dictationBaseRef.current = null;
         setVoiceState("idle");
-        setVoiceLevel(0);
+        updateMicGlow(0);
         setVoiceMessage(null);
         void api.anchorPillCancelDictation();
       }
       setCustomInput(e.target.value);
     },
-    [voiceState]
+    [updateMicGlow, voiceState]
   );
 
   const handleToggleDictation = useCallback(() => {
@@ -365,7 +409,7 @@ export default function AnchorPillApp({
         <div
           data-testid="anchor-highlight-pill"
           data-tauri-drag-region="deep"
-          className="inline-flex max-w-full cursor-grab items-center gap-0.5 rounded-full border border-indigo-400/35 bg-slate-950/92 px-1.5 py-1 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.62)] backdrop-blur-xl active:cursor-grabbing"
+          className="inline-flex max-w-full cursor-grab items-center gap-0.5 rounded-full border border-indigo-400/35 bg-[#0c0f16]/[0.96] px-1.5 py-1 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.62)] active:cursor-grabbing"
         >
           <div
             data-tauri-drag-region="deep"
@@ -436,7 +480,7 @@ export default function AnchorPillApp({
         <div
           data-testid="anchor-ambient-pill"
           data-tauri-drag-region="deep"
-          className="inline-flex max-w-full cursor-grab items-center gap-1.5 rounded-full border border-indigo-400/30 bg-slate-950/90 py-1 pl-2 pr-1.5 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.58)] backdrop-blur-xl transition hover:border-indigo-400/55 active:cursor-grabbing"
+          className="inline-flex max-w-full cursor-grab items-center gap-1.5 rounded-full border border-indigo-400/30 bg-[#0c0f16]/[0.96] py-1 pl-2 pr-1.5 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.58)] transition hover:border-indigo-400/55 active:cursor-grabbing"
         >
           <div
             data-tauri-drag-region="deep"
@@ -480,7 +524,7 @@ export default function AnchorPillApp({
     <div className="flex h-full w-full flex-col p-1.5 select-none">
       <div
         data-testid="anchor-popover"
-        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-indigo-400/30 bg-slate-950/94 text-slate-100 shadow-[0_18px_48px_rgba(2,6,23,0.72)] backdrop-blur-xl"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-indigo-400/30 bg-[#0c0f16]/[0.97] text-slate-100 shadow-[0_18px_48px_rgba(2,6,23,0.72)]"
       >
         {/* Top bar */}
         <div
@@ -543,7 +587,16 @@ export default function AnchorPillApp({
 
           {payload.answerMarkdown.trim().length > 0 ? (
             <div className="hud-markdown text-[12.5px] leading-relaxed text-slate-200">
-              <ReactMarkdown>{payload.answerMarkdown}</ReactMarkdown>
+              <Suspense
+                fallback={
+                  <p className="whitespace-pre-wrap">{payload.answerMarkdown}</p>
+                }
+              >
+                <LazyMarkdownContent
+                  markdown={payload.answerMarkdown}
+                  streaming={payload.streaming}
+                />
+              </Suspense>
             </div>
           ) : payload.streaming ? (
             <div className="flex items-center gap-2 py-2 text-[12px] text-slate-400">
@@ -596,6 +649,7 @@ export default function AnchorPillApp({
               }`}
             />
             <button
+              ref={micBtnRef}
               type="button"
               onClick={handleToggleDictation}
               disabled={voiceState === "transcribing"}
@@ -610,13 +664,6 @@ export default function AnchorPillApp({
                   : "Dictate into this box (⌥Space)"
               }
               data-testid="anchor-mic-btn"
-              style={
-                voiceState === "listening"
-                  ? {
-                      boxShadow: `0 0 ${Math.round(6 + Math.min(voiceLevel * 60, 14))}px rgba(244, 63, 94, 0.55)`,
-                    }
-                  : undefined
-              }
               className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl transition ${
                 voiceState === "listening"
                   ? "bg-rose-500 text-white hover:bg-rose-400"

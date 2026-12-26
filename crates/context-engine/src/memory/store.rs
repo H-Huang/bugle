@@ -1,6 +1,6 @@
 use chrono::{DateTime, TimeZone, Utc};
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use shared_types::{
     ContextSnapshot, DashcamSettings, DashcamStatus, MemorySearchHit, SavedDashcamClip,
     TimelineItem, TranscriptSegment,
@@ -15,6 +15,13 @@ struct ActivePinnedSession {
     id: String,
     title: String,
     started_at: DateTime<Utc>,
+}
+
+struct LastOcrRun {
+    app_name: String,
+    window_title: String,
+    url: Option<String>,
+    timestamp: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,6 +42,9 @@ pub struct ContextStore {
     latest_json_path: PathBuf,
     dir_ready: AtomicBool,
     active_session: RwLock<Option<ActivePinnedSession>>,
+    /// Timestamp of the last actual Vision OCR execution for `(app_name, window_title, url)`
+    /// so repeated passive snapshots reusing OCR text never infinitely reset the cooldown timer.
+    last_ocr_run: Mutex<Option<LastOcrRun>>,
 }
 
 impl Default for ContextStore {
@@ -66,6 +76,7 @@ impl ContextStore {
             latest_json_path,
             dir_ready: AtomicBool::new(false),
             active_session: RwLock::new(None),
+            last_ocr_run: Mutex::new(None),
         }
     }
 
@@ -131,7 +142,42 @@ impl ContextStore {
             latest_json_path,
             dir_ready: AtomicBool::new(false),
             active_session: RwLock::new(None),
+            last_ocr_run: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn last_ocr_run_at(
+        &self,
+        app_name: &str,
+        window_title: &str,
+        url: Option<&str>,
+    ) -> Option<DateTime<Utc>> {
+        let guard = self.last_ocr_run.lock();
+        guard.as_ref().and_then(|last| {
+            if last.app_name == app_name
+                && last.window_title == window_title
+                && last.url.as_deref() == url
+            {
+                Some(last.timestamp)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(crate) fn record_ocr_run(
+        &self,
+        app_name: &str,
+        window_title: &str,
+        url: Option<&str>,
+        ts: DateTime<Utc>,
+    ) {
+        *self.last_ocr_run.lock() = Some(LastOcrRun {
+            app_name: app_name.to_string(),
+            window_title: window_title.to_string(),
+            url: url.map(str::to_string),
+            timestamp: ts,
+        });
     }
 
     pub fn frames_dir(&self) -> &Path {
@@ -162,51 +208,50 @@ impl ContextStore {
                 let ts_ms = persisted.timestamp.timestamp_millis();
                 let id_str = persisted.id.to_string();
                 let img_hash_i64 = persisted.image_hash.map(|h| h as i64);
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO snapshots (
-                        id, ts_ms, app_name, bundle_id, window_title, url, context_label, context_key,
-                        ax_text, ocr_text, combined_text, image_hash, frame_path, frame_bytes,
-                        redacted, redaction_reason, pinned_session_id, payload_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-                    params![
-                        id_str,
-                        ts_ms,
-                        persisted.window.app_name,
-                        persisted.window.bundle_id,
-                        persisted.window.window_title,
-                        persisted.window.url,
-                        persisted.window.context_label,
-                        persisted.window.context_key,
-                        persisted.ax_text,
-                        persisted.ocr_text,
-                        persisted.combined_text,
-                        img_hash_i64,
-                        persisted.screenshot_path,
-                        frame_bytes as i64,
-                        if persisted.redacted { 1 } else { 0 },
-                        persisted.redaction_reason,
-                        pinned_session_id,
-                        json,
-                    ],
-                );
-                // PrivacyGuard: NEVER index redacted snapshots in FTS5.
-                let _ = conn.execute(
-                    "DELETE FROM memory_fts WHERE kind = 'screen' AND item_id = ?1",
-                    params![id_str],
-                );
-                if !persisted.redacted {
-                    let _ = conn.execute(
-                        "INSERT INTO memory_fts (kind, item_id, ts_ms, app_name, speaker_label, title, content)
-                         VALUES ('screen', ?1, ?2, ?3, '', ?4, ?5)",
+                with_immediate_tx(&conn, |tx| {
+                    let _ = tx.execute(
+                        "INSERT OR REPLACE INTO snapshots (
+                            id, ts_ms, app_name, bundle_id, window_title, url, context_label, context_key,
+                            ax_text, ocr_text, combined_text, image_hash, frame_path, frame_bytes,
+                            redacted, redaction_reason, pinned_session_id, payload_json
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                         params![
                             id_str,
                             ts_ms,
                             persisted.window.app_name,
+                            persisted.window.bundle_id,
                             persisted.window.window_title,
+                            persisted.window.url,
+                            persisted.window.context_label,
+                            persisted.window.context_key,
+                            persisted.ax_text,
+                            persisted.ocr_text,
                             persisted.combined_text,
+                            img_hash_i64,
+                            persisted.screenshot_path,
+                            frame_bytes as i64,
+                            if persisted.redacted { 1 } else { 0 },
+                            persisted.redaction_reason,
+                            pinned_session_id,
+                            json,
                         ],
                     );
-                }
+                    // PrivacyGuard: NEVER index redacted snapshots in FTS5.
+                    if persisted.redacted {
+                        fts_delete_item(tx, "screen", &id_str);
+                    } else {
+                        fts_upsert_item(
+                            tx,
+                            "screen",
+                            &id_str,
+                            ts_ms,
+                            &persisted.window.app_name,
+                            "",
+                            &persisted.window.window_title,
+                            &persisted.combined_text,
+                        );
+                    }
+                });
             }
 
             // Atomic sibling write for latest.json outside the SQLite lock so external MCP
@@ -320,33 +365,36 @@ impl ContextStore {
             let source_str = serde_json::to_string(&segment.source)
                 .unwrap_or_else(|_| "\"systemAudio\"".to_string());
             let display_speaker = segment.display_speaker().to_string();
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO transcripts (
-                    id, ts_ms, speaker, source, speaker_id, speaker_label, speaker_color,
-                    text, pinned_session_id, payload_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    id_str,
+            with_immediate_tx(&conn, |tx| {
+                let _ = tx.execute(
+                    "INSERT OR REPLACE INTO transcripts (
+                        id, ts_ms, speaker, source, speaker_id, speaker_label, speaker_color,
+                        text, pinned_session_id, payload_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        id_str,
+                        ts_ms,
+                        speaker_str,
+                        source_str,
+                        segment.speaker_id,
+                        segment.speaker_label,
+                        segment.speaker_color.map(i64::from),
+                        segment.text,
+                        pinned_session_id,
+                        json,
+                    ],
+                );
+                fts_upsert_item(
+                    tx,
+                    "transcript",
+                    &id_str,
                     ts_ms,
-                    speaker_str,
-                    source_str,
-                    segment.speaker_id,
-                    segment.speaker_label,
-                    segment.speaker_color.map(i64::from),
-                    segment.text,
-                    pinned_session_id,
-                    json,
-                ],
-            );
-            let _ = conn.execute(
-                "DELETE FROM memory_fts WHERE kind = 'transcript' AND item_id = ?1",
-                params![id_str],
-            );
-            let _ = conn.execute(
-                "INSERT INTO memory_fts (kind, item_id, ts_ms, app_name, speaker_label, title, content)
-                 VALUES ('transcript', ?1, ?2, '', ?3, '', ?4)",
-                params![id_str, ts_ms, display_speaker, segment.text],
-            );
+                    "",
+                    &display_speaker,
+                    "",
+                    &segment.text,
+                );
+            });
         }
     }
 
@@ -361,16 +409,26 @@ impl ContextStore {
     pub fn clear_transcripts(&self) {
         let pinned_ids: std::collections::HashSet<String> = {
             let conn = self.db.lock();
-            let _ = conn.execute_batch("BEGIN IMMEDIATE;");
-            let _ = conn.execute(
-                "DELETE FROM memory_fts WHERE kind = 'transcript' AND item_id IN (SELECT id FROM transcripts WHERE pinned_session_id IS NULL)",
-                [],
-            );
-            let _ = conn.execute(
-                "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
-                [],
-            );
-            let _ = conn.execute_batch("COMMIT;");
+            with_immediate_tx(&conn, |tx| {
+                let _ = tx.execute(
+                    "DELETE FROM memory_fts WHERE rowid IN (
+                        SELECT m.fts_rowid FROM fts_item_map m
+                        JOIN transcripts t ON t.id = m.item_id
+                        WHERE m.kind = 'transcript' AND t.pinned_session_id IS NULL
+                    )",
+                    [],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM fts_item_map WHERE kind = 'transcript' AND item_id IN (
+                        SELECT id FROM transcripts WHERE pinned_session_id IS NULL
+                    )",
+                    [],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
+                    [],
+                );
+            });
             conn.prepare("SELECT id FROM transcripts WHERE pinned_session_id IS NOT NULL")
                 .ok()
                 .and_then(|mut s| {
@@ -406,24 +464,44 @@ impl ContextStore {
                     }
                 }
             }
-            let _ = conn.execute_batch("BEGIN IMMEDIATE;");
-            let _ = conn.execute(
-                "DELETE FROM memory_fts WHERE kind = 'screen' AND item_id IN (SELECT id FROM snapshots WHERE pinned_session_id IS NULL)",
-                [],
-            );
-            let _ = conn.execute(
-                "DELETE FROM snapshots WHERE pinned_session_id IS NULL",
-                [],
-            );
-            let _ = conn.execute(
-                "DELETE FROM memory_fts WHERE kind = 'transcript' AND item_id IN (SELECT id FROM transcripts WHERE pinned_session_id IS NULL)",
-                [],
-            );
-            let _ = conn.execute(
-                "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
-                [],
-            );
-            let _ = conn.execute_batch("COMMIT;");
+            with_immediate_tx(&conn, |tx| {
+                let _ = tx.execute(
+                    "DELETE FROM memory_fts WHERE rowid IN (
+                        SELECT m.fts_rowid FROM fts_item_map m
+                        JOIN snapshots s ON s.id = m.item_id
+                        WHERE m.kind = 'screen' AND s.pinned_session_id IS NULL
+                    )",
+                    [],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM fts_item_map WHERE kind = 'screen' AND item_id IN (
+                        SELECT id FROM snapshots WHERE pinned_session_id IS NULL
+                    )",
+                    [],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM snapshots WHERE pinned_session_id IS NULL",
+                    [],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM memory_fts WHERE rowid IN (
+                        SELECT m.fts_rowid FROM fts_item_map m
+                        JOIN transcripts t ON t.id = m.item_id
+                        WHERE m.kind = 'transcript' AND t.pinned_session_id IS NULL
+                    )",
+                    [],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM fts_item_map WHERE kind = 'transcript' AND item_id IN (
+                        SELECT id FROM transcripts WHERE pinned_session_id IS NULL
+                    )",
+                    [],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
+                    [],
+                );
+            });
 
             if let Ok(mut stmt) =
                 conn.prepare("SELECT id FROM snapshots WHERE pinned_session_id IS NOT NULL")
@@ -490,21 +568,22 @@ impl ContextStore {
             .unwrap_or_default();
 
         let mut db_count = 0usize;
-        for (id_str, payload) in rows {
-            if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
-                seg.speaker_label = Some(new_label.to_string());
-                if let Ok(updated_json) = serde_json::to_string(&seg) {
-                    let _ = conn.execute(
-                        "UPDATE transcripts SET speaker_label = ?1, payload_json = ?2 WHERE id = ?3",
-                        params![new_label, updated_json, id_str],
-                    );
-                    let _ = conn.execute(
-                        "UPDATE memory_fts SET speaker_label = ?1 WHERE kind = 'transcript' AND item_id = ?2",
-                        params![new_label, id_str],
-                    );
-                    db_count += 1;
+        if !rows.is_empty() {
+            with_immediate_tx(&conn, |tx| {
+                for (id_str, payload) in rows {
+                    if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
+                        seg.speaker_label = Some(new_label.to_string());
+                        if let Ok(updated_json) = serde_json::to_string(&seg) {
+                            let _ = tx.execute(
+                                "UPDATE transcripts SET speaker_label = ?1, payload_json = ?2 WHERE id = ?3",
+                                params![new_label, updated_json, id_str],
+                            );
+                            fts_update_speaker_label(tx, &id_str, new_label);
+                            db_count += 1;
+                        }
+                    }
                 }
-            }
+            });
         }
 
         db_count.max(hot_count)
@@ -546,29 +625,30 @@ impl ContextStore {
             .unwrap_or_default();
 
         let mut db_count = 0usize;
-        for (id_str, payload) in rows {
-            if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
-                seg.speaker_id = Some(target_id.to_string());
-                seg.speaker_label = Some(target_label.to_string());
-                seg.speaker_color = target_color;
-                if let Ok(updated_json) = serde_json::to_string(&seg) {
-                    let _ = conn.execute(
-                        "UPDATE transcripts SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3, payload_json = ?4 WHERE id = ?5",
-                        params![
-                            target_id,
-                            target_label,
-                            target_color.map(i64::from),
-                            updated_json,
-                            id_str
-                        ],
-                    );
-                    let _ = conn.execute(
-                        "UPDATE memory_fts SET speaker_label = ?1 WHERE kind = 'transcript' AND item_id = ?2",
-                        params![target_label, id_str],
-                    );
-                    db_count += 1;
+        if !rows.is_empty() {
+            with_immediate_tx(&conn, |tx| {
+                for (id_str, payload) in rows {
+                    if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
+                        seg.speaker_id = Some(target_id.to_string());
+                        seg.speaker_label = Some(target_label.to_string());
+                        seg.speaker_color = target_color;
+                        if let Ok(updated_json) = serde_json::to_string(&seg) {
+                            let _ = tx.execute(
+                                "UPDATE transcripts SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3, payload_json = ?4 WHERE id = ?5",
+                                params![
+                                    target_id,
+                                    target_label,
+                                    target_color.map(i64::from),
+                                    updated_json,
+                                    id_str
+                                ],
+                            );
+                            fts_update_speaker_label(tx, &id_str, target_label);
+                            db_count += 1;
+                        }
+                    }
                 }
-            }
+            });
         }
 
         db_count.max(hot_count)
@@ -989,100 +1069,116 @@ impl ContextStore {
                 expired_transcript_ids.insert(id);
             }
 
-            // Batch time-based SQL + FTS deletes inside a single transaction.
-            let _ = conn.execute_batch("BEGIN IMMEDIATE;");
-            if !expired_snap_ids.is_empty() {
-                let _ = conn.execute(
-                    "DELETE FROM memory_fts WHERE kind = 'screen' AND item_id IN (
-                        SELECT id FROM snapshots WHERE pinned_session_id IS NULL AND ts_ms < ?1
-                    )",
-                    params![cutoff_ms],
-                );
-                report.deleted_snapshots += conn
-                    .execute(
-                        "DELETE FROM snapshots WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+            // Batch time-based SQL + FTS deletes inside a single RAII transaction.
+            with_immediate_tx(&conn, |tx| {
+                if !expired_snap_ids.is_empty() {
+                    let _ = tx.execute(
+                        "DELETE FROM memory_fts WHERE rowid IN (
+                            SELECT m.fts_rowid FROM fts_item_map m
+                            JOIN snapshots s ON s.id = m.item_id
+                            WHERE m.kind = 'screen' AND s.pinned_session_id IS NULL AND s.ts_ms < ?1
+                        )",
                         params![cutoff_ms],
-                    )
-                    .unwrap_or(0);
-            }
-
-            if !expired_transcript_ids.is_empty() {
-                let _ = conn.execute(
-                    "DELETE FROM memory_fts WHERE kind = 'transcript' AND item_id IN (
-                        SELECT id FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1
-                    )",
-                    params![cutoff_ms],
-                );
-                report.deleted_transcripts += conn
-                    .execute(
-                        "DELETE FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+                    );
+                    let _ = tx.execute(
+                        "DELETE FROM fts_item_map WHERE kind = 'screen' AND item_id IN (
+                            SELECT id FROM snapshots WHERE pinned_session_id IS NULL AND ts_ms < ?1
+                        )",
                         params![cutoff_ms],
-                    )
-                    .unwrap_or(0);
-            }
-
-            // 3. Disk-budget eviction of oldest unpinned frame files (keeps text metadata, drops bulky images)
-            let mut total_bytes: u64 = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(frame_bytes), 0) FROM snapshots WHERE frame_path IS NOT NULL",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                .max(0) as u64;
-
-            if total_bytes > max_bytes {
-                let candidates: Vec<(String, String, i64, String)> = conn
-                    .prepare(
-                        "SELECT id, frame_path, frame_bytes, payload_json FROM snapshots
-                         WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0
-                         ORDER BY ts_ms ASC, rowid ASC",
-                    )
-                    .ok()
-                    .and_then(|mut s| {
-                        s.query_map([], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, i64>(2)?,
-                                r.get::<_, String>(3)?,
-                            ))
-                        })
-                        .ok()
-                        .map(|it| it.flatten().collect())
-                    })
-                    .unwrap_or_default();
-
-                for (id, frame_path, bytes, payload_json) in candidates {
-                    if total_bytes <= max_bytes {
-                        break;
-                    }
-                    let b = bytes.max(0) as u64;
-                    frames_to_delete.push((frame_path, b));
-                    frame_cleared_snap_ids.insert(id.clone());
-
-                    let updated_payload =
-                        serde_json::from_str::<ContextSnapshot>(&payload_json)
-                            .ok()
-                            .and_then(|mut snap| {
-                                snap.screenshot_path = None;
-                                serde_json::to_string(&snap).ok()
-                            });
-                    if let Some(new_json) = updated_payload {
-                        let _ = conn.execute(
-                            "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0, payload_json = ?2 WHERE id = ?1",
-                            params![id, new_json],
-                        );
-                    } else {
-                        let _ = conn.execute(
-                            "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0 WHERE id = ?1",
-                            params![id],
-                        );
-                    }
-                    total_bytes = total_bytes.saturating_sub(b);
+                    );
+                    report.deleted_snapshots += tx
+                        .execute(
+                            "DELETE FROM snapshots WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+                            params![cutoff_ms],
+                        )
+                        .unwrap_or(0);
                 }
-            }
-            let _ = conn.execute_batch("COMMIT;");
+
+                if !expired_transcript_ids.is_empty() {
+                    let _ = tx.execute(
+                        "DELETE FROM memory_fts WHERE rowid IN (
+                            SELECT m.fts_rowid FROM fts_item_map m
+                            JOIN transcripts t ON t.id = m.item_id
+                            WHERE m.kind = 'transcript' AND t.pinned_session_id IS NULL AND t.ts_ms < ?1
+                        )",
+                        params![cutoff_ms],
+                    );
+                    let _ = tx.execute(
+                        "DELETE FROM fts_item_map WHERE kind = 'transcript' AND item_id IN (
+                            SELECT id FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1
+                        )",
+                        params![cutoff_ms],
+                    );
+                    report.deleted_transcripts += tx
+                        .execute(
+                            "DELETE FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+                            params![cutoff_ms],
+                        )
+                        .unwrap_or(0);
+                }
+
+                // 3. Disk-budget eviction of oldest unpinned frame files (keeps text metadata, drops bulky images)
+                let mut total_bytes: u64 = tx
+                    .query_row(
+                        "SELECT COALESCE(SUM(frame_bytes), 0) FROM snapshots WHERE frame_path IS NOT NULL",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as u64;
+
+                if total_bytes > max_bytes {
+                    let candidates: Vec<(String, String, i64, String)> = tx
+                        .prepare(
+                            "SELECT id, frame_path, frame_bytes, payload_json FROM snapshots
+                             WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0
+                             ORDER BY ts_ms ASC, rowid ASC",
+                        )
+                        .ok()
+                        .and_then(|mut s| {
+                            s.query_map([], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, String>(3)?,
+                                ))
+                            })
+                            .ok()
+                            .map(|it| it.flatten().collect())
+                        })
+                        .unwrap_or_default();
+
+                    for (id, frame_path, bytes, payload_json) in candidates {
+                        if total_bytes <= max_bytes {
+                            break;
+                        }
+                        let b = bytes.max(0) as u64;
+                        frames_to_delete.push((frame_path, b));
+                        frame_cleared_snap_ids.insert(id.clone());
+
+                        let updated_payload =
+                            serde_json::from_str::<ContextSnapshot>(&payload_json)
+                                .ok()
+                                .and_then(|mut snap| {
+                                    snap.screenshot_path = None;
+                                    serde_json::to_string(&snap).ok()
+                                });
+                        if let Some(new_json) = updated_payload {
+                            let _ = tx.execute(
+                                "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0, payload_json = ?2 WHERE id = ?1",
+                                params![id, new_json],
+                            );
+                        } else {
+                            let _ = tx.execute(
+                                "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0 WHERE id = ?1",
+                                params![id],
+                            );
+                        }
+                        total_bytes = total_bytes.saturating_sub(b);
+                    }
+                }
+            });
         }
 
         // Delete evicted frame files outside the SQLite lock.
@@ -1279,6 +1375,15 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             tokenize='porter unicode61'
         );
 
+        -- O(log N) lookup table mapping (kind, item_id) -> memory_fts.rowid so FTS5 deletes
+        -- and updates use INTEGER PRIMARY KEY (rowid=?) instead of scanning UNINDEXED columns.
+        CREATE TABLE IF NOT EXISTS fts_item_map (
+            kind TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            fts_rowid INTEGER NOT NULL,
+            PRIMARY KEY (kind, item_id)
+        );
+
         CREATE TABLE IF NOT EXISTS clips (
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
@@ -1292,7 +1397,103 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             frame_count INTEGER NOT NULL,
             created_at_ms INTEGER NOT NULL
         );",
-    )
+    )?;
+
+    // Migration / self-healing sync: if an older build wrote to `memory_fts` without updating
+    // `fts_item_map`, rebuild `fts_item_map` atomically on open so rowid lookups are always exact.
+    let needs_sync: bool = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM memory_fts) != (SELECT COUNT(*) FROM fts_item_map)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if needs_sync {
+        with_immediate_tx(conn, |tx| {
+            let _ = tx.execute("DELETE FROM fts_item_map", []);
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO fts_item_map (kind, item_id, fts_rowid)
+                 SELECT kind, item_id, rowid FROM memory_fts",
+                [],
+            );
+        });
+    }
+    Ok(())
+}
+
+/// Runs `f` inside an RAII `BEGIN IMMEDIATE` transaction that automatically rolls back on drop
+/// if a panic or error unwinds, preventing a stuck open transaction on `self.db`.
+fn with_immediate_tx<F>(conn: &Connection, f: F)
+where
+    F: FnOnce(&Connection),
+{
+    if let Ok(tx) = Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
+        f(&tx);
+        let _ = tx.commit();
+    } else {
+        f(conn);
+    }
+}
+
+fn fts_delete_item(conn: &Connection, kind: &str, item_id: &str) {
+    if let Ok(Some(fts_rowid)) = conn
+        .query_row(
+            "SELECT fts_rowid FROM fts_item_map WHERE kind = ?1 AND item_id = ?2",
+            params![kind, item_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+    {
+        let _ = conn.execute("DELETE FROM memory_fts WHERE rowid = ?1", params![fts_rowid]);
+        let _ = conn.execute(
+            "DELETE FROM fts_item_map WHERE kind = ?1 AND item_id = ?2",
+            params![kind, item_id],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fts_upsert_item(
+    conn: &Connection,
+    kind: &str,
+    item_id: &str,
+    ts_ms: i64,
+    app_name: &str,
+    speaker_label: &str,
+    title: &str,
+    content: &str,
+) {
+    fts_delete_item(conn, kind, item_id);
+    if conn
+        .execute(
+            "INSERT INTO memory_fts (kind, item_id, ts_ms, app_name, speaker_label, title, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![kind, item_id, ts_ms, app_name, speaker_label, title, content],
+        )
+        .is_ok()
+    {
+        let rowid = conn.last_insert_rowid();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO fts_item_map (kind, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+            params![kind, item_id, rowid],
+        );
+    }
+}
+
+fn fts_update_speaker_label(conn: &Connection, item_id: &str, new_label: &str) {
+    if let Ok(Some(fts_rowid)) = conn
+        .query_row(
+            "SELECT fts_rowid FROM fts_item_map WHERE kind = 'transcript' AND item_id = ?1",
+            params![item_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+    {
+        let _ = conn.execute(
+            "UPDATE memory_fts SET speaker_label = ?1 WHERE rowid = ?2",
+            params![new_label, fts_rowid],
+        );
+    }
 }
 
 fn load_recent_snapshots_from_db(conn: &Connection, limit: usize) -> VecDeque<ContextSnapshot> {
@@ -1594,6 +1795,74 @@ mod tests {
         assert_eq!(hits.len(), 5);
         let tl = store.get_timeline(Some(u64::MAX), None, None, 2);
         assert_eq!(tl.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts_item_map_backfills_legacy_dbs_and_avoids_fts_full_table_scans() {
+        let dir = std::env::temp_dir().join(format!("hud-fts-map-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("memory.db");
+        let frames_dir = dir.join("frames");
+        let latest_json = dir.join("latest.json");
+
+        // Simulate a legacy DB that has memory_fts rows before fts_item_map existed.
+        {
+            let store = ContextStore::open_persistent(
+                db_path.clone(),
+                frames_dir.clone(),
+                latest_json.clone(),
+            )
+            .expect("init db");
+            let snap = sample_snap("Cursor", "main.rs", "legacy indexed token alpha", Utc::now());
+            store.push_snapshot(snap);
+            let conn = store.db.lock();
+            conn.execute("DELETE FROM fts_item_map", []).expect("clear map");
+        }
+
+        // Re-opening must backfill fts_item_map automatically.
+        let store = ContextStore::open_persistent(db_path, frames_dir, latest_json)
+            .expect("reopen persistent store");
+        {
+            let conn = store.db.lock();
+            let map_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM fts_item_map", [], |r| r.get(0))
+                .expect("count map");
+            assert_eq!(map_count, 1, "legacy memory_fts rows must be backfilled");
+
+            // Confirm rowid-based FTS5 delete uses FTS5 rowid equality seek (`INDEX 0:=`),
+            // rather than the old full-table scan (`INDEX 0:` with no `=` constraint).
+            let plan: Vec<String> = conn
+                .prepare("EXPLAIN QUERY PLAN DELETE FROM memory_fts WHERE rowid = ?1")
+                .expect("prepare explain")
+                .query_map(params![1i64], |r| r.get::<_, String>(3))
+                .expect("query explain")
+                .flatten()
+                .collect();
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains("VIRTUAL TABLE INDEX 0:=")
+                    || joined.contains("INTEGER PRIMARY KEY")
+                    || joined.contains("rowid=?"),
+                "expected FTS5 rowid equality seek, got: {joined}"
+            );
+        }
+
+        // Clearing unpinned snapshots must remove both memory_fts and fts_item_map entries.
+        store.clear_all_unpinned();
+        assert!(store.search_memory("alpha", None, None, None, 10).is_empty());
+        {
+            let conn = store.db.lock();
+            let map_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM fts_item_map", [], |r| r.get(0))
+                .expect("count map after clear");
+            let fts_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memory_fts", [], |r| r.get(0))
+                .expect("count fts after clear");
+            assert_eq!(map_count, 0);
+            assert_eq!(fts_count, 0);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

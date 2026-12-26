@@ -2093,6 +2093,42 @@ impl LiveDictationEngine {
             if check_from < sample_count && !has_new_speech {
                 self.idle_silence_checked_samples = sample_count;
                 self.skipped_idle_passes += 1;
+
+                // Keep `window_start_sample` bounded during long Always-On idle pauses so
+                // `audio.rs` compacts the rolling 16 kHz PCM buffer (preventing ~230 MB/hr
+                // unbounded RAM growth and escalating 25 Hz clone+DSP cost).
+                let idle_window_len = sample_count.saturating_sub(self.window_start_sample);
+                if self.window_start_sample > self.last_speech_sample {
+                    // Already rolled past the previous utterance: slide the silent tail cheaply
+                    // just like pre-onset Step 1 so snapshots stay <= 2s (~128 KB).
+                    if idle_window_len >= 16_000 * 2 {
+                        self.window_start_sample = sample_count
+                            .saturating_sub(6_400)
+                            .max(self.window_start_sample)
+                            .max(self.context_start_sample);
+                    }
+                } else {
+                    let pause_polish_done_or_expired = !self.dual_model
+                        || self.last_speech_sample <= self.last_pause_polish_attempted_speech_sample
+                        || idle_window_len > 16_000 * 24;
+                    if idle_window_len >= LIVE_WINDOW_ROLLOVER_SAMPLES
+                        && pause_polish_done_or_expired
+                    {
+                        let new_start = sample_count
+                            .saturating_sub(6_400)
+                            .max(self.window_start_sample)
+                            .max(self.context_start_sample);
+                        self.commit_prefix_and_roll_window(
+                            new_start,
+                            RolloverKind::PauseBoundary,
+                            sample_count,
+                        );
+                        // Stay asleep in Step 4 until sustained new speech arrives.
+                        self.stable_same_passes = 1;
+                        self.last_transcribed_samples = sample_count;
+                        self.idle_silence_checked_samples = sample_count;
+                    }
+                }
                 return None;
             }
         }
@@ -4141,5 +4177,70 @@ mod tests {
                 "Is this pretty robust? question".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn extended_idle_silence_rolls_window_forward_without_waking_whisper_and_resumes_cleanly() {
+        let mut engine = LiveDictationEngine::new(false);
+        engine.vad_threshold = 0.015;
+
+        // 1. Speak for 1.5s, stabilize with 250ms+ post-speech silence.
+        let mut pcm = Vec::new();
+        for i in 0..(16_000 * 3 / 2) {
+            let t = i as f32 / 16_000.0;
+            pcm.push((2.0 * std::f32::consts::PI * 320.0 * t).sin() * 0.12);
+        }
+        pcm.extend(std::iter::repeat_n(0.0f32, 16_000 / 2)); // 0.5s trailing silence
+        let win1 = engine
+            .slice_window(&pcm)
+            .expect("initial utterance must wake Whisper");
+        assert!(!win1.is_empty());
+        let plan1 = engine
+            .plan_pass(pcm.len(), "Hello world.")
+            .expect("pass 1");
+        engine.commit_pass(&plan1, true);
+        let plan2 = engine
+            .plan_pass(pcm.len(), "Hello world.")
+            .expect("pass 2");
+        engine.commit_pass(&plan2, true);
+        assert_eq!(engine.typed_text, "Hello world");
+        assert!(engine.stable_same_passes >= 1);
+
+        // 2. Simulate 40 seconds of idle silence at 100ms chunks using windowed `slice_window_from`.
+        //    Whisper must stay completely asleep, `committed_window_prefix` must lock "Hello world",
+        //    and `window_start_sample` must roll forward and stay bounded within <= 2s of total length.
+        for _ in 0..400 {
+            pcm.extend(std::iter::repeat_n(0.0f32, 1_600));
+            let base = engine.window_start_sample;
+            let res = engine.slice_window_from(base, &pcm[base..]);
+            assert!(
+                res.is_none(),
+                "extended idle silence must never wake Whisper"
+            );
+        }
+        assert_eq!(engine.committed_window_prefix, "Hello world");
+        assert!(
+            pcm.len().saturating_sub(engine.window_start_sample) <= 16_000 * 2,
+            "idle window must stay bounded <= 2s, got {} samples",
+            pcm.len().saturating_sub(engine.window_start_sample)
+        );
+        assert!(engine.window_start_sample > engine.last_speech_sample);
+
+        // 3. Resume speaking after the long idle gap: Whisper must wake cleanly on the new phrase.
+        let resume_start = pcm.len();
+        for i in 0..16_000 {
+            let t = i as f32 / 16_000.0;
+            pcm.push((2.0 * std::f32::consts::PI * 360.0 * t).sin() * 0.12);
+        }
+        let base = engine.window_start_sample;
+        let resumed = engine
+            .slice_window_from(base, &pcm[base..])
+            .expect("resumed speech after long idle silence must wake Whisper");
+        assert!(
+            resumed.len() <= 16_000 * 2,
+            "resumed window should contain only the fresh phrase, got {} samples",
+            resumed.len()
+        );
+        assert!(engine.window_start_sample >= resume_start.saturating_sub(6_400));
     }
 }

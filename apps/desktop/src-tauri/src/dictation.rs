@@ -413,8 +413,9 @@ pub(crate) fn maybe_start_live_dictation(
 
     // Yield the Metal GPU to live dictation immediately across ALL entry points (UI button,
     // ⌥Space hotkey, and Focus-Armed Always-On wake) so background Anchor Pill Qwen inference
-    // never slows Pass 1 of Whisper.
+    // and background Call/Dashcam Whisper passes never slow Pass 1 of live dictation.
     crate::anchor_pill::cancel_inflight_ambient_llm(state);
+    state.claim_dictation_priority_burst();
     // Abort any stale live session cleanly and close its orphaned streaming card.
     // Note: do NOT abort `whisper_preload_task` — it warms the streaming model first, loads
     // Silero/Smart Turn on CPU, and automatically defers heavy primary model loading until idle.
@@ -1362,6 +1363,7 @@ pub(crate) fn maybe_start_live_dictation(
                     if draft.is_empty() {
                         if let Some(pcm) = maybe_pcm {
                             let progress_tx = st.events_tx.clone();
+                            let _prio = st.enter_dictation_priority(false);
                             if let Ok((txt, _, _)) = transcribe_embedded_whisper_pcm_with_options(
                                 &stt_cfg,
                                 pcm,
@@ -2256,6 +2258,7 @@ pub(crate) fn maybe_start_live_dictation(
                         let polish_pcm = polish_slice.to_vec();
                         let active_prompt = initial_prompt_clone.lock().clone();
                         let progress_tx = st.events_tx.clone();
+                        let _prio = st.enter_dictation_priority(true);
                         let polish_res = transcribe_embedded_whisper_pcm_detailed(
                             &stt_cfg,
                             polish_pcm,
@@ -2268,6 +2271,7 @@ pub(crate) fn maybe_start_live_dictation(
                             },
                         )
                         .await;
+                        drop(_prio);
 
                         if stop_clone.load(Ordering::Relaxed) {
                             *engine_snapshot_clone.lock() = engine.clone();
@@ -2556,6 +2560,7 @@ pub(crate) fn maybe_start_live_dictation(
             } else {
                 initial_prompt_clone.lock().clone()
             };
+            let _prio = st.enter_dictation_priority(true);
             let stt_res = transcribe_embedded_whisper_pcm_with_options(
                 &stt_cfg,
                 pcm_window,
@@ -2568,6 +2573,7 @@ pub(crate) fn maybe_start_live_dictation(
                 },
             )
             .await;
+            drop(_prio);
 
             if stop_clone.load(Ordering::Relaxed) {
                 *engine_snapshot_clone.lock() = engine.clone();
@@ -3794,6 +3800,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
     if stt_cfg.provider != SttProviderKind::LocalWhisper {
         return false;
     }
+    state.claim_dictation_priority_burst();
     let keyword_spec = active_ask_send_keyword(&stt_cfg);
 
     let self_pid = std::process::id();
@@ -4209,6 +4216,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
             last_whisper_speech_samples = last_speech_samples;
 
             let progress_tx = st.events_tx.clone();
+            let _prio = st.enter_dictation_priority(true);
             let stt_res = transcribe_embedded_whisper_pcm_with_options(
                 &stt_cfg,
                 pcm_window,
@@ -4221,6 +4229,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                 },
             )
             .await;
+            drop(_prio);
 
             if stop_clone.load(Ordering::Relaxed)
                 || st.voice_session_gen.load(Ordering::SeqCst) != session_gen
@@ -4339,6 +4348,7 @@ pub(crate) fn start_anchor_pill_dictation(
     start_sample_offset: usize,
     toggled: bool,
 ) {
+    state.claim_dictation_priority_burst();
     if let Some(prev) = state.anchor_pill_dictation.lock().take() {
         prev.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = prev.handle {
@@ -4434,6 +4444,7 @@ pub(crate) fn start_anchor_pill_dictation(
                 last_whisper_speech_samples = last_speech_samples;
 
                 let progress_tx = st.events_tx.clone();
+                let _prio = st.enter_dictation_priority(true);
                 let stt_res = transcribe_embedded_whisper_pcm_with_options(
                     &stt_cfg,
                     pcm_window,
@@ -4446,6 +4457,7 @@ pub(crate) fn start_anchor_pill_dictation(
                     },
                 )
                 .await;
+                drop(_prio);
 
                 if stop_clone.load(Ordering::Relaxed)
                     || st.voice_session_gen.load(Ordering::SeqCst) != session_gen
@@ -4510,6 +4522,7 @@ pub(crate) fn cancel_anchor_pill_dictation(state: &AppState, stop_audio: bool) {
     }
     state.ptt_toggle_active.store(false, Ordering::Relaxed);
     *state.ptt_pressed_at.lock() = None;
+    state.release_dictation_priority_grace();
     state.ptt_release_pending.store(false, Ordering::SeqCst);
     if stop_audio && state.audio.is_recording() {
         state.voice_session_gen.fetch_add(1, Ordering::SeqCst);
@@ -4991,6 +5004,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
             min_prob: Option<f32>,
         }
         let stt_result: Result<FinalSttOutcome> = if is_local_whisper {
+            let _prio = state.enter_dictation_priority(false);
             let (pcm_base, pcm_16k) = pcm_opt.unwrap_or((0, Vec::new()));
             if let Some((_, _, _, _, _, _, ref engine_state, _, last_ms, ref last_model, _)) =
                 finished_live

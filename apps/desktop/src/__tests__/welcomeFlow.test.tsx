@@ -46,11 +46,11 @@ describe("classifyWelcomeMessage", () => {
     });
     expect(classifyWelcomeMessage("Set up my voiceprint")).toEqual({
       action: "goal",
-      goal: "voice",
+      goal: "voiceprint",
     });
     expect(classifyWelcomeMessage("Recognize my voice only")).toEqual({
       action: "goal",
-      goal: "voice",
+      goal: "voiceprint",
     });
     expect(classifyWelcomeMessage("Can you transcribe my Zoom call?")).toEqual({
       action: "goal",
@@ -95,17 +95,66 @@ describe("WelcomeFlow", () => {
     vi.spyOn(api, "cancelOwnerVoiceCapture").mockResolvedValue(undefined);
   });
 
-  it("renders the conversational intro, 3 goal choices, and skip button", () => {
+  it("renders the conversational intro, 4 goal choices including Voiceprint, and skip button", () => {
     const props = makeProps();
     render(<WelcomeFlow {...props} />);
 
     expect(screen.getByText(/What would you like to try first\?/i)).toBeInTheDocument();
+    expect(screen.getByTestId("welcome-goal-voiceprint")).toBeInTheDocument();
     expect(screen.getByTestId("welcome-goal-voice")).toBeInTheDocument();
     expect(screen.getByTestId("welcome-goal-screen")).toBeInTheDocument();
     expect(screen.getByTestId("welcome-goal-calls")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Skip setup/i }));
     expect(props.onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens dedicated Voiceprint setup directly from Screen 1", async () => {
+    const enrolledStatus: OwnerVoiceprintStatus = {
+      enrolled: true,
+      sampleCount: 1,
+      backendId: "coreml-campplus-v1",
+      activeBackendId: "coreml-campplus-v1",
+      needsReEnroll: false,
+      neuralAneReady: true,
+      threshold: 0.38,
+      enabled: true,
+      strictManual: false,
+      enrollmentClipsSaved: 1,
+      datasetDir: "/tmp/voice-dataset",
+    };
+    const startSpy = vi
+      .spyOn(api, "startOwnerVoiceCapture")
+      .mockResolvedValue(undefined);
+    const finishSpy = vi
+      .spyOn(api, "finishOwnerVoiceSample")
+      .mockResolvedValue({
+        status: enrolledStatus,
+        similarityToExisting: null,
+        durationSecs: 2.1,
+        clipId: "clip-vp-1",
+      });
+
+    const props = makeProps({
+      permissions: { ...BASE_PERMS, microphone: true },
+    });
+    render(<WelcomeFlow {...props} />);
+
+    fireEvent.click(screen.getByTestId("welcome-goal-voiceprint"));
+    expect(screen.getByTestId("welcome-guide-voiceprint")).toBeInTheDocument();
+    expect(screen.getByTestId("owner-voice-enrollment")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("owner-voice-record-btn"));
+    await waitFor(() => {
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("owner-voice-stop-save")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("owner-voice-stop-save"));
+    await waitFor(() => {
+      expect(finishSpy).toHaveBeenCalledWith(expect.any(String), true);
+      expect(screen.getByText(/Voice Lock active \(1\/3 samples\)/i)).toBeInTheDocument();
+    });
   });
 
   it("handles Voice goal with just-in-time permissions and live try action", () => {

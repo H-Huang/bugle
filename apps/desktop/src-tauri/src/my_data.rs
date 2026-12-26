@@ -10,7 +10,7 @@
 
 use desktop_core::my_data::{
     count_dir_entries, count_non_empty_lines, dir_size_bytes, filter_timeline_items,
-    hud_data_root_dir, parse_activity_log_lines, validate_path_inside_hud_roots,
+    hud_data_root_dir, read_activity_log_tail, validate_path_inside_hud_roots,
 };
 use shared_types::{
     DataStoreSummary, LearnedCorrectionSummary, MyDataOverview, MyDataTimelineItem,
@@ -161,9 +161,8 @@ pub fn query_timeline_items(
 ) -> Vec<MyDataTimelineItem> {
     let clamped_limit = limit.clamp(1, 200);
     let activity_path = hud_data_root_dir().join("activity-log.jsonl");
-    let mut combined: Vec<MyDataTimelineItem> = std::fs::read_to_string(&activity_path)
-        .map(|content| parse_activity_log_lines(&content, 400))
-        .unwrap_or_default();
+    let mut combined: Vec<MyDataTimelineItem> =
+        read_activity_log_tail(&activity_path, 512 * 1024, 400);
 
     // Include recent Dashcam screen snapshots and transcripts when viewing All / Screen / Voice.
     let filter_norm = filter.unwrap_or("all").trim().to_ascii_lowercase();

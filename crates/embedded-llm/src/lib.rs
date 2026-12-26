@@ -222,20 +222,18 @@ pub fn delete_embedded_llm_model(model_id: &str) -> Result<Vec<EmbeddedLlmModelI
     let spec = find_spec(model_id)
         .ok_or_else(|| anyhow!("Unknown built-in LLM model id: {model_id}"))?;
 
-    // Unload from GPU/RAM if this model is currently resident.
-    let evicted = {
+    // Unload from GPU/RAM while holding the slot lock so no concurrent reload can overlap
+    // old and new GGUF weights in unified GPU RAM.
+    {
         let mut slot = loaded_model_slot().lock();
         if slot
             .as_ref()
             .is_some_and(|loaded| loaded.model_id == spec.id)
         {
-            slot.take()
-        } else {
-            None
+            if let Some(loaded) = slot.take() {
+                release_loaded_model(loaded);
+            }
         }
-    };
-    if let Some(loaded) = evicted {
-        release_loaded_model(loaded);
     }
 
     for path in [model_gguf_path(spec), model_tokenizer_path(spec)] {
@@ -268,16 +266,12 @@ fn release_loaded_model(loaded: LoadedEmbeddedModel) {
     drop(model);
     drop(tokenizer);
     flush_metal_buffers(&device);
-    drop(device);
 }
 
 /// Clears any resident model weights from GPU / unified memory (call on app shutdown).
 pub fn clear_embedded_llm_cache() {
-    let evicted = {
-        let mut slot = loaded_model_slot().lock();
-        slot.take()
-    };
-    if let Some(loaded) = evicted {
+    let mut slot = loaded_model_slot().lock();
+    if let Some(loaded) = slot.take() {
         release_loaded_model(loaded);
     }
 }
@@ -295,9 +289,7 @@ pub fn evict_idle_embedded_llm_model(idle_after: Duration) -> bool {
         .as_ref()
         .is_some_and(|loaded| loaded.last_used.elapsed() >= idle_after);
     if should_evict {
-        let evicted = guard.take();
-        drop(guard);
-        if let Some(model) = evicted {
+        if let Some(model) = guard.take() {
             tracing::info!(
                 model = %model.model_id,
                 idle_secs = idle_after.as_secs(),

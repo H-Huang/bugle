@@ -4,11 +4,11 @@ use parking_lot::Mutex;
 use perception::{compute_rms, encode_pcm_16khz_to_wav, process_mic_pcm};
 use serde::Serialize;
 use shared_types::{ActiveWindowInfo, AppSettings, DevFlagSummary, DevRecorderConfig, DevRecorderStats};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::Context;
@@ -23,6 +23,50 @@ pub const MAX_FLAG_AUDIO_SECONDS: u32 = 300;
 
 static LOG_RING: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static GIT_HEAD_CACHE: OnceLock<Option<String>> = OnceLock::new();
+static PRUNE_STATE: OnceLock<Mutex<HashMap<PathBuf, PruneTracker>>> = OnceLock::new();
+
+struct PruneTracker {
+    last_clip_prune: Instant,
+    last_timeline_prune: Instant,
+    bytes_written_since_prune: u64,
+}
+
+fn should_run_clip_prune(base_dir: &Path, added_bytes: u64, cfg: &DevRecorderConfig) -> (bool, bool) {
+    let max_bytes = u64::from(cfg.max_clip_storage_mb.clamp(20, 2048)) * 1024 * 1024;
+    let byte_trigger = (max_bytes / 10).max(2 * 1024 * 1024);
+    let now = Instant::now();
+    let map = PRUNE_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    match guard.get_mut(base_dir) {
+        None => {
+            guard.insert(
+                base_dir.to_path_buf(),
+                PruneTracker {
+                    last_clip_prune: now,
+                    last_timeline_prune: now,
+                    bytes_written_since_prune: 0,
+                },
+            );
+            (true, true)
+        }
+        Some(tracker) => {
+            tracker.bytes_written_since_prune =
+                tracker.bytes_written_since_prune.saturating_add(added_bytes);
+            let run_clips = now.duration_since(tracker.last_clip_prune) >= Duration::from_secs(60)
+                || tracker.bytes_written_since_prune >= byte_trigger;
+            let run_timelines =
+                now.duration_since(tracker.last_timeline_prune) >= Duration::from_secs(3600);
+            if run_clips {
+                tracker.last_clip_prune = now;
+                tracker.bytes_written_since_prune = 0;
+            }
+            if run_timelines {
+                tracker.last_timeline_prune = now;
+            }
+            (run_clips, run_timelines)
+        }
+    }
+}
 
 fn log_ring() -> &'static Mutex<VecDeque<String>> {
     LOG_RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LOG_RING_LINES)))
@@ -345,17 +389,35 @@ pub fn record_dev_utterance(
         git_head: current_git_head(),
     };
 
+    let mut written_clip_bytes = 0u64;
+    if let Some(ref p) = raw_wav {
+        if let Ok(md) = std::fs::metadata(p) {
+            written_clip_bytes = written_clip_bytes.saturating_add(md.len());
+        }
+    }
+    if let Some(ref p) = proc_wav {
+        if let Ok(md) = std::fs::metadata(p) {
+            written_clip_bytes = written_clip_bytes.saturating_add(md.len());
+        }
+    }
+
     if has_audio {
         let meta_bytes = serde_json::to_vec_pretty(&timeline_entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        written_clip_bytes = written_clip_bytes.saturating_add(meta_bytes.len() as u64);
         let _ = write_private_file(&clip_dir_path.join("meta.json"), &meta_bytes);
     }
 
     let timeline_path = timeline_path_for(base_dir, now);
     append_jsonl_line(&timeline_path, &timeline_entry)?;
 
-    let _ = prune_fifo_clips(base_dir, cfg);
-    let _ = prune_old_timelines(base_dir);
+    let (run_clips, run_timelines) = should_run_clip_prune(base_dir, written_clip_bytes, cfg);
+    if run_clips {
+        let _ = prune_fifo_clips(base_dir, cfg);
+    }
+    if run_timelines {
+        let _ = prune_old_timelines(base_dir);
+    }
     Ok(())
 }
 

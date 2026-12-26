@@ -6,6 +6,7 @@ import {
 } from "../components/AmbientInsightCard";
 import {
   computeAutoMorphCompact,
+  computeCompactHudMetrics,
   getFollowupQuestions,
   resolveHudContextScope,
 } from "../lib/hudSurface";
@@ -343,5 +344,99 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
     );
     expect(screen.getByTestId("expanded-ambient-banner")).toBeInTheDocument();
     expect(screen.getByText("Ready")).toBeInTheDocument();
+  });
+
+  it("computes exact compact HUD pill dimensions for every body combination", () => {
+    const base = {
+      showDictationStrip: false,
+      dictationHasQuickActions: false,
+      showAmbientStrip: false,
+      showVoiceFlagStrip: false,
+      voiceFlagTranscribing: false,
+      showBannerStrip: false,
+      pinnedSessionActive: false,
+    };
+
+    expect(computeCompactHudMetrics(base)).toEqual({
+      hasBody: false,
+      width: 248,
+      height: 44,
+    });
+
+    expect(
+      computeCompactHudMetrics({ ...base, pinnedSessionActive: true })
+    ).toEqual({
+      hasBody: false,
+      width: 288,
+      height: 44,
+    });
+
+    expect(
+      computeCompactHudMetrics({ ...base, showAmbientStrip: true })
+    ).toEqual({
+      hasBody: true,
+      width: 340,
+      height: 76,
+    });
+
+    expect(
+      computeCompactHudMetrics({ ...base, showDictationStrip: true })
+    ).toEqual({
+      hasBody: true,
+      width: 360,
+      height: 90,
+    });
+
+    expect(
+      computeCompactHudMetrics({
+        ...base,
+        showDictationStrip: true,
+        dictationHasQuickActions: true,
+      })
+    ).toEqual({
+      hasBody: true,
+      width: 400,
+      height: 90,
+    });
+
+    expect(
+      computeCompactHudMetrics({ ...base, showVoiceFlagStrip: true })
+    ).toEqual({
+      hasBody: true,
+      width: 380,
+      height: 78,
+    });
+
+    expect(
+      computeCompactHudMetrics({
+        ...base,
+        showVoiceFlagStrip: true,
+        voiceFlagTranscribing: true,
+      })
+    ).toEqual({
+      hasBody: true,
+      width: 340,
+      height: 76,
+    });
+
+    expect(
+      computeCompactHudMetrics({ ...base, showBannerStrip: true })
+    ).toEqual({
+      hasBody: true,
+      width: 300,
+      height: 70,
+    });
+
+    expect(
+      computeCompactHudMetrics({
+        ...base,
+        showAmbientStrip: true,
+        showBannerStrip: true,
+      })
+    ).toEqual({
+      hasBody: true,
+      width: 340,
+      height: 104,
+    });
   });
 });

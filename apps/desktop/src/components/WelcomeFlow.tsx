@@ -17,7 +17,7 @@ import type { OwnerVoiceprintStatus, PermissionStatus, VoiceState } from "../typ
 import { api } from "../lib/ipc";
 import { OwnerVoiceEnrollment } from "./OwnerVoiceEnrollment";
 
-export type WelcomeGoal = "voice" | "screen" | "calls";
+export type WelcomeGoal = "voiceprint" | "voice" | "screen" | "calls";
 
 export interface WelcomeFlowHandle {
   handleUserMessage: (text: string) => void;
@@ -72,6 +72,15 @@ const GOAL_META: Record<
     accentBg: string;
   }
 > = {
+  voiceprint: {
+    label: "Teach HUD my voice (Voice Lock)",
+    userBubble: "I want to set up my voiceprint",
+    tagline: "Ignore YouTube & background voices (<2 ms) + save clips for local fine-tuning",
+    icon: ShieldCheck,
+    accentText: "text-teal-300",
+    accentBg:
+      "border-teal-400/30 bg-teal-500/12 hover:border-teal-400/50 hover:bg-teal-500/20",
+  },
   voice: {
     label: "Voice-type in my apps",
     userBubble: "I want to voice-type into my apps",
@@ -100,7 +109,7 @@ const GOAL_META: Record<
   },
 };
 
-const ALL_GOALS: WelcomeGoal[] = ["voice", "screen", "calls"];
+const ALL_GOALS: WelcomeGoal[] = ["voiceprint", "voice", "screen", "calls"];
 
 /**
  * Deterministic natural-language router so first-run chat works instantly
@@ -128,7 +137,11 @@ export function classifyWelcomeMessage(raw: string): WelcomeIntentMatch {
     return { action: "hotkeys" };
   }
 
-  if (/\b(voice|voiceprint|voice\s*print|voice\s*lock|enroll|recognize\s+my\s+voice|dictat|type|typing|speak|mic|microphone|submit|auto-?submit|orca|slack|whisper)\b/.test(lower)) {
+  if (/\b(voiceprint|voice\s*print|voice\s*lock|enroll|recognize\s+my\s+voice|teach.*my\s+voice|fine-?tun)\b/.test(lower)) {
+    return { action: "goal", goal: "voiceprint" };
+  }
+
+  if (/\b(voice|dictat|type|typing|speak|mic|microphone|submit|auto-?submit|orca|slack|whisper)\b/.test(lower)) {
     return { action: "goal", goal: "voice" };
   }
 
@@ -432,6 +445,7 @@ export const WelcomeFlow = memo(
 
                 <p className="mt-2 text-[12.5px] leading-relaxed text-slate-100">
                   I float quietly over your screen so you can{" "}
+                  <span className="font-medium text-white">lock onto your voice</span>,{" "}
                   <span className="font-medium text-white">voice-type into any app</span>,{" "}
                   <span className="font-medium text-white">ask about what’s on screen</span>, or{" "}
                   <span className="font-medium text-white">transcribe calls locally</span>.
@@ -444,6 +458,14 @@ export const WelcomeFlow = memo(
                   {ALL_GOALS.map((goal) => {
                     const meta = GOAL_META[goal];
                     const Icon = meta.icon;
+                    const voiceprintBadge =
+                      goal === "voiceprint"
+                        ? ownerVoiceStatus?.enrolled
+                          ? ownerVoiceStatus.sampleCount >= 3
+                            ? "Ready"
+                            : `${ownerVoiceStatus.sampleCount}/3`
+                          : "~10s"
+                        : null;
                     return (
                       <button
                         key={goal}
@@ -455,7 +477,20 @@ export const WelcomeFlow = memo(
                         <Icon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${meta.accentText}`} />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-1 text-[11.5px] font-semibold text-slate-100">
-                            <span>{meta.label}</span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <span>{meta.label}</span>
+                              {voiceprintBadge && (
+                                <span
+                                  className={`rounded-full border px-1.5 py-0 text-[9.5px] font-medium ${
+                                    ownerVoiceStatus?.enrolled
+                                      ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                                      : "border-teal-400/35 bg-teal-500/15 text-teal-200"
+                                  }`}
+                                >
+                                  {voiceprintBadge}
+                                </span>
+                              )}
+                            </span>
                             <ArrowRight className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:translate-x-0.5 group-hover:text-white" />
                           </div>
                           <p className="mt-0.5 text-[10.5px] leading-snug text-slate-300/85">
@@ -486,6 +521,93 @@ export const WelcomeFlow = memo(
 
           if (msg.kind === "goal-guide") {
             const otherGoals = ALL_GOALS.filter((g) => g !== msg.goal);
+
+            if (msg.goal === "voiceprint") {
+              return (
+                <div
+                  key={msg.id}
+                  data-testid="welcome-guide-voiceprint"
+                  className="rounded-2xl border border-white/10 bg-[#141923] p-3.5 text-left"
+                >
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-teal-200">
+                    <ShieldCheck className="h-3.5 w-3.5 text-teal-300" />
+                    <span>My Voiceprint — Voice Lock &amp; fine-tuning clips</span>
+                  </div>
+                  <p className="mt-1.5 text-[11.5px] leading-relaxed text-slate-300">
+                    Read 3 short sentences once so HUD recognizes only your voice on the Apple
+                    Neural Engine (&lt;2 ms) — ignoring YouTube, TV, and nearby speakers. Your
+                    private clips stay on this Mac for future local fine-tuning.
+                  </p>
+
+                  {permissions && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      <PermissionChip
+                        label="Microphone"
+                        granted={micGranted}
+                        onGrant={() => onRequestPermission("microphone")}
+                      />
+                    </div>
+                  )}
+
+                  <div className="mt-2.5">
+                    <OwnerVoiceEnrollment
+                      compact
+                      micGranted={micGranted}
+                      onRequestMicPermission={() => onRequestPermission("microphone")}
+                      initialStatus={ownerVoiceStatus}
+                      onStatusChange={setOwnerVoiceStatus}
+                    />
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectGoal("voice")}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/18 px-3 py-1.5 text-[11.5px] font-semibold text-sky-50 transition hover:bg-sky-500/28"
+                    >
+                      <Mic className="h-3.5 w-3.5" />
+                      <span>Next: Voice Type</span>
+                    </button>
+
+                    {!wrapupShown && (
+                      <button
+                        type="button"
+                        onClick={() => handleShowWrapup()}
+                        className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition hover:bg-white/10 hover:text-white"
+                      >
+                        <span>Wrap up</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                    )}
+
+                    {ownerVoiceStatus?.enrolled && (
+                      <button
+                        type="button"
+                        onClick={onComplete}
+                        className="inline-flex items-center gap-1 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+                      >
+                        <Check className="h-3 w-3" />
+                        <span>Done</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-white/[0.07] pt-2 text-[10px] text-slate-400">
+                    <span>Also try:</span>
+                    {otherGoals.map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => handleSelectGoal(g)}
+                        className="rounded-md bg-white/[0.05] px-2 py-0.5 text-slate-300 transition hover:bg-white/12 hover:text-white"
+                      >
+                        {GOAL_META[g].label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            }
 
             if (msg.goal === "voice") {
               const isListening = voiceState === "listening";

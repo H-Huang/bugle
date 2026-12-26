@@ -361,6 +361,9 @@ pub(crate) fn scrub_window_if_redacted(
         win.url = None;
         win.context_label = None;
         win.context_key = None;
+        win.focused_element_role = None;
+        win.focused_element_label = None;
+        win.active_child_process = None;
     }
     (win, reason)
 }

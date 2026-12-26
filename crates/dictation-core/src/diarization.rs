@@ -963,6 +963,10 @@ pub struct SpeakerCluster {
     pub sample_count: u32,
     pub speech_secs: f32,
     pub saved_profile_id: Option<String>,
+    /// Optional media/video/meeting scope (e.g. `"youtube:abc123"`) so switching Chrome tabs to a
+    /// different video automatically isolates speakers instead of merging into the previous video.
+    pub source_scope: Option<String>,
+    last_assigned_seq: u64,
 }
 
 /// Result of assigning a remote utterance to a speaker cluster.
@@ -1023,6 +1027,8 @@ pub struct SpeakerClusterer {
     clusters: Vec<SpeakerCluster>,
     saved_profiles: Vec<SavedVoiceprint>,
     user_speech_secs: f32,
+    active_source_scope: Option<String>,
+    assign_seq: u64,
 }
 
 impl SpeakerClusterer {
@@ -1035,11 +1041,49 @@ impl SpeakerClusterer {
             clusters: Vec::new(),
             saved_profiles: Vec::new(),
             user_speech_secs: 0.0,
+            active_source_scope: None,
+            assign_seq: 1,
         }
     }
 
     pub fn backend_id(&self) -> &str {
         &self.backend_id
+    }
+
+    pub fn active_source_scope(&self) -> Option<&str> {
+        self.active_source_scope.as_deref()
+    }
+
+    /// Updates the active media/video/meeting source scope. Returns `true` if the scope changed.
+    /// When the scope changes (e.g., switching Chrome tabs from Video A to Video B), subsequent
+    /// [`Self::assign`] calls only match clusters created within the new scope, automatically
+    /// starting a fresh speaker for the new video while still recognizing Video A's speakers if
+    /// the user switches back to Tab A.
+    pub fn set_source_scope(&mut self, scope: Option<String>) -> bool {
+        let normalized = scope.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        if self.active_source_scope == normalized {
+            return false;
+        }
+        self.active_source_scope = normalized;
+        true
+    }
+
+    /// Returns the most recently assigned speaker belonging to the active source scope (if any).
+    /// Returns `None` immediately after switching to a new video/tab so short unembeddable chunks
+    /// never inherit the previous video's speaker.
+    pub fn last_speaker_in_active_scope(&self) -> Option<(String, String, Option<u8>)> {
+        self.clusters
+            .iter()
+            .filter(|c| c.source_scope == self.active_source_scope)
+            .max_by_key(|c| c.last_assigned_seq)
+            .map(|c| (c.id.clone(), c.label.clone(), Some(c.color_idx)))
     }
 
     pub fn clusters(&self) -> &[SpeakerCluster] {
@@ -1069,6 +1113,7 @@ impl SpeakerClusterer {
         self.clusters.clear();
         self.next_speaker_num = 1;
         self.user_speech_secs = 0.0;
+        self.assign_seq = 1;
     }
 
     pub fn record_user_speech_secs(&mut self, secs: f32) {
@@ -1088,9 +1133,14 @@ impl SpeakerClusterer {
             0.0
         };
 
-        // 1. Check active session clusters first.
+        // 1. Check active session clusters within the active source scope first.
         let mut best_cluster: Option<(usize, f32)> = None;
+        let mut same_scope_count = 0usize;
         for (idx, cluster) in self.clusters.iter().enumerate() {
+            if cluster.source_scope != self.active_source_scope {
+                continue;
+            }
+            same_scope_count += 1;
             let sim = cosine_similarity(&norm_emb, &cluster.centroid);
             if best_cluster.map(|(_, b)| sim > b).unwrap_or(true) {
                 best_cluster = Some((idx, sim));
@@ -1115,7 +1165,9 @@ impl SpeakerClusterer {
             } else {
                 self.threshold
             };
-            if sim >= effective_threshold || self.clusters.len() >= self.max_speakers {
+            if sim >= effective_threshold || same_scope_count >= self.max_speakers {
+                let seq = self.assign_seq;
+                self.assign_seq = self.assign_seq.saturating_add(1);
                 let cluster = &mut self.clusters[idx];
                 // Only blend into the cluster centroid when the match actually meets full threshold
                 // (or when a strong longer utterance upgrades a single short cold-start seed AND
@@ -1134,6 +1186,7 @@ impl SpeakerClusterer {
                     cluster.sample_count = cluster.sample_count.saturating_add(1);
                 }
                 cluster.speech_secs += dur;
+                cluster.last_assigned_seq = seq;
                 return SpeakerAssignment {
                     speaker_id: cluster.id.clone(),
                     label: cluster.label.clone(),
@@ -1144,14 +1197,13 @@ impl SpeakerClusterer {
             }
         }
 
-        // 2. Check saved cross-call voiceprints (skip profiles already instantiated in this session).
+        // 2. Check saved cross-call voiceprints (skip profiles already instantiated in this scope).
         let mut best_saved: Option<(usize, f32)> = None;
         for (idx, prof) in self.saved_profiles.iter().enumerate() {
-            if self
-                .clusters
-                .iter()
-                .any(|c| c.saved_profile_id.as_deref() == Some(prof.id.as_str()))
-            {
+            if self.clusters.iter().any(|c| {
+                c.source_scope == self.active_source_scope
+                    && c.saved_profile_id.as_deref() == Some(prof.id.as_str())
+            }) {
                 continue;
             }
             let sim = cosine_similarity(&norm_emb, &prof.embedding);
@@ -1164,6 +1216,8 @@ impl SpeakerClusterer {
         self.next_speaker_num = self.next_speaker_num.saturating_add(1);
         let color_idx = ((num.saturating_sub(1)) % 6) as u8;
         let id = format!("spk-{num}");
+        let seq = self.assign_seq;
+        self.assign_seq = self.assign_seq.saturating_add(1);
 
         if let Some((p_idx, sim)) = best_saved {
             if sim >= self.threshold {
@@ -1185,6 +1239,8 @@ impl SpeakerClusterer {
                     sample_count: 1,
                     speech_secs: dur,
                     saved_profile_id: Some(saved_id),
+                    source_scope: self.active_source_scope.clone(),
+                    last_assigned_seq: seq,
                 });
                 return SpeakerAssignment {
                     speaker_id: id,
@@ -1207,6 +1263,8 @@ impl SpeakerClusterer {
             sample_count: 1,
             speech_secs: dur,
             saved_profile_id: None,
+            source_scope: self.active_source_scope.clone(),
+            last_assigned_seq: seq,
         });
         SpeakerAssignment {
             speaker_id: id,
@@ -1970,5 +2028,44 @@ mod tests {
         // Remote audio matching Sarah still recalls "Sarah".
         let a_sarah = clusterer.assign(&[0.0, 1.0, 0.0], 2.5);
         assert_eq!(a_sarah.label, "Sarah");
+    }
+
+    #[test]
+    fn switching_media_source_scope_spawns_new_speaker_and_recalls_previous_tab_on_return() {
+        let mut clusterer = SpeakerClusterer::new("coreml-campplus-v1", 0.44, 2);
+
+        // Video A starts -> Speaker 1
+        assert!(clusterer.set_source_scope(Some("youtube:vid-a".into())));
+        let a1 = clusterer.assign(&[1.0, 0.0, 0.0], 3.0);
+        assert_eq!(a1.speaker_id, "spk-1");
+        assert_eq!(a1.label, "Speaker 1");
+        assert_eq!(
+            clusterer.last_speaker_in_active_scope().map(|(id, _, _)| id),
+            Some("spk-1".to_string())
+        );
+
+        // Second speaker in Video A fills max_speakers (2) for Video A
+        let a2 = clusterer.assign(&[0.0, 1.0, 0.0], 3.0);
+        assert_eq!(a2.speaker_id, "spk-2");
+
+        // Switch Chrome tab to Video B -> even an acoustically identical voice spawns a new speaker,
+        // max_speakers from Video A does NOT force-merge Video B into Video A, and fallback is None.
+        assert!(clusterer.set_source_scope(Some("youtube:vid-b".into())));
+        assert!(clusterer.last_speaker_in_active_scope().is_none());
+        let b1 = clusterer.assign(&[1.0, 0.0, 0.0], 3.0);
+        assert_eq!(b1.speaker_id, "spk-3");
+        assert_eq!(b1.label, "Speaker 3");
+        assert!(b1.is_new);
+
+        // Second turn in Video B stays on spk-3
+        let b2 = clusterer.assign(&[0.98, 0.1, 0.0], 2.5);
+        assert_eq!(b2.speaker_id, "spk-3");
+        assert!(!b2.is_new);
+
+        // Switching back to Video A recalls spk-1 without creating a duplicate speaker
+        assert!(clusterer.set_source_scope(Some("youtube:vid-a".into())));
+        let a_back = clusterer.assign(&[1.0, 0.0, 0.0], 2.5);
+        assert_eq!(a_back.speaker_id, "spk-1");
+        assert!(!a_back.is_new);
     }
 }

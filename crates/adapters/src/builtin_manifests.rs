@@ -31,6 +31,8 @@ pub fn builtin_adapter_manifests() -> Vec<AdapterManifest> {
         terminal_agent_manifest(),
         meeting_manifest(),
         slack_manifest(),
+        video_learning_manifest(),
+        code_editor_chat_manifest(),
         ai_chat_agent_manifest(),
         code_editor_manifest(),
         terminal_manifest(),
@@ -84,10 +86,8 @@ pub fn orca_manifest() -> AdapterManifest {
         match_rule: AdapterMatchRule {
             bundle_ids: vec_s(&["com.orca.desktop", "sh.orca.app"]),
             app_names: vec_s(&["Orca"]),
-            url_patterns: Vec::new(),
-            title_regex: None,
-            require_title_match: false,
             priority: 40,
+            ..Default::default()
         },
         context: AdapterContextPolicy::default(),
         voice: AdapterVoicePolicy {
@@ -106,6 +106,7 @@ pub fn orca_manifest() -> AdapterManifest {
             ambient_suggestions: false,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::PointerSlim,
+            ..Default::default()
         },
         actions: vec![
             AdapterActionSpec {
@@ -140,10 +141,8 @@ pub fn antigravity_manifest() -> AdapterManifest {
         match_rule: AdapterMatchRule {
             bundle_ids: vec_s(&["com.google.antigravity", "com.antigravity.app"]),
             app_names: vec_s(&["Antigravity"]),
-            url_patterns: Vec::new(),
-            title_regex: None,
-            require_title_match: false,
             priority: 35,
+            ..Default::default()
         },
         context: AdapterContextPolicy::default(),
         voice: AdapterVoicePolicy {
@@ -162,6 +161,7 @@ pub fn antigravity_manifest() -> AdapterManifest {
             ambient_suggestions: false,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::PointerSlim,
+            ..Default::default()
         },
         actions: Vec::new(),
     }
@@ -185,13 +185,17 @@ pub fn terminal_agent_manifest() -> AdapterManifest {
         match_rule: AdapterMatchRule {
             bundle_ids: vec_s(TERMINAL_BUNDLE_IDS),
             app_names: vec_s(TERMINAL_APP_NAMES),
-            url_patterns: Vec::new(),
             title_regex: Some(
                 r"(?i)\b(claude|codex|aider|opencode|antigravity|agy|gemini|goose|cline|copilot)\b"
                     .to_string(),
             ),
+            child_process_regex: Some(
+                r"(?i)\b(claude|claude-code|codex|aider|opencode|antigravity|agy|gemini|goose|cline|copilot)\b"
+                    .to_string(),
+            ),
             require_title_match: true,
             priority: 30,
+            ..Default::default()
         },
         context: AdapterContextPolicy::default(),
         voice: AdapterVoicePolicy {
@@ -210,6 +214,7 @@ pub fn terminal_agent_manifest() -> AdapterManifest {
             ambient_suggestions: false,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::PointerSlim,
+            ..Default::default()
         },
         actions: vec![AdapterActionSpec {
             id: "explain-agent-output".to_string(),
@@ -257,6 +262,7 @@ pub fn meeting_manifest() -> AdapterManifest {
             title_regex: Some(r"(?i)\b(zoom meeting|google meet|slack huddle)\b".to_string()),
             require_title_match: false,
             priority: 30,
+            ..Default::default()
         },
         context: AdapterContextPolicy::default(),
         voice: AdapterVoicePolicy {
@@ -275,6 +281,7 @@ pub fn meeting_manifest() -> AdapterManifest {
             ambient_suggestions: false,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::RichText,
+            ..Default::default()
         },
         actions: vec![AdapterActionSpec {
             id: "meeting-recap".to_string(),
@@ -299,9 +306,8 @@ pub fn slack_manifest() -> AdapterManifest {
             bundle_ids: vec_s(&["com.tinyspeck.slackmacgap"]),
             app_names: vec_s(&["Slack"]),
             url_patterns: vec_s(&["app.slack.com/*"]),
-            title_regex: None,
-            require_title_match: false,
             priority: 25,
+            ..Default::default()
         },
         context: AdapterContextPolicy {
             title_regex: Some(
@@ -328,6 +334,7 @@ pub fn slack_manifest() -> AdapterManifest {
             ambient_suggestions: true,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::RichText,
+            ..Default::default()
         },
         actions: vec![
             AdapterActionSpec {
@@ -343,6 +350,148 @@ pub fn slack_manifest() -> AdapterManifest {
                 icon: Some("list".to_string()),
             },
         ],
+    }
+}
+
+/// Video, lecture, and podcast learning surfaces (YouTube, Coursera, Udemy, Vimeo, Twitch, etc.).
+/// Recommends the Live Transcript drawer for real-time captions & inspection without misclassifying
+/// media playback as an active live meeting or interview.
+pub fn video_learning_manifest() -> AdapterManifest {
+    AdapterManifest {
+        schema_version: 1,
+        id: "video-learning".to_string(),
+        name: "Video & Learning".to_string(),
+        version: "1.0.0".to_string(),
+        description: "YouTube, Coursera, Udemy, Vimeo, Twitch, Khan Academy, and podcast web players. Recommends the live Transcript drawer for system-audio captions while keeping voice routed to Ask HUD.".to_string(),
+        category: AdapterCategory::Media,
+        capabilities: Vec::new(),
+        runtime: AdapterRuntime::Declarative,
+        match_rule: AdapterMatchRule {
+            url_patterns: vec_s(&[
+                "youtube.com/*",
+                "youtu.be/*",
+                "coursera.org/*",
+                "udemy.com/*",
+                "vimeo.com/*",
+                "twitch.tv/*",
+                "edx.org/*",
+                "khanacademy.org/*",
+                "pluralsight.com/*",
+                "frontendmasters.com/*",
+                "podcasts.apple.com/*",
+                "open.spotify.com/episode/*",
+            ]),
+            priority: 24,
+            ..Default::default()
+        },
+        context: AdapterContextPolicy {
+            prefer_ocr_over_ax: true,
+            ..Default::default()
+        },
+        voice: AdapterVoicePolicy {
+            default_route: AdapterVoiceRoute::Ask,
+            speech_mode: AdapterSpeechMode::NaturalLanguage,
+            always_on_eligible: false,
+            prompt_style: AdapterPromptStyle::Default,
+        },
+        submit: AdapterSubmitPolicy {
+            auto_submit_allowed: false,
+            submit_mode: Some(AdapterSubmitMode::Disabled),
+            submit_key: AdapterSubmitKey::Enter,
+            accelerate_on_switch: false,
+        },
+        hud: AdapterHudPolicy {
+            ambient_suggestions: true,
+            prefer_collapsed: false,
+            prefer_transcript_drawer: true,
+            brief_format: AdapterBriefFormat::RichText,
+        },
+        actions: vec![
+            AdapterActionSpec {
+                id: "summarize-video".to_string(),
+                label: "Summarize video".to_string(),
+                prompt: "Summarize the key points from the video and live transcript so far.".to_string(),
+                icon: Some("sparkles".to_string()),
+            },
+            AdapterActionSpec {
+                id: "key-concepts".to_string(),
+                label: "Key concepts".to_string(),
+                prompt: "Explain the technical concepts, terms, or equations currently shown on screen.".to_string(),
+                icon: Some("book-open".to_string()),
+            },
+        ],
+    }
+}
+
+/// Focus-aware AI chat / assistant panels inside traditional code editors (VS Code Copilot Chat,
+/// Zed Assistant, Xcode / JetBrains AI panels). Uses live OS Accessibility focus metadata so
+/// speaking inside the AI chat box routes to natural-language voice + Smart Turn auto-submit,
+/// while returning focus to a code buffer falls back safely to `code-editor` (`Disabled`).
+pub fn code_editor_chat_manifest() -> AdapterManifest {
+    AdapterManifest {
+        schema_version: 1,
+        id: "code-editor-chat".to_string(),
+        name: "IDE AI Chat & Assistant".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Focus-aware AI chat/composer panels inside VS Code, Zed, Xcode, and JetBrains IDEs. Enables natural-language voice and Smart Turn auto-submit only when the AI chat box has OS focus.".to_string(),
+        category: AdapterCategory::CodingAgent,
+        capabilities: Vec::new(),
+        runtime: AdapterRuntime::Declarative,
+        match_rule: AdapterMatchRule {
+            bundle_ids: vec_s(&[
+                "com.microsoft.VSCode",
+                "com.microsoft.VSCodeInsiders",
+                "dev.zed.Zed",
+                "com.apple.dt.Xcode",
+            ]),
+            app_names: vec_s(&[
+                "Visual Studio Code",
+                "Code",
+                "Code - Insiders",
+                "Zed",
+                "Xcode",
+                "IntelliJ IDEA",
+                "WebStorm",
+                "PyCharm",
+                "CLion",
+                "RustRover",
+                "GoLand",
+                "Android Studio",
+                "Sublime Text",
+            ]),
+            focused_element_regex: Some(
+                r"(?i)(?:\b(?:copilot|composer|assistant)\b|(?:chat|inline|agent|ai|prompt|claude|codex)[-_ ](?:input|chat|panel|box|prompt|assistant|composer)|ask[-_ ](?:copilot|claude|codex|ai|anything|a[-_ ]question)|(?:^|[\s·:/])(?:chat|agent|prompt)(?:$|[\s·:/]))"
+                    .to_string(),
+            ),
+            require_focused_element_match: true,
+            priority: 24,
+            ..Default::default()
+        },
+        context: AdapterContextPolicy::default(),
+        voice: AdapterVoicePolicy {
+            default_route: AdapterVoiceRoute::Type,
+            speech_mode: AdapterSpeechMode::NaturalLanguage,
+            always_on_eligible: true,
+            prompt_style: AdapterPromptStyle::CodeTechnical,
+        },
+        submit: AdapterSubmitPolicy {
+            auto_submit_allowed: true,
+            submit_mode: Some(AdapterSubmitMode::AutoSubmit),
+            submit_key: AdapterSubmitKey::Enter,
+            accelerate_on_switch: true,
+        },
+        hud: AdapterHudPolicy {
+            ambient_suggestions: false,
+            prefer_collapsed: false,
+            prefer_transcript_drawer: false,
+            brief_format: AdapterBriefFormat::PointerSlim,
+        },
+        actions: vec![AdapterActionSpec {
+            id: "explain-code".to_string(),
+            label: "Explain code".to_string(),
+            prompt: "Explain what this code does and flag any edge cases or bugs.".to_string(),
+            icon: Some("code".to_string()),
+        }],
     }
 }
 
@@ -379,9 +528,8 @@ pub fn ai_chat_agent_manifest() -> AdapterManifest {
                 "perplexity.ai/*",
                 "gemini.google.com/*",
             ]),
-            title_regex: None,
-            require_title_match: false,
             priority: 22,
+            ..Default::default()
         },
         context: AdapterContextPolicy::default(),
         voice: AdapterVoicePolicy {
@@ -400,6 +548,7 @@ pub fn ai_chat_agent_manifest() -> AdapterManifest {
             ambient_suggestions: false,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::PointerSlim,
+            ..Default::default()
         },
         actions: Vec::new(),
     }
@@ -438,10 +587,8 @@ pub fn code_editor_manifest() -> AdapterManifest {
                 "Android Studio",
                 "Sublime Text",
             ]),
-            url_patterns: Vec::new(),
-            title_regex: None,
-            require_title_match: false,
             priority: 18,
+            ..Default::default()
         },
         context: AdapterContextPolicy::default(),
         voice: AdapterVoicePolicy {
@@ -460,6 +607,7 @@ pub fn code_editor_manifest() -> AdapterManifest {
             ambient_suggestions: false,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::PointerSlim,
+            ..Default::default()
         },
         actions: vec![AdapterActionSpec {
             id: "explain-code".to_string(),
@@ -488,10 +636,8 @@ pub fn terminal_manifest() -> AdapterManifest {
         match_rule: AdapterMatchRule {
             bundle_ids: vec_s(TERMINAL_BUNDLE_IDS),
             app_names: vec_s(TERMINAL_APP_NAMES),
-            url_patterns: Vec::new(),
-            title_regex: None,
-            require_title_match: false,
             priority: 15,
+            ..Default::default()
         },
         context: AdapterContextPolicy::default(),
         voice: AdapterVoicePolicy {
@@ -510,6 +656,7 @@ pub fn terminal_manifest() -> AdapterManifest {
             ambient_suggestions: false,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::PointerSlim,
+            ..Default::default()
         },
         actions: vec![AdapterActionSpec {
             id: "explain-error".to_string(),
@@ -540,9 +687,8 @@ pub fn code_review_manifest() -> AdapterManifest {
                 "linear.app/*",
                 "*.atlassian.net/*",
             ]),
-            title_regex: None,
-            require_title_match: false,
             priority: 20,
+            ..Default::default()
         },
         context: AdapterContextPolicy {
             prefer_ocr_over_ax: true,
@@ -564,6 +710,7 @@ pub fn code_review_manifest() -> AdapterManifest {
             ambient_suggestions: true,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::RichText,
+            ..Default::default()
         },
         actions: vec![
             AdapterActionSpec {
@@ -622,9 +769,8 @@ pub fn messaging_manifest() -> AdapterManifest {
                 "discord.com/*",
                 "www.notion.so/*",
             ]),
-            title_regex: None,
-            require_title_match: false,
             priority: 10,
+            ..Default::default()
         },
         context: AdapterContextPolicy::default(),
         voice: AdapterVoicePolicy {
@@ -643,6 +789,7 @@ pub fn messaging_manifest() -> AdapterManifest {
             ambient_suggestions: true,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::RichText,
+            ..Default::default()
         },
         actions: Vec::new(),
     }
@@ -695,10 +842,8 @@ pub fn system_utility_manifest() -> AdapterManifest {
                 "Passwords",
                 "Bitwarden",
             ]),
-            url_patterns: Vec::new(),
-            title_regex: None,
-            require_title_match: false,
             priority: 15,
+            ..Default::default()
         },
         context: AdapterContextPolicy {
             ignore_audio_capture: true,
@@ -720,6 +865,7 @@ pub fn system_utility_manifest() -> AdapterManifest {
             ambient_suggestions: false,
             prefer_collapsed: true,
             brief_format: AdapterBriefFormat::RichText,
+            ..Default::default()
         },
         actions: Vec::new(),
     }
@@ -767,10 +913,8 @@ pub fn browser_manifest() -> AdapterManifest {
                 "Zen Browser",
                 "Orion",
             ]),
-            url_patterns: Vec::new(),
-            title_regex: None,
-            require_title_match: false,
             priority: -10,
+            ..Default::default()
         },
         context: AdapterContextPolicy {
             title_regex: None,
@@ -795,6 +939,7 @@ pub fn browser_manifest() -> AdapterManifest {
             ambient_suggestions: true,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::RichText,
+            ..Default::default()
         },
         actions: Vec::new(),
     }

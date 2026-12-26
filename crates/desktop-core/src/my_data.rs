@@ -1,6 +1,6 @@
 //! Pure filesystem, timeline parsing, filtering, and path-safety helpers for "My Data".
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use shared_types::MyDataTimelineItem;
@@ -68,6 +68,41 @@ pub fn classify_activity_source(source: &str) -> (&'static str, bool) {
     } else {
         ("other", false)
     }
+}
+
+/// Reads at most the last `max_bytes` of an append-only JSONL activity log so opening "My Data"
+/// stays O(1) even when `activity-log.jsonl` grows to tens of megabytes.
+pub fn read_activity_log_tail(
+    path: &Path,
+    max_bytes: u64,
+    max_rows: usize,
+) -> Vec<MyDataTimelineItem> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity((len - start).min(max_bytes) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    // If we sought into the middle of a line, discard the leading partial line up to `\n`.
+    let slice = if start > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        text.as_ref()
+    };
+    parse_activity_log_lines(slice, max_rows)
 }
 
 pub fn parse_activity_log_lines(content: &str, max_rows: usize) -> Vec<MyDataTimelineItem> {
@@ -253,6 +288,32 @@ mod tests {
         assert!(
             validate_path_inside_hud_roots("/etc/passwd", std::slice::from_ref(&dir)).is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_activity_log_tail_reads_only_tail_bytes_and_drops_split_leading_line() {
+        let dir = std::env::temp_dir().join(format!("hud-mydata-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("activity-log.jsonl");
+
+        let mut content = String::new();
+        for i in 0..500 {
+            content.push_str(&format!(
+                "{{\"id\":\"row-{i}\",\"timestamp\":\"2026-12-26T01:{:02}:{:02}Z\",\"source\":\"live-dictation\",\"talkingTo\":\"Orca\",\"text\":\"Entry number {i} with padding text to grow file\"}}\n",
+                (i / 60) % 60,
+                i % 60
+            ));
+        }
+        std::fs::write(&path, content.as_bytes()).unwrap();
+        assert!(content.len() > 4096);
+
+        let tail = read_activity_log_tail(&path, 2048, 400);
+        assert!(!tail.is_empty());
+        assert_eq!(tail[0].id, "row-499");
+        // Must have read far fewer than all 500 rows because of the 2 KiB cap.
+        assert!(tail.len() < 40, "expected tail-bounded rows, got {}", tail.len());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

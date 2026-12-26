@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -107,6 +108,9 @@ pub struct VoiceDatasetStore {
     root_dir: PathBuf,
     io_lock: Mutex<()>,
     profile_cache: Mutex<LearnedVoiceProfile>,
+    /// Running estimate of total clip bytes on disk (`u64::MAX` = uninitialized) so
+    /// `prune_to_budget_locked` skips O(N) manifest reads + `stat()` loops while under budget.
+    cached_clip_bytes: AtomicU64,
 }
 
 impl Default for VoiceDatasetStore {
@@ -236,6 +240,7 @@ impl VoiceDatasetStore {
             root_dir,
             io_lock: Mutex::new(()),
             profile_cache: Mutex::new(loaded),
+            cached_clip_bytes: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -490,7 +495,7 @@ impl VoiceDatasetStore {
         let rel_path = format!("clips/{month_dir}/{id}.wav");
         let full_path = self.root_dir.join(&rel_path);
 
-        write_wav_16khz_mono_private(&full_path, &input.pcm_16k)?;
+        let written_bytes = write_wav_16khz_mono_private(&full_path, &input.pcm_16k)?;
 
         let duration_ms = ((input.pcm_16k.len() as u64) * 1000) / (SAMPLE_RATE_16K as u64);
         let label_quality = if input
@@ -537,6 +542,7 @@ impl VoiceDatasetStore {
         append_line_private(&self.manifest_path(), &line)?;
 
         let max_bytes = (input.max_storage_mb.max(10) as u64) * 1024 * 1024;
+        self.add_cached_bytes(written_bytes);
         self.prune_to_budget_locked(max_bytes)?;
 
         Ok(Some(id))
@@ -568,7 +574,7 @@ impl VoiceDatasetStore {
         let rel_path = format!("clips/{month_dir}/{id}.wav");
         let full_path = self.root_dir.join(&rel_path);
 
-        write_wav_16khz_mono_private(&full_path, pcm_16k)?;
+        let written_bytes = write_wav_16khz_mono_private(&full_path, pcm_16k)?;
 
         let duration_ms = ((pcm_16k.len() as u64) * 1000) / (SAMPLE_RATE_16K as u64);
         let lang = if language.trim().is_empty() {
@@ -604,6 +610,7 @@ impl VoiceDatasetStore {
         append_line_private(&self.manifest_path(), &line)?;
 
         let max_bytes = (max_storage_mb.max(10) as u64) * 1024 * 1024;
+        self.add_cached_bytes(written_bytes);
         self.prune_to_budget_locked(max_bytes)?;
 
         Ok(Some(id))
@@ -618,9 +625,25 @@ impl VoiceDatasetStore {
             .count()
     }
 
+    fn add_cached_bytes(&self, added: u64) {
+        let cur = self.cached_clip_bytes.load(Ordering::Relaxed);
+        if cur != u64::MAX {
+            let next = cur.saturating_add(added);
+            // Keep sentinel `u64::MAX` reserved for "uninitialized".
+            self.cached_clip_bytes
+                .store(next.min(u64::MAX - 1), Ordering::Relaxed);
+        }
+    }
+
     fn prune_to_budget_locked(&self, max_bytes: u64) -> Result<()> {
+        let cached = self.cached_clip_bytes.load(Ordering::Relaxed);
+        if cached != u64::MAX && cached <= max_bytes {
+            return Ok(());
+        }
+
         let records = self.read_manifest_locked();
         if records.is_empty() {
+            self.cached_clip_bytes.store(0, Ordering::Relaxed);
             return Ok(());
         }
 
@@ -635,6 +658,8 @@ impl VoiceDatasetStore {
         }
 
         if total_bytes <= max_bytes {
+            self.cached_clip_bytes
+                .store(total_bytes.min(u64::MAX - 1), Ordering::Relaxed);
             return Ok(());
         }
 
@@ -676,6 +701,8 @@ impl VoiceDatasetStore {
             .enumerate()
             .filter_map(|(i, r)| if removed[i] { None } else { Some(r) })
             .collect();
+        self.cached_clip_bytes
+            .store(total_bytes.min(u64::MAX - 1), Ordering::Relaxed);
         self.write_manifest_locked(&kept)
     }
 
@@ -722,6 +749,7 @@ impl VoiceDatasetStore {
             fs::remove_file(&manifest)
                 .with_context(|| format!("failed to delete manifest {}", manifest.display()))?;
         }
+        self.cached_clip_bytes.store(0, Ordering::Relaxed);
         Ok(())
     }
 

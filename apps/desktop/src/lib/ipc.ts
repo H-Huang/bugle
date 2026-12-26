@@ -113,6 +113,57 @@ let programmaticMoveDepth = 0;
 let programmaticMoveIgnoreUntilMs = 0;
 let lastKnownCompactMode = false;
 
+interface CachedMonitorLayout {
+  fetchedAt: number;
+  scale: number;
+  monitors: PhysicalMonitorBounds[];
+  currentMonitor: PhysicalMonitorBounds | null;
+}
+
+const MONITOR_LAYOUT_CACHE_TTL_MS = 5000;
+let cachedMonitorLayout: CachedMonitorLayout | null = null;
+if (typeof window !== "undefined") {
+  window.addEventListener("resize", () => {
+    cachedMonitorLayout = null;
+  });
+}
+
+async function getMonitorLayout(
+  win: ReturnType<typeof getCurrentWindow>
+): Promise<{
+  scale: number;
+  monitors: PhysicalMonitorBounds[];
+  fallbackMon: PhysicalMonitorBounds | null;
+}> {
+  const now = Date.now();
+  if (
+    cachedMonitorLayout &&
+    now - cachedMonitorLayout.fetchedAt < MONITOR_LAYOUT_CACHE_TTL_MS
+  ) {
+    return {
+      scale: cachedMonitorLayout.scale,
+      monitors: cachedMonitorLayout.monitors,
+      fallbackMon: cachedMonitorLayout.currentMonitor,
+    };
+  }
+  const [scale, curMon, allMons] = await Promise.all([
+    win.scaleFactor(),
+    currentMonitor().catch(() => null),
+    availableMonitors().catch(() => [] as Monitor[]),
+  ]);
+  const monitors = allMons
+    .map(toMonitorBounds)
+    .filter((m): m is PhysicalMonitorBounds => m !== null);
+  const fallbackMon = toMonitorBounds(curMon);
+  cachedMonitorLayout = {
+    fetchedAt: now,
+    scale,
+    monitors,
+    currentMonitor: fallbackMon,
+  };
+  return { scale, monitors, fallbackMon };
+}
+
 function toMonitorBounds(mon: Monitor | null): PhysicalMonitorBounds | null {
   if (!mon) return null;
   return {
@@ -603,20 +654,15 @@ export const api = {
     lastKnownCompactMode = compact;
     try {
       const win = getCurrentWindow();
-      const [physSize, physPos, scale, curMon, allMons] = await Promise.all([
+      const [physSize, physPos, layout] = await Promise.all([
         win.innerSize(),
         win.outerPosition().catch(() => null),
-        win.scaleFactor(),
-        currentMonitor().catch(() => null),
-        availableMonitors().catch(() => [] as Monitor[]),
+        getMonitorLayout(win),
       ]);
       if (reqId !== compactReqSeq) return;
+      const { scale, monitors, fallbackMon } = layout;
       const logicalWidth = Math.max(220, Math.round(physSize.width / scale));
       const logicalHeight = Math.round(physSize.height / scale);
-      const monitors = allMons
-        .map(toMonitorBounds)
-        .filter((m): m is PhysicalMonitorBounds => m !== null);
-      const fallbackMon = toMonitorBounds(curMon);
 
       beginProgrammaticMove();
       try {

@@ -3,20 +3,26 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use shared_types::{AgentTargetConfig, AgentTargetKind, DiscoveredSession};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 fn find_tmux_bin() -> PathBuf {
-    for candidate in [
-        "/opt/homebrew/bin/tmux",
-        "/usr/local/bin/tmux",
-        "/usr/bin/tmux",
-    ] {
-        let p = PathBuf::from(candidate);
-        if p.exists() {
-            return p;
-        }
-    }
-    PathBuf::from("tmux")
+    static DETECTED: OnceLock<PathBuf> = OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            for candidate in [
+                "/opt/homebrew/bin/tmux",
+                "/usr/local/bin/tmux",
+                "/usr/bin/tmux",
+            ] {
+                let p = PathBuf::from(candidate);
+                if p.exists() {
+                    return p;
+                }
+            }
+            PathBuf::from("tmux")
+        })
+        .clone()
 }
 
 pub struct TmuxPaneAdapter;

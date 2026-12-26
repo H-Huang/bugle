@@ -79,6 +79,12 @@ extern "C" {
         max_dim: u32,
         out_frame: *mut HudMacosRawFrame,
     ) -> bool;
+    fn hud_macos_list_app_windows(owner_substring: *const c_char) -> *mut c_char;
+    fn hud_macos_capture_window_bgra(
+        window_id: u32,
+        max_dim: u32,
+        out_frame: *mut HudMacosRawFrame,
+    ) -> bool;
     fn hud_macos_free_bgra_frame(cf_data: *const c_void);
     fn hud_macos_encode_rgb_jpeg(
         rgb: *const u8,
@@ -88,6 +94,11 @@ extern "C" {
         out_len: *mut usize,
     ) -> *mut u8;
     fn hud_ax_extract_focused_window(pid: i32, max_nodes: c_int, max_chars: c_int) -> *mut c_char;
+    fn hud_ax_extract_app_windows(
+        pid: i32,
+        max_nodes_per_window: c_int,
+        max_chars_per_window: c_int,
+    ) -> *mut c_char;
     fn hud_ax_focused_context(pid: i32) -> *mut c_char;
     fn hud_ax_is_focused_element_editable(pid: i32) -> i32;
     fn hud_ax_selected_text(pid: i32) -> *mut c_char;
@@ -361,6 +372,54 @@ pub fn macos_capture_display_bgra(
 }
 
 #[cfg(target_os = "macos")]
+pub fn macos_list_app_windows(owner_substring: Option<&str>) -> Option<String> {
+    let c_filter = owner_substring.and_then(|s| CString::new(s).ok());
+    let ptr_arg = c_filter
+        .as_ref()
+        .map(|s| s.as_ptr())
+        .unwrap_or(std::ptr::null());
+    unsafe {
+        let ptr = hud_macos_list_app_windows(ptr_arg);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        Some(result)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_capture_window_bgra(
+    window_id: u32,
+    max_dim: u32,
+) -> Option<MacosRawDisplayFrame> {
+    if window_id == 0 {
+        return None;
+    }
+    let mut raw = HudMacosRawFrame {
+        data: std::ptr::null(),
+        data_len: 0,
+        width: 0,
+        height: 0,
+        orig_width: 0,
+        orig_height: 0,
+        bytes_per_row: 0,
+        is_bgra: false,
+        cf_data: std::ptr::null(),
+    };
+    let ok = unsafe { hud_macos_capture_window_bgra(window_id, max_dim, &mut raw) };
+    if ok && !raw.data.is_null() && !raw.cf_data.is_null() && raw.width > 0 && raw.height > 0 {
+        Some(MacosRawDisplayFrame { raw })
+    } else {
+        if !raw.cf_data.is_null() {
+            unsafe { hud_macos_free_bgra_frame(raw.cf_data) };
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn macos_encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
     let expected = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
     if width == 0 || height == 0 || rgb.len() < expected {
@@ -389,6 +448,30 @@ pub fn ax_extract_focused_window(pid: i32, max_nodes: i32, max_chars: i32) -> Op
     }
     unsafe {
         let ptr = hud_ax_extract_focused_window(pid, max_nodes as c_int, max_chars as c_int);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        Some(result)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ax_extract_app_windows(
+    pid: i32,
+    max_nodes_per_window: i32,
+    max_chars_per_window: i32,
+) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    unsafe {
+        let ptr = hud_ax_extract_app_windows(
+            pid,
+            max_nodes_per_window as c_int,
+            max_chars_per_window as c_int,
+        );
         if ptr.is_null() {
             return None;
         }

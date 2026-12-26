@@ -156,12 +156,14 @@ pub(crate) fn handle_completed_transcript(
 pub(crate) struct CallFinalGuard {
     pub(crate) counter: Arc<AtomicUsize>,
     pub(crate) abort_flag: Arc<AtomicBool>,
+    pub(crate) dictation_priority_count: Arc<AtomicUsize>,
 }
 
 impl CallFinalGuard {
     pub(crate) fn enter(
         counter: &Arc<AtomicUsize>,
         abort_flag: &Arc<AtomicBool>,
+        dictation_priority_count: &Arc<AtomicUsize>,
         should_abort_interim: bool,
     ) -> Self {
         counter.fetch_add(1, Ordering::SeqCst);
@@ -171,6 +173,7 @@ impl CallFinalGuard {
         Self {
             counter: counter.clone(),
             abort_flag: abort_flag.clone(),
+            dictation_priority_count: dictation_priority_count.clone(),
         }
     }
 }
@@ -178,9 +181,9 @@ impl CallFinalGuard {
 impl Drop for CallFinalGuard {
     fn drop(&mut self) {
         let prev = self.counter.fetch_sub(1, Ordering::SeqCst);
-        if prev <= 1 {
-            // Unconditionally clear abort_flag when the last final guard exits so switching
-            // between single-model and dual-model mid-call can never leave interim passes wedged.
+        if prev <= 1 && self.dictation_priority_count.load(Ordering::SeqCst) == 0 {
+            // Unconditionally clear abort_flag when the last final guard exits (and no
+            // foreground dictation holds priority) so interim passes never stay wedged.
             self.abort_flag.store(false, Ordering::SeqCst);
         }
     }
@@ -271,6 +274,13 @@ pub(crate) fn spawn_vad_consumer(state: AppState) {
             if !in_call && !stt_cfg.enable_vad {
                 continue;
             }
+            if stt_cfg.provider == SttProviderKind::LocalWhisper {
+                // Yield Metal GPU & Whisper model mutexes to active foreground dictation first;
+                // queued call-mic chunks are buffered and transcribed right after dictation pauses.
+                state
+                    .wait_for_dictation_priority_yield(std::time::Duration::from_secs(12))
+                    .await;
+            }
             // Enter `CallFinalGuard` BEFORE advancing `last_finalized_mic_epoch` so the live
             // interim worker never observes `finalized >= epoch && !final_inflight` and blanks
             // the active caption prematurely before the finalized transcript arrives.
@@ -280,6 +290,7 @@ pub(crate) fn spawn_vad_consumer(state: AppState) {
                 Some(CallFinalGuard::enter(
                     &state.call_final_inflight,
                     &state.call_interim_abort,
+                    &state.dictation_priority_count,
                     single_model,
                 ))
             } else {
@@ -573,8 +584,10 @@ pub(crate) fn sync_diarizer_backend(state: &AppState) {
     };
     let mut diarizer = state.call_diarizer.lock();
     if diarizer.backend_id() != target_backend {
+        let prev_scope = diarizer.active_source_scope().map(str::to_string);
         let mut next = SpeakerClusterer::new(target_backend, target_threshold, 8);
         next.load_saved_voiceprints(saved);
+        next.set_source_scope(prev_scope);
         *diarizer = next;
         tracing::info!(
             backend = target_backend,
@@ -647,6 +660,7 @@ pub(crate) fn spawn_speaker_model_ensure(state: AppState) {
 pub(crate) fn spawn_call_audio_consumer(state: AppState) {
     let mut seg_rx = state.sys_audio.subscribe_pcm_segments();
     tauri::async_runtime::spawn(async move {
+        let mut last_chunk_media_scope: Option<String> = None;
         loop {
             let (epoch, pcm_16k) = match seg_rx.recv().await {
                 Ok(v) => v,
@@ -669,6 +683,22 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                 continue;
             }
             let stt_cfg = state.settings.read().stt.clone();
+            if stt_cfg.provider == SttProviderKind::LocalWhisper {
+                // Yield Metal GPU & `large-v3-turbo` mutex to active foreground dictation so live
+                // voice typing stays fast while system audio is being transcribed in the background.
+                // Segments remain buffered in `seg_rx` (cap 48) so zero transcript lines are lost.
+                state
+                    .wait_for_dictation_priority_yield(std::time::Duration::from_secs(12))
+                    .await;
+                if crate::dashcam::should_skip_system_audio_transcription(&state)
+                    || state.call_session.lock().active_or_draining_id().is_none()
+                {
+                    state
+                        .last_finalized_sys_epoch
+                        .fetch_max(epoch, Ordering::SeqCst);
+                    continue;
+                }
+            }
             let single_model = stt_cfg.provider == SttProviderKind::LocalWhisper
                 && !is_dual_model_active(&stt_cfg);
             // Enter `CallFinalGuard` BEFORE advancing `last_finalized_sys_epoch` so the live
@@ -676,6 +706,7 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
             let _guard = CallFinalGuard::enter(
                 &state.call_final_inflight,
                 &state.call_interim_abort,
+                &state.dictation_priority_count,
                 single_model,
             );
             state
@@ -691,8 +722,29 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                 | SttProviderKind::AppleSpeech
                 | SttProviderKind::LocalWhisperCli => None,
             };
-            let (prev_line, rolling_prompt) =
-                build_speaker_rolling_context(&state, TranscriptSpeaker::System);
+            let chunk_media_scope = state
+                .active_media_scope
+                .read()
+                .as_ref()
+                .map(|s| s.key.clone())
+                .or_else(|| {
+                    state
+                        .focused_window
+                        .read()
+                        .as_ref()
+                        .and_then(extract_media_source_scope)
+                        .map(|s| s.key)
+                });
+            let switched_media = chunk_media_scope.is_some()
+                && last_chunk_media_scope.is_some()
+                && chunk_media_scope != last_chunk_media_scope;
+            last_chunk_media_scope = chunk_media_scope.clone();
+            let (prev_line, rolling_prompt) = if switched_media {
+                // Don't carry the previous video's trailing words/prompt into a brand-new video.
+                (String::new(), None)
+            } else {
+                build_speaker_rolling_context(&state, TranscriptSpeaker::System)
+            };
 
             let emb_pcm = pcm_16k.clone();
             let pcm_for_turns = pcm_16k.clone();
@@ -700,6 +752,25 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
             // Run full-chunk speaker embedding in parallel with Whisper so single-turn chunks
             // pay ~0ms diarization latency.
             let emb_task = tokio::task::spawn_blocking(move || embedder.embed(&emb_pcm));
+
+            // Probe Zoom active speaker (AX first, per-window visual border + Vision OCR fallback)
+            // in parallel with Whisper so we snapshot who Zoom shows speaking right now with ~0ms
+            // extra latency. Skip when clearly focused on a non-Zoom media tab (YouTube, etc.).
+            let should_probe_zoom = match chunk_media_scope.as_deref() {
+                None => true,
+                Some(scope) => {
+                    scope.starts_with("zoom:")
+                        || scope.starts_with("meeting:")
+                        || scope.contains("zoom")
+                }
+            };
+            let zoom_speaker_task = if should_probe_zoom {
+                Some(tokio::task::spawn_blocking(|| {
+                    perception::probe_zoom_active_speaker(None)
+                }))
+            } else {
+                None
+            };
 
             let progress_tx = state.events_tx.clone();
             let stt_res: Result<(String, Vec<WhisperTimedSegment>, Option<u32>)> =
@@ -738,6 +809,10 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                     }
                 };
             let embedding_opt = emb_task.await.ok().flatten();
+            let zoom_speaker_opt = match zoom_speaker_task {
+                Some(task) => task.await.ok().flatten(),
+                None => None,
+            };
 
             // Evaluate session disposition AFTER async STT completes:
             // - Active(same session): commit transcript + allow auto-copilot.
@@ -753,29 +828,38 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                 Ok((raw_text, timed_segments, latency_ms)) => {
                     let state_for_turns = state.clone();
                     let prev_line_owned = prev_line.clone();
+                    let chunk_media_scope_for_turns = chunk_media_scope.clone();
                     let now_ms = state.app_boot_instant.elapsed().as_millis() as u64;
-                    let turns = tokio::task::spawn_blocking(move || {
+                    let (turns, auto_saved_vp) = tokio::task::spawn_blocking(move || {
                         sync_diarizer_backend(&state_for_turns);
                         let mut diarizer = state_for_turns.call_diarizer.lock();
-                        let fallback_last_speaker = state_for_turns
-                            .store
-                            .recent_transcripts(8)
-                            .into_iter()
-                            .find(|t| {
-                                t.speaker == TranscriptSpeaker::System && t.speaker_id.is_some()
-                            })
-                            .map(|last_remote| {
-                                (
-                                    last_remote
-                                        .speaker_id
-                                        .unwrap_or_else(|| "spk-1".to_string()),
-                                    last_remote
-                                        .speaker_label
-                                        .unwrap_or_else(|| "Speaker 1".to_string()),
-                                    last_remote.speaker_color,
-                                )
-                            });
-                        let turns = diarize_timed_turns(
+                        if chunk_media_scope_for_turns.is_some() {
+                            diarizer.set_source_scope(chunk_media_scope_for_turns.clone());
+                        }
+                        let fallback_last_speaker = if diarizer.active_source_scope().is_some() {
+                            diarizer.last_speaker_in_active_scope()
+                        } else {
+                            state_for_turns
+                                .store
+                                .recent_transcripts(8)
+                                .into_iter()
+                                .find(|t| {
+                                    t.speaker == TranscriptSpeaker::System
+                                        && t.speaker_id.is_some()
+                                })
+                                .map(|last_remote| {
+                                    (
+                                        last_remote
+                                            .speaker_id
+                                            .unwrap_or_else(|| "spk-1".to_string()),
+                                        last_remote
+                                            .speaker_label
+                                            .unwrap_or_else(|| "Speaker 1".to_string()),
+                                        last_remote.speaker_color,
+                                    )
+                                })
+                        };
+                        let mut turns = diarize_timed_turns(
                             state_for_turns.call_embedder.as_ref(),
                             &mut diarizer,
                             &pcm_for_turns,
@@ -786,8 +870,57 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                             fallback_last_speaker,
                         );
                         if turns.is_empty() {
-                            return turns;
+                            return (turns, None);
                         }
+
+                        // Auto-label anonymous Zoom speakers ("Speaker 1", "Speaker 2", ...)
+                        // when a single clean turn correlates with Zoom's active-speaker UI.
+                        let mut auto_saved_vp = None;
+                        if turns.len() == 1 {
+                            if let Some(detected) = zoom_speaker_opt.as_ref() {
+                                if let (Some(spk_id), Some(cur_label)) = (
+                                    turns[0].speaker_id.clone(),
+                                    turns[0].speaker_label.clone(),
+                                ) {
+                                    let other_labels: Vec<String> = diarizer
+                                        .clusters()
+                                        .iter()
+                                        .filter(|c| c.id != spk_id)
+                                        .map(|c| c.label.clone())
+                                        .collect();
+                                    let agreed_name = state_for_turns
+                                        .call_speaker_labeler
+                                        .lock()
+                                        .observe(
+                                            &spk_id,
+                                            &cur_label,
+                                            &other_labels,
+                                            detected,
+                                            turns[0].dur_secs,
+                                        );
+                                    if let Some(auto_name) = agreed_name {
+                                        auto_saved_vp = diarizer.rename_speaker(&spk_id, &auto_name);
+                                        state_for_turns
+                                            .store
+                                            .rename_transcript_speaker(&spk_id, &auto_name);
+                                        turns[0].speaker_label = Some(auto_name.clone());
+                                        let _ = state_for_turns.events_tx.send(
+                                            HudEvent::SpeakerRenamed {
+                                                speaker_id: spk_id.clone(),
+                                                label: auto_name.clone(),
+                                            },
+                                        );
+                                        tracing::info!(
+                                            speaker_id = %spk_id,
+                                            label = %auto_name,
+                                            source = ?detected.source,
+                                            "auto-labeled Zoom active speaker"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         let backend_id = state_for_turns.call_embedder.backend_id();
                         let chunk_pcm = Arc::new(pcm_for_turns);
                         // Hold `call_diarizer` across store push + event emission so concurrent
@@ -829,10 +962,20 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                                 .events_tx
                                 .send(HudEvent::VoiceTranscribed(seg));
                         }
-                        turns
+                        (turns, auto_saved_vp)
                     })
                     .await
                     .unwrap_or_default();
+
+                    if let Some(vp) = auto_saved_vp {
+                        let profile_id = vp.id.clone();
+                        spawn_upsert_voiceprint(
+                            state.call_diarizer.clone(),
+                            state.voiceprints.clone(),
+                            profile_id,
+                            vp,
+                        );
+                    }
 
                     // Clear interim AFTER diarization + VoiceTranscribed emission so the UI
                     // swaps interim -> finalized text in one atomic render (zero blink/collapse).
@@ -959,6 +1102,16 @@ pub(crate) fn spawn_call_live_interim_worker(state: AppState) {
             // tiny 2-3 word caption and bounce the entire transcript down then back up on confirm.
             if state.call_final_inflight.load(Ordering::SeqCst) > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                continue;
+            }
+
+            // Always yield speculative call interim captions to active foreground dictation so
+            // live voice typing gets exclusive access to the streaming Whisper model & Metal GPU.
+            // Finalized call turns still capture 100% of the transcript with zero lost words.
+            if state.is_dictation_priority_active() {
+                state
+                    .wait_for_dictation_priority_yield(std::time::Duration::from_millis(250))
+                    .await;
                 continue;
             }
 
@@ -1101,11 +1254,19 @@ pub(crate) fn spawn_call_live_interim_worker(state: AppState) {
 
             let (prev_line, rolling_prompt) = build_speaker_rolling_context(&state, speaker.clone());
             let progress_tx = state.events_tx.clone();
-            let abort_flag = if dual_model {
-                None
-            } else {
-                Some(state.call_interim_abort.clone())
-            };
+            // Always arm `call_interim_abort` (in BOTH single- and dual-model modes) so starting
+            // foreground dictation can cancel an in-flight call interim pass mid-decode in <5ms.
+            // Dekker ordering: clear `call_interim_abort` BEFORE re-checking priority/final flags
+            // so a concurrent `DictationPriorityGuard::enter` or `CallFinalGuard::enter` can never
+            // have its `store(true)` overwritten.
+            let _ = dual_model;
+            state.call_interim_abort.store(false, Ordering::SeqCst);
+            if state.is_dictation_priority_active()
+                || state.call_final_inflight.load(Ordering::SeqCst) > 0
+            {
+                continue;
+            }
+            let abort_flag = Some(state.call_interim_abort.clone());
             let res = transcribe_embedded_whisper_pcm_with_options(
                 &stt_cfg,
                 pcm_16k,
@@ -1120,6 +1281,11 @@ pub(crate) fn spawn_call_live_interim_worker(state: AppState) {
             .await;
 
             if !state.is_any_system_audio_session_active() {
+                continue;
+            }
+            if state.is_dictation_priority_active()
+                || state.call_interim_abort.load(Ordering::SeqCst)
+            {
                 continue;
             }
             if speaker == TranscriptSpeaker::System
@@ -1657,6 +1823,7 @@ pub(crate) async fn prepare_system_audio_transcription(state: &AppState, stt_cfg
         // so resumed speech never collides with earlier `spk-1` transcripts or breaks merge/rename.
         if state_for_diarizer.store.recent_transcripts(1).is_empty() {
             diarizer.reset_session();
+            state_for_diarizer.call_speaker_labeler.lock().reset();
         }
         diarizer.load_saved_voiceprints(saved);
     })

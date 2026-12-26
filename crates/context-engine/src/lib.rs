@@ -76,6 +76,7 @@ const BACKGROUND_OCR_COOLDOWN_SECS: i64 = 20;
 fn should_reuse_prev_ocr(
     prev: Option<&ContextSnapshot>,
     cur: &ContextSnapshot,
+    last_ocr_ts: Option<chrono::DateTime<Utc>>,
     force_capture: bool,
 ) -> bool {
     if force_capture {
@@ -93,7 +94,12 @@ fn should_reuse_prev_ocr(
     {
         return false;
     }
-    let elapsed = cur.timestamp.signed_duration_since(p.timestamp);
+    // Check elapsed time since Vision OCR *actually ran* for this window (not `prev.timestamp`),
+    // so continuous visual changes every few seconds never infinitely reset the cooldown timer.
+    let Some(ocr_ts) = last_ocr_ts else {
+        return false;
+    };
+    let elapsed = cur.timestamp.signed_duration_since(ocr_ts);
     elapsed >= chrono::Duration::zero()
         && elapsed < chrono::Duration::seconds(BACKGROUND_OCR_COOLDOWN_SECS)
 }
@@ -263,11 +269,24 @@ pub fn collect_context_snapshot(
             force_capture,
         )
     {
-        if should_reuse_prev_ocr(prev.as_ref(), &snapshot, force_capture) {
+        let last_ocr_ts = store.last_ocr_run_at(
+            &snapshot.window.app_name,
+            &snapshot.window.window_title,
+            snapshot.window.url.as_deref(),
+        );
+        if should_reuse_prev_ocr(prev.as_ref(), &snapshot, last_ocr_ts, force_capture) {
             snapshot.ocr_text = prev.as_ref().and_then(|p| p.ocr_text.clone());
         } else if let Some(f) = &frame {
-            if let Ok(Some(ocr_txt)) = ocr.extract_text(&f.bytes) {
-                snapshot.ocr_text = Some(ocr_txt);
+            if let Ok(ocr_opt) = ocr.extract_text(&f.bytes) {
+                store.record_ocr_run(
+                    &snapshot.window.app_name,
+                    &snapshot.window.window_title,
+                    snapshot.window.url.as_deref(),
+                    snapshot.timestamp,
+                );
+                if let Some(ocr_txt) = ocr_opt {
+                    snapshot.ocr_text = Some(ocr_txt);
+                }
             }
         }
     }
@@ -531,10 +550,28 @@ mod tests {
             now + chrono::Duration::seconds(5),
             None,
         );
-        assert!(should_reuse_prev_ocr(Some(&prev), &cur_same, false));
+        assert!(should_reuse_prev_ocr(
+            Some(&prev),
+            &cur_same,
+            Some(now),
+            false
+        ));
         // Forced Ask capture -> always run fresh OCR.
-        assert!(!should_reuse_prev_ocr(Some(&prev), &cur_same, true));
-        // After cooldown (>=20s) -> run fresh OCR.
+        assert!(!should_reuse_prev_ocr(
+            Some(&prev),
+            &cur_same,
+            Some(now),
+            true
+        ));
+        // Sliding-window regression: even if intermediate snapshots pushed at t=18s reused OCR,
+        // once t=21s elapses since the actual `last_ocr_ts = now`, OCR must refresh (not starve).
+        let prev_reused_at_18s = make(
+            "Google Chrome",
+            "YouTube",
+            Some("https://youtube.com/watch?v=1"),
+            now + chrono::Duration::seconds(18),
+            Some("video page text"),
+        );
         let cur_expired = make(
             "Google Chrome",
             "YouTube",
@@ -542,7 +579,12 @@ mod tests {
             now + chrono::Duration::seconds(21),
             None,
         );
-        assert!(!should_reuse_prev_ocr(Some(&prev), &cur_expired, false));
+        assert!(!should_reuse_prev_ocr(
+            Some(&prev_reused_at_18s),
+            &cur_expired,
+            Some(now),
+            false
+        ));
         // Tab / window title change -> run fresh OCR immediately.
         let cur_diff_tab = make(
             "Google Chrome",
@@ -551,6 +593,11 @@ mod tests {
             now + chrono::Duration::seconds(2),
             None,
         );
-        assert!(!should_reuse_prev_ocr(Some(&prev), &cur_diff_tab, false));
+        assert!(!should_reuse_prev_ocr(
+            Some(&prev),
+            &cur_diff_tab,
+            Some(now),
+            false
+        ));
     }
 }

@@ -1611,21 +1611,34 @@ fn power_spectrum_400(frame: &[f32; SMART_TURN_N_FFT], tables: &WhisperMelTables
 pub fn extract_smart_turn_mel_features(pcm_16k: &[f32]) -> Vec<f32> {
     let tables = whisper_mel_tables();
 
-    // 1. Build 8-second window (left-zero-padded if shorter, trailing 8s if longer).
-    let mut window = vec![0.0_f32; SMART_TURN_WINDOW_SAMPLES];
-    if pcm_16k.len() >= SMART_TURN_WINDOW_SAMPLES {
+    // 1. Build 8-second window directly inside the reflect-padded buffer (single ~514 KB alloc
+    //    instead of allocating two separate 512 KB buffers and copying between them).
+    let pad = SMART_TURN_N_FFT / 2;
+    let mut padded = vec![0.0_f32; SMART_TURN_WINDOW_SAMPLES + 2 * pad];
+    let left_zero_offset = if pcm_16k.len() >= SMART_TURN_WINDOW_SAMPLES {
         let start = pcm_16k.len() - SMART_TURN_WINDOW_SAMPLES;
-        for (dst, &s) in window.iter_mut().zip(&pcm_16k[start..]) {
+        for (dst, &s) in padded[pad..pad + SMART_TURN_WINDOW_SAMPLES]
+            .iter_mut()
+            .zip(&pcm_16k[start..])
+        {
             *dst = if s.is_finite() { s } else { 0.0 };
         }
+        0usize
     } else if !pcm_16k.is_empty() {
         let offset = SMART_TURN_WINDOW_SAMPLES - pcm_16k.len();
-        for (dst, &s) in window[offset..].iter_mut().zip(pcm_16k.iter()) {
+        for (dst, &s) in padded[pad + offset..pad + SMART_TURN_WINDOW_SAMPLES]
+            .iter_mut()
+            .zip(pcm_16k.iter())
+        {
             *dst = if s.is_finite() { s } else { 0.0 };
         }
-    }
+        offset
+    } else {
+        SMART_TURN_WINDOW_SAMPLES
+    };
 
     // 2. Zero-mean / unit-variance waveform normalization (`do_normalize=True`).
+    let window = &mut padded[pad..pad + SMART_TURN_WINDOW_SAMPLES];
     let n_f64 = SMART_TURN_WINDOW_SAMPLES as f64;
     let sum: f64 = window.iter().map(|&x| x as f64).sum();
     let mean = sum / n_f64;
@@ -1648,30 +1661,47 @@ pub fn extract_smart_turn_mel_features(pcm_16k: &[f32]) -> Vec<f32> {
     }
 
     // 3. Reflect-pad by pad = n_fft / 2 = 200 samples on both sides (matches PyTorch/numpy reflect pad).
-    let pad = SMART_TURN_N_FFT / 2;
-    let mut padded = vec![0.0_f32; SMART_TURN_WINDOW_SAMPLES + 2 * pad];
     for i in 0..pad {
-        padded[i] = window[pad - i];
+        padded[i] = padded[pad + (pad - i)];
     }
-    padded[pad..pad + SMART_TURN_WINDOW_SAMPLES].copy_from_slice(&window);
-    let last_idx = SMART_TURN_WINDOW_SAMPLES - 1;
+    let last_idx = pad + SMART_TURN_WINDOW_SAMPLES - 1;
     for i in 0..pad {
-        padded[pad + SMART_TURN_WINDOW_SAMPLES + i] = window[last_idx - 1 - i];
+        padded[pad + SMART_TURN_WINDOW_SAMPLES + i] = padded[last_idx - 1 - i];
     }
 
     // 4. Compute 800 frames of 80-bin log10 mel spectrogram stored in row-major `[80, 800]`.
+    //    When the utterance is shorter than 8s, the entire left-padded prefix (including its
+    //    reflect pad when `left_zero_offset > pad`) is bit-for-bit constant, so every leading
+    //    frame fully inside `padded[0..pad + left_zero_offset]` produces the exact same mel
+    //    column as frame 0. Computing it once skips 50-75% of STFT work on typical 1-4s turns.
+    let const_prefix_frames = if left_zero_offset > pad {
+        let const_end = pad + left_zero_offset;
+        if const_end >= SMART_TURN_N_FFT {
+            (((const_end - SMART_TURN_N_FFT) / SMART_TURN_HOP_LENGTH) + 1)
+                .min(SMART_TURN_N_FRAMES)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     let mut features = vec![0.0_f32; SMART_TURN_N_MELS * SMART_TURN_N_FRAMES];
     let mut frame_buf = [0.0_f32; SMART_TURN_N_FFT];
     let mut power = [0.0_f32; SMART_TURN_FREQ_BINS];
     let mut global_max = f32::NEG_INFINITY;
 
-    for t in 0..SMART_TURN_N_FRAMES {
+    let compute_frame = |t: usize,
+                         frame_buf: &mut [f32; SMART_TURN_N_FFT],
+                         power: &mut [f32; SMART_TURN_FREQ_BINS],
+                         features: &mut [f32],
+                         global_max: &mut f32| {
         let start = t * SMART_TURN_HOP_LENGTH;
         let slice = &padded[start..start + SMART_TURN_N_FFT];
         for i in 0..SMART_TURN_N_FFT {
             frame_buf[i] = slice[i] * tables.hann[i];
         }
-        power_spectrum_400(&frame_buf, tables, &mut power);
+        power_spectrum_400(frame_buf, tables, power);
 
         for m in 0..SMART_TURN_N_MELS {
             let (k_start, k_end) = tables.mel_ranges[m];
@@ -1682,10 +1712,26 @@ pub fn extract_smart_turn_mel_features(pcm_16k: &[f32]) -> Vec<f32> {
                 acc += w * p;
             }
             let log_val = acc.max(1e-10).log10();
-            if log_val > global_max {
-                global_max = log_val;
+            if log_val > *global_max {
+                *global_max = log_val;
             }
             features[m * SMART_TURN_N_FRAMES + t] = log_val;
+        }
+    };
+
+    if const_prefix_frames > 1 {
+        compute_frame(0, &mut frame_buf, &mut power, &mut features, &mut global_max);
+        for m in 0..SMART_TURN_N_MELS {
+            let row_base = m * SMART_TURN_N_FRAMES;
+            let val = features[row_base];
+            features[row_base + 1..row_base + const_prefix_frames].fill(val);
+        }
+        for t in const_prefix_frames..SMART_TURN_N_FRAMES {
+            compute_frame(t, &mut frame_buf, &mut power, &mut features, &mut global_max);
+        }
+    } else {
+        for t in 0..SMART_TURN_N_FRAMES {
+            compute_frame(t, &mut frame_buf, &mut power, &mut features, &mut global_max);
         }
     }
 

@@ -1220,6 +1220,8 @@ bool hud_macos_capture_display_bgra(
             }
 
             CGImageRef image = NULL;
+            size_t nativeW = 0;
+            size_t nativeH = 0;
             for (int attempt = 0; attempt < 2; attempt++) {
                 SCDisplay *chosenDisplay = nil;
                 SCContentFilter *filter = nil;
@@ -1262,25 +1264,31 @@ bool hud_macos_capture_display_bgra(
                         return false;
                     }
 
+                    // Construct SCContentFilter instances outside `sHudScCacheLock` so
+                    // `CGDisplayRegisterReconfigurationCallback` on the main thread can never
+                    // encounter lock inversion against ScreenCaptureKit initialization.
+                    NSMutableDictionary *nextDisplays = [[NSMutableDictionary alloc] initWithCapacity:allDisplays.count];
+                    NSMutableDictionary *nextFilters = [[NSMutableDictionary alloc] initWithCapacity:allDisplays.count];
+                    for (SCDisplay *d in allDisplays) {
+                        SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:d excludingWindows:@[]];
+                        if (f != nil) {
+                            nextDisplays[@(d.displayID)] = d;
+                            nextFilters[@(d.displayID)] = f;
+                        }
+                        if (d.displayID == targetDisplayId) {
+                            chosenDisplay = d;
+                            filter = f;
+                        }
+                    }
+                    if (chosenDisplay == nil || filter == nil) {
+                        SCDisplay *first = allDisplays.firstObject;
+                        chosenDisplay = first;
+                        filter = nextFilters[@(first.displayID)];
+                    }
+
                     @synchronized (sHudScCacheLock) {
-                        [sHudScDisplaysById removeAllObjects];
-                        [sHudScFiltersById removeAllObjects];
-                        for (SCDisplay *d in allDisplays) {
-                            SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:d excludingWindows:@[]];
-                            if (f != nil) {
-                                sHudScDisplaysById[@(d.displayID)] = d;
-                                sHudScFiltersById[@(d.displayID)] = f;
-                            }
-                            if (d.displayID == targetDisplayId) {
-                                chosenDisplay = d;
-                                filter = f;
-                            }
-                        }
-                        if (chosenDisplay == nil || filter == nil) {
-                            SCDisplay *first = allDisplays.firstObject;
-                            chosenDisplay = first;
-                            filter = sHudScFiltersById[@(first.displayID)];
-                        }
+                        [sHudScDisplaysById setDictionary:nextDisplays];
+                        [sHudScFiltersById setDictionary:nextFilters];
                     }
                 }
 
@@ -1288,8 +1296,8 @@ bool hud_macos_capture_display_bgra(
                     return false;
                 }
 
-                size_t nativeW = (size_t)chosenDisplay.width;
-                size_t nativeH = (size_t)chosenDisplay.height;
+                nativeW = (size_t)chosenDisplay.width;
+                nativeH = (size_t)chosenDisplay.height;
                 CGDisplayModeRef mode = CGDisplayCopyDisplayMode(chosenDisplay.displayID);
                 if (mode != NULL) {
                     size_t pw = CGDisplayModeGetPixelWidth(mode);
@@ -1449,6 +1457,247 @@ void hud_macos_free_bgra_frame(const void *cf_data) {
     if (cf_data != NULL) {
         CFRelease((CFDataRef)cf_data);
     }
+}
+
+char *hud_macos_list_app_windows(const char *owner_substring) {
+    @autoreleasepool {
+        NSString *filter = nil;
+        if (owner_substring != NULL && owner_substring[0] != '\0') {
+            filter = [[NSString stringWithUTF8String:owner_substring] lowercaseString];
+        }
+        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+        if (list == NULL) {
+            return NULL;
+        }
+        NSArray<NSDictionary *> *windows = (__bridge_transfer NSArray<NSDictionary *> *)list;
+        NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+        for (NSDictionary *win in windows) {
+            NSString *owner = win[(id)kCGWindowOwnerName] ?: @"";
+            if (filter.length > 0 && [[owner lowercaseString] rangeOfString:filter].location == NSNotFound) {
+                continue;
+            }
+            NSNumber *winIdNum = win[(id)kCGWindowNumber];
+            NSNumber *pidNum = win[(id)kCGWindowOwnerPID];
+            NSNumber *layerNum = win[(id)kCGWindowLayer];
+            NSNumber *onscreenNum = win[(id)kCGWindowIsOnscreen];
+            NSString *title = win[(id)kCGWindowName] ?: @"";
+            NSDictionary *bounds = win[(id)kCGWindowBounds];
+            double bx = [bounds[@"X"] doubleValue];
+            double by = [bounds[@"Y"] doubleValue];
+            double bw = [bounds[@"Width"] doubleValue];
+            double bh = [bounds[@"Height"] doubleValue];
+            if (bw < 60.0 || bh < 30.0) {
+                continue;
+            }
+            [out addObject:@{
+                @"windowId": winIdNum ?: @0,
+                @"pid": pidNum ?: @0,
+                @"ownerName": owner,
+                @"title": title,
+                @"layer": layerNum ?: @0,
+                @"onscreen": @([onscreenNum boolValue]),
+                @"x": @(bx),
+                @"y": @(by),
+                @"width": @(bw),
+                @"height": @(bh)
+            }];
+        }
+        NSError *jsonError = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:&jsonError];
+        if (!jsonData || jsonError) {
+            return NULL;
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
+    }
+}
+
+bool hud_macos_capture_window_bgra(
+    uint32_t window_id,
+    uint32_t max_dim,
+    HudMacosRawFrame *out_frame
+) {
+    if (window_id == 0 || out_frame == NULL || !CGPreflightScreenCaptureAccess()) {
+        return false;
+    }
+    memset(out_frame, 0, sizeof(*out_frame));
+
+    if (@available(macOS 14.0, *)) {
+        @autoreleasepool {
+            __block SCWindow *targetWindow = nil;
+            HUDOneShotGate *contentGate = [[HUDOneShotGate alloc] init];
+            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                                       onScreenWindowsOnly:NO
+                                                         completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                bool shouldSignal = false;
+                @synchronized (contentGate) {
+                    if (!contentGate->finished) {
+                        contentGate->finished = true;
+                        if (error == nil && content != nil) {
+                            for (SCWindow *w in content.windows) {
+                                if ((uint32_t)w.windowID == window_id) {
+                                    targetWindow = w;
+                                    break;
+                                }
+                            }
+                        }
+                        shouldSignal = true;
+                    }
+                }
+                if (shouldSignal) {
+                    dispatch_semaphore_signal(contentSem);
+                }
+            }];
+            if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))) != 0) {
+                @synchronized (contentGate) {
+                    contentGate->finished = true;
+                }
+                return false;
+            }
+            SCWindow *win = nil;
+            @synchronized (contentGate) {
+                win = targetWindow;
+            }
+            if (win == nil) {
+                return false;
+            }
+
+            CGRect frame = win.frame;
+            if (frame.size.width < 16.0 || frame.size.height < 16.0) {
+                return false;
+            }
+            size_t nativeW = (size_t)llround(frame.size.width * 2.0);
+            size_t nativeH = (size_t)llround(frame.size.height * 2.0);
+            if (nativeW < 1) nativeW = 1;
+            if (nativeH < 1) nativeH = 1;
+
+            size_t targetW = nativeW;
+            size_t targetH = nativeH;
+            if (max_dim > 0 && (nativeW > (size_t)max_dim || nativeH > (size_t)max_dim)) {
+                if (nativeW >= nativeH) {
+                    targetW = (size_t)max_dim;
+                    targetH = (size_t)((nativeH * (size_t)max_dim + nativeW / 2) / nativeW);
+                } else {
+                    targetH = (size_t)max_dim;
+                    targetW = (size_t)((nativeW * (size_t)max_dim + nativeH / 2) / nativeH);
+                }
+                if (targetW < 1) targetW = 1;
+                if (targetH < 1) targetH = 1;
+            }
+
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:win];
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            cfg.width = targetW;
+            cfg.height = targetH;
+            cfg.showsCursor = NO;
+
+            HUDOneShotGate *capGate = [[HUDOneShotGate alloc] init];
+            __block CGImageRef capturedImage = NULL;
+            dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+            [SCScreenshotManager captureImageWithFilter:filter
+                                          configuration:cfg
+                                      completionHandler:^(CGImageRef _Nullable img, NSError * _Nullable error) {
+                bool shouldSignal = false;
+                @synchronized (capGate) {
+                    if (!capGate->finished) {
+                        capGate->finished = true;
+                        if (error == nil && img != NULL) {
+                            CGImageRetain(img);
+                            capturedImage = img;
+                        }
+                        shouldSignal = true;
+                    }
+                }
+                if (shouldSignal) {
+                    dispatch_semaphore_signal(capSem);
+                }
+            }];
+            if (dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) != 0) {
+                CGImageRef timedOutImage = NULL;
+                @synchronized (capGate) {
+                    if (!capGate->finished) {
+                        capGate->finished = true;
+                    } else {
+                        timedOutImage = capturedImage;
+                        capturedImage = NULL;
+                    }
+                }
+                if (timedOutImage != NULL) {
+                    CGImageRelease(timedOutImage);
+                }
+                return false;
+            }
+
+            CGImageRef image = NULL;
+            @synchronized (capGate) {
+                image = capturedImage;
+                capturedImage = NULL;
+            }
+            if (image == NULL) {
+                return false;
+            }
+
+            size_t bpc = CGImageGetBitsPerComponent(image);
+            size_t bpp = CGImageGetBitsPerPixel(image);
+            CGBitmapInfo bi = CGImageGetBitmapInfo(image);
+            CGBitmapInfo byteOrder = bi & kCGBitmapByteOrderMask;
+            CGImageAlphaInfo alphaInfo = bi & kCGBitmapAlphaInfoMask;
+            if (bpc != 8 || bpp != 32 || (bi & kCGBitmapFloatComponents) != 0) {
+                CGImageRelease(image);
+                return false;
+            }
+            bool isBgra = false;
+            if (byteOrder == kCGBitmapByteOrder32Little &&
+                (alphaInfo == kCGImageAlphaPremultipliedFirst ||
+                 alphaInfo == kCGImageAlphaFirst ||
+                 alphaInfo == kCGImageAlphaNoneSkipFirst)) {
+                isBgra = true;
+            } else if ((byteOrder == kCGBitmapByteOrder32Big || byteOrder == kCGBitmapByteOrderDefault) &&
+                       (alphaInfo == kCGImageAlphaPremultipliedLast ||
+                        alphaInfo == kCGImageAlphaLast ||
+                        alphaInfo == kCGImageAlphaNoneSkipLast)) {
+                isBgra = false;
+            } else {
+                CGImageRelease(image);
+                return false;
+            }
+
+            size_t w = CGImageGetWidth(image);
+            size_t h = CGImageGetHeight(image);
+            size_t bpr = CGImageGetBytesPerRow(image);
+            if (w == 0 || h == 0 || w > UINT32_MAX || h > UINT32_MAX || bpr < w * 4) {
+                CGImageRelease(image);
+                return false;
+            }
+
+            CGDataProviderRef provider = CGImageGetDataProvider(image);
+            CFDataRef cfData = provider ? CGDataProviderCopyData(provider) : NULL;
+            CGImageRelease(image);
+            if (cfData == NULL) {
+                return false;
+            }
+
+            CFIndex len = CFDataGetLength(cfData);
+            if (len <= 0 || (size_t)len < bpr * h) {
+                CFRelease(cfData);
+                return false;
+            }
+
+            out_frame->data = CFDataGetBytePtr(cfData);
+            out_frame->data_len = (size_t)len;
+            out_frame->width = (uint32_t)w;
+            out_frame->height = (uint32_t)h;
+            out_frame->orig_width = (uint32_t)MIN(nativeW, (size_t)UINT32_MAX);
+            out_frame->orig_height = (uint32_t)MIN(nativeH, (size_t)UINT32_MAX);
+            out_frame->bytes_per_row = bpr;
+            out_frame->is_bgra = isBgra;
+            out_frame->cf_data = (const void *)cfData;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Hardware-accelerated JPEG encoding via Apple ImageIO (CGImageDestination).
@@ -1771,6 +2020,80 @@ char *hud_ax_extract_focused_window(int32_t pid, int max_nodes, int max_chars) {
             return NULL;
         }
 
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
+    }
+}
+
+char *hud_ax_extract_app_windows(int32_t pid, int max_nodes_per_window, int max_chars_per_window) {
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
+        return NULL;
+    }
+
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) {
+            return NULL;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.20f);
+
+        CFTypeRef winsRef = NULL;
+        AXError err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef);
+        if (err != kAXErrorSuccess || winsRef == NULL || CFGetTypeID(winsRef) != CFArrayGetTypeID()) {
+            if (winsRef != NULL) CFRelease(winsRef);
+            CFRelease(app);
+            return NULL;
+        }
+
+        CFArrayRef wins = (CFArrayRef)winsRef;
+        CFIndex winCount = MIN(CFArrayGetCount(wins), 6);
+        int perWinNodes = max_nodes_per_window > 0 ? max_nodes_per_window : 160;
+        NSUInteger perWinChars = max_chars_per_window > 0 ? (NSUInteger)max_chars_per_window : 4000;
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.18;
+        NSMutableArray<NSDictionary *> *outWindows = [NSMutableArray array];
+
+        for (CFIndex i = 0; i < winCount; i++) {
+            if (CFAbsoluteTimeGetCurrent() >= deadline) break;
+            CFTypeRef item = CFArrayGetValueAtIndex(wins, i);
+            if (item == NULL || CFGetTypeID(item) != AXUIElementGetTypeID()) {
+                continue;
+            }
+            AXUIElementRef win = (AXUIElementRef)item;
+            AXUIElementSetMessagingTimeout(win, 0.12f);
+            NSString *title = copyAXStringAttr(win, kAXTitleAttribute) ?: @"";
+            NSString *url = @""; // Non-nil so walkAXElement skips URL attributes for speed.
+            NSMutableArray<NSString *> *chunks = [NSMutableArray array];
+            NSMutableSet<NSString *> *seen = [NSMutableSet set];
+            int visited = 0;
+            NSUInteger totalChars = 0;
+            walkAXElement(
+                win,
+                chunks,
+                seen,
+                &url,
+                0,
+                10,
+                &visited,
+                perWinNodes,
+                &totalChars,
+                perWinChars,
+                deadline
+            );
+            [outWindows addObject:@{
+                @"title": title,
+                @"texts": chunks
+            }];
+        }
+
+        CFRelease(winsRef);
+        CFRelease(app);
+
+        NSError *jsonError = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:outWindows options:0 error:&jsonError];
+        if (!jsonData || jsonError) {
+            return NULL;
+        }
         NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
         const char *utf8 = [jsonStr UTF8String];
         return utf8 ? strdup(utf8) : NULL;

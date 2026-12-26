@@ -38,15 +38,16 @@ pub(crate) use call_copilot::*;
 pub(crate) use commands::spawn_dev_utterance_recording;
 pub(crate) use desktop_core::text_helpers::{
     active_ask_send_keyword, apply_ask_send_keyword_strip, classify_live_context_transition,
-    combine_ask_amend_prompt, extract_correction_terms, format_ask_card_hint,
-    format_ask_listening_message, format_focused_paste_payload, format_hotkey_label_for_platform,
-    format_window_context_display, is_live_call_suppressing_auto_send, is_self_hud_window,
-    is_stt_noise, normalize_base_segment_id, post_pass_tail_is_quiet,
-    recent_dictation_hint_from_cards, replace_excerpt_in_text, resolve_call_inspect_lens,
-    resolve_preset, resolve_vad_call_session_id, resolve_voice_start_target,
+    combine_ask_amend_prompt, extract_correction_terms, extract_media_source_scope,
+    format_ask_card_hint, format_ask_listening_message, format_focused_paste_payload,
+    format_hotkey_label_for_platform, format_window_context_display,
+    is_live_call_suppressing_auto_send, is_self_hud_window, is_stt_noise,
+    normalize_base_segment_id, post_pass_tail_is_quiet, recent_dictation_hint_from_cards,
+    replace_excerpt_in_text, resolve_call_inspect_lens, resolve_preset,
+    resolve_vad_call_session_id, resolve_voice_start_target,
     should_abort_mic_on_call_mode_start, should_trigger_ask_keyword_submit,
     should_use_record_qa_prompt, AskKeywordStripOutcome, CallInspectLensSpec,
-    LiveContextTransition, PttPressAction,
+    LiveContextTransition, MediaSourceScope, PttPressAction,
 };
 pub(crate) use dictation::*;
 pub(crate) use prompt_routing::*;
@@ -163,6 +164,7 @@ pub struct AppState {
     call_echo_dedup: Arc<Mutex<EchoDeduplicator>>,
     call_embedder: Arc<HybridSpeakerEmbedder>,
     call_diarizer: Arc<Mutex<SpeakerClusterer>>,
+    call_speaker_labeler: Arc<Mutex<perception::MeetingSpeakerAutoLabeler>>,
     voiceprints: Arc<VoiceprintStore>,
     /// In-RAM cached owner voiceprint for the active speaker backend (zero disk I/O in hot voice loops).
     owner_voiceprint: Arc<RwLock<Option<dictation_core::SavedVoiceprint>>>,
@@ -173,6 +175,14 @@ pub struct AppState {
     pub call_words_since_ai: Arc<AtomicUsize>,
     call_final_inflight: Arc<AtomicUsize>,
     call_interim_abort: Arc<AtomicBool>,
+    /// Active foreground dictation / Ask / Anchor Pill Whisper passes (RAII-guarded).
+    /// Call/Dashcam interim & finalized transcription yield to foreground dictation so typing
+    /// latency stays snappy even while live system-audio transcription is running.
+    dictation_priority_count: Arc<AtomicUsize>,
+    /// Monotonic `app_boot_instant` ms until which background call transcription continues
+    /// yielding between consecutive live-dictation streaming passes (~1.5s burst grace).
+    dictation_priority_grace_until_ms: Arc<AtomicU64>,
+    dictation_priority_notify: Arc<tokio::sync::Notify>,
     last_finalized_sys_epoch: Arc<AtomicU64>,
     last_finalized_mic_epoch: Arc<AtomicU64>,
     pub events_tx: broadcast::Sender<HudEvent>,
@@ -183,6 +193,9 @@ pub struct AppState {
     pub active_stream_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub call_inspect_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub focused_window: Arc<RwLock<Option<shared_types::ActiveWindowInfo>>>,
+    /// Last focused video/podcast/media/meeting source so switching browser tabs to a different
+    /// video automatically starts a fresh speaker scope without splitting when clicking HUD/IDE.
+    pub active_media_scope: Arc<RwLock<Option<MediaSourceScope>>>,
     pub recent_windows: Arc<Mutex<RecentWindowBuffer>>,
     /// Low-frequency (~1.5s) computer-wide snapshot (all displays' visible windows, external
     /// mic/audio apps, camera status). Read in nanoseconds on the voice/dictation path.
@@ -233,6 +246,96 @@ impl AppState {
             .read()
             .as_ref()
             .is_some_and(|vp| vp.backend_id == active_backend && !vp.embedding.is_empty())
+    }
+
+    pub(crate) fn monotonic_ms(&self) -> u64 {
+        self.app_boot_instant.elapsed().as_millis() as u64
+    }
+
+    /// Immediately claims the Metal GPU & Whisper priority floor for a starting foreground
+    /// dictation burst (aborting any in-flight background Call interim pass right away so
+    /// Pass 1 of live dictation never waits behind a call caption).
+    pub(crate) fn claim_dictation_priority_burst(&self) {
+        const BURST_GRACE_MS: u64 = 1_500;
+        let until_ms = self.monotonic_ms().saturating_add(BURST_GRACE_MS);
+        self.dictation_priority_grace_until_ms
+            .fetch_max(until_ms, Ordering::SeqCst);
+        self.call_interim_abort.store(true, Ordering::SeqCst);
+    }
+
+    /// Acquires an RAII foreground dictation priority guard around a Whisper inference pass.
+    ///
+    /// When `extend_grace_on_drop` is `true` (streaming / pause-polish passes), dropping the
+    /// guard extends the short inter-pass grace window so background call transcription does
+    /// not jump in between Pass 1 and Pass 2. When `false` (final stop pass / one-shot voice
+    /// note), dropping clears the grace window immediately so queued call turns resume in <1ms.
+    pub(crate) fn enter_dictation_priority(
+        &self,
+        extend_grace_on_drop: bool,
+    ) -> DictationPriorityGuard {
+        DictationPriorityGuard::enter(self, extend_grace_on_drop)
+    }
+
+    /// Releases any active inter-pass grace window immediately (e.g. when dictation is
+    /// canceled or finishes by reusing text without a final Whisper pass) and wakes
+    /// deferred background call transcription.
+    pub(crate) fn release_dictation_priority_grace(&self) {
+        self.dictation_priority_grace_until_ms
+            .store(0, Ordering::SeqCst);
+        if self.dictation_priority_count.load(Ordering::SeqCst) == 0
+            && self.call_final_inflight.load(Ordering::SeqCst) == 0
+        {
+            self.call_interim_abort.store(false, Ordering::SeqCst);
+        }
+        self.dictation_priority_notify.notify_waiters();
+    }
+
+    /// Returns `true` while foreground dictation holds Whisper/Metal priority (either an
+    /// active pass or within the short inter-pass burst grace window).
+    pub(crate) fn is_dictation_priority_active(&self) -> bool {
+        if self.dictation_priority_count.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        let until_ms = self
+            .dictation_priority_grace_until_ms
+            .load(Ordering::SeqCst);
+        until_ms > 0 && self.monotonic_ms() < until_ms
+    }
+
+    /// Waits for active foreground dictation to yield Whisper/Metal, bounded by `max_wait`
+    /// so long dictation monologues never drop or indefinitely starve call transcription.
+    pub(crate) async fn wait_for_dictation_priority_yield(&self, max_wait: std::time::Duration) {
+        if !self.is_dictation_priority_active() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            // Register notification BEFORE re-checking state (zero missed wakeups).
+            let notified = self.dictation_priority_notify.notified();
+            let active_count = self.dictation_priority_count.load(Ordering::SeqCst);
+            let now_ms = self.monotonic_ms();
+            let grace_until_ms = self
+                .dictation_priority_grace_until_ms
+                .load(Ordering::SeqCst);
+            if active_count == 0 && now_ms >= grace_until_ms {
+                return;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return;
+            };
+            if remaining.is_zero() {
+                return;
+            }
+            let slice = if active_count > 0 {
+                remaining.min(std::time::Duration::from_millis(200))
+            } else {
+                let grace_rem = std::time::Duration::from_millis(
+                    grace_until_ms.saturating_sub(now_ms).saturating_add(5),
+                );
+                remaining.min(grace_rem)
+            };
+            let _ = tokio::time::timeout(slice, notified).await;
+        }
     }
 
     fn upsert_card(&self, card: HudCard) -> HudCard {
@@ -521,6 +624,151 @@ impl AppState {
     }
 }
 
+pub(crate) struct DictationPriorityGuard {
+    count: Arc<AtomicUsize>,
+    grace_until_ms: Arc<AtomicU64>,
+    call_final_inflight: Arc<AtomicUsize>,
+    call_interim_abort: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    boot_instant: std::time::Instant,
+    extend_grace_on_drop: bool,
+}
+
+impl DictationPriorityGuard {
+    const INTER_PASS_GRACE_MS: u64 = 1_500;
+
+    pub(crate) fn enter(state: &AppState, extend_grace_on_drop: bool) -> Self {
+        Self::enter_raw(
+            state.dictation_priority_count.clone(),
+            state.dictation_priority_grace_until_ms.clone(),
+            state.call_final_inflight.clone(),
+            state.call_interim_abort.clone(),
+            state.dictation_priority_notify.clone(),
+            state.app_boot_instant,
+            extend_grace_on_drop,
+        )
+    }
+
+    pub(crate) fn enter_raw(
+        count: Arc<AtomicUsize>,
+        grace_until_ms: Arc<AtomicU64>,
+        call_final_inflight: Arc<AtomicUsize>,
+        call_interim_abort: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+        boot_instant: std::time::Instant,
+        extend_grace_on_drop: bool,
+    ) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        call_interim_abort.store(true, Ordering::SeqCst);
+        Self {
+            count,
+            grace_until_ms,
+            call_final_inflight,
+            call_interim_abort,
+            notify,
+            boot_instant,
+            extend_grace_on_drop,
+        }
+    }
+}
+
+impl Drop for DictationPriorityGuard {
+    fn drop(&mut self) {
+        if self.extend_grace_on_drop {
+            let until_ms = (self.boot_instant.elapsed().as_millis() as u64)
+                .saturating_add(Self::INTER_PASS_GRACE_MS);
+            self.grace_until_ms.fetch_max(until_ms, Ordering::SeqCst);
+        } else {
+            self.grace_until_ms.store(0, Ordering::SeqCst);
+        }
+        let prev = self.count.fetch_sub(1, Ordering::SeqCst);
+        if prev <= 1 {
+            if !self.extend_grace_on_drop && self.call_final_inflight.load(Ordering::SeqCst) == 0 {
+                self.call_interim_abort.store(false, Ordering::SeqCst);
+            }
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+mod dictation_priority_tests {
+    use super::*;
+
+    #[test]
+    fn dictation_priority_guard_sets_and_clears_abort_and_grace() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let grace = Arc::new(AtomicU64::new(0));
+        let call_final = Arc::new(AtomicUsize::new(0));
+        let interim_abort = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let boot = std::time::Instant::now();
+
+        {
+            let _g = DictationPriorityGuard::enter_raw(
+                count.clone(),
+                grace.clone(),
+                call_final.clone(),
+                interim_abort.clone(),
+                notify.clone(),
+                boot,
+                true,
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert!(interim_abort.load(Ordering::SeqCst));
+        }
+        // Streaming guard extends grace so inter-pass gap stays protected.
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(grace.load(Ordering::SeqCst) > 0);
+
+        {
+            let _final_g = DictationPriorityGuard::enter_raw(
+                count.clone(),
+                grace.clone(),
+                call_final.clone(),
+                interim_abort.clone(),
+                notify.clone(),
+                boot,
+                false,
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert!(interim_abort.load(Ordering::SeqCst));
+        }
+        // Final stop guard clears grace and interim abort immediately so call transcription resumes.
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(grace.load(Ordering::SeqCst), 0);
+        assert!(!interim_abort.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dictation_priority_guard_preserves_abort_while_call_final_inflight() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let grace = Arc::new(AtomicU64::new(0));
+        let call_final = Arc::new(AtomicUsize::new(1));
+        let interim_abort = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let boot = std::time::Instant::now();
+
+        {
+            let _g = DictationPriorityGuard::enter_raw(
+                count.clone(),
+                grace.clone(),
+                call_final.clone(),
+                interim_abort.clone(),
+                notify.clone(),
+                boot,
+                false,
+            );
+            assert!(interim_abort.load(Ordering::SeqCst));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(
+            interim_abort.load(Ordering::SeqCst),
+            "must keep call_interim_abort set while a call finalization is still in flight"
+        );
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use tracing_subscriber::layer::SubscriberExt;
@@ -566,7 +814,10 @@ pub fn run() {
         .unwrap_or_else(std::env::temp_dir)
         .join("computer-hud");
     let voiceprints = Arc::new(VoiceprintStore::new(&voiceprints_dir));
-    let call_embedder = Arc::new(HybridSpeakerEmbedder::init());
+    // Start with the 0ms pure-Rust acoustic embedder so CoreML ANE model loading never blocks
+    // main-thread app startup; `spawn_speaker_model_ensure` hot-upgrades to CoreML asynchronously
+    // right after `.setup()` completes.
+    let call_embedder = Arc::new(HybridSpeakerEmbedder::acoustic_only());
     let mut initial_diarizer = SpeakerClusterer::new(
         call_embedder.backend_id(),
         call_embedder.default_threshold(),
@@ -601,6 +852,7 @@ pub fn run() {
         call_echo_dedup: Arc::new(Mutex::new(EchoDeduplicator::new(6_000, 24))),
         call_embedder,
         call_diarizer: Arc::new(Mutex::new(initial_diarizer)),
+        call_speaker_labeler: Arc::new(Mutex::new(perception::MeetingSpeakerAutoLabeler::new())),
         voiceprints,
         owner_voiceprint: Arc::new(RwLock::new(initial_owner_voiceprint)),
         owner_enroll_capture_active: Arc::new(AtomicBool::new(false)),
@@ -609,6 +861,9 @@ pub fn run() {
         call_words_since_ai: Arc::new(AtomicUsize::new(0)),
         call_final_inflight: Arc::new(AtomicUsize::new(0)),
         call_interim_abort: Arc::new(AtomicBool::new(false)),
+        dictation_priority_count: Arc::new(AtomicUsize::new(0)),
+        dictation_priority_grace_until_ms: Arc::new(AtomicU64::new(0)),
+        dictation_priority_notify: Arc::new(tokio::sync::Notify::new()),
         last_finalized_sys_epoch: Arc::new(AtomicU64::new(0)),
         last_finalized_mic_epoch: Arc::new(AtomicU64::new(0)),
         events_tx,
@@ -619,6 +874,7 @@ pub fn run() {
         active_stream_task: Arc::new(Mutex::new(None)),
         call_inspect_task: Arc::new(Mutex::new(None)),
         focused_window: Arc::new(RwLock::new(None)),
+        active_media_scope: Arc::new(RwLock::new(None)),
         recent_windows: Arc::new(Mutex::new(RecentWindowBuffer::new(6))),
         computer_activity: Arc::new(RwLock::new(shared_types::ComputerActivitySnapshot::default())),
         sent_context_tracker: Arc::new(Mutex::new(SentContextTracker::default())),

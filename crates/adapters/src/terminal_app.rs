@@ -16,22 +16,29 @@ impl SessionAdapter for ActiveTerminalAdapter {
     }
 
     async fn discover(&self) -> Result<Vec<DiscoveredSession>> {
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-        let mut sessions = Vec::new();
-        #[cfg(target_os = "macos")]
-        {
-            for app in ["Terminal", "iTerm2", "Ghostty", "Warp"] {
-                sessions.push(DiscoveredSession {
-                    id: app.to_string(),
-                    kind: AgentTargetKind::ActiveTerminal,
-                    label: format!("macOS App: {app}"),
-                    worktree_path: None,
-                    branch: None,
-                    agent_identity: None,
-                    connected: true,
-                });
-            }
-        }
+        let running = tokio::task::spawn_blocking(|| {
+            perception::detect_running_terminal_apps(perception::KNOWN_TERMINAL_APPS)
+        })
+        .await
+        .unwrap_or_default();
+
+        let platform_prefix = if cfg!(target_os = "macos") {
+            "Terminal App"
+        } else {
+            "Terminal"
+        };
+        let sessions = running
+            .into_iter()
+            .map(|app| DiscoveredSession {
+                id: app.clone(),
+                kind: AgentTargetKind::ActiveTerminal,
+                label: format!("{platform_prefix}: {app}"),
+                worktree_path: None,
+                branch: None,
+                agent_identity: None,
+                connected: true,
+            })
+            .collect();
         Ok(sessions)
     }
 

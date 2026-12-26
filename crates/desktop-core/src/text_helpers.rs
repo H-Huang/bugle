@@ -705,6 +705,385 @@ pub enum PttPressAction {
     IgnoreWhileHeld,
 }
 
+/// Identifies the active video, podcast, media player, or meeting source driving system audio so
+/// switching browser tabs to a different video automatically isolates speakers in the diarizer
+/// instead of merging the new video's speaker into the previous video's speaker cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSourceScope {
+    /// Stable normalized scope key (e.g. `"youtube:dQw4w9WgXcQ"`, `"vimeo:123456"`).
+    pub key: String,
+    /// Optional human-readable video/source label for logs and UI context.
+    pub label: Option<String>,
+}
+
+fn is_browser_app(app_lower: &str) -> bool {
+    matches!(
+        app_lower,
+        "google chrome"
+            | "google chrome canary"
+            | "chrome"
+            | "chromium"
+            | "arc"
+            | "safari"
+            | "brave browser"
+            | "brave"
+            | "microsoft edge"
+            | "edge"
+            | "firefox"
+            | "vivaldi"
+            | "opera"
+            | "orion"
+            | "dia"
+            | "zen"
+            | "zen browser"
+            | "comet"
+    )
+}
+
+fn normalize_scope_token(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(96));
+    let mut prev_sep = true;
+    for ch in s.trim().chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('-');
+            prev_sep = true;
+        }
+        if out.len() >= 96 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn strip_leading_notification_count(title: &str) -> &str {
+    let t = title.trim();
+    if let Some(rest) = t.strip_prefix('(') {
+        if let Some((digits, after)) = rest.split_once(')') {
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return after.trim_start();
+            }
+        }
+    }
+    t
+}
+
+fn strip_browser_title_suffix(title: &str) -> &str {
+    let mut t = strip_leading_notification_count(title);
+    for suffix in [
+        " - Google Chrome",
+        " - Google Chrome Canary",
+        " - Chromium",
+        " - Arc",
+        " - Brave",
+        " - Brave Browser",
+        " - Microsoft Edge",
+        " - Mozilla Firefox",
+        " — Mozilla Firefox",
+        " - Firefox",
+        " - Safari",
+        " - Vivaldi",
+        " - Opera",
+        " - Orion",
+    ] {
+        if let Some(stripped) = t.strip_suffix(suffix) {
+            t = stripped.trim();
+            break;
+        }
+    }
+    t
+}
+
+fn parse_url_parts(raw_url: &str) -> Option<(String, &str, Option<&str>)> {
+    let trimmed = raw_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let before_hash = without_scheme.split('#').next().unwrap_or(without_scheme);
+    let (host_and_path, query) = match before_hash.split_once('?') {
+        Some((hp, q)) => (hp, Some(q)),
+        None => (before_hash, None),
+    };
+    let (host_raw, path) = match host_and_path.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (host_and_path, ""),
+    };
+    let host_no_port = host_raw.split(':').next().unwrap_or(host_raw);
+    let mut host = host_no_port.trim().to_ascii_lowercase();
+    for prefix in ["www.", "m.", "mobile."] {
+        if let Some(rest) = host.strip_prefix(prefix) {
+            host = rest.to_string();
+            break;
+        }
+    }
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, path.trim_matches('/'), query))
+}
+
+fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    for pair in query?.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case(key) && !v.trim().is_empty() {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn clean_media_label(raw: &str) -> Option<String> {
+    let mut t = strip_browser_title_suffix(raw);
+    for site_suffix in [
+        " - YouTube",
+        " - YouTube Music",
+        " - Vimeo",
+        " on Vimeo",
+        " - Twitch",
+        " - Netflix",
+        " - Loom",
+        " - Bilibili",
+        " - Coursera",
+        " - Udemy",
+        " | Spotify",
+        " - Spotify",
+        " - Kick",
+        " - Dailymotion",
+        " - Rumble",
+        " - TikTok",
+        " - Google Meet",
+    ] {
+        if let Some(stripped) = t.strip_suffix(site_suffix) {
+            t = stripped.trim();
+            break;
+        }
+    }
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// Extracts a stable media/video/meeting scope key from the focused window when the user is
+/// viewing a video tab, native media player, or meeting. Returns `None` for non-media apps
+/// (Computer HUD, IDEs, chat, docs, regular web pages) so clicking HUD or switching to a coding
+/// window while a video plays in the background never falsely splits the speaker.
+pub fn extract_media_source_scope(win: &ActiveWindowInfo) -> Option<MediaSourceScope> {
+    let app = win.app_name.trim();
+    let app_lower = app.to_ascii_lowercase();
+    if app_lower.is_empty()
+        || app_lower.contains("computer hud")
+        || app_lower.contains("computer-hud")
+    {
+        return None;
+    }
+
+    let clean_title = strip_browser_title_suffix(&win.window_title);
+
+    // 1. Browser tabs: URL-based detection first (exact video/episode/meeting identity),
+    //    falling back to video-site title suffix when Automation URL isn't available.
+    if is_browser_app(&app_lower) {
+        if let Some((host, path, query)) = win.url.as_deref().and_then(parse_url_parts) {
+            // YouTube / YouTube Music / youtu.be
+            if host == "youtu.be" {
+                let vid = path.split('/').next().unwrap_or("").trim();
+                if !vid.is_empty() {
+                    return Some(MediaSourceScope {
+                        key: format!("youtube:{vid}"),
+                        label: clean_media_label(clean_title),
+                    });
+                }
+                return None;
+            }
+            if host == "youtube.com" || host == "music.youtube.com" {
+                let vid = if path == "watch" {
+                    query_param(query, "v")
+                } else if let Some(rest) = path
+                    .strip_prefix("shorts/")
+                    .or_else(|| path.strip_prefix("live/"))
+                    .or_else(|| path.strip_prefix("embed/"))
+                {
+                    rest.split('/').next().filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                return vid.map(|id| MediaSourceScope {
+                    key: format!("youtube:{id}"),
+                    label: clean_media_label(clean_title),
+                });
+            }
+
+            // Browser-hosted meetings
+            if host == "meet.google.com"
+                || host.ends_with(".zoom.us")
+                || host == "zoom.us"
+                || host == "teams.microsoft.com"
+                || host == "whereby.com"
+                || host.ends_with(".webex.com")
+                || (host == "discord.com" && path.starts_with("channels/"))
+            {
+                let norm_path = normalize_scope_token(path);
+                let key = if norm_path.is_empty() {
+                    format!("meeting:{host}")
+                } else {
+                    format!("meeting:{host}:{norm_path}")
+                };
+                return Some(MediaSourceScope {
+                    key,
+                    label: clean_media_label(clean_title),
+                });
+            }
+
+            // Other video / streaming / course / podcast platforms (require a non-empty path
+            // so visiting a homepage doesn't clobber an active video in another tab).
+            let is_media_host = matches!(
+                host.as_str(),
+                "vimeo.com"
+                    | "player.vimeo.com"
+                    | "twitch.tv"
+                    | "loom.com"
+                    | "netflix.com"
+                    | "primevideo.com"
+                    | "disneyplus.com"
+                    | "hulu.com"
+                    | "tv.apple.com"
+                    | "max.com"
+                    | "play.max.com"
+                    | "bilibili.com"
+                    | "coursera.org"
+                    | "udemy.com"
+                    | "edx.org"
+                    | "khanacademy.org"
+                    | "ted.com"
+                    | "tiktok.com"
+                    | "kick.com"
+                    | "dailymotion.com"
+                    | "rumble.com"
+                    | "open.spotify.com"
+                    | "soundcloud.com"
+                    | "podcasts.apple.com"
+                    | "play.pocketcasts.com"
+                    | "overcast.fm"
+                    | "masterclass.com"
+                    | "pluralsight.com"
+                    | "frontendmasters.com"
+                    | "egghead.io"
+                    | "wistia.com"
+                    | "vidyard.com"
+            ) || host.ends_with(".panopto.com")
+                || host.ends_with(".echo360.org")
+                || (host == "linkedin.com" && path.starts_with("learning/"))
+                || ((host == "x.com" || host == "twitter.com")
+                    && (path.contains("/status/") || path.starts_with("i/broadcasts/")))
+                || (host == "reddit.com" && path.contains("/comments/"));
+
+            if is_media_host && !path.is_empty() {
+                let norm_path = normalize_scope_token(path);
+                let extra_id = query_param(query, "v")
+                    .or_else(|| query_param(query, "id"))
+                    .or_else(|| query_param(query, "watch"))
+                    .map(normalize_scope_token)
+                    .filter(|s| !s.is_empty());
+                let key = match extra_id {
+                    Some(id) => format!("video:{host}:{norm_path}:{id}"),
+                    None => format!("video:{host}:{norm_path}"),
+                };
+                return Some(MediaSourceScope {
+                    key,
+                    label: clean_media_label(clean_title),
+                });
+            }
+
+            // URL was fetched and it's NOT a media/meeting site (e.g. GitHub, Docs, Gmail) ->
+            // keep the current active media scope intact!
+            return None;
+        }
+
+        // Title-only fallback when browser URL couldn't be fetched (e.g. Automation permission off).
+        for (site_key, suffix) in [
+            ("youtube", " - YouTube"),
+            ("youtube", " - YouTube Music"),
+            ("vimeo", " - Vimeo"),
+            ("vimeo", " on Vimeo"),
+            ("twitch", " - Twitch"),
+            ("netflix", " - Netflix"),
+            ("loom", " - Loom"),
+            ("bilibili", " - Bilibili"),
+            ("coursera", " - Coursera"),
+            ("udemy", " - Udemy"),
+            ("spotify", " | Spotify"),
+            ("spotify", " - Spotify"),
+            ("kick", " - Kick"),
+            ("dailymotion", " - Dailymotion"),
+            ("rumble", " - Rumble"),
+            ("tiktok", " - TikTok"),
+            ("meeting", " - Google Meet"),
+            ("meeting", " | Microsoft Teams"),
+        ] {
+            if let Some(prefix) = clean_title.strip_suffix(suffix) {
+                let trimmed = prefix.trim();
+                let norm = normalize_scope_token(trimmed);
+                if !norm.is_empty() {
+                    return Some(MediaSourceScope {
+                        key: format!("{site_key}-title:{norm}"),
+                        label: Some(trimmed.to_string()),
+                    });
+                }
+            }
+        }
+        return None;
+    }
+
+    // 2. Native meeting apps
+    if matches!(
+        app_lower.as_str(),
+        "zoom.us" | "zoom" | "facetime" | "microsoft teams" | "webex" | "cisco webex meetings"
+    ) {
+        let norm_app = normalize_scope_token(&app_lower);
+        let norm_title = normalize_scope_token(clean_title);
+        let key = if norm_title.is_empty() || norm_title == norm_app {
+            format!("meeting:{norm_app}")
+        } else {
+            format!("meeting:{norm_app}:{norm_title}")
+        };
+        return Some(MediaSourceScope {
+            key,
+            label: (!clean_title.is_empty()).then(|| clean_title.to_string()),
+        });
+    }
+
+    // 3. Native media players (VLC, QuickTime Player, IINA, Spotify, Podcasts, TV, mpv)
+    if matches!(
+        app_lower.as_str(),
+        "vlc"
+            | "quicktime player"
+            | "iina"
+            | "elmedia player"
+            | "spotify"
+            | "music"
+            | "podcasts"
+            | "tv"
+            | "mpv"
+    ) {
+        let norm_app = normalize_scope_token(&app_lower);
+        let norm_title = normalize_scope_token(clean_title);
+        if !norm_title.is_empty() && norm_title != norm_app {
+            return Some(MediaSourceScope {
+                key: format!("media:{norm_app}:{norm_title}"),
+                label: Some(clean_title.to_string()),
+            });
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1082,5 +1461,76 @@ mod tests {
 
         let terms = extract_correction_terms("Tory", "Tauri");
         assert_eq!(terms, vec!["Tauri".to_string()]);
+    }
+
+    #[test]
+    fn extract_media_source_scope_detects_chrome_video_tab_switches_without_false_splits() {
+        let yt_a = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "(2) How GPUs Work - YouTube - Google Chrome".into(),
+            url: Some("https://www.youtube.com/watch?v=abc123XYZ&t=42s".into()),
+            ..Default::default()
+        };
+        let yt_a_later = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "How GPUs Work - YouTube - Google Chrome".into(),
+            url: Some("https://www.youtube.com/watch?v=abc123XYZ&t=180s".into()),
+            ..Default::default()
+        };
+        let yt_b = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "Rust Async Deep Dive - YouTube - Google Chrome".into(),
+            url: Some("https://www.youtube.com/watch?v=def456UVW".into()),
+            ..Default::default()
+        };
+        let yt_b_no_url = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "(1) Rust Async Deep Dive - YouTube - Google Chrome".into(),
+            url: None,
+            ..Default::default()
+        };
+        let yt_home = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "YouTube - Google Chrome".into(),
+            url: Some("https://www.youtube.com/".into()),
+            ..Default::default()
+        };
+        let github_tab = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "PR #42 - GitHub - Google Chrome".into(),
+            url: Some("https://github.com/org/repo/pull/42".into()),
+            ..Default::default()
+        };
+        let hud = ActiveWindowInfo {
+            app_name: "Computer HUD".into(),
+            window_title: "Computer HUD".into(),
+            ..Default::default()
+        };
+        let orca = ActiveWindowInfo {
+            app_name: "Orca".into(),
+            window_title: "computer-hud".into(),
+            ..Default::default()
+        };
+
+        let scope_a = extract_media_source_scope(&yt_a).expect("Video A should produce scope");
+        let scope_a_later =
+            extract_media_source_scope(&yt_a_later).expect("Same video at later timestamp");
+        let scope_b = extract_media_source_scope(&yt_b).expect("Video B should produce scope");
+        let scope_b_title =
+            extract_media_source_scope(&yt_b_no_url).expect("Title fallback should work without URL");
+
+        assert_eq!(scope_a.key, "youtube:abc123XYZ");
+        assert_eq!(scope_a.key, scope_a_later.key);
+        assert_eq!(scope_a.label.as_deref(), Some("How GPUs Work"));
+        assert_eq!(scope_b.key, "youtube:def456UVW");
+        assert_ne!(scope_a.key, scope_b.key);
+        assert_eq!(scope_b_title.key, "youtube-title:rust-async-deep-dive");
+        assert_eq!(scope_b_title.label.as_deref(), Some("Rust Async Deep Dive"));
+
+        // Non-video tabs and non-media apps return None so background video speaker isn't split.
+        assert!(extract_media_source_scope(&yt_home).is_none());
+        assert!(extract_media_source_scope(&github_tab).is_none());
+        assert!(extract_media_source_scope(&hud).is_none());
+        assert!(extract_media_source_scope(&orca).is_none());
     }
 }

@@ -70,7 +70,19 @@ export const ScreenPreviewPanel = memo(function ScreenPreviewPanel({
       try {
         const frame = await api.captureFastPreview();
         if (!cancelled) {
-          setLiveFrame(frame);
+          setLiveFrame((prev) => {
+            if (
+              prev &&
+              prev.redacted === frame.redacted &&
+              prev.redactionReason === frame.redactionReason &&
+              prev.thumbBase64 === frame.thumbBase64 &&
+              prev.window.appName === frame.window.appName &&
+              prev.window.windowTitle === frame.window.windowTitle
+            ) {
+              return prev;
+            }
+            return frame;
+          });
           onPrivacyChange(frame.redacted);
         }
       } catch {

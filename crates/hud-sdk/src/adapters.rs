@@ -43,6 +43,7 @@ pub enum AdapterCategory {
     Messaging,
     Browser,
     Meeting,
+    Media,
     #[default]
     General,
 }
@@ -86,10 +87,24 @@ pub struct AdapterMatchRule {
     /// Optional regex matched against `window_title` (and `context_label`).
     #[serde(default)]
     pub title_regex: Option<String>,
-    /// When `true`, `title_regex` acts as a required AND filter alongside `app_names`/`bundle_ids`
+    /// When `true`, `title_regex` (or `child_process_regex` when configured alongside it)
+    /// acts as a required AND filter alongside `app_names`/`bundle_ids`
     /// (e.g. matching a Terminal window ONLY when it is running Claude Code or Codex).
     #[serde(default)]
     pub require_title_match: bool,
+    /// Optional regex matched against the focused window's active descendant process name
+    /// (`ActiveWindowInfo::active_child_process`, e.g. `"claude"`, `"codex"`, `"aider"`).
+    /// Enables OS-level agent detection in any terminal even when the shell overrides tab titles.
+    #[serde(default)]
+    pub child_process_regex: Option<String>,
+    /// Optional regex matched against the currently focused Accessibility UI element's
+    /// label/placeholder/identifier or role (`focused_element_label` / `focused_element_role`).
+    #[serde(default)]
+    pub focused_element_regex: Option<String>,
+    /// When `true`, `focused_element_regex` acts as a required AND filter alongside any
+    /// `app_names`/`bundle_ids`/`url_patterns` (e.g. matching an IDE AI chat input vs code buffer).
+    #[serde(default)]
+    pub require_focused_element_match: bool,
     /// Optional priority offset (-50..=50) to break ties between overlapping adapters.
     #[serde(default)]
     pub priority: i32,
@@ -242,6 +257,10 @@ pub struct AdapterHudPolicy {
     pub prefer_collapsed: bool,
     #[serde(default)]
     pub brief_format: AdapterBriefFormat,
+    /// When `true`, recommends keeping the live Transcript drawer visible while system audio is
+    /// playing (e.g. YouTube/video lectures) without classifying the surface as a live meeting.
+    #[serde(default)]
+    pub prefer_transcript_drawer: bool,
 }
 
 impl Default for AdapterHudPolicy {
@@ -250,6 +269,7 @@ impl Default for AdapterHudPolicy {
             ambient_suggestions: true,
             prefer_collapsed: false,
             brief_format: AdapterBriefFormat::RichText,
+            prefer_transcript_drawer: false,
         }
     }
 }
@@ -341,6 +361,20 @@ impl AdapterManifest {
                     .with_context(|| format!("adapter `{id}` has invalid match.titleRegex"))?;
             }
         }
+        if let Some(ref pat) = self.match_rule.child_process_regex {
+            if !pat.trim().is_empty() {
+                Regex::new(pat).with_context(|| {
+                    format!("adapter `{id}` has invalid match.childProcessRegex")
+                })?;
+            }
+        }
+        if let Some(ref pat) = self.match_rule.focused_element_regex {
+            if !pat.trim().is_empty() {
+                Regex::new(pat).with_context(|| {
+                    format!("adapter `{id}` has invalid match.focusedElementRegex")
+                })?;
+            }
+        }
         if let Some(ref pat) = self.context.title_regex {
             if !pat.trim().is_empty() {
                 Regex::new(pat)
@@ -407,6 +441,8 @@ pub struct ResolvedAdapter {
 struct CompiledAdapterEntry {
     installed: InstalledAdapter,
     match_title_re: Option<Regex>,
+    match_child_proc_re: Option<Regex>,
+    match_focused_el_re: Option<Regex>,
     context_title_re: Option<Regex>,
 }
 
@@ -416,6 +452,20 @@ impl CompiledAdapterEntry {
             .manifest
             .match_rule
             .title_regex
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|pat| Regex::new(pat).ok());
+        let match_child_proc_re = installed
+            .manifest
+            .match_rule
+            .child_process_regex
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|pat| Regex::new(pat).ok());
+        let match_focused_el_re = installed
+            .manifest
+            .match_rule
+            .focused_element_regex
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .and_then(|pat| Regex::new(pat).ok());
@@ -429,6 +479,8 @@ impl CompiledAdapterEntry {
         Self {
             installed,
             match_title_re,
+            match_child_proc_re,
+            match_focused_el_re,
             context_title_re,
         }
     }
@@ -441,7 +493,9 @@ impl CompiledAdapterEntry {
             && rule.bundle_ids.is_empty()
             && rule.app_names.is_empty()
             && rule.url_patterns.is_empty()
-            && self.match_title_re.is_none();
+            && self.match_title_re.is_none()
+            && self.match_child_proc_re.is_none()
+            && self.match_focused_el_re.is_none();
         if is_generic {
             return Some(0);
         }
@@ -495,11 +549,42 @@ impl CompiledAdapterEntry {
                 || (!ctx_label.is_empty() && re.is_match(ctx_label))
         });
 
+        let child_proc = win
+            .active_child_process
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let child_proc_hit = self
+            .match_child_proc_re
+            .as_ref()
+            .is_some_and(|re| !child_proc.is_empty() && re.is_match(child_proc));
+
+        let focused_label = win
+            .focused_element_label
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let focused_role = win
+            .focused_element_role
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let focused_el_hit = self.match_focused_el_re.as_ref().is_some_and(|re| {
+            (!focused_label.is_empty() && re.is_match(focused_label))
+                || (!focused_role.is_empty() && re.is_match(focused_role))
+        });
+
         let has_app_or_bundle_filter = !rule.bundle_ids.is_empty() || !rule.app_names.is_empty();
+        let has_host_filter = has_app_or_bundle_filter || !rule.url_patterns.is_empty();
         let app_or_bundle_hit = bundle_hit || exact_app_hit || substr_app_hit;
+        let secondary_title_or_proc_hit = if self.match_child_proc_re.is_some() {
+            title_hit || child_proc_hit
+        } else {
+            title_hit
+        };
 
         if rule.require_title_match {
-            if !title_hit {
+            if !secondary_title_or_proc_hit {
                 return None;
             }
             if has_app_or_bundle_filter && !app_or_bundle_hit && !url_hit {
@@ -507,9 +592,23 @@ impl CompiledAdapterEntry {
             }
         }
 
+        if rule.require_focused_element_match {
+            if !focused_el_hit {
+                return None;
+            }
+            if has_host_filter && !app_or_bundle_hit && !url_hit {
+                return None;
+            }
+        }
+
         let base = if bundle_hit && url_hit {
             100
-        } else if rule.require_title_match && app_or_bundle_hit && title_hit {
+        } else if rule.require_focused_element_match
+            && (app_or_bundle_hit || url_hit)
+            && focused_el_hit
+        {
+            98
+        } else if rule.require_title_match && app_or_bundle_hit && secondary_title_or_proc_hit {
             95
         } else if url_hit {
             85
@@ -519,7 +618,7 @@ impl CompiledAdapterEntry {
             70
         } else if substr_app_hit {
             60
-        } else if title_hit {
+        } else if title_hit || child_proc_hit || focused_el_hit {
             50
         } else {
             return None;
@@ -1132,6 +1231,145 @@ mod tests {
         enabled.insert("custom.wezterm".to_string());
         reg.reload_from_disk(&enabled, &HashSet::new()).unwrap();
         assert!(reg.get("custom.wezterm").unwrap().enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_process_regex_matches_terminal_agent_even_with_folder_window_title() {
+        let dir = std::env::temp_dir().join(format!("hud-adapter-proc-{}", uuid::Uuid::new_v4()));
+        let reg = AdapterRegistry::new(dir.clone());
+
+        reg.register_builtin(AdapterManifest {
+            schema_version: 1,
+            id: "terminal".to_string(),
+            name: "Terminal".to_string(),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            category: AdapterCategory::Terminal,
+            capabilities: Vec::new(),
+            runtime: AdapterRuntime::Declarative,
+            match_rule: AdapterMatchRule {
+                app_names: vec!["Ghostty".to_string()],
+                ..Default::default()
+            },
+            context: AdapterContextPolicy::default(),
+            voice: AdapterVoicePolicy::default(),
+            submit: AdapterSubmitPolicy::default(),
+            hud: AdapterHudPolicy::default(),
+            actions: Vec::new(),
+        })
+        .unwrap();
+
+        reg.register_builtin(AdapterManifest {
+            schema_version: 1,
+            id: "terminal-agent".to_string(),
+            name: "Terminal Agent".to_string(),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            category: AdapterCategory::CodingAgent,
+            capabilities: Vec::new(),
+            runtime: AdapterRuntime::Declarative,
+            match_rule: AdapterMatchRule {
+                app_names: vec!["Ghostty".to_string()],
+                title_regex: Some(r"(?i)\b(claude|codex)\b".to_string()),
+                child_process_regex: Some(r"(?i)\b(claude|codex|aider)\b".to_string()),
+                require_title_match: true,
+                priority: 22,
+                ..Default::default()
+            },
+            context: AdapterContextPolicy::default(),
+            voice: AdapterVoicePolicy::default(),
+            submit: AdapterSubmitPolicy::default(),
+            hud: AdapterHudPolicy::default(),
+            actions: Vec::new(),
+        })
+        .unwrap();
+
+        let mut agent_win = sample_win("Ghostty", Some("com.mitchellh.ghostty"), "~/mycode/app", None);
+        agent_win.active_child_process = Some("claude".to_string());
+        assert_eq!(reg.resolve(&agent_win).adapter_id, "terminal-agent");
+
+        let mut shell_win = sample_win("Ghostty", Some("com.mitchellh.ghostty"), "~/mycode/app", None);
+        shell_win.active_child_process = Some("zsh".to_string());
+        assert_eq!(reg.resolve(&shell_win).adapter_id, "terminal");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focused_element_regex_routes_ide_chat_over_code_editor_fallback() {
+        let dir = std::env::temp_dir().join(format!("hud-adapter-ax-{}", uuid::Uuid::new_v4()));
+        let reg = AdapterRegistry::new(dir.clone());
+
+        reg.register_builtin(AdapterManifest {
+            schema_version: 1,
+            id: "code-editor".to_string(),
+            name: "Code Editor".to_string(),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            category: AdapterCategory::CodingAgent,
+            capabilities: Vec::new(),
+            runtime: AdapterRuntime::Declarative,
+            match_rule: AdapterMatchRule {
+                bundle_ids: vec!["com.microsoft.VSCode".to_string()],
+                app_names: vec!["Code".to_string()],
+                ..Default::default()
+            },
+            context: AdapterContextPolicy::default(),
+            voice: AdapterVoicePolicy::default(),
+            submit: AdapterSubmitPolicy {
+                auto_submit_allowed: false,
+                submit_mode: Some(AdapterSubmitMode::Disabled),
+                ..Default::default()
+            },
+            hud: AdapterHudPolicy::default(),
+            actions: Vec::new(),
+        })
+        .unwrap();
+
+        reg.register_builtin(AdapterManifest {
+            schema_version: 1,
+            id: "code-editor-chat".to_string(),
+            name: "Code Editor Chat".to_string(),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            category: AdapterCategory::CodingAgent,
+            capabilities: Vec::new(),
+            runtime: AdapterRuntime::Declarative,
+            match_rule: AdapterMatchRule {
+                bundle_ids: vec!["com.microsoft.VSCode".to_string()],
+                app_names: vec!["Code".to_string()],
+                focused_element_regex: Some(r"(?i)\b(chat|copilot|assistant|composer|prompt)\b".to_string()),
+                require_focused_element_match: true,
+                priority: 24,
+                ..Default::default()
+            },
+            context: AdapterContextPolicy::default(),
+            voice: AdapterVoicePolicy::default(),
+            submit: AdapterSubmitPolicy {
+                auto_submit_allowed: true,
+                submit_mode: Some(AdapterSubmitMode::AutoSubmit),
+                ..Default::default()
+            },
+            hud: AdapterHudPolicy::default(),
+            actions: Vec::new(),
+        })
+        .unwrap();
+
+        let mut chat_win = sample_win("Code", Some("com.microsoft.VSCode"), "main.rs — repo", None);
+        chat_win.focused_element_role = Some("AXTextArea".to_string());
+        chat_win.focused_element_label = Some("Ask Copilot · chat-input".to_string());
+        let resolved_chat = reg.resolve(&chat_win);
+        assert_eq!(resolved_chat.adapter_id, "code-editor-chat");
+        assert!(resolved_chat.submit.auto_submit_allowed);
+
+        let mut editor_win = sample_win("Code", Some("com.microsoft.VSCode"), "main.rs — repo", None);
+        editor_win.focused_element_role = Some("AXTextArea".to_string());
+        editor_win.focused_element_label = Some("main.rs · monaco-editor".to_string());
+        let resolved_editor = reg.resolve(&editor_win);
+        assert_eq!(resolved_editor.adapter_id, "code-editor");
+        assert!(!resolved_editor.submit.auto_submit_allowed);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
