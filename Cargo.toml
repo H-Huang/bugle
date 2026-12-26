@@ -4,6 +4,7 @@ members = [
     "crates/shared-types",
     "crates/hud-sdk",
     "crates/dictation-core",
+    "crates/embedded-llm",
     "crates/perception",
     "crates/adapters",
     "crates/context-engine",
@@ -45,10 +46,14 @@ xcap = "0.9"
 active-win-pos-rs = "0.9"
 cc = "1"
 
-# Keep file+line backtraces in workspace crates while dropping bulky DWARF from
-# third-party dependencies to speed up dev/test linking and shrink target/.
+# Drop DWARF debuginfo & macOS unpacked split-debuginfo (.rcgu.o) in dev builds to shrink
+# `libcomputer_hud_desktop_lib.rlib`, speed up incremental codegen & linking, and prevent
+# tens of thousands of orphaned `.rcgu.o` files from bloating `target/debug/deps/`.
+# Function-name backtraces remain intact; pass `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
+# whenever you specifically need source line numbers in a debugger.
 [profile.dev]
-debug = "line-tables-only"
+debug = 0
+split-debuginfo = "off"
 
 [profile.dev.package."*"]
 debug = false
@@ -63,8 +68,11 @@ opt-level = 2
 
 # Compile whisper.cpp (whisper-rs-sys) in true Release mode (-O3, no -DWHISPER_DEBUG) even during
 # `pnpm dev` / `cargo test`, saving ~200-250ms per live Whisper pass in dev builds.
+# Note: `whisper-rs-sys/build.rs` checks `cfg!(debug_assertions)` to pick CMAKE_BUILD_TYPE=Release,
+# so keep `debug-assertions = false` here while leaving `opt-level = 0` so proc-macros & build-script
+# deps (e.g. `syn`, `tauri-macros`, `ort-sys` downloaders) don't pay slow `-O3` compile times.
 [profile.dev.build-override]
-opt-level = 3
+opt-level = 0
 debug-assertions = false
 
 [profile.dev.package.whisper-rs-sys]
@@ -72,5 +80,19 @@ opt-level = 3
 debug-assertions = false
 
 [profile.dev.package.whisper-rs]
+opt-level = 3
+debug-assertions = false
+
+# Compile Candle Metal/CPU tensor kernels in Release mode even during `tauri dev`
+# so bundled local GGUF inference runs at full native Apple Silicon speed.
+[profile.dev.package.candle-core]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.candle-nn]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.candle-transformers]
 opt-level = 3
 debug-assertions = false

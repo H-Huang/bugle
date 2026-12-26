@@ -1,0 +1,1982 @@
+use crate::AppState;
+use agent_bus::{
+    complete_once, probe_local_open_source_model, stream_completion,
+    validate_local_open_source_model, VisionMessage,
+};
+use parking_lot::Mutex;
+use perception::{
+    activate_app_by_pid, configure_anchor_window, extract_window_ax_text, inspect_selected_text,
+    show_anchor_window_without_focus, SelectedTextInfo,
+};
+use serde::{Deserialize, Serialize};
+use shared_types::{
+    ActiveWindowInfo, AnchorLocalModelStatus, AnchorPillMode, AnchorPillPayload,
+    AnchorPillSettings, EmbeddedLlmModelInfo, HudEvent, ModelConfig, ProviderKind,
+};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use uuid::Uuid;
+
+pub const ANCHOR_PILL_WINDOW_LABEL: &str = "anchor-pill";
+
+const AMBIENT_COLLAPSED_W: f64 = 340.0;
+const AMBIENT_COLLAPSED_H: f64 = 46.0;
+const AMBIENT_EXPANDED_W: f64 = 424.0;
+const AMBIENT_EXPANDED_H: f64 = 408.0;
+
+const HIGHLIGHT_COLLAPSED_W: f64 = 316.0;
+const HIGHLIGHT_COLLAPSED_H: f64 = 46.0;
+const HIGHLIGHT_EXPANDED_W: f64 = 424.0;
+const HIGHLIGHT_EXPANDED_H: f64 = 408.0;
+
+const DISMISS_COOLDOWN: Duration = Duration::from_secs(300);
+const SELECTION_DISMISS_COOLDOWN: Duration = Duration::from_secs(20);
+const CACHE_TTL: Duration = Duration::from_secs(600);
+const LOCAL_PROBE_TTL: Duration = Duration::from_secs(20);
+const MAX_CACHE_ENTRIES: usize = 24;
+
+#[derive(Debug, Clone)]
+pub struct CachedAmbientSuggestion {
+    pub context_badge: String,
+    pub primary_question: String,
+    pub secondary_questions: Vec<String>,
+    pub answer_markdown: String,
+    pub created_at: Instant,
+}
+
+#[derive(Default)]
+pub struct AnchorPillRuntime {
+    pub current: Option<AnchorPillPayload>,
+    pub anchor_window: Option<ActiveWindowInfo>,
+    pub anchor_selection: Option<SelectedTextInfo>,
+    pub anchor_context_text: String,
+    pub dismissed_contexts: HashMap<String, Instant>,
+    pub dismissed_selection: Option<(String, Instant)>,
+    pub ambient_cache: HashMap<String, CachedAmbientSuggestion>,
+    pub local_probe_cache: Option<(String, AnchorLocalModelStatus, Instant)>,
+    pub generation: u64,
+    pub window_focused: bool,
+    pub input_focused: bool,
+    pub dwell_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub ask_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub preload_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub active_cancel: Option<Arc<AtomicBool>>,
+    pub ambient_cancel: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorPillVoicePayload {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawAmbientSuggestion {
+    #[serde(default = "default_worth_showing")]
+    pub worth_showing: bool,
+    #[serde(default)]
+    pub context_badge: String,
+    #[serde(default)]
+    pub primary_question: String,
+    #[serde(default)]
+    pub answer_markdown: String,
+    #[serde(default)]
+    pub secondary_questions: Vec<String>,
+}
+
+fn default_worth_showing() -> bool {
+    true
+}
+
+/// Applies platform floating/stealth flags to the secondary `anchor-pill` window if present.
+pub fn configure_anchor_pill_window(app: &AppHandle, exclude_from_capture: bool) {
+    let Some(win) = app.get_webview_window(ANCHOR_PILL_WINDOW_LABEL) else {
+        return;
+    };
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_content_protected(exclude_from_capture);
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ns_win) = win.ns_window() {
+            unsafe {
+                configure_anchor_window(ns_win, exclude_from_capture);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.set_skip_taskbar(true);
+        if let Ok(hwnd) = win.hwnd() {
+            unsafe {
+                configure_anchor_window(hwnd.0 as *mut std::ffi::c_void, exclude_from_capture);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = win.set_skip_taskbar(true);
+        let _ = win.set_visible_on_all_workspaces(true);
+    }
+}
+
+/// Pure Metal-contention guard: skip speculative background ambient LLM pre-answering while
+/// live Whisper transcription (mic recording, live dictation, or active call mode) is using
+/// the Apple Metal GPU so dictation latency is never degraded by background speculation.
+pub fn should_defer_ambient_llm_for_audio(
+    mic_recording: bool,
+    live_dictation_active: bool,
+    call_mode_active: bool,
+) -> bool {
+    mic_recording || live_dictation_active || call_mode_active
+}
+
+/// Immediately cancels any speculative background ambient LLM pre-answer (without disturbing
+/// an explicit user-triggered popover question) so live Whisper transcription gets full Metal GPU priority.
+pub fn cancel_inflight_ambient_llm(state: &AppState) {
+    let mut rt = state.anchor_pill.lock();
+    if let Some(flag) = rt.ambient_cancel.take() {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Returns `true` for desktop/utility apps where an ambient suggestion pill would be noise.
+pub fn should_skip_ambient_app(app_name: &str, window_title: &str) -> bool {
+    let app = app_name.trim().to_lowercase();
+    let title = window_title.trim().to_lowercase();
+    if app.is_empty() && title.is_empty() {
+        return true;
+    }
+    const SKIP_APPS: &[&str] = &[
+        "finder",
+        "dock",
+        "windowmanager",
+        "window server",
+        "control center",
+        "notification center",
+        "spotlight",
+        "system settings",
+        "system preferences",
+        "activity monitor",
+        "music",
+        "apple music",
+        "spotify",
+        "tidal",
+        "podcasts",
+        "photos",
+        "clock",
+        "calculator",
+        "voice memos",
+        "screenshot",
+        "screensaverengine",
+        "loginwindow",
+        "computer hud",
+        "1password",
+        "keychain access",
+        "passwords",
+        "bitwarden",
+    ];
+    if SKIP_APPS.iter().any(|s| app == *s) {
+        return true;
+    }
+    title == "desktop" || title == "new tab" || title == "start page"
+}
+
+/// Computes `(x, y, width, height)` in top-left screen coordinates for the Ambient Pill
+/// anchored inside the bottom-right corner of the active window.
+pub fn compute_ambient_rect(
+    win: &ActiveWindowInfo,
+    expanded: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    if win.width < 280 || win.height < 180 {
+        return None;
+    }
+    let (w, h) = if expanded {
+        (AMBIENT_EXPANDED_W, AMBIENT_EXPANDED_H)
+    } else {
+        (AMBIENT_COLLAPSED_W, AMBIENT_COLLAPSED_H)
+    };
+    let margin = 18.0;
+    let x = (win.x as f64) + (win.width as f64) - w - margin;
+    let y = (win.y as f64) + (win.height as f64) - h - margin;
+    Some((x.max(8.0), y.max(36.0), w, h))
+}
+
+/// Computes `(x, y, width, height)` in top-left screen coordinates for the Highlight-to-Ask pill
+/// floating right above (or flipping cleanly below) the user's selected text.
+pub fn compute_highlight_rect(sel: &SelectedTextInfo, expanded: bool) -> (f64, f64, f64, f64) {
+    let (w, h) = if expanded {
+        (HIGHLIGHT_EXPANDED_W, HIGHLIGHT_EXPANDED_H)
+    } else {
+        (HIGHLIGHT_COLLAPSED_W, HIGHLIGHT_COLLAPSED_H)
+    };
+    let cx = if sel.has_bounds && sel.width > 1.0 {
+        sel.x + sel.width * 0.5
+    } else {
+        sel.mouse_x
+    };
+    let top_y = if sel.has_bounds && sel.height > 1.0 {
+        sel.y
+    } else {
+        sel.mouse_y
+    };
+    let bottom_y = if sel.has_bounds && sel.height > 1.0 {
+        sel.y + sel.height
+    } else {
+        sel.mouse_y + 20.0
+    };
+
+    let x = (cx - w * 0.5).max(8.0);
+    let above_y = top_y - h - 10.0;
+    let y = if above_y >= 36.0 {
+        above_y
+    } else {
+        bottom_y + 10.0
+    };
+    (x, y, w, h)
+}
+
+/// Strips `<think>...</think>` blocks emitted by local open-source reasoning models (e.g. Qwen3, DeepSeek-R1)
+/// so both JSON parsing and rendered markdown bullets stay crisp and concise.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            // Unclosed think block while streaming — omit trailing thought fragment.
+            return out.trim().to_string();
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Parses structured JSON output from the ambient pre-answer LLM call, stripping optional
+/// `<think>` blocks and markdown code fences and sanitizing question lengths.
+pub fn parse_ambient_suggestion_json(raw: &str) -> Option<RawAmbientSuggestion> {
+    let stripped = strip_think_blocks(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .split_once('\n')
+            .map(|(_, body)| body)
+            .unwrap_or(rest);
+        after_lang
+            .rsplit_once("```")
+            .map(|(body, _)| body)
+            .unwrap_or(after_lang)
+            .trim()
+    } else {
+        trimmed
+    };
+
+    let json_slice = match (cleaned.find('{'), cleaned.rfind('}')) {
+        (Some(start), Some(end)) if end > start => &cleaned[start..=end],
+        _ => cleaned,
+    };
+
+    let mut parsed: RawAmbientSuggestion = serde_json::from_str(json_slice).ok()?;
+    parsed.context_badge = truncate_clean(&parsed.context_badge, 46);
+    parsed.primary_question = truncate_clean(&parsed.primary_question, 96);
+    parsed.answer_markdown = parsed.answer_markdown.trim().to_string();
+    parsed.secondary_questions = parsed
+        .secondary_questions
+        .into_iter()
+        .map(|q| truncate_clean(&q, 90))
+        .filter(|q| !q.is_empty() && q != &parsed.primary_question)
+        .take(2)
+        .collect();
+
+    if !parsed.worth_showing || parsed.primary_question.is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn truncate_clean(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub fn format_context_badge(win: &ActiveWindowInfo) -> String {
+    let app = win.app_name.trim();
+    if let Some(lbl) = win
+        .context_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return truncate_clean(&format!("{app} · {lbl}"), 44);
+    }
+    let title = win.window_title.trim();
+    if !title.is_empty() && !title.eq_ignore_ascii_case(app) {
+        return truncate_clean(&format!("{app} · {title}"), 44);
+    }
+    truncate_clean(app, 44)
+}
+
+/// Builds a concise heuristic ambient prompt when pre-answering is disabled or no cloud API key
+/// is configured yet, so the user still gets tailored one-click questions they can inspect or send to HUD.
+pub fn build_heuristic_ambient_suggestion(win: &ActiveWindowInfo) -> CachedAmbientSuggestion {
+    let app_low = win.app_name.to_lowercase();
+    let title_low = win.window_title.to_lowercase();
+    let badge = format_context_badge(win);
+
+    let (primary, secondaries) = if app_low.contains("code")
+        || app_low.contains("cursor")
+        || app_low.contains("zed")
+        || app_low.contains("xcode")
+        || app_low.contains("orca")
+        || app_low.contains("intellij")
+        || app_low.contains("rustrover")
+        || app_low.contains("neovim")
+    {
+        (
+            "Explain what this code does and flag risks".to_string(),
+            vec![
+                "Spot any edge cases or bugs here".to_string(),
+                "How should I test or simplify this?".to_string(),
+            ],
+        )
+    } else if app_low.contains("terminal")
+        || app_low.contains("iterm")
+        || app_low.contains("warp")
+        || app_low.contains("ghostty")
+        || app_low.contains("alacritty")
+    {
+        (
+            "Explain this terminal output or error".to_string(),
+            vec![
+                "What is the quickest fix to run next?".to_string(),
+                "Summarize the key failure lines".to_string(),
+            ],
+        )
+    } else if app_low.contains("slack")
+        || app_low.contains("discord")
+        || app_low.contains("teams")
+        || app_low.contains("mail")
+        || app_low.contains("linear")
+    {
+        (
+            "Summarize this thread & suggest a reply".to_string(),
+            vec![
+                "What action items or blockers are here?".to_string(),
+                "Draft a concise response".to_string(),
+            ],
+        )
+    } else if title_low.contains("pull request") || title_low.contains("github") {
+        (
+            "Summarize this PR & check for risks".to_string(),
+            vec![
+                "What are the trickiest changes here?".to_string(),
+                "Draft concise review comments".to_string(),
+            ],
+        )
+    } else {
+        (
+            "Summarize the key concepts on this page".to_string(),
+            vec![
+                "Explain the trickiest idea simply".to_string(),
+                "What should I pay attention to here?".to_string(),
+            ],
+        )
+    };
+
+    CachedAmbientSuggestion {
+        context_badge: badge,
+        primary_question: primary,
+        secondary_questions: secondaries,
+        answer_markdown: String::new(),
+        created_at: Instant::now(),
+    }
+}
+
+fn local_model_cache_key(cfg: &ModelConfig) -> String {
+    format!(
+        "{:?}|{}|{}",
+        cfg.provider,
+        cfg.base_url.as_deref().unwrap_or("").trim(),
+        cfg.model.trim()
+    )
+}
+
+fn probe_embedded_local_model(
+    state: &AppState,
+    cfg: &ModelConfig,
+    auto_trigger_download: bool,
+) -> (AnchorLocalModelStatus, Option<ModelConfig>) {
+    let target_id = embedded_llm::resolve_embedded_llm_id(&cfg.model);
+    let all_models = embedded_llm::list_embedded_llm_models();
+    let downloaded_ids: Vec<String> = all_models
+        .iter()
+        .filter(|m| m.downloaded)
+        .map(|m| m.id.clone())
+        .collect();
+
+    if let Some(ready_id) = embedded_llm::resolve_downloaded_model_id(target_id) {
+        let mut resolved_cfg = cfg.clone();
+        resolved_cfg.provider = ProviderKind::Embedded;
+        resolved_cfg.model = ready_id.to_string();
+        let status = AnchorLocalModelStatus {
+            reachable: true,
+            endpoint: "embedded://metal-gguf".to_string(),
+            configured_model: target_id.to_string(),
+            resolved_model: Some(ready_id.to_string()),
+            available_models: downloaded_ids,
+            error: None,
+        };
+        return (status, Some(resolved_cfg));
+    }
+
+    let progress_msg = if let Some(prog) = embedded_llm::active_download_progress(target_id) {
+        if let Some(total) = prog.total_bytes.filter(|t| *t > 0) {
+            let pct = ((prog.downloaded_bytes as f64 / total as f64) * 100.0).min(100.0) as u32;
+            format!("Downloading built-in model `{target_id}` ({pct}%)…")
+        } else {
+            let mb = prog.downloaded_bytes / (1024 * 1024);
+            format!("Downloading built-in model `{target_id}` ({mb} MB)…")
+        }
+    } else {
+        if auto_trigger_download {
+            spawn_embedded_llm_preload(state.clone(), false);
+        }
+        let size_mb = embedded_llm::find_spec(target_id)
+            .map(|s| s.size_mb)
+            .unwrap_or(1120);
+        format!(
+            "Downloading built-in model `{target_id}` (~{size_mb} MB) in the background…"
+        )
+    };
+
+    let status = AnchorLocalModelStatus {
+        reachable: false,
+        endpoint: "embedded://metal-gguf".to_string(),
+        configured_model: target_id.to_string(),
+        resolved_model: None,
+        available_models: downloaded_ids,
+        error: Some(progress_msg),
+    };
+    (status, None)
+}
+
+async fn resolve_local_anchor_model(
+    state: &AppState,
+    cfg: &ModelConfig,
+    force_refresh: bool,
+) -> (AnchorLocalModelStatus, Option<ModelConfig>) {
+    if cfg.provider == ProviderKind::Embedded {
+        return probe_embedded_local_model(state, cfg, !force_refresh);
+    }
+
+    let key = local_model_cache_key(cfg);
+    if !force_refresh {
+        if let Some((cached_key, status, ts)) = state.anchor_pill.lock().local_probe_cache.clone() {
+            if cached_key == key && ts.elapsed() < LOCAL_PROBE_TTL {
+                let resolved_cfg = status.resolved_model.as_ref().map(|m| {
+                    let mut c = cfg.clone();
+                    c.model = m.clone();
+                    c
+                });
+                return (status, resolved_cfg);
+            }
+        }
+    }
+
+    let status = probe_local_open_source_model(cfg).await;
+    let resolved_cfg = status.resolved_model.as_ref().map(|m| {
+        let mut c = cfg.clone();
+        c.model = m.clone();
+        c
+    });
+    state.anchor_pill.lock().local_probe_cache = Some((key, status.clone(), Instant::now()));
+    (status, resolved_cfg)
+}
+
+fn local_setup_markdown(cfg: &ModelConfig, status: &AnchorLocalModelStatus) -> String {
+    if cfg.provider == ProviderKind::Embedded {
+        let model = embedded_llm::resolve_embedded_llm_id(&cfg.model);
+        let reason = status
+            .error
+            .as_deref()
+            .unwrap_or("Preparing built-in local model…");
+        return format!(
+            "**Built-in local model preparing (`{model}`):** {reason}\n\n- **Zero external setup:** Computer HUD runs an embedded Apple Metal GGUF model directly in-app (no Ollama or cloud API keys required).\n- First-time weights download once automatically in the background — view live progress in **Settings → Dashcam → On-Page Anchor Pill**.\n- Or click **Open in HUD** below to answer immediately with your main HUD."
+        );
+    }
+    let model = if cfg.model.trim().is_empty() {
+        "qwen2.5:3b"
+    } else {
+        cfg.model.trim()
+    };
+    let reason = status
+        .error
+        .as_deref()
+        .unwrap_or("Local open-source model server is offline.");
+    format!(
+        "**Local open-source model unavailable:** {reason}\n\n- **Zero-dependency option:** switch **Local Runtime** to **Built-in (Bundled Metal GGUF)** in **Settings → Dashcam → On-Page Anchor Pill**.\n- **Or use Ollama / LM Studio / `llama-server`:** run `ollama pull {model}` or configure your localhost URL.\n- Or click **Open in HUD** below to send this question to your main HUD / coding agent."
+    )
+}
+
+fn position_and_show_anchor_window(
+    app: &AppHandle,
+    rect: (f64, f64, f64, f64),
+    show_now: bool,
+    focus_window: bool,
+) {
+    let Some(win) = app.get_webview_window(ANCHOR_PILL_WINDOW_LABEL) else {
+        return;
+    };
+    let (x, y, w, h) = rect;
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ns_win) = win.ns_window() {
+            unsafe {
+                show_anchor_window_without_focus(ns_win, x, y, w, h, show_now);
+            }
+        }
+        if focus_window {
+            let _ = win.set_focus();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_size(tauri::LogicalSize::new(w, h));
+        let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+        if show_now {
+            let _ = win.show();
+        }
+        if focus_window {
+            let _ = win.set_focus();
+        }
+    }
+}
+
+pub fn hide_anchor_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(ANCHOR_PILL_WINDOW_LABEL) {
+        let _ = win.hide();
+    }
+}
+
+fn emit_anchor_state(app: &AppHandle, payload: &AnchorPillPayload) {
+    let _ = app.emit_to(ANCHOR_PILL_WINDOW_LABEL, "anchor-pill-state", payload);
+}
+
+fn emit_anchor_delta(app: &AppHandle, id: &str, delta: &str) {
+    let _ = app.emit_to(
+        ANCHOR_PILL_WINDOW_LABEL,
+        "anchor-pill-delta",
+        serde_json::json!({ "id": id, "delta": delta }),
+    );
+}
+
+pub fn emit_anchor_voice(app: &AppHandle, payload: &AnchorPillVoicePayload) {
+    let _ = app.emit_to(ANCHOR_PILL_WINDOW_LABEL, "anchor-pill-voice", payload);
+}
+
+/// Pure routing predicate: voice dictation should stream directly into the Anchor Pill's
+/// follow-up text box (and bypass the main HUD) whenever the pill is visible, expanded
+/// (so its text box is open), and either the pill window or its input currently has focus.
+pub fn should_route_dictation_to_anchor_pill(
+    current: Option<&AnchorPillPayload>,
+    window_focused: bool,
+    input_focused: bool,
+) -> bool {
+    let Some(cur) = current else {
+        return false;
+    };
+    cur.mode != AnchorPillMode::Hidden && cur.expanded && (input_focused || window_focused)
+}
+
+/// Returns `true` when the Anchor Pill popover is open & active so voice dictation should
+/// stream straight into the pill's text box instead of the main HUD or background app.
+pub fn is_dictation_target_active(state: &AppState, app: Option<&AppHandle>) -> bool {
+    let os_focused = app
+        .and_then(|a| a.get_webview_window(ANCHOR_PILL_WINDOW_LABEL))
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    let rt = state.anchor_pill.lock();
+    should_route_dictation_to_anchor_pill(
+        rt.current.as_ref(),
+        rt.window_focused || os_focused,
+        rt.input_focused,
+    )
+}
+
+/// Tracks OS focus transitions of the secondary `anchor-pill` window.
+pub fn on_anchor_window_focus_changed(state: &AppState, focused: bool) {
+    let should_handoff = {
+        let mut rt = state.anchor_pill.lock();
+        rt.window_focused = focused;
+        if !focused {
+            rt.input_focused = false;
+        }
+        focused
+            && rt
+                .current
+                .as_ref()
+                .is_some_and(|p| p.mode != AnchorPillMode::Hidden && p.expanded)
+    };
+    if should_handoff {
+        crate::maybe_handoff_active_recording_to_anchor_pill(state);
+    }
+}
+
+fn hidden_payload() -> AnchorPillPayload {
+    AnchorPillPayload {
+        id: String::new(),
+        mode: AnchorPillMode::Hidden,
+        context_key: String::new(),
+        app_name: String::new(),
+        context_badge: String::new(),
+        window_title: String::new(),
+        selected_text: None,
+        primary_question: String::new(),
+        secondary_questions: Vec::new(),
+        active_question: String::new(),
+        answer_markdown: String::new(),
+        cached: false,
+        streaming: false,
+        expanded: false,
+        api_key_configured: true,
+        error: None,
+    }
+}
+
+/// Syncs Anchor Pill visibility & stealth flags after Settings change.
+pub fn sync_after_settings_change(state: &AppState, app: &AppHandle) {
+    let (anchor_cfg, exclude) = {
+        let s = state.settings.read();
+        (s.anchor_pill.clone(), s.exclude_from_capture)
+    };
+    configure_anchor_pill_window(app, exclude);
+    // Invalidate cached local runtime probe whenever Anchor Pill settings change.
+    state.anchor_pill.lock().local_probe_cache = None;
+    if !anchor_cfg.enabled {
+        clear_and_hide(state, app, false);
+    } else {
+        if anchor_cfg.local_model.provider == ProviderKind::Embedded {
+            spawn_embedded_llm_preload(state.clone(), false);
+        }
+        if !anchor_cfg.ambient_pill {
+            let is_ambient = state
+                .anchor_pill
+                .lock()
+                .current
+                .as_ref()
+                .map(|p| p.mode == AnchorPillMode::Ambient)
+                .unwrap_or(false);
+            if is_ambient {
+                clear_and_hide(state, app, false);
+            }
+        }
+    }
+}
+
+/// Immediately cancels in-flight dwell/ask tasks and hides the floating pill.
+pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool) {
+    let restore_pid = {
+        let mut rt = state.anchor_pill.lock();
+        rt.generation = rt.generation.wrapping_add(1);
+        if let Some(h) = rt.dwell_task.take() {
+            h.abort();
+        }
+        if let Some(h) = rt.ask_task.take() {
+            h.abort();
+        }
+        if let Some(flag) = rt.active_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = rt.ambient_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if record_dismissal {
+            if let Some(cur) = rt.current.clone() {
+                match cur.mode {
+                    AnchorPillMode::Ambient if !cur.context_key.is_empty() => {
+                        rt.dismissed_contexts
+                            .insert(cur.context_key, Instant::now());
+                    }
+                    AnchorPillMode::Highlight => {
+                        if let Some(sel) = cur.selected_text {
+                            rt.dismissed_selection = Some((sel, Instant::now()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        rt.current = None;
+        rt.anchor_selection = None;
+        rt.window_focused = false;
+        rt.input_focused = false;
+        rt.anchor_window.as_ref().and_then(|w| w.pid)
+    };
+
+    crate::cancel_anchor_pill_dictation(state, true);
+
+    let was_focused = app
+        .get_webview_window(ANCHOR_PILL_WINDOW_LABEL)
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    hide_anchor_window(app);
+    emit_anchor_state(app, &hidden_payload());
+    if was_focused && restore_pid.is_some() {
+        tokio::task::spawn_blocking(move || {
+            let _ = activate_app_by_pid(restore_pid);
+        });
+    }
+}
+
+fn gather_lightweight_page_context(state: &AppState, win: &ActiveWindowInfo) -> String {
+    let mut parts = Vec::new();
+    if !win.app_name.trim().is_empty() {
+        parts.push(format!("App: {}", win.app_name.trim()));
+    }
+    if !win.window_title.trim().is_empty() {
+        parts.push(format!("Window: {}", win.window_title.trim()));
+    }
+    if let Some(ref lbl) = win.context_label {
+        if !lbl.trim().is_empty() {
+            parts.push(format!("Context: {}", lbl.trim()));
+        }
+    }
+    if let Some(ref url) = win.url {
+        if !url.trim().is_empty() {
+            parts.push(format!("URL: {}", url.trim()));
+        }
+    }
+
+    // 1. Fast AX text extraction (<20ms) directly from the active window PID.
+    let ax_text = win
+        .pid
+        .and_then(|pid| extract_window_ax_text(pid, 240, 2600));
+    if let Some(ax) = ax_text {
+        parts.push(format!("\n[Visible Window Text]\n{ax}"));
+    } else if let Some(snap) = state.store.latest_snapshot() {
+        // 2. Reuse fresh cached snapshot OCR if it matches the same app/window (<30s old).
+        let same_app = snap.window.app_name.eq_ignore_ascii_case(&win.app_name);
+        let fresh = chrono::Utc::now()
+            .signed_duration_since(snap.timestamp)
+            .num_seconds()
+            <= 30;
+        if same_app && fresh && !snap.combined_text.trim().is_empty() {
+            let excerpt: String = snap.combined_text.chars().take(2400).collect();
+            parts.push(format!("\n[Recent Screen Text]\n{excerpt}"));
+        }
+    }
+
+    parts.join("\n")
+}
+
+/// Called by `spawn_focused_window_poller` whenever the active external window changes (or becomes redacted).
+pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, redacted: bool) {
+    let Some(app) = state.app_handle.lock().clone() else {
+        return;
+    };
+
+    let anchor_cfg: AnchorPillSettings = state.settings.read().anchor_pill.clone();
+    if !anchor_cfg.enabled || redacted || window.pid == Some(std::process::id()) {
+        clear_and_hide(state, &app, false);
+        return;
+    }
+
+    let ctx_key = window
+        .context_key
+        .clone()
+        .unwrap_or_else(|| format!("app:{}:{}", window.app_name.to_lowercase(), window.window_title));
+
+    // Check if the user is actively interacting with an expanded popover for this exact window.
+    {
+        let rt = state.anchor_pill.lock();
+        if let Some(ref cur) = rt.current {
+            if cur.expanded && cur.context_key == ctx_key {
+                return;
+            }
+        }
+    }
+
+    // Cancel previous dwell/ask and hide while dwelling on the new context.
+    let gen = {
+        let mut rt = state.anchor_pill.lock();
+        rt.generation = rt.generation.wrapping_add(1);
+        if let Some(h) = rt.dwell_task.take() {
+            h.abort();
+        }
+        if let Some(h) = rt.ask_task.take() {
+            h.abort();
+        }
+        if let Some(flag) = rt.active_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = rt.ambient_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        rt.current = None;
+        rt.anchor_selection = None;
+        rt.anchor_window = Some(window.clone());
+        rt.generation
+    };
+    hide_anchor_window(&app);
+
+    if !anchor_cfg.ambient_pill || should_skip_ambient_app(&window.app_name, &window.window_title) {
+        return;
+    }
+    if compute_ambient_rect(window, false).is_none() {
+        return;
+    }
+
+    // Respect per-context dismiss cooldown.
+    {
+        let mut rt = state.anchor_pill.lock();
+        rt.dismissed_contexts
+            .retain(|_, ts| ts.elapsed() < DISMISS_COOLDOWN);
+        if rt.dismissed_contexts.contains_key(&ctx_key) {
+            return;
+        }
+    }
+
+    let state_bg = state.clone();
+    let app_bg = app.clone();
+    let win_bg = window.clone();
+    let ctx_key_bg = ctx_key.clone();
+    let dwell = Duration::from_millis(anchor_cfg.dwell_ms.clamp(600, 10_000));
+
+    let handle = tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(dwell).await;
+
+        // Verify generation is still current and feature is still enabled.
+        let anchor_cfg = state_bg.settings.read().anchor_pill.clone();
+        if !anchor_cfg.enabled || !anchor_cfg.ambient_pill {
+            return;
+        }
+        if state_bg.anchor_pill.lock().generation != gen {
+            return;
+        }
+
+        let (local_status, resolved_local_model) =
+            resolve_local_anchor_model(&state_bg, &anchor_cfg.local_model, false).await;
+        let local_ready = local_status.reachable && resolved_local_model.is_some();
+        let cache_key = format!("{}|{}", ctx_key_bg, win_bg.window_title);
+
+        // 1. Check in-memory ambient cache first (0ms instant hit).
+        let cached_entry = {
+            let mut rt = state_bg.anchor_pill.lock();
+            rt.ambient_cache.retain(|_, v| v.created_at.elapsed() < CACHE_TTL);
+            rt.ambient_cache.get(&cache_key).cloned()
+        };
+
+        let context_text = {
+            let st_ctx = state_bg.clone();
+            let win_ctx = win_bg.clone();
+            tokio::task::spawn_blocking(move || gather_lightweight_page_context(&st_ctx, &win_ctx))
+                .await
+                .unwrap_or_default()
+        };
+        if state_bg.anchor_pill.lock().generation != gen {
+            return;
+        }
+
+        let (suggestion, from_cache) = if let Some(hit) = cached_entry {
+            (hit, true)
+        } else if anchor_cfg.pre_answer && !crate::is_whisper_metal_busy(&state_bg) {
+            if let Some(ref local_cfg) = resolved_local_model {
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                {
+                    let mut rt = state_bg.anchor_pill.lock();
+                    if rt.generation != gen {
+                        return;
+                    }
+                    if let Some(prev) = rt.ambient_cancel.replace(cancel_flag.clone()) {
+                        prev.store(true, Ordering::Relaxed);
+                    }
+                }
+                match generate_ambient_suggestion_llm(
+                    local_cfg,
+                    &win_bg,
+                    &context_text,
+                    cancel_flag,
+                )
+                .await
+                {
+                    Ok(Some(raw)) => {
+                        let badge = if raw.context_badge.is_empty() {
+                            format_context_badge(&win_bg)
+                        } else {
+                            raw.context_badge
+                        };
+                        let entry = CachedAmbientSuggestion {
+                            context_badge: badge,
+                            primary_question: raw.primary_question,
+                            secondary_questions: raw.secondary_questions,
+                            answer_markdown: raw.answer_markdown,
+                            created_at: Instant::now(),
+                        };
+                        let mut rt = state_bg.anchor_pill.lock();
+                        if rt.ambient_cache.len() >= MAX_CACHE_ENTRIES {
+                            if let Some(oldest_k) = rt
+                                .ambient_cache
+                                .iter()
+                                .min_by_key(|(_, v)| v.created_at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                rt.ambient_cache.remove(&oldest_k);
+                            }
+                        }
+                        rt.ambient_cache.insert(cache_key, entry.clone());
+                        (entry, true)
+                    }
+                    Ok(None) => {
+                        // Model explicitly judged this window not worth interrupting the user.
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "anchor pill local ambient pre-answer skipped");
+                        (build_heuristic_ambient_suggestion(&win_bg), false)
+                    }
+                }
+            } else {
+                (build_heuristic_ambient_suggestion(&win_bg), false)
+            }
+        } else {
+            (build_heuristic_ambient_suggestion(&win_bg), false)
+        };
+
+        // Re-check generation right before showing so we never flash onto a stale window.
+        let payload = {
+            let mut rt = state_bg.anchor_pill.lock();
+            if rt.generation != gen {
+                return;
+            }
+            rt.anchor_context_text = context_text;
+            let p = AnchorPillPayload {
+                id: format!("anchor-{}", Uuid::new_v4()),
+                mode: AnchorPillMode::Ambient,
+                context_key: ctx_key_bg,
+                app_name: win_bg.app_name.clone(),
+                context_badge: suggestion.context_badge,
+                window_title: win_bg.window_title.clone(),
+                selected_text: None,
+                primary_question: suggestion.primary_question.clone(),
+                secondary_questions: suggestion.secondary_questions,
+                active_question: suggestion.primary_question,
+                answer_markdown: suggestion.answer_markdown,
+                cached: from_cache,
+                streaming: false,
+                expanded: false,
+                api_key_configured: local_ready,
+                error: None,
+            };
+            rt.current = Some(p.clone());
+            p
+        };
+
+        if let Some(rect) = compute_ambient_rect(&win_bg, false) {
+            emit_anchor_state(&app_bg, &payload);
+            position_and_show_anchor_window(&app_bg, rect, true, false);
+        }
+    });
+
+    state.anchor_pill.lock().dwell_task = Some(handle);
+}
+
+/// Called by `spawn_focused_window_poller` when a global left-mouse-up happens outside Computer HUD.
+/// Inspects AX selected text after a short settle delay and shows the Highlight-to-Ask floating pill.
+pub fn on_mouse_up(state: &AppState, _ax_x: f64, _ax_y: f64, current_redacted: bool) {
+    if current_redacted {
+        return;
+    }
+    let Some(app) = state.app_handle.lock().clone() else {
+        return;
+    };
+    let anchor_cfg = state.settings.read().anchor_pill.clone();
+    if !anchor_cfg.enabled || !anchor_cfg.highlight_to_ask {
+        return;
+    }
+
+    // If the anchor-pill window itself is currently focused (e.g. clicking inside the pill/popover),
+    // do not disturb its state on mouse-up.
+    if app
+        .get_webview_window(ANCHOR_PILL_WINDOW_LABEL)
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let focused_win = state.focused_window.read().clone();
+    let Some(win) = focused_win else {
+        return;
+    };
+    let Some(pid) = win.pid else {
+        return;
+    };
+    if pid == std::process::id() {
+        return;
+    }
+
+    let state_bg = state.clone();
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Let the target app finalize its selection range (~110ms).
+        tokio::time::sleep(Duration::from_millis(110)).await;
+
+        let selected = tokio::task::spawn_blocking(move || inspect_selected_text(pid))
+            .await
+            .ok()
+            .flatten();
+
+        let Some(sel) = selected else {
+            // If user clicked elsewhere and cleared selection while a collapsed highlight pill was showing, hide it.
+            let should_hide = {
+                let rt = state_bg.anchor_pill.lock();
+                rt.current
+                    .as_ref()
+                    .map(|p| p.mode == AnchorPillMode::Highlight && !p.expanded)
+                    .unwrap_or(false)
+            };
+            if should_hide {
+                clear_and_hide(&state_bg, &app_bg, false);
+            }
+            return;
+        };
+
+        // Ignore if this exact selection is already shown or was just dismissed.
+        {
+            let rt = state_bg.anchor_pill.lock();
+            if let Some((ref last_text, ts)) = rt.dismissed_selection {
+                if last_text == &sel.text && ts.elapsed() < SELECTION_DISMISS_COOLDOWN {
+                    return;
+                }
+            }
+            if let Some(ref cur) = rt.current {
+                if cur.mode == AnchorPillMode::Highlight
+                    && cur.selected_text.as_deref() == Some(sel.text.as_str())
+                {
+                    return;
+                }
+            }
+        }
+
+        let local_model_cfg = state_bg.settings.read().anchor_pill.local_model.clone();
+        let local_valid = validate_local_open_source_model(&local_model_cfg).is_ok();
+
+        let context_text = {
+            let st_ctx = state_bg.clone();
+            let win_ctx = win.clone();
+            tokio::task::spawn_blocking(move || gather_lightweight_page_context(&st_ctx, &win_ctx))
+                .await
+                .unwrap_or_default()
+        };
+
+        let ctx_key = win
+            .context_key
+            .clone()
+            .unwrap_or_else(|| format!("app:{}", win.app_name.to_lowercase()));
+        let short_sel = truncate_clean(&sel.text, 44);
+        let badge = format!("{} · \"{}\"", truncate_clean(&win.app_name, 16), short_sel);
+
+        let payload = {
+            let mut rt = state_bg.anchor_pill.lock();
+            rt.generation = rt.generation.wrapping_add(1);
+            if let Some(h) = rt.dwell_task.take() {
+                h.abort();
+            }
+            if let Some(h) = rt.ask_task.take() {
+                h.abort();
+            }
+            rt.anchor_window = Some(win.clone());
+            rt.anchor_selection = Some(sel.clone());
+            rt.anchor_context_text = context_text;
+            let p = AnchorPillPayload {
+                id: format!("anchor-{}", Uuid::new_v4()),
+                mode: AnchorPillMode::Highlight,
+                context_key: ctx_key,
+                app_name: win.app_name.clone(),
+                context_badge: badge,
+                window_title: win.window_title.clone(),
+                selected_text: Some(sel.text.clone()),
+                primary_question: format!("Explain \"{}\"", short_sel),
+                secondary_questions: vec![
+                    format!("How does \"{}\" apply in this context?", short_sel),
+                    "Give a quick concrete example".to_string(),
+                ],
+                active_question: String::new(),
+                answer_markdown: String::new(),
+                cached: false,
+                streaming: false,
+                expanded: false,
+                api_key_configured: local_valid,
+                error: None,
+            };
+            rt.current = Some(p.clone());
+            p
+        };
+
+        let rect = compute_highlight_rect(&sel, false);
+        emit_anchor_state(&app_bg, &payload);
+        position_and_show_anchor_window(&app_bg, rect, true, false);
+    });
+}
+
+async fn generate_ambient_suggestion_llm(
+    model_cfg: &ModelConfig,
+    win: &ActiveWindowInfo,
+    context_text: &str,
+    cancel_flag: Arc<AtomicBool>,
+) -> anyhow::Result<Option<RawAmbientSuggestion>> {
+    validate_local_open_source_model(model_cfg).map_err(|e| anyhow::anyhow!(e))?;
+    let mut compact_cfg = model_cfg.clone();
+    compact_cfg.max_tokens = compact_cfg.max_tokens.min(480);
+    compact_cfg.temperature = 0.2;
+
+    let system_prompt = r#"You are a quiet, ultra-concise on-screen Anchor Pill assistant.
+Look at the user's currently active window context and decide if ONE specific, genuinely helpful question about what they are looking at is worth offering in a tiny corner pill.
+Return ONLY valid JSON with these exact keys:
+{
+  "worthShowing": true,
+  "contextBadge": "Short app + topic badge (<= 38 chars)",
+  "primaryQuestion": "One concrete, specific question about this exact code/article/thread (<= 68 chars)",
+  "answerMarkdown": "Ultra-scannable 3-bullet markdown answer (<= 95 words total). Use bold lead-ins.",
+  "secondaryQuestions": ["Follow-up question 1 (<= 60 chars)", "Follow-up question 2 (<= 60 chars)"]
+}
+Rules:
+- If the window is empty, trivial, a launcher, or lacks enough text to say anything specific, set "worthShowing": false.
+- Be concrete: reference exact symbols, errors, concepts, or topics from the text. Never be generic.
+- Keep answerMarkdown tight: 3 crisp bullets max, easy to glance in 3 seconds."#
+        .to_string();
+
+    let user_text = format!(
+        "Active app: {}\nWindow title: {}\nContext:\n{}",
+        win.app_name,
+        win.window_title,
+        truncate_clean(context_text, 2400)
+    );
+
+    let msg = VisionMessage {
+        system_prompt,
+        user_text,
+        image_base64: None,
+        image_mime: "image/jpeg".to_string(),
+    };
+
+    let raw = if compact_cfg.provider == ProviderKind::Embedded {
+        let model_id = compact_cfg.model.clone();
+        let sys = msg.system_prompt.clone();
+        let usr = msg.user_text.clone();
+        let temp = compact_cfg.temperature;
+        let max_tok = compact_cfg.max_tokens;
+        let cancel_timeout = cancel_flag.clone();
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            embedded_llm::complete_embedded_once(&model_id, &sys, &usr, temp, max_tok, cancel_flag),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                cancel_timeout.store(true, Ordering::Relaxed);
+                return Err(anyhow::anyhow!("built-in local ambient pre-answer timed out"));
+            }
+        }
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(14),
+            complete_once(&compact_cfg, None, &msg),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("local ambient pre-answer timed out"))??
+    };
+
+    Ok(parse_ambient_suggestion_json(&raw))
+}
+
+/// Expands or collapses the Anchor Pill popover window cleanly, resizing without losing anchor.
+pub fn set_expanded(
+    state: &AppState,
+    app: &AppHandle,
+    expanded: bool,
+    focus_input: bool,
+) -> Option<AnchorPillPayload> {
+    let (payload, rect) = {
+        let mut rt = state.anchor_pill.lock();
+        let payload = {
+            let cur = rt.current.as_mut()?;
+            cur.expanded = expanded;
+            cur.clone()
+        };
+        if !expanded {
+            rt.input_focused = false;
+            rt.window_focused = false;
+        } else if focus_input {
+            rt.input_focused = true;
+            rt.window_focused = true;
+        }
+        let rect = match payload.mode {
+            AnchorPillMode::Highlight => rt
+                .anchor_selection
+                .as_ref()
+                .map(|sel| compute_highlight_rect(sel, expanded)),
+            AnchorPillMode::Ambient => rt
+                .anchor_window
+                .as_ref()
+                .and_then(|win| compute_ambient_rect(win, expanded)),
+            AnchorPillMode::Hidden => None,
+        };
+        (payload, rect)
+    };
+
+    if !expanded {
+        crate::cancel_anchor_pill_dictation(state, true);
+    }
+
+    if let Some(r) = rect {
+        emit_anchor_state(app, &payload);
+        position_and_show_anchor_window(app, r, true, focus_input);
+    }
+    Some(payload)
+}
+
+/// Streams a concise, context-grounded answer directly into the expanded Anchor Pill popover.
+pub fn ask_question(
+    state: &AppState,
+    app: &AppHandle,
+    question: String,
+    lens: String,
+) -> Option<AnchorPillPayload> {
+    let trimmed_q = question.trim().to_string();
+    if trimmed_q.is_empty() {
+        return state.anchor_pill.lock().current.clone();
+    }
+
+    let local_model_cfg = state.settings.read().anchor_pill.local_model.clone();
+
+    let (payload, rect, gen, context_text, selected_text, app_name, win_title) = {
+        let mut rt = state.anchor_pill.lock();
+        if let Some(h) = rt.ask_task.take() {
+            h.abort();
+        }
+        if let Some(flag) = rt.active_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = rt.ambient_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        rt.generation = rt.generation.wrapping_add(1);
+        let gen = rt.generation;
+        let cur = rt.current.as_mut()?;
+
+        // Check if this is asking for the already-cached primary ambient answer!
+        if cur.mode == AnchorPillMode::Ambient
+            && cur.cached
+            && !cur.answer_markdown.trim().is_empty()
+            && cur.primary_question.eq_ignore_ascii_case(&trimmed_q)
+        {
+            cur.expanded = true;
+            cur.active_question = trimmed_q;
+            cur.streaming = false;
+            cur.error = None;
+            let p = cur.clone();
+            let r = rt
+                .anchor_window
+                .as_ref()
+                .and_then(|win| compute_ambient_rect(win, true));
+            drop(rt);
+            if let Some(rect) = r {
+                emit_anchor_state(app, &p);
+                position_and_show_anchor_window(app, rect, true, false);
+            }
+            return Some(p);
+        }
+
+        cur.expanded = true;
+        cur.active_question = trimmed_q.clone();
+        cur.cached = false;
+        cur.error = None;
+        cur.streaming = true;
+        cur.answer_markdown.clear();
+        let p = cur.clone();
+        let r = match p.mode {
+            AnchorPillMode::Highlight => rt
+                .anchor_selection
+                .as_ref()
+                .map(|sel| compute_highlight_rect(sel, true)),
+            AnchorPillMode::Ambient => rt
+                .anchor_window
+                .as_ref()
+                .and_then(|win| compute_ambient_rect(win, true)),
+            AnchorPillMode::Hidden => None,
+        };
+        let sel_text = p.selected_text.clone();
+        let app_name = p.app_name.clone();
+        let win_title = p.window_title.clone();
+        (
+            p,
+            r,
+            gen,
+            rt.anchor_context_text.clone(),
+            sel_text,
+            app_name,
+            win_title,
+        )
+    };
+
+    if let Some(r) = rect {
+        emit_anchor_state(app, &payload);
+        position_and_show_anchor_window(app, r, true, false);
+    }
+
+    let state_bg = state.clone();
+    let app_bg = app.clone();
+    let pill_id = payload.id.clone();
+
+    let handle = tauri::async_runtime::spawn(async move {
+        let (local_status, resolved_cfg) =
+            resolve_local_anchor_model(&state_bg, &local_model_cfg, false).await;
+
+        let Some(mut cfg) = resolved_cfg else {
+            let final_payload = {
+                let mut rt = state_bg.anchor_pill.lock();
+                if rt.generation != gen {
+                    return;
+                }
+                let Some(cur) = rt.current.as_mut() else {
+                    return;
+                };
+                cur.streaming = false;
+                cur.api_key_configured = false;
+                cur.answer_markdown = local_setup_markdown(&local_model_cfg, &local_status);
+                cur.error = local_status.error.clone();
+                cur.clone()
+            };
+            emit_anchor_state(&app_bg, &final_payload);
+            return;
+        };
+
+        cfg.max_tokens = cfg.max_tokens.min(520);
+        cfg.temperature = 0.25;
+
+        let lens_hint = match lens.as_str() {
+            "explain" => "Explain the highlighted term or snippet clearly in plain language first, then tie it directly to the surrounding page.",
+            "inContext" => "Focus strictly on why this highlighted snippet matters in the specific file, article, or thread shown.",
+            _ => "Answer the user's question directly using the visible page context.",
+        };
+
+        let system_prompt = format!(
+            "You are a fast, ultra-scannable local Anchor Pill assistant. {lens_hint}\nFormat: 3 crisp markdown bullets (<= 110 words total) with **bold** lead-ins and inline `code` when helpful. No preamble or filler."
+        );
+
+        let mut user_text = format!("Question: {trimmed_q}\nActive App: {app_name}\nWindow: {win_title}");
+        if let Some(sel) = selected_text {
+            user_text.push_str(&format!("\nHighlighted Text: \"{}\"", sel));
+        }
+        if !context_text.trim().is_empty() {
+            user_text.push_str("\n\n[Page Context]\n");
+            user_text.push_str(&truncate_clean(&context_text, 2400));
+        }
+
+        let msg = VisionMessage {
+            system_prompt,
+            user_text,
+            image_base64: None,
+            image_mime: "image/jpeg".to_string(),
+        };
+
+        let buf = Arc::new(Mutex::new(String::new()));
+        let in_think = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let buf_cb = buf.clone();
+        let think_cb = in_think.clone();
+        let app_cb = app_bg.clone();
+        let state_cb = state_bg.clone();
+        let pid_cb = pill_id.clone();
+
+        let res = if cfg.provider == ProviderKind::Embedded {
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            {
+                let mut rt = state_bg.anchor_pill.lock();
+                if rt.generation != gen {
+                    return;
+                }
+                if let Some(prev) = rt.active_cancel.replace(cancel_flag.clone()) {
+                    prev.store(true, Ordering::Relaxed);
+                }
+            }
+            let cancel_cb = cancel_flag.clone();
+            embedded_llm::stream_embedded_completion(
+                &cfg.model,
+                &msg.system_prompt,
+                &msg.user_text,
+                cfg.temperature,
+                cfg.max_tokens,
+                cancel_flag,
+                move |delta| {
+                    if state_cb.anchor_pill.lock().generation != gen {
+                        cancel_cb.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    buf_cb.lock().push_str(delta);
+                    if delta.contains("<think>") {
+                        think_cb.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    if think_cb.load(Ordering::Relaxed) {
+                        if let Some((_, after)) = delta.split_once("</think>") {
+                            think_cb.store(false, Ordering::Relaxed);
+                            if !after.is_empty() {
+                                emit_anchor_delta(&app_cb, &pid_cb, after);
+                            }
+                        }
+                        return;
+                    }
+                    emit_anchor_delta(&app_cb, &pid_cb, delta);
+                },
+            )
+            .await
+        } else {
+            stream_completion(&cfg, None, &msg, move |delta| {
+                if state_cb.anchor_pill.lock().generation != gen {
+                    return;
+                }
+                buf_cb.lock().push_str(delta);
+                // Suppress raw `<think>...</think>` reasoning spans during live streaming.
+                if delta.contains("<think>") {
+                    think_cb.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if think_cb.load(Ordering::Relaxed) {
+                    if let Some((_, after)) = delta.split_once("</think>") {
+                        think_cb.store(false, Ordering::Relaxed);
+                        if !after.is_empty() {
+                            emit_anchor_delta(&app_cb, &pid_cb, after);
+                        }
+                    }
+                    return;
+                }
+                emit_anchor_delta(&app_cb, &pid_cb, delta);
+            })
+            .await
+        };
+
+        let final_payload = {
+            let mut rt = state_bg.anchor_pill.lock();
+            if rt.generation != gen {
+                return;
+            }
+            let Some(cur) = rt.current.as_mut() else {
+                return;
+            };
+            cur.streaming = false;
+            cur.api_key_configured = true;
+            match res {
+                Ok(full) => {
+                    let raw = if full.trim().is_empty() {
+                        buf.lock().clone()
+                    } else {
+                        full
+                    };
+                    cur.answer_markdown = strip_think_blocks(&raw);
+                    cur.error = None;
+                }
+                Err(err) => {
+                    cur.error = Some(err.to_string());
+                    if cur.answer_markdown.is_empty() {
+                        cur.answer_markdown = format!("**Local model error:** {err}");
+                    }
+                }
+            }
+            cur.clone()
+        };
+
+        emit_anchor_state(&app_bg, &final_payload);
+    });
+
+    state.anchor_pill.lock().ask_task = Some(handle);
+    Some(payload)
+}
+
+pub fn toggle_anchor_pill_enabled(state: &AppState, app: &AppHandle) -> bool {
+    let snapshot = {
+        let mut s = state.settings.write();
+        s.anchor_pill.enabled = !s.anchor_pill.enabled;
+        s.clone()
+    };
+    crate::spawn_save_settings(state.settings.clone());
+    sync_after_settings_change(state, app);
+    let _ = state
+        .events_tx
+        .send(shared_types::HudEvent::SettingsUpdated(Box::new(
+            snapshot.clone(),
+        )));
+    snapshot.anchor_pill.enabled
+}
+
+#[tauri::command]
+pub fn get_anchor_pill_state(state: tauri::State<'_, AppState>) -> Option<AnchorPillPayload> {
+    state.anchor_pill.lock().current.clone()
+}
+
+/// Background preloader for the zero-dependency built-in GGUF LLM (mirrors `spawn_whisper_preload`).
+/// Automatically downloads the default open-weight model on first launch and prewarms it on Apple Metal.
+pub fn spawn_embedded_llm_preload(state: AppState, delay_startup: bool) {
+    let anchor_cfg = state.settings.read().anchor_pill.clone();
+    if !anchor_cfg.enabled || anchor_cfg.local_model.provider != ProviderKind::Embedded {
+        return;
+    }
+
+    let model_id = embedded_llm::resolve_embedded_llm_id(&anchor_cfg.local_model.model).to_string();
+
+    let mut rt = state.anchor_pill.lock();
+    if let Some(prev) = rt.preload_task.take() {
+        prev.abort();
+    }
+
+    let state_bg = state.clone();
+    let events_tx = state.events_tx.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        if delay_startup {
+            let wait_ms = if embedded_llm::is_model_downloaded(&model_id) {
+                1200
+            } else {
+                2500
+            };
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+
+        if !embedded_llm::is_model_downloaded(&model_id) {
+            tracing::info!(
+                model = %model_id,
+                "starting background built-in embedded LLM download"
+            );
+            let tx_prog = events_tx.clone();
+            let mid_prog = model_id.clone();
+            match embedded_llm::download_embedded_llm_model(&model_id, move |p| {
+                let _ = tx_prog.send(HudEvent::EmbeddedLlmDownloadProgress {
+                    model_id: mid_prog.clone(),
+                    downloaded_bytes: p.downloaded_bytes,
+                    total_bytes: p.total_bytes,
+                    done: false,
+                    error: None,
+                });
+            })
+            .await
+            {
+                Ok(info) => {
+                    let bytes = std::fs::metadata(&info.path).map(|m| m.len()).unwrap_or(0);
+                    let _ = events_tx.send(HudEvent::EmbeddedLlmDownloadProgress {
+                        model_id: info.id.clone(),
+                        downloaded_bytes: bytes,
+                        total_bytes: Some(bytes),
+                        done: true,
+                        error: None,
+                    });
+                    state_bg.anchor_pill.lock().local_probe_cache = None;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        model = %model_id,
+                        %err,
+                        "background built-in embedded LLM download failed"
+                    );
+                    let _ = events_tx.send(HudEvent::EmbeddedLlmDownloadProgress {
+                        model_id: model_id.clone(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        done: true,
+                        error: Some(err.to_string()),
+                    });
+                    return;
+                }
+            }
+        }
+
+        if let Err(err) = embedded_llm::prewarm_embedded_llm_model(&model_id).await {
+            tracing::warn!(model = %model_id, %err, "embedded LLM Metal prewarm skipped");
+        }
+    });
+    rt.preload_task = Some(handle);
+}
+
+#[tauri::command]
+pub async fn list_embedded_llm_models() -> Vec<EmbeddedLlmModelInfo> {
+    tokio::task::spawn_blocking(embedded_llm::list_embedded_llm_models)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn download_embedded_llm_model(
+    state: tauri::State<'_, AppState>,
+    model_id: String,
+) -> Result<EmbeddedLlmModelInfo, String> {
+    let events_tx = state.events_tx.clone();
+    let tx_err = state.events_tx.clone();
+    let mid_prog = model_id.clone();
+    let mid_err = model_id.clone();
+
+    match embedded_llm::download_embedded_llm_model(&model_id, move |p| {
+        let _ = events_tx.send(HudEvent::EmbeddedLlmDownloadProgress {
+            model_id: mid_prog.clone(),
+            downloaded_bytes: p.downloaded_bytes,
+            total_bytes: p.total_bytes,
+            done: false,
+            error: None,
+        });
+    })
+    .await
+    {
+        Ok(info) => {
+            let bytes = std::fs::metadata(&info.path).map(|m| m.len()).unwrap_or(0);
+            let _ = tx_err.send(HudEvent::EmbeddedLlmDownloadProgress {
+                model_id: info.id.clone(),
+                downloaded_bytes: bytes,
+                total_bytes: Some(bytes),
+                done: true,
+                error: None,
+            });
+            state.anchor_pill.lock().local_probe_cache = None;
+            let prewarm_id = info.id.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = embedded_llm::prewarm_embedded_llm_model(&prewarm_id).await;
+            });
+            Ok(info)
+        }
+        Err(err) => {
+            let _ = tx_err.send(HudEvent::EmbeddedLlmDownloadProgress {
+                model_id: mid_err,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                done: true,
+                error: Some(err.to_string()),
+            });
+            Err(err.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn delete_embedded_llm_model(
+    state: tauri::State<'_, AppState>,
+    model_id: String,
+) -> Result<Vec<EmbeddedLlmModelInfo>, String> {
+    state.anchor_pill.lock().local_probe_cache = None;
+    tokio::task::spawn_blocking(move || embedded_llm::delete_embedded_llm_model(&model_id))
+        .await
+        .map_err(|e| format!("worker error: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn probe_anchor_local_model(
+    state: tauri::State<'_, AppState>,
+) -> Result<AnchorLocalModelStatus, String> {
+    let cfg = state.settings.read().anchor_pill.local_model.clone();
+    let (status, _) = resolve_local_anchor_model(state.inner(), &cfg, true).await;
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn anchor_pill_set_expanded(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    expanded: bool,
+    focus_input: Option<bool>,
+) -> Option<AnchorPillPayload> {
+    set_expanded(state.inner(), &app, expanded, focus_input.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn anchor_pill_ask(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    question: String,
+    lens: Option<String>,
+) -> Option<AnchorPillPayload> {
+    ask_question(
+        state.inner(),
+        &app,
+        question,
+        lens.unwrap_or_else(|| "custom".to_string()),
+    )
+}
+
+#[tauri::command]
+pub fn anchor_pill_set_input_focused(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    focused: bool,
+) {
+    let can_focus = {
+        let mut rt = state.anchor_pill.lock();
+        let is_open = rt
+            .current
+            .as_ref()
+            .is_some_and(|p| p.mode != AnchorPillMode::Hidden && p.expanded);
+        rt.input_focused = focused && is_open;
+        if rt.input_focused {
+            rt.window_focused = true;
+        }
+        rt.input_focused
+    };
+    if can_focus {
+        if let Some(win) = app.get_webview_window(ANCHOR_PILL_WINDOW_LABEL) {
+            if !win.is_focused().unwrap_or(false) {
+                let _ = win.set_focus();
+            }
+        }
+        crate::maybe_handoff_active_recording_to_anchor_pill(state.inner());
+    }
+}
+
+#[tauri::command]
+pub async fn anchor_pill_toggle_dictation(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    crate::toggle_anchor_pill_dictation(state.inner(), &app).await
+}
+
+#[tauri::command]
+pub fn anchor_pill_cancel_dictation(state: tauri::State<'_, AppState>) {
+    crate::cancel_anchor_pill_dictation(state.inner(), true);
+}
+
+#[tauri::command]
+pub fn anchor_pill_dismiss(app: AppHandle, state: tauri::State<'_, AppState>) {
+    clear_and_hide(state.inner(), &app, true);
+}
+
+#[tauri::command]
+pub fn anchor_pill_send_to_hud(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    question: String,
+) {
+    let trimmed = question.trim().to_string();
+    let sel_text = state
+        .anchor_pill
+        .lock()
+        .current
+        .as_ref()
+        .and_then(|p| p.selected_text.clone());
+    let prompt = match (trimmed.is_empty(), sel_text) {
+        (false, Some(sel)) => format!("{trimmed}\n\nSelected text: \"{sel}\""),
+        (false, None) => trimmed,
+        (true, Some(sel)) => format!("Explain \"{sel}\" in the context of what is on my screen."),
+        (true, None) => "Explain what is currently on my screen concisely.".to_string(),
+    };
+    clear_and_hide(state.inner(), &app, false);
+    crate::show_window(&app);
+    crate::spawn_route_prompt(
+        state.inner().clone(),
+        Some(prompt),
+        None,
+        None,
+        None,
+        "anchor-pill".to_string(),
+    );
+}
+
+#[allow(dead_code)]
+pub fn is_anchor_window(win: &WebviewWindow) -> bool {
+    win.label() == ANCHOR_PILL_WINDOW_LABEL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_window(app: &str, title: &str, w: u32, h: u32) -> ActiveWindowInfo {
+        ActiveWindowInfo {
+            app_name: app.to_string(),
+            bundle_id: None,
+            window_title: title.to_string(),
+            url: None,
+            pid: Some(4242),
+            x: 100,
+            y: 80,
+            width: w,
+            height: h,
+            context_label: None,
+            context_key: Some(format!("app:{}", app.to_lowercase())),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn skips_noisy_utility_and_private_apps() {
+        assert!(should_skip_ambient_app("Finder", "Macintosh HD"));
+        assert!(should_skip_ambient_app("Spotify", "Now Playing"));
+        assert!(should_skip_ambient_app("1Password", "Vault"));
+        assert!(should_skip_ambient_app("Google Chrome", "New Tab"));
+        assert!(!should_skip_ambient_app("Visual Studio Code", "engine.rs — computer-hud"));
+        assert!(!should_skip_ambient_app("Google Chrome", "Designing Local-First CRDTs"));
+        assert!(!should_skip_ambient_app("Slack", "#eng-incidents"));
+    }
+
+    #[test]
+    fn computes_bottom_right_ambient_rect_and_rejects_tiny_windows() {
+        let tiny = sample_window("Code", "popup", 180, 90);
+        assert!(compute_ambient_rect(&tiny, false).is_none());
+
+        let win = sample_window("Code", "engine.rs", 1200, 800);
+        let (x, y, w, h) = compute_ambient_rect(&win, false).unwrap();
+        assert_eq!(w, AMBIENT_COLLAPSED_W);
+        assert_eq!(h, AMBIENT_COLLAPSED_H);
+        assert_eq!(x, 100.0 + 1200.0 - AMBIENT_COLLAPSED_W - 18.0);
+        assert_eq!(y, 80.0 + 800.0 - AMBIENT_COLLAPSED_H - 18.0);
+
+        let (ex, ey, ew, eh) = compute_ambient_rect(&win, true).unwrap();
+        assert_eq!(ew, AMBIENT_EXPANDED_W);
+        assert_eq!(eh, AMBIENT_EXPANDED_H);
+        assert!(ey < y);
+        assert!(ex < x);
+    }
+
+    #[test]
+    fn computes_highlight_rect_above_selection_and_flips_below_near_top() {
+        let mid_sel = SelectedTextInfo {
+            text: "Ordering::SeqCst".to_string(),
+            has_bounds: true,
+            x: 400.0,
+            y: 300.0,
+            width: 140.0,
+            height: 20.0,
+            mouse_x: 470.0,
+            mouse_y: 310.0,
+        };
+        let (x, y, w, h) = compute_highlight_rect(&mid_sel, false);
+        assert_eq!(w, HIGHLIGHT_COLLAPSED_W);
+        assert_eq!(h, HIGHLIGHT_COLLAPSED_H);
+        assert_eq!(x, 470.0 - HIGHLIGHT_COLLAPSED_W * 0.5);
+        assert_eq!(y, 300.0 - HIGHLIGHT_COLLAPSED_H - 10.0);
+
+        let top_sel = SelectedTextInfo {
+            y: 28.0,
+            mouse_y: 30.0,
+            ..mid_sel
+        };
+        let (_, flipped_y, _, _) = compute_highlight_rect(&top_sel, false);
+        assert_eq!(flipped_y, 28.0 + 20.0 + 10.0);
+    }
+
+    #[test]
+    fn parses_fenced_and_raw_ambient_json_and_respects_worth_showing_false() {
+        let fenced = r#"```json
+{
+  "worthShowing": true,
+  "contextBadge": "VS Code · engine.rs",
+  "primaryQuestion": "Why does rollover drop trailing tokens?",
+  "answerMarkdown": "- **Cause:** prefix dedup stops early.\n- **Fix:** normalize punctuation first.",
+  "secondaryQuestions": ["How to test this?", "Any lock risk?", "Extra third ignored"]
+}
+```"#;
+        let parsed = parse_ambient_suggestion_json(fenced).expect("should parse fenced JSON");
+        assert_eq!(parsed.context_badge, "VS Code · engine.rs");
+        assert_eq!(parsed.primary_question, "Why does rollover drop trailing tokens?");
+        assert_eq!(parsed.secondary_questions.len(), 2);
+
+        let skip = r#"{"worthShowing": false, "primaryQuestion": "noop"}"#;
+        assert!(parse_ambient_suggestion_json(skip).is_none());
+
+        let with_think = r#"<think>Let me analyze this Rust error carefully.</think>
+{"worthShowing": true, "contextBadge": "VS Code", "primaryQuestion": "Why does this fail?", "answerMarkdown": "- **Cause:** deadlock.", "secondaryQuestions": []}"#;
+        let parsed_think = parse_ambient_suggestion_json(with_think).expect("should strip think tags");
+        assert_eq!(parsed_think.primary_question, "Why does this fail?");
+        assert_eq!(strip_think_blocks("<think>hidden</think>Visible answer"), "Visible answer");
+    }
+
+    #[test]
+    fn heuristic_suggestions_adapt_to_app_type() {
+        let ide = build_heuristic_ambient_suggestion(&sample_window("Cursor", "lib.rs", 1200, 800));
+        assert!(ide.primary_question.to_lowercase().contains("code"));
+
+        let slack = build_heuristic_ambient_suggestion(&sample_window("Slack", "#eng", 1200, 800));
+        assert!(slack.primary_question.to_lowercase().contains("thread"));
+    }
+
+    #[test]
+    fn routes_dictation_to_anchor_pill_only_when_expanded_and_focused() {
+        assert!(!should_route_dictation_to_anchor_pill(None, true, true));
+
+        let mut payload = hidden_payload();
+        assert!(!should_route_dictation_to_anchor_pill(
+            Some(&payload),
+            true,
+            true
+        ));
+
+        payload.mode = AnchorPillMode::Ambient;
+        payload.expanded = false;
+        // Collapsed pill has no open text box — never hijack dictation.
+        assert!(!should_route_dictation_to_anchor_pill(
+            Some(&payload),
+            true,
+            true
+        ));
+
+        // Expanded popover but unfocused (user clicked back into Chrome / VS Code) — do not hijack.
+        payload.expanded = true;
+        assert!(!should_route_dictation_to_anchor_pill(
+            Some(&payload),
+            false,
+            false
+        ));
+
+        // Expanded popover with input focused or pill window focused -> route directly into pill!
+        assert!(should_route_dictation_to_anchor_pill(
+            Some(&payload),
+            false,
+            true
+        ));
+        assert!(should_route_dictation_to_anchor_pill(
+            Some(&payload),
+            true,
+            false
+        ));
+
+        payload.mode = AnchorPillMode::Highlight;
+        assert!(should_route_dictation_to_anchor_pill(
+            Some(&payload),
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn defers_ambient_llm_whenever_whisper_audio_is_active() {
+        assert!(!should_defer_ambient_llm_for_audio(false, false, false));
+        assert!(should_defer_ambient_llm_for_audio(true, false, false));
+        assert!(should_defer_ambient_llm_for_audio(false, true, false));
+        assert!(should_defer_ambient_llm_for_audio(false, false, true));
+        assert!(should_defer_ambient_llm_for_audio(true, true, true));
+    }
+}

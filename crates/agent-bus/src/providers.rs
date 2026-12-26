@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
-use serde_json::json;
-use shared_types::{ModelConfig, ProviderKind};
+use serde_json::{json, Value};
+use shared_types::{AnchorLocalModelStatus, ModelConfig, ProviderKind};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ fn shared_http_client() -> &'static reqwest::Client {
     })
 }
 
-fn is_local_endpoint(url: &str) -> bool {
+pub fn is_local_endpoint(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
         return false;
     };
@@ -243,6 +243,257 @@ where
         ProviderKind::Anthropic => stream_anthropic(config, api_key, msg, &mut on_delta).await,
         ProviderKind::Gemini => stream_gemini(config, api_key, msg, &mut on_delta).await,
         ProviderKind::Ollama => stream_ollama(config, msg, &mut on_delta).await,
+        ProviderKind::Embedded => Err(anyhow!(
+            "ProviderKind::Embedded runs in-process via the bundled embedded-llm engine"
+        )),
+    }
+}
+
+/// Ensures `cfg` points strictly to a local open-source model (the bundled in-process GGUF engine,
+/// Ollama, or a loopback OpenAI-compatible runtime like LM Studio, llama.cpp `llama-server`, or
+/// Apple MLX `mlx_lm.server`). Rejects closed-source cloud providers and non-localhost endpoints.
+pub fn validate_local_open_source_model(cfg: &ModelConfig) -> std::result::Result<String, String> {
+    match cfg.provider {
+        ProviderKind::Embedded => Ok("embedded://metal-gguf".to_string()),
+        ProviderKind::Ollama => {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("http://127.0.0.1:11434")
+                .trim_end_matches('/')
+                .to_string();
+            if !is_local_endpoint(&base) {
+                return Err(format!(
+                    "Anchor Pill is local-only; Ollama endpoint `{base}` must be on localhost/127.0.0.1."
+                ));
+            }
+            Ok(base)
+        }
+        ProviderKind::OpenAiCompatible => {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Set a local Base URL (e.g. http://127.0.0.1:1234/v1 for LM Studio or http://127.0.0.1:8080/v1 for llama-server / MLX).".to_string()
+                })?
+                .trim_end_matches('/')
+                .to_string();
+            if !is_local_endpoint(&base) {
+                return Err(format!(
+                    "Anchor Pill is local-only; `{base}` is not a localhost endpoint."
+                ));
+            }
+            Ok(base)
+        }
+        ProviderKind::OpenAi | ProviderKind::Anthropic | ProviderKind::Gemini => Err(
+            "Anchor Pill only uses fast local open-source models (built-in GGUF engine, Ollama, llama.cpp, LM Studio, or MLX) — never closed-source cloud APIs.".to_string(),
+        ),
+    }
+}
+
+/// Picks the best fast local open-source model from the locally installed/loaded list, preferring
+/// the user's configured model first and falling back to fast small open-weight models.
+pub fn resolve_best_local_model(configured: &str, available: &[String]) -> Option<String> {
+    if available.is_empty() {
+        return None;
+    }
+    let want = configured.trim();
+    if !want.is_empty() {
+        if let Some(exact) = available.iter().find(|m| m.eq_ignore_ascii_case(want)) {
+            return Some(exact.clone());
+        }
+        let want_low = want.to_ascii_lowercase();
+        let want_prefix = format!("{want_low}:");
+        if let Some(pref) = available.iter().find(|m| {
+            let ml = m.to_ascii_lowercase();
+            ml.starts_with(&want_prefix) || ml == format!("{want_low}:latest")
+        }) {
+            return Some(pref.clone());
+        }
+    }
+
+    const FAST_OPEN_PRIORITY: &[&str] = &[
+        "qwen2.5:3b",
+        "qwen3:4b",
+        "llama3.2:3b",
+        "gemma3:4b",
+        "phi4-mini",
+        "qwen2.5:1.5b",
+        "qwen3:1.7b",
+        "llama3.2:1b",
+        "qwen2.5:7b",
+        "qwen3:8b",
+        "gemma3:12b",
+        "llama3.1:8b",
+        "mistral",
+    ];
+    for candidate in FAST_OPEN_PRIORITY {
+        if let Some(found) = available
+            .iter()
+            .find(|m| m.to_ascii_lowercase().starts_with(candidate))
+        {
+            return Some(found.clone());
+        }
+    }
+    available.first().cloned()
+}
+
+/// Fast (<700 ms) health & model-discovery probe against the configured local open-source LLM server.
+pub async fn probe_local_open_source_model(cfg: &ModelConfig) -> AnchorLocalModelStatus {
+    let configured_model = cfg.model.trim().to_string();
+    let base = match validate_local_open_source_model(cfg) {
+        Ok(b) => b,
+        Err(err) => {
+            return AnchorLocalModelStatus {
+                reachable: false,
+                endpoint: cfg.base_url.clone().unwrap_or_default(),
+                configured_model,
+                resolved_model: None,
+                available_models: Vec::new(),
+                error: Some(err),
+            };
+        }
+    };
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(750))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return AnchorLocalModelStatus {
+                reachable: false,
+                endpoint: base,
+                configured_model,
+                resolved_model: None,
+                available_models: Vec::new(),
+                error: Some(err.to_string()),
+            };
+        }
+    };
+
+    match cfg.provider {
+        ProviderKind::Ollama => {
+            let url = format!("{base}/api/tags");
+            match client.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let json: Value = resp.json().await.unwrap_or(Value::Null);
+                    let models: Vec<String> = json
+                        .get("models")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let resolved = resolve_best_local_model(&configured_model, &models);
+                    let error = if resolved.is_none() {
+                        Some(format!(
+                            "Ollama is running at {base}, but no models are installed yet. Run `ollama pull {}`.",
+                            if configured_model.is_empty() {
+                                "qwen2.5:3b"
+                            } else {
+                                &configured_model
+                            }
+                        ))
+                    } else {
+                        None
+                    };
+                    AnchorLocalModelStatus {
+                        reachable: true,
+                        endpoint: base,
+                        configured_model,
+                        resolved_model: resolved,
+                        available_models: models,
+                        error,
+                    }
+                }
+                Ok(resp) => AnchorLocalModelStatus {
+                    reachable: false,
+                    endpoint: base,
+                    configured_model,
+                    resolved_model: None,
+                    available_models: Vec::new(),
+                    error: Some(format!("Ollama returned HTTP {}", resp.status())),
+                },
+                Err(_) => AnchorLocalModelStatus {
+                    reachable: false,
+                    endpoint: base.clone(),
+                    configured_model,
+                    resolved_model: None,
+                    available_models: Vec::new(),
+                    error: Some(format!("Ollama is not running at {base}")),
+                },
+            }
+        }
+        ProviderKind::OpenAiCompatible => {
+            let url = if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            };
+            match client.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let json: Value = resp.json().await.unwrap_or(Value::Null);
+                    let models: Vec<String> = json
+                        .get("data")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("id").and_then(|n| n.as_str()))
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let resolved = resolve_best_local_model(&configured_model, &models)
+                        .or_else(|| {
+                            if configured_model.is_empty() {
+                                None
+                            } else {
+                                Some(configured_model.clone())
+                            }
+                        });
+                    AnchorLocalModelStatus {
+                        reachable: true,
+                        endpoint: base,
+                        configured_model,
+                        resolved_model: resolved,
+                        available_models: models,
+                        error: None,
+                    }
+                }
+                Ok(resp) => AnchorLocalModelStatus {
+                    reachable: false,
+                    endpoint: base,
+                    configured_model,
+                    resolved_model: None,
+                    available_models: Vec::new(),
+                    error: Some(format!("Local server returned HTTP {}", resp.status())),
+                },
+                Err(_) => AnchorLocalModelStatus {
+                    reachable: false,
+                    endpoint: base.clone(),
+                    configured_model,
+                    resolved_model: None,
+                    available_models: Vec::new(),
+                    error: Some(format!("No local OpenAI-compatible server responding at {base}")),
+                },
+            }
+        }
+        _ => AnchorLocalModelStatus {
+            reachable: false,
+            endpoint: base,
+            configured_model,
+            resolved_model: None,
+            available_models: Vec::new(),
+            error: Some("Anchor Pill requires a local open-source provider.".to_string()),
+        },
     }
 }
 
@@ -687,6 +938,71 @@ mod tests {
         );
         assert!(gemini_stream_url("https://generativelanguage.googleapis.com", "../secret").is_err());
         assert!(gemini_stream_url("https://generativelanguage.googleapis.com", "a?b=c").is_err());
+    }
+
+    #[test]
+    fn validates_strictly_local_open_source_anchor_models() {
+        let embedded = ModelConfig {
+            provider: ProviderKind::Embedded,
+            model: "qwen2.5-1.5b-q4".to_string(),
+            base_url: None,
+            temperature: 0.2,
+            max_tokens: 480,
+        };
+        assert_eq!(
+            validate_local_open_source_model(&embedded).as_deref(),
+            Ok("embedded://metal-gguf")
+        );
+
+        let ollama = ModelConfig {
+            provider: ProviderKind::Ollama,
+            model: "qwen2.5:3b".to_string(),
+            base_url: Some("http://127.0.0.1:11434".to_string()),
+            temperature: 0.2,
+            max_tokens: 480,
+        };
+        assert!(validate_local_open_source_model(&ollama).is_ok());
+
+        let cloud = ModelConfig {
+            provider: ProviderKind::OpenAi,
+            model: "gpt-4o".to_string(),
+            base_url: None,
+            temperature: 0.2,
+            max_tokens: 480,
+        };
+        assert!(validate_local_open_source_model(&cloud).is_err());
+
+        let remote_compat = ModelConfig {
+            provider: ProviderKind::OpenAiCompatible,
+            model: "qwen".to_string(),
+            base_url: Some("https://api.example.com/v1".to_string()),
+            temperature: 0.2,
+            max_tokens: 480,
+        };
+        assert!(validate_local_open_source_model(&remote_compat).is_err());
+
+        let local_mlx = ModelConfig {
+            provider: ProviderKind::OpenAiCompatible,
+            model: "mlx-community/Qwen2.5-3B-Instruct-4bit".to_string(),
+            base_url: Some("http://127.0.0.1:8080/v1".to_string()),
+            temperature: 0.2,
+            max_tokens: 480,
+        };
+        assert!(validate_local_open_source_model(&local_mlx).is_ok());
+    }
+
+    #[test]
+    fn resolves_configured_or_fastest_installed_local_model() {
+        let avail = vec!["llama3.1:8b".to_string(), "qwen2.5:3b".to_string()];
+        assert_eq!(
+            resolve_best_local_model("llama3.1:8b", &avail).as_deref(),
+            Some("llama3.1:8b")
+        );
+        assert_eq!(
+            resolve_best_local_model("missing:7b", &avail).as_deref(),
+            Some("qwen2.5:3b")
+        );
+        assert_eq!(resolve_best_local_model("qwen2.5:3b", &[]), None);
     }
 
     #[test]

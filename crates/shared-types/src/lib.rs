@@ -31,6 +31,12 @@ pub struct ActiveWindowInfo {
     /// Changes whenever the user switches apps, windows, tabs, channels, or worktrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_key: Option<String>,
+    /// Whether the currently focused Accessibility UI element accepts editable text input
+    /// (e.g., an input box, textarea, search bar, or `contenteditable` editor in Chrome).
+    /// `Some(false)` when reading/highlighting non-editable webpage or document content;
+    /// `None` when unknown or on platforms without Accessibility focus inspection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_element_editable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,9 +174,10 @@ pub enum ProviderKind {
     Gemini,
     Ollama,
     OpenAiCompatible,
+    Embedded,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelConfig {
     pub provider: ProviderKind,
@@ -210,6 +217,18 @@ pub struct WhisperModelInfo {
     pub filename: String,
     pub size_mb: u64,
     pub multilingual: bool,
+    pub recommended: bool,
+    pub downloaded: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedLlmModelInfo {
+    pub id: String,
+    pub label: String,
+    pub filename: String,
+    pub size_mb: u64,
     pub recommended: bool,
     pub downloaded: bool,
     pub path: String,
@@ -327,9 +346,42 @@ pub struct SttConfig {
     /// touching the keyboard (comma-separated aliases supported, e.g. `"send it, over"`).
     #[serde(default = "default_ask_send_keyword")]
     pub ask_send_keyword: String,
+    /// Automatically detect end-of-turn in Ask mode using on-device Smart Turn v3 prosody +
+    /// linguistic completeness + interaction cues, with a cancellable countdown before sending.
+    #[serde(default = "default_true")]
+    pub ask_auto_send_enabled: bool,
+    /// Automatically submit dictated prompts in allowlisted AI/agent apps (e.g. Orca, Claude,
+    /// ChatGPT) using Smart Turn v3 countdowns and spoken submit keywords.
+    #[serde(default = "default_true")]
+    pub dictation_auto_submit_enabled: bool,
+    /// Accelerate an active Smart Turn countdown and submit to the previous context immediately
+    /// when the user switches to another app or pane.
+    #[serde(default = "default_true")]
+    pub auto_submit_accelerate_on_switch: bool,
+    /// App names (or browser URL/title keywords) eligible for Smart Turn auto-submit in external
+    /// dictation mode. Human chat apps & terminals stay keyword-only; editors stay disabled.
+    #[serde(default = "default_dictation_auto_submit_apps")]
+    pub dictation_auto_submit_apps: Vec<String>,
     /// Local ML-ready voice dataset collection settings (defaults to Off).
     #[serde(default)]
     pub data_collection: VoiceDataCollectionConfig,
+}
+
+fn default_dictation_auto_submit_apps() -> Vec<String> {
+    [
+        "Orca",
+        "Claude",
+        "ChatGPT",
+        "Cursor",
+        "Antigravity",
+        "Windsurf",
+        "Perplexity",
+        "Raycast",
+        "Spotlight",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
 }
 
 impl Default for SttConfig {
@@ -354,6 +406,10 @@ impl Default for SttConfig {
             call_mic_default_on: true,
             ask_send_keyword_enabled: true,
             ask_send_keyword: default_ask_send_keyword(),
+            ask_auto_send_enabled: true,
+            dictation_auto_submit_enabled: true,
+            auto_submit_accelerate_on_switch: true,
+            dictation_auto_submit_apps: default_dictation_auto_submit_apps(),
             data_collection: VoiceDataCollectionConfig::default(),
         }
     }
@@ -472,6 +528,10 @@ fn default_send_ask_hotkey() -> String {
     "Alt+Enter".to_string()
 }
 
+fn default_cancel_auto_send_hotkey() -> String {
+    "Escape".to_string()
+}
+
 fn default_paste_screenshot_hotkey() -> String {
     "Alt+S".to_string()
 }
@@ -575,6 +635,10 @@ pub struct HotkeyConfig {
     pub push_to_talk: String,
     #[serde(default = "default_send_ask_hotkey")]
     pub send_ask: String,
+    /// Contextual shortcut dynamically armed ONLY while a Smart Turn auto-send/auto-submit
+    /// countdown is actively ticking so pressing Escape (or a custom key) aborts the send cleanly.
+    #[serde(default = "default_cancel_auto_send_hotkey")]
+    pub cancel_auto_send: String,
     #[serde(default = "default_paste_screenshot_hotkey")]
     pub paste_screenshot: String,
     #[serde(default = "default_mode_input_hotkey")]
@@ -600,6 +664,7 @@ impl Default for HotkeyConfig {
             capture_and_ask: "CommandOrControl+Shift+A".to_string(),
             push_to_talk: "Alt+Space".to_string(),
             send_ask: default_send_ask_hotkey(),
+            cancel_auto_send: default_cancel_auto_send_hotkey(),
             paste_screenshot: default_paste_screenshot_hotkey(),
             mode_input: default_mode_input_hotkey(),
             mode_ask: default_mode_ask_hotkey(),
@@ -792,6 +857,13 @@ pub enum HudEvent {
         target_color: Option<u8>,
     },
     WhisperDownloadProgress {
+        model_id: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        done: bool,
+        error: Option<String>,
+    },
+    EmbeddedLlmDownloadProgress {
         model_id: String,
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
@@ -1020,6 +1092,105 @@ pub struct VoiceAppRoutingConfig {
     pub ask_apps: Vec<String>,
 }
 
+/// Configuration for the floating OS-level Anchor Pill (Highlight-to-Ask + Ambient Pre-Answered Pill).
+/// Uses a dedicated fast local open-source model by default so always-on operation never
+/// sends background window text to closed-source cloud APIs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorPillSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub highlight_to_ask: bool,
+    #[serde(default = "default_true")]
+    pub ambient_pill: bool,
+    #[serde(default = "default_anchor_dwell_ms")]
+    pub dwell_ms: u64,
+    #[serde(default = "default_true")]
+    pub pre_answer: bool,
+    #[serde(default = "default_anchor_local_model")]
+    pub local_model: ModelConfig,
+}
+
+fn default_anchor_dwell_ms() -> u64 {
+    1800
+}
+
+pub fn default_anchor_local_model() -> ModelConfig {
+    ModelConfig {
+        provider: ProviderKind::Embedded,
+        model: "qwen2.5-1.5b-q4".to_string(),
+        base_url: None,
+        temperature: 0.2,
+        max_tokens: 480,
+    }
+}
+
+impl Default for AnchorPillSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            highlight_to_ask: true,
+            ambient_pill: true,
+            dwell_ms: default_anchor_dwell_ms(),
+            pre_answer: true,
+            local_model: default_anchor_local_model(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorLocalModelStatus {
+    pub reachable: bool,
+    pub endpoint: String,
+    pub configured_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AnchorPillMode {
+    Hidden,
+    Ambient,
+    Highlight,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorPillPayload {
+    pub id: String,
+    pub mode: AnchorPillMode,
+    pub context_key: String,
+    pub app_name: String,
+    pub context_badge: String,
+    pub window_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_text: Option<String>,
+    pub primary_question: String,
+    #[serde(default)]
+    pub secondary_questions: Vec<String>,
+    #[serde(default)]
+    pub active_question: String,
+    #[serde(default)]
+    pub answer_markdown: String,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub expanded: bool,
+    #[serde(default)]
+    pub api_key_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -1061,6 +1232,9 @@ pub struct AppSettings {
     /// Per-app voice routing rules (Type into app vs Ask HUD with page/screen context).
     #[serde(default)]
     pub voice_app_routing: VoiceAppRoutingConfig,
+    /// Floating OS-level Anchor Pill (Highlight-to-Ask + Ambient Pre-Answered Pill).
+    #[serde(default)]
+    pub anchor_pill: AnchorPillSettings,
     /// User-approved IDs of installed disk tools (`<config>/computer-hud/tools/*`).
     #[serde(default)]
     pub enabled_tools: Vec<String>,
@@ -1085,7 +1259,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 3,
+            settings_version: 4,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),
@@ -1179,6 +1353,7 @@ impl Default for AppSettings {
             last_hud_mode: None,
             dashcam: DashcamSettings::default(),
             voice_app_routing: VoiceAppRoutingConfig::default(),
+            anchor_pill: AnchorPillSettings::default(),
             enabled_tools: Vec::new(),
         }
     }

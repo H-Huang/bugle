@@ -119,7 +119,7 @@ impl SecretStore {
             ProviderKind::OpenAi => self.get_key("openai"),
             ProviderKind::Anthropic => self.get_key("anthropic"),
             ProviderKind::Gemini => self.get_key("gemini"),
-            ProviderKind::Ollama => None,
+            ProviderKind::Ollama | ProviderKind::Embedded => None,
             ProviderKind::OpenAiCompatible => self
                 .get_key("openai_compatible")
                 .or_else(|| self.get_key("openai")),

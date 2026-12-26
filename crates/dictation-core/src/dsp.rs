@@ -69,14 +69,115 @@ pub fn compute_rms(samples: &[f32]) -> f32 {
     }
 }
 
+/// Streaming per-microphone noise-floor and speech-level tracker.
+///
+/// Tracks the active microphone's ambient room floor and close-mic speech loudness across
+/// consecutive snapshots so short all-speech windows never misestimate the noise floor and
+/// AGC gain stays smooth across 40 ms live polls. Call [`MicLevelTracker::reset`] whenever
+/// the input device changes or a microphone stream reopens.
+#[derive(Debug, Default, Clone)]
+pub struct MicLevelTracker {
+    noise_floor_rms: Option<f32>,
+    speech_rms: Option<f32>,
+}
+
+impl MicLevelTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.noise_floor_rms = None;
+        self.speech_rms = None;
+    }
+
+    pub fn noise_floor_rms(&self) -> Option<f32> {
+        self.noise_floor_rms
+    }
+
+    pub fn speech_rms(&self) -> Option<f32> {
+        self.speech_rms
+    }
+
+    fn observe_floor(&mut self, measured_floor: f32) -> f32 {
+        let clamped = if measured_floor.is_finite() {
+            measured_floor.clamp(0.00003, 0.2)
+        } else {
+            return self.noise_floor_rms.unwrap_or(0.001);
+        };
+        match self.noise_floor_rms {
+            None => {
+                self.noise_floor_rms = Some(clamped);
+                clamped
+            }
+            Some(prev) => {
+                // Fast downward adaptation when the room gets quieter; very slow upward drift
+                // so speech-heavy windows never pull the noise floor estimate up into speech.
+                let next = if clamped < prev {
+                    prev + 0.25 * (clamped - prev)
+                } else if clamped <= prev * 2.5 {
+                    prev + 0.04 * (clamped - prev)
+                } else {
+                    prev
+                };
+                self.noise_floor_rms = Some(next);
+                clamped.min(next)
+            }
+        }
+    }
+
+    fn observe_speech(&mut self, measured_speech_rms: f32) -> f32 {
+        let clamped = if measured_speech_rms.is_finite() {
+            measured_speech_rms.clamp(0.0005, 0.5)
+        } else {
+            return self.speech_rms.unwrap_or(0.03);
+        };
+        match self.speech_rms {
+            None => {
+                self.speech_rms = Some(clamped);
+                clamped
+            }
+            Some(prev) => {
+                let next = prev * 0.65 + clamped * 0.35;
+                self.speech_rms = Some(next);
+                next
+            }
+        }
+    }
+}
+
+#[inline]
+fn soft_limit_sample(x: f32) -> f32 {
+    const KNEE: f32 = 0.85;
+    let abs = x.abs();
+    if abs <= KNEE {
+        x
+    } else {
+        let excess = (abs - KNEE) / (1.0 - KNEE);
+        x.signum() * (KNEE + (1.0 - KNEE) * excess.tanh())
+    }
+}
+
 /// Conditions 16 kHz mono microphone PCM before Whisper / live dictation:
 /// 1. 100 Hz high-pass filter removes DC offset, laptop fan hum, AC rumble, and desk thumps.
-/// 2. Soft 20ms-frame noise gate (scaled by `vad_threshold`) with 40ms sustained-speech onset
-///    and pre/post hangover attenuates room noise, isolated clicks, and distant background
-///    voices without clipping close-mic consonant attacks or word endings.
-/// 3. Speech-only bounded gain boost (<= 2.4x) gently lifts soft close-mic speakers ONLY when
-///    open speech frames exist — never amplifying pure background noise.
+/// 2. Continuous SNR-relative 20 ms soft noise gate with 240 ms pre-roll & 320 ms post-roll
+///    hangover keeps close-mic consonant attacks and soft word endings intact while ducking
+///    room noise, isolated clicks, and distant background chatter.
+/// 3. Continuous RMS-targeted speech AGC with hard silence-floor (`<= 0.00045` RMS) and peak
+///    headroom (`<= 0.45`) bounds normalizes both low-gain USB/XLR mics and hotter built-in mics
+///    to a consistent Whisper-ready level without amplifying pure background noise.
 pub fn process_mic_pcm(pcm: &mut [f32], vad_threshold: f32) {
+    process_mic_pcm_with_tracker(pcm, vad_threshold, None);
+}
+
+/// Same as [`process_mic_pcm`], optionally carrying a persistent [`MicLevelTracker`] across
+/// streaming audio snapshots for smoother AGC and accurate noise-floor estimation on short
+/// all-speech chunks.
+pub fn process_mic_pcm_with_tracker(
+    pcm: &mut [f32],
+    vad_threshold: f32,
+    mut tracker: Option<&mut MicLevelTracker>,
+) {
     if pcm.is_empty() {
         return;
     }
@@ -95,6 +196,7 @@ pub fn process_mic_pcm(pcm: &mut [f32], vad_threshold: f32) {
     const CLOSED_GAIN_NO_SPEECH: f32 = 0.10; // ~-20 dB when entire clip is background noise
     const CLOSED_GAIN_IDLE_PAUSE: f32 = 0.18; // ~-15 dB gentle ducking on long pauses between utterances
     const RAMP_SAMPLES: f32 = 160.0; // 10ms smooth gain transition to prevent clicks
+    const MIN_SNR_GATE_RMS: f32 = 0.0008; // ~-62 dBFS floor so ultra-quiet mics stay open on soft tails
 
     let base_gate_rms = (vad_threshold.clamp(0.005, 0.4) * 0.42).clamp(0.004, 0.080);
     let num_frames = pcm.len().div_ceil(FRAME_SAMPLES);
@@ -103,18 +205,41 @@ pub fn process_mic_pcm(pcm: &mut [f32], vad_threshold: f32) {
         frame_rms[idx] = compute_rms(chunk);
     }
 
-    // Adaptive quiet-room noise floor: in a genuinely quiet room (20th-percentile floor < 0.0025
-    // RMS) with normal/quiet sensitivity (`vad_threshold <= 0.035`), relax the gate down to
-    // `max(floor * 3.5, base_gate_rms * 0.52)` so relaxed close-mic speech (0.006–0.010 RMS) opens
-    // the gate cleanly instead of being choked by 10x, while steady hum, room noise, or distant
-    // chatter clips (higher 20th-percentile floor) keep the full `base_gate_rms` threshold.
-    let gate_rms = if num_frames >= 10 && vad_threshold <= 0.035 {
+    // Estimate ambient room floor (20th percentile of clip frames, stabilized by the streaming
+    // tracker when available so short all-speech snapshots reuse the known room floor).
+    let clip_floor = if num_frames >= 10 {
         let mut sorted = frame_rms.clone();
         sorted.sort_by(|a, b| a.total_cmp(b));
-        let floor = sorted[num_frames / 5];
-        if floor < 0.0025 {
-            let adaptive = (floor * 3.5).max(base_gate_rms * 0.52);
-            base_gate_rms.min(adaptive)
+        Some(sorted[num_frames / 5])
+    } else {
+        None
+    };
+    let tracked_floor = tracker.as_deref().and_then(|t| t.noise_floor_rms);
+    let gate_floor = match (clip_floor, tracked_floor) {
+        (Some(cf), Some(tf)) => {
+            if cf > tf * 2.5 {
+                Some(tf)
+            } else {
+                Some(cf.min(tf))
+            }
+        }
+        (Some(cf), None) => Some(cf),
+        (None, Some(tf)) => Some(tf),
+        (None, None) => None,
+    };
+
+    // Continuous SNR-relative gate threshold:
+    // - In quiet/normal sensitivity (`vad_threshold <= 0.035`), map `vad_threshold` smoothly to
+    //   an SNR multiplier (2.8x at 0.015 -> 3.5x at 0.025 -> 4.2x at 0.035) above the room noise
+    //   floor, capped at `base_gate_rms`. Clean low-gain mics (Fifine, SM7B, headset) stay open
+    //   down to -62 dBFS while steady room hum or distant noise stays below `floor * snr_mult`.
+    // - In strict noisy-room mode (`vad_threshold > 0.035`), enforce full `base_gate_rms` so
+    //   louder background chatter stays rejected.
+    let gate_rms = if vad_threshold <= 0.035 {
+        if let Some(floor) = gate_floor {
+            let snr_mult = (2.8 + ((vad_threshold - 0.015).max(0.0) / 0.020) * 1.4).clamp(2.8, 5.0);
+            let snr_gate = (floor * snr_mult).max(MIN_SNR_GATE_RMS);
+            base_gate_rms.min(snr_gate)
         } else {
             base_gate_rms
         }
@@ -157,10 +282,19 @@ pub fn process_mic_pcm(pcm: &mut [f32], vad_threshold: f32) {
     };
     let mut open_peak = 0.0f32;
     let mut open_max_rms = 0.0f32;
+    let mut speech_frame_rms_vals: Vec<f32> = Vec::new();
+    let mut closed_frame_rms_vals: Vec<f32> = Vec::new();
     for (idx, chunk) in pcm.chunks_mut(FRAME_SAMPLES).enumerate() {
         let target = if open[idx] { 1.0 } else { closed_gain };
-        if open[idx] && frame_rms[idx] > open_max_rms {
-            open_max_rms = frame_rms[idx];
+        if open[idx] {
+            if frame_rms[idx] > open_max_rms {
+                open_max_rms = frame_rms[idx];
+            }
+            if frame_rms[idx] >= gate_rms {
+                speech_frame_rms_vals.push(frame_rms[idx]);
+            }
+        } else {
+            closed_frame_rms_vals.push(frame_rms[idx]);
         }
         for s in chunk.iter_mut() {
             if gain < target {
@@ -178,12 +312,62 @@ pub fn process_mic_pcm(pcm: &mut [f32], vad_threshold: f32) {
         }
     }
 
-    // 3. Speech-only bounded gain boost: gently lift soft close-mic speech (<= 2.4x)
-    //    without ever amplifying pure background noise.
-    if any_open && (0.008..0.16).contains(&open_peak) && open_max_rms >= gate_rms {
-        let boost = (0.32 / open_peak).min(2.4);
-        for s in pcm.iter_mut() {
-            *s = (*s * boost).clamp(-1.0, 1.0);
+    // Measure the true room noise floor from closed frames (never from open speech frames) and
+    // feed it into the streaming tracker when present.
+    let observed_closed_floor = if !closed_frame_rms_vals.is_empty() {
+        closed_frame_rms_vals.sort_by(|a, b| a.total_cmp(b));
+        Some(closed_frame_rms_vals[closed_frame_rms_vals.len() / 2])
+    } else if !any_open {
+        clip_floor
+    } else {
+        None
+    };
+    let agc_noise_floor = match (observed_closed_floor, tracker.as_deref_mut()) {
+        (Some(cf), Some(t)) => Some(t.observe_floor(cf)),
+        (Some(cf), None) => Some(cf),
+        (None, Some(t)) => t.noise_floor_rms,
+        (None, None) => None,
+    };
+
+    // 3. Continuous RMS-targeted speech AGC:
+    //    Lift close-mic speech smoothly toward -24 dBFS (0.065 RMS) up to +20 dB (10.0x) while
+    //    strictly guaranteeing:
+    //    - gated silence never exceeds 0.00045 RMS (-67 dBFS),
+    //    - open speech peaks stay within 0.45 (-7 dBFS) headroom + soft knee limiter,
+    //    - pure background noise clips (`!any_open`) are never boosted.
+    const TARGET_SPEECH_RMS: f32 = 0.065;
+    const MAX_TARGET_PEAK: f32 = 0.45;
+    const MAX_SILENCE_RMS: f32 = 0.00045;
+    const MAX_AGC_GAIN: f32 = 10.0; // +20 dB max gain for clean low-gain USB/XLR mics
+    const FALLBACK_NO_FLOOR_MAX_GAIN: f32 = 2.4;
+
+    if any_open
+        && open_peak >= 0.001
+        && open_max_rms >= gate_rms
+        && !speech_frame_rms_vals.is_empty()
+    {
+        speech_frame_rms_vals.sort_by(|a, b| a.total_cmp(b));
+        let p75_idx = (speech_frame_rms_vals.len() * 3) / 4;
+        let clip_speech_rms = speech_frame_rms_vals[p75_idx.min(speech_frame_rms_vals.len() - 1)];
+        let effective_speech_rms = match tracker {
+            Some(t) => t.observe_speech(clip_speech_rms),
+            None => clip_speech_rms,
+        };
+
+        let target_gain = TARGET_SPEECH_RMS / effective_speech_rms.max(0.0005);
+        let peak_cap = MAX_TARGET_PEAK / open_peak.max(0.001);
+        let noise_cap = match agc_noise_floor {
+            Some(floor) => MAX_SILENCE_RMS / (floor.max(0.00003) * closed_gain),
+            None => FALLBACK_NO_FLOOR_MAX_GAIN,
+        };
+        let boost = target_gain
+            .min(peak_cap)
+            .min(noise_cap)
+            .clamp(1.0, MAX_AGC_GAIN);
+        if boost > 1.001 {
+            for s in pcm.iter_mut() {
+                *s = soft_limit_sample(*s * boost);
+            }
         }
     }
 }
@@ -377,6 +561,114 @@ mod tests {
             silence_rms < 0.0005,
             "quiet-room silence pauses must stay attenuated: silence_rms={silence_rms:.4}"
         );
+    }
+
+    #[test]
+    fn process_mic_pcm_preserves_soft_trailing_words_on_ultra_quiet_low_gain_mic() {
+        // Reproduces drop-20261225-233045-948-454e1bd3-738 ("Dictation sometimes cuts off."):
+        // ultra-quiet room (~0.00007 RMS floor), opening words around ~0.006 RMS, followed after
+        // a 400ms natural pause by softer trailing words (~0.0028 RMS) that previously fell below
+        // the hardcoded `base_gate_rms * 0.52 = 0.00546` floor and got crushed by 0.18x.
+        let mut pcm = Vec::with_capacity(80_000);
+        for i in 0..80_000 {
+            let t = i as f32 / 16_000.0;
+            let amp = if (16_000..32_000).contains(&i) {
+                0.0085 // ~0.0060 RMS opening phrase ("Dictation sometimes")
+            } else if (40_000..56_000).contains(&i) {
+                0.0040 // ~0.0028 RMS soft trailing words ("cuts off")
+            } else {
+                0.0001 // ~0.00007 RMS ultra-quiet room floor
+            };
+            pcm.push((2.0 * std::f32::consts::PI * 350.0 * t).sin() * amp);
+        }
+        process_mic_pcm(&mut pcm, 0.025);
+
+        let silence_rms = compute_rms(&pcm[..8_000]);
+        let opening_rms = compute_rms(&pcm[17_000..31_000]);
+        let trailing_rms = compute_rms(&pcm[41_000..55_000]);
+        assert!(
+            opening_rms > 0.015,
+            "opening speech should lift cleanly: opening_rms={opening_rms:.4}"
+        );
+        assert!(
+            trailing_rms > 0.007,
+            "soft trailing words must stay open and boosted instead of gated to ~0.0005: trailing_rms={trailing_rms:.4}"
+        );
+        assert!(
+            silence_rms < 0.0002,
+            "ultra-quiet room silence must stay near-zero: silence_rms={silence_rms:.5}"
+        );
+    }
+
+    #[test]
+    fn continuous_agc_normalizes_low_gain_and_hot_mics_to_consistent_speech_level() {
+        // Low-gain clean USB mic (Fifine/SM7B-like): speech ~0.003 RMS, floor ~0.00007 RMS.
+        let mut low_gain = Vec::with_capacity(48_000);
+        // Hotter built-in mic: speech ~0.05 RMS, floor ~0.0005 RMS.
+        let mut hot_mic = Vec::with_capacity(48_000);
+        for i in 0..48_000 {
+            let t = i as f32 / 16_000.0;
+            let s = (2.0 * std::f32::consts::PI * 380.0 * t).sin();
+            let in_speech = (16_000..32_000).contains(&i);
+            low_gain.push(s * if in_speech { 0.0042 } else { 0.0001 });
+            hot_mic.push(s * if in_speech { 0.070 } else { 0.0007 });
+        }
+        process_mic_pcm(&mut low_gain, 0.025);
+        process_mic_pcm(&mut hot_mic, 0.025);
+
+        let low_speech = compute_rms(&low_gain[17_000..31_000]);
+        let low_silence = compute_rms(&low_gain[..8_000]);
+        let hot_speech = compute_rms(&hot_mic[17_000..31_000]);
+        let hot_silence = compute_rms(&hot_mic[..8_000]);
+
+        assert!(
+            low_speech > 0.025 && hot_speech > 0.04,
+            "both mics should normalize to healthy speech levels: low={low_speech:.4} hot={hot_speech:.4}"
+        );
+        assert!(
+            low_silence < 0.00045 && hot_silence < 0.00045,
+            "AGC must strictly bound silence floor on both mics: low={low_silence:.5} hot={hot_silence:.5}"
+        );
+    }
+
+    #[test]
+    fn mic_level_tracker_carries_floor_across_all_speech_chunks_and_resets_on_switch() {
+        let mut tracker = MicLevelTracker::new();
+
+        // Snapshot 1: establish an ultra-quiet room floor (~0.00007) with speech (~0.003).
+        let mut snap1 = Vec::with_capacity(32_000);
+        for i in 0..32_000 {
+            let t = i as f32 / 16_000.0;
+            let amp = if i < 16_000 { 0.0001 } else { 0.0045 };
+            snap1.push((2.0 * std::f32::consts::PI * 360.0 * t).sin() * amp);
+        }
+        process_mic_pcm_with_tracker(&mut snap1, 0.025, Some(&mut tracker));
+        let floor1 = tracker.noise_floor_rms().expect("floor tracked");
+        assert!(floor1 < 0.0002, "expected ultra-quiet tracked floor: {floor1:.6}");
+
+        // Snapshot 2: short 100%-speech chunk (no silence frames at all!) at soft ~0.0025 RMS.
+        // Without tracker, 20th-percentile floor equals speech; with tracker, it reuses `floor1`
+        // so soft speech opens the gate and lifts cleanly.
+        let mut snap2: Vec<f32> = (0..12_800)
+            .map(|i| (2.0 * std::f32::consts::PI * 360.0 * i as f32 / 16_000.0).sin() * 0.0035)
+            .collect();
+        process_mic_pcm_with_tracker(&mut snap2, 0.025, Some(&mut tracker));
+        let snap2_rms = compute_rms(&snap2[1_600..11_200]);
+        assert!(
+            snap2_rms > 0.015,
+            "all-speech soft chunk should reuse tracked room floor and lift cleanly: rms={snap2_rms:.4}"
+        );
+        // All-speech chunk must NOT pollute the tracked noise floor upward.
+        assert!(
+            tracker.noise_floor_rms().unwrap() < 0.0002,
+            "all-speech chunk must not pull noise floor up: {:?}",
+            tracker.noise_floor_rms()
+        );
+
+        // Device switch clears tracker state completely.
+        tracker.reset();
+        assert!(tracker.noise_floor_rms().is_none());
+        assert!(tracker.speech_rms().is_none());
     }
 
     #[test]

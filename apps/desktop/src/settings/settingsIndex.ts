@@ -59,6 +59,14 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     description: "Choose where exported Dashcam clips and raw audio are saved",
     keywords: ["clips", "folder", "export", "directory", "path", "raw audio"],
   },
+  {
+    id: "anchor-pill-enabled",
+    tab: "dashcam",
+    tabLabel: "Dashcam",
+    title: "On-page Anchor Pill (Highlight-to-Ask & Ambient Pill)",
+    description: "Show a quiet floating pill on active windows and highlighted text for instant contextual explanations",
+    keywords: ["anchor", "pill", "highlight", "explain", "ambient", "proactive", "floating", "popover", "contextual"],
+  },
   // Voice
   {
     id: "voice-mic",
@@ -83,6 +91,14 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     title: "Mic noise gate & hands-free VAD",
     description: "Background noise rejection threshold and continuous listening",
     keywords: ["noise", "gate", "vad", "threshold", "quiet", "noisy", "hands-free", "fan"],
+  },
+  {
+    id: "voice-ask-auto-send",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Smart Auto-Send (Ask Mode)",
+    description: "Automatically detect end-of-turn with on-device Smart Turn v3 prosody and linguistic scoring",
+    keywords: ["auto", "send", "turn", "smart", "prosody", "pause", "ask", "hands-free", "countdown"],
   },
   {
     id: "voice-ask-send-keyword",

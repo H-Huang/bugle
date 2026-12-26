@@ -150,7 +150,9 @@ fn app_matches_list(app_name: &str, list: &[String]) -> bool {
 /// 1. Explicit `ask_apps` entry -> `false` (Ask HUD)
 /// 2. Explicit `type_apps` entry -> `true` (Type into app)
 /// 3. `mode` default:
-///    - `CodingApps`: `true` for coding/agent apps (Orca, Cursor, VS Code, terminals, etc.), `false` otherwise
+///    - `CodingApps`: `true` for coding/agent apps (Orca, Cursor, VS Code, terminals, etc.) OR when
+///      the user's text cursor is focused inside an editable text field (`focused_element_editable == Some(true)`),
+///      `false` otherwise (reading/browsing/highlighting asks the HUD)
 ///    - `AllApps`: `true`
 ///    - `SelectedAppsOnly`: `false`
 pub fn resolve_voice_app_dictate(win: &ActiveWindowInfo, cfg: &VoiceAppRoutingConfig) -> bool {
@@ -161,7 +163,9 @@ pub fn resolve_voice_app_dictate(win: &ActiveWindowInfo, cfg: &VoiceAppRoutingCo
         return true;
     }
     match cfg.mode {
-        VoiceRoutingMode::CodingApps => is_coding_agent_input_window(win),
+        VoiceRoutingMode::CodingApps => {
+            is_coding_agent_input_window(win) || win.focused_element_editable == Some(true)
+        }
         VoiceRoutingMode::AllApps => true,
         VoiceRoutingMode::SelectedAppsOnly => false,
     }
@@ -531,6 +535,30 @@ mod tests {
         );
         assert!(state.dictate_ready);
         assert_eq!(state.voice_hotkey_action, VoiceHotkeyAction::DictateApp);
+    }
+
+    #[test]
+    fn editable_caret_in_browser_routes_to_type_while_reading_routes_to_ask() {
+        let cfg = VoiceAppRoutingConfig {
+            mode: VoiceRoutingMode::CodingApps,
+            type_apps: vec![],
+            ask_apps: vec![],
+        };
+        let mut chrome_reading = win("Google Chrome", "GitHub PR #42", Some("https://github.com"));
+        chrome_reading.focused_element_editable = Some(false);
+        assert!(!resolve_voice_app_dictate(&chrome_reading, &cfg));
+
+        let mut chrome_input = win("Google Chrome", "GitHub PR #42", Some("https://github.com"));
+        chrome_input.focused_element_editable = Some(true);
+        assert!(resolve_voice_app_dictate(&chrome_input, &cfg));
+
+        // Explicit `ask_apps` pin still overrides even if an editable input is focused.
+        let pinned_ask = VoiceAppRoutingConfig {
+            mode: VoiceRoutingMode::CodingApps,
+            type_apps: vec![],
+            ask_apps: vec!["Google Chrome".to_string()],
+        };
+        assert!(!resolve_voice_app_dictate(&chrome_input, &pinned_ask));
     }
 
     #[test]

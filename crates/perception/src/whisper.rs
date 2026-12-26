@@ -175,6 +175,7 @@ fn load_lock() -> &'static Mutex<()> {
 pub fn clear_whisper_cache() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     crate::silero_vad::clear_silero_vad_cache();
+    crate::smart_turn::clear_smart_turn_cache();
     // Wait for any in-flight model load to finish so it cannot repopulate the cache after clear.
     let _load_guard = load_lock().lock();
     if let Some(cache) = CONTEXT_CACHE.get() {

@@ -49,6 +49,15 @@ extern "C" {
         exclude_from_capture: bool,
         all_spaces: bool,
     );
+    fn hud_configure_macos_anchor_window(ns_window_ptr: *mut c_void, exclude_from_capture: bool);
+    fn hud_show_macos_anchor_window(
+        ns_window_ptr: *mut c_void,
+        ax_x: f64,
+        ax_y: f64,
+        w: f64,
+        h: f64,
+        show_now: bool,
+    );
     fn hud_set_macos_dock_icon_png(bytes: *const u8, len: usize);
     fn hud_verify_macos_stealth(
         ns_window_ptr: *mut c_void,
@@ -79,6 +88,8 @@ extern "C" {
     ) -> *mut u8;
     fn hud_ax_extract_focused_window(pid: i32, max_nodes: c_int, max_chars: c_int) -> *mut c_char;
     fn hud_ax_focused_context(pid: i32) -> *mut c_char;
+    fn hud_ax_is_focused_element_editable(pid: i32) -> i32;
+    fn hud_ax_selected_text(pid: i32) -> *mut c_char;
     fn hud_ax_element_at_position(ax_x: f64, ax_y: f64, self_pid: i32) -> *mut c_char;
     fn hud_macos_start_interaction_monitor(self_pid: i32, cb: MacosInteractionCb);
     fn hud_macos_speech_transcribe_wav(
@@ -87,6 +98,11 @@ extern "C" {
     ) -> *mut c_char;
     fn hud_macos_activate_pid(target_pid: i32) -> bool;
     fn hud_macos_paste_to_pid(target_pid: i32, press_enter: bool) -> bool;
+    fn hud_macos_press_submit_key_to_pid(
+        target_pid: i32,
+        use_cmd_enter: bool,
+        background_only: bool,
+    ) -> bool;
     fn hud_macos_type_text_to_pid(target_pid: i32, utf8_text: *const c_char) -> bool;
     fn hud_macos_replace_tail_to_pid(
         target_pid: i32,
@@ -132,6 +148,30 @@ pub unsafe fn configure_macos_window(
     all_spaces: bool,
 ) {
     hud_configure_macos_window(ns_window_ptr, exclude_from_capture, all_spaces);
+}
+
+/// # Safety
+/// `ns_window_ptr` must be a valid pointer to a live `NSWindow` instance (or null).
+#[cfg(target_os = "macos")]
+pub unsafe fn configure_macos_anchor_window(
+    ns_window_ptr: *mut c_void,
+    exclude_from_capture: bool,
+) {
+    hud_configure_macos_anchor_window(ns_window_ptr, exclude_from_capture);
+}
+
+/// # Safety
+/// `ns_window_ptr` must be a valid pointer to a live `NSWindow` instance (or null).
+#[cfg(target_os = "macos")]
+pub unsafe fn show_macos_anchor_window(
+    ns_window_ptr: *mut c_void,
+    ax_x: f64,
+    ax_y: f64,
+    w: f64,
+    h: f64,
+    show_now: bool,
+) {
+    hud_show_macos_anchor_window(ns_window_ptr, ax_x, ax_y, w, h, show_now);
 }
 
 #[cfg(target_os = "macos")]
@@ -355,6 +395,38 @@ pub fn ax_focused_context(pid: i32) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn ax_is_focused_element_editable(pid: i32) -> Option<bool> {
+    if pid <= 0 {
+        return None;
+    }
+    match unsafe { hud_ax_is_focused_element_editable(pid) } {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ax_selected_text(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    unsafe {
+        let ptr = hud_ax_selected_text(pid);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn ax_element_at_position(ax_x: f64, ax_y: f64, self_pid: u32) -> Option<String> {
     unsafe {
         let ptr = hud_ax_element_at_position(ax_x, ax_y, self_pid as i32);
@@ -429,6 +501,15 @@ pub fn macos_activate_pid(target_pid: i32) -> bool {
 #[cfg(target_os = "macos")]
 pub fn macos_paste_to_pid(target_pid: i32, press_enter: bool) -> bool {
     unsafe { hud_macos_paste_to_pid(target_pid, press_enter) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_press_submit_key_to_pid(
+    target_pid: i32,
+    use_cmd_enter: bool,
+    background_only: bool,
+) -> bool {
+    unsafe { hud_macos_press_submit_key_to_pid(target_pid, use_cmd_enter, background_only) }
 }
 
 #[cfg(target_os = "macos")]

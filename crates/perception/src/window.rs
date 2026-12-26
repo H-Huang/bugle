@@ -46,6 +46,8 @@ pub struct AxFocusedContext {
     pub focused_role: Option<String>,
     pub focused_label: Option<String>,
     pub focused_id: Option<String>,
+    #[serde(default)]
+    pub focused_editable: Option<bool>,
     pub tab_title: Option<String>,
     pub landmark: Option<String>,
     pub web_title: Option<String>,
@@ -57,6 +59,7 @@ pub enum InteractionKind {
     AppSwitch,
     Click,
     Shortcut,
+    MouseUp,
 }
 
 impl InteractionKind {
@@ -65,6 +68,7 @@ impl InteractionKind {
             InteractionKind::AppSwitch => "app_switch",
             InteractionKind::Click => "click",
             InteractionKind::Shortcut => "shortcut",
+            InteractionKind::MouseUp => "mouse_up",
         }
     }
 }
@@ -107,6 +111,85 @@ pub fn inspect_clicked_element(ax_x: f64, ax_y: f64) -> Option<ClickedElementInf
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectedTextInfo {
+    pub text: String,
+    pub has_bounds: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub mouse_x: f64,
+    pub mouse_y: f64,
+}
+
+/// Fast (<2ms) Accessibility check for whether the currently focused element in `pid`
+/// accepts editable text input (e.g., an input box, textarea, or `contenteditable` editor).
+/// Returns `None` on non-macOS or when Accessibility permission is unavailable.
+pub fn inspect_focused_element_editable(pid: u32) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        crate::macos_ffi::ax_is_focused_element_editable(pid as i32)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Fast (<3ms) selected-text lookup for the focused element of `pid` (used by Highlight-to-Ask).
+/// Returns `None` on non-macOS, for password fields, or when selection is empty / too long.
+pub fn inspect_selected_text(pid: u32) -> Option<SelectedTextInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let json = crate::macos_ffi::ax_selected_text(pid as i32)?;
+        let parsed: SelectedTextInfo = serde_json::from_str(&json).ok()?;
+        let trimmed = parsed.text.trim();
+        if trimmed.len() < 2 || trimmed.len() > 420 {
+            return None;
+        }
+        Some(SelectedTextInfo {
+            text: trimmed.to_string(),
+            ..parsed
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Fast (<20ms) Accessibility text extraction for a specific window PID (used by Anchor Pill
+/// context inspection without triggering a full screenshot/OCR pass).
+pub fn extract_window_ax_text(pid: u32, max_nodes: i32, max_chars: i32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let raw = crate::macos_ffi::ax_extract_focused_window(pid as i32, max_nodes, max_chars)?;
+        let parsed: AxPayload = serde_json::from_str(&raw).ok()?;
+        parsed
+            .text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, max_nodes, max_chars);
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 static INTERACTION_TX: std::sync::OnceLock<tokio::sync::mpsc::Sender<InteractionEvent>> =
     std::sync::OnceLock::new();
@@ -117,6 +200,7 @@ extern "C" fn on_macos_interaction(kind: u32, x: f64, y: f64) {
         1 => InteractionKind::AppSwitch,
         2 => InteractionKind::Click,
         3 => InteractionKind::Shortcut,
+        4 => InteractionKind::MouseUp,
         _ => return,
     };
     if let Some(tx) = INTERACTION_TX.get() {
@@ -611,6 +695,9 @@ pub fn enrich_granular_context(info: &mut ActiveWindowInfo) {
             if let Some(ref u) = ax.web_url {
                 info.url = Some(u.clone());
             }
+        }
+        if ax.focused_editable.is_some() {
+            info.focused_element_editable = ax.focused_editable;
         }
     }
 

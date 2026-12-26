@@ -1,0 +1,17 @@
+# Third-Party Notices & Model Attributions
+
+Computer HUD downloads and executes optional on-device machine-learning models on the user's machine. Each model below is licensed under a permissive open-source license allowing commercial and non-commercial use.
+
+| Component | Source Repository | License | Attribution |
+| --- | --- | --- | --- |
+| **Whisper (GGML)** | `https://github.com/ggml-org/whisper.cpp` / `https://huggingface.co/ggerganov/whisper.cpp` | MIT | OpenAI Whisper weights converted by Georgi Gerganov and whisper.cpp contributors |
+| **Silero VAD (GGML)** | `https://github.com/snakers4/silero-vad` / `https://huggingface.co/ggml-org/whisper-vad` | MIT | Silero Team & ggml-org contributors |
+| **CAM++ Speaker Embedding** | `https://github.com/modelscope/3D-Speaker` / `https://huggingface.co/aufklarer/CamPlusPlus-Speaker-CoreML` | Apache-2.0 | Alibaba DAMO Academy 3D-Speaker team & CoreML conversion contributors |
+| **Pipecat Smart Turn v3** | `https://github.com/pipecat-ai/smart-turn` / `https://huggingface.co/pipecat-ai/smart-turn-v3` | BSD-2-Clause | Daily / Pipecat AI contributors |
+| **Qwen2.5-VL 7B** (default Ollama watcher recommendation) | `https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct` | Apache-2.0 | Qwen Team, Alibaba Cloud |
+
+## License Notes
+
+- **MIT License:** Permission is granted, free of charge, to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the software and model weights, subject to retaining the original copyright and permission notices from each upstream repository.
+- **Apache License 2.0:** Licensed under the Apache License, Version 2.0 (`https://www.apache.org/licenses/LICENSE-2.0`). Upstream NOTICE and license files are hosted in each respective repository.
+- **BSD 2-Clause License:** Redistribution and use in source and binary forms, with or without modification, are permitted provided that the upstream copyright notice and disclaimer are retained (`https://opensource.org/license/bsd-2-clause`).

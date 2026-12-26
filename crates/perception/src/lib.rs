@@ -6,6 +6,7 @@ pub mod macos_ffi;
 pub mod ocr;
 pub mod platform_window;
 pub mod silero_vad;
+pub mod smart_turn;
 pub mod voice_dataset;
 pub mod voice_prompt;
 pub mod whisper;
@@ -14,11 +15,11 @@ pub mod window;
 pub use audio::{
     compute_rms, dedup_overlap_prefix, effective_mic_vad_threshold, encode_pcm_16khz_to_wav,
     encode_pcm_to_wav_16khz, is_record_stt_noise, list_input_devices, process_mic_pcm,
-    sanitize_pcm_in_place, sanitize_sample, transcribe_wav, transcribe_wav_with_context,
-    transcribe_wav_with_progress, AudioRecorderHandle, CallSessionState, CallSessionTracker,
-    DefaultSystemAudioCapturer, EchoDeduplicator, RecordAudioChunker, RecoveryAction,
-    SegmentDisposition, StreamRecoveryPolicy, SystemAudioCapturer, SystemAudioHandle,
-    SystemAudioStatus, DEV_RING_CAPACITY_SAMPLES,
+    process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample, transcribe_wav,
+    transcribe_wav_with_context, transcribe_wav_with_progress, AudioRecorderHandle,
+    CallSessionState, CallSessionTracker, DefaultSystemAudioCapturer, EchoDeduplicator,
+    MicLevelTracker, RecordAudioChunker, RecoveryAction, SegmentDisposition, StreamRecoveryPolicy,
+    SystemAudioCapturer, SystemAudioHandle, SystemAudioStatus, DEV_RING_CAPACITY_SAMPLES,
 };
 pub use capture::{
     capture_fast_preview, capture_screen_png, compute_dhash, compute_dhash_pixels,
@@ -31,17 +32,21 @@ pub use diarization::{
 };
 pub use ocr::{DefaultOcrEngine, OcrEngine};
 pub use platform_window::{
-    activate_app_by_pid, check_permissions, configure_hud_window, copy_png_to_clipboard,
-    copy_text_to_clipboard_native, paste_into_focused_app, register_hud_dock_icon_png,
-    replace_tail_in_focused_app,
-    request_permission, seconds_since_last_user_input, type_text_into_focused_app,
-    verify_hud_stealth,
+    activate_app_by_pid, check_permissions, configure_anchor_window, configure_hud_window,
+    copy_png_to_clipboard, copy_text_to_clipboard_native, paste_into_focused_app,
+    press_submit_key_in_app, register_hud_dock_icon_png, replace_tail_in_focused_app,
+    request_permission, seconds_since_last_user_input, show_anchor_window_without_focus,
+    type_text_into_focused_app, verify_hud_stealth,
 };
 pub use silero_vad::{
     analyze_speech as analyze_silero_vad_speech, clear_silero_vad_cache, ensure_silero_vad_model,
     find_cached_silero_vad_model, has_human_speech as silero_has_human_speech,
     is_silero_vad_available, SileroVadAnalysis, DEFAULT_SILERO_SPEECH_THRESHOLD,
     SILERO_VAD_FRAME_SAMPLES,
+};
+pub use smart_turn::{
+    clear_smart_turn_cache, ensure_smart_turn_model, find_cached_smart_turn_model,
+    is_smart_turn_available, predict_smart_turn_eou, SMART_TURN_FILENAME,
 };
 pub use voice_dataset::{
     default_voice_dataset_dir, LearnedVocabEntry, NewVoiceClipInput, VoiceClipRecord,
@@ -60,10 +65,11 @@ pub use whisper::{
     DownloadProgress, WhisperTimedSegment, WhisperTranscriptionResult, DEFAULT_WHISPER_MODEL_ID,
 };
 pub use window::{
-    enrich_granular_context, inspect_clicked_element, inspect_focused_window_basic,
-    inspect_focused_window_for_privacy, invalidate_context_enricher_for,
-    matched_context_enricher_id, normalize_context_key_part, register_context_enricher,
-    start_interaction_monitor, truncate_context_label, AxFocusedContext, ClickedElementInfo,
-    ContextEnricher, DefaultWindowInspector, InteractionEvent, InteractionKind, WindowContext,
-    WindowInspector,
+    enrich_granular_context, extract_window_ax_text, inspect_clicked_element,
+    inspect_focused_element_editable, inspect_focused_window_basic,
+    inspect_focused_window_for_privacy, inspect_selected_text,
+    invalidate_context_enricher_for, matched_context_enricher_id, normalize_context_key_part,
+    register_context_enricher, start_interaction_monitor, truncate_context_label, AxFocusedContext,
+    ClickedElementInfo, ContextEnricher, DefaultWindowInspector, InteractionEvent, InteractionKind,
+    SelectedTextInfo, WindowContext, WindowInspector,
 };

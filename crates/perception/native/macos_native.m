@@ -175,6 +175,104 @@ void hud_configure_macos_window(void *ns_window_ptr, bool exclude_from_capture, 
     }
 }
 
+void hud_configure_macos_anchor_window(void *ns_window_ptr, bool exclude_from_capture) {
+    if (ns_window_ptr == NULL) {
+        return;
+    }
+
+    void (^applyConfig)(void) = ^{
+        NSWindow *window = (__bridge NSWindow *)ns_window_ptr;
+        if (!window) return;
+
+        hud_ensure_stealth_observers_on_main();
+        [window setLevel:NSFloatingWindowLevel];
+        [window setHidesOnDeactivate:NO];
+        [window setCanHide:NO];
+        [window setHasShadow:NO];
+        [window setOpaque:NO];
+        [window setBackgroundColor:[NSColor clearColor]];
+        [window setCollectionBehavior:(
+            NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary |
+            NSWindowCollectionBehaviorTransient
+        )];
+        hud_apply_sharing_type_to_window(window, exclude_from_capture ? YES : NO);
+    };
+
+    if ([NSThread isMainThread]) {
+        applyConfig();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), applyConfig);
+    }
+}
+
+void hud_show_macos_anchor_window(
+    void *ns_window_ptr,
+    double ax_x,
+    double ax_y,
+    double w,
+    double h,
+    bool show_now
+) {
+    if (ns_window_ptr == NULL || w <= 1.0 || h <= 1.0) {
+        return;
+    }
+
+    void (^applyFrame)(void) = ^{
+        NSWindow *window = (__bridge NSWindow *)ns_window_ptr;
+        if (!window) return;
+
+        double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+        double cocoaX = ax_x;
+        double cocoaY = primaryH - (ax_y + h);
+
+        // Find the NSScreen containing the anchor center (or fallback to mainScreen)
+        // and clamp cleanly inside its visibleFrame so the pill/popover never clips off-screen.
+        NSPoint centerPt = NSMakePoint(cocoaX + w * 0.5, cocoaY + h * 0.5);
+        NSScreen *targetScreen = nil;
+        for (NSScreen *scr in [NSScreen screens]) {
+            if (NSPointInRect(centerPt, scr.frame)) {
+                targetScreen = scr;
+                break;
+            }
+        }
+        if (targetScreen == nil) {
+            targetScreen = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+        }
+        if (targetScreen != nil) {
+            NSRect vf = targetScreen.visibleFrame;
+            double pad = 8.0;
+            double minX = vf.origin.x + pad;
+            double maxX = vf.origin.x + vf.size.width - w - pad;
+            double minY = vf.origin.y + pad;
+            double maxY = vf.origin.y + vf.size.height - h - pad;
+            if (maxX >= minX) {
+                if (cocoaX < minX) cocoaX = minX;
+                if (cocoaX > maxX) cocoaX = maxX;
+            }
+            if (maxY >= minY) {
+                if (cocoaY < minY) cocoaY = minY;
+                if (cocoaY > maxY) cocoaY = maxY;
+            }
+        }
+
+        NSRect targetRect = NSMakeRect(cocoaX, cocoaY, w, h);
+        [window setFrame:targetRect display:YES];
+        if (show_now) {
+            if (atomic_load(&g_hud_stealth_active)) {
+                hud_apply_sharing_type_to_window(window, YES);
+            }
+            [window orderFrontRegardless];
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        applyFrame();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), applyFrame);
+    }
+}
+
 typedef struct {
     bool main_window_sharing_none;
     bool all_app_windows_sharing_none;
@@ -1249,6 +1347,118 @@ static NSString *findSelectedTabTitle(AXUIElementRef tabGroup) {
 }
 
 // Fast (<2ms) focused-element + ancestor landmark/tab/document inspection for granular
+static BOOL hud_ax_bool_attr(AXUIElementRef el, CFStringRef attr, BOOL *out_has_attr) {
+    if (out_has_attr) *out_has_attr = NO;
+    if (!el) return NO;
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || val == NULL) {
+        return NO;
+    }
+    BOOL result = NO;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        if (out_has_attr) *out_has_attr = YES;
+        result = CFBooleanGetValue((CFBooleanRef)val) ? YES : NO;
+    } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int num = 0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &num)) {
+            if (out_has_attr) *out_has_attr = YES;
+            result = (num != 0);
+        }
+    }
+    CFRelease(val);
+    return result;
+}
+
+// Determines whether an AXUIElement is an editable text input (returns 1 = editable, 0 = non-editable).
+// Password / secure fields intentionally return 0 so voice typing never injects into credentials.
+static int32_t hud_ax_element_editable_state(AXUIElementRef el, NSString *roleOpt) {
+    if (!el) return -1;
+    NSString *role = roleOpt ?: copyAXStringAttr(el, kAXRoleAttribute);
+    if (role && ([role isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXPasswordField"])) {
+        return 0;
+    }
+    NSString *subrole = copyAXStringAttr(el, kAXSubroleAttribute);
+    if (subrole && [subrole isEqualToString:@"AXSecureTextField"]) {
+        return 0;
+    }
+
+    // Explicit AXEditable attribute (exposed by Chromium/WebKit contenteditable elements and native inputs).
+    BOOL hasEditable = NO;
+    BOOL editableVal = hud_ax_bool_attr(el, CFSTR("AXEditable"), &hasEditable);
+    if (hasEditable) {
+        return editableVal ? 1 : 0;
+    }
+
+    // Standard text-entry roles: confirm AXValue is actually settable (read-only text fields return false).
+    BOOL isTextRole = role && (
+        [role isEqualToString:@"AXTextField"] ||
+        [role isEqualToString:@"AXTextArea"] ||
+        [role isEqualToString:@"AXSearchField"] ||
+        [role isEqualToString:@"AXComboBox"]
+    );
+    if (isTextRole) {
+        Boolean settable = false;
+        if (AXUIElementIsAttributeSettable(el, kAXValueAttribute, &settable) == kAXErrorSuccess) {
+            return settable ? 1 : 0;
+        }
+        return 1;
+    }
+
+    // Rich web editors (Gmail, Notion, Slack web, ChatGPT) sometimes focus an AXStaticText or AXGroup
+    // nested directly inside an editable AXTextArea / contenteditable container. Check immediate parent.
+    if (role && ([role isEqualToString:@"AXStaticText"] || [role isEqualToString:@"AXGroup"])) {
+        CFTypeRef parentRef = NULL;
+        if (AXUIElementCopyAttributeValue(el, kAXParentAttribute, &parentRef) == kAXErrorSuccess && parentRef != NULL) {
+            if (CFGetTypeID(parentRef) == AXUIElementGetTypeID()) {
+                AXUIElementRef parent = (AXUIElementRef)parentRef;
+                AXUIElementSetMessagingTimeout(parent, 0.03f);
+                BOOL pHasEditable = NO;
+                BOOL pEditable = hud_ax_bool_attr(parent, CFSTR("AXEditable"), &pHasEditable);
+                if (pHasEditable && pEditable) {
+                    CFRelease(parentRef);
+                    return 1;
+                }
+                NSString *pRole = copyAXStringAttr(parent, kAXRoleAttribute);
+                if (pRole && ([pRole isEqualToString:@"AXTextArea"] || [pRole isEqualToString:@"AXTextField"])) {
+                    Boolean pSettable = false;
+                    BOOL ok = (AXUIElementIsAttributeSettable(parent, kAXValueAttribute, &pSettable) != kAXErrorSuccess) || pSettable;
+                    CFRelease(parentRef);
+                    return ok ? 1 : 0;
+                }
+            }
+            CFRelease(parentRef);
+        }
+    }
+
+    return 0;
+}
+
+// Fast (<2ms) check whether the currently focused element in `pid` accepts editable text input.
+// Returns: 1 = editable text field/caret, 0 = non-editable (reading webpage/doc/password), -1 = unknown.
+int32_t hud_ax_is_focused_element_editable(int32_t pid) {
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
+        return -1;
+    }
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) {
+            return -1;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.05f);
+        CFTypeRef focusedRef = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef) != kAXErrorSuccess || focusedRef == NULL) {
+            CFRelease(app);
+            return -1;
+        }
+        AXUIElementRef focused = (AXUIElementRef)focusedRef;
+        AXUIElementSetMessagingTimeout(focused, 0.04f);
+        int32_t res = hud_ax_element_editable_state(focused, nil);
+        CFRelease(focused);
+        CFRelease(app);
+        return res;
+    }
+}
+
 // conversation/context detection across ANY macOS app (Slack, Chrome, VS Code, Orca, Terminal, etc.).
 char *hud_ax_focused_context(int32_t pid) {
     if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
@@ -1329,6 +1539,10 @@ char *hud_ax_focused_context(int32_t pid) {
                     if (fLabel) payload[@"focusedLabel"] = fLabel;
                     NSString *fId = domId ?: ident;
                     if (fId) payload[@"focusedId"] = fId;
+                    int32_t editableState = hud_ax_element_editable_state(cur, role);
+                    if (editableState >= 0) {
+                        payload[@"focusedEditable"] = @(editableState == 1);
+                    }
                 } else {
                     if (tabTitle == nil && [role isEqualToString:@"AXTabGroup"]) {
                         tabTitle = findSelectedTabTitle(cur);
@@ -1390,6 +1604,102 @@ char *hud_ax_focused_context(int32_t pid) {
         if (payload.count == 0) {
             return NULL;
         }
+        NSError *jsonError = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
+        if (!jsonData || jsonError) {
+            return NULL;
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
+    }
+}
+
+// Fast (<3ms) selected-text + screen bounding rect inspection for Highlight-to-Ask across any app.
+// Never inspects secure password fields or Computer HUD's own windows.
+char *hud_ax_selected_text(int32_t pid) {
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
+        return NULL;
+    }
+
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) {
+            return NULL;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.06f);
+
+        CFTypeRef focusedRef = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef) != kAXErrorSuccess || focusedRef == NULL) {
+            CFRelease(app);
+            return NULL;
+        }
+        AXUIElementRef focused = (AXUIElementRef)focusedRef;
+        AXUIElementSetMessagingTimeout(focused, 0.05f);
+
+        NSString *role = copyAXStringAttr(focused, kAXRoleAttribute);
+        if (role && ([role isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXPasswordField"])) {
+            CFRelease(focused);
+            CFRelease(app);
+            return NULL;
+        }
+
+        NSString *selected = copyAXStringAttr(focused, kAXSelectedTextAttribute);
+        if (selected == nil) {
+            CFRelease(focused);
+            CFRelease(app);
+            return NULL;
+        }
+        NSString *trimmed = [selected stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length < 2 || trimmed.length > 420) {
+            CFRelease(focused);
+            CFRelease(app);
+            return NULL;
+        }
+
+        bool hasBounds = false;
+        CGRect selBounds = CGRectZero;
+        CFTypeRef rangeRef = NULL;
+        if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &rangeRef) == kAXErrorSuccess && rangeRef != NULL) {
+            CFTypeRef boundsRef = NULL;
+            if (AXUIElementCopyParameterizedAttributeValue(
+                    focused,
+                    kAXBoundsForRangeParameterizedAttribute,
+                    rangeRef,
+                    &boundsRef) == kAXErrorSuccess && boundsRef != NULL) {
+                if (CFGetTypeID(boundsRef) == AXValueGetTypeID()) {
+                    CGRect rect = CGRectZero;
+                    if (AXValueGetValue((AXValueRef)boundsRef, kAXValueCGRectType, &rect)) {
+                        if (isfinite(rect.origin.x) && isfinite(rect.origin.y) &&
+                            rect.size.width > 1.0 && rect.size.height > 1.0) {
+                            selBounds = rect;
+                            hasBounds = true;
+                        }
+                    }
+                }
+                CFRelease(boundsRef);
+            }
+            CFRelease(rangeRef);
+        }
+
+        CFRelease(focused);
+        CFRelease(app);
+
+        NSPoint mouseLoc = [NSEvent mouseLocation];
+        double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+        double mouseAxX = (double)mouseLoc.x;
+        double mouseAxY = primaryH - (double)mouseLoc.y;
+
+        NSDictionary *payload = @{
+            @"text": trimmed,
+            @"hasBounds": @(hasBounds),
+            @"x": @(hasBounds ? selBounds.origin.x : mouseAxX),
+            @"y": @(hasBounds ? selBounds.origin.y : mouseAxY),
+            @"width": @(hasBounds ? selBounds.size.width : 0.0),
+            @"height": @(hasBounds ? selBounds.size.height : 0.0),
+            @"mouseX": @(mouseAxX),
+            @"mouseY": @(mouseAxY)
+        };
         NSError *jsonError = nil;
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
         if (!jsonData || jsonError) {
@@ -1597,6 +1907,72 @@ bool hud_macos_paste_to_pid(int32_t target_pid, bool press_enter) {
             if (retUp) CFRelease(retUp);
         }
 
+        CFRelease(source);
+        return true;
+    }
+}
+
+// Posts Return (or Cmd+Return when `use_cmd_enter` is true) to the target PID.
+// When `background_only` is true, posts directly to `target_pid` via `CGEventPostToPid` without
+// activating the window or touching the currently focused app (used for context-switch acceleration).
+bool hud_macos_press_submit_key_to_pid(int32_t target_pid, bool use_cmd_enter, bool background_only) {
+    if (!AXIsProcessTrusted()) {
+        return false;
+    }
+    if (background_only && (target_pid <= 0 || target_pid == (int32_t)getpid())) {
+        return false;
+    }
+
+    @autoreleasepool {
+        if (!background_only && target_pid > 0 && target_pid != (int32_t)getpid()) {
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
+            if (app != nil && !app.isActive) {
+                dispatch_block_t activateBlock = ^{
+                    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                };
+                if ([NSThread isMainThread]) {
+                    activateBlock();
+                } else {
+                    dispatch_sync(dispatch_get_main_queue(), activateBlock);
+                }
+                usleep(60000);
+            }
+        }
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!source) {
+            return false;
+        }
+
+        if (!background_only) {
+            usleep(35000); // Allow Electron/Chromium input fields to flush recent typed characters
+        }
+
+        // Keycode 36 = Return on US ANSI layout
+        CGEventRef retDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)36, true);
+        CGEventRef retUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)36, false);
+        if (!retDown || !retUp) {
+            if (retDown) CFRelease(retDown);
+            if (retUp) CFRelease(retUp);
+            CFRelease(source);
+            return false;
+        }
+        CGEventFlags flags = use_cmd_enter ? kCGEventFlagMaskCommand : 0;
+        CGEventSetFlags(retDown, flags);
+        CGEventSetFlags(retUp, flags);
+
+        if (background_only) {
+            CGEventPostToPid((pid_t)target_pid, retDown);
+            usleep(10000);
+            CGEventPostToPid((pid_t)target_pid, retUp);
+        } else {
+            CGEventPost(kCGHIDEventTap, retDown);
+            usleep(8000);
+            CGEventPost(kCGHIDEventTap, retUp);
+        }
+
+        CFRelease(retDown);
+        CFRelease(retUp);
         CFRelease(source);
         return true;
     }
@@ -2993,6 +3369,7 @@ typedef void (*HudInteractionCb)(uint32_t kind, double x, double y);
 static _Atomic bool g_interaction_monitor_started = false;
 static id g_workspace_activate_observer = nil;
 static id g_mouse_click_monitor = nil;
+static id g_mouse_up_monitor = nil;
 static id g_shortcut_key_monitor = nil;
 
 // Starts lightweight, privacy-safe global interaction wakeups on the main queue:
@@ -3000,6 +3377,7 @@ static id g_shortcut_key_monitor = nil;
 // - kind 2: Global left mouse click (passes top-left AX coordinates for clicked-element lookup)
 // - kind 3: Navigation/shortcut key wakeup (ONLY if Input Monitoring is already granted; never prompts
 //           and never reads typed character strings).
+// - kind 4: Global left mouse up (passes top-left AX coordinates for Highlight-to-Ask detection).
 void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) {
     if (cb == NULL) {
         return;
@@ -3034,6 +3412,17 @@ void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) 
                                                   double axX = (double)loc.x;
                                                   double axY = primaryH - (double)loc.y;
                                                   cb(2, axX, axY);
+                                              }];
+
+            g_mouse_up_monitor = [NSEvent
+                addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp
+                                              handler:^(NSEvent * _Nonnull event) {
+                                                  (void)event;
+                                                  NSPoint loc = [NSEvent mouseLocation];
+                                                  double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+                                                  double axX = (double)loc.x;
+                                                  double axY = primaryH - (double)loc.y;
+                                                  cb(4, axX, axY);
                                               }];
 
             // Prompt-free shortcut wakeup: only attach if Input Monitoring is already granted.

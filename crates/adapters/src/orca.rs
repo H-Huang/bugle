@@ -56,6 +56,108 @@ pub fn is_orca_app(info: &ActiveWindowInfo) -> bool {
             .unwrap_or(false)
 }
 
+/// Returns the cached `(worktree_id, active_pane_key)` for the most recently focused Orca pane
+/// without blocking on CLI calls. Used to safely target the previous Orca pane when accelerating
+/// Smart Turn auto-submit across a context switch.
+pub fn current_cached_orca_pane_target() -> Option<(String, Option<String>)> {
+    let (mutex, _, _) = orca_cache_state();
+    let guard = mutex.lock();
+    let wt = guard.value.as_ref()?;
+    if wt.worktree_id.trim().is_empty() && wt.active_pane_key.is_none() {
+        return None;
+    }
+    Some((wt.worktree_id.clone(), wt.active_pane_key.clone()))
+}
+
+/// Sends an Enter submit key directly to the specified Orca terminal pane (`worktree_id`, `pane_key`)
+/// via the Orca CLI so context-switch acceleration submits the previous Orca pane without touching
+/// whichever pane or app the user just switched to. Returns `true` if delivered.
+pub async fn send_enter_to_orca_pane(worktree_id: &str, pane_key: Option<&str>) -> bool {
+    let Some(bin) = find_orca_bin() else {
+        return false;
+    };
+    let mut list_cmd = tokio::process::Command::new(&bin);
+    list_cmd.args(["terminal", "list", "--limit", "40", "--json"]);
+    let Ok(output) =
+        run_cmd_with_timeout(list_cmd, Duration::from_secs(4), "`orca terminal list`").await
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return false;
+    };
+    let Some(terminals) = val.pointer("/result/terminals").and_then(|v| v.as_array()) else {
+        return false;
+    };
+
+    let wanted_pane = pane_key.map(str::trim).filter(|s| !s.is_empty());
+    let wanted_wt = worktree_id.trim();
+
+    let mut matched_handle: Option<String> = None;
+    for t in terminals {
+        let connected = t.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let writable = t.get("writable").and_then(|v| v.as_bool()).unwrap_or(false);
+        let orphaned = t.get("orphaned").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !connected || !writable || orphaned {
+            continue;
+        }
+        let Some(handle) = t.get("handle").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let t_wt = t.get("worktreeId").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let tab_id = t.get("tabId").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let leaf_id = t.get("leafId").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let candidate_pane = if !tab_id.is_empty() && !leaf_id.is_empty() {
+            format!("{tab_id}:{leaf_id}")
+        } else if !leaf_id.is_empty() {
+            leaf_id.to_string()
+        } else {
+            tab_id.to_string()
+        };
+
+        if let Some(wp) = wanted_pane {
+            if candidate_pane == wp {
+                matched_handle = Some(handle.to_string());
+                break;
+            }
+        } else if !wanted_wt.is_empty() && t_wt == wanted_wt {
+            matched_handle = Some(handle.to_string());
+            break;
+        }
+    }
+
+    let Some(handle) = matched_handle else {
+        return false;
+    };
+
+    let mut send_cmd = tokio::process::Command::new(bin);
+    send_cmd.args([
+        "terminal",
+        "send",
+        &format!("--terminal={handle}"),
+        "--text=",
+        "--enter",
+        "--json",
+    ]);
+    let Ok(res) =
+        run_cmd_with_timeout(send_cmd, Duration::from_secs(5), "`orca terminal send`").await
+    else {
+        return false;
+    };
+    if !res.status.success() {
+        return false;
+    }
+    if let Ok(resp) = serde_json::from_slice::<serde_json::Value>(&res.stdout) {
+        if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return false;
+        }
+    }
+    true
+}
+
 fn merge_orca_cache_update(
     prev: Option<&OrcaActiveWorktree>,
     mut fetched: OrcaActiveWorktree,

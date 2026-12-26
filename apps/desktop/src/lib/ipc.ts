@@ -4,6 +4,9 @@ import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type {
   AgentBriefSummary,
+  AnchorLocalModelStatus,
+  AnchorPillPayload,
+  AnchorPillVoiceEvent,
   AppSettings,
   AudioInputDeviceInfo,
   BootstrapState,
@@ -15,6 +18,7 @@ import type {
   DevRecorderStats,
   DictationReproSummary,
   DiscoveredSession,
+  EmbeddedLlmModelInfo,
   FastPreviewFrame,
   HudEvent,
   InstalledTool,
@@ -289,6 +293,9 @@ export const api = {
   startVoiceRecording: () => invoke<void>("start_voice_recording"),
   stopVoiceAndSubmit: () => invoke<void>("stop_voice_and_submit"),
   sendActiveAskVoice: () => invoke<boolean>("send_active_ask_voice"),
+  cancelActiveAutoSend: () => invoke<boolean>("cancel_active_auto_send"),
+  getSmartTurnStatus: () =>
+    invoke<{ available: boolean; filename: string }>("get_smart_turn_status"),
   cancelActiveStream: () => invoke<void>("cancel_active_stream"),
   dismissCard: (cardId: string) => invoke<boolean>("dismiss_card", { cardId }),
   clearCards: (scope?: "all" | "call" | "activity") =>
@@ -368,6 +375,51 @@ export const api = {
       // Ignore in non-Tauri browser preview
     }
   },
+  getAnchorPillState: () => invoke<AnchorPillPayload | null>("get_anchor_pill_state"),
+  probeAnchorLocalModel: () =>
+    invoke<AnchorLocalModelStatus>("probe_anchor_local_model"),
+  listEmbeddedLlmModels: () =>
+    invoke<EmbeddedLlmModelInfo[]>("list_embedded_llm_models"),
+  downloadEmbeddedLlmModel: (modelId: string) =>
+    invoke<EmbeddedLlmModelInfo>("download_embedded_llm_model", { modelId }),
+  deleteEmbeddedLlmModel: (modelId: string) =>
+    invoke<EmbeddedLlmModelInfo[]>("delete_embedded_llm_model", { modelId }),
+  anchorPillSetExpanded: (expanded: boolean, focusInput = false) =>
+    invoke<AnchorPillPayload | null>("anchor_pill_set_expanded", {
+      expanded,
+      focusInput,
+    }),
+  anchorPillSetInputFocused: (focused: boolean) =>
+    invoke<void>("anchor_pill_set_input_focused", { focused }),
+  anchorPillToggleDictation: () =>
+    invoke<boolean>("anchor_pill_toggle_dictation"),
+  anchorPillCancelDictation: () =>
+    invoke<void>("anchor_pill_cancel_dictation"),
+  anchorPillAsk: (args: {
+    question: string;
+    lens?: "explain" | "inContext" | "custom" | "ambient";
+  }) =>
+    invoke<AnchorPillPayload | null>("anchor_pill_ask", {
+      question: args.question,
+      lens: args.lens ?? "custom",
+    }),
+  anchorPillDismiss: () => invoke<void>("anchor_pill_dismiss"),
+  anchorPillSendToHud: (question: string) =>
+    invoke<void>("anchor_pill_send_to_hud", { question }),
+  onAnchorPillState: (
+    cb: (payload: AnchorPillPayload) => void
+  ): Promise<UnlistenFn> =>
+    listen<AnchorPillPayload>("anchor-pill-state", (e) => cb(e.payload)),
+  onAnchorPillDelta: (
+    cb: (evt: { id: string; delta: string }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ id: string; delta: string }>("anchor-pill-delta", (e) =>
+      cb(e.payload)
+    ),
+  onAnchorPillVoice: (
+    cb: (evt: AnchorPillVoiceEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<AnchorPillVoiceEvent>("anchor-pill-voice", (e) => cb(e.payload)),
   onHudEvent: async (cb: HudEventCallback): Promise<UnlistenFn> => {
     hudSubscribers.add(cb);
     try {

@@ -1,0 +1,14 @@
+# Prevent `tauri dev` from restarting the desktop app when non-runtime files change.
+# Tests, examples, docs, scripts, and alternate cargo target dirs never affect the dev binary.
+tests/
+examples/
+benches/
+docs/
+scripts/
+target-*/
+*.md
+*.txt
+*.log
+*.wav
+*.png
+*.jpg

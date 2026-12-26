@@ -35,7 +35,9 @@ interface Props {
   }) => Promise<void>;
   onOpenReprosFolder?: () => void;
   sendAskHotkeyLabel?: string;
+  cancelAutoSendHotkeyLabel?: string;
   onSendAskVoice?: () => void;
+  onCancelAutoSend?: () => void;
   onAskDraft?: (prompt: string) => void;
   autoFlag?: boolean;
   onAutoFlagConsumed?: () => void;
@@ -126,7 +128,9 @@ export const HudCardItem = memo(function HudCardItem({
   onFlagDrop,
   onOpenReprosFolder,
   sendAskHotkeyLabel,
+  cancelAutoSendHotkeyLabel,
   onSendAskVoice,
+  onCancelAutoSend,
   onAskDraft,
   autoFlag,
   onAutoFlagConsumed,
@@ -249,6 +253,45 @@ export const HudCardItem = memo(function HudCardItem({
       card.status !== "info");
   const meta = extractCompactMeta(card.subtitle);
   const ctxMeta = card.metadata ?? undefined;
+  const autoSendTotalMs =
+    (isAskListeningCard || card.source === "live-dictation") &&
+    card.status === "streaming" &&
+    typeof ctxMeta?.autoSendTotalMs === "number" &&
+    ctxMeta.autoSendTotalMs > 0 &&
+    typeof ctxMeta?.autoSendStartedAtMs === "number"
+      ? ctxMeta.autoSendTotalMs
+      : null;
+  const autoSendStartedAtMs =
+    autoSendTotalMs !== null && typeof ctxMeta?.autoSendStartedAtMs === "number"
+      ? ctxMeta.autoSendStartedAtMs
+      : null;
+  const [autoSendNowMs, setAutoSendNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (autoSendTotalMs === null || autoSendStartedAtMs === null) {
+      return;
+    }
+    setAutoSendNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setAutoSendNowMs(Date.now());
+    }, 50);
+    return () => window.clearInterval(id);
+  }, [autoSendTotalMs, autoSendStartedAtMs]);
+
+  const autoSendProgress =
+    autoSendTotalMs !== null && autoSendStartedAtMs !== null
+      ? Math.max(
+          0,
+          Math.min(1, (autoSendNowMs - autoSendStartedAtMs) / autoSendTotalMs)
+        )
+      : null;
+  const autoSendRemainingSecs =
+    autoSendTotalMs !== null && autoSendStartedAtMs !== null
+      ? Math.max(
+          0,
+          (autoSendTotalMs - (autoSendNowMs - autoSendStartedAtMs)) / 1000
+        )
+      : null;
   const dictationAlert =
     kind === "dictation"
       ? summarizeDictationAlert(
@@ -793,6 +836,102 @@ export const HudCardItem = memo(function HudCardItem({
           </span>
         )}
       </div>
+
+      {/* Smart Auto-Send / Auto-Submit Cancellable Countdown Bar */}
+      {autoSendProgress !== null && autoSendRemainingSecs !== null && (
+        <div
+          data-testid="ask-auto-send-countdown"
+          className="mt-2 space-y-1.5 rounded-lg border border-sky-400/30 bg-sky-500/[0.10] px-2.5 py-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+            <span className="font-medium text-sky-100">
+              {ctxMeta?.autoSendTarget
+                ? `Auto-sending to ${ctxMeta.autoSendTarget}…`
+                : "Auto-sending…"}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {ctxMeta?.autoSendMode && (
+                <span className="rounded bg-sky-500/15 px-1.5 py-[1px] text-[9px] text-sky-300">
+                  {ctxMeta.autoSendMode === "smart-turn"
+                    ? "Smart Turn v3"
+                    : "Linguistic"}
+                </span>
+              )}
+              <span className="font-mono font-semibold text-sky-200">
+                {autoSendRemainingSecs.toFixed(1)}s
+              </span>
+            </div>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-sky-950/90">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-sky-400 to-cyan-300 transition-[width] duration-75 ease-linear"
+              style={{ width: `${Math.round(autoSendProgress * 100)}%` }}
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <span className="text-[9.5px] text-sky-200/80">
+              {ctxMeta?.autoSendCanAccelerate
+                ? "Speak to pause · switch context to send now"
+                : "Keep speaking to pause"}
+            </span>
+            <div className="flex items-center gap-1.5">
+              {onSendAskVoice && (
+                <button
+                  type="button"
+                  data-testid="auto-send-now-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={onSendAskVoice}
+                  aria-label={`Send now${sendAskHotkeyLabel ? ` (${sendAskHotkeyLabel})` : ""}`}
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/25 px-2 py-0.5 text-[10px] font-medium text-sky-50 transition hover:bg-sky-500/40"
+                >
+                  <Send className="h-2.5 w-2.5" />
+                  <span>Send now</span>
+                  {sendAskHotkeyLabel && (
+                    <kbd className="rounded bg-sky-950/80 px-1 font-mono text-[9px] text-sky-200">
+                      {sendAskHotkeyLabel}
+                    </kbd>
+                  )}
+                </button>
+              )}
+              {onCancelAutoSend && (
+                <button
+                  type="button"
+                  data-testid="auto-send-cancel-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={onCancelAutoSend}
+                  aria-label={`Cancel auto-send${cancelAutoSendHotkeyLabel ? ` (${cancelAutoSendHotkeyLabel})` : ""}`}
+                  className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.06] px-2 py-0.5 text-[10px] font-medium text-slate-200 transition hover:bg-white/15 hover:text-white"
+                >
+                  <X className="h-2.5 w-2.5" />
+                  <span>Cancel</span>
+                  {cancelAutoSendHotkeyLabel && (
+                    <kbd className="rounded bg-black/40 px-1 font-mono text-[9px] text-slate-300">
+                      {cancelAutoSendHotkeyLabel}
+                    </kbd>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation pill when Smart Turn or context-switch acceleration submitted a prompt */}
+      {autoSendProgress === null &&
+        (ctxMeta?.autoSendStatus === "sent" ||
+          ctxMeta?.autoSendStatus === "accelerated") && (
+          <div
+            data-testid="auto-send-status-pill"
+            className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200"
+          >
+            <Check className="h-2.5 w-2.5" />
+            <span>
+              {ctxMeta.autoSendStatus === "accelerated"
+                ? `Sent to ${ctxMeta.autoSendTarget || "previous context"} on switch`
+                : `Submitted to ${ctxMeta.autoSendTarget || "app"}`}
+            </span>
+          </div>
+        )}
 
       {/* Extra non-standard actions (Webhooks, Reply by Voice) */}
       {extraActions.length > 0 && card.status !== "streaming" && (
