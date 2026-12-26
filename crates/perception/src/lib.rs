@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod capture;
 pub mod diarization;
+pub mod linux_a11y;
 #[cfg(target_os = "macos")]
 pub mod macos_ffi;
 pub mod ocr;
@@ -68,7 +69,7 @@ pub use whisper::{
 pub use window::{
     enrich_granular_context, extract_window_ax_text, inspect_clicked_element,
     inspect_focused_element_editable, inspect_focused_window_basic,
-    inspect_focused_window_for_privacy, inspect_selected_text,
+    inspect_focused_window_for_privacy, inspect_selected_text, inspect_text_at_position,
     invalidate_context_enricher_for, matched_context_enricher_id, normalize_context_key_part,
     register_context_enricher, start_interaction_monitor, truncate_context_label, AxFocusedContext,
     ClickedElementInfo, ContextEnricher, DefaultWindowInspector, InteractionEvent, InteractionKind,

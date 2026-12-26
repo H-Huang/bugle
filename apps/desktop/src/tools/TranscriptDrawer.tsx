@@ -2307,6 +2307,25 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             />
             <button
               type="button"
+              disabled={savingMishear}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                const excerpt = mishearExcerpt;
+                setReportingMishear(false);
+                setMishearNote("");
+                setMishearExcerpt(null);
+                setMishearError(null);
+                void api.toggleVoiceFlag({ excerpt });
+              }}
+              aria-label="Speak mishear note"
+              title="Tap to speak your mishear note (auto-stops when you finish talking)"
+              className="inline-flex items-center gap-0.5 rounded border border-amber-400/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-100 transition hover:bg-amber-500/25 disabled:opacity-50"
+            >
+              <Mic className="h-2.5 w-2.5" />
+              <span>Speak</span>
+            </button>
+            <button
+              type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
                 setReportingMishear(false);

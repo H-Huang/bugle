@@ -14,3 +14,8 @@ t-all = "test --workspace --exclude hud-dev-dylib --lib --tests -- --include-ign
 chk = "check --workspace --exclude hud-dev-dylib --lib --tests"
 cl = "clippy --workspace --exclude hud-dev-dylib --lib -- -D warnings"
 cl-all = "clippy --workspace --exclude hud-dev-dylib --all-targets -- -D warnings"
+
+# candle-core -> gemm-f16 v0.19.0 uses ARMv8.2 FP16 inline assembly (`fmla v0.8h`) on aarch64 Linux.
+# Scoping this strictly to `aarch64-unknown-linux-gnu` leaves macOS and x86_64 Linux untouched.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+fp16"]

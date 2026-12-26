@@ -7,8 +7,9 @@ pub mod text_pipeline;
 pub mod turn_detector;
 
 pub use auto_submit::{
-    default_auto_submit_apps, plan_external_keyword_strip, resolve_dictation_submit_policy,
-    DictationSubmitPolicy, DictationSubmitResolution, SubmitKeyKind,
+    default_auto_submit_apps, detect_voice_flag_phrase, plan_external_keyword_strip,
+    resolve_dictation_submit_policy, DictationSubmitPolicy, DictationSubmitResolution,
+    SubmitKeyKind, VoiceFlagPhraseMatch,
 };
 
 pub use turn_detector::{

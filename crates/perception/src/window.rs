@@ -60,6 +60,7 @@ pub enum InteractionKind {
     Click,
     Shortcut,
     MouseUp,
+    RightClick,
 }
 
 impl InteractionKind {
@@ -69,6 +70,7 @@ impl InteractionKind {
             InteractionKind::Click => "click",
             InteractionKind::Shortcut => "shortcut",
             InteractionKind::MouseUp => "mouse_up",
+            InteractionKind::RightClick => "right_click",
         }
     }
 }
@@ -135,7 +137,11 @@ pub fn inspect_focused_element_editable(pid: u32) -> Option<bool> {
         }
         crate::macos_ffi::ax_is_focused_element_editable(pid as i32)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_a11y::inspect_focused_element_editable(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = pid;
         None
@@ -143,7 +149,7 @@ pub fn inspect_focused_element_editable(pid: u32) -> Option<bool> {
 }
 
 /// Fast (<3ms) selected-text lookup for the focused element of `pid` (used by Highlight-to-Ask).
-/// Returns `None` on non-macOS, for password fields, or when selection is empty / too long.
+/// Returns `None` on unsupported platforms, for password fields, or when selection is empty / too long.
 pub fn inspect_selected_text(pid: u32) -> Option<SelectedTextInfo> {
     #[cfg(target_os = "macos")]
     {
@@ -161,9 +167,37 @@ pub fn inspect_selected_text(pid: u32) -> Option<SelectedTextInfo> {
             ..parsed
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_a11y::inspect_selected_text(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = pid;
+        None
+    }
+}
+
+/// Fast (<5ms) Accessibility lookup of the word or UI element directly under `(ax_x, ax_y)`.
+/// Used on right-click to offer an instant Explain pill even when no text was pre-selected.
+pub fn inspect_text_at_position(ax_x: f64, ax_y: f64) -> Option<SelectedTextInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        let self_pid = std::process::id();
+        let json = crate::macos_ffi::ax_text_at_position(ax_x, ax_y, self_pid)?;
+        let parsed: SelectedTextInfo = serde_json::from_str(&json).ok()?;
+        let trimmed = parsed.text.trim();
+        if trimmed.len() < 2 || trimmed.len() > 420 {
+            return None;
+        }
+        Some(SelectedTextInfo {
+            text: trimmed.to_string(),
+            ..parsed
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ax_x, ax_y);
         None
     }
 }
@@ -183,7 +217,11 @@ pub fn extract_window_ax_text(pid: u32, max_nodes: i32, max_chars: i32) -> Optio
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_a11y::extract_window_ax_text(pid, max_nodes, max_chars)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (pid, max_nodes, max_chars);
         None
@@ -201,6 +239,7 @@ extern "C" fn on_macos_interaction(kind: u32, x: f64, y: f64) {
         2 => InteractionKind::Click,
         3 => InteractionKind::Shortcut,
         4 => InteractionKind::MouseUp,
+        5 => InteractionKind::RightClick,
         _ => return,
     };
     if let Some(tx) = INTERACTION_TX.get() {

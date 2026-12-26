@@ -522,29 +522,84 @@ mod linux_backend {
         })
     }
 
-    fn activate_x11_pid(target_pid: Option<u32>) {
-        let Some(pid) = target_pid.filter(|&p| p != 0 && p != std::process::id()) else {
-            return;
-        };
-        let Ok(out) = Command::new("xdotool")
+    impl LinuxInputTool {
+        fn label(self) -> &'static str {
+            match self {
+                LinuxInputTool::Wtype => "wtype",
+                LinuxInputTool::Ydotool => "ydotool",
+                LinuxInputTool::Xdotool => "xdotool",
+            }
+        }
+    }
+
+    fn detect_clipboard_tool() -> Option<&'static str> {
+        if is_wayland() && command_exists("wl-copy") {
+            return Some("wl-copy");
+        }
+        if command_exists("xclip") {
+            return Some("xclip");
+        }
+        if command_exists("xsel") {
+            return Some("xsel");
+        }
+        if command_exists("wl-copy") {
+            return Some("wl-copy");
+        }
+        None
+    }
+
+    pub fn check_permissions() -> shared_types::PermissionStatus {
+        let wayland = is_wayland();
+        let input_tool = detect_input_tool().map(LinuxInputTool::label);
+        let clipboard_tool = detect_clipboard_tool();
+        let atspi_ok = crate::linux_a11y::is_atspi_available();
+        shared_types::PermissionStatus {
+            screen_recording: true,
+            accessibility: input_tool.is_some(),
+            microphone: true,
+            platform: "linux".to_string(),
+            details: Some(crate::linux_a11y::format_linux_diagnostics(
+                wayland,
+                input_tool,
+                clipboard_tool,
+                atspi_ok,
+            )),
+        }
+    }
+
+    fn find_x11_window_id(target_pid: Option<u32>) -> Option<String> {
+        let pid = target_pid.filter(|&p| p != 0 && p != std::process::id())?;
+        let out = Command::new("xdotool")
             .args(["search", "--onlyvisible", "--pid", &pid.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output()
-        else {
-            return;
-        };
+            .ok()?;
         if !out.status.success() {
-            return;
+            return None;
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
-        if let Some(win_id) = stdout.lines().rev().find(|l| !l.trim().is_empty()) {
-            let _ = Command::new("xdotool")
-                .args(["windowactivate", "--sync", win_id.trim()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        stdout
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+    }
+
+    pub fn activate_x11_pid(target_pid: Option<u32>) -> bool {
+        if !command_exists("xdotool") {
+            return false;
         }
+        let Some(win_id) = find_x11_window_id(target_pid) else {
+            return false;
+        };
+        Command::new("xdotool")
+            .args(["windowactivate", "--sync", &win_id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
 
     pub fn paste(target_pid: Option<u32>, press_enter: bool) -> bool {
@@ -553,7 +608,7 @@ mod linux_backend {
         };
         match tool {
             LinuxInputTool::Xdotool => {
-                activate_x11_pid(target_pid);
+                let _ = activate_x11_pid(target_pid);
                 let ok = Command::new("xdotool")
                     .args(["key", "--clearmodifiers", "ctrl+v"])
                     .stdout(Stdio::null())
@@ -615,16 +670,32 @@ mod linux_backend {
         use_ctrl_enter: bool,
         background_only: bool,
     ) -> bool {
-        if background_only {
-            return false;
-        }
         let Some(tool) = detect_input_tool() else {
             return false;
         };
+        if background_only {
+            // Only X11 `xdotool --window <id>` can deliver a submit keystroke to a specific
+            // background window without stealing focus. Wayland compositors intentionally
+            // restrict synthetic input to the currently focused surface.
+            if tool != LinuxInputTool::Xdotool {
+                return false;
+            }
+            let Some(win_id) = find_x11_window_id(target_pid) else {
+                return false;
+            };
+            let combo = if use_ctrl_enter { "ctrl+Return" } else { "Return" };
+            return Command::new("xdotool")
+                .args(["key", "--window", &win_id, "--clearmodifiers", combo])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
         std::thread::sleep(std::time::Duration::from_millis(35));
         match tool {
             LinuxInputTool::Xdotool => {
-                activate_x11_pid(target_pid);
+                let _ = activate_x11_pid(target_pid);
                 let combo = if use_ctrl_enter { "ctrl+Return" } else { "Return" };
                 Command::new("xdotool")
                     .args(["key", "--clearmodifiers", combo])
@@ -674,7 +745,7 @@ mod linux_backend {
         };
         match tool {
             LinuxInputTool::Xdotool => {
-                activate_x11_pid(target_pid);
+                let _ = activate_x11_pid(target_pid);
                 if backspace_count > 0 {
                     let ok = Command::new("xdotool")
                         .args([
@@ -1082,6 +1153,7 @@ pub fn check_permissions() -> PermissionStatus {
             accessibility: crate::macos_ffi::check_accessibility(),
             microphone: crate::macos_ffi::check_microphone(),
             platform: "macos".to_string(),
+            details: None,
         }
     }
 
@@ -1092,16 +1164,23 @@ pub fn check_permissions() -> PermissionStatus {
             accessibility: true,
             microphone: true,
             platform: "windows".to_string(),
+            details: None,
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_backend::check_permissions()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         PermissionStatus {
             screen_recording: true,
             accessibility: true,
             microphone: true,
             platform: std::env::consts::OS.to_string(),
+            details: None,
         }
     }
 }
@@ -1248,7 +1327,12 @@ pub fn activate_app_by_pid(target_pid: Option<u32>) -> bool {
         crate::macos_ffi::macos_activate_pid(pid as i32)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_backend::activate_x11_pid(target_pid)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = target_pid;
         false
@@ -1287,13 +1371,18 @@ pub fn replace_tail_in_focused_app(
 }
 
 /// Returns seconds elapsed since the most recent physical keyboard or mouse click event when
-/// supported by the OS (macOS via `CGEventSourceSecondsSinceLastEventType`), or `None` elsewhere.
+/// supported by the OS (macOS via `CGEventSourceSecondsSinceLastEventType`, Linux via GNOME
+/// Mutter / freedesktop ScreenSaver D-Bus or X11 `MIT-SCREEN-SAVER`), or `None` elsewhere.
 pub fn seconds_since_last_user_input() -> Option<f64> {
     #[cfg(target_os = "macos")]
     {
         crate::macos_ffi::macos_seconds_since_last_user_input()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_a11y::seconds_since_last_user_input()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }

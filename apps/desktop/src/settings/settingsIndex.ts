@@ -5,6 +5,7 @@ export type SettingsTabKey =
   | "tools"
   | "models"
   | "shortcuts"
+  | "data"
   | "privacy"
   | "developer";
 
@@ -121,8 +122,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     tab: "voice",
     tabLabel: "Voice",
     title: "Focus-Armed Always-On Voice Type",
-    description: "Speak into any focused text input with zero hotkey; Silero VAD standby + ⌥Space mute toggle",
-    keywords: ["always on", "always-on", "voice type", "hands-free", "focus", "mute", "vad", "standby", "dictation"],
+    description: "Speak into any focused text input with zero hotkey; Silero VAD standby + 1-click Mute / ⌥⇧M",
+    keywords: ["always on", "always-on", "voice type", "hands-free", "focus", "mute", "unmute", "mic", "vad", "standby", "dictation"],
   },
   {
     id: "voice-app-routing",
@@ -190,6 +191,67 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     title: "Global keyboard shortcuts",
     description: "Record custom hotkeys for Voice Type, Send Spoken Ask (⌥↩), Attach Context, Capture & Ask, Stealth, Flag",
     keywords: ["hotkey", "shortcut", "keybinding", "voice type", "dictate", "send", "enter", "ask", "attach", "stealth", "toggle", "flag"],
+  },
+  // My Data & Local Model Personalization
+  {
+    id: "data-personalization",
+    tab: "data",
+    tabLabel: "My Data",
+    title: "Local speech & model personalization",
+    description: "Control learned vocabulary, manual corrections, and local 16 kHz WAV training clips",
+    keywords: [
+      "data",
+      "my data",
+      "personalize",
+      "personalization",
+      "training",
+      "fine-tune",
+      "local model",
+      "speech model",
+      "vocabulary",
+      "vocab",
+      "corrections",
+      "dataset",
+      "wav",
+    ],
+  },
+  {
+    id: "data-storage",
+    tab: "data",
+    tabLabel: "My Data",
+    title: "Local data stores & storage control",
+    description: "Inspect disk usage for Dashcam, Activity Log, Voice Dataset, Repros, and delete any store",
+    keywords: [
+      "data",
+      "storage",
+      "disk",
+      "delete",
+      "clear",
+      "footprint",
+      "history",
+      "activity",
+      "dashcam",
+      "privacy",
+      "folder",
+    ],
+  },
+  {
+    id: "data-timeline",
+    tab: "data",
+    tabLabel: "My Data",
+    title: "Searchable interaction & data timeline",
+    description: "Browse and filter recorded dictations, Ask HUD prompts, transcripts, screen snapshots, and app switches",
+    keywords: [
+      "timeline",
+      "history",
+      "interactions",
+      "activity",
+      "log",
+      "search",
+      "transcript",
+      "dictation",
+      "snapshots",
+    ],
   },
   // Privacy & Triggers
   {

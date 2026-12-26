@@ -221,6 +221,138 @@ pub fn plan_external_keyword_strip(
     Some((backspaces, suffix, cleaned))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceFlagPhraseMatch {
+    /// Exact Unicode char count to backspace from `typed_text` so the spoken flag command
+    /// (and its spoken bug commentary) never stays typed in the target app.
+    pub backspaces: usize,
+    /// Optional suffix to re-type after backspacing (typically empty).
+    pub suffix: String,
+    /// Remaining dictated text before the flag command (empty if standalone).
+    pub cleaned_prefix: String,
+    /// Spoken bug commentary that followed the trigger phrase (empty if only the phrase was said).
+    pub spoken_note: String,
+    /// The configured phrase that matched (normalized lowercase).
+    pub matched_phrase: String,
+}
+
+/// Detects an easy-to-say spoken flag command (e.g., `"flag bug, it dropped kubernetes"` or
+/// `"flag issue"`) inside live dictation text, returning exact backspace counts to erase the
+/// command from the target app plus the extracted spoken note.
+pub fn detect_voice_flag_phrase(
+    typed_text: &str,
+    phrases_spec: &str,
+) -> Option<VoiceFlagPhraseMatch> {
+    let mut phrases: Vec<(String, Vec<String>)> = phrases_spec
+        .split([',', '\n', ';', '|'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let words: Vec<String> = raw
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(|w| w.to_ascii_lowercase())
+                .collect();
+            (words.join(" "), words)
+        })
+        .filter(|(_, words)| !words.is_empty())
+        .collect();
+    if phrases.is_empty() {
+        return None;
+    }
+    // Prefer longer phrases first when overlapping at the same start word.
+    phrases.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+
+    // Extract `(start_byte, end_byte, lowercase_word)` spans from `typed_text`.
+    let mut tokens: Vec<(usize, usize, String)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    for (idx, ch) in typed_text.char_indices() {
+        if ch.is_alphanumeric() {
+            if cur_start.is_none() {
+                cur_start = Some(idx);
+            }
+        } else if let Some(start) = cur_start.take() {
+            tokens.push((start, idx, typed_text[start..idx].to_ascii_lowercase()));
+        }
+    }
+    if let Some(start) = cur_start {
+        tokens.push((
+            start,
+            typed_text.len(),
+            typed_text[start..].to_ascii_lowercase(),
+        ));
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+
+    const CODE_PREFIX_GUARDS: &[&str] = &[
+        "feature", "boolean", "cli", "debug", "launch", "experiment", "rollout", "config",
+    ];
+
+    // Scan right-to-left so the latest spoken flag command in an utterance wins.
+    let mut found: Option<(usize, usize, String)> = None;
+    'outer: for i in (0..tokens.len()).rev() {
+        for (phrase_str, phrase_words) in &phrases {
+            if i + phrase_words.len() > tokens.len() {
+                continue;
+            }
+            let matches = phrase_words
+                .iter()
+                .enumerate()
+                .all(|(k, w)| tokens[i + k].2 == *w);
+            if !matches {
+                continue;
+            }
+            // Guard against technical phrases like "fix the feature flag bug".
+            if phrase_words[0] == "flag"
+                && i > 0
+                && CODE_PREFIX_GUARDS.contains(&tokens[i - 1].2.as_str())
+            {
+                continue;
+            }
+            let start_byte = tokens[i].0;
+            let end_byte = tokens[i + phrase_words.len() - 1].1;
+            found = Some((start_byte, end_byte, phrase_str.clone()));
+            break 'outer;
+        }
+    }
+
+    let (start_byte, end_byte, matched_phrase) = found?;
+
+    let cleaned_prefix = typed_text[..start_byte]
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '—'))
+        .trim_end()
+        .to_string();
+
+    let spoken_note = typed_text[end_byte..]
+        .trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ':' | ';' | '-' | '—' | '.' | '!' | '?')
+        })
+        .trim()
+        .to_string();
+
+    let old_chars: Vec<char> = typed_text.chars().collect();
+    let new_chars: Vec<char> = cleaned_prefix.chars().collect();
+    let mut common = 0usize;
+    while common < old_chars.len()
+        && common < new_chars.len()
+        && old_chars[common] == new_chars[common]
+    {
+        common += 1;
+    }
+    let backspaces = old_chars.len().saturating_sub(common);
+    let suffix: String = new_chars[common..].iter().collect();
+
+    Some(VoiceFlagPhraseMatch {
+        backspaces,
+        suffix,
+        cleaned_prefix,
+        spoken_note,
+        matched_phrase,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +429,37 @@ mod tests {
         assert_eq!(cleaned, "Run cargo tests");
         assert_eq!(suffix, "");
         assert_eq!(bs, ", send it.".chars().count());
+    }
+
+    #[test]
+    fn detects_voice_flag_phrases_with_and_without_note_and_guards_code_terms() {
+        let spec = "flag bug, flag issue";
+
+        let m1 = detect_voice_flag_phrase(
+            "Deploy the cluster, flag bug: it dropped kubernetes.",
+            spec,
+        )
+        .expect("should match trailing flag bug with note");
+        assert_eq!(m1.cleaned_prefix, "Deploy the cluster");
+        assert_eq!(m1.spoken_note, "it dropped kubernetes.");
+        assert_eq!(m1.matched_phrase, "flag bug");
+        assert_eq!(
+            m1.backspaces,
+            ", flag bug: it dropped kubernetes.".chars().count()
+        );
+
+        let m2 = detect_voice_flag_phrase("Flag issue!", spec).expect("standalone phrase");
+        assert_eq!(m2.cleaned_prefix, "");
+        assert_eq!(m2.spoken_note, "");
+        assert_eq!(m2.backspaces, "Flag issue!".chars().count());
+
+        let m3 = detect_voice_flag_phrase(
+            "Let's fix the feature flag bug in settings before release.",
+            spec,
+        );
+        assert!(
+            m3.is_none(),
+            "technical 'feature flag bug' must not false-trigger voice flagging"
+        );
     }
 }

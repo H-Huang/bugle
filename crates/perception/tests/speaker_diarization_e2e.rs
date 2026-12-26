@@ -11,15 +11,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use dictation_core::diarization::{
     cosine_similarity, diarize_timed_turns, DiarizedTurn, SpeakerClusterer, SpeakerEmbedder,
 };
+#[cfg(target_os = "macos")]
+use perception::ensure_coreml_speaker_model;
 use perception::{
-    clear_whisper_cache, compute_rms, ensure_coreml_speaker_model,
-    transcribe_embedded_whisper_pcm_detailed, HybridSpeakerEmbedder, RecordAudioChunker,
-    WhisperTimedSegment,
+    clear_whisper_cache, compute_rms, transcribe_embedded_whisper_pcm_detailed,
+    HybridSpeakerEmbedder, RecordAudioChunker, WhisperTimedSegment,
 };
 use serde::{Deserialize, Serialize};
 use shared_types::{SttConfig, SttProviderKind};
@@ -58,6 +60,7 @@ fn find_fixture(filename: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "macos")]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in bytes {

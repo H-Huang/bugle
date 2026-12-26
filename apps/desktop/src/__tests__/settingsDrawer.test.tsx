@@ -538,14 +538,22 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     );
   });
 
-  it("exposes Focus-Armed Always-On Voice Type controls (toggle, scope, idle standby) in Voice tab", async () => {
+  it("exposes Focus-Armed Always-On Voice Type controls (toggle, mute, scope, idle standby) in Voice tab", async () => {
     const user = userEvent.setup({ delay: null });
     const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    const onToggleAlwaysOnMute = vi.fn();
 
     render(
       <SettingsDrawer
         initialTab="voice"
         settings={createSettings()}
+        alwaysOnVoice={{
+          enabled: true,
+          muted: false,
+          armed: true,
+          active: false,
+          reason: "Armed · Orca",
+        }}
         permissions={null}
         secretStatus={{
           openai: true,
@@ -558,6 +566,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
         mcpEndpoint="http://127.0.0.1:38421"
         mcpTokenPath="/tmp/token"
         systemAudioBackend="ScreenCaptureKit"
+        onToggleAlwaysOnMute={onToggleAlwaysOnMute}
         onSaveSettings={onSaveSettings}
         onSaveSecret={vi.fn().mockResolvedValue(undefined)}
         onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
@@ -570,6 +579,12 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       name: "Focus-Armed Always-On Voice Type",
     });
     expect(alwaysOnSwitch).toHaveAttribute("aria-checked", "true");
+
+    // 1-click Mute Dictation button inside Always-On Voice Type settings
+    const muteBtn = screen.getByTestId("settings-always-on-mute-btn");
+    expect(muteBtn).toHaveTextContent("Mute Dictation");
+    await user.click(muteBtn);
+    expect(onToggleAlwaysOnMute).toHaveBeenCalledTimes(1);
 
     // Switch scope to AI & coding apps only
     await user.click(
@@ -611,5 +626,52 @@ describe("SettingsDrawer (Orca-style UI)", () => {
         { close: false, silent: true }
       );
     });
+  });
+
+  it("renders Linux Voice & Input Diagnostics in Privacy tab when platform is linux", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onRequestPermission = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: false,
+          platform: "linux",
+          details:
+            "Wayland · typing: missing (install wtype or ydotool) · clipboard: wl-copy · AT-SPI2: ready",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="PipeWire"
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={onRequestPermission}
+        onClose={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /^Privacy$/i }));
+    expect(
+      await screen.findByText("Linux Voice & Input Diagnostics")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Missing Tool")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Wayland · typing: missing \(install wtype or ydotool\)/)
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Re-check Tools" }));
+    expect(onRequestPermission).toHaveBeenCalledWith("accessibility");
   });
 });

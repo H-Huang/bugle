@@ -10,7 +10,73 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { getFollowupQuestions } from "../lib/hudSurface";
 import type { AnchorPillPayload } from "../types";
+
+export interface AmbientSuggestionStripProps {
+  variant: "compact" | "banner";
+  payload: AnchorPillPayload;
+  onOpen: () => void | Promise<void>;
+  onDismiss: () => void;
+}
+
+/**
+ * Shared clickable ambient page-suggestion bar rendered either attached to the
+ * bottom of the Compact Pill (`variant="compact"`) or inline inside the
+ * expanded HUD body (`variant="banner"`).
+ */
+export function AmbientSuggestionStrip({
+  variant,
+  payload,
+  onOpen,
+  onDismiss,
+}: AmbientSuggestionStripProps) {
+  const hasCachedAnswer =
+    payload.cached && payload.answerMarkdown.trim().length > 0;
+  const isCompact = variant === "compact";
+
+  return (
+    <div
+      data-testid={isCompact ? "compact-ambient-strip" : "expanded-ambient-banner"}
+      className={
+        isCompact
+          ? "flex shrink-0 items-center justify-between gap-2 border-t border-indigo-400/20 bg-indigo-950/35 px-3 py-1.5"
+          : "flex items-center justify-between gap-2 rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-3 py-2"
+      }
+    >
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => void onOpen()}
+        className={`flex min-w-0 flex-1 items-center text-left text-[11.5px] font-medium text-indigo-100 transition hover:text-white ${
+          isCompact ? "gap-1.5" : "gap-2"
+        }`}
+        title={payload.primaryQuestion}
+      >
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+        <span className="truncate">{payload.primaryQuestion}</span>
+        {hasCachedAnswer ? (
+          <span className="shrink-0 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-300">
+            Ready
+          </span>
+        ) : isCompact && payload.secondaryQuestions.length > 0 ? (
+          <span className="shrink-0 rounded-full bg-indigo-500/20 px-1.5 py-0.5 text-[9.5px] font-medium text-indigo-200">
+            +{payload.secondaryQuestions.length}
+          </span>
+        ) : null}
+      </button>
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={onDismiss}
+        aria-label="Dismiss page suggestion"
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-white/10 hover:text-slate-100"
+      >
+        <X className="h-3 w-3" />
+      </button>
+    </div>
+  );
+}
 
 export interface AmbientInsightCardProps {
   payload: AnchorPillPayload;
@@ -44,15 +110,7 @@ export function AmbientInsightCard({
     };
   }, []);
 
-  const chipQuestions = [
-    payload.primaryQuestion,
-    ...payload.secondaryQuestions,
-  ].filter(
-    (q, idx, arr) =>
-      q.trim().length > 0 &&
-      arr.indexOf(q) === idx &&
-      q.toLowerCase() !== payload.activeQuestion.trim().toLowerCase()
-  );
+  const chipQuestions = getFollowupQuestions(payload);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();

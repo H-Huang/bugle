@@ -1,8 +1,12 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { AmbientInsightCard } from "../components/AmbientInsightCard";
+import {
+  AmbientInsightCard,
+  AmbientSuggestionStrip,
+} from "../components/AmbientInsightCard";
 import {
   computeAutoMorphCompact,
+  getFollowupQuestions,
   resolveHudContextScope,
 } from "../lib/hudSurface";
 import type { AnchorPillPayload } from "../types";
@@ -279,5 +283,65 @@ describe("AmbientInsightCard", () => {
 
     fireEvent.click(screen.getByLabelText("Dismiss page insight"));
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
+  it("deduplicates follow-up questions case-insensitively and omits the active question", () => {
+    expect(
+      getFollowupQuestions({
+        primaryQuestion: "Summarize this page",
+        secondaryQuestions: [
+          "summarize this page",
+          "  ",
+          "What are the trade-offs?",
+          "what are the trade-offs?",
+          "Give an example",
+        ],
+        activeQuestion: "Summarize this page",
+      })
+    ).toEqual(["What are the trade-offs?", "Give an example"]);
+  });
+
+  it("renders compact and banner AmbientSuggestionStrip variants with Ready/+N badges", () => {
+    const onOpen = vi.fn();
+    const onDismiss = vi.fn();
+
+    const { rerender } = render(
+      <AmbientSuggestionStrip
+        variant="compact"
+        payload={SAMPLE_AMBIENT}
+        onOpen={onOpen}
+        onDismiss={onDismiss}
+      />
+    );
+
+    expect(screen.getByTestId("compact-ambient-strip")).toBeInTheDocument();
+    expect(screen.getByText("Ready")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Summarize this page"));
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByLabelText("Dismiss page suggestion"));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <AmbientSuggestionStrip
+        variant="compact"
+        payload={{ ...SAMPLE_AMBIENT, cached: false, answerMarkdown: "" }}
+        onOpen={onOpen}
+        onDismiss={onDismiss}
+      />
+    );
+    expect(screen.getByText("+2")).toBeInTheDocument();
+
+    rerender(
+      <AmbientSuggestionStrip
+        variant="banner"
+        payload={SAMPLE_AMBIENT}
+        onOpen={onOpen}
+        onDismiss={onDismiss}
+      />
+    );
+    expect(screen.getByTestId("expanded-ambient-banner")).toBeInTheDocument();
+    expect(screen.getByText("Ready")).toBeInTheDocument();
   });
 });

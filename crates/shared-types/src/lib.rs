@@ -9,6 +9,8 @@ pub struct PermissionStatus {
     pub accessibility: bool,
     pub microphone: bool,
     pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -309,6 +311,66 @@ pub struct VoiceDatasetStats {
     pub correction_example_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataStoreSummary {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub item_count: usize,
+    pub size_bytes: u64,
+    pub path: String,
+    pub used_for_local_training: bool,
+    pub retention_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LearnedCorrectionSummary {
+    pub heard: String,
+    pub intended: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalizationProfileSummary {
+    pub voice_collection_enabled: bool,
+    pub auto_learn_vocabulary: bool,
+    pub clip_count: usize,
+    pub gold_count: usize,
+    pub total_duration_secs: f64,
+    pub total_bytes: u64,
+    pub learned_vocab_count: usize,
+    pub correction_count: usize,
+    pub top_learned_terms: Vec<String>,
+    pub recent_corrections: Vec<LearnedCorrectionSummary>,
+    pub dataset_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyDataOverview {
+    pub data_root_dir: String,
+    pub total_bytes: u64,
+    pub stores: Vec<DataStoreSummary>,
+    pub personalization: PersonalizationProfileSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyDataTimelineItem {
+    pub id: String,
+    pub timestamp: String,
+    pub kind: String,
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    pub text: String,
+    pub source: String,
+    pub training_eligible: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum AlwaysOnVoiceScope {
@@ -405,7 +467,8 @@ pub struct SttConfig {
     pub dictation_auto_submit_apps: Vec<String>,
     /// Focus-Armed Always-On Voice Type: keep silent Silero VAD standby running and auto-wake
     /// live dictation + Smart Turn auto-submit whenever speech begins inside an editable input.
-    /// Pressing `⌥Space` toggles Mute/Unmute (releasing the mic completely when muted).
+    /// Toggle Mute/Unmute anytime via the HUD pill, tray menu, or `toggle_voice_mute` hotkey
+    /// (releasing the mic completely when muted); `⌥Space` always starts/stops manual dictation.
     #[serde(default = "default_true")]
     pub always_on_voice_type: bool,
     /// Which editable inputs Focus-Armed Always-On Voice Type arms for.
@@ -441,7 +504,7 @@ impl Default for SttConfig {
     fn default() -> Self {
         Self {
             provider: SttProviderKind::LocalWhisper,
-            model: "base.en-q5_1".to_string(),
+            model: "large-v3-turbo-q8_0".to_string(),
             streaming_model: None,
             base_url: None,
             whisper_bin_path: None,
@@ -617,6 +680,10 @@ fn default_toggle_stealth_hotkey() -> String {
     "CommandOrControl+Alt+Shift+G".to_string()
 }
 
+fn default_toggle_voice_mute_hotkey() -> String {
+    "Alt+Shift+M".to_string()
+}
+
 fn default_dev_recorder_enabled() -> bool {
     cfg!(debug_assertions)
 }
@@ -627,6 +694,14 @@ fn default_dev_recorder_clip_retention_mins() -> u32 {
 
 fn default_dev_recorder_max_clip_storage_mb() -> u32 {
     120
+}
+
+fn default_dev_recorder_voice_flag_phrases() -> String {
+    "flag bug, flag issue".to_string()
+}
+
+fn default_dev_recorder_flag_audio_chimes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -645,6 +720,13 @@ pub struct DevRecorderConfig {
     /// Disk cap (MB) for unflagged FIFO utterance clips (default: 120 MB).
     #[serde(default = "default_dev_recorder_max_clip_storage_mb")]
     pub max_clip_storage_mb: u32,
+    /// Comma-separated spoken trigger phrases detected during live dictation to flag an issue
+    /// hands-free (e.g. `"flag bug, flag issue"`). Leave empty to disable spoken triggers.
+    #[serde(default = "default_dev_recorder_voice_flag_phrases")]
+    pub voice_flag_phrases: String,
+    /// Play subtle native macOS audio chimes when voice-flag capture starts, saves, or cancels.
+    #[serde(default = "default_dev_recorder_flag_audio_chimes")]
+    pub flag_audio_chimes: bool,
 }
 
 impl Default for DevRecorderConfig {
@@ -653,6 +735,8 @@ impl Default for DevRecorderConfig {
             enabled: default_dev_recorder_enabled(),
             clip_retention_mins: default_dev_recorder_clip_retention_mins(),
             max_clip_storage_mb: default_dev_recorder_max_clip_storage_mb(),
+            voice_flag_phrases: default_dev_recorder_voice_flag_phrases(),
+            flag_audio_chimes: default_dev_recorder_flag_audio_chimes(),
         }
     }
 }
@@ -680,8 +764,27 @@ pub struct DevFlagSummary {
     pub manifest_path: String,
     pub raw_wav_path: Option<String>,
     pub processed_wav_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_note_wav_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub audio_seconds: f32,
     pub timeline_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevFlagCaptureState {
+    pub active: bool,
+    /// `"idle"`, `"listening"`, or `"transcribing"`
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    pub elapsed_ms: u64,
+    pub speech_detected: bool,
+    pub frozen_audio_seconds: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -712,6 +815,8 @@ pub struct HotkeyConfig {
     pub flag_issue: String,
     #[serde(default = "default_toggle_stealth_hotkey")]
     pub toggle_stealth: String,
+    #[serde(default = "default_toggle_voice_mute_hotkey")]
+    pub toggle_voice_mute: String,
 }
 
 impl Default for HotkeyConfig {
@@ -731,6 +836,7 @@ impl Default for HotkeyConfig {
             toggle_watching: "CommandOrControl+Alt+Shift+W".to_string(),
             flag_issue: default_flag_issue_hotkey(),
             toggle_stealth: default_toggle_stealth_hotkey(),
+            toggle_voice_mute: default_toggle_voice_mute_hotkey(),
         }
     }
 }
@@ -939,6 +1045,7 @@ pub enum HudEvent {
     },
     SettingsUpdated(Box<AppSettings>),
     DevFlagSaved(DevFlagSummary),
+    DevFlagCaptureStateChanged(DevFlagCaptureState),
     DashcamStatusChanged(DashcamStatus),
     DashcamClipSaved(SavedDashcamClip),
     AlwaysOnVoiceStatusChanged(AlwaysOnVoiceStatus),

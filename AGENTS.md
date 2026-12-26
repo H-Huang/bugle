@@ -22,6 +22,10 @@
   - `cargo clippy` is already a superset of `cargo check`, and `cargo test` / `cargo t` already compiles; do not run `cargo check` redundantly right before them.
 - **Running lint/tests while `tauri dev` (or another agent) holds `target/.cargo-lock`:**
   - Pass `CARGO_TARGET_DIR=target-check` (gitignored via `target-*/`), e.g. `CARGO_TARGET_DIR=target-check cargo cl` or `CARGO_TARGET_DIR=target-check cargo t-unit`. Paired with `sccache`, third-party deps hit cache without blocking on `tauri dev`.
+- **Fast Linux verification from macOS (cached Ubuntu 24.04 Docker image + Xvfb/D-Bus/AT-SPI2 runtime tests):**
+  - `pnpm test:linux:fast` (`./scripts/test-linux-docker.sh fast`) — inner-loop Linux Clippy + unit + X11/D-Bus integration tests (`perception`, `embedded-llm`, `shared-types`, `dictation-core`).
+  - `pnpm test:linux:e2e` (`./scripts/test-linux-docker.sh e2e`) — runs `crates/perception/tests/linux_runtime_e2e.rs` under `xvfb-run` + `dbus-run-session`.
+  - `pnpm test:linux` (`./scripts/test-linux-docker.sh`) — full Linux workspace `cargo cl-all` + `cargo t` (mirrors the `rust-linux` GitHub Actions job).
 - **Preventing `target/debug/deps` bloat (slows APFS `readdir` on every `rustc` call):**
   - If `target/` grows large, prune orphaned split-debuginfo `*.rcgu.o` files (>30 min) and stale artifacts (>24 h) safely without removing active builds: `find target/debug/deps -maxdepth 1 -type f -name '*.rcgu.o' -mmin +30 -delete && find target/debug/deps -maxdepth 1 -type f -mtime +0 -delete && find target/debug/incremental -mindepth 2 -maxdepth 2 -type d -mtime +0 -exec rm -rf {} +`.
 

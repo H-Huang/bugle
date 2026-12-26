@@ -342,6 +342,9 @@ fn always_on_voice_type_json_contract_and_legacy_defaults_match_ts() {
         stt.remove("alwaysOnVoiceScope");
         stt.remove("alwaysOnIdleStandbySecs");
     }
+    if let Some(hotkeys) = legacy.get_mut("hotkeys").and_then(|v| v.as_object_mut()) {
+        hotkeys.remove("toggleVoiceMute");
+    }
     let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
     assert!(parsed.stt.always_on_voice_type);
     assert_eq!(
@@ -349,4 +352,5 @@ fn always_on_voice_type_json_contract_and_legacy_defaults_match_ts() {
         AlwaysOnVoiceScope::AllEditableInputs
     );
     assert_eq!(parsed.stt.always_on_idle_standby_secs, 5);
+    assert_eq!(parsed.hotkeys.toggle_voice_mute, "Alt+Shift+M");
 }

@@ -114,6 +114,9 @@ describe("AnchorPillApp", () => {
     render(<AnchorPillApp initialPayload={HIGHLIGHT_PAYLOAD} />);
 
     expect(screen.getByTestId("anchor-highlight-pill")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-highlight-snippet")).toHaveTextContent(
+      "“Merkle DAG”"
+    );
     fireEvent.click(screen.getByText("Explain"));
 
     await waitFor(() => {

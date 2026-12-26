@@ -3364,12 +3364,373 @@ char *hud_ax_element_at_position(double ax_x, double ax_y, int32_t self_pid) {
     }
 }
 
+static BOOL hud_is_word_char(unichar c) {
+    if (c < 128) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '\'';
+    }
+    static NSCharacterSet *alnumSet = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        alnumSet = [NSCharacterSet alphanumericCharacterSet];
+    });
+    return [alnumSet characterIsMember:c] || c == 0x2019;
+}
+
+static BOOL hud_is_inner_token_punct(unichar c) {
+    return c == '.' || c == ':' || c == '/';
+}
+
+static NSString *hud_extract_word_around_index(NSString *str, NSUInteger rawIdx, NSRange *outRange) {
+    if (str == nil || str.length < 2) {
+        return nil;
+    }
+    NSUInteger len = str.length;
+    NSUInteger idx = rawIdx < len ? rawIdx : (len - 1);
+
+    if (!hud_is_word_char([str characterAtIndex:idx])) {
+        BOOL found = NO;
+        for (NSUInteger delta = 1; delta <= 2; delta++) {
+            if (idx >= delta && hud_is_word_char([str characterAtIndex:(idx - delta)])) {
+                idx = idx - delta;
+                found = YES;
+                break;
+            }
+            if (idx + delta < len && hud_is_word_char([str characterAtIndex:(idx + delta)])) {
+                idx = idx + delta;
+                found = YES;
+                break;
+            }
+        }
+        if (!found) {
+            return nil;
+        }
+    }
+
+    NSUInteger start = idx;
+    while (start > 0) {
+        unichar prev = [str characterAtIndex:(start - 1)];
+        if (hud_is_word_char(prev)) {
+            start--;
+        } else if (hud_is_inner_token_punct(prev) && start >= 2 &&
+                   hud_is_word_char([str characterAtIndex:(start - 2)])) {
+            start--;
+        } else {
+            break;
+        }
+    }
+
+    NSUInteger end = idx + 1;
+    while (end < len) {
+        unichar next = [str characterAtIndex:end];
+        if (hud_is_word_char(next)) {
+            end++;
+        } else if (hud_is_inner_token_punct(next) && end + 1 < len &&
+                   hud_is_word_char([str characterAtIndex:(end + 1)])) {
+            end++;
+        } else {
+            break;
+        }
+    }
+
+    static NSCharacterSet *edgeTrimSet = nil;
+    static dispatch_once_t trimOnce;
+    dispatch_once(&trimOnce, ^{
+        edgeTrimSet = [NSCharacterSet characterSetWithCharactersInString:@"-'’.:/ "];
+    });
+    while (start < end && [edgeTrimSet characterIsMember:[str characterAtIndex:start]]) {
+        start++;
+    }
+    while (end > start && [edgeTrimSet characterIsMember:[str characterAtIndex:(end - 1)]]) {
+        end--;
+    }
+
+    if (end <= start) {
+        return nil;
+    }
+    NSUInteger wordLen = end - start;
+    if (wordLen < 2 || wordLen > 160) {
+        return nil;
+    }
+    if (outRange != NULL) {
+        *outRange = NSMakeRange(start, wordLen);
+    }
+    return [str substringWithRange:NSMakeRange(start, wordLen)];
+}
+
+static bool hud_ax_copy_bounds_for_range(AXUIElementRef elem, CFRange range, CGRect *outRect) {
+    if (!elem || !outRect || range.length <= 0) {
+        return false;
+    }
+    AXValueRef rangeVal = AXValueCreate(kAXValueCFRangeType, &range);
+    if (!rangeVal) {
+        return false;
+    }
+    CFTypeRef boundsRef = NULL;
+    bool ok = false;
+    if (AXUIElementCopyParameterizedAttributeValue(
+            elem,
+            kAXBoundsForRangeParameterizedAttribute,
+            rangeVal,
+            &boundsRef) == kAXErrorSuccess && boundsRef != NULL) {
+        if (CFGetTypeID(boundsRef) == AXValueGetTypeID()) {
+            CGRect rect = CGRectZero;
+            if (AXValueGetValue((AXValueRef)boundsRef, kAXValueCGRectType, &rect) &&
+                isfinite(rect.origin.x) && isfinite(rect.origin.y) &&
+                rect.size.width > 1.0 && rect.size.height > 1.0) {
+                *outRect = rect;
+                ok = true;
+            }
+        }
+        CFRelease(boundsRef);
+    }
+    CFRelease(rangeVal);
+    return ok;
+}
+
+static bool hud_ax_copy_element_frame(AXUIElementRef elem, CGRect *outRect) {
+    if (!elem || !outRect) {
+        return false;
+    }
+    CFTypeRef posRef = NULL;
+    CFTypeRef sizeRef = NULL;
+    bool ok = false;
+    if (AXUIElementCopyAttributeValue(elem, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef != NULL &&
+        AXUIElementCopyAttributeValue(elem, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess && sizeRef != NULL) {
+        CGPoint pt = CGPointZero;
+        CGSize sz = CGSizeZero;
+        if (CFGetTypeID(posRef) == AXValueGetTypeID() && CFGetTypeID(sizeRef) == AXValueGetTypeID() &&
+            AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pt) &&
+            AXValueGetValue((AXValueRef)sizeRef, kAXValueCGSizeType, &sz) &&
+            isfinite(pt.x) && isfinite(pt.y) &&
+            sz.width > 1.0 && sz.width < 900.0 &&
+            sz.height > 1.0 && sz.height < 240.0) {
+            *outRect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+            ok = true;
+        }
+    }
+    if (posRef) CFRelease(posRef);
+    if (sizeRef) CFRelease(sizeRef);
+    return ok;
+}
+
+// Fast (<5ms) Accessibility inspection of the word or UI element directly under `(ax_x, ax_y)`.
+// Used on right-click to offer an instant Explain pill even when no text was pre-selected.
+// Never inspects Computer HUD's own PID, system overlays, or password fields.
+char *hud_ax_text_at_position(double ax_x, double ax_y, int32_t self_pid) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            return NULL;
+        }
+        AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+        if (!sysWide) {
+            return NULL;
+        }
+        AXUIElementSetMessagingTimeout(sysWide, 0.06f);
+        AXUIElementRef hit = NULL;
+        AXError err = AXUIElementCopyElementAtPosition(sysWide, (float)ax_x, (float)ax_y, &hit);
+        CFRelease(sysWide);
+        if (err != kAXErrorSuccess || !hit) {
+            if (hit) CFRelease(hit);
+            return NULL;
+        }
+
+        pid_t elemPid = 0;
+        if (AXUIElementGetPid(hit, &elemPid) != kAXErrorSuccess || elemPid <= 0 || (int32_t)elemPid == self_pid) {
+            CFRelease(hit);
+            return NULL;
+        }
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:elemPid];
+        if (app && hud_is_system_overlay_owner(app.localizedName ?: @"")) {
+            CFRelease(hit);
+            return NULL;
+        }
+
+        NSString *bestText = nil;
+        bool hasBounds = false;
+        CGRect bestBounds = CGRectZero;
+
+        CGPoint cgPt = CGPointMake((CGFloat)ax_x, (CGFloat)ax_y);
+        AXValueRef pointVal = AXValueCreate(kAXValueCGPointType, &cgPt);
+
+        AXUIElementRef cur = hit;
+        CFRetain(cur);
+        for (int depth = 0; depth < 3 && cur != NULL && bestText == nil; depth++) {
+            AXUIElementSetMessagingTimeout(cur, 0.05f);
+            NSString *role = trimConciseAX(copyAXStringAttr(cur, kAXRoleAttribute));
+            if (role && ([role isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXPasswordField"])) {
+                CFRelease(cur);
+                cur = NULL;
+                if (pointVal) CFRelease(pointVal);
+                CFRelease(hit);
+                return NULL;
+            }
+
+            // 1. Check selected text on the hit element directly (some apps auto-select on right-click).
+            NSString *selected = copyAXStringAttr(cur, kAXSelectedTextAttribute);
+            if (selected != nil) {
+                NSString *trimmedSel = [selected stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trimmedSel.length >= 2 && trimmedSel.length <= 420) {
+                    bestText = trimmedSel;
+                    CFTypeRef selRangeRef = NULL;
+                    if (AXUIElementCopyAttributeValue(cur, kAXSelectedTextRangeAttribute, &selRangeRef) == kAXErrorSuccess && selRangeRef != NULL) {
+                        if (CFGetTypeID(selRangeRef) == AXValueGetTypeID()) {
+                            CFRange sr = CFRangeMake(0, 0);
+                            if (AXValueGetValue((AXValueRef)selRangeRef, kAXValueCFRangeType, &sr)) {
+                                hasBounds = hud_ax_copy_bounds_for_range(cur, sr, &bestBounds);
+                            }
+                        }
+                        CFRelease(selRangeRef);
+                    }
+                    break;
+                }
+            }
+
+            // 2. Parameterized AX text hit-test: resolve the exact word under the cursor.
+            if (pointVal != NULL) {
+                CFTypeRef rangeRef = NULL;
+                if (AXUIElementCopyParameterizedAttributeValue(
+                        cur,
+                        kAXRangeForPositionParameterizedAttribute,
+                        pointVal,
+                        &rangeRef) == kAXErrorSuccess && rangeRef != NULL) {
+                    CFRange charRange = CFRangeMake(0, 0);
+                    bool gotRange = (CFGetTypeID(rangeRef) == AXValueGetTypeID()) &&
+                                    AXValueGetValue((AXValueRef)rangeRef, kAXValueCFRangeType, &charRange);
+                    CFRelease(rangeRef);
+
+                    if (gotRange && charRange.location >= 0) {
+                        NSString *fullVal = copyAXStringAttr(cur, kAXValueAttribute);
+                        if (fullVal != nil && fullVal.length >= 2 && (NSUInteger)charRange.location < fullVal.length) {
+                            NSRange wordRange = NSMakeRange(0, 0);
+                            NSString *word = hud_extract_word_around_index(fullVal, (NSUInteger)charRange.location, &wordRange);
+                            if (word != nil) {
+                                bestText = word;
+                                CFRange cfWordRange = CFRangeMake((CFIndex)wordRange.location, (CFIndex)wordRange.length);
+                                hasBounds = hud_ax_copy_bounds_for_range(cur, cfWordRange, &bestBounds);
+                                break;
+                            }
+                        } else {
+                            // Huge/virtual text areas (e.g. AXWebArea) may omit kAXValueAttribute;
+                            // read a narrow window around charRange.location via kAXStringForRange.
+                            CFIndex winStart = charRange.location > 40 ? (charRange.location - 40) : 0;
+                            CFRange winRange = CFRangeMake(winStart, 96);
+                            AXValueRef winRangeVal = AXValueCreate(kAXValueCFRangeType, &winRange);
+                            if (winRangeVal != NULL) {
+                                CFTypeRef snippetRef = NULL;
+                                if (AXUIElementCopyParameterizedAttributeValue(
+                                        cur,
+                                        kAXStringForRangeParameterizedAttribute,
+                                        winRangeVal,
+                                        &snippetRef) == kAXErrorSuccess && snippetRef != NULL) {
+                                    if (CFGetTypeID(snippetRef) == CFStringGetTypeID()) {
+                                        NSString *snippet = (__bridge NSString *)snippetRef;
+                                        NSUInteger localIdx = (NSUInteger)(charRange.location - winStart);
+                                        NSRange localWordRange = NSMakeRange(0, 0);
+                                        NSString *word = hud_extract_word_around_index(snippet, localIdx, &localWordRange);
+                                        if (word != nil) {
+                                            bestText = word;
+                                            CFRange cfWordRange = CFRangeMake(
+                                                winStart + (CFIndex)localWordRange.location,
+                                                (CFIndex)localWordRange.length
+                                            );
+                                            hasBounds = hud_ax_copy_bounds_for_range(cur, cfWordRange, &bestBounds);
+                                        }
+                                    }
+                                    CFRelease(snippetRef);
+                                }
+                                CFRelease(winRangeVal);
+                            }
+                            if (bestText != nil) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Fallback: concise readable label/text of the clicked link, heading, button, or static text.
+            bool isTextOrSemantic =
+                [role isEqualToString:@"AXStaticText"] ||
+                [role isEqualToString:@"AXHeading"] ||
+                [role isEqualToString:@"AXLink"] ||
+                [role isEqualToString:@"AXButton"] ||
+                [role isEqualToString:@"AXTab"] ||
+                [role isEqualToString:@"AXMenuItem"] ||
+                [role isEqualToString:@"AXCell"] ||
+                [role isEqualToString:@"AXRadioButton"];
+            if (isTextOrSemantic) {
+                NSString *title = trimConciseAX(copyAXStringAttr(cur, kAXTitleAttribute));
+                NSString *val = ([role isEqualToString:@"AXStaticText"] || [role isEqualToString:@"AXHeading"] || [role isEqualToString:@"AXLink"])
+                    ? trimConciseAX(copyAXStringAttr(cur, kAXValueAttribute))
+                    : nil;
+                NSString *desc = trimConciseAX(copyAXStringAttr(cur, kAXDescriptionAttribute));
+                NSString *cand = (val.length >= 2 ? val : nil)
+                    ?: (title.length >= 2 ? title : nil)
+                    ?: (desc.length >= 2 ? desc : nil);
+                if (cand != nil && cand.length >= 2 && cand.length <= 220) {
+                    bestText = cand;
+                    hasBounds = hud_ax_copy_element_frame(cur, &bestBounds);
+                    break;
+                }
+            }
+
+            CFTypeRef parentVal = NULL;
+            if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentVal) == kAXErrorSuccess && parentVal != NULL) {
+                if (CFGetTypeID(parentVal) == AXUIElementGetTypeID()) {
+                    AXUIElementRef next = (AXUIElementRef)parentVal;
+                    CFRelease(cur);
+                    cur = next;
+                } else {
+                    CFRelease(parentVal);
+                    CFRelease(cur);
+                    cur = NULL;
+                }
+            } else {
+                CFRelease(cur);
+                cur = NULL;
+            }
+        }
+        if (cur != NULL) {
+            CFRelease(cur);
+        }
+        if (pointVal != NULL) {
+            CFRelease(pointVal);
+        }
+        CFRelease(hit);
+
+        if (bestText == nil || bestText.length < 2) {
+            return NULL;
+        }
+
+        NSDictionary *payload = @{
+            @"text": bestText,
+            @"hasBounds": @(hasBounds),
+            @"x": @(hasBounds ? bestBounds.origin.x : ax_x),
+            @"y": @(hasBounds ? bestBounds.origin.y : ax_y),
+            @"width": @(hasBounds ? bestBounds.size.width : 0.0),
+            @"height": @(hasBounds ? bestBounds.size.height : 0.0),
+            @"mouseX": @(ax_x),
+            @"mouseY": @(ax_y)
+        };
+        NSError *jsonError = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
+        if (!jsonData || jsonError) {
+            return NULL;
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
+    }
+}
+
 typedef void (*HudInteractionCb)(uint32_t kind, double x, double y);
 
 static _Atomic bool g_interaction_monitor_started = false;
 static id g_workspace_activate_observer = nil;
 static id g_mouse_click_monitor = nil;
 static id g_mouse_up_monitor = nil;
+static id g_right_click_monitor = nil;
 static id g_shortcut_key_monitor = nil;
 
 // Starts lightweight, privacy-safe global interaction wakeups on the main queue:
@@ -3378,6 +3739,7 @@ static id g_shortcut_key_monitor = nil;
 // - kind 3: Navigation/shortcut key wakeup (ONLY if Input Monitoring is already granted; never prompts
 //           and never reads typed character strings).
 // - kind 4: Global left mouse up (passes top-left AX coordinates for Highlight-to-Ask detection).
+// - kind 5: Global right click / Control+Click (passes top-left AX coordinates for Right-Click Explain).
 void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) {
     if (cb == NULL) {
         return;
@@ -3406,12 +3768,14 @@ void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) 
             g_mouse_click_monitor = [NSEvent
                 addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
                                               handler:^(NSEvent * _Nonnull event) {
-                                                  (void)event;
+                                                  NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+                                                  bool isCtrlClick = (flags & NSEventModifierFlagControl) != 0 &&
+                                                                     (flags & (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagShift)) == 0;
                                                   NSPoint loc = [NSEvent mouseLocation];
                                                   double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
                                                   double axX = (double)loc.x;
                                                   double axY = primaryH - (double)loc.y;
-                                                  cb(2, axX, axY);
+                                                  cb(isCtrlClick ? 5 : 2, axX, axY);
                                               }];
 
             g_mouse_up_monitor = [NSEvent
@@ -3423,6 +3787,17 @@ void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) 
                                                   double axX = (double)loc.x;
                                                   double axY = primaryH - (double)loc.y;
                                                   cb(4, axX, axY);
+                                              }];
+
+            g_right_click_monitor = [NSEvent
+                addGlobalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown
+                                              handler:^(NSEvent * _Nonnull event) {
+                                                  (void)event;
+                                                  NSPoint loc = [NSEvent mouseLocation];
+                                                  double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+                                                  double axX = (double)loc.x;
+                                                  double axY = primaryH - (double)loc.y;
+                                                  cb(5, axX, axY);
                                               }];
 
             // Prompt-free shortcut wakeup: only attach if Input Monitoring is already granted.

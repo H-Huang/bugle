@@ -2,7 +2,8 @@
 //!
 //! Keeps local Silero VAD standby running at ~1% CPU / 0% Metal GPU and automatically wakes
 //! zero-clip Live Dictation (+ Smart Turn auto-submit) ONLY when:
-//! 1. Always-On Voice Type is enabled and not muted (`⌥Space` toggles Mute/Unmute).
+//! 1. Always-On Voice Type is enabled and not muted (toggle Mute/Unmute via HUD controls,
+//!    tray menu, or `⌥⇧M` / `Alt+Shift+M`; `⌥Space` always starts/stops manual dictation).
 //! 2. Call Mode is inactive and Anchor Pill is not dictating.
 //! 3. The focused window is not Privacy-Guarded / redacted and is not the HUD itself.
 //! 4. macOS Accessibility confirms the cursor is inside a non-password editable text input
@@ -334,8 +335,8 @@ pub fn spawn_return_auto_armed_to_standby(
     });
 }
 
-/// Updates `always_on_voice_muted`, cancels any active auto-armed dictation when muting,
-/// syncs CoreAudio VAD (closing the mic stream on mute when not otherwise required), and emits UI state.
+/// Updates `always_on_voice_muted`, cancels any active live dictation when muting,
+/// syncs OS mic VAD (closing the mic stream on mute when not otherwise required), and emits UI state.
 pub async fn set_always_on_voice_muted_internal(
     state: &AppState,
     muted: bool,
@@ -343,16 +344,12 @@ pub async fn set_always_on_voice_muted_internal(
     state.always_on_voice_muted.store(muted, Ordering::SeqCst);
 
     if muted {
-        // Immediately stop any active auto-armed dictation session so Mute feels instantaneous.
-        let active_auto = {
-            let mut guard = state.live_dictation.lock();
-            if guard.as_ref().is_some_and(|s| s.auto_armed) {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(session) = active_auto {
+        // Immediately stop any active live dictation session (auto-armed or manual) so Mute
+        // silences the microphone instantaneously.
+        state.ptt_toggle_active.store(false, Ordering::Relaxed);
+        *state.ptt_pressed_at.lock() = None;
+        let active_session = state.live_dictation.lock().take();
+        if let Some(session) = active_session {
             session.stop_flag.store(true, Ordering::Relaxed);
             session.handle.abort();
             let typed = session.typed_text.lock().clone();
@@ -441,6 +438,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 || state.ptt_start_in_flight.load(Ordering::Relaxed)
                 || state.live_dictation.lock().is_some()
                 || state.anchor_pill_dictation.lock().is_some()
+                || state.voice_flag.lock().is_some()
             {
                 continue;
             }

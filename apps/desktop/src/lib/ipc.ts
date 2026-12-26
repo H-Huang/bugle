@@ -1,6 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import {
+  currentMonitor,
+  getCurrentWindow,
+  LogicalSize,
+  PhysicalPosition,
+} from "@tauri-apps/api/window";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type {
   AgentBriefSummary,
@@ -25,6 +30,8 @@ import type {
   InstalledTool,
   McpClientStatus,
   McpInstallResult,
+  MyDataOverview,
+  MyDataTimelineItem,
   PermissionStatus,
   RecentWindowEntry,
   RecordAssistMode,
@@ -132,11 +139,38 @@ export const api = {
       note: args?.note ?? null,
       seconds: args?.seconds ?? null,
     }),
+  toggleVoiceFlag: (args?: {
+    excerpt?: string | null;
+    seconds?: number | null;
+  }) =>
+    invoke<boolean>("toggle_voice_flag", {
+      excerpt: args?.excerpt ?? null,
+      seconds: args?.seconds ?? null,
+    }),
+  finishVoiceFlag: (noteOverride?: string | null) =>
+    invoke<boolean>("finish_voice_flag", {
+      noteOverride: noteOverride ?? null,
+    }),
+  cancelVoiceFlag: () => invoke<boolean>("cancel_voice_flag"),
   getDevRecorderStats: () =>
     invoke<DevRecorderStats>("get_dev_recorder_stats"),
   openDevRecorderFolder: () => invoke<void>("open_dev_recorder_folder"),
   clearDevRecorderClips: () =>
     invoke<DevRecorderStats>("clear_dev_recorder_clips"),
+  getMyDataOverview: () => invoke<MyDataOverview>("get_my_data_overview"),
+  queryMyDataTimeline: (args?: {
+    filter?: string | null;
+    query?: string | null;
+    limit?: number | null;
+  }) =>
+    invoke<MyDataTimelineItem[]>("query_my_data_timeline", {
+      filter: args?.filter ?? null,
+      query: args?.query ?? null,
+      limit: args?.limit ?? null,
+    }),
+  clearMyDataStore: (storeId: string) =>
+    invoke<MyDataOverview>("clear_my_data_store", { storeId }),
+  openMyDataPath: (path: string) => invoke<void>("open_my_data_path", { path }),
   getPermissions: () => invoke<PermissionStatus>("get_permissions"),
   requestPermission: (kind: string) =>
     invoke<PermissionStatus>("request_os_permission", { kind }),
@@ -330,25 +364,72 @@ export const api = {
       await navigator.clipboard.writeText(text);
     }
   },
-  setCompactMode: async (compact: boolean, compactHeight = 88) => {
+  setCompactMode: async (
+    compact: boolean,
+    compactHeight = 44,
+    compactWidth = 248
+  ) => {
     const reqId = ++compactReqSeq;
     try {
       const win = getCurrentWindow();
-      const [physSize, scale] = await Promise.all([
+      const [physSize, physPos, scale, monitor] = await Promise.all([
         win.innerSize(),
+        win.outerPosition().catch(() => null),
         win.scaleFactor(),
+        currentMonitor().catch(() => null),
       ]);
       if (reqId !== compactReqSeq) return;
-      const logicalWidth = Math.max(360, Math.round(physSize.width / scale));
+      const logicalWidth = Math.max(220, Math.round(physSize.width / scale));
       const logicalHeight = Math.round(physSize.height / scale);
+      const monLeft = monitor ? monitor.position.x : 0;
+      const monWidth = monitor ? monitor.size.width : 0;
+      const anchorRight =
+        physPos !== null &&
+        monitor !== null &&
+        monWidth > 0 &&
+        physPos.x + physSize.width / 2 > monLeft + monWidth / 2;
+      const clampPhysX = (rawX: number, targetPhysWidth: number) => {
+        const maxX = Math.max(monLeft, monLeft + monWidth - targetPhysWidth);
+        return Math.max(monLeft, Math.min(maxX, Math.round(rawX)));
+      };
+
       if (compact) {
         if (logicalHeight > 220) {
           savedExpandedSize = { width: logicalWidth, height: logicalHeight };
         }
-        await win.setSize(new LogicalSize(logicalWidth, compactHeight));
+        const targetWidth = Math.max(220, Math.round(compactWidth));
+        const targetHeight = Math.max(38, Math.round(compactHeight));
+        const targetPhysWidth = Math.round(targetWidth * scale);
+        await win.setSize(new LogicalSize(targetWidth, targetHeight));
+        if (
+          anchorRight &&
+          physPos !== null &&
+          targetPhysWidth !== physSize.width
+        ) {
+          const nextPhysX = clampPhysX(
+            physPos.x + (physSize.width - targetPhysWidth),
+            targetPhysWidth
+          );
+          await win.setPosition(new PhysicalPosition(nextPhysX, physPos.y));
+        }
       } else {
-        const targetWidth = savedExpandedSize?.width ?? logicalWidth;
+        const targetWidth = Math.max(
+          360,
+          savedExpandedSize?.width ?? Math.max(logicalWidth, 488)
+        );
         const targetHeight = savedExpandedSize?.height ?? 620;
+        const targetPhysWidth = Math.round(targetWidth * scale);
+        if (
+          anchorRight &&
+          physPos !== null &&
+          targetPhysWidth !== physSize.width
+        ) {
+          const nextPhysX = clampPhysX(
+            physPos.x + (physSize.width - targetPhysWidth),
+            targetPhysWidth
+          );
+          await win.setPosition(new PhysicalPosition(nextPhysX, physPos.y));
+        }
         await win.setSize(new LogicalSize(targetWidth, targetHeight));
       }
     } catch {

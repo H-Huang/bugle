@@ -91,6 +91,7 @@ extern "C" {
     fn hud_ax_is_focused_element_editable(pid: i32) -> i32;
     fn hud_ax_selected_text(pid: i32) -> *mut c_char;
     fn hud_ax_element_at_position(ax_x: f64, ax_y: f64, self_pid: i32) -> *mut c_char;
+    fn hud_ax_text_at_position(ax_x: f64, ax_y: f64, self_pid: i32) -> *mut c_char;
     fn hud_macos_start_interaction_monitor(self_pid: i32, cb: MacosInteractionCb);
     fn hud_macos_speech_transcribe_wav(
         wav_path: *const c_char,
@@ -430,6 +431,23 @@ pub fn ax_selected_text(pid: i32) -> Option<String> {
 pub fn ax_element_at_position(ax_x: f64, ax_y: f64, self_pid: u32) -> Option<String> {
     unsafe {
         let ptr = hud_ax_element_at_position(ax_x, ax_y, self_pid as i32);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ax_text_at_position(ax_x: f64, ax_y: f64, self_pid: u32) -> Option<String> {
+    unsafe {
+        let ptr = hud_ax_text_at_position(ax_x, ax_y, self_pid as i32);
         if ptr.is_null() {
             return None;
         }

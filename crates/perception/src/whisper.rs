@@ -13,7 +13,7 @@ use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
 
-pub const DEFAULT_WHISPER_MODEL_ID: &str = "base.en-q5_1";
+pub const DEFAULT_WHISPER_MODEL_ID: &str = "large-v3-turbo-q8_0";
 
 const HF_MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
@@ -45,11 +45,11 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     },
     ModelCatalogEntry {
         id: "base.en-q5_1",
-        label: "Base Q5 (English) — Recommended, Fast & Compact (~57 MB)",
+        label: "Base Q5 (English) — Fast & Compact (~57 MB)",
         filename: "ggml-base.en-q5_1.bin",
         size_mb: 57,
         multilingual: false,
-        recommended: true,
+        recommended: false,
     },
     ModelCatalogEntry {
         id: "base.en",
@@ -61,7 +61,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     },
     ModelCatalogEntry {
         id: "small.en-q5_1",
-        label: "Small Q5 (English) — Fast + Accurate Streaming (~181 MB)",
+        label: "Small Q5 (English) — Recommended Live Streaming (~181 MB)",
         filename: "ggml-small.en-q5_1.bin",
         size_mb: 181,
         multilingual: false,
@@ -109,7 +109,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     },
     ModelCatalogEntry {
         id: "large-v3-turbo-q5_0",
-        label: "Large v3 Turbo Q5 (Multilingual) — Recommended Polish (~547 MB)",
+        label: "Large v3 Turbo Q5 (Multilingual) — Compact Polish (~547 MB)",
         filename: "ggml-large-v3-turbo-q5_0.bin",
         size_mb: 547,
         multilingual: true,
@@ -117,11 +117,11 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     },
     ModelCatalogEntry {
         id: "large-v3-turbo-q8_0",
-        label: "Large v3 Turbo Q8 (Multilingual) — High Accuracy (~834 MB)",
+        label: "Large v3 Turbo Q8 (Multilingual) — Recommended Polish (~834 MB)",
         filename: "ggml-large-v3-turbo-q8_0.bin",
         size_mb: 834,
         multilingual: true,
-        recommended: false,
+        recommended: true,
     },
     ModelCatalogEntry {
         id: "large-v3-turbo",
@@ -469,7 +469,14 @@ fn is_english_language(raw: &str) -> bool {
 fn is_fast_streaming_model_id(id: &str) -> bool {
     matches!(
         id,
-        "tiny.en" | "tiny.en-q5_1" | "base.en" | "base.en-q5_1" | "base" | "base-q5_1"
+        "tiny.en"
+            | "tiny.en-q5_1"
+            | "base.en"
+            | "base.en-q5_1"
+            | "base"
+            | "base-q5_1"
+            | "small.en-q5_1"
+            | "small-q5_1"
     )
 }
 
@@ -477,8 +484,8 @@ fn is_fast_streaming_model_id(id: &str) -> bool {
 /// returning `(path, needs_download, model_id)`.
 ///
 /// - `streaming_model = None | Some("auto")`: automatically pairs heavier primary models
-///   (`large-v3-turbo-q5_0`, `small.en`, `small`, or custom paths) with `base.en` (English)
-///   or `base` (multilingual) for ~20-50ms live passes.
+///   (`large-v3-turbo-q8_0`, `large-v3-turbo`, `small.en`, `small`, or custom paths) with
+///   `small.en-q5_1` (English) or `small-q5_1` (multilingual) for fast, accurate live passes.
 /// - `streaming_model = Some("same" | "primary")`: disables Dual-Model and reuses the primary model.
 /// - `streaming_model = Some("<catalog-id>")`: uses that specific fast model for live passes.
 pub fn resolve_streaming_whisper_model_target(config: &SttConfig) -> (PathBuf, bool, String) {
@@ -512,9 +519,9 @@ pub fn resolve_streaming_whisper_model_target(config: &SttConfig) -> (PathBuf, b
     }
 
     let auto_id = if is_english_language(&config.language) {
-        "base.en-q5_1"
+        "small.en-q5_1"
     } else {
-        "base-q5_1"
+        "small-q5_1"
     };
     let entry = find_catalog_entry(auto_id);
     let path = whisper_models_dir().join(entry.filename);
@@ -567,9 +574,9 @@ fn resolve_streaming_whisper_model_path_only(config: &SttConfig) -> (PathBuf, St
     }
 
     let auto_id = if is_english_language(&config.language) {
-        "base.en-q5_1"
+        "small.en-q5_1"
     } else {
-        "base-q5_1"
+        "small-q5_1"
     };
     let entry = find_catalog_entry(auto_id);
     (
@@ -2255,21 +2262,21 @@ mod tests {
     #[test]
     fn resolves_dual_model_streaming_targets() {
         let mut cfg = SttConfig {
-            model: "large-v3-turbo-q5_0".to_string(),
+            model: "large-v3-turbo-q8_0".to_string(),
             language: "en-US".to_string(),
             streaming_model: None,
             ..SttConfig::default()
         };
-        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "base.en-q5_1");
+        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "small.en-q5_1");
         assert!(is_dual_model_active(&cfg));
 
         cfg.language = "auto".to_string();
-        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "base-q5_1");
+        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "small-q5_1");
 
         cfg.streaming_model = Some("same".to_string());
         assert_eq!(
             resolve_streaming_whisper_model_target(&cfg).2,
-            "large-v3-turbo-q5_0"
+            "large-v3-turbo-q8_0"
         );
         assert!(!is_dual_model_active(&cfg));
 
@@ -2277,9 +2284,9 @@ mod tests {
         assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "tiny.en-q5_1");
         assert!(is_dual_model_active(&cfg));
 
-        cfg.model = "base.en-q5_1".to_string();
+        cfg.model = "small.en-q5_1".to_string();
         cfg.streaming_model = None;
-        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "base.en-q5_1");
+        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "small.en-q5_1");
         assert!(!is_dual_model_active(&cfg));
 
         // Legacy FP16 `base.en` still works seamlessly as a fast streaming model.

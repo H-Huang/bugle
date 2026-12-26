@@ -16,6 +16,7 @@ impl SessionAdapter for ActiveTerminalAdapter {
     }
 
     async fn discover(&self) -> Result<Vec<DiscoveredSession>> {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut sessions = Vec::new();
         #[cfg(target_os = "macos")]
         {

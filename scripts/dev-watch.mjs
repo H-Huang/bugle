@@ -26,7 +26,7 @@ const REBUILD_DEBOUNCE_MS = Number.parseInt(
   process.env.DEV_REBUILD_DEBOUNCE_MS || "1800",
   10
 );
-const VITE_HOST = process.env.DEV_VITE_HOST || "127.0.0.1";
+const VITE_HOST = process.env.DEV_VITE_HOST || "localhost";
 const VITE_PORT = Number.parseInt(process.env.DEV_VITE_PORT || "1420", 10);
 const PASS_ARGS = process.argv.slice(2);
 
@@ -45,6 +45,7 @@ const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 let stopping = false;
 let currentChild = null; // legacy tauri-dev mode child
 let viteChild = null; // persistent Vite dev server
+let viteReadyPromise = null; // tracks in-flight persistent Vite startup
 let appChild = null; // currently running desktop binary
 let appStoppingForSwap = false;
 let buildChild = null; // currently running cargo build
@@ -502,7 +503,7 @@ function buildRuntimeEnvForApp() {
   return env;
 }
 
-function isPortListening(host, port) {
+function isSingleHostPortListening(host, port) {
   return new Promise((resolve) => {
     const socket = net.createConnection({ host, port });
     const done = (ok) => {
@@ -519,6 +520,20 @@ function isPortListening(host, port) {
     socket.once("timeout", () => done(false));
     socket.once("error", () => done(false));
   });
+}
+
+async function isPortListening(host, port) {
+  // Vite on macOS binds IPv6 `[::1]` by default when `server.host` is unset,
+  // while Linux/Windows or explicit configs may bind IPv4 `127.0.0.1`. Probe both
+  // for loopback hosts so startup never stalls waiting on the wrong address family.
+  const candidates =
+    host === "localhost" || host === "127.0.0.1" || host === "::1"
+      ? Array.from(new Set([host, "::1", "127.0.0.1"]))
+      : [host];
+  const results = await Promise.all(
+    candidates.map((h) => isSingleHostPortListening(h, port))
+  );
+  return results.some(Boolean);
 }
 
 async function waitForPort(host, port, timeoutMs = 20000) {
@@ -841,6 +856,9 @@ function runDebouncedBuild(reason) {
     if (code === 0) {
       log(`Build succeeded in ${secs}s — hot-swapping desktop binary.`);
       cancelPendingFix();
+      if (viteReadyPromise) {
+        await viteReadyPromise;
+      }
       await stopAppGracefully();
       if (!stopping) {
         launchDesktopBinary();
@@ -996,8 +1014,9 @@ async function runLegacyLoop() {
 }
 
 async function runDebouncedSupervisor() {
-  await ensurePersistentVite();
-  if (stopping) return;
+  viteReadyPromise = ensurePersistentVite().finally(() => {
+    viteReadyPromise = null;
+  });
   startRustWatchers();
   runDebouncedBuild("startup");
   // Keep process alive until SIGINT/SIGTERM
@@ -1015,7 +1034,9 @@ async function main() {
   log(
     `Starting Computer HUD dev supervisor: ${modeLabel} | ${dylibLabel} | ${fixLabel}`
   );
-  setImmediate(pruneStaleTargetDepsAsync);
+  // Defer stale artifact pruning past initial startup so synchronous stat scans
+  // never block Vite/Cargo launch.
+  setTimeout(pruneStaleTargetDepsAsync, 5000).unref();
 
   if (DEBOUNCE_MODE) {
     await runDebouncedSupervisor();
