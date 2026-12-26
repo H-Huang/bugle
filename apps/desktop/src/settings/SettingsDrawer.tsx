@@ -29,12 +29,15 @@ import { api } from "../lib/ipc";
 import { detectIsMac, formatHotkey, pasteShortcutLabel } from "../lib/platform";
 import type {
   AgentTargetKind,
+  AnchorLocalModelStatus,
+  AnchorPillSettings,
   AppSettings,
   AudioInputDeviceInfo,
   DashcamSettings,
   DashcamStatus,
   DevRecorderStats,
   DiscoveredSession,
+  EmbeddedLlmModelInfo,
   HotkeyConfig,
   InstalledTool,
   McpClientStatus,
@@ -77,6 +80,31 @@ const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
   saveRawAudioInClips: false,
 };
 
+const DEFAULT_ANCHOR_LOCAL_MODEL = {
+  provider: "embedded" as ProviderKind,
+  model: "qwen2.5-1.5b-q4",
+  baseUrl: null as string | null,
+  temperature: 0.2,
+  maxTokens: 480,
+};
+
+const ANCHOR_LOCAL_MODEL_PRESETS = [
+  "qwen2.5:3b",
+  "qwen3:4b",
+  "llama3.2:3b",
+  "gemma3:4b",
+  "qwen2.5:7b",
+];
+
+const DEFAULT_ANCHOR_PILL_SETTINGS: AnchorPillSettings = {
+  enabled: true,
+  highlightToAsk: true,
+  ambientPill: true,
+  dwellMs: 1800,
+  preAnswer: true,
+  localModel: DEFAULT_ANCHOR_LOCAL_MODEL,
+};
+
 const DEFAULT_AUDIO_APP_SUGGESTIONS = [
   "Spotify",
   "Music",
@@ -104,6 +132,7 @@ const PRIMARY_MODEL_PRESETS: Record<ProviderKind, string[]> = {
   gemini: ["gemini-2.5-flash", "gemini-2.5-pro"],
   ollama: ["qwen2.5vl:7b", "llama3.2-vision:11b"],
   openAiCompatible: ["gpt-4o"],
+  embedded: ["qwen2.5-1.5b-q4", "qwen2.5-0.5b-q4", "qwen2.5-3b-q4"],
 };
 
 const SHORTCUT_DEFINITIONS: Array<{
@@ -120,10 +149,17 @@ const SHORTCUT_DEFINITIONS: Array<{
   },
   {
     key: "sendAsk",
-    label: "Send Spoken Ask",
+    label: "Send Now (Voice / Auto-Submit)",
     description:
-      "Send your spoken Ask HUD question when not typing into an input box (active only while Ask HUD is listening)",
+      "Immediately submit your spoken Ask HUD question or live-dictated prompt without waiting for the Smart Turn countdown",
     defaultValue: "Alt+Enter",
+  },
+  {
+    key: "cancelAutoSend",
+    label: "Cancel Smart Auto-Send",
+    description:
+      "Abort an active Smart Turn countdown and keep your draft untouched (armed ONLY while a countdown is ticking)",
+    defaultValue: "Escape",
   },
   {
     key: "pasteScreenshot",
@@ -286,6 +322,88 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
   // Auxiliary data
   const [recentAppNames, setRecentAppNames] = useState<string[]>([]);
+  const [anchorLocalStatus, setAnchorLocalStatus] =
+    useState<AnchorLocalModelStatus | null>(null);
+  const [anchorProbeLoading, setAnchorProbeLoading] = useState(false);
+  const [embeddedLlmModels, setEmbeddedLlmModels] = useState<
+    EmbeddedLlmModelInfo[]
+  >([]);
+  const [downloadingEmbeddedLlmId, setDownloadingEmbeddedLlmId] = useState<
+    string | null
+  >(null);
+  const [embeddedLlmProgress, setEmbeddedLlmProgress] = useState<{
+    modelId: string;
+    downloadedBytes: number;
+    totalBytes?: number | null;
+  } | null>(null);
+  const [embeddedLlmError, setEmbeddedLlmError] = useState<string | null>(null);
+
+  const probeAnchorLocal = useCallback(async () => {
+    setAnchorProbeLoading(true);
+    try {
+      const st = await api.probeAnchorLocalModel();
+      setAnchorLocalStatus(st);
+    } catch {
+      setAnchorLocalStatus(null);
+    } finally {
+      setAnchorProbeLoading(false);
+    }
+  }, []);
+
+  const refreshEmbeddedLlmModels = useCallback(async () => {
+    if (typeof api.listEmbeddedLlmModels !== "function") return;
+    try {
+      const models = await api.listEmbeddedLlmModels();
+      if (Array.isArray(models)) {
+        setEmbeddedLlmModels(models);
+      }
+    } catch {
+      // Ignore outside Tauri
+    }
+  }, []);
+
+  const handleDownloadEmbeddedLlm = useCallback(
+    async (modelId: string) => {
+      setEmbeddedLlmError(null);
+      setDownloadingEmbeddedLlmId(modelId);
+      setEmbeddedLlmProgress({
+        modelId,
+        downloadedBytes: 0,
+        totalBytes: null,
+      });
+      try {
+        await api.downloadEmbeddedLlmModel(modelId);
+        await refreshEmbeddedLlmModels();
+        await probeAnchorLocal();
+      } catch (err) {
+        setEmbeddedLlmError(
+          err instanceof Error ? err.message : String(err)
+        );
+      } finally {
+        setDownloadingEmbeddedLlmId(null);
+        setEmbeddedLlmProgress(null);
+      }
+    },
+    [probeAnchorLocal, refreshEmbeddedLlmModels]
+  );
+
+  const handleDeleteEmbeddedLlm = useCallback(
+    async (modelId: string) => {
+      setEmbeddedLlmError(null);
+      try {
+        const models = await api.deleteEmbeddedLlmModel(modelId);
+        if (Array.isArray(models)) {
+          setEmbeddedLlmModels(models);
+        }
+        await probeAnchorLocal();
+      } catch (err) {
+        setEmbeddedLlmError(
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    },
+    [probeAnchorLocal]
+  );
   const [voiceDatasetStats, setVoiceDatasetStats] =
     useState<VoiceDatasetStats | null>(null);
   const [clearingDataset, setClearingDataset] = useState(false);
@@ -315,6 +433,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const [mcpSnippet, setMcpSnippet] = useState("");
   const [copiedSnippet, triggerCopiedSnippet] = useTransientFlag(1600);
   const [whisperModels, setWhisperModels] = useState<WhisperModelInfo[]>([]);
+  const [smartTurnStatus, setSmartTurnStatus] = useState<{
+    available: boolean;
+    filename: string;
+  } | null>(null);
   const [audioInputDevices, setAudioInputDevices] = useState<
     AudioInputDeviceInfo[]
   >([]);
@@ -514,6 +636,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   // Lazy-fetch tab-specific backend data
   useEffect(() => {
     let disposed = false;
+    if (tab === "dashcam") {
+      void refreshEmbeddedLlmModels();
+      void probeAnchorLocal();
+    }
     if (tab === "agents" || tab === "developer") {
       api
         .getMcpConfigSnippet()
@@ -545,6 +671,15 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           if (!disposed) setWhisperModels(models);
         })
         .catch(() => {});
+      if (typeof api.getSmartTurnStatus === "function") {
+        Promise.resolve(api.getSmartTurnStatus())
+          .then((status) => {
+            if (!disposed && status && typeof status.available === "boolean") {
+              setSmartTurnStatus(status);
+            }
+          })
+          .catch(() => {});
+      }
       api
         .listAudioInputDevices()
         .then((devices) => {
@@ -567,7 +702,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     return () => {
       disposed = true;
     };
-  }, [tab]);
+  }, [tab, probeAnchorLocal, refreshEmbeddedLlmModels]);
 
   // Whisper download progress events
   useEffect(() => {
@@ -576,6 +711,27 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     api
       .onHudEvent((evt) => {
         if (disposed) return;
+        if (evt.type === "embeddedLlmDownloadProgress") {
+          const d = evt.data;
+          if (d.error) {
+            setEmbeddedLlmError(d.error);
+            setDownloadingEmbeddedLlmId(null);
+            setEmbeddedLlmProgress(null);
+          } else if (d.done) {
+            setDownloadingEmbeddedLlmId(null);
+            setEmbeddedLlmProgress(null);
+            void refreshEmbeddedLlmModels();
+            void probeAnchorLocal();
+          } else {
+            setEmbeddedLlmError(null);
+            setDownloadingEmbeddedLlmId(d.modelId);
+            setEmbeddedLlmProgress({
+              modelId: d.modelId,
+              downloadedBytes: d.downloadedBytes,
+              totalBytes: d.totalBytes,
+            });
+          }
+        }
         if (evt.type === "whisperDownloadProgress") {
           const d = evt.data;
           if (d.error) {
@@ -1177,6 +1333,463 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     }
                   />
                 </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="On-Page Anchor Pill"
+                description="A quiet floating pill anchored to your active app—highlight any term to explain it, or glance at one tailored question in the bottom-right corner."
+              >
+                <SettingRow
+                  settingId="anchor-pill-enabled"
+                  highlighted={highlightedSettingId === "anchor-pill-enabled"}
+                  title="Enable floating Anchor Pill"
+                  description="Respects Stealth mode and Privacy Guard; dismisses with Esc or ×."
+                >
+                  <ToggleSwitch
+                    tone="purple"
+                    ariaLabel="Enable floating Anchor Pill"
+                    checked={draft.anchorPill?.enabled ?? true}
+                    onChange={(enabled) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        anchorPill: {
+                          ...DEFAULT_ANCHOR_PILL_SETTINGS,
+                          ...(prev.anchorPill ?? {}),
+                          enabled,
+                        },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                {(draft.anchorPill?.enabled ?? true) && (
+                  <>
+                    <SettingRow
+                      title="Highlight-to-Ask"
+                      description="Float a compact Explain / In context / Ask… pill right above text you highlight in any app."
+                    >
+                      <ToggleSwitch
+                        tone="purple"
+                        ariaLabel="Highlight-to-Ask"
+                        checked={draft.anchorPill?.highlightToAsk ?? true}
+                        onChange={(highlightToAsk) =>
+                          commitDraft((prev) => ({
+                            ...prev,
+                            anchorPill: {
+                              ...DEFAULT_ANCHOR_PILL_SETTINGS,
+                              ...(prev.anchorPill ?? {}),
+                              highlightToAsk,
+                            },
+                          }))
+                        }
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Ambient corner pill"
+                      description="After dwelling ~1.8 s on code, an article, or a thread, show one concrete question at the bottom-right."
+                    >
+                      <ToggleSwitch
+                        tone="purple"
+                        ariaLabel="Ambient corner pill"
+                        checked={draft.anchorPill?.ambientPill ?? true}
+                        onChange={(ambientPill) =>
+                          commitDraft((prev) => ({
+                            ...prev,
+                            anchorPill: {
+                              ...DEFAULT_ANCHOR_PILL_SETTINGS,
+                              ...(prev.anchorPill ?? {}),
+                              ambientPill,
+                            },
+                          }))
+                        }
+                      />
+                    </SettingRow>
+
+                    {(draft.anchorPill?.ambientPill ?? true) && (
+                      <SettingRow
+                        title="Pre-answer top question in background"
+                        description="Runs strictly on your local open-source model so clicking the corner pill opens an instant 0 ms answer with zero cloud API cost."
+                      >
+                        <ToggleSwitch
+                          tone="purple"
+                          ariaLabel="Pre-answer top question in background"
+                          checked={draft.anchorPill?.preAnswer ?? true}
+                          onChange={(preAnswer) =>
+                            commitDraft((prev) => ({
+                              ...prev,
+                              anchorPill: {
+                                ...DEFAULT_ANCHOR_PILL_SETTINGS,
+                                ...(prev.anchorPill ?? {}),
+                                preAnswer,
+                              },
+                            }))
+                          }
+                        />
+                      </SettingRow>
+                    )}
+
+                    <SettingRow
+                      title="Bundled Local Open-Source Model"
+                      description="Standalone zero-dependency Apple Metal GGUF engine built right into Computer HUD — no Ollama or cloud API keys required."
+                      vertical
+                    >
+                      {(() => {
+                        const localModel = {
+                          ...DEFAULT_ANCHOR_LOCAL_MODEL,
+                          ...(draft.anchorPill?.localModel ?? {}),
+                        };
+                        const providerVal: "embedded" | "ollama" | "openAiCompatible" =
+                          localModel.provider === "ollama"
+                            ? "ollama"
+                            : localModel.provider === "openAiCompatible"
+                              ? "openAiCompatible"
+                              : "embedded";
+                        const updateLocalModel = (
+                          patch: Partial<typeof localModel>
+                        ) =>
+                          commitDraft((prev) => ({
+                            ...prev,
+                            anchorPill: {
+                              ...DEFAULT_ANCHOR_PILL_SETTINGS,
+                              ...(prev.anchorPill ?? {}),
+                              localModel: {
+                                ...DEFAULT_ANCHOR_LOCAL_MODEL,
+                                ...(prev.anchorPill?.localModel ?? {}),
+                                ...patch,
+                              },
+                            },
+                          }));
+                        const presetChips = Array.from(
+                          new Set([
+                            ...(anchorLocalStatus?.availableModels ?? []),
+                            ...ANCHOR_LOCAL_MODEL_PRESETS,
+                          ])
+                        ).slice(0, 7);
+
+                        return (
+                          <div className="space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/25 px-2.5 py-2">
+                              <div className="min-w-0 text-[11px]">
+                                {anchorLocalStatus?.reachable ? (
+                                  <span className="font-medium text-emerald-300">
+                                    {providerVal === "embedded"
+                                      ? "Ready on Metal GPU"
+                                      : "Connected"}{" "}
+                                    ·{" "}
+                                    {anchorLocalStatus.resolvedModel ??
+                                      localModel.model}
+                                  </span>
+                                ) : anchorLocalStatus ? (
+                                  <span className="text-amber-300">
+                                    {anchorLocalStatus.error ??
+                                      "Local runtime not ready"}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">
+                                    100% on-device · zero external dependencies
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void refreshEmbeddedLlmModels();
+                                  void probeAnchorLocal();
+                                }}
+                                disabled={anchorProbeLoading}
+                                className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.06] px-2 py-1 text-[10.5px] font-medium text-slate-200 transition hover:bg-white/[0.12] disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`h-3 w-3 ${
+                                    anchorProbeLoading ? "animate-spin" : ""
+                                  }`}
+                                />
+                                <span>Check</span>
+                              </button>
+                            </div>
+
+                            <div
+                              className={
+                                providerVal === "embedded"
+                                  ? "space-y-1"
+                                  : "grid grid-cols-2 gap-2"
+                              }
+                            >
+                              <div className="space-y-1">
+                                <label className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                                  Local Runtime
+                                </label>
+                                <select
+                                  value={providerVal}
+                                  onChange={(e) => {
+                                    const nextProvider = e.target
+                                      .value as ProviderKind;
+                                    if (nextProvider === "embedded") {
+                                      updateLocalModel({
+                                        provider: "embedded",
+                                        model: "qwen2.5-1.5b-q4",
+                                        baseUrl: null,
+                                      });
+                                    } else {
+                                      updateLocalModel({
+                                        provider: nextProvider,
+                                        model:
+                                          localModel.model.endsWith("-q4") ||
+                                          !localModel.model.trim()
+                                            ? "qwen2.5:3b"
+                                            : localModel.model,
+                                        baseUrl:
+                                          nextProvider === "ollama"
+                                            ? "http://127.0.0.1:11434"
+                                            : "http://127.0.0.1:1234/v1",
+                                      });
+                                    }
+                                  }}
+                                  className="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11.5px] text-slate-100 outline-none focus:border-purple-400/60"
+                                >
+                                  <option value="embedded">
+                                    Built-in (Bundled Metal GGUF — Zero Setup)
+                                  </option>
+                                  <option value="ollama">
+                                    Ollama (external local server)
+                                  </option>
+                                  <option value="openAiCompatible">
+                                    LM Studio / llama.cpp / MLX (localhost)
+                                  </option>
+                                </select>
+                              </div>
+
+                              {providerVal !== "embedded" && (
+                                <div className="space-y-1">
+                                  <label className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                                    Localhost Base URL
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={localModel.baseUrl ?? ""}
+                                    onChange={(e) =>
+                                      updateLocalModel({
+                                        baseUrl: e.target.value,
+                                      })
+                                    }
+                                    placeholder={
+                                      providerVal === "ollama"
+                                        ? "http://127.0.0.1:11434"
+                                        : "http://127.0.0.1:1234/v1"
+                                    }
+                                    className="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-purple-400/60"
+                                  />
+                                </div>
+                              )}
+                            </div>
+
+                            {providerVal === "embedded" ? (
+                              <div className="space-y-1.5">
+                                <label className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                                  Built-in Open-Weight Models (Apache-2.0)
+                                </label>
+                                {embeddedLlmError && (
+                                  <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[10.5px] text-rose-200">
+                                    {embeddedLlmError}
+                                  </div>
+                                )}
+                                <div className="space-y-1.5">
+                                  {(embeddedLlmModels.length > 0
+                                    ? embeddedLlmModels
+                                    : [
+                                        {
+                                          id: "qwen2.5-0.5b-q4",
+                                          label:
+                                            "Qwen2.5 0.5B Instruct (Ultra-Light, ~491 MB)",
+                                          filename:
+                                            "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                                          sizeMb: 491,
+                                          recommended: false,
+                                          downloaded: false,
+                                          path: "",
+                                        },
+                                        {
+                                          id: "qwen2.5-1.5b-q4",
+                                          label:
+                                            "Qwen2.5 1.5B Instruct (Recommended, ~1.1 GB)",
+                                          filename:
+                                            "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                                          sizeMb: 1120,
+                                          recommended: true,
+                                          downloaded: false,
+                                          path: "",
+                                        },
+                                        {
+                                          id: "qwen2.5-3b-q4",
+                                          label:
+                                            "Qwen2.5 3B Instruct (Higher Quality, ~2.1 GB)",
+                                          filename:
+                                            "qwen2.5-3b-instruct-q4_k_m.gguf",
+                                          sizeMb: 2100,
+                                          recommended: false,
+                                          downloaded: false,
+                                          path: "",
+                                        },
+                                      ]
+                                  ).map((m) => {
+                                    const isSelected = localModel.model === m.id;
+                                    const isDownloading =
+                                      downloadingEmbeddedLlmId === m.id;
+                                    const pct =
+                                      isDownloading &&
+                                      embeddedLlmProgress?.totalBytes
+                                        ? Math.min(
+                                            100,
+                                            Math.round(
+                                              (embeddedLlmProgress.downloadedBytes /
+                                                embeddedLlmProgress.totalBytes) *
+                                                100
+                                            )
+                                          )
+                                        : null;
+                                    return (
+                                      <div
+                                        key={m.id}
+                                        className={`rounded-lg border px-2.5 py-2 transition ${
+                                          isSelected
+                                            ? "border-purple-400/50 bg-purple-500/10"
+                                            : "border-white/10 bg-black/25 hover:border-white/20"
+                                        }`}
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              updateLocalModel({
+                                                provider: "embedded",
+                                                model: m.id,
+                                                baseUrl: null,
+                                              })
+                                            }
+                                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                          >
+                                            <span
+                                              className={`h-2.5 w-2.5 shrink-0 rounded-full border ${
+                                                isSelected
+                                                  ? "border-purple-300 bg-purple-400"
+                                                  : "border-slate-500 bg-transparent"
+                                              }`}
+                                            />
+                                            <div className="min-w-0">
+                                              <div className="truncate text-[11px] font-medium text-slate-100">
+                                                {m.label}
+                                              </div>
+                                              <div className="font-mono text-[9.5px] text-slate-400">
+                                                {m.id} · {m.sizeMb} MB
+                                              </div>
+                                            </div>
+                                          </button>
+
+                                          <div className="flex shrink-0 items-center gap-1.5">
+                                            {m.downloaded ? (
+                                              <>
+                                                <span className="rounded-full border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-200">
+                                                  Ready
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    void handleDeleteEmbeddedLlm(
+                                                      m.id
+                                                    )
+                                                  }
+                                                  title="Delete downloaded weights"
+                                                  className="rounded-md p-1 text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300"
+                                                >
+                                                  <Trash2 className="h-3 w-3" />
+                                                </button>
+                                              </>
+                                            ) : isDownloading ? (
+                                              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-purple-200">
+                                                <Loader2 className="h-3 w-3 animate-spin" />
+                                                {pct !== null
+                                                  ? `${pct}%`
+                                                  : "Downloading…"}
+                                              </span>
+                                            ) : (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  void handleDownloadEmbeddedLlm(
+                                                    m.id
+                                                  )
+                                                }
+                                                disabled={
+                                                  downloadingEmbeddedLlmId !==
+                                                  null
+                                                }
+                                                className="inline-flex items-center gap-1 rounded-md border border-purple-400/35 bg-purple-500/15 px-2 py-1 text-[10px] font-medium text-purple-100 transition hover:bg-purple-500/25 disabled:opacity-50"
+                                              >
+                                                <Download className="h-3 w-3" />
+                                                <span>Download</span>
+                                              </button>
+                                            )}
+                                          </div>
+                                        </div>
+                                        {isDownloading && (
+                                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                                            <div
+                                              className="h-full rounded-full bg-purple-400 transition-all duration-200"
+                                              style={{
+                                                width: `${pct ?? 12}%`,
+                                              }}
+                                            />
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="space-y-1.5">
+                                <label className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                                  Model ID
+                                </label>
+                                <input
+                                  type="text"
+                                  value={localModel.model}
+                                  onChange={(e) =>
+                                    updateLocalModel({ model: e.target.value })
+                                  }
+                                  placeholder="qwen2.5:3b"
+                                  className="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 font-mono text-[11.5px] text-slate-100 placeholder-slate-500 outline-none focus:border-purple-400/60"
+                                />
+                                <div className="flex flex-wrap gap-1.5">
+                                  {presetChips.map((m) => {
+                                    const active = localModel.model === m;
+                                    return (
+                                      <button
+                                        key={m}
+                                        type="button"
+                                        onClick={() =>
+                                          updateLocalModel({ model: m })
+                                        }
+                                        className={`rounded-full border px-2 py-0.5 font-mono text-[10px] transition ${
+                                          active
+                                            ? "border-purple-400/60 bg-purple-500/20 text-purple-200"
+                                            : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-white/20 hover:text-white"
+                                        }`}
+                                      >
+                                        {m}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </SettingRow>
+                  </>
+                )}
               </SettingCard>
 
               <SettingCard
@@ -1954,6 +2567,130 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       }))
                     }
                   />
+                </SettingRow>
+
+                <SettingRow
+                  settingId="voice-ask-auto-send"
+                  highlighted={highlightedSettingId === "voice-ask-auto-send"}
+                  title="Smart Auto-Send (Ask Mode)"
+                  description="Automatically sends your question in Ask mode once you finish speaking using local prosody + linguistic completeness, with a cancellable countdown. Keep speaking to cancel or add more."
+                  vertical
+                  badge={
+                    <ToggleSwitch
+                      tone="sky"
+                      ariaLabel="Smart Auto-Send (Ask Mode)"
+                      checked={draft.stt.askAutoSendEnabled ?? true}
+                      onChange={(askAutoSendEnabled) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          stt: { ...prev.stt, askAutoSendEnabled },
+                        }))
+                      }
+                    />
+                  }
+                >
+                  {(draft.stt.askAutoSendEnabled ?? true) && (
+                    <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium ${
+                          smartTurnStatus?.available
+                            ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                            : "border-sky-400/30 bg-sky-500/12 text-sky-200"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            smartTurnStatus?.available
+                              ? "bg-emerald-400"
+                              : "bg-sky-400"
+                          }`}
+                        />
+                        {smartTurnStatus?.available
+                          ? "Smart Turn v3 ready · 8.7 MB local ONNX (BSD-2-Clause)"
+                          : "Linguistic turn scoring active · Smart Turn v3 downloads automatically"}
+                      </span>
+                    </div>
+                  )}
+                </SettingRow>
+
+                <SettingRow
+                  settingId="voice-dictation-auto-submit"
+                  highlighted={highlightedSettingId === "voice-dictation-auto-submit"}
+                  title="Smart Auto-Submit in AI Apps (Orca, Claude, ChatGPT)"
+                  description="Uses Smart Turn v3 end-of-turn detection to press Enter automatically in allowlisted AI/agent apps with a cancellable countdown. Slack & terminals stay keyword-only; code editors never auto-submit."
+                  vertical
+                  badge={
+                    <ToggleSwitch
+                      tone="sky"
+                      ariaLabel="Smart Auto-Submit in AI Apps"
+                      checked={draft.stt.dictationAutoSubmitEnabled ?? true}
+                      onChange={(dictationAutoSubmitEnabled) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          stt: { ...prev.stt, dictationAutoSubmitEnabled },
+                        }))
+                      }
+                    />
+                  }
+                >
+                  {(draft.stt.dictationAutoSubmitEnabled ?? true) && (
+                    <div className="space-y-2.5 pt-1">
+                      <label className="flex items-center justify-between gap-3 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-2">
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-medium text-slate-200">
+                            Accelerate on context switch
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            Switching to another app or Orca pane while the countdown is ticking submits the previous prompt immediately without stealing focus.
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          tone="sky"
+                          ariaLabel="Accelerate on context switch"
+                          checked={draft.stt.autoSubmitAccelerateOnSwitch ?? true}
+                          onChange={(autoSubmitAccelerateOnSwitch) =>
+                            commitDraft((prev) => ({
+                              ...prev,
+                              stt: { ...prev.stt, autoSubmitAccelerateOnSwitch },
+                            }))
+                          }
+                        />
+                      </label>
+                      <div>
+                        <label className="mb-1 block text-[10px] font-medium text-slate-400">
+                          Allowlisted AI / prompt apps (comma-separated)
+                        </label>
+                        <input
+                          type="text"
+                          value={(
+                            draft.stt.dictationAutoSubmitApps ?? [
+                              "Orca",
+                              "Claude",
+                              "ChatGPT",
+                              "Cursor",
+                              "Antigravity",
+                              "Windsurf",
+                              "Perplexity",
+                              "Raycast",
+                              "Spotlight",
+                            ]
+                          ).join(", ")}
+                          onChange={(e) => {
+                            const list = e.target.value
+                              .split(",")
+                              .map((s) => s.trim())
+                              .filter(Boolean);
+                            commitDraft((prev) => ({
+                              ...prev,
+                              stt: { ...prev.stt, dictationAutoSubmitApps: list },
+                            }));
+                          }}
+                          placeholder="Orca, Claude, ChatGPT, Cursor"
+                          className="w-full rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </SettingRow>
 
                 <SettingRow
@@ -2996,7 +3733,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                   : provider === "gemini"
                                     ? "gemini-2.5-flash"
                                     : provider === "ollama"
-                                      ? "qwen2.5vl:3b"
+                                      ? "qwen2.5vl:7b"
                                       : "gpt-4o-mini";
                               const defaultBase =
                                 provider === "ollama"

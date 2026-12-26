@@ -1,0 +1,671 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import {
+  ArrowUpRight,
+  Check,
+  Copy,
+  Loader2,
+  Mic,
+  Minimize2,
+  Send,
+  Sparkles,
+  Square,
+  X,
+} from "lucide-react";
+import { api } from "../lib/ipc";
+import type { AnchorPillPayload, AnchorPillVoiceEvent } from "../types";
+
+function mergeDictatedText(base: string, spoken: string): string {
+  const trimmed = spoken.trim();
+  if (!trimmed) return base;
+  if (!base.trim()) return trimmed;
+  return /\s$/.test(base) ? `${base}${trimmed}` : `${base} ${trimmed}`;
+}
+
+export interface AnchorPillAppProps {
+  /** Optional initial state for deterministic testing or previewing without Tauri IPC. */
+  initialPayload?: AnchorPillPayload | null;
+}
+
+export default function AnchorPillApp({
+  initialPayload = null,
+}: AnchorPillAppProps) {
+  const [payload, setPayload] = useState<AnchorPillPayload | null>(
+    initialPayload
+  );
+  const [customInput, setCustomInput] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [voiceState, setVoiceState] = useState<AnchorPillVoiceEvent["state"]>("idle");
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const voiceMsgTimerRef = useRef<number | null>(null);
+  const dictationBaseRef = useRef<string | null>(null);
+  const customInputRef = useRef("");
+  customInputRef.current = customInput;
+
+  useEffect(() => {
+    if (initialPayload !== null) {
+      setPayload(initialPayload);
+      return;
+    }
+
+    let active = true;
+    let unlistenState: (() => void) | null = null;
+    let unlistenDelta: (() => void) | null = null;
+
+    api
+      .getAnchorPillState()
+      .then((st) => {
+        if (active && st && st.mode !== "hidden") {
+          setPayload(st);
+        }
+      })
+      .catch(() => {
+        // Ignore in non-Tauri preview
+      });
+
+    api
+      .onAnchorPillState((next) => {
+        if (!active) return;
+        if (next.mode === "hidden") {
+          setPayload(null);
+          setCustomInput("");
+        } else {
+          setPayload(next);
+        }
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenState = fn;
+        }
+      })
+      .catch(() => {});
+
+    api
+      .onAnchorPillDelta(({ id, delta }) => {
+        if (!active) return;
+        setPayload((prev) => {
+          if (!prev || prev.id !== id) return prev;
+          return {
+            ...prev,
+            streaming: true,
+            answerMarkdown: prev.answerMarkdown + delta,
+          };
+        });
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenDelta = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlistenState?.();
+      unlistenDelta?.();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      if (voiceMsgTimerRef.current !== null) {
+        window.clearTimeout(voiceMsgTimerRef.current);
+      }
+    };
+  }, [initialPayload]);
+
+  // Listen to targeted Anchor Pill voice dictation events (streams straight into the pill's text box).
+  useEffect(() => {
+    let active = true;
+    let unlistenVoice: (() => void) | null = null;
+
+    const scrollInputToEnd = () => {
+      window.setTimeout(() => {
+        const el = inputRef.current;
+        if (!el) return;
+        if (document.activeElement !== el) {
+          el.focus();
+        }
+        el.scrollLeft = el.scrollWidth;
+      }, 0);
+    };
+
+    const scheduleClearVoiceMessage = (ms: number) => {
+      if (voiceMsgTimerRef.current !== null) {
+        window.clearTimeout(voiceMsgTimerRef.current);
+      }
+      voiceMsgTimerRef.current = window.setTimeout(() => {
+        setVoiceMessage(null);
+      }, ms);
+    };
+
+    api
+      .onAnchorPillVoice((evt) => {
+        if (!active) return;
+        if (voiceMsgTimerRef.current !== null) {
+          window.clearTimeout(voiceMsgTimerRef.current);
+          voiceMsgTimerRef.current = null;
+        }
+        if (evt.state === "listening") {
+          if (dictationBaseRef.current === null) {
+            dictationBaseRef.current = customInputRef.current;
+          }
+          setVoiceState("listening");
+          if (typeof evt.level === "number") {
+            setVoiceLevel(evt.level);
+          }
+          if (evt.message !== undefined) {
+            setVoiceMessage(evt.message ?? null);
+          }
+          if (typeof evt.partialText === "string" && evt.partialText.trim()) {
+            const next = mergeDictatedText(
+              dictationBaseRef.current,
+              evt.partialText
+            );
+            setCustomInput(next);
+            scrollInputToEnd();
+          }
+        } else if (evt.state === "transcribing") {
+          setVoiceState("transcribing");
+          setVoiceLevel(0);
+          setVoiceMessage(evt.message ?? "Finishing…");
+        } else if (evt.state === "idle") {
+          const base = dictationBaseRef.current ?? customInputRef.current;
+          if (typeof evt.finalText === "string" && evt.finalText.trim()) {
+            const next = mergeDictatedText(base, evt.finalText);
+            setCustomInput(next);
+            scrollInputToEnd();
+          }
+          dictationBaseRef.current = null;
+          setVoiceState("idle");
+          setVoiceLevel(0);
+          const msg = evt.message ?? null;
+          setVoiceMessage(msg);
+          if (msg) {
+            scheduleClearVoiceMessage(2400);
+          }
+        } else if (evt.state === "error") {
+          dictationBaseRef.current = null;
+          setVoiceState("error");
+          setVoiceLevel(0);
+          setVoiceMessage(evt.message ?? "Dictation failed");
+          scheduleClearVoiceMessage(3600);
+        }
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenVoice = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlistenVoice?.();
+    };
+  }, []);
+
+  const handleDismiss = useCallback(() => {
+    dictationBaseRef.current = null;
+    setVoiceState("idle");
+    setVoiceLevel(0);
+    setVoiceMessage(null);
+    setPayload(null);
+    setCustomInput("");
+    void api.anchorPillDismiss();
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        handleDismiss();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleDismiss]);
+
+  const handleExpandAmbient = useCallback(async () => {
+    if (!payload) return;
+    if (payload.answerMarkdown.trim().length > 0 && payload.cached) {
+      const next = await api.anchorPillSetExpanded(true, false);
+      if (next) setPayload(next);
+    } else {
+      const next = await api.anchorPillAsk({
+        question: payload.primaryQuestion,
+        lens: "ambient",
+      });
+      if (next) setPayload(next);
+    }
+  }, [payload]);
+
+  const handleCollapse = useCallback(async () => {
+    const next = await api.anchorPillSetExpanded(false, false);
+    if (next) setPayload(next);
+  }, []);
+
+  const handleHighlightAction = useCallback(
+    async (lens: "explain" | "inContext" | "custom") => {
+      if (!payload) return;
+      const sel = payload.selectedText?.trim() || "";
+      if (lens === "custom") {
+        const next = await api.anchorPillSetExpanded(true, true);
+        if (next) setPayload(next);
+        window.setTimeout(() => inputRef.current?.focus(), 40);
+        return;
+      }
+      const question =
+        lens === "explain"
+          ? `Explain "${sel}"`
+          : `How does "${sel}" apply in this context?`;
+      const next = await api.anchorPillAsk({ question, lens });
+      if (next) setPayload(next);
+    },
+    [payload]
+  );
+
+  const handleAskQuestion = useCallback(
+    async (question: string, lens: "ambient" | "custom" = "custom") => {
+      const trimmed = question.trim();
+      if (!trimmed) return;
+      setCustomInput("");
+      const next = await api.anchorPillAsk({ question: trimmed, lens });
+      if (next) setPayload(next);
+    },
+    []
+  );
+
+  const handleSubmitFollowup = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      if (voiceState === "listening" || voiceState === "transcribing") {
+        dictationBaseRef.current = null;
+        setVoiceState("idle");
+        setVoiceLevel(0);
+        setVoiceMessage(null);
+        void api.anchorPillCancelDictation();
+      }
+      void handleAskQuestion(customInput, "custom");
+    },
+    [customInput, handleAskQuestion, voiceState]
+  );
+
+  const handleFocusInput = useCallback(() => {
+    void api.anchorPillSetInputFocused(true);
+  }, []);
+
+  const handleBlurInput = useCallback(() => {
+    void api.anchorPillSetInputFocused(false);
+  }, []);
+
+  const handleInputChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      if (voiceState === "listening") {
+        dictationBaseRef.current = null;
+        setVoiceState("idle");
+        setVoiceLevel(0);
+        setVoiceMessage(null);
+        void api.anchorPillCancelDictation();
+      }
+      setCustomInput(e.target.value);
+    },
+    [voiceState]
+  );
+
+  const handleToggleDictation = useCallback(() => {
+    inputRef.current?.focus();
+    void api.anchorPillToggleDictation();
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    if (!payload?.answerMarkdown.trim()) return;
+    try {
+      await api.copyToClipboard(payload.answerMarkdown);
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Ignore clipboard failures
+    }
+  }, [payload]);
+
+  const handleSendToHud = useCallback(() => {
+    if (!payload) return;
+    const q =
+      customInput.trim() ||
+      payload.activeQuestion.trim() ||
+      payload.primaryQuestion.trim();
+    void api.anchorPillSendToHud(q);
+  }, [customInput, payload]);
+
+  if (!payload || payload.mode === "hidden") {
+    return null;
+  }
+
+  // 1. Collapsed Highlight-to-Ask floating pill
+  if (!payload.expanded && payload.mode === "highlight") {
+    return (
+      <div className="flex h-full w-full items-center justify-center p-1 select-none">
+        <div
+          data-testid="anchor-highlight-pill"
+          className="inline-flex items-center gap-0.5 rounded-full border border-indigo-400/35 bg-slate-950/92 px-1.5 py-1 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.62)] backdrop-blur-xl"
+        >
+          <button
+            type="button"
+            onClick={() => void handleHighlightAction("explain")}
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium text-indigo-200 transition hover:bg-indigo-500/20 hover:text-white"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+            <span>Explain</span>
+          </button>
+          <span className="h-3.5 w-px bg-slate-700/70" />
+          <button
+            type="button"
+            onClick={() => void handleHighlightAction("inContext")}
+            className="rounded-full px-2.5 py-1 text-slate-300 transition hover:bg-slate-800/80 hover:text-white"
+          >
+            In context
+          </button>
+          <span className="h-3.5 w-px bg-slate-700/70" />
+          <button
+            type="button"
+            onClick={() => void handleHighlightAction("custom")}
+            className="rounded-full px-2.5 py-1 text-slate-300 transition hover:bg-slate-800/80 hover:text-white"
+          >
+            Ask…
+          </button>
+          <button
+            type="button"
+            onClick={handleDismiss}
+            aria-label="Dismiss highlight pill"
+            className="ml-0.5 inline-flex h-6 w-6 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // 2. Collapsed Ambient bottom-right pill
+  if (!payload.expanded && payload.mode === "ambient") {
+    const extraCount = payload.secondaryQuestions.length;
+    return (
+      <div className="flex h-full w-full items-center justify-end p-1 select-none">
+        <div
+          data-testid="anchor-ambient-pill"
+          className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-indigo-400/30 bg-slate-950/90 py-1 pl-2.5 pr-1.5 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.58)] backdrop-blur-xl transition hover:border-indigo-400/55"
+        >
+          <button
+            type="button"
+            onClick={() => void handleExpandAmbient()}
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+          >
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+            <span className="truncate font-medium text-slate-100">
+              {payload.primaryQuestion}
+            </span>
+            {extraCount > 0 && (
+              <span className="shrink-0 rounded-full border border-slate-700/80 bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                +{extraCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={handleDismiss}
+            aria-label="Dismiss ambient pill"
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // 3. Expanded Popover (shared by both Ambient and Highlight modes)
+  const chipQuestions = [
+    payload.primaryQuestion,
+    ...payload.secondaryQuestions,
+  ].filter(
+    (q, idx, arr) =>
+      q.trim().length > 0 &&
+      arr.indexOf(q) === idx &&
+      q.toLowerCase() !== payload.activeQuestion.trim().toLowerCase()
+  );
+
+  return (
+    <div className="flex h-full w-full flex-col p-1.5 select-none">
+      <div
+        data-testid="anchor-popover"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-indigo-400/30 bg-slate-950/94 text-slate-100 shadow-[0_18px_48px_rgba(2,6,23,0.72)] backdrop-blur-xl"
+      >
+        {/* Top bar */}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800/80 px-3.5 py-2.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+            <span className="truncate text-[11px] font-medium text-slate-300">
+              {payload.contextBadge || payload.appName}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {payload.streaming ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-indigo-400/30 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-200">
+                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                Thinking
+              </span>
+            ) : payload.cached && payload.answerMarkdown.trim().length > 0 ? (
+              <span className="rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                0ms · cached
+              </span>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleCollapse()}
+              aria-label="Collapse anchor popover"
+              title="Collapse to pill"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+            >
+              <Minimize2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleDismiss}
+              aria-label="Dismiss anchor popover"
+              title="Dismiss (Esc)"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="hud-scroll min-h-0 flex-1 overflow-y-auto px-3.5 py-3 select-text">
+          {payload.selectedText && (
+            <div className="mb-2 rounded-lg border border-indigo-400/20 bg-indigo-500/10 px-2.5 py-1.5 font-mono text-[11px] text-indigo-200">
+              “{payload.selectedText}”
+            </div>
+          )}
+
+          {payload.activeQuestion && (
+            <div className="mb-2 text-[13px] font-semibold leading-snug text-white">
+              {payload.activeQuestion}
+            </div>
+          )}
+
+          {payload.answerMarkdown.trim().length > 0 ? (
+            <div className="hud-markdown text-[12.5px] leading-relaxed text-slate-200">
+              <ReactMarkdown>{payload.answerMarkdown}</ReactMarkdown>
+            </div>
+          ) : payload.streaming ? (
+            <div className="flex items-center gap-2 py-2 text-[12px] text-slate-400">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+              <span>Reading page context…</span>
+            </div>
+          ) : (
+            <p className="text-[12px] text-slate-400">
+              Pick a quick question below or ask anything about what’s on screen.
+            </p>
+          )}
+
+          {/* Suggested follow-up chips */}
+          {chipQuestions.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {chipQuestions.map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => void handleAskQuestion(q, "ambient")}
+                  className="rounded-full border border-slate-700/80 bg-slate-900/90 px-2.5 py-1 text-left text-[11px] text-slate-300 transition hover:border-indigo-400/50 hover:bg-indigo-500/15 hover:text-white"
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Inline follow-up input + footer actions */}
+        <div className="shrink-0 border-t border-slate-800/80 bg-slate-950/80 px-3 py-2.5">
+          <form
+            onSubmit={handleSubmitFollowup}
+            className="flex items-center gap-1.5"
+          >
+            <input
+              ref={inputRef}
+              type="text"
+              value={customInput}
+              onFocus={handleFocusInput}
+              onBlur={handleBlurInput}
+              onChange={handleInputChange}
+              placeholder="Ask a follow-up about this page…"
+              className={`min-w-0 flex-1 rounded-xl border bg-slate-900/90 px-2.5 py-1.5 text-[12px] text-slate-100 placeholder-slate-500 outline-none transition ${
+                voiceState === "listening"
+                  ? "border-rose-400/70 ring-1 ring-rose-400/35"
+                  : voiceState === "transcribing"
+                    ? "border-indigo-400/60"
+                    : "border-slate-700/80 focus:border-indigo-400/60"
+              }`}
+            />
+            <button
+              type="button"
+              onClick={handleToggleDictation}
+              disabled={voiceState === "transcribing"}
+              aria-label={
+                voiceState === "listening"
+                  ? "Stop dictating into pill"
+                  : "Dictate into pill"
+              }
+              title={
+                voiceState === "listening"
+                  ? "Stop dictating (⌥Space)"
+                  : "Dictate into this box (⌥Space)"
+              }
+              data-testid="anchor-mic-btn"
+              style={
+                voiceState === "listening"
+                  ? {
+                      boxShadow: `0 0 ${Math.round(6 + Math.min(voiceLevel * 60, 14))}px rgba(244, 63, 94, 0.55)`,
+                    }
+                  : undefined
+              }
+              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl transition ${
+                voiceState === "listening"
+                  ? "bg-rose-500 text-white hover:bg-rose-400"
+                  : voiceState === "transcribing"
+                    ? "bg-indigo-500/30 text-indigo-200 cursor-wait"
+                    : "border border-slate-700/80 bg-slate-900/90 text-slate-300 hover:border-indigo-400/50 hover:bg-indigo-500/15 hover:text-white"
+              }`}
+            >
+              {voiceState === "listening" ? (
+                <Square className="h-3 w-3 fill-current" />
+              ) : voiceState === "transcribing" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Mic className="h-3.5 w-3.5" />
+              )}
+            </button>
+            <button
+              type="submit"
+              disabled={!customInput.trim() || payload.streaming}
+              aria-label="Send follow-up question"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-indigo-500/90 text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Send className="h-3.5 w-3.5" />
+            </button>
+          </form>
+
+          {(voiceState === "listening" ||
+            voiceState === "transcribing" ||
+            voiceMessage) && (
+            <div
+              data-testid="anchor-voice-status"
+              className={`mt-1.5 flex items-center gap-1.5 text-[10.5px] ${
+                voiceState === "error"
+                  ? "text-rose-300"
+                  : voiceState === "listening"
+                    ? "text-rose-300"
+                    : "text-indigo-300"
+              }`}
+            >
+              {voiceState === "listening" && (
+                <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />
+              )}
+              <span className="truncate">
+                {voiceMessage ||
+                  (voiceState === "listening"
+                    ? "Listening — speak now, press Enter to send"
+                    : "Finishing…")}
+              </span>
+            </div>
+          )}
+
+          <div className="mt-2 flex items-center justify-between text-[10.5px] text-slate-400">
+            <div className="flex items-center gap-2">
+              {payload.answerMarkdown.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopy()}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition hover:bg-slate-800/80 hover:text-slate-100"
+                >
+                  {copied ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-400" />
+                      <span className="text-emerald-300">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleSendToHud}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition hover:bg-slate-800/80 hover:text-indigo-200"
+              >
+                <span>Open in HUD</span>
+                <ArrowUpRight className="h-3 w-3" />
+              </button>
+            </div>
+            <span className="text-slate-500">Esc to dismiss</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -13,6 +13,7 @@ dirs = { workspace = true }
 futures-util = { workspace = true }
 hound = { workspace = true }
 image = { workspace = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

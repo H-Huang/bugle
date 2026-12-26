@@ -1,5 +1,8 @@
 use anyhow::{anyhow, Context, Result};
-pub use dictation_core::dsp::{compute_rms, dedup_overlap_prefix, process_mic_pcm, HighPass16k};
+pub use dictation_core::dsp::{
+    compute_rms, dedup_overlap_prefix, process_mic_pcm, process_mic_pcm_with_tracker, HighPass16k,
+    MicLevelTracker,
+};
 pub use dictation_core::record::{
     effective_mic_vad_threshold, is_record_stt_noise, sanitize_pcm_in_place, sanitize_sample,
     CallSessionState, CallSessionTracker, EchoDeduplicator, RecordAudioChunker, RecoveryAction,
@@ -585,6 +588,7 @@ fn audio_thread_loop(
     let mut base_vad_threshold: f32 = 0.025;
     let mut vad_chunker = RecordAudioChunker::with_timing(0.025, 10, 2, 11, 500, 750, 300, 1500);
     let mut vad_hpf = HighPass16k::default();
+    let mut mic_level_tracker = MicLevelTracker::new();
     let mut vad_epoch: u64 = 1;
     let mut ptt_pcm_16k: Vec<f32> = Vec::new();
     let mut ptt_pcm_base_sample: usize = 0;
@@ -691,6 +695,7 @@ fn audio_thread_loop(
                     active_stream = None;
                 }
                 if active_stream.is_none() {
+                    mic_level_tracker.reset();
                     match start_input_stream(
                         selected_device.as_deref(),
                         buffer.clone(),
@@ -740,7 +745,11 @@ fn audio_thread_loop(
                     continue;
                 }
                 let mut boosted = ptt_pcm_16k.clone();
-                process_mic_pcm(&mut boosted, base_vad_threshold);
+                process_mic_pcm_with_tracker(
+                    &mut boosted,
+                    base_vad_threshold,
+                    Some(&mut mic_level_tracker),
+                );
                 let duration_secs = boosted.len() as f32 / TARGET_SAMPLE_RATE as f32;
                 let res = encode_pcm_16khz_to_wav(&boosted).map(|wav| (wav, duration_secs));
                 let _ = reply_tx.send(res);
@@ -770,7 +779,11 @@ fn audio_thread_loop(
                     continue;
                 }
                 let mut boosted = ptt_pcm_16k.clone();
-                process_mic_pcm(&mut boosted, base_vad_threshold);
+                process_mic_pcm_with_tracker(
+                    &mut boosted,
+                    base_vad_threshold,
+                    Some(&mut mic_level_tracker),
+                );
                 let _ = reply_tx.send(Ok(boosted));
             }
             Ok(AudioCmd::SnapshotPcmTail {
@@ -802,7 +815,11 @@ fn audio_thread_loop(
                 }
                 let start = ptt_pcm_16k.len().saturating_sub(max_samples);
                 let mut boosted = ptt_pcm_16k[start..].to_vec();
-                process_mic_pcm(&mut boosted, base_vad_threshold);
+                process_mic_pcm_with_tracker(
+                    &mut boosted,
+                    base_vad_threshold,
+                    Some(&mut mic_level_tracker),
+                );
                 let _ = reply_tx.send(Ok(boosted));
             }
             Ok(AudioCmd::SnapshotPcmIfReady {
@@ -856,7 +873,11 @@ fn audio_thread_loop(
                     .saturating_sub(ptt_pcm_base_sample)
                     .min(ptt_pcm_16k.len());
                 let mut boosted = ptt_pcm_16k[rel_start..].to_vec();
-                process_mic_pcm(&mut boosted, base_vad_threshold);
+                process_mic_pcm_with_tracker(
+                    &mut boosted,
+                    base_vad_threshold,
+                    Some(&mut mic_level_tracker),
+                );
                 let _ = reply_tx.send(Ok((total_len, Some(boosted))));
             }
             Ok(AudioCmd::SnapshotVadPcm(reply_tx)) => {
@@ -869,7 +890,11 @@ fn audio_thread_loop(
                     let _ = reply_tx.send(Ok((vad_epoch, Vec::new())));
                     continue;
                 }
-                process_mic_pcm(&mut boosted, base_vad_threshold);
+                process_mic_pcm_with_tracker(
+                    &mut boosted,
+                    base_vad_threshold,
+                    Some(&mut mic_level_tracker),
+                );
                 let _ = reply_tx.send(Ok((vad_epoch, boosted)));
             }
             Ok(AudioCmd::Stop(reply_tx)) => {
@@ -902,7 +927,11 @@ fn audio_thread_loop(
                 if pcm.is_empty() {
                     let _ = reply_tx.send(Err(anyhow!("no audio captured")));
                 } else {
-                    process_mic_pcm(&mut pcm, base_vad_threshold);
+                    process_mic_pcm_with_tracker(
+                        &mut pcm,
+                        base_vad_threshold,
+                        Some(&mut mic_level_tracker),
+                    );
                     let _ = reply_tx.send(encode_pcm_16khz_to_wav(&pcm));
                 }
             }
@@ -936,7 +965,11 @@ fn audio_thread_loop(
                 if pcm.is_empty() {
                     let _ = reply_tx.send(Err(anyhow!("no audio captured")));
                 } else {
-                    process_mic_pcm(&mut pcm, base_vad_threshold);
+                    process_mic_pcm_with_tracker(
+                        &mut pcm,
+                        base_vad_threshold,
+                        Some(&mut mic_level_tracker),
+                    );
                     let _ = reply_tx.send(Ok(pcm));
                 }
             }
@@ -971,7 +1004,11 @@ fn audio_thread_loop(
                 if pcm.is_empty() {
                     let _ = reply_tx.send(Err(anyhow!("no audio captured")));
                 } else {
-                    process_mic_pcm(&mut pcm, base_vad_threshold);
+                    process_mic_pcm_with_tracker(
+                        &mut pcm,
+                        base_vad_threshold,
+                        Some(&mut mic_level_tracker),
+                    );
                     let _ = reply_tx.send(Ok((base_sample, pcm)));
                 }
             }
@@ -1002,6 +1039,7 @@ fn audio_thread_loop(
                     active_stream = None;
                 }
                 let res = if vad_enabled && active_stream.is_none() {
+                    mic_level_tracker.reset();
                     buffer.lock().clear();
                     match start_input_stream(
                         selected_device.as_deref(),
@@ -1058,7 +1096,11 @@ fn audio_thread_loop(
                     if let Some(mut pcm_16k) = vad_chunker.drain_remaining(TARGET_SAMPLE_RATE, 1) {
                         let emit_epoch = vad_epoch;
                         vad_epoch = next_epoch(vad_epoch);
-                        process_mic_pcm(&mut pcm_16k, base_vad_threshold);
+                        process_mic_pcm_with_tracker(
+                            &mut pcm_16k,
+                            base_vad_threshold,
+                            Some(&mut mic_level_tracker),
+                        );
                         if passes_silero_record_gate(&pcm_16k) {
                             if vad_tx.receiver_count() > 0 {
                                 if let Ok(wav) = encode_pcm_16khz_to_wav(&pcm_16k) {
@@ -1088,6 +1130,7 @@ fn audio_thread_loop(
                     .unwrap_or(true);
                 let res = if dev_ring_active && stream_missing_or_dead {
                     active_stream = None;
+                    mic_level_tracker.reset();
                     buffer.lock().clear();
                     match start_input_stream(
                         selected_device.as_deref(),
@@ -1171,6 +1214,7 @@ fn audio_thread_loop(
                 let normalized = normalize_device_name(next_device);
                 if normalized != selected_device {
                     selected_device = normalized;
+                    mic_level_tracker.reset();
                     if active_stream.is_some() {
                         // Drop current stream before reopening on the newly selected microphone.
                         active_stream = None;
@@ -1227,7 +1271,11 @@ fn audio_thread_loop(
                             {
                                 let emit_epoch = vad_epoch;
                                 vad_epoch = next_epoch(vad_epoch);
-                                process_mic_pcm(&mut pcm_16k, base_vad_threshold);
+                                process_mic_pcm_with_tracker(
+                                    &mut pcm_16k,
+                                    base_vad_threshold,
+                                    Some(&mut mic_level_tracker),
+                                );
                                 if passes_silero_record_gate(&pcm_16k) {
                                     let _ = vad_pcm_tx.send((emit_epoch, pcm_16k));
                                 }
@@ -1267,6 +1315,7 @@ fn audio_thread_loop(
                         }
                     } else if let Some(retry_at) = mic_retry_at {
                         if std::time::Instant::now() >= retry_at {
+                            mic_level_tracker.reset();
                             buffer.lock().clear();
                             match start_input_stream(
                                 selected_device.as_deref(),
@@ -1372,7 +1421,11 @@ fn audio_thread_loop(
                 {
                     let emit_epoch = vad_epoch;
                     vad_epoch = next_epoch(vad_epoch);
-                    process_mic_pcm(&mut pcm_16k, base_vad_threshold);
+                    process_mic_pcm_with_tracker(
+                        &mut pcm_16k,
+                        base_vad_threshold,
+                        Some(&mut mic_level_tracker),
+                    );
                     if passes_silero_record_gate(&pcm_16k) {
                         if vad_tx.receiver_count() > 0 {
                             if let Ok(wav) = encode_pcm_16khz_to_wav(&pcm_16k) {

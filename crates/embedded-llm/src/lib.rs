@@ -1,0 +1,820 @@
+//! Embedded, zero-dependency, Apple Metal GPU-accelerated local open-source LLM engine.
+//!
+//! Runs quantized GGUF open-weight models (`Qwen2.5-Instruct`, Apache-2.0) directly inside
+//! Computer HUD using pure-Rust `candle-core` + `candle-transformers` + `tokenizers` —
+//! requiring no Ollama, LM Studio, Python, or cloud API keys.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Context, Result};
+use candle_core::quantized::gguf_file;
+use candle_core::{Device, Tensor};
+use candle_transformers::generation::LogitsProcessor;
+use candle_transformers::models::quantized_qwen2::ModelWeights;
+use candle_transformers::utils::apply_repeat_penalty;
+use futures_util::StreamExt;
+use parking_lot::Mutex;
+use shared_types::EmbeddedLlmModelInfo;
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
+
+/// Recommended default built-in model: Qwen2.5 1.5B Instruct Q4_K_M (~1.1 GB, Apache-2.0).
+/// Fast on Apple Silicon Metal (~70-120 tok/s) with strong code & reading comprehension.
+pub const DEFAULT_EMBEDDED_LLM_ID: &str = "qwen2.5-1.5b-q4";
+
+/// Maximum prompt tokens fed into the local model to keep prefill sub-second on always-on dwell.
+const MAX_PROMPT_TOKENS: usize = 2560;
+const REPEAT_PENALTY: f32 = 1.08;
+const REPEAT_LAST_N: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+pub struct EmbeddedLlmSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub filename: &'static str,
+    pub tokenizer_filename: &'static str,
+    pub size_mb: u64,
+    pub gguf_url: &'static str,
+    pub tokenizer_url: &'static str,
+    pub recommended: bool,
+}
+
+pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
+    EmbeddedLlmSpec {
+        id: "qwen2.5-0.5b-q4",
+        label: "Qwen2.5 0.5B Instruct (Ultra-Light, ~491 MB)",
+        filename: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        tokenizer_filename: "qwen2.5-0.5b-q4.tokenizer.json",
+        size_mb: 491,
+        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+        recommended: false,
+    },
+    EmbeddedLlmSpec {
+        id: "qwen2.5-1.5b-q4",
+        label: "Qwen2.5 1.5B Instruct (Recommended, ~1.1 GB)",
+        filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        tokenizer_filename: "qwen2.5-1.5b-q4.tokenizer.json",
+        size_mb: 1120,
+        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/main/tokenizer.json",
+        recommended: true,
+    },
+    EmbeddedLlmSpec {
+        id: "qwen2.5-3b-q4",
+        label: "Qwen2.5 3B Instruct (Higher Quality, ~2.1 GB)",
+        filename: "qwen2.5-3b-instruct-q4_k_m.gguf",
+        tokenizer_filename: "qwen2.5-3b-q4.tokenizer.json",
+        size_mb: 2100,
+        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/main/tokenizer.json",
+        recommended: false,
+    },
+];
+
+#[derive(Debug, Clone)]
+pub struct DownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+struct LoadedEmbeddedModel {
+    model_id: String,
+    device: Device,
+    model: ModelWeights,
+    tokenizer: Tokenizer,
+    eos_token_ids: Vec<u32>,
+}
+
+static DOWNLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static ACTIVE_DOWNLOADS: OnceLock<Mutex<HashMap<String, DownloadProgress>>> = OnceLock::new();
+static LOADED_MODEL: OnceLock<Mutex<Option<LoadedEmbeddedModel>>> = OnceLock::new();
+
+fn download_lock() -> &'static tokio::sync::Mutex<()> {
+    DOWNLOAD_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn active_downloads() -> &'static Mutex<HashMap<String, DownloadProgress>> {
+    ACTIVE_DOWNLOADS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn loaded_model_slot() -> &'static Mutex<Option<LoadedEmbeddedModel>> {
+    LOADED_MODEL.get_or_init(|| Mutex::new(None))
+}
+
+/// Directory storing bundled local GGUF models (`~/Library/Application Support/computer-hud/models/llm`).
+pub fn models_dir() -> PathBuf {
+    let base = dirs::data_local_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("computer-hud").join("models").join("llm")
+}
+
+/// Resolves an arbitrary requested model identifier to a known catalog spec.
+pub fn find_spec(model_id: &str) -> Option<&'static EmbeddedLlmSpec> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return EMBEDDED_LLM_MODELS
+            .iter()
+            .find(|m| m.id == DEFAULT_EMBEDDED_LLM_ID);
+    }
+    EMBEDDED_LLM_MODELS
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(trimmed) || m.filename.eq_ignore_ascii_case(trimmed))
+}
+
+/// Resolves the requested model ID to a valid embedded catalog ID, falling back to the default.
+pub fn resolve_embedded_llm_id(requested: &str) -> &'static str {
+    find_spec(requested)
+        .map(|s| s.id)
+        .unwrap_or(DEFAULT_EMBEDDED_LLM_ID)
+}
+
+/// Full on-disk path for a catalog model's GGUF weights.
+pub fn model_gguf_path(spec: &EmbeddedLlmSpec) -> PathBuf {
+    models_dir().join(spec.filename)
+}
+
+/// Full on-disk path for a catalog model's `tokenizer.json`.
+pub fn model_tokenizer_path(spec: &EmbeddedLlmSpec) -> PathBuf {
+    models_dir().join(spec.tokenizer_filename)
+}
+
+/// Returns true only when both the `.gguf` weights (>10 MB) and `tokenizer.json` are present.
+pub fn is_spec_downloaded(spec: &EmbeddedLlmSpec) -> bool {
+    let gguf = model_gguf_path(spec);
+    let tok = model_tokenizer_path(spec);
+    let gguf_ok = std::fs::metadata(&gguf)
+        .map(|m| m.is_file() && m.len() > 10 * 1024 * 1024)
+        .unwrap_or(false);
+    let tok_ok = std::fs::metadata(&tok)
+        .map(|m| m.is_file() && m.len() > 1024)
+        .unwrap_or(false);
+    gguf_ok && tok_ok
+}
+
+pub fn is_model_downloaded(model_id: &str) -> bool {
+    find_spec(model_id).map(is_spec_downloaded).unwrap_or(false)
+}
+
+pub fn active_download_progress(model_id: &str) -> Option<DownloadProgress> {
+    let id = resolve_embedded_llm_id(model_id);
+    active_downloads().lock().get(id).cloned()
+}
+
+pub fn list_embedded_llm_models() -> Vec<EmbeddedLlmModelInfo> {
+    EMBEDDED_LLM_MODELS
+        .iter()
+        .map(|spec| {
+            let path = model_gguf_path(spec);
+            EmbeddedLlmModelInfo {
+                id: spec.id.to_string(),
+                label: spec.label.to_string(),
+                filename: spec.filename.to_string(),
+                size_mb: spec.size_mb,
+                recommended: spec.recommended,
+                downloaded: is_spec_downloaded(spec),
+                path: path.to_string_lossy().to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Returns the best downloaded embedded model ID, preferring `requested` if downloaded.
+pub fn resolve_downloaded_model_id(requested: &str) -> Option<&'static str> {
+    if let Some(spec) = find_spec(requested) {
+        if is_spec_downloaded(spec) {
+            return Some(spec.id);
+        }
+    }
+    if let Some(def) = find_spec(DEFAULT_EMBEDDED_LLM_ID) {
+        if is_spec_downloaded(def) {
+            return Some(def.id);
+        }
+    }
+    EMBEDDED_LLM_MODELS
+        .iter()
+        .find(|s| is_spec_downloaded(s))
+        .map(|s| s.id)
+}
+
+pub fn delete_embedded_llm_model(model_id: &str) -> Result<Vec<EmbeddedLlmModelInfo>> {
+    let spec = find_spec(model_id)
+        .ok_or_else(|| anyhow!("Unknown built-in LLM model id: {model_id}"))?;
+
+    // Unload from GPU/RAM if this model is currently resident.
+    {
+        let mut slot = loaded_model_slot().lock();
+        if slot
+            .as_ref()
+            .is_some_and(|loaded| loaded.model_id == spec.id)
+        {
+            *slot = None;
+        }
+    }
+
+    for path in [model_gguf_path(spec), model_tokenizer_path(spec)] {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(list_embedded_llm_models())
+}
+
+/// Clears any resident model weights from GPU / unified memory (call on app shutdown).
+pub fn clear_embedded_llm_cache() {
+    let mut slot = loaded_model_slot().lock();
+    *slot = None;
+}
+
+/// Downloads the model's `tokenizer.json` and `.gguf` weights atomically into `models_dir()`.
+pub async fn download_embedded_llm_model<F>(
+    model_id: &str,
+    mut on_progress: F,
+) -> Result<EmbeddedLlmModelInfo>
+where
+    F: FnMut(DownloadProgress) + Send,
+{
+    let spec = find_spec(model_id)
+        .ok_or_else(|| anyhow!("Unknown built-in LLM model id: {model_id}"))?;
+
+    let _guard = download_lock().lock().await;
+
+    let dir = models_dir();
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("failed to create embedded LLM directory {}", dir.display()))?;
+
+    let gguf_path = model_gguf_path(spec);
+    let tok_path = model_tokenizer_path(spec);
+
+    if is_spec_downloaded(spec) {
+        let len = std::fs::metadata(&gguf_path).map(|m| m.len()).unwrap_or(0);
+        on_progress(DownloadProgress {
+            downloaded_bytes: len,
+            total_bytes: Some(len),
+        });
+        return Ok(EmbeddedLlmModelInfo {
+            id: spec.id.to_string(),
+            label: spec.label.to_string(),
+            filename: spec.filename.to_string(),
+            size_mb: spec.size_mb,
+            recommended: spec.recommended,
+            downloaded: true,
+            path: gguf_path.to_string_lossy().to_string(),
+        });
+    }
+
+    active_downloads().lock().insert(
+        spec.id.to_string(),
+        DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: Some(spec.size_mb * 1024 * 1024),
+        },
+    );
+
+    let result = async {
+        let client = reqwest::Client::builder()
+            .user_agent("computer-hud/0.1")
+            .connect_timeout(Duration::from_secs(20))
+            .build()?;
+
+        // 1. Download tokenizer.json first (tiny, ~7 MB).
+        if !std::fs::metadata(&tok_path)
+            .map(|m| m.is_file() && m.len() > 1024)
+            .unwrap_or(false)
+        {
+            download_file_atomic(&client, spec.tokenizer_url, &tok_path, |_| {}).await?;
+        }
+
+        // 2. Download quantized GGUF weights with throttled progress updates.
+        if !std::fs::metadata(&gguf_path)
+            .map(|m| m.is_file() && m.len() > 10 * 1024 * 1024)
+            .unwrap_or(false)
+        {
+            let id_owned = spec.id.to_string();
+            download_file_atomic(&client, spec.gguf_url, &gguf_path, |prog| {
+                active_downloads()
+                    .lock()
+                    .insert(id_owned.clone(), prog.clone());
+                on_progress(prog);
+            })
+            .await?;
+        }
+
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    active_downloads().lock().remove(spec.id);
+    result?;
+
+    Ok(EmbeddedLlmModelInfo {
+        id: spec.id.to_string(),
+        label: spec.label.to_string(),
+        filename: spec.filename.to_string(),
+        size_mb: spec.size_mb,
+        recommended: spec.recommended,
+        downloaded: true,
+        path: gguf_path.to_string_lossy().to_string(),
+    })
+}
+
+async fn download_file_atomic<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &PathBuf,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(DownloadProgress) + Send,
+{
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("failed to start download from {url}"))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!(
+            "model download failed with HTTP {} from {url}",
+            resp.status()
+        ));
+    }
+
+    let total_bytes = resp.content_length();
+    let part_path = dest.with_extension("part");
+    let mut file = File::create(&part_path)
+        .with_context(|| format!("failed to create {}", part_path.display()))?;
+
+    let mut downloaded_bytes: u64 = 0;
+    let mut last_emit = Instant::now();
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.with_context(|| format!("stream read error downloading {url}"))?;
+        file.write_all(&chunk)
+            .with_context(|| format!("disk write error for {}", part_path.display()))?;
+        downloaded_bytes += chunk.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(150) {
+            on_progress(DownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+            });
+            last_emit = Instant::now();
+        }
+    }
+
+    file.flush()?;
+    drop(file);
+    std::fs::rename(&part_path, dest).with_context(|| {
+        format!(
+            "failed to finalize download {} -> {}",
+            part_path.display(),
+            dest.display()
+        )
+    })?;
+
+    on_progress(DownloadProgress {
+        downloaded_bytes,
+        total_bytes: total_bytes.or(Some(downloaded_bytes)),
+    });
+    Ok(())
+}
+
+/// Builds a Qwen2.5 ChatML prompt for single-turn concise Anchor Pill Q&A.
+pub fn build_chatml_prompt(system_prompt: &str, user_text: &str) -> String {
+    format!(
+        "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+        system_prompt.trim(),
+        user_text.trim()
+    )
+}
+
+fn best_device() -> Device {
+    #[cfg(target_os = "macos")]
+    {
+        match Device::new_metal(0) {
+            Ok(dev) => {
+                tracing::info!("embedded-llm: initialized Apple Metal GPU device");
+                return dev;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "embedded-llm: Metal device unavailable, falling back to CPU"
+                );
+            }
+        }
+    }
+    Device::Cpu
+}
+
+fn ensure_model_loaded<'a>(
+    slot: &'a mut Option<LoadedEmbeddedModel>,
+    spec: &EmbeddedLlmSpec,
+) -> Result<&'a mut LoadedEmbeddedModel> {
+    let needs_load = slot
+        .as_ref()
+        .map(|loaded| loaded.model_id != spec.id)
+        .unwrap_or(true);
+
+    if needs_load {
+        *slot = None;
+        let gguf_path = model_gguf_path(spec);
+        let tok_path = model_tokenizer_path(spec);
+        if !is_spec_downloaded(spec) {
+            return Err(anyhow!(
+                "Built-in model `{}` is not downloaded yet.",
+                spec.id
+            ));
+        }
+
+        let started = Instant::now();
+        let device = best_device();
+
+        let tokenizer = tokenizers::from_file(&tok_path).map_err(|e| {
+            anyhow!(
+                "failed to load tokenizer {}: {e}",
+                tok_path.display()
+            )
+        })?;
+
+        let mut eos_token_ids = Vec::new();
+        for tok in ["<|im_end|>", "<|endoftext|>"] {
+            if let Some(id) = tokenizer.token_to_id(tok) {
+                if !eos_token_ids.contains(&id) {
+                    eos_token_ids.push(id);
+                }
+            }
+        }
+        if eos_token_ids.is_empty() {
+            // Standard Qwen2.5 special token IDs fallback.
+            eos_token_ids.extend_from_slice(&[151645, 151643]);
+        }
+
+        let mut file = File::open(&gguf_path)
+            .with_context(|| format!("failed to open GGUF {}", gguf_path.display()))?;
+        let content = gguf_file::Content::read(&mut file)
+            .map_err(|e| anyhow!("failed to parse GGUF header {}: {e}", gguf_path.display()))?;
+        let model = ModelWeights::from_gguf(content, &mut file, &device)
+            .map_err(|e| anyhow!("failed to load GGUF weights {}: {e}", gguf_path.display()))?;
+
+        tracing::info!(
+            model = spec.id,
+            device = ?device,
+            load_ms = started.elapsed().as_millis() as u64,
+            "embedded-llm: loaded GGUF model into memory"
+        );
+
+        *slot = Some(LoadedEmbeddedModel {
+            model_id: spec.id.to_string(),
+            device,
+            model,
+            tokenizer,
+            eos_token_ids,
+        });
+    }
+
+    slot.as_mut()
+        .ok_or_else(|| anyhow!("failed to initialize embedded model"))
+}
+
+/// Preloads a downloaded built-in model into Metal GPU / unified memory on a blocking thread.
+pub async fn prewarm_embedded_llm_model(model_id: &str) -> Result<()> {
+    let resolved = resolve_embedded_llm_id(model_id);
+    let spec = find_spec(resolved)
+        .ok_or_else(|| anyhow!("Unknown built-in model id: {resolved}"))?;
+    if !is_spec_downloaded(spec) {
+        return Err(anyhow!("Built-in model `{}` is not downloaded yet.", spec.id));
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut slot = loaded_model_slot().lock();
+        let _ = ensure_model_loaded(&mut slot, spec)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow!("embedded-llm prewarm task panicked: {e}"))?
+}
+
+/// Runs a streaming local inference pass on the bundled GGUF model.
+///
+/// `cancel_flag` can be flipped to `true` from any task to immediately abort generation
+/// (e.g. when the user switches windows or asks a new question).
+pub async fn stream_embedded_completion<F>(
+    model_id: &str,
+    system_prompt: &str,
+    user_text: &str,
+    temperature: f32,
+    max_tokens: u32,
+    cancel_flag: Arc<AtomicBool>,
+    mut on_delta: F,
+) -> Result<String>
+where
+    F: FnMut(&str) + Send,
+{
+    let resolved = resolve_downloaded_model_id(model_id).ok_or_else(|| {
+        anyhow!(
+            "Built-in local model `{}` is not downloaded yet. Downloading automatically in the background.",
+            resolve_embedded_llm_id(model_id)
+        )
+    })?;
+    let spec = find_spec(resolved)
+        .ok_or_else(|| anyhow!("Unknown built-in model id: {resolved}"))?;
+
+    let prompt = build_chatml_prompt(system_prompt, user_text);
+    let max_gen = max_tokens.clamp(32, 1024) as usize;
+    let temp = if temperature <= 0.05 {
+        None
+    } else {
+        Some(f64::from(temperature.clamp(0.05, 1.5)))
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let cancel_worker = cancel_flag.clone();
+
+    let worker = tokio::task::spawn_blocking(move || -> Result<String> {
+        if cancel_worker.load(Ordering::Relaxed) {
+            return Ok(String::new());
+        }
+
+        let mut slot = loaded_model_slot().lock();
+        let loaded = ensure_model_loaded(&mut slot, spec)?;
+        loaded.model.clear_kv_cache();
+
+        let run_res = run_generation_sync(
+            loaded,
+            &prompt,
+            temp,
+            max_gen,
+            &cancel_worker,
+            |delta| {
+                let _ = tx.send(delta.to_string());
+            },
+        );
+
+        // Always free KV cache right after finishing or cancelling so idle RAM stays minimal.
+        loaded.model.clear_kv_cache();
+        run_res
+    });
+
+    let mut full = String::new();
+    while let Some(delta) = rx.recv().await {
+        if cancel_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        full.push_str(&delta);
+        on_delta(&delta);
+    }
+
+    let worker_out = worker
+        .await
+        .map_err(|e| anyhow!("embedded-llm worker panicked: {e}"))??;
+
+    if full.is_empty() && !worker_out.is_empty() {
+        full = worker_out;
+    }
+    Ok(full)
+}
+
+/// Convenience wrapper for non-streaming background pre-answering.
+pub async fn complete_embedded_once(
+    model_id: &str,
+    system_prompt: &str,
+    user_text: &str,
+    temperature: f32,
+    max_tokens: u32,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<String> {
+    stream_embedded_completion(
+        model_id,
+        system_prompt,
+        user_text,
+        temperature,
+        max_tokens,
+        cancel_flag,
+        |_| {},
+    )
+    .await
+}
+
+fn run_generation_sync<F>(
+    loaded: &mut LoadedEmbeddedModel,
+    prompt: &str,
+    temperature: Option<f64>,
+    max_tokens: usize,
+    cancel_flag: &AtomicBool,
+    mut on_delta: F,
+) -> Result<String>
+where
+    F: FnMut(&str),
+{
+    let encodings = loaded
+        .tokenizer
+        .encode(prompt, &EncodeOptions::no_specials())
+        .wait()
+        .map_err(|e| anyhow!("tokenizer encode failed: {e}"))?;
+    let mut prompt_tokens: Vec<u32> = encodings
+        .first()
+        .map(|enc| enc.ids().to_vec())
+        .unwrap_or_default();
+    if prompt_tokens.is_empty() {
+        return Err(anyhow!("empty prompt after tokenization"));
+    }
+    if prompt_tokens.len() > MAX_PROMPT_TOKENS {
+        // Preserve the system header prefix + the most recent user/question tail.
+        let keep_head = 256.min(prompt_tokens.len());
+        let keep_tail = MAX_PROMPT_TOKENS.saturating_sub(keep_head);
+        let tail_start = prompt_tokens.len().saturating_sub(keep_tail);
+        let mut trimmed = Vec::with_capacity(MAX_PROMPT_TOKENS);
+        trimmed.extend_from_slice(&prompt_tokens[..keep_head]);
+        trimmed.extend_from_slice(&prompt_tokens[tail_start..]);
+        prompt_tokens = trimmed;
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Ok(String::new());
+    }
+
+    let started = Instant::now();
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42);
+    let mut logits_processor = LogitsProcessor::new(seed, temperature, Some(0.9));
+
+    // Prefill the full prompt in a single forward pass.
+    let input = Tensor::new(prompt_tokens.as_slice(), &loaded.device)?.unsqueeze(0)?;
+    let logits = loaded
+        .model
+        .forward(&input, 0)
+        .map_err(|e| anyhow!("GGUF prefill forward error: {e}"))?;
+    let logits = logits.squeeze(0)?;
+
+    let mut next_token = logits_processor
+        .sample(&logits)
+        .map_err(|e| anyhow!("token sampling error: {e}"))?;
+
+    let mut generated_tokens: Vec<u32> = Vec::with_capacity(max_tokens);
+    let mut decode_stream = loaded
+        .tokenizer
+        .decode_stream(Vec::new(), DecodeOptions::default());
+    let mut out = String::new();
+
+    for step in 0..max_tokens {
+        if cancel_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        if loaded.eos_token_ids.contains(&next_token) {
+            break;
+        }
+
+        generated_tokens.push(next_token);
+        if let Ok(Some(piece)) = decode_stream.step(&[next_token]) {
+            if !piece.is_empty() {
+                out.push_str(&piece);
+                on_delta(&piece);
+            }
+        }
+
+        if step + 1 >= max_tokens {
+            break;
+        }
+
+        let pos = prompt_tokens.len() + step;
+        let token_tensor = Tensor::new(&[next_token], &loaded.device)?.unsqueeze(0)?;
+        let logits = loaded
+            .model
+            .forward(&token_tensor, pos)
+            .map_err(|e| anyhow!("GGUF decode forward error at pos {pos}: {e}"))?;
+        let logits = logits.squeeze(0)?;
+
+        let logits = if generated_tokens.len() > 1 {
+            let start = generated_tokens.len().saturating_sub(REPEAT_LAST_N);
+            apply_repeat_penalty(&logits, REPEAT_PENALTY, &generated_tokens[start..])
+                .unwrap_or(logits)
+        } else {
+            logits
+        };
+
+        next_token = logits_processor
+            .sample(&logits)
+            .map_err(|e| anyhow!("token sampling error: {e}"))?;
+    }
+
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    let tok_per_sec = generated_tokens.len() as f64 / elapsed;
+    tracing::debug!(
+        model = %loaded.model_id,
+        prompt_tokens = prompt_tokens.len(),
+        generated_tokens = generated_tokens.len(),
+        tok_per_sec = format_args!("{tok_per_sec:.1}"),
+        "embedded-llm: generation complete"
+    );
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_contains_default_and_resolves_ids() {
+        assert!(find_spec(DEFAULT_EMBEDDED_LLM_ID).is_some());
+        assert_eq!(resolve_embedded_llm_id(""), DEFAULT_EMBEDDED_LLM_ID);
+        assert_eq!(
+            resolve_embedded_llm_id("qwen2.5-0.5b-q4"),
+            "qwen2.5-0.5b-q4"
+        );
+        assert_eq!(
+            resolve_embedded_llm_id("QWEN2.5-3B-Q4"),
+            "qwen2.5-3b-q4"
+        );
+        assert_eq!(
+            resolve_embedded_llm_id("nonexistent-model"),
+            DEFAULT_EMBEDDED_LLM_ID
+        );
+    }
+
+    #[test]
+    fn build_chatml_prompt_formats_special_tokens() {
+        let prompt = build_chatml_prompt("You are helpful.", "Explain Mutex in Rust.");
+        assert!(prompt.starts_with("<|im_start|>system\nYou are helpful.<|im_end|>\n"));
+        assert!(prompt.contains("<|im_start|>user\nExplain Mutex in Rust.<|im_end|>\n"));
+        assert!(prompt.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn list_models_returns_all_catalog_entries() {
+        let models = list_embedded_llm_models();
+        assert_eq!(models.len(), EMBEDDED_LLM_MODELS.len());
+        assert!(models.iter().any(|m| m.id == DEFAULT_EMBEDDED_LLM_ID && m.recommended));
+    }
+
+    /// Opt-in real-hardware Metal/CPU GGUF smoke test.
+    /// Run explicitly via `cargo test -p embedded-llm --lib -- --ignored --nocapture`
+    /// once any catalog model has been downloaded.
+    #[tokio::test]
+    #[ignore = "requires a downloaded local GGUF model and Apple Metal/CPU runtime"]
+    async fn metal_gguf_two_turn_streaming_and_cancellation_smoke() {
+        let model_id = resolve_downloaded_model_id(DEFAULT_EMBEDDED_LLM_ID)
+            .expect("download at least one embedded-llm model before running smoke test");
+
+        // Turn 1: streaming completion
+        let mut streamed_chunks = 0usize;
+        let out1 = stream_embedded_completion(
+            model_id,
+            "You are concise. Reply in one short sentence.",
+            "What is a mutex in Rust?",
+            0.1,
+            48,
+            Arc::new(AtomicBool::new(false)),
+            |delta| {
+                if !delta.is_empty() {
+                    streamed_chunks += 1;
+                }
+            },
+        )
+        .await
+        .expect("turn 1 generation failed");
+        assert!(
+            !out1.trim().is_empty() && streamed_chunks > 0,
+            "expected non-empty streamed reply on turn 1, got: {out1:?}"
+        );
+
+        // Turn 2: verifies KV cache cleared cleanly with no cross-turn shape mismatch
+        let out2 = complete_embedded_once(
+            model_id,
+            "Reply with only the number.",
+            "What is 2 + 2?",
+            0.0,
+            16,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("turn 2 generation failed");
+        assert!(
+            out2.contains('4'),
+            "expected '4' on clean turn 2 after KV reset, got: {out2:?}"
+        );
+
+        // Pre-cancelled call must abort immediately with empty output
+        let cancelled = complete_embedded_once(
+            model_id,
+            "You are helpful.",
+            "Explain quantum computing.",
+            0.2,
+            64,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .expect("cancelled call should return Ok(empty)");
+        assert!(cancelled.is_empty());
+
+        clear_embedded_llm_cache();
+    }
+}

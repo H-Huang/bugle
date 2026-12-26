@@ -1,0 +1,310 @@
+//! Cross-boundary regression tests catching silent drift between:
+//! 1. Frontend `invoke("...")` calls in `apps/desktop/src/lib/ipc.ts` and registered Tauri
+//!    commands in `apps/desktop/src-tauri/src/lib.rs` (`tauri::generate_handler![...]`).
+//! 2. Tauri window labels in `tauri.conf.json` and `capabilities/default.json`.
+//! 3. Legacy `settings.json` backwards compatibility and schema migrations (v1 -> v4).
+//! 4. Rust <-> TypeScript camelCase JSON contracts for Anchor Pill & embedded LLM payloads.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use computer_hud_desktop_lib::migrate_settings_in_place;
+use shared_types::{
+    AnchorLocalModelStatus, AnchorPillMode, AnchorPillPayload, AppSettings, EmbeddedLlmModelInfo,
+    HudEvent, ProviderKind, SttProviderKind,
+};
+
+fn tauri_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Extracts all string command names from `invoke<...>("cmd_name"` or `invoke("cmd_name"` in `ipc.ts`.
+fn extract_ts_invoked_commands(src: &str) -> BTreeSet<String> {
+    let mut cmds = BTreeSet::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if src[i..].starts_with("invoke") {
+            let before_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+            if before_ok {
+                let mut j = i + "invoke".len();
+                // Skip optional generic parameter `<...>` (handling nested `<...>`).
+                if j < bytes.len() && bytes[j] == b'<' {
+                    let mut depth = 0usize;
+                    while j < bytes.len() {
+                        match bytes[j] {
+                            b'<' => depth += 1,
+                            b'>' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        j += 1;
+                        let start = j;
+                        while j < bytes.len() && bytes[j] != quote {
+                            j += 1;
+                        }
+                        if j > start && j < bytes.len() {
+                            let name = &src[start..j];
+                            if name
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                            {
+                                cmds.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    cmds
+}
+
+/// Extracts all registered command names inside `tauri::generate_handler![...]` in `lib.rs`.
+fn extract_rust_registered_commands(src: &str) -> BTreeSet<String> {
+    let marker = "tauri::generate_handler![";
+    let start = src
+        .find(marker)
+        .expect("lib.rs must contain tauri::generate_handler![")
+        + marker.len();
+    let rest = &src[start..];
+    let end = rest
+        .find("])")
+        .expect("tauri::generate_handler![ must close with ])");
+    let body = &rest[..end];
+
+    let mut cmds = BTreeSet::new();
+    for raw_line in body.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        for token in line.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let leaf = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
+            if !leaf.is_empty() {
+                cmds.insert(leaf.to_string());
+            }
+        }
+    }
+    cmds
+}
+
+#[test]
+fn every_frontend_ipc_command_is_registered_in_tauri_handler() {
+    let root = tauri_root();
+    let ipc_ts_path = root.join("../src/lib/ipc.ts");
+    let lib_rs_path = root.join("src/lib.rs");
+
+    let ipc_ts = std::fs::read_to_string(&ipc_ts_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", ipc_ts_path.display()));
+    let lib_rs = std::fs::read_to_string(&lib_rs_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", lib_rs_path.display()));
+
+    let invoked = extract_ts_invoked_commands(&ipc_ts);
+    let registered = extract_rust_registered_commands(&lib_rs);
+
+    assert!(
+        invoked.len() >= 30,
+        "expected at least 30 frontend IPC commands in ipc.ts, parsed only {}",
+        invoked.len()
+    );
+    assert!(
+        registered.len() >= 30,
+        "expected at least 30 backend commands in generate_handler![], parsed only {}",
+        registered.len()
+    );
+
+    let missing: Vec<&String> = invoked.difference(&registered).collect();
+    assert!(
+        missing.is_empty(),
+        "Frontend ipc.ts invokes Tauri command(s) NOT registered in lib.rs generate_handler![]: {missing:?}"
+    );
+}
+
+#[test]
+fn tauri_windows_and_capabilities_stay_in_sync() {
+    let root = tauri_root();
+    let conf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("tauri.conf.json")).expect("read tauri.conf.json"),
+    )
+    .expect("parse tauri.conf.json");
+    let caps: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("capabilities/default.json"))
+            .expect("read capabilities/default.json"),
+    )
+    .expect("parse capabilities/default.json");
+
+    let conf_labels: BTreeSet<String> = conf["app"]["windows"]
+        .as_array()
+        .expect("app.windows array")
+        .iter()
+        .filter_map(|w| w["label"].as_str().map(str::to_string))
+        .collect();
+    let cap_labels: BTreeSet<String> = caps["windows"]
+        .as_array()
+        .expect("capabilities windows array")
+        .iter()
+        .filter_map(|w| w.as_str().map(str::to_string))
+        .collect();
+
+    assert!(conf_labels.contains("main"), "missing main window in tauri.conf.json");
+    assert!(
+        conf_labels.contains("anchor-pill"),
+        "missing anchor-pill window in tauri.conf.json"
+    );
+    for label in &conf_labels {
+        assert!(
+            cap_labels.contains(label),
+            "window `{label}` in tauri.conf.json is missing from capabilities/default.json"
+        );
+    }
+}
+
+#[test]
+fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
+    // 1. Legacy v1 settings: click-through stuck on, Apple Speech, pre-Dashcam / pre-AnchorPill JSON.
+    let mut v1_json = serde_json::to_value(AppSettings::default()).unwrap();
+    let obj = v1_json.as_object_mut().unwrap();
+    obj.insert("settingsVersion".to_string(), serde_json::json!(1));
+    obj.insert("clickThrough".to_string(), serde_json::json!(true));
+    obj.insert("excludeFromCapture".to_string(), serde_json::json!(true));
+    obj.remove("dashcam");
+    obj.remove("anchorPill");
+    obj.remove("voiceAppRouting");
+    obj.remove("enabledTools");
+    obj["stt"]["provider"] = serde_json::json!("appleSpeech");
+    obj["hotkeys"]["toggleClickThrough"] = serde_json::json!("CommandOrControl+Shift+T");
+
+    let mut v1: AppSettings =
+        serde_json::from_value(v1_json).expect("v1 settings JSON must deserialize cleanly");
+    assert!(migrate_settings_in_place(&mut v1, false));
+    assert_eq!(v1.settings_version, 4);
+    assert!(!v1.click_through, "click_through must reset on startup");
+    assert_eq!(v1.stt.provider, SttProviderKind::LocalWhisper);
+    assert_eq!(v1.anchor_pill.local_model.provider, ProviderKind::Embedded);
+    assert_eq!(v1.anchor_pill.local_model.model, "qwen2.5-1.5b-q4");
+    assert!(v1.dashcam.enabled);
+
+    // 2. Previous v3 default Ollama Anchor Pill (`qwen2.5:3b`) migrates to zero-dep Embedded.
+    let mut v3_default = AppSettings {
+        settings_version: 3,
+        ..Default::default()
+    };
+    v3_default.anchor_pill.local_model.provider = ProviderKind::Ollama;
+    v3_default.anchor_pill.local_model.model = "qwen2.5:3b".to_string();
+    assert!(migrate_settings_in_place(&mut v3_default, false));
+    assert_eq!(v3_default.settings_version, 4);
+    assert_eq!(
+        v3_default.anchor_pill.local_model.provider,
+        ProviderKind::Embedded
+    );
+    assert_eq!(v3_default.anchor_pill.local_model.model, "qwen2.5-1.5b-q4");
+
+    // 3. Explicit user Ollama customization (`llama3.2:3b`) is preserved across v3 -> v4 migration.
+    let mut v3_custom = AppSettings {
+        settings_version: 3,
+        ..Default::default()
+    };
+    v3_custom.anchor_pill.local_model.provider = ProviderKind::Ollama;
+    v3_custom.anchor_pill.local_model.model = "llama3.2:3b".to_string();
+    assert!(migrate_settings_in_place(&mut v3_custom, false));
+    assert_eq!(v3_custom.settings_version, 4);
+    assert_eq!(
+        v3_custom.anchor_pill.local_model.provider,
+        ProviderKind::Ollama
+    );
+    assert_eq!(v3_custom.anchor_pill.local_model.model, "llama3.2:3b");
+
+    // 4. Migration is idempotent once at v4.
+    assert!(!migrate_settings_in_place(&mut v3_custom, false));
+}
+
+#[test]
+fn embedded_llm_and_anchor_pill_ipc_json_contracts_match_typescript() {
+    assert_eq!(
+        serde_json::to_value(ProviderKind::Embedded).unwrap(),
+        serde_json::json!("embedded")
+    );
+
+    let model_info = serde_json::to_value(EmbeddedLlmModelInfo {
+        id: "qwen2.5-1.5b-q4".to_string(),
+        label: "Qwen2.5 1.5B".to_string(),
+        filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf".to_string(),
+        size_mb: 1120,
+        recommended: true,
+        downloaded: false,
+        path: "/tmp/qwen.gguf".to_string(),
+    })
+    .unwrap();
+    assert_eq!(model_info["sizeMb"], 1120);
+    assert_eq!(model_info["downloaded"], false);
+
+    let dl_evt = serde_json::to_value(HudEvent::EmbeddedLlmDownloadProgress {
+        model_id: "qwen2.5-1.5b-q4".to_string(),
+        downloaded_bytes: 512,
+        total_bytes: Some(1024),
+        done: false,
+        error: None,
+    })
+    .unwrap();
+    assert_eq!(dl_evt["type"], "embeddedLlmDownloadProgress");
+    assert_eq!(dl_evt["data"]["modelId"], "qwen2.5-1.5b-q4");
+    assert_eq!(dl_evt["data"]["downloadedBytes"], 512);
+    assert_eq!(dl_evt["data"]["totalBytes"], 1024);
+
+    let status = serde_json::to_value(AnchorLocalModelStatus {
+        reachable: true,
+        endpoint: "embedded://metal-gguf".to_string(),
+        configured_model: "qwen2.5-1.5b-q4".to_string(),
+        resolved_model: Some("qwen2.5-1.5b-q4".to_string()),
+        available_models: vec!["qwen2.5-1.5b-q4".to_string()],
+        error: None,
+    })
+    .unwrap();
+    assert_eq!(status["configuredModel"], "qwen2.5-1.5b-q4");
+    assert_eq!(status["resolvedModel"], "qwen2.5-1.5b-q4");
+
+    let pill = serde_json::to_value(AnchorPillPayload {
+        id: "anchor-1".to_string(),
+        mode: AnchorPillMode::Highlight,
+        context_key: "app:code".to_string(),
+        app_name: "Code".to_string(),
+        context_badge: "Code · lib.rs".to_string(),
+        window_title: "lib.rs".to_string(),
+        selected_text: Some("Mutex".to_string()),
+        primary_question: "Explain Mutex".to_string(),
+        secondary_questions: vec![],
+        active_question: String::new(),
+        answer_markdown: String::new(),
+        cached: false,
+        streaming: false,
+        expanded: false,
+        api_key_configured: true,
+        error: None,
+    })
+    .unwrap();
+    assert_eq!(pill["mode"], "highlight");
+    assert_eq!(pill["selectedText"], "Mutex");
+    assert_eq!(pill["primaryQuestion"], "Explain Mutex");
+}

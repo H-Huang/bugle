@@ -44,7 +44,7 @@ function createSettings(): AppSettings {
     },
     watcherModel: {
       provider: "ollama",
-      model: "qwen2.5vl:3b",
+      model: "qwen2.5vl:7b",
       baseUrl: "http://127.0.0.1:11434",
       temperature: 0.1,
       maxTokens: 512,
@@ -448,6 +448,23 @@ describe("SettingsDrawer (Orca-style UI)", () => {
         expect.objectContaining({
           stt: expect.objectContaining({
             askSendKeywordEnabled: false,
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+
+    // Toggle Smart Auto-Send (Ask Mode) off -> auto-saves immediately
+    const smartAutoSendSwitch = screen.getByRole("switch", {
+      name: "Smart Auto-Send (Ask Mode)",
+    });
+    expect(smartAutoSendSwitch).toHaveAttribute("aria-checked", "true");
+    await user.click(smartAutoSendSwitch);
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stt: expect.objectContaining({
+            askAutoSendEnabled: false,
           }),
         }),
         { close: false, silent: true }

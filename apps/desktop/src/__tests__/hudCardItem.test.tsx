@@ -141,6 +141,83 @@ describe("HudCardItem Ask HUD visibility", () => {
     expect(onSendAskVoice).toHaveBeenCalledTimes(1);
   });
 
+  it("renders a cancellable Smart Auto-Send countdown bar with explicit Send Now and Cancel controls", () => {
+    const onSendAskVoice = vi.fn();
+    const onCancelAutoSend = vi.fn();
+    expect(formatHotkey("Escape", "", true)).toBe("Esc");
+    expect(formatHotkey("Alt+Backspace", "", true)).toBe("⌥⌫");
+
+    render(
+      <HudCardItem
+        card={makeCard({
+          source: "live-dictation",
+          title: "Live Dictation",
+          status: "streaming",
+          subtitle: "Streaming into Orca · main...",
+          markdown: "Run cargo test and fix any failures",
+          metadata: {
+            appName: "Orca",
+            autoSendTotalMs: 1200,
+            autoSendStartedAtMs: Date.now() - 200,
+            autoSendScore: 0.91,
+            autoSendMode: "smart-turn",
+            autoSendKind: "dictation",
+            autoSendTarget: "Orca · main",
+            autoSendCanAccelerate: true,
+          },
+        })}
+        sendAskHotkeyLabel="⌥↩"
+        cancelAutoSendHotkeyLabel="Esc"
+        onSendAskVoice={onSendAskVoice}
+        onCancelAutoSend={onCancelAutoSend}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("ask-auto-send-countdown")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Auto-sending to Orca · main…/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Speak to pause · switch context to send now/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText("Smart Turn v3")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("auto-send-now-btn"));
+    expect(onSendAskVoice).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("auto-send-cancel-btn"));
+    expect(onCancelAutoSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders a confirmation pill after accelerated context-switch submit", () => {
+    render(
+      <HudCardItem
+        card={makeCard({
+          source: "live-dictation",
+          title: "Live Dictation",
+          status: "done",
+          subtitle: "✓ Sent to Orca · main on switch",
+          markdown: "Run cargo test",
+          metadata: {
+            appName: "Orca",
+            autoSendStatus: "accelerated",
+            autoSendTarget: "Orca · main",
+          },
+        })}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("auto-send-status-pill")).toHaveTextContent(
+      "Sent to Orca · main on switch"
+    );
+  });
+
   it("renders a one-click Ask HUD button on unsent ask-draft cards", () => {
     const onAskDraft = vi.fn();
     render(

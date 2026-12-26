@@ -1194,6 +1194,7 @@ export default function App() {
     return {
       ptt: formatHotkey(hk?.pushToTalk, "Alt+Space", isMacPlatform),
       sendAsk: formatHotkey(hk?.sendAsk, "Alt+Enter", isMacPlatform),
+      cancelAutoSend: formatHotkey(hk?.cancelAutoSend, "Escape", isMacPlatform),
       screenshot: formatHotkey(hk?.pasteScreenshot, "Alt+S", isMacPlatform),
       modeInput: formatHotkey(hk?.modeInput, "Alt+1", isMacPlatform),
       modeAsk: formatHotkey(hk?.modeAsk, "Alt+2", isMacPlatform),
@@ -2457,6 +2458,17 @@ export default function App() {
     [cards]
   );
 
+  const activeAutoSendCard = useMemo(
+    () =>
+      cards.find(
+        (c) =>
+          c.status === "streaming" &&
+          typeof c.metadata?.autoSendTotalMs === "number" &&
+          c.metadata.autoSendTotalMs > 0
+      ) ?? null,
+    [cards]
+  );
+
   const primaryAskSendKeyword = useMemo(() => {
     if (
       settings?.stt.provider !== "localWhisper" ||
@@ -2478,7 +2490,13 @@ export default function App() {
 
   const handleSendActiveAskVoice = useCallback(() => {
     void api.sendActiveAskVoice().catch((err) => {
-      notify(`Failed to send spoken question: ${String(err)}`);
+      notify(`Failed to send spoken prompt: ${String(err)}`);
+    });
+  }, [notify]);
+
+  const handleCancelActiveAutoSend = useCallback(() => {
+    void api.cancelActiveAutoSend().catch((err) => {
+      notify(`Failed to cancel auto-send: ${String(err)}`);
     });
   }, [notify]);
 
@@ -2729,7 +2747,7 @@ export default function App() {
         {/* Compact Live Dictation / Ask HUD Strip — shows live speech when HUD is collapsed */}
         {showCompactDictationStrip && (
           <div
-            className={`flex items-center gap-2 border-t px-3 py-1.5 transition-colors ${
+            className={`relative flex items-center gap-2 border-t px-3 py-1.5 transition-colors ${
               voiceState === "listening"
                 ? activeAskListeningCard
                   ? "border-sky-400/30 bg-sky-950/45 text-sky-50"
@@ -2739,6 +2757,14 @@ export default function App() {
                   : "border-emerald-400/25 bg-emerald-950/25 text-emerald-50"
             }`}
           >
+            {activeAutoSendCard ? (
+              <div
+                aria-label="Auto-sending countdown"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-sky-950/90"
+              >
+                <div className="h-full w-full origin-left animate-pulse bg-gradient-to-r from-sky-400 to-cyan-300" />
+              </div>
+            ) : null}
             <div className="shrink-0">
               {voiceState === "listening" ? (
                 <span
@@ -2783,19 +2809,36 @@ export default function App() {
               )}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {activeAskListeningCard && voiceState === "listening" && (
+              {(activeAskListeningCard || activeAutoSendCard) &&
+                voiceState === "listening" && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleSendActiveAskVoice}
+                    aria-label={`Send now (${hotkeyLabels.sendAsk})`}
+                    title={`Send now (${hotkeyLabels.sendAsk})`}
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/25 px-2 py-0.5 text-[10.5px] font-medium text-sky-50 transition hover:bg-sky-500/40"
+                  >
+                    <Send className="h-2.5 w-2.5" />
+                    <span>{activeAutoSendCard ? "Send now" : "Send"}</span>
+                    <kbd className="rounded bg-sky-950/75 px-1 font-mono text-[9.5px] text-sky-200">
+                      {hotkeyLabels.sendAsk}
+                    </kbd>
+                  </button>
+                )}
+              {activeAutoSendCard && voiceState === "listening" && (
                 <button
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={handleSendActiveAskVoice}
-                  aria-label={`Send spoken question (${hotkeyLabels.sendAsk})`}
-                  title={`Send spoken question to Ask HUD (${hotkeyLabels.sendAsk})`}
-                  className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/25 px-2 py-0.5 text-[10.5px] font-medium text-sky-50 transition hover:bg-sky-500/40"
+                  onClick={handleCancelActiveAutoSend}
+                  aria-label={`Cancel auto-send (${hotkeyLabels.cancelAutoSend})`}
+                  title={`Cancel auto-send (${hotkeyLabels.cancelAutoSend})`}
+                  className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.08] px-2 py-0.5 text-[10.5px] font-medium text-slate-100 transition hover:bg-white/15"
                 >
-                  <Send className="h-2.5 w-2.5" />
-                  <span>Send</span>
-                  <kbd className="rounded bg-sky-950/75 px-1 font-mono text-[9.5px] text-sky-200">
-                    {hotkeyLabels.sendAsk}
+                  <X className="h-2.5 w-2.5" />
+                  <span>Cancel</span>
+                  <kbd className="rounded bg-black/40 px-1 font-mono text-[9.5px] text-slate-300">
+                    {hotkeyLabels.cancelAutoSend}
                   </kbd>
                 </button>
               )}
@@ -3487,7 +3530,9 @@ export default function App() {
                               onFlagDrop={handleFlagDictationDrop}
                               onOpenReprosFolder={handleOpenDictationReprosFolder}
                               sendAskHotkeyLabel={hotkeyLabels.sendAsk}
+                              cancelAutoSendHotkeyLabel={hotkeyLabels.cancelAutoSend}
                               onSendAskVoice={handleSendActiveAskVoice}
+                              onCancelAutoSend={handleCancelActiveAutoSend}
                               onAskDraft={(draft) => void handleSubmitPrompt(draft)}
                               autoFlag={autoFlagCardId === card.id}
                               onAutoFlagConsumed={() => setAutoFlagCardId(null)}

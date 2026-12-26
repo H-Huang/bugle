@@ -44,6 +44,11 @@ export function formatHotkey(
         case "enter":
         case "return":
           return "↩";
+        case "escape":
+        case "esc":
+          return "Esc";
+        case "backspace":
+          return "⌫";
         case "slash":
           return "/";
         default:
@@ -72,6 +77,11 @@ export function formatHotkey(
       case "enter":
       case "return":
         return "Enter";
+      case "escape":
+      case "esc":
+        return "Esc";
+      case "backspace":
+        return "Backspace";
       case "slash":
         return "/";
       default:

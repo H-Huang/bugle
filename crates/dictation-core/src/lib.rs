@@ -1,8 +1,23 @@
+pub mod auto_submit;
 pub mod diarization;
 pub mod dsp;
 pub mod engine;
 pub mod record;
 pub mod text_pipeline;
+pub mod turn_detector;
+
+pub use auto_submit::{
+    default_auto_submit_apps, plan_external_keyword_strip, resolve_dictation_submit_policy,
+    DictationSubmitPolicy, DictationSubmitResolution, SubmitKeyKind,
+};
+
+pub use turn_detector::{
+    compute_adaptive_turn_score, extract_smart_turn_mel_features, is_filler_or_empty,
+    syntactic_closure_score, TurnContextSignals, TurnDecision, TurnEvaluation,
+    BREATHING_ROOM_WAIT_MS, FALLBACK_BREATHING_ROOM_WAIT_MS, FALLBACK_FAST_SEND_WAIT_MS,
+    FAST_SEND_WAIT_MS, SMART_TURN_N_FRAMES, SMART_TURN_N_MELS, SMART_TURN_SAMPLE_RATE,
+    SMART_TURN_WINDOW_SAMPLES,
+};
 
 pub use text_pipeline::{
     extract_canonical_terms, match_trailing_send_keyword, parse_vocabulary_entry,
@@ -16,7 +31,10 @@ pub use diarization::{
     SpeakerCluster, SpeakerClusterer, SpeakerEmbedder, SpeakerTalkStat, TimedTextSegment,
     ACOUSTIC_EMBEDDING_DIM, KALDI_FBANK_BINS,
 };
-pub use dsp::{compute_rms, dedup_overlap_prefix, process_mic_pcm, HighPass16k};
+pub use dsp::{
+    compute_rms, dedup_overlap_prefix, process_mic_pcm, process_mic_pcm_with_tracker, HighPass16k,
+    MicLevelTracker,
+};
 pub use engine::*;
 pub use record::{
     effective_mic_vad_threshold, is_record_stt_noise, normalize_record_tokens,

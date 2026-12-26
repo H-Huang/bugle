@@ -17,7 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use antigravity::{dispatch_to_managed_antigravity, AntigravityAdapter};
-pub use orca::{OrcaContextEnricher, OrcaTerminalAdapter};
+pub use orca::{
+    current_cached_orca_pane_target, send_enter_to_orca_pane, OrcaContextEnricher,
+    OrcaTerminalAdapter,
+};
 pub use terminal_app::ActiveTerminalAdapter;
 pub use tmux::TmuxPaneAdapter;
 

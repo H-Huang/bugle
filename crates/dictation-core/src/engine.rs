@@ -1322,11 +1322,13 @@ pub struct LiveDictationEngine {
     pub dual_model: bool,
     pub use_silero_vad: bool,
     pub vad_backend: Option<VadBackend>,
+    pub vad_threshold: f32,
     pub speech_frame_peak: f32,
     pub speech_frame_rms: f32,
     pub idle_silence_peak: f32,
     pub idle_silence_rms: f32,
     pub speech_onset_detected: bool,
+    pub onset_scan_cursor: usize,
     pub last_speech_sample: usize,
     pub speech_scan_cursor: usize,
     pub pending_resume_onset: Option<usize>,
@@ -1358,11 +1360,13 @@ impl LiveDictationEngine {
             dual_model,
             use_silero_vad: false,
             vad_backend: default_vad_backend(),
+            vad_threshold: 0.025,
             speech_frame_peak: SPEECH_FRAME_PEAK,
             speech_frame_rms: SPEECH_FRAME_RMS,
             idle_silence_peak: IDLE_SILENCE_PEAK,
             idle_silence_rms: IDLE_SILENCE_RMS,
             speech_onset_detected: false,
+            onset_scan_cursor: 0,
             last_speech_sample: 0,
             speech_scan_cursor: 0,
             pending_resume_onset: None,
@@ -1395,6 +1399,7 @@ impl LiveDictationEngine {
     /// backspaces and audio from the previous context can never leak into the new context.
     pub fn reset_for_context_switch(&mut self, sample_count: usize) {
         self.speech_onset_detected = false;
+        self.onset_scan_cursor = sample_count;
         self.last_speech_sample = sample_count;
         self.speech_scan_cursor = sample_count;
         self.pending_resume_onset = None;
@@ -1430,6 +1435,7 @@ impl LiveDictationEngine {
             self.last_transcript.clear();
         }
         self.speech_onset_detected = false;
+        self.onset_scan_cursor = sample_count;
         self.last_speech_sample = sample_count;
         self.speech_scan_cursor = sample_count;
         self.pending_resume_onset = None;
@@ -1456,6 +1462,7 @@ impl LiveDictationEngine {
     /// reject distant background chatter while quiet rooms stay responsive.
     pub fn with_noise_gate(mut self, vad_threshold: f32) -> Self {
         let t = vad_threshold.clamp(0.008, 0.12);
+        self.vad_threshold = t;
         self.speech_frame_rms = (t * 0.36).clamp(0.006, 0.055);
         self.speech_frame_peak = (self.speech_frame_rms * 2.6).clamp(0.020, 0.16);
         self.idle_silence_rms = (self.speech_frame_rms * 0.6).clamp(0.004, 0.030);
@@ -1485,6 +1492,26 @@ impl LiveDictationEngine {
                 .vad_backend
                 .or_else(default_vad_backend)
                 .is_some_and(|b| (b.is_available)())
+    }
+
+    /// Cheap O(delta) pre-floor before running Silero VAD:
+    /// - In quiet/normal rooms (`vad_threshold <= 0.035`): skips only literal digital dead-silence
+    ///   (< -52 dBFS peak / -62 dBFS RMS) so Silero sees soft close-mic speech on low-gain mics
+    ///   directly without double-gating on raw energy.
+    /// - In strict noisy rooms (`vad_threshold > 0.035`): requires energy above ducked distant
+    ///   background chatter so far-away human voices don't wake Silero.
+    fn silero_prefloor_met(&self, pcm: &[f32]) -> bool {
+        if pcm.is_empty() {
+            return false;
+        }
+        let (peak, rms) = pcm_peak_and_rms(pcm);
+        if self.vad_threshold > 0.035 {
+            let min_peak = (self.speech_frame_peak * 0.55).max(0.014);
+            let min_rms = (self.speech_frame_rms * 0.50).max(0.004);
+            peak >= min_peak && rms >= min_rms
+        } else {
+            peak >= 0.0025 && rms >= 0.0008
+        }
     }
 
     fn silero_has_human_speech(&self, pcm: &[f32], min_frames: usize) -> Option<bool> {
@@ -1587,25 +1614,6 @@ impl LiveDictationEngine {
         None
     }
 
-    /// Candidate onset pre-trigger: when neural Silero VAD is active, also passes softer close-mic
-    /// speech (`~0.55x` peak / `~0.50x` RMS, floored well above gated distant chatter) to Silero
-    /// for confirmation so soft-spoken users wake cleanly without manual threshold tuning.
-    fn find_candidate_onset(&self, pcm: &[f32]) -> Option<usize> {
-        if let Some(onset) = self.find_onset(pcm) {
-            return Some(onset);
-        }
-        if self.silero_available() {
-            let soft_peak = (self.speech_frame_peak * 0.55).max(0.012);
-            let soft_rms = (self.speech_frame_rms * 0.50).max(0.004);
-            if let Some((first, _)) =
-                scan_consecutive_speech_bounds(pcm, 0, soft_peak, soft_rms, MIN_SUSTAINED_SPEECH_FRAMES)
-            {
-                return Some(first);
-            }
-        }
-        None
-    }
-
     /// Runs Silero VAD on `pcm_slice` covering `[target_start_abs..sample_count]` with up to
     /// 256ms of leading context purely to warm up Silero's LSTM.
     ///
@@ -1670,7 +1678,17 @@ impl LiveDictationEngine {
         let last_speech = scan_consecutive_speech_bounds(pcm, 0, tail_peak, tail_rms, 2)
             .or_else(|| self.scan_speech_bounds(pcm, 0))
             .map(|(_, last)| last);
-        if let Some(last_speech) = last_speech {
+        if let Some(mut last_speech) = last_speech {
+            if pcm.len().saturating_sub(last_speech) >= MIN_TRIM_TRAILING_SILENCE_SAMPLES {
+                // Before slicing off trailing audio on energy alone, check Silero VAD (when
+                // enabled) so soft trailing words (e.g. "cuts off" tapering at sentence end)
+                // confirmed as human speech are never clipped before Whisper sees them.
+                if let Some(Some((_, vad_last))) =
+                    self.silero_speech_bounds_in_range(pcm, 0, last_speech)
+                {
+                    last_speech = last_speech.max(vad_last);
+                }
+            }
             if pcm.len().saturating_sub(last_speech) >= MIN_TRIM_TRAILING_SILENCE_SAMPLES {
                 let end = (last_speech + TRAILING_SILENCE_POSTROLL_SAMPLES).min(pcm.len());
                 if end >= MIN_LIVE_WINDOW_SAMPLES {
@@ -1682,7 +1700,14 @@ impl LiveDictationEngine {
     }
 
     fn trim_outer_silence<'a>(&self, pcm: &'a [f32]) -> &'a [f32] {
-        let trimmed_leading = if let Some(onset) = self.find_onset(pcm) {
+        let trimmed_leading = if let Some(mut onset) = self.find_onset(pcm) {
+            if onset >= MIN_TRIM_LEADING_SILENCE_SAMPLES {
+                if let Some(Some((vad_first, _))) =
+                    self.silero_speech_bounds_in_range(&pcm[..onset], 0, 0)
+                {
+                    onset = onset.min(vad_first);
+                }
+            }
             if onset >= MIN_TRIM_LEADING_SILENCE_SAMPLES {
                 let start = onset.saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES);
                 &pcm[start..]
@@ -1794,129 +1819,186 @@ impl LiveDictationEngine {
         // 1. Speech-onset pre-gate: require sustained human speech across 350ms so keypresses,
         //    sustained mechanical typing, mouse clicks, and sighs never wake Whisper during
         //    always-on dictation.
+        //    When Silero VAD is available, run it directly and incrementally (O(delta) + 256ms
+        //    warmup) without double-gating on raw energy so soft low-gain microphones wake on the
+        //    very first syllable while digital dead-silence costs 0 ms.
+        let mut step2_scanned_silero = false;
         if !self.speech_onset_detected {
             let search_start_abs = self.window_start_sample.max(base_sample).min(sample_count);
-            let rel_search = search_start_abs - base_sample;
-            let rel_onset = self.find_candidate_onset(&pcm_slice[rel_search..])?;
-            let onset = search_start_abs + rel_onset;
-            if sample_count.saturating_sub(onset) < MIN_SPEECH_AFTER_ONSET_SAMPLES {
-                return None;
-            }
-            match self.silero_speech_bounds_in_range(pcm_slice, base_sample, onset) {
-                Some(Some((vad_first, vad_last))) => {
-                    if sample_count.saturating_sub(vad_first) < MIN_SPEECH_AFTER_ONSET_SAMPLES {
-                        return None;
-                    }
-                    self.speech_onset_detected = true;
-                    if vad_first.saturating_sub(self.window_start_sample)
-                        >= MIN_TRIM_LEADING_SILENCE_SAMPLES
-                    {
-                        self.window_start_sample = vad_first
-                            .saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES)
-                            .max(self.context_start_sample);
-                    }
-                    self.last_speech_sample = vad_last.min(sample_count);
-                    self.speech_scan_cursor = sample_count;
-                }
-                Some(None) => {
-                    // Energy crossed threshold (e.g. loud mechanical keyboard typing), but Silero
-                    // VAD confirmed zero human speech. Keep onset unlatched and trim stale noise
-                    // while retaining 400ms of trailing context for any newly starting word.
-                    self.skipped_idle_passes += 1;
-                    if sample_count.saturating_sub(onset) >= 8_000 {
+            if self.silero_available() {
+                let scan_target = self
+                    .onset_scan_cursor
+                    .saturating_sub(1_024)
+                    .max(search_start_abs)
+                    .min(sample_count);
+                let rel_scan = scan_target - base_sample;
+                if !self.silero_prefloor_met(&pcm_slice[rel_scan..]) {
+                    self.onset_scan_cursor = sample_count;
+                    if sample_count.saturating_sub(self.window_start_sample) >= 16_000 * 2 {
                         self.window_start_sample = sample_count
                             .saturating_sub(6_400)
                             .max(self.window_start_sample);
                     }
                     return None;
                 }
-                None => {
-                    if self.count_active_frames(&pcm_slice[rel_search + rel_onset..])
-                        < MIN_WINDOW_SPEECH_FRAMES
-                    {
+                match self.silero_speech_bounds_in_range(pcm_slice, base_sample, scan_target) {
+                    Some(Some((vad_first, vad_last))) => {
+                        if sample_count.saturating_sub(vad_first) < MIN_SPEECH_AFTER_ONSET_SAMPLES {
+                            // Keep `vad_first` anchored for the next poll without rescanning
+                            // earlier silence.
+                            self.onset_scan_cursor = vad_first;
+                            return None;
+                        }
+                        self.speech_onset_detected = true;
+                        if vad_first.saturating_sub(self.window_start_sample)
+                            >= MIN_TRIM_LEADING_SILENCE_SAMPLES
+                        {
+                            self.window_start_sample = vad_first
+                                .saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES)
+                                .max(self.context_start_sample);
+                        }
+                        self.last_speech_sample = vad_last.min(sample_count);
+                        self.speech_scan_cursor = sample_count;
+                        self.onset_scan_cursor = sample_count;
+                    }
+                    Some(None) => {
+                        // Signal crossed dead-silence pre-floor (e.g. loud mechanical keyboard
+                        // typing), but Silero VAD confirmed zero human speech. Keep onset
+                        // unlatched and trim stale noise while retaining 400ms of trailing context.
+                        self.onset_scan_cursor = sample_count;
+                        self.skipped_idle_passes += 1;
+                        if sample_count.saturating_sub(self.window_start_sample) >= 8_000 {
+                            self.window_start_sample = sample_count
+                                .saturating_sub(6_400)
+                                .max(self.window_start_sample);
+                        }
                         return None;
                     }
-                    self.speech_onset_detected = true;
-                    if onset.saturating_sub(self.window_start_sample)
-                        >= MIN_TRIM_LEADING_SILENCE_SAMPLES
-                    {
-                        self.window_start_sample = onset
-                            .saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES)
-                            .max(self.context_start_sample);
+                    None => {
+                        // Backend unexpectedly returned unavailable; fall back to energy onset.
+                        let rel_search = search_start_abs - base_sample;
+                        let rel_onset = self.find_onset(&pcm_slice[rel_search..])?;
+                        let onset = search_start_abs + rel_onset;
+                        if sample_count.saturating_sub(onset) < MIN_SPEECH_AFTER_ONSET_SAMPLES
+                            || self.count_active_frames(&pcm_slice[rel_search + rel_onset..])
+                                < MIN_WINDOW_SPEECH_FRAMES
+                        {
+                            return None;
+                        }
+                        self.speech_onset_detected = true;
+                        if onset.saturating_sub(self.window_start_sample)
+                            >= MIN_TRIM_LEADING_SILENCE_SAMPLES
+                        {
+                            self.window_start_sample = onset
+                                .saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES)
+                                .max(self.context_start_sample);
+                        }
+                        self.last_speech_sample = self
+                            .scan_speech_bounds(&pcm_slice[rel_search..], search_start_abs)
+                            .map(|(_, last)| last)
+                            .unwrap_or(sample_count);
+                        self.speech_scan_cursor = sample_count;
+                        self.onset_scan_cursor = sample_count;
                     }
-                    self.last_speech_sample = self
-                        .scan_speech_bounds(&pcm_slice[rel_search..], search_start_abs)
-                        .map(|(_, last)| last)
-                        .unwrap_or(sample_count);
-                    self.speech_scan_cursor = sample_count;
                 }
+            } else {
+                let rel_search = search_start_abs - base_sample;
+                let rel_onset = self.find_onset(&pcm_slice[rel_search..])?;
+                let onset = search_start_abs + rel_onset;
+                if sample_count.saturating_sub(onset) < MIN_SPEECH_AFTER_ONSET_SAMPLES
+                    || self.count_active_frames(&pcm_slice[rel_search + rel_onset..])
+                        < MIN_WINDOW_SPEECH_FRAMES
+                {
+                    return None;
+                }
+                self.speech_onset_detected = true;
+                if onset.saturating_sub(self.window_start_sample)
+                    >= MIN_TRIM_LEADING_SILENCE_SAMPLES
+                {
+                    self.window_start_sample = onset
+                        .saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES)
+                        .max(self.context_start_sample);
+                }
+                self.last_speech_sample = self
+                    .scan_speech_bounds(&pcm_slice[rel_search..], search_start_abs)
+                    .map(|(_, last)| last)
+                    .unwrap_or(sample_count);
+                self.speech_scan_cursor = sample_count;
+                self.onset_scan_cursor = sample_count;
             }
         } else if sample_count > self.speech_scan_cursor {
-            // 2. Incremental sustained-speech/pause tracker (O(delta) with 40ms overlap so 40ms
-            //    poll boundaries never split a 60ms speech burst):
-            //    - While actively mid-sentence (< 2.5s since last speech), also accept gentler 60ms
-            //      soft-syllable continuations so soft close-mic words never trigger fake pauses.
-            //    - When idle or crossing a pause-rollover gap, confirm energy triggers with Silero
-            //      VAD so loud mechanical keyboard typing never corrupts `last_speech_sample` or
-            //      triggers a fake `PauseBoundary` rollover.
+            // 2. Incremental sustained-speech/pause tracker (O(delta)):
+            //    - When Silero VAD is active, run it directly on the newly arrived delta (+256ms
+            //      warmup) whenever the delta rises above dead silence. Soft trailing words and
+            //      quiet resumed speech are tracked cleanly across any mic sensitivity, while
+            //      mechanical typing and clicks are rejected without touching `last_speech_sample`.
+            //    - When Silero is unavailable, fall back to energy-based sustained-frame scanning.
             let scan_from = self
                 .speech_scan_cursor
                 .saturating_sub(frame_overlap)
                 .max(base_sample);
             self.speech_scan_cursor = sample_count;
             let rel_scan = scan_from - base_sample;
-            let in_mid_sentence = sample_count.saturating_sub(self.last_speech_sample)
-                < MID_SENTENCE_CONTINUATION_SAMPLES;
-            let allow_soft_pretrigger = in_mid_sentence || self.silero_available();
-            let detected = self.scan_non_impulse_speech_bounds(
-                &pcm_slice[rel_scan..],
-                scan_from,
-                allow_soft_pretrigger,
-            );
-            if let Some((first_speech, last_speech)) = detected {
-                let pause_gap = first_speech.saturating_sub(self.last_speech_sample);
-                let active_window_len =
-                    self.last_speech_sample.saturating_sub(self.window_start_sample);
-                let rollover_pause_threshold =
-                    if active_window_len >= PAUSE_ROLLOVER_LONG_WINDOW_THRESHOLD {
-                        LONG_WINDOW_PAUSE_ROLLOVER_SAMPLES
-                    } else {
-                        PAUSE_ROLLOVER_SILENCE_SAMPLES
-                    };
-                let needs_silero_confirm =
-                    is_currently_idle || pause_gap >= rollover_pause_threshold;
-                let confirmed = if needs_silero_confirm {
-                    // Overlap 2 Silero frames (64ms) behind `scan_from` (never before the idle
-                    // boundary) so a syllable split across 40ms polls still meets the 2-frame run.
+            let active_window_len =
+                self.last_speech_sample.saturating_sub(self.window_start_sample);
+            let rollover_pause_threshold =
+                if active_window_len >= PAUSE_ROLLOVER_LONG_WINDOW_THRESHOLD {
+                    LONG_WINDOW_PAUSE_ROLLOVER_SAMPLES
+                } else {
+                    PAUSE_ROLLOVER_SILENCE_SAMPLES
+                };
+
+            let confirmed = if self.silero_available() {
+                step2_scanned_silero = true;
+                if self.silero_prefloor_met(&pcm_slice[rel_scan..]) {
                     let silero_target = if is_currently_idle {
                         scan_from
                             .saturating_sub(1_024)
                             .max(self.last_transcribed_samples)
+                            .max(base_sample)
                     } else {
-                        scan_from.saturating_sub(1_024).max(self.last_speech_sample)
+                        scan_from.saturating_sub(1_024).max(base_sample)
                     };
                     match self.silero_speech_bounds_in_range(pcm_slice, base_sample, silero_target)
                     {
                         Some(bounds) => bounds,
-                        None => Some((first_speech, last_speech)),
+                        None => {
+                            step2_scanned_silero = false;
+                            let in_mid_sentence = sample_count
+                                .saturating_sub(self.last_speech_sample)
+                                < MID_SENTENCE_CONTINUATION_SAMPLES;
+                            self.scan_non_impulse_speech_bounds(
+                                &pcm_slice[rel_scan..],
+                                scan_from,
+                                in_mid_sentence,
+                            )
+                        }
                     }
                 } else {
-                    Some((first_speech, last_speech))
-                };
+                    None
+                }
+            } else {
+                let in_mid_sentence = sample_count.saturating_sub(self.last_speech_sample)
+                    < MID_SENTENCE_CONTINUATION_SAMPLES;
+                self.scan_non_impulse_speech_bounds(
+                    &pcm_slice[rel_scan..],
+                    scan_from,
+                    in_mid_sentence,
+                )
+            };
 
-                if let Some((conf_first, conf_last)) = confirmed {
-                    let conf_gap = conf_first.saturating_sub(self.last_speech_sample);
-                    let has_committed_speech = !self.typed_text.trim().is_empty()
-                        || !self.last_transcript.trim().is_empty();
-                    if conf_gap >= rollover_pause_threshold
-                        && self.pending_resume_onset.is_none()
-                        && has_committed_speech
-                    {
-                        self.pending_resume_onset = Some(conf_first);
-                    }
-                    if conf_last > self.last_speech_sample {
-                        self.last_speech_sample = conf_last;
-                    }
+            if let Some((conf_first, conf_last)) = confirmed {
+                let conf_gap = conf_first.saturating_sub(self.last_speech_sample);
+                let has_committed_speech = !self.typed_text.trim().is_empty()
+                    || !self.last_transcript.trim().is_empty();
+                if conf_gap >= rollover_pause_threshold
+                    && self.pending_resume_onset.is_none()
+                    && has_committed_speech
+                {
+                    self.pending_resume_onset = Some(conf_first);
+                }
+                if conf_last > self.last_speech_sample {
+                    self.last_speech_sample = conf_last;
                 }
             }
         }
@@ -1981,26 +2063,33 @@ impl LiveDictationEngine {
                 .max(base_sample)
                 .min(sample_count);
             let rel_check = check_from - base_sample;
-            let in_mid_sentence = sample_count.saturating_sub(self.last_speech_sample)
-                < MID_SENTENCE_CONTINUATION_SAMPLES;
-            let allow_soft_pretrigger = in_mid_sentence || self.silero_available();
-            let mut has_new_speech = self
-                .scan_non_impulse_speech_bounds(
+            let has_new_speech = if self.silero_available() {
+                if step2_scanned_silero {
+                    // Step 2 already ran incremental Silero over the new delta up to
+                    // `sample_count`; any confirmed human speech already updated
+                    // `last_speech_sample` (clearing `last_pass_saw_post_speech_silence`).
+                    false
+                } else if self.silero_prefloor_met(&pcm_slice[rel_check..]) {
+                    let silero_target = check_from
+                        .saturating_sub(1_024)
+                        .max(self.last_transcribed_samples);
+                    matches!(
+                        self.silero_speech_bounds_in_range(pcm_slice, base_sample, silero_target),
+                        Some(Some(_))
+                    )
+                } else {
+                    false
+                }
+            } else {
+                let in_mid_sentence = sample_count.saturating_sub(self.last_speech_sample)
+                    < MID_SENTENCE_CONTINUATION_SAMPLES;
+                self.scan_non_impulse_speech_bounds(
                     &pcm_slice[rel_check..],
                     check_from,
-                    allow_soft_pretrigger,
+                    in_mid_sentence,
                 )
-                .is_some();
-            if has_new_speech {
-                let silero_target = check_from
-                    .saturating_sub(1_024)
-                    .max(self.last_transcribed_samples);
-                if let Some(None) =
-                    self.silero_speech_bounds_in_range(pcm_slice, base_sample, silero_target)
-                {
-                    has_new_speech = false;
-                }
-            }
+                .is_some()
+            };
             if check_from < sample_count && !has_new_speech {
                 self.idle_silence_checked_samples = sample_count;
                 self.skipped_idle_passes += 1;
@@ -3845,5 +3934,180 @@ mod tests {
         .expect("sentence boundary stays locked");
         assert_eq!(cross_sentence.backspaces, 0);
         assert_eq!(cross_sentence.insert, " left");
+    }
+
+    #[test]
+    fn trim_trailing_silence_preserves_silero_detected_soft_trailing_speech() {
+        // Reproduces drop-20261225-233045-948-454e1bd3-738:
+        // Opening speech ("Dictation sometimes") at 0.0s..1.5s has normal energy, followed by
+        // soft trailing speech ("cuts off") at 2.0s..3.0s below the energy tail threshold
+        // (peak 0.008, rms 0.003), then 2.0s of dead silence (3.0s..5.0s).
+        let total = 16_000 * 5;
+        let mut pcm = vec![0.0f32; total];
+        for (i, s) in pcm.iter_mut().enumerate() {
+            let t = i as f32 / 16_000.0;
+            if i < 24_000 {
+                *s = (2.0 * std::f32::consts::PI * 350.0 * t).sin() * 0.06;
+            } else if (32_000..48_000).contains(&i) {
+                *s = (2.0 * std::f32::consts::PI * 350.0 * t).sin() * 0.008;
+            }
+        }
+
+        // Mock Silero backend that detects any 32ms frame with peak >= 0.005 (soft speech).
+        fn mock_soft_vad_bounds(
+            slice: &[f32],
+            min_rel: usize,
+            _min_frames: usize,
+        ) -> Option<Option<(usize, usize)>> {
+            let mut first = None;
+            let mut last = 0usize;
+            for (idx, chunk) in slice.chunks(512).enumerate() {
+                let start = idx * 512;
+                let end = (start + chunk.len()).min(slice.len());
+                if end <= min_rel {
+                    continue;
+                }
+                let peak = chunk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                if peak >= 0.005 {
+                    if first.is_none() {
+                        first = Some(start.max(min_rel));
+                    }
+                    last = end;
+                }
+            }
+            Some(first.map(|f| (f, last)))
+        }
+        fn mock_available() -> bool {
+            true
+        }
+        fn mock_has_speech(slice: &[f32], min_frames: usize) -> Option<bool> {
+            mock_soft_vad_bounds(slice, 0, min_frames).map(|b| b.is_some())
+        }
+
+        // Without Silero, energy-only trimming slices off at ~1.5s + postroll (~31_200), losing
+        // the soft trailing words at 2.0s..3.0s.
+        let energy_only = LiveDictationEngine::new(true)
+            .with_noise_gate(0.025)
+            .with_silero_vad(false);
+        let energy_trimmed = energy_only.trim_trailing_silence(&pcm);
+        assert!(
+            energy_trimmed.len() < 34_000,
+            "energy-only baseline should trim after opening speech: len={}",
+            energy_trimmed.len()
+        );
+
+        // With Silero active, trim_trailing_silence extends past the soft trailing words (48_000)
+        // + 450ms post-roll (55_200), while still trimming the trailing dead silence (to 80_000).
+        let silero_engine = LiveDictationEngine::new(true)
+            .with_noise_gate(0.025)
+            .with_silero_vad(true)
+            .with_vad_backend(VadBackend {
+                is_available: mock_available,
+                speech_sample_bounds_from: mock_soft_vad_bounds,
+                has_human_speech: mock_has_speech,
+            });
+        let silero_trimmed = silero_engine.trim_trailing_silence(&pcm);
+        assert!(
+            silero_trimmed.len() >= 48_000,
+            "Silero-aware trim must preserve soft trailing speech up to 48_000: len={}",
+            silero_trimmed.len()
+        );
+        assert!(
+            silero_trimmed.len() < total - 16_000,
+            "dead post-speech silence after Silero's end bound should still be trimmed: len={}",
+            silero_trimmed.len()
+        );
+    }
+
+    #[test]
+    fn silero_first_wakes_on_ultra_soft_speech_incrementally_with_zero_idle_vad_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static VAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MAX_VAD_SLICE_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+        VAD_CALLS.store(0, Ordering::SeqCst);
+        MAX_VAD_SLICE_SAMPLES.store(0, Ordering::SeqCst);
+
+        fn mock_available() -> bool {
+            true
+        }
+        fn mock_bounds(
+            slice: &[f32],
+            min_rel: usize,
+            _min_frames: usize,
+        ) -> Option<Option<(usize, usize)>> {
+            VAD_CALLS.fetch_add(1, Ordering::SeqCst);
+            MAX_VAD_SLICE_SAMPLES.fetch_max(slice.len(), Ordering::SeqCst);
+            let mut first = None;
+            let mut last = 0usize;
+            for (idx, chunk) in slice.chunks(512).enumerate() {
+                let start = idx * 512;
+                let end = (start + chunk.len()).min(slice.len());
+                if end <= min_rel {
+                    continue;
+                }
+                let peak = chunk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                if peak >= 0.004 {
+                    if first.is_none() {
+                        first = Some(start.max(min_rel));
+                    }
+                    last = end;
+                }
+            }
+            Some(first.map(|f| (f, last)))
+        }
+        fn mock_has_speech(slice: &[f32], min_frames: usize) -> Option<bool> {
+            mock_bounds(slice, 0, min_frames).map(|b| b.is_some())
+        }
+
+        let mut engine = LiveDictationEngine::new(true)
+            .with_noise_gate(0.025)
+            .with_silero_vad(true)
+            .with_vad_backend(VadBackend {
+                is_available: mock_available,
+                speech_sample_bounds_from: mock_bounds,
+                has_human_speech: mock_has_speech,
+            });
+
+        // 1. 3 seconds of quiet room dead silence (~0.0003 RMS) polled every 200ms:
+        //    must NEVER wake and must invoke Silero 0 times!
+        let mut pcm = Vec::new();
+        for _ in 0..15 {
+            for i in 0..3_200 {
+                let t = (pcm.len() + i) as f32 / 16_000.0;
+                pcm.push((2.0 * std::f32::consts::PI * 200.0 * t).sin() * 0.0004);
+            }
+            assert!(engine.slice_window(&pcm).is_none());
+        }
+        assert_eq!(
+            VAD_CALLS.load(Ordering::SeqCst),
+            0,
+            "dead silence must short-circuit before calling Silero"
+        );
+        assert!(!engine.speech_onset_detected);
+
+        // 2. Ultra-soft close-mic speech (peak 0.006, rms ~0.0042 — well below old 0.012 peak
+        //    energy pre-trigger!) arrives in 200ms chunks: Silero-first must wake immediately!
+        let mut woke = false;
+        for _ in 0..5 {
+            for i in 0..3_200 {
+                let t = (pcm.len() + i) as f32 / 16_000.0;
+                pcm.push((2.0 * std::f32::consts::PI * 350.0 * t).sin() * 0.006);
+            }
+            if engine.slice_window(&pcm).is_some() {
+                woke = true;
+                break;
+            }
+        }
+        assert!(woke, "Silero-first must wake on ultra-soft speech without raw-energy blocking");
+        assert!(engine.speech_onset_detected);
+
+        // 3. Verify incremental O(delta) slice size: Silero never scanned the full multi-second
+        //    recording (bounded to chunk delta + 256ms warmup + 64ms overlap <= 16_000 samples).
+        let max_slice = MAX_VAD_SLICE_SAMPLES.load(Ordering::SeqCst);
+        assert!(
+            max_slice <= 16_000,
+            "incremental Silero scan must stay O(delta), not full recording: max_slice={max_slice}"
+        );
     }
 }

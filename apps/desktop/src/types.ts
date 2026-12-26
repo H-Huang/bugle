@@ -3,7 +3,8 @@ export type ProviderKind =
   | "anthropic"
   | "gemini"
   | "ollama"
-  | "openAiCompatible";
+  | "openAiCompatible"
+  | "embedded";
 
 export type SttProviderKind =
   | "localWhisper"
@@ -18,6 +19,16 @@ export interface WhisperModelInfo {
   filename: string;
   sizeMb: number;
   multilingual: boolean;
+  recommended: boolean;
+  downloaded: boolean;
+  path: string;
+}
+
+export interface EmbeddedLlmModelInfo {
+  id: string;
+  label: string;
+  filename: string;
+  sizeMb: number;
   recommended: boolean;
   downloaded: boolean;
   path: string;
@@ -62,6 +73,7 @@ export interface ActiveWindowInfo {
   height: number;
   contextLabel?: string | null;
   contextKey?: string | null;
+  focusedElementEditable?: boolean | null;
 }
 
 export interface TranscriptSegment {
@@ -145,6 +157,10 @@ export interface SttConfig {
   callMicDefaultOn?: boolean;
   askSendKeywordEnabled?: boolean;
   askSendKeyword?: string;
+  askAutoSendEnabled?: boolean;
+  dictationAutoSubmitEnabled?: boolean;
+  autoSubmitAccelerateOnSwitch?: boolean;
+  dictationAutoSubmitApps?: string[];
   dataCollection?: VoiceDataCollectionConfig;
 }
 
@@ -332,6 +348,7 @@ export interface HotkeyConfig {
   captureAndAsk: string;
   pushToTalk: string;
   sendAsk?: string;
+  cancelAutoSend?: string;
   pasteScreenshot: string;
   modeInput: string;
   modeAsk: string;
@@ -384,6 +401,14 @@ export interface HudCardContextMetadata {
   dictationFlaggedPath?: string | null;
   dictationFlaggedNote?: string | null;
   dictationFlaggedAudioSecs?: number | null;
+  autoSendTotalMs?: number | null;
+  autoSendStartedAtMs?: number | null;
+  autoSendScore?: number | null;
+  autoSendMode?: string | null;
+  autoSendKind?: string | null;
+  autoSendTarget?: string | null;
+  autoSendCanAccelerate?: boolean | null;
+  autoSendStatus?: string | null;
 }
 
 export interface DictationReproSummary {
@@ -418,6 +443,53 @@ export interface VoiceAppRoutingConfig {
   askApps: string[];
 }
 
+export interface AnchorPillSettings {
+  enabled: boolean;
+  highlightToAsk: boolean;
+  ambientPill: boolean;
+  dwellMs: number;
+  preAnswer: boolean;
+  localModel?: ModelConfig;
+}
+
+export interface AnchorLocalModelStatus {
+  reachable: boolean;
+  endpoint: string;
+  configuredModel: string;
+  resolvedModel?: string | null;
+  availableModels: string[];
+  error?: string | null;
+}
+
+export type AnchorPillMode = "hidden" | "ambient" | "highlight";
+
+export interface AnchorPillPayload {
+  id: string;
+  mode: AnchorPillMode;
+  contextKey: string;
+  appName: string;
+  contextBadge: string;
+  windowTitle: string;
+  selectedText?: string | null;
+  primaryQuestion: string;
+  secondaryQuestions: string[];
+  activeQuestion: string;
+  answerMarkdown: string;
+  cached: boolean;
+  streaming: boolean;
+  expanded: boolean;
+  apiKeyConfigured: boolean;
+  error?: string | null;
+}
+
+export interface AnchorPillVoiceEvent {
+  state: "listening" | "transcribing" | "idle" | "error";
+  level?: number | null;
+  partialText?: string | null;
+  finalText?: string | null;
+  message?: string | null;
+}
+
 export interface AppSettings {
   settingsVersion?: number;
   primaryModel: ModelConfig;
@@ -440,6 +512,7 @@ export interface AppSettings {
   devRecorder?: DevRecorderConfig;
   dashcam?: DashcamSettings;
   voiceAppRouting?: VoiceAppRoutingConfig;
+  anchorPill?: AnchorPillSettings;
   enabledTools?: string[];
   inputContextMode?: InputContextMode;
   showContextSwitchesInActivityLog?: boolean;
@@ -669,6 +742,16 @@ export type HudEvent =
     }
   | {
       type: "whisperDownloadProgress";
+      data: {
+        modelId: string;
+        downloadedBytes: number;
+        totalBytes?: number | null;
+        done: boolean;
+        error?: string | null;
+      };
+    }
+  | {
+      type: "embeddedLlmDownloadProgress";
       data: {
         modelId: string;
         downloadedBytes: number;

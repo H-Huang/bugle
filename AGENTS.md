@@ -23,7 +23,7 @@
 - **Running lint/tests while `tauri dev` (or another agent) holds `target/.cargo-lock`:**
   - Pass `CARGO_TARGET_DIR=target-check` (gitignored via `target-*/`), e.g. `CARGO_TARGET_DIR=target-check cargo cl` or `CARGO_TARGET_DIR=target-check cargo t-unit`. Paired with `sccache`, third-party deps hit cache without blocking on `tauri dev`.
 - **Preventing `target/debug/deps` bloat (slows APFS `readdir` on every `rustc` call):**
-  - If `target/` grows large, prune stale artifacts (>24 h) safely without removing active builds: `find target/debug/deps -maxdepth 1 -type f -mtime +0 -delete && find target/debug/incremental -mindepth 2 -maxdepth 2 -type d -mtime +0 -exec rm -rf {} +`.
+  - If `target/` grows large, prune orphaned split-debuginfo `*.rcgu.o` files (>30 min) and stale artifacts (>24 h) safely without removing active builds: `find target/debug/deps -maxdepth 1 -type f -name '*.rcgu.o' -mmin +30 -delete && find target/debug/deps -maxdepth 1 -type f -mtime +0 -delete && find target/debug/incremental -mindepth 2 -maxdepth 2 -type d -mtime +0 -exec rm -rf {} +`.
 
 ## Investigating User-Reported Voice / HUD Issues (Dev Flight Recorder)
 

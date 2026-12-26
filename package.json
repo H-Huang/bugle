@@ -3,7 +3,9 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "dev": "pnpm --filter desktop tauri dev",
+    "dev": "node ./scripts/dev-watch.mjs",
+    "dev:retry": "DEV_AUTOFIX=0 node ./scripts/dev-watch.mjs",
+    "dev:once": "pnpm --filter desktop tauri dev",
     "build": "pnpm --filter desktop tauri build",
     "build:debug": "pnpm --filter desktop tauri build --debug",
     "build:macos": "./scripts/build-macos.sh",
@@ -11,10 +13,15 @@
     "ui:dev": "pnpm --filter desktop dev",
     "ui:build": "pnpm --filter desktop build",
     "typecheck": "pnpm --filter desktop typecheck",
-    "test:rust": "cargo test --workspace",
+    "test:ui": "pnpm --filter desktop test",
+    "test:rust": "cargo t",
+    "test:contracts": "cargo test -p computer-hud-desktop --test ipc_contract",
     "test:dictation": "cargo test -p computer-hud-desktop --test live_dictation_e2e live_whisper_dictation_end_to_end_suite -- --ignored --nocapture",
     "test:dictation:fast": "HUD_E2E_LIVE=1 HUD_E2E_STREAMING_MODEL=base.en HUD_E2E_MODEL=large-v3-turbo-q5_0 HUD_E2E_STEP_MS=600 cargo test -p computer-hud-desktop --test live_dictation_e2e live_whisper_dictation_end_to_end_suite -- --ignored --nocapture",
     "test:dictation:live": "HUD_E2E_LIVE=1 cargo test -p computer-hud-desktop --test live_dictation_e2e live_whisper_dictation_end_to_end_suite -- --ignored --nocapture",
-    "check:rust": "cargo check --workspace"
+    "test:llm:smoke": "cargo test -p embedded-llm --lib metal_gguf_two_turn_streaming_and_cancellation_smoke -- --ignored --nocapture",
+    "test:smoke": "pnpm test:llm:smoke && pnpm test:dictation:fast",
+    "check:rust": "cargo cl-all",
+    "verify": "cargo cl-all && cargo t && pnpm --filter desktop test && pnpm --filter desktop build"
   }
 }

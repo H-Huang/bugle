@@ -313,6 +313,33 @@ mod win32_backend {
         true
     }
 
+    pub fn press_submit_key(
+        target_pid: Option<u32>,
+        use_ctrl_enter: bool,
+        background_only: bool,
+    ) -> bool {
+        if background_only {
+            return false;
+        }
+        activate_pid(target_pid);
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        if use_ctrl_enter {
+            let seq = [
+                key_input(VK_CONTROL, 0, 0),
+                key_input(VK_RETURN, 0, 0),
+                key_input(VK_RETURN, 0, KEYEVENTF_KEYUP),
+                key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+            ];
+            send_inputs_chunked(&seq)
+        } else {
+            let seq = [
+                key_input(VK_RETURN, 0, 0),
+                key_input(VK_RETURN, 0, KEYEVENTF_KEYUP),
+            ];
+            send_inputs_chunked(&seq)
+        }
+    }
+
     pub fn replace_tail(target_pid: Option<u32>, backspace_count: usize, text: &str) -> bool {
         if backspace_count == 0 && text.is_empty() {
             return true;
@@ -583,6 +610,61 @@ mod linux_backend {
         }
     }
 
+    pub fn press_submit_key(
+        target_pid: Option<u32>,
+        use_ctrl_enter: bool,
+        background_only: bool,
+    ) -> bool {
+        if background_only {
+            return false;
+        }
+        let Some(tool) = detect_input_tool() else {
+            return false;
+        };
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        match tool {
+            LinuxInputTool::Xdotool => {
+                activate_x11_pid(target_pid);
+                let combo = if use_ctrl_enter { "ctrl+Return" } else { "Return" };
+                Command::new("xdotool")
+                    .args(["key", "--clearmodifiers", combo])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+            LinuxInputTool::Wtype => {
+                let args: Vec<&str> = if use_ctrl_enter {
+                    vec!["-M", "ctrl", "-k", "Return", "-m", "ctrl"]
+                } else {
+                    vec!["-k", "Return"]
+                };
+                Command::new("wtype")
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+            LinuxInputTool::Ydotool => {
+                let args: Vec<&str> = if use_ctrl_enter {
+                    vec!["key", "29:1", "28:1", "28:0", "29:0"]
+                } else {
+                    vec!["key", "28:1", "28:0"]
+                };
+                Command::new("ydotool")
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+        }
+    }
+
     pub fn replace_tail(target_pid: Option<u32>, backspace_count: usize, text: &str) -> bool {
         if backspace_count == 0 && text.is_empty() {
             return true;
@@ -808,6 +890,62 @@ pub unsafe fn configure_hud_window(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (raw_window_handle, exclude_from_capture, all_spaces);
+    }
+}
+
+/// Configures a secondary floating anchor-pill overlay window (always-on-top, transparent,
+/// shadowless, all spaces, respecting screen-share stealth without touching app activation policy).
+///
+/// # Safety
+/// `raw_window_handle` must be a valid platform window handle (`NSWindow*` on macOS, `HWND` on Windows) or null.
+pub unsafe fn configure_anchor_window(
+    raw_window_handle: *mut c_void,
+    exclude_from_capture: bool,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_ffi::configure_macos_anchor_window(raw_window_handle, exclude_from_capture);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        win32_backend::set_display_affinity(raw_window_handle, exclude_from_capture);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (raw_window_handle, exclude_from_capture);
+    }
+}
+
+/// Positions and optionally orders the floating anchor-pill window to the front using top-left
+/// screen coordinates `(x, y, width, height)` without stealing keyboard focus from the user's active app.
+///
+/// # Safety
+/// `raw_window_handle` must be a valid platform window handle (`NSWindow*` on macOS) or null.
+pub unsafe fn show_anchor_window_without_focus(
+    raw_window_handle: *mut c_void,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    show_now: bool,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_ffi::show_macos_anchor_window(
+            raw_window_handle,
+            x,
+            y,
+            width,
+            height,
+            show_now,
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (raw_window_handle, x, y, width, height, show_now);
     }
 }
 
@@ -1064,6 +1202,37 @@ pub fn type_text_into_focused_app(target_pid: Option<u32>, text: &str) -> bool {
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (target_pid, text);
+        false
+    }
+}
+
+/// Synthesizes a Return (or Cmd+Return / Ctrl+Return when `use_cmd_enter` is true) submit
+/// keystroke for the target application. When `background_only` is true, only posts safely to
+/// `target_pid` without stealing focus (supported on macOS via `CGEventPostToPid`).
+pub fn press_submit_key_in_app(
+    target_pid: Option<u32>,
+    use_cmd_enter: bool,
+    background_only: bool,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let pid = target_pid.unwrap_or(0) as i32;
+        crate::macos_ffi::macos_press_submit_key_to_pid(pid, use_cmd_enter, background_only)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        win32_backend::press_submit_key(target_pid, use_cmd_enter, background_only)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux_backend::press_submit_key(target_pid, use_cmd_enter, background_only)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (target_pid, use_cmd_enter, background_only);
         false
     }
 }
