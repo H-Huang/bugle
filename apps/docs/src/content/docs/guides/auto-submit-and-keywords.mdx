@@ -1,0 +1,38 @@
+---
+title: Auto-Submit & Keywords
+description: Hands-free submission with Smart Auto-Submit, Switch-to-Submit, and configurable spoken keywords.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Computer HUD gives you **three complementary ways** to send a dictated prompt without touching the keyboard, with app-aware safety tiers so you never accidentally fire a half-finished message in human chat or a code editor.
+
+## App Safety Tiers
+
+| Tier | Default Apps | Allowed Submission Triggers |
+| --- | --- | --- |
+| **Smart Auto-Submit** | Orca, Claude, ChatGPT, Cursor, Antigravity, Windsurf, Perplexity, Raycast, Spotlight | Smart Turn countdown, Switch-to-Submit, spoken keyword, or `⌥↩` |
+| **Keyword Only** | Slack, Discord, iMessage, Terminal, iTerm2, GitHub | Explicit spoken keyword or `⌥↩` only (never passive timer) |
+| **Disabled** | General code editors & document surfaces | Manual typing / `Enter` only |
+
+## 1. Smart Auto-Submit (`timed` vs `switchOnly`)
+
+In allowlisted AI/agent apps, **Smart Turn** evaluates your acoustic prosody (falling intonation, pause shape) together with sentence completeness:
+
+- **Slow ring + switch (`timed`, default):** Shows a calm, cancellable circular countdown (`2.5–3.8 s`). Keep speaking to pause it, press `Esc` to cancel, or click **Send now**.
+- **Switch / keyword only (`switchOnly`):** Zero passive timers — ideal if you like to pause mid-sentence and think. Your draft stays armed until you switch context, say a keyword, or press `⌥↩`.
+
+## 2. Switch-to-Submit ("Fire & Walk Away")
+
+When **Accelerate on context switch** is enabled (`autoSubmitAccelerateOnSwitch`), switching to another app or Orca pane while a turn is armed immediately submits the prompt to the **previous** pane/window in the background — so you can dictate a prompt to an agent, click away, and keep working.
+
+## 3. Spoken Submit Keywords
+
+By default, saying **`"submit"`**, **`"send"`**, or **`"send it"`** at the end of a prompt strips the keyword and presses Enter after a brief **250 ms** quiet tail.
+
+- **Configurable aliases:** Edit `Voice Submit Keyword` in Settings to any comma-separated list (for example `"over"`, `"go ahead"`, or `"submit, send"`). The HUD pre-submit banner updates automatically to show up to two configured options (e.g. `say "submit" or "send"`).
+- **Natural-English & quoting protection:** Single-word keywords are protected by a grammar and quoting guard — natural phrases like *"click the button to submit"*, *"turn on auto-submit"*, *"did the form submit?"*, or *"the banner says submit"* will **not** false-trigger.
+
+<Aside type="tip">
+  In Ask HUD, **Continue-to-Amend** gives you a 1.8-second grace window after an auto-send: if you start speaking again right away, Computer HUD aborts the partial reply and appends your continuation cleanly.
+</Aside>

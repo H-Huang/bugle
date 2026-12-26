@@ -26,9 +26,20 @@ struct OrcaActiveWorktree {
     active_terminal_handle: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrcaPaneHandle {
+    worktree_id: String,
+    pane_key: String,
+    handle: String,
+}
+
 struct OrcaCache {
     last_refresh: Option<Instant>,
     value: Option<OrcaActiveWorktree>,
+    /// Bounded recent `(worktree_id, pane_key, terminal_handle)` cache populated from every
+    /// `orca terminal list --worktree active` refresh so Switch-to-Submit ("Fire & Walk Away")
+    /// can target the *previous* Orca pane in 0 ms even after `value` moves to the new pane.
+    recent_handles: Vec<OrcaPaneHandle>,
 }
 
 fn orca_cache_state() -> (
@@ -43,9 +54,134 @@ fn orca_cache_state() -> (
         parking_lot::Mutex::new(OrcaCache {
             last_refresh: None,
             value: None,
+            recent_handles: Vec::new(),
         })
     });
     (mutex, &IN_FLIGHT, &REFRESH_NEEDED)
+}
+
+/// Parses `(worktree_id, pane_key)` back out of an Orca `context_key` produced by
+/// `format_orca_context` (e.g. `"orca:<wt_id>|pane:<tabId>:<leafId>"`), serving as a
+/// fallback when `current_orca_pane` was not yet cached when dictation started.
+pub fn parse_orca_pane_from_context_key(context_key: &str) -> Option<(String, Option<String>)> {
+    let rest = context_key.trim().strip_prefix("orca:")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((wt, pane)) = rest.split_once("|pane:") {
+        let wt = wt.trim();
+        let pane = pane.trim();
+        if wt.is_empty() && pane.is_empty() {
+            return None;
+        }
+        return Some((
+            wt.to_string(),
+            (!pane.is_empty()).then(|| pane.to_string()),
+        ));
+    }
+    let wt = rest.split('|').next().unwrap_or("").trim();
+    if wt.is_empty() {
+        return None;
+    }
+    Some((wt.to_string(), None))
+}
+
+fn record_recent_orca_handles(recent: &mut Vec<OrcaPaneHandle>, entries: Vec<OrcaPaneHandle>) {
+    const MAX_RECENT_HANDLES: usize = 128;
+    for entry in entries {
+        let wt = entry.worktree_id.trim().to_string();
+        let pane = entry.pane_key.trim().to_string();
+        let handle = entry.handle.trim().to_string();
+        if handle.is_empty() || (wt.is_empty() && pane.is_empty()) {
+            continue;
+        }
+        recent.retain(|e| !(e.worktree_id == wt && e.pane_key.eq_ignore_ascii_case(&pane)));
+        recent.push(OrcaPaneHandle {
+            worktree_id: wt,
+            pane_key: pane,
+            handle,
+        });
+    }
+    if recent.len() > MAX_RECENT_HANDLES {
+        let drain_count = recent.len() - MAX_RECENT_HANDLES;
+        recent.drain(0..drain_count);
+    }
+}
+
+fn lookup_recent_orca_handle(
+    recent: &[OrcaPaneHandle],
+    worktree_id: &str,
+    pane_key: Option<&str>,
+) -> Option<String> {
+    let wanted_wt = worktree_id.trim();
+    let wanted_pane = pane_key.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(wp) = wanted_pane {
+        if !wanted_wt.is_empty() {
+            if let Some(found) = recent
+                .iter()
+                .rev()
+                .find(|e| e.worktree_id == wanted_wt && e.pane_key.eq_ignore_ascii_case(wp))
+            {
+                return Some(found.handle.clone());
+            }
+        }
+        if let Some(found) = recent
+            .iter()
+            .rev()
+            .find(|e| e.pane_key.eq_ignore_ascii_case(wp))
+        {
+            return Some(found.handle.clone());
+        }
+        return None;
+    }
+
+    if !wanted_wt.is_empty() {
+        return recent
+            .iter()
+            .rev()
+            .find(|e| e.worktree_id == wanted_wt)
+            .map(|e| e.handle.clone());
+    }
+
+    None
+}
+
+fn extract_orca_terminal_handles_from_json(val: &serde_json::Value) -> Vec<OrcaPaneHandle> {
+    let Some(terminals) = val.pointer("/result/terminals").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for t in terminals {
+        let connected = t.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let writable = t.get("writable").and_then(|v| v.as_bool()).unwrap_or(false);
+        let orphaned = t.get("orphaned").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !connected || !writable || orphaned {
+            continue;
+        }
+        let Some(handle) = t.get("handle").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if handle.is_empty() {
+            continue;
+        }
+        let t_wt = t.get("worktreeId").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let tab_id = t.get("tabId").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let leaf_id = t.get("leafId").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let candidate_pane = if !tab_id.is_empty() && !leaf_id.is_empty() {
+            format!("{tab_id}:{leaf_id}")
+        } else if !leaf_id.is_empty() {
+            leaf_id.to_string()
+        } else {
+            tab_id.to_string()
+        };
+        out.push(OrcaPaneHandle {
+            worktree_id: t_wt.to_string(),
+            pane_key: candidate_pane,
+            handle: handle.to_string(),
+        });
+    }
+    out
 }
 
 pub fn is_orca_app(info: &ActiveWindowInfo) -> bool {
@@ -101,7 +237,7 @@ fn match_orca_terminal_handle_in_json(
         };
 
         if let Some(wp) = wanted_pane {
-            if candidate_pane == wp {
+            if candidate_pane.eq_ignore_ascii_case(wp) {
                 return Some(handle.to_string());
             }
         } else if !wanted_wt.is_empty() && t_wt == wanted_wt {
@@ -111,26 +247,60 @@ fn match_orca_terminal_handle_in_json(
     None
 }
 
+fn build_orca_send_enter_args(handle: &str) -> Vec<String> {
+    // Note: Orca CLI rejects `--text=` with `invalid_argument: Missing value for --text`,
+    // whereas `--enter` alone sends a bare Enter keystroke cleanly to the target terminal.
+    vec![
+        "terminal".to_string(),
+        "send".to_string(),
+        format!("--terminal={handle}"),
+        "--enter".to_string(),
+        "--json".to_string(),
+    ]
+}
+
+fn build_orca_terminal_list_args(worktree_id: &str) -> Vec<String> {
+    let wt = worktree_id.trim();
+    let mut args = vec!["terminal".to_string(), "list".to_string()];
+    if !wt.is_empty() {
+        args.push("--worktree".to_string());
+        args.push(wt.to_string());
+    }
+    args.push("--limit".to_string());
+    args.push("100".to_string());
+    args.push("--json".to_string());
+    args
+}
+
 async fn send_enter_to_orca_handle(bin: &Path, handle: &str) -> bool {
     let mut send_cmd = tokio::process::Command::new(bin);
-    send_cmd.args([
-        "terminal",
-        "send",
-        &format!("--terminal={handle}"),
-        "--text=",
-        "--enter",
-        "--json",
-    ]);
-    let Ok(res) =
-        run_cmd_with_timeout(send_cmd, Duration::from_secs(5), "`orca terminal send`").await
-    else {
-        return false;
+    send_cmd.args(build_orca_send_enter_args(handle));
+    let res = match run_cmd_with_timeout(send_cmd, Duration::from_secs(5), "`orca terminal send`")
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::warn!(handle, error = %err, "orca terminal send --enter failed");
+            return false;
+        }
     };
     if !res.status.success() {
+        tracing::warn!(
+            handle,
+            status = %res.status,
+            stdout = %String::from_utf8_lossy(&res.stdout).trim(),
+            stderr = %String::from_utf8_lossy(&res.stderr).trim(),
+            "orca terminal send --enter returned non-zero status"
+        );
         return false;
     }
     if let Ok(resp) = serde_json::from_slice::<serde_json::Value>(&res.stdout) {
         if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            tracing::warn!(
+                handle,
+                response = %resp,
+                "orca terminal send --enter rejected by Orca"
+            );
             return false;
         }
     }
@@ -142,19 +312,25 @@ async fn send_enter_to_orca_handle(bin: &Path, handle: &str) -> bool {
 /// whichever pane or app the user just switched to. Returns `true` if delivered.
 pub async fn send_enter_to_orca_pane(worktree_id: &str, pane_key: Option<&str>) -> bool {
     let Some(bin) = find_orca_bin() else {
+        tracing::warn!("orca CLI binary not found for Switch-to-Submit");
         return false;
     };
 
-    // Fast path: reuse the cached active terminal handle captured during the background layout
-    // refresh (skips a ~150-350ms synchronous `orca terminal list` subprocess before Enter).
+    // Fast path: reuse the cached terminal handle for `(worktree_id, pane_key)` from either the
+    // active pane or `recent_handles` (critical for Orca-to-Orca switches where `value` has
+    // already moved to the newly focused pane).
     let cached_handle = {
         let (mutex, _, _) = orca_cache_state();
         let guard = mutex.lock();
-        guard.value.as_ref().and_then(|wt| {
+        let active_match = guard.value.as_ref().and_then(|wt| {
             let wanted_wt = worktree_id.trim();
             let wanted_pane = pane_key.map(str::trim).filter(|s| !s.is_empty());
             let pane_matches = match wanted_pane {
-                Some(wp) => wt.active_pane_key.as_deref().map(str::trim) == Some(wp),
+                Some(wp) => wt
+                    .active_pane_key
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|pk| pk.eq_ignore_ascii_case(wp)),
                 None => !wanted_wt.is_empty() && wt.worktree_id.trim() == wanted_wt,
             };
             if pane_matches {
@@ -162,6 +338,9 @@ pub async fn send_enter_to_orca_pane(worktree_id: &str, pane_key: Option<&str>) 
             } else {
                 None
             }
+        });
+        active_match.or_else(|| {
+            lookup_recent_orca_handle(&guard.recent_handles, worktree_id, pane_key)
         })
     };
     if let Some(handle) = cached_handle {
@@ -170,20 +349,40 @@ pub async fn send_enter_to_orca_pane(worktree_id: &str, pane_key: Option<&str>) 
         }
     }
 
+    // Fallback: query the specific target worktree so users with >40 terminals across
+    // worktrees never lose their target pane to global `--limit` truncation.
     let mut list_cmd = tokio::process::Command::new(&bin);
-    list_cmd.args(["terminal", "list", "--limit", "40", "--json"]);
+    list_cmd.args(build_orca_terminal_list_args(worktree_id));
     let Ok(output) =
         run_cmd_with_timeout(list_cmd, Duration::from_secs(4), "`orca terminal list`").await
     else {
+        tracing::warn!(worktree_id, ?pane_key, "orca terminal list fallback timed out/failed");
         return false;
     };
     if !output.status.success() {
+        tracing::warn!(
+            worktree_id,
+            ?pane_key,
+            status = %output.status,
+            "orca terminal list fallback returned non-zero status"
+        );
         return false;
     }
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
         return false;
     };
+    let discovered = extract_orca_terminal_handles_from_json(&val);
+    if !discovered.is_empty() {
+        let (mutex, _, _) = orca_cache_state();
+        let mut guard = mutex.lock();
+        record_recent_orca_handles(&mut guard.recent_handles, discovered);
+    }
     let Some(handle) = match_orca_terminal_handle_in_json(&val, worktree_id, pane_key) else {
+        tracing::warn!(
+            worktree_id,
+            ?pane_key,
+            "no matching writable Orca terminal found for Switch-to-Submit"
+        );
         return false;
     };
     send_enter_to_orca_handle(&bin, &handle).await
@@ -228,8 +427,19 @@ fn spawn_orca_cache_refresh(
                 {
                     let mut guard = mutex.lock();
                     guard.last_refresh = Some(Instant::now());
-                    if let Some(next) = fetched {
+                    if let Some((next, discovered_handles)) = fetched {
                         let merged = merge_orca_cache_update(guard.value.as_ref(), next);
+                        record_recent_orca_handles(&mut guard.recent_handles, discovered_handles);
+                        if let Some(ref handle) = merged.active_terminal_handle {
+                            record_recent_orca_handles(
+                                &mut guard.recent_handles,
+                                vec![OrcaPaneHandle {
+                                    worktree_id: merged.worktree_id.clone(),
+                                    pane_key: merged.active_pane_key.clone().unwrap_or_default(),
+                                    handle: handle.clone(),
+                                }],
+                            );
+                        }
                         guard.value = Some(merged);
                     }
                 }
@@ -656,7 +866,7 @@ fn match_orca_agent_for_pane<'a>(
     })
 }
 
-fn fetch_orca_active_worktree() -> Option<OrcaActiveWorktree> {
+fn fetch_orca_active_worktree() -> Option<(OrcaActiveWorktree, Vec<OrcaPaneHandle>)> {
     #[derive(serde::Deserialize)]
     struct PsResp {
         ok: bool,
@@ -774,19 +984,28 @@ fn fetch_orca_active_worktree() -> Option<OrcaActiveWorktree> {
         (None, None)
     };
 
-    let active_terminal_handle = layout_stdout.as_deref().and_then(|json| {
-        let val = serde_json::from_str::<serde_json::Value>(json).ok()?;
-        match_orca_terminal_handle_in_json(&val, &active.worktree_id, active_pane_key.as_deref())
+    let layout_json = layout_stdout
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+    let discovered_handles = layout_json
+        .as_ref()
+        .map(extract_orca_terminal_handles_from_json)
+        .unwrap_or_default();
+    let active_terminal_handle = layout_json.as_ref().and_then(|val| {
+        match_orca_terminal_handle_in_json(val, &active.worktree_id, active_pane_key.as_deref())
     });
 
-    Some(OrcaActiveWorktree {
-        worktree_id: active.worktree_id,
-        repo: active.repo,
-        display_name: active.display_name,
-        active_pane_key,
-        active_pane_title,
-        active_terminal_handle,
-    })
+    Some((
+        OrcaActiveWorktree {
+            worktree_id: active.worktree_id,
+            repo: active.repo,
+            display_name: active.display_name,
+            active_pane_key,
+            active_pane_title,
+            active_terminal_handle,
+        },
+        discovered_handles,
+    ))
 }
 
 fn format_orca_context(
@@ -1269,5 +1488,104 @@ mod tests {
         assert_eq!(pane.tab_id, "tab-right");
         assert_eq!(pane.leaf_id, "leaf-right");
         assert_eq!(pane.tab_title, "Right Group Agent");
+    }
+
+    #[test]
+    fn orca_send_enter_args_omit_empty_text_flag_and_list_args_scope_to_worktree() {
+        let send_args = build_orca_send_enter_args("term_abc");
+        assert!(
+            !send_args.iter().any(|a| a.starts_with("--text")),
+            "Orca CLI rejects empty `--text=` with invalid_argument; bare `--enter` must omit --text: {send_args:?}"
+        );
+        assert_eq!(
+            send_args,
+            vec!["terminal", "send", "--terminal=term_abc", "--enter", "--json"]
+        );
+
+        let scoped_list = build_orca_terminal_list_args("repo1::/code/computer-hud");
+        assert_eq!(
+            scoped_list,
+            vec![
+                "terminal",
+                "list",
+                "--worktree",
+                "repo1::/code/computer-hud",
+                "--limit",
+                "100",
+                "--json",
+            ]
+        );
+
+        let unscoped_list = build_orca_terminal_list_args("   ");
+        assert!(!unscoped_list.iter().any(|a| a == "--worktree"));
+    }
+
+    #[test]
+    fn recent_orca_handles_preserve_previous_pane_across_switch_and_parse_context_key() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "result": {
+                    "terminals": [
+                        {
+                            "handle": "term_prev",
+                            "worktreeId": "wt-1::/code/computer-hud",
+                            "tabId": "Tab-AAA",
+                            "leafId": "Leaf-111",
+                            "connected": true,
+                            "writable": true,
+                            "orphaned": false
+                        },
+                        {
+                            "handle": "term_next",
+                            "worktreeId": "wt-1::/code/computer-hud",
+                            "tabId": "Tab-BBB",
+                            "leafId": "Leaf-222",
+                            "connected": true,
+                            "writable": true,
+                            "orphaned": false
+                        },
+                        {
+                            "handle": "term_dead",
+                            "worktreeId": "wt-1::/code/computer-hud",
+                            "tabId": "Tab-CCC",
+                            "leafId": "Leaf-333",
+                            "connected": false,
+                            "writable": true,
+                            "orphaned": false
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .expect("valid json");
+
+        let mut recent = Vec::new();
+        record_recent_orca_handles(&mut recent, extract_orca_terminal_handles_from_json(&json));
+        assert_eq!(recent.len(), 2, "disconnected terminals must be skipped");
+
+        // Lowercased context_key round-trip must still resolve the previous pane's handle
+        // even after active focus moves to Tab-BBB.
+        let (wt, pane) = parse_orca_pane_from_context_key(
+            "orca:wt-1::/code/computer-hud|pane:tab-aaa:leaf-111",
+        )
+        .expect("should parse pane from context key");
+        assert_eq!(wt, "wt-1::/code/computer-hud");
+        assert_eq!(pane.as_deref(), Some("tab-aaa:leaf-111"));
+        assert_eq!(
+            lookup_recent_orca_handle(&recent, &wt, pane.as_deref()).as_deref(),
+            Some("term_prev")
+        );
+        assert_eq!(
+            match_orca_terminal_handle_in_json(&json, &wt, pane.as_deref()).as_deref(),
+            Some("term_prev")
+        );
+
+        // Context key without explicit `|pane:` still parses the worktree id cleanly.
+        assert_eq!(
+            parse_orca_pane_from_context_key("orca:wt-1::/code/computer-hud"),
+            Some(("wt-1::/code/computer-hud".to_string(), None))
+        );
+        assert_eq!(parse_orca_pane_from_context_key("slack:general"), None);
     }
 }

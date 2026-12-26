@@ -1401,7 +1401,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     try {
       const res = await api.flagDevIssue({ seconds: 60 });
       setDevFlagFeedback(
-        `Saved ${res.id} (${res.audioSeconds.toFixed(1)}s raw + processed WAV)`
+        `Saved ${res.id} (${res.audioSeconds.toFixed(1)}s audio bundle)`
       );
       api.getDevRecorderStats().then(setDevRecorderStats).catch(() => {});
     } catch (err) {
@@ -1733,8 +1733,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           {tab === "dashcam" && (
             <>
               <SettingCard
-                title="Always-On Dashcam Ring Buffer"
-                description="Continuously indexes screen changes, active windows, and spoken system audio into a bounded local SQLite FTS5 ring buffer."
+                title="Always-On Dashcam Memory"
+                description="Continuously indexes screen changes, active windows, and spoken system audio into a private, auto-pruning local history."
                 icon={<Database className="h-3.5 w-3.5 text-emerald-400" />}
                 right={
                   <span
@@ -1777,12 +1777,12 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 <SettingRow
                   settingId="dashcam-enabled"
                   highlighted={highlightedSettingId === "dashcam-enabled"}
-                  title="Enable always-on screen & context ring buffer"
+                  title="Enable always-on screen & context history"
                   description="Powers instant HUD Ask recall and MCP timeline queries."
                 >
                   <ToggleSwitch
                     tone="emerald"
-                    ariaLabel="Enable always-on screen & context ring buffer"
+                    ariaLabel="Enable always-on screen & context history"
                     checked={draft.dashcam?.enabled ?? true}
                     onChange={(enabled) =>
                       commitDraft((prev) => ({
@@ -1983,7 +1983,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
                     <SettingRow
                       title="Bundled Local Open-Source Model"
-                      description="Standalone zero-dependency Apple Metal GGUF engine built right into Computer HUD — no Ollama or cloud API keys required."
+                      description="Built-in on-device AI engine — runs locally on your GPU with no Ollama or cloud API keys required."
                       vertical
                     >
                       {(() => {
@@ -2026,7 +2026,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 {anchorLocalStatus?.reachable ? (
                                   <span className="font-medium text-emerald-300">
                                     {providerVal === "embedded"
-                                      ? "Ready on Metal GPU"
+                                      ? "Ready locally"
                                       : "Connected"}{" "}
                                     ·{" "}
                                     {anchorLocalStatus.resolvedModel ??
@@ -2101,7 +2101,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                   className="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 text-[11.5px] text-slate-100 outline-none focus:border-purple-400/60"
                                 >
                                   <option value="embedded">
-                                    Built-in (Bundled Metal GGUF — Zero Setup)
+                                    Built-in (On-device — Zero Setup)
                                   </option>
                                   <option value="ollama">
                                     Ollama (external local server)
@@ -2153,7 +2153,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                         {
                                           id: "qwen2.5-0.5b-q4",
                                           label:
-                                            "Qwen2.5 0.5B Instruct (Ultra-Light, ~491 MB)",
+                                            "Qwen2.5 0.5B (Ultra-Light, ~491 MB)",
                                           filename:
                                             "qwen2.5-0.5b-instruct-q4_k_m.gguf",
                                           sizeMb: 491,
@@ -2164,7 +2164,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                         {
                                           id: "qwen2.5-1.5b-q4",
                                           label:
-                                            "Qwen2.5 1.5B Instruct (Recommended, ~1.1 GB)",
+                                            "Qwen2.5 1.5B (Recommended, ~1.1 GB)",
                                           filename:
                                             "qwen2.5-1.5b-instruct-q4_k_m.gguf",
                                           sizeMb: 1120,
@@ -2175,7 +2175,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                         {
                                           id: "qwen2.5-3b-q4",
                                           label:
-                                            "Qwen2.5 3B Instruct (Higher Quality, ~2.1 GB)",
+                                            "Qwen2.5 3B (Higher Quality, ~2.1 GB)",
                                           filename:
                                             "qwen2.5-3b-instruct-q4_k_m.gguf",
                                           sizeMb: 2100,
@@ -2597,7 +2597,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   settingId="voice-mic"
                   highlighted={highlightedSettingId === "voice-mic"}
                   title="Microphone Input"
-                  description="Used for Push-to-Talk, Hands-Free VAD, and your voice in Record Mode."
+                  description="Used for Push-to-Talk, Always-On Voice, and your voice in Record Mode."
                   vertical
                 >
                   {(() => {
@@ -2646,7 +2646,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   settingId="voice-stt-provider"
                   highlighted={highlightedSettingId === "voice-stt-provider"}
                   title="Speech-to-Text Engine"
-                  description="Local Whisper runs embedded in-process on Metal/CPU with no API key."
+                  description="Local Whisper runs completely on your device with no API key."
                   vertical
                 >
                   <div className="space-y-2.5">
@@ -2878,7 +2878,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         <div className="space-y-1 rounded-lg border border-sky-400/20 bg-sky-500/[0.06] p-2">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-[10.5px] font-medium text-sky-100">
-                              Live Streaming Model (Dual-Model)
+                              Live Streaming Model
                             </span>
                             <span className="rounded-full border border-sky-400/30 bg-sky-500/15 px-1.5 py-[1px] text-[9px] text-sky-200">
                               Low Latency
@@ -2899,40 +2899,40 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             }}
                           >
                             <option value="auto">
-                              Auto Dual-Model (small.en-q5_1 live → primary final)
+                              Auto (Fast live model → Primary final model)
                             </option>
                             <option value="small.en-q5_1">
-                              Small Q5 English (small.en-q5_1, 181 MB) — Recommended Live
+                              Small Compact English (181 MB) — Recommended Live
                             </option>
                             <option value="small-q5_1">
-                              Small Q5 Multilingual (small-q5_1, 181 MB) — Multilingual Live
+                              Small Compact Multilingual (181 MB) — Multilingual Live
                             </option>
                             <option value="base.en-q5_1">
-                              Base Q5 English (base.en-q5_1, 57 MB) — Compact Fast Live
+                              Base Compact English (57 MB) — Fast & Light
                             </option>
                             <option value="base-q5_1">
-                              Base Q5 Multilingual (base-q5_1, 57 MB) — Compact Multilingual
+                              Base Compact Multilingual (57 MB) — Compact Multilingual
                             </option>
                             <option value="tiny.en-q5_1">
-                              Tiny Q5 English (tiny.en-q5_1, 31 MB) — Ultra-Light Live
+                              Tiny Compact English (31 MB) — Ultra-Light Live
                             </option>
                             <option value="tiny.en">
-                              Tiny FP16 English (tiny.en, 75 MB)
+                              Tiny Standard English (75 MB)
                             </option>
                             <option value="base.en">
-                              Base FP16 English (base.en, 142 MB)
+                              Base Standard English (142 MB)
                             </option>
                             <option value="base">
-                              Base FP16 Multilingual (base, 142 MB)
+                              Base Standard Multilingual (142 MB)
                             </option>
                             <option value="same">
-                              Same as Primary Model (Single-Model)
+                              Same as Primary Model
                             </option>
                           </select>
                         </div>
 
                         <CollapsibleSection
-                          title="Custom GGML Model Override"
+                          title="Custom Local Model File"
                           badge={
                             draft.stt.whisperModelPath ? (
                               <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] text-sky-200">
@@ -2947,7 +2947,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         >
                           <PathPickerRow
                             kind="file"
-                            prompt="Select custom GGML Whisper model (.bin)"
+                            prompt="Select custom Whisper model file (.bin)"
                             value={draft.stt.whisperModelPath || ""}
                             placeholder="Leave blank to use selected built-in model"
                             onChange={(nextPath) =>
@@ -2994,10 +2994,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           />
                         </div>
                         <div>
-                          <label className={labelClass}>GGML Model Path</label>
+                          <label className={labelClass}>Model File Path</label>
                           <PathPickerRow
                             kind="file"
-                            prompt="Select GGML model file"
+                            prompt="Select model file"
                             value={draft.stt.whisperModelPath || ""}
                             placeholder="~/.cache/computer-hud/models/ggml-base.en.bin"
                             onChange={(nextPath) =>
@@ -3016,7 +3016,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       </div>
                     ) : (
                       <div>
-                        <label className={labelClass}>STT Base URL</label>
+                        <label className={labelClass}>Speech API Base URL</label>
                         <input
                           className={inputClass}
                           placeholder="https://api.openai.com/v1"
@@ -3042,8 +3042,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
               </SettingCard>
 
               <SettingCard
-                title="Noise Gate & Hands-Free VAD"
-                description="Suppress sub-100 Hz fan/AC rumble and room noise below the gate threshold."
+                title="Noise Gate & Hands-Free Voice"
+                description="Filter out fan/AC hum and background room noise below the gate threshold."
               >
                 <SettingRow
                   settingId="voice-noise-gate"
@@ -3122,7 +3122,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   title="Focus-Armed Always-On Voice Type"
                   description={
                     <span>
-                      Always on by default in silent local Silero VAD standby (0% GPU) — automatically dictates + Smart Auto-Submits whenever you speak inside an editable text field. Never types on reading pages, password fields, or during Call Mode. Mute or unmute anytime from the HUD, tray, or{" "}
+                      Always on by default in silent local standby (0% GPU) — automatically dictates and Smart Auto-Submits whenever you speak inside an editable text field. Never types on reading pages, password fields, or during Call Mode. Mute or unmute anytime from the HUD, tray, or{" "}
                       <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[9.5px] text-emerald-200">
                         {formatHotkey(draft.hotkeys.pushToTalk, "Alt+Space", isMac)}
                       </kbd>{" "}
@@ -3244,7 +3244,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             Return to silent standby after pause
                           </div>
                           <div className="text-[9.5px] text-slate-400">
-                            Releases Metal GPU immediately after auto-submit or quiet pauses
+                            Frees GPU memory immediately after auto-submit or quiet pauses
                           </div>
                         </div>
                         <div className="flex items-center gap-1">
@@ -3573,7 +3573,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 <Mic className="h-3 w-3" />
                               )}
                               {ownerCaptureMode === "saving"
-                                ? "Processing on ANE…"
+                                ? "Saving voiceprint…"
                                 : ownerVoiceStatus?.enrolled
                                   ? "Record Extra Sample"
                                   : `Record Sample ${Math.min(
@@ -3789,12 +3789,12 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
 
                 <SettingRow
-                  title="Hands-Free Voice Activity Detection (VAD)"
-                  description="Listen continuously with a 0.5s pre-roll buffer and auto-transcribe completed utterances."
+                  title="Legacy Hands-Free Auto-Listen"
+                  description="Listen continuously and auto-transcribe completed speech without waiting for a focused text field."
                 >
                   <ToggleSwitch
                     tone="rose"
-                    ariaLabel="Hands-Free Voice Activity Detection"
+                    ariaLabel="Legacy Hands-Free Auto-Listen"
                     checked={draft.stt.enableVad}
                     onChange={(enableVad) =>
                       commitDraft((prev) => ({
@@ -3808,7 +3808,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 <SettingRow
                   settingId="voice-speak-replies"
                   highlighted={highlightedSettingId === "voice-speak-replies"}
-                  title="Speak Ask HUD Replies Aloud (Local TTS)"
+                  title="Speak Ask HUD Replies Aloud"
                   description="Streams Ask HUD answers sentence-by-sentence to local speech so you can listen without reading the screen. Automatically muted during active meetings, and stops instantly when you start speaking."
                 >
                   <ToggleSwitch
@@ -3828,7 +3828,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   settingId="voice-ask-auto-send"
                   highlighted={highlightedSettingId === "voice-ask-auto-send"}
                   title="Smart Auto-Send (Ask Mode)"
-                  description="Automatically sends your question in Ask mode once you finish speaking using local prosody + linguistic completeness, with a cancellable countdown. Keep speaking to cancel or add more."
+                  description="Automatically sends your question in Ask mode once you finish speaking using on-device Smart Turn detection, with a cancellable countdown. Keep speaking to cancel or add more."
                   vertical
                   badge={
                     <ToggleSwitch
@@ -3861,8 +3861,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           }`}
                         />
                         {smartTurnStatus?.available
-                          ? "Smart Turn v3 ready · 8.7 MB local ONNX (BSD-2-Clause)"
-                          : "Linguistic turn scoring active · Smart Turn v3 downloads automatically"}
+                          ? "Smart Turn ready · On-device"
+                          : "Downloading Smart Turn… (text turn detection active)"}
                       </span>
                     </div>
                   )}
@@ -3872,7 +3872,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   settingId="voice-dictation-auto-submit"
                   highlighted={highlightedSettingId === "voice-dictation-auto-submit"}
                   title="Smart Auto-Submit in AI Apps (Orca, Claude, ChatGPT)"
-                  description="Uses Smart Turn v3 end-of-turn detection to press Enter automatically in allowlisted AI/agent apps with a cancellable countdown. Slack & terminals stay keyword-only; code editors never auto-submit."
+                  description="Uses Smart Turn end-of-turn detection to press Enter automatically in allowlisted AI/agent apps with a cancellable countdown. Slack & terminals stay keyword-only; code editors never auto-submit."
                   vertical
                   badge={
                     <ToggleSwitch
@@ -3945,15 +3945,15 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       <label className="flex items-center justify-between gap-3 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-2">
                         <div className="min-w-0">
                           <div className="text-[11px] font-medium text-slate-200">
-                            Accelerate on context switch
+                            Switch-to-Submit (Accelerate on context switch)
                           </div>
                           <div className="text-[10px] text-slate-400">
-                            Switching to another app or Orca pane while the countdown is ticking submits the previous prompt immediately without stealing focus.
+                            Fire &amp; Walk Away: switching to another Orca pane/worktree or app while armed submits the previous prompt immediately without stealing focus.
                           </div>
                         </div>
                         <ToggleSwitch
                           tone="sky"
-                          ariaLabel="Accelerate on context switch"
+                          ariaLabel="Switch-to-Submit (Accelerate on context switch)"
                           checked={draft.stt.autoSubmitAccelerateOnSwitch ?? true}
                           onChange={(autoSubmitAccelerateOnSwitch) =>
                             commitDraft((prev) => ({
@@ -3974,26 +3974,28 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             draft.stt.dictationAutoSubmitApps ?? [
                               "Orca",
                               "Claude",
+                              "Codex",
                               "ChatGPT",
                               "Cursor",
                               "Antigravity",
                               "Windsurf",
                               "Perplexity",
+                              "Gemini",
                               "Raycast",
-                              "Spotlight",
                             ]
                           }
                           placeholder="Add app name (e.g. Orca, Claude, Cursor)…"
                           suggestions={[
                             "Orca",
                             "Claude",
+                            "Codex",
                             "ChatGPT",
                             "Cursor",
                             "Antigravity",
                             "Windsurf",
                             "Perplexity",
+                            "Gemini",
                             "Raycast",
-                            "Spotlight",
                           ]}
                           emptyHint="No allowlisted apps — auto-submit is inactive until at least one app is added."
                           onChange={(dictationAutoSubmitApps) =>
@@ -4097,7 +4099,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       {draft.stt.provider !== "localWhisper" && (
                         <p className="text-[9.5px] leading-snug text-amber-300/90">
                           Hands-free auto-stop requires Local Whisper; with cloud
-                          STT the trailing keyword is stripped when you stop.
+                          speech recognition the trailing keyword is stripped when you stop.
                         </p>
                       )}
                     </div>
@@ -4107,14 +4109,14 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
               <SettingCard
                 title="Personalization & Accent Accuracy"
-                description="Teach custom spelling, heard-as aliases, and decoding accuracy."
+                description="Teach custom spelling, heard-as aliases, and recognition accuracy."
                 icon={<Sparkles className="h-3.5 w-3.5 text-sky-300" />}
               >
                 <SettingRow
                   settingId="voice-dictionary"
                   highlighted={highlightedSettingId === "voice-dictionary"}
                   title="Personal Dictionary"
-                  description="Fixes spelling & aliases in <1 ms on every live pass and biases Whisper’s prompt."
+                  description="Fixes spelling & aliases instantly as you speak and guides speech recognition."
                   vertical
                 >
                   <PersonalDictionaryInput
@@ -4129,12 +4131,12 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
 
                 <SettingRow
-                  title="Final Pass Decoding"
-                  description="Higher beam search improves accent accuracy on final polish."
+                  title="Final Polish Accuracy"
+                  description="Higher accuracy improves accent recognition on final polish."
                 >
                   <SegmentedControl
                     size="xs"
-                    ariaLabel="Final Pass Decoding"
+                    ariaLabel="Final Polish Accuracy"
                     value={String(draft.stt.finalPassBeamSize ?? 3)}
                     options={[
                       { value: "1", label: "Fast" },
@@ -4170,11 +4172,11 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
 
                 <SettingRow
-                  title="Bias Whisper with active screen terms"
+                  title="Use on-screen terms for better spelling"
                   description="Reads visible code symbols and window titles to improve proper nouns."
                 >
                   <ToggleSwitch
-                    ariaLabel="Bias Whisper with active screen terms"
+                    ariaLabel="Use on-screen terms for better spelling"
                     checked={draft.stt.useScreenContextPrompt ?? true}
                     onChange={(useScreenContextPrompt) =>
                       commitDraft((prev) => ({
@@ -4226,7 +4228,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
                 <SettingRow
                   title="Smart Accent Polish"
-                  description="Only runs on low-confidence utterances using screen context & past edits via your configured LLM."
+                  description="Only runs on uncertain transcriptions using screen context & past edits via your configured AI model."
                 >
                   <ToggleSwitch
                     ariaLabel="Smart Accent Polish"
@@ -4315,7 +4317,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 <SettingRow
                   vertical
                   title="Always Ask HUD in these apps"
-                  description="Voice asks the HUD AI using a fresh screenshot, URL, and OCR of the page instead of typing."
+                  description="Voice asks the HUD AI using a fresh screenshot, URL, and on-screen text instead of typing."
                 >
                   <ChipInput
                     ariaLabel="Always Ask HUD in these apps"
@@ -4601,7 +4603,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       }
                     >
                       <option value="directVlm">
-                        Direct Streaming VLM (HUD Q&amp;A / Interviews)
+                        HUD Assistant (Screen Q&amp;A / Interviews)
                       </option>
                       <option value="focusedAppPaste">
                         Focused Input — Live Dictation (
@@ -4787,8 +4789,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           {tab === "models" && (
             <>
               <SettingCard
-                title="Primary Streaming Model (Tier 2)"
-                description="Used for HUD Ask, Record copilot answers, and Smart Accent Polish."
+                title="Primary AI Model"
+                description="Used for Ask HUD, Record answers, and Smart Accent Polish."
                 icon={<Cpu className="h-3.5 w-3.5 text-sky-400" />}
               >
                 <SettingRow
@@ -5019,11 +5021,11 @@ export const SettingsDrawer = memo(function SettingsDrawer({
               </SettingCard>
 
               <SettingCard
-                title="Watcher Classifier Model (Tier 1)"
+                title="Proactive Screen Watcher Model"
                 description="Optional lightweight model for proactive screen trigger classification."
                 right={
                   <ToggleSwitch
-                    ariaLabel="Enable LLM Watcher"
+                    ariaLabel="Enable Proactive Screen Watcher"
                     checked={draft.useWatcherModel}
                     onChange={(useWatcherModel) =>
                       commitDraft((prev) => ({ ...prev, useWatcherModel }))
@@ -5278,7 +5280,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   highlighted={highlightedSettingId === "privacy-blocked-apps"}
                   htmlFor="privacy-blocked-apps-input"
                   title="Blocked Apps"
-                  description="Screen capture, OCR, and flight recording pause automatically whenever these apps are focused."
+                  description="Screen capture, text reading, and diagnostics pause automatically whenever these apps are focused."
                   vertical
                 >
                   <ChipInput
@@ -5319,13 +5321,13 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 <SettingRow
                   title={
                     isMac
-                      ? "On-device OCR (Apple Vision)"
-                      : "On-device OCR (Tesseract CLI)"
+                      ? "On-device Screen Text Reading (Apple Vision)"
+                      : "On-device Screen Text Reading (Tesseract)"
                   }
                   description="Extracts searchable screen text locally without sending images to the cloud."
                 >
                   <ToggleSwitch
-                    ariaLabel="On-device OCR"
+                    ariaLabel="On-device Screen Text Reading"
                     checked={draft.enableOcr}
                     onChange={(enableOcr) =>
                       commitDraft((prev) => ({ ...prev, enableOcr }))
@@ -5335,7 +5337,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
                 <SettingRow
                   title="Show window switches in Activity Log"
-                  description="Switches are always logged in the trajectory ring even when hidden from the HUD list."
+                  description="Switches are still saved to local history even when hidden from the HUD list."
                 >
                   <ToggleSwitch
                     ariaLabel="Show window switches in Activity Log"
@@ -5549,7 +5551,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     {draft.stt.provider === "appleSpeech" && (
                       <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-slate-950/60 px-2.5 py-1.5">
                         <span className="text-slate-300">
-                          Speech Recognition (Apple Speech STT)
+                          Speech Recognition (Apple Speech)
                         </span>
                         <button
                           type="button"
@@ -6078,7 +6080,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
             <>
               <SettingCard
                 title="Dev Flight Recorder"
-                description="5-min raw pre-DSP audio ring in RAM, rolling utterance clips, and searchable daily JSONL timeline for diagnosing voice issues."
+                description="Keeps the last 5 minutes of audio in memory plus recent voice clips and diagnostic logs for troubleshooting dictation issues."
                 icon={<Flag className="h-3.5 w-3.5 text-amber-300" />}
                 right={
                   <ToggleSwitch
@@ -6281,7 +6283,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
               <SettingCard
                 title="Local Voice Dataset (Model Improvement)"
-                description="Saves 16 kHz WAV clips + manifest.jsonl strictly on this device for fine-tuning. Blocked & incognito apps are always skipped."
+                description="Saves short voice clips strictly on this device so you can train a personalized voice model. Blocked & private apps are always skipped."
                 icon={<Database className="h-3.5 w-3.5 text-emerald-300" />}
                 right={
                   <SegmentedControl
@@ -6393,7 +6395,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 <SettingRow
                   settingId="dev-personal-lora"
                   highlighted={highlightedSettingId === "dev-personal-lora"}
-                  title="Personal Voice Model (LoRA)"
+                  title="Personal Voice Model"
                   description={
                     personalLoraStatus ? (
                       <div className="space-y-1">
@@ -6408,10 +6410,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             {personalLoraStatus.tier === "vocab_only"
                               ? `Vocab Only (${personalLoraStatus.clipCount}/50 clips)`
                               : personalLoraStatus.tier === "small_conservative"
-                                ? "Tier 1 Ready"
+                                ? "Starter Ready"
                                 : personalLoraStatus.tier === "small_standard"
-                                  ? "Tier 2 Ready"
-                                  : "Tier 3 Ready"}
+                                  ? "Standard Ready"
+                                  : "Full Model Ready"}
                           </span>
                           {!personalLoraStatus.toolAvailable && (
                             <span className="text-[9px] text-amber-300/90">
@@ -6442,7 +6444,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             Personal model ready
                             {personalLoraStatus.personalBaseWer != null &&
                             personalLoraStatus.personalLoraWer != null
-                              ? ` · WER ${(personalLoraStatus.personalBaseWer * 100).toFixed(1)}% → ${(personalLoraStatus.personalLoraWer * 100).toFixed(1)}%`
+                              ? ` · Error rate ${(personalLoraStatus.personalBaseWer * 100).toFixed(1)}% → ${(personalLoraStatus.personalLoraWer * 100).toFixed(1)}%`
                               : ""}
                             {personalLoraStatus.usingPersonalModel
                               ? " (Active)"
@@ -6458,7 +6460,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         )}
                       </div>
                     ) : (
-                      "Runs low-memory local Whisper LoRA training (~1.6 GB peak) on demand and exports a merged GGML model only if WER improves."
+                      "Trains a personalized local voice model on demand (~1.6 GB peak memory) and activates it only if accuracy improves."
                     )
                   }
                   vertical
@@ -6487,7 +6489,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             ? "Requires tools/whisper-lora + uv (or whisper-lora on PATH)"
                             : !personalLoraStatus?.trainable
                               ? personalLoraStatus?.tierReason
-                              : "Train a personal low-memory Whisper LoRA adapter now"
+                              : "Train a personalized local voice model now"
                         }
                         onClick={() => void handleStartPersonalLora()}
                         className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-1 text-[10px] text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
@@ -6529,7 +6531,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       type="button"
                       disabled={personalLoraBusy}
                       onClick={() => void handleRefreshPersonalLora()}
-                      title="Refresh LoRA readiness and status"
+                      title="Refresh personal voice model status"
                       className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-300 transition hover:bg-white/10 disabled:opacity-50"
                     >
                       <RefreshCw
@@ -6542,7 +6544,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 {isMac && personalLoraStatus?.toolAvailable && (
                   <SettingRow
                     title="Auto-Retrain While Idle (Opt-In)"
-                    description="Off by default. Installs a low-priority macOS LaunchAgent (nice 19, AC power & idle only) that yields immediately if you start dictating."
+                    description="Off by default. Schedules background retraining only while plugged in and idle, and pauses immediately if you start speaking."
                   >
                     <ToggleSwitch
                       checked={Boolean(personalLoraStatus.scheduleInstalled)}

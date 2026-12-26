@@ -1,0 +1,37 @@
+---
+title: Capture & Pre-Processing DSP
+description: Stages 01–02 — cpal capture, Bluetooth recovery, OS default-device hot-swap, high-pass filtering, adaptive room-floor tracking, and continuous AGC.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+## Stage 01 — Audio Capture, Resampling & Hot-Swap
+
+**Source:** `crates/perception/src/audio.rs`
+
+- Captures raw PCM via `cpal` (CoreAudio on macOS, WASAPI on Windows, ALSA/PulseAudio on Linux) and resamples 48 kHz, 44.1 kHz, 16 kHz, or 8 kHz Bluetooth HFP down to **16 kHz mono `f32`**.
+- **Pre-DSP Flight Recorder Tap:** When enabled, raw pre-DSP audio is written into a 5-minute circular RAM ring before filtering so flagged bugs can compare `raw.wav` vs `processed.wav`.
+- **Stream Recovery:** `StreamRecoveryPolicy` automatically detects and reopens dropped streams during Bluetooth HFP↔A2DP transitions (e.g. AirPods joining a call).
+- **Idle OS Default Hot-Swap:** When `stt.inputDevice` is `null` ("System Default") and the mic is strictly idle (not recording PTT or mid-speech), a 2-second probe detects OS default microphone changes, seamlessly switches the stream, and resets all DSP trackers.
+- **Zero-Footprint Mute:** Muting Always-On (when Call Mic and legacy VAD are off) drops the `cpal` stream completely so the macOS orange mic indicator turns off and Bluetooth headphones return to stereo A2DP.
+
+## Stage 02 — Pre-Processing DSP & Continuous AGC
+
+**Source:** `crates/dictation-core/src/dsp.rs`
+
+Every audio window passes through a deterministic, zero-GPU four-step chain:
+
+1. **100 Hz High-Pass Filter (`HighPass16k`):** 1st-order filter (`alpha = 0.962`) removes DC offset, laptop fan hum, AC rumble, and desk thumps while preserving vocal fundamentals and harmonics (300–4000 Hz).
+2. **Per-Mic Noise-Floor & Speech Tracker (`MicLevelTracker`):**
+   - Continuously observes idle 40 ms frames: adapts quickly downward when the room quiets (`0.30` EMA), drifts slowly upward (`0.02` EMA) for mild ambient shifts, and ignores `>2.2×` speech spikes.
+   - Resets automatically whenever the microphone device changes or reopens.
+3. **SNR-Relative Noise Gate:**
+   - In normal/quiet sensitivity (`vadThreshold <= 0.035`), gates relative to the mic's tracked floor (`2.8×–5.0×` SNR, floor `0.0008` RMS) so quiet USB/XLR microphones never drop soft trailing syllables.
+   - In strict noisy-room mode (`vadThreshold > 0.035`), enforces a hard RMS gate for loud cafés and open offices.
+4. **Continuous Speech AGC:**
+   - Smoothly lifts close-mic speech toward **`0.065` RMS (`-24 dBFS`)** with up to **`10.0×` (`+20 dB`)** gain.
+   - Enforces a hard silence ceiling of **`0.00045` RMS (`-67 dBFS`)** so AGC never boosts background room tone into Whisper hallucinations.
+
+<Aside type="note">
+  CoreAudio's `AVAudioEngine` `VoiceProcessingIO` is intentionally avoided on macOS because it converts MacBook array mics into a 9-channel aggregate and attenuates speech by ~44 dB. Users can still enable macOS native **Voice Isolation** from the menu bar mic indicator.
+</Aside>

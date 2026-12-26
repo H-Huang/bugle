@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,6 +45,9 @@ vi.mock("../lib/ipc", () => ({
 }));
 
 import { SettingsDrawer } from "../settings/SettingsDrawer";
+import myDataTabSource from "../settings/MyDataTab.tsx?raw";
+import settingsDrawerSource from "../settings/SettingsDrawer.tsx?raw";
+import { SETTINGS_SEARCH_INDEX } from "../settings/settingsIndex";
 
 function createSettings(): AppSettings {
   return {
@@ -871,10 +875,10 @@ describe("SettingsDrawer (Orca-style UI)", () => {
 
     await user.click(screen.getByRole("button", { name: /^Dev$/i }));
     expect(
-      await screen.findByText("Personal Voice Model (LoRA)")
+      await screen.findByText("Personal Voice Model")
     ).toBeInTheDocument();
-    expect(await screen.findByText("Tier 1 Ready")).toBeInTheDocument();
-    expect(screen.getByText(/WER 14\.2% → 8\.9%/)).toBeInTheDocument();
+    expect(await screen.findByText("Starter Ready")).toBeInTheDocument();
+    expect(screen.getByText(/Error rate 14\.2% → 8\.9%/)).toBeInTheDocument();
 
     // Activate promoted personal model -> updates stt.whisperModelPath
     await user.click(screen.getByRole("button", { name: /Use Personal Model/i }));
@@ -1239,5 +1243,41 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     });
     const lastSaved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
     expect(lastSaved.hudWindowSize).toBe("large");
+  });
+});
+
+describe("Settings user-facing copy guardrails", () => {
+  const BANNED_UI_JARGON =
+    /\b(Smart Turn v\d+|FTS5|SQLite|Ring Buffer|GGUF|GGML|ONNX|BSD-2-Clause|Tier\s*[1-3]|LoRA|WER|VLM|AX Tree|LaunchAgent|nice 19|pre-DSP|post-DSP|JSONL|ANE|FP16|Q[3458]|Silero|prosody|beam search|trajectory ring|Local TTS|STT|OCR|VAD)\b/i;
+
+  it("keeps SETTINGS_SEARCH_INDEX visible titles and descriptions free of internal jargon", () => {
+    const violations: string[] = [];
+    for (const entry of SETTINGS_SEARCH_INDEX) {
+      for (const field of ["title", "description"] as const) {
+        const match = entry[field].match(BANNED_UI_JARGON);
+        if (match) {
+          violations.push(`${entry.id}.${field}: matched "${match[0]}" in "${entry[field]}"`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("keeps SettingsDrawer and MyDataTab title/description props free of internal jargon", () => {
+    const sources: Array<[string, string]> = [
+      ["SettingsDrawer.tsx", settingsDrawerSource],
+      ["MyDataTab.tsx", myDataTabSource],
+    ];
+    const violations: string[] = [];
+    for (const [filename, src] of sources) {
+      for (const m of src.matchAll(/\b(title|description)="([^"]+)"/g)) {
+        const [, prop, value] = m;
+        const match = value.match(BANNED_UI_JARGON);
+        if (match) {
+          violations.push(`${filename} ${prop}="${value}" (matched "${match[0]}")`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
   });
 });

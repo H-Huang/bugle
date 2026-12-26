@@ -556,12 +556,12 @@ pub struct SttConfig {
     /// touching the keyboard (comma-separated aliases supported, e.g. `"send it, over"`).
     #[serde(default = "default_ask_send_keyword")]
     pub ask_send_keyword: String,
-    /// Automatically detect end-of-turn in Ask mode using on-device Smart Turn v3 prosody +
+    /// Automatically detect end-of-turn in Ask mode using on-device Smart Turn prosody +
     /// linguistic completeness + interaction cues, with a cancellable countdown before sending.
     #[serde(default = "default_true")]
     pub ask_auto_send_enabled: bool,
     /// Automatically submit dictated prompts in allowlisted AI/agent apps (e.g. Orca, Claude,
-    /// ChatGPT) using Smart Turn v3 countdowns and spoken submit keywords.
+    /// ChatGPT) using Smart Turn countdowns and spoken submit keywords.
     #[serde(default = "default_true")]
     pub dictation_auto_submit_enabled: bool,
     /// Whether external app auto-submit runs a calm circular timer (`timed`) or stays armed for
@@ -609,13 +609,14 @@ fn default_dictation_auto_submit_apps() -> Vec<String> {
     [
         "Orca",
         "Claude",
+        "Codex",
         "ChatGPT",
         "Cursor",
         "Antigravity",
         "Windsurf",
         "Perplexity",
+        "Gemini",
         "Raycast",
-        "Spotlight",
     ]
     .iter()
     .map(|s| (*s).to_string())

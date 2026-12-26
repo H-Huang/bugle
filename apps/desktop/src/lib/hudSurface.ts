@@ -1,5 +1,8 @@
 import type {
+  ActiveWindowInfo,
   AnchorPillPayload,
+  HudCard,
+  HudCardContextMetadata,
   HudScenario,
   HudWindowSizePreset,
   VoiceAppRoutingConfig,
@@ -345,5 +348,121 @@ export function resolveDistinctSubContext(
     return { label: cleanWin, isStructured: false };
   }
   return { label: "", isStructured: false };
+}
+
+/**
+ * Merges a newly received `ActiveWindowInfo` into the previously known focused
+ * window without letting an un-enriched snapshot (e.g. a periodic `contextChanged`
+ * capture) wipe out an already-resolved granular `contextLabel` / `contextKey`
+ * for the exact same window.
+ */
+export function mergeFocusedWindowUpdate(
+  prev: ActiveWindowInfo | null,
+  next: ActiveWindowInfo
+): ActiveWindowInfo {
+  if (!prev) return next;
+  const nextHasGranular = Boolean(
+    next.contextKey?.trim() || next.contextLabel?.trim()
+  );
+  const prevHasGranular = Boolean(
+    prev.contextKey?.trim() || prev.contextLabel?.trim()
+  );
+  if (nextHasGranular || !prevHasGranular) {
+    return next;
+  }
+  const samePid =
+    prev.pid == null || next.pid == null || prev.pid === next.pid;
+  const sameApp =
+    prev.appName.trim().toLowerCase() === next.appName.trim().toLowerCase();
+  const sameTitle =
+    (prev.windowTitle ?? "").trim() === (next.windowTitle ?? "").trim();
+  const sameUrl = (prev.url ?? "").trim() === (next.url ?? "").trim();
+  if (!samePid || !sameApp || !sameTitle || !sameUrl) {
+    return next;
+  }
+  return {
+    ...next,
+    contextLabel: prev.contextLabel ?? next.contextLabel,
+    contextKey: prev.contextKey ?? next.contextKey,
+    focusedElementEditable:
+      next.focusedElementEditable ?? prev.focusedElementEditable,
+    focusedElementLabel: next.focusedElementLabel ?? prev.focusedElementLabel,
+    activeChildProcess: next.activeChildProcess ?? prev.activeChildProcess,
+  };
+}
+
+/**
+ * Strict match check between a card's context metadata and the currently
+ * focused window. When either side carries a granular `contextKey` or
+ * `contextLabel`, both sides must match at that granular level — never falling
+ * back to bare app-name equality (which would falsely conflate distinct tabs,
+ * channels, or Orca agent panes).
+ */
+export function cardMatchesFocusedContext(
+  cardMeta: HudCardContextMetadata | null | undefined,
+  focusedWindow: ActiveWindowInfo | null | undefined,
+  focusedWindowRedacted: boolean
+): boolean {
+  const focusedAppName = focusedWindow?.appName?.trim() || "";
+  if (!focusedAppName || focusedWindowRedacted) {
+    return false;
+  }
+  const focusedKey = focusedWindow?.contextKey?.trim() || "";
+  const focusedLabel = focusedWindow?.contextLabel?.trim() || "";
+  const cardKey = cardMeta?.contextKey?.trim() || "";
+  const cardLabel = cardMeta?.contextLabel?.trim() || "";
+  const cardApp = cardMeta?.appName?.trim() || "";
+
+  if (focusedKey || cardKey) {
+    return Boolean(focusedKey && cardKey && cardKey === focusedKey);
+  }
+  if (focusedLabel || cardLabel) {
+    return Boolean(
+      focusedLabel &&
+        cardLabel &&
+        cardLabel.toLowerCase() === focusedLabel.toLowerCase() &&
+        (!cardApp || cardApp.toLowerCase() === focusedAppName.toLowerCase())
+    );
+  }
+  return Boolean(
+    cardApp && cardApp.toLowerCase() === focusedAppName.toLowerCase()
+  );
+}
+
+export function isDictationCard(
+  card: Pick<HudCard, "source" | "metadata">
+): boolean {
+  return (
+    card.source === "live-dictation" ||
+    card.metadata?.targetMode === "focusedAppPaste"
+  );
+}
+
+/**
+ * Decides whether a card's Row 2 context pill should be omitted to avoid
+ * duplicating the HUD header. Dictation cards always keep their target context
+ * visible so the user can always verify which app/tab/agent pane a prompt was
+ * submitted to without the badge disappearing when that context is focused.
+ */
+export function shouldHideCardContextBadge(
+  card: Pick<HudCard, "source" | "metadata">,
+  opts: {
+    transcriptOpen: boolean;
+    feedContextFilter: "all" | "current";
+    focusedWindow: ActiveWindowInfo | null | undefined;
+    focusedWindowRedacted: boolean;
+  }
+): boolean {
+  if (isDictationCard(card)) {
+    return false;
+  }
+  if (!opts.transcriptOpen && opts.feedContextFilter === "current") {
+    return true;
+  }
+  return cardMatchesFocusedContext(
+    card.metadata,
+    opts.focusedWindow,
+    opts.focusedWindowRedacted
+  );
 }
 

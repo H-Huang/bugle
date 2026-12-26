@@ -2150,6 +2150,7 @@ pub(crate) fn set_prompt_bar_focused(state: State<'_, AppState>, focused: bool) 
     state.prompt_bar_focused.store(focused, Ordering::Relaxed);
     if focused {
         state.hud_focused.store(true, Ordering::Relaxed);
+        crate::always_on_voice::release_auto_armed_live_dictation_for_prompt_bar(state.inner());
     }
     let _ = crate::always_on_voice::emit_always_on_voice_status(state.inner());
 }

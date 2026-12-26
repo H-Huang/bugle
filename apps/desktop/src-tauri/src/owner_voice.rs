@@ -12,7 +12,7 @@
 
 use std::sync::atomic::Ordering;
 
-use dictation_core::diarization::{
+use dictation_core::voiceprint::{
     verify_owner_embedding, OwnerVerifyOutcome, SpeakerEmbedder, OWNER_VERIFY_MIN_SAMPLES,
 };
 use shared_types::{

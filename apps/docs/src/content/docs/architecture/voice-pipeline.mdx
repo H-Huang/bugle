@@ -1,0 +1,27 @@
+---
+title: Interactive 3D Voice Pipeline
+description: Explore all 7 stages of Computer HUD's local-first voice pipeline in Three.js, simulate real-world acoustic scenarios, and toggle optional modules.
+---
+
+import VoicePipeline3D from "../../../components/VoicePipeline3D";
+
+Click any 3D stage plane below to inspect its role, source file, and configuration knobs — or switch between acoustic scenarios (**Close-Mic Speech**, **Quiet USB Mic**, **Distant Voice / Speaker Bleed**, and **Quoting `"say submit"`**) to see how each safeguard behaves in real time.
+
+<VoicePipeline3D client:load />
+
+## The 5 Voice Modes at a Glance
+
+| Mode | Trigger | Delivery Path | Submission / Stop |
+| --- | --- | --- | --- |
+| **External Live Dictation** | Always-On wake in editable app, or `⌥Space` | OS keystroke injection (`LiveDictationEngine`) | Keyword, Smart Turn ring, Switch-to-Submit, `⌥↩`, or `⌥Space` |
+| **HUD PromptBar Dictation** | Always-On wake or `⌥Space` / Mic inside HUD chat | Local IPC (`prompt-bar-voice`, zero focus steal) | Keyword, 1.55 s auto-armed pause, `Enter`, or `⌥Space` |
+| **Anchor Pill Dictation** | `⌥Space` or inline Mic in expanded Anchor Pill | Local IPC (`anchor-pill-voice`) | Manual stop / `Enter` |
+| **Ask HUD Voice** | `⌥Space` in non-editable app or mid-session switch | Streaming Ask card → Active LLM / VLM | Keyword, Smart Auto-Send (1.8 s amend window), `⌥↩` |
+| **Record / Call Mode** | Open Transcript / Record drawer | Dual-stream mic + system audio diarization | Manual stop (pauses Always-On while Call Mic is active) |
+
+## Deep-Dive Pages
+
+1. [Capture & Pre-Processing DSP](/computer-hud/guide/architecture/capture-and-dsp/) — Stages 01–02 (`cpal`, hot-swap, 100 Hz HPF, `MicLevelTracker`, continuous AGC)
+2. [Wake Gates & Owner Voice Lock](/computer-hud/guide/architecture/wake-gates-and-voice-lock/) — Stage 03 (AX focus check, pre-AGC near-field SNR, Silero VAD, ANE `CamPlusPlus`)
+3. [Streaming STT & Text Polish](/computer-hud/guide/architecture/streaming-stt-and-text/) — Stages 04–06 (routing, Dual-Model Whisper, live diffing, filler & vocab pipeline, Smart Polish)
+4. [End-of-Turn & Settings Reference](/computer-hud/guide/architecture/end-of-turn-and-settings/) — Stage 07 + every `settings.stt.*` knob, optional module, and internal constant

@@ -2,11 +2,11 @@
 //!
 //! Combines:
 //! 1. Exact 8-second Whisper log-mel spectrogram extraction (`[80, 800]`, left-zero-padded,
-//!    zero-mean/unit-variance normalized per `pipecat-ai/smart-turn-v3`'s
+//!    zero-mean/unit-variance normalized per Smart Turn's
 //!    `WhisperFeatureExtractor(chunk_length=8, do_normalize=True)` contract).
 //! 2. Fast pure-Rust syntactic closure scoring (questions, imperatives, setup statements,
 //!    incomplete trailing clauses, and filler/backchannel filtering).
-//! 3. Adaptive score fusion combining acoustic/prosodic `p_eou` (from Smart Turn v3 ONNX),
+//! 3. Adaptive score fusion combining acoustic/prosodic `p_eou` (from Smart Turn ONNX),
 //!    linguistic completeness, and desktop interaction cues (selected text, idle keyboard,
 //!    editable-caret / active-call suppression).
 
@@ -49,12 +49,12 @@ pub const SUSTAINED_SILENCE_DECLARATIVE_OVERRIDE_MS: u64 = 2_400;
 pub const SUSTAINED_SILENCE_MIN_SYNTACTIC: f32 = 0.82;
 /// Minimum syntactic closure score for complete punctuated multi-word declaratives (2.4s override).
 pub const SUSTAINED_SILENCE_DECLARATIVE_MIN_SYNTACTIC: f32 = 0.68;
-/// Post-speech trailing silence kept at the right edge of Smart Turn v3's 8s audio window (~400ms),
-/// matching Pipecat Smart Turn v3's training distribution so long pauses (2-3s) don't push the
+/// Post-speech trailing silence kept at the right edge of Smart Turn's 8s audio window (~400ms),
+/// matching Smart Turn's training distribution so long pauses (2-3s) don't push the
 /// speaker's final syllables away from the right edge or feed AGC-boosted room tone into ONNX.
 pub const SMART_TURN_TRAILING_SILENCE_SAMPLES: usize = 6_400;
 
-/// Slices up to 8 seconds of 16 kHz PCM for Pipecat Smart Turn v3 aligned shortly after the
+/// Slices up to 8 seconds of 16 kHz PCM for Smart Turn aligned shortly after the
 /// last detected speech sample (`+400ms` trailing silence) rather than including multiple seconds
 /// of trailing dead silence during hold-retries.
 pub fn slice_smart_turn_audio_window(
@@ -470,15 +470,24 @@ fn is_valid_ambiguous_ending(
     //    e.g. "What am I looking at?", "...to see what the flow looks like.",
     //    "Can we envision what it would look like", "Check what the options are.",
     //    "See what it does.", "Tell me what this is about."
-    let wh_clause_span = final_sentence
+    let wh_match = final_sentence
         .iter()
         .rposition(|w| is_wh_word(w.as_str()))
-        .map(|pos| n - pos);
-    if let Some(span) = wh_clause_span {
-        if (3..=14).contains(&span) {
+        .map(|pos| (pos, final_sentence[pos].as_str(), n - pos));
+    if let Some((wh_pos, wh_word, span)) = wh_match {
+        // Conditional "what if ..." hypotheses ("What if the user is", "What if the server will")
+        // are NEVER complete wh-predicate closures.
+        let is_what_if = wh_word == "what"
+            && wh_pos + 1 < n
+            && final_sentence[wh_pos + 1].as_str() == "if";
+        if !is_what_if && (3..=14).contains(&span) {
+            let is_nominal_wh = matches!(
+                wh_word,
+                "what" | "who" | "whom" | "which" | "whatever" | "whoever" | "whichever"
+            );
             if last == "to" {
-                // Allow stranded "to" in wh-questions ("Who are you talking to?"), never infinitive
-                // tails ("What is the best way to", "Tell me how to").
+                // Allow stranded "to" in nominal wh-questions ("Who are you talking to?"), never
+                // infinitive tails ("What is the best way to", "Tell me how to").
                 let is_infinitive_head = matches!(
                     prev,
                     "way"
@@ -505,14 +514,41 @@ fn is_valid_ambiguous_ending(
                         | "her"
                         | "them"
                 );
-                if ends_question && !is_infinitive_head {
+                if is_nominal_wh && ends_question && !is_infinitive_head {
+                    return true;
+                }
+            } else if last == "of" {
+                // "of" is only validly stranded in nominal wh-clauses after specific verb/adj heads
+                // ("What are you thinking of?", "What is it made of?"), never after nouns like
+                // "Where is the list of" or "When we deploy a new version of".
+                let valid_of_head = matches!(
+                    prev,
+                    "made"
+                        | "thinking"
+                        | "afraid"
+                        | "sure"
+                        | "aware"
+                        | "capable"
+                        | "tired"
+                        | "heard"
+                        | "talking"
+                        | "speaking"
+                        | "dreaming"
+                        | "proud"
+                );
+                if is_nominal_wh && valid_of_head {
                     return true;
                 }
             } else if matches!(
                 last,
-                "at" | "for" | "about" | "with" | "from" | "in" | "on" | "of" | "like"
+                "at" | "for" | "about" | "with" | "from" | "in" | "on" | "like"
             ) {
-                return true;
+                // Only nominal wh-words (and "where" with "from"/"at"/"in") can strand prepositions;
+                // adverbial "how"/"why"/"when" cannot ("How do I fix the bug in", "Why is this failing with").
+                let where_ok = wh_word == "where" && matches!(last, "from" | "at" | "in");
+                if is_nominal_wh || where_ok {
+                    return true;
+                }
             } else if matches!(
                 last,
                 "is" | "are"
@@ -554,7 +590,14 @@ fn is_valid_ambiguous_ending(
                         | "on"
                         | "at"
                 );
-                if !prev_is_dangling_func {
+                let is_copula = matches!(last, "is" | "are" | "was" | "were");
+                // Nominal wh-clauses & "where" + copula ("Tell me where the bug is") close cleanly;
+                // "how"/"why"/"when" only close on short copula clauses ("Tell me how it is"),
+                // never on long trailing modals ("How do we make sure the server will").
+                let wh_aux_ok = is_nominal_wh
+                    || (wh_word == "where" && is_copula)
+                    || (is_copula && span <= 5);
+                if wh_aux_ok && !prev_is_dangling_func {
                     return true;
                 }
             }
@@ -1069,7 +1112,8 @@ const REQUEST_CUE_SUBSTRINGS: &[&str] = &[
 ];
 
 fn normalize_word(raw: &str) -> String {
-    raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+    raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
+        .replace('\u{2019}', "'")
         .to_ascii_lowercase()
 }
 
@@ -1133,7 +1177,20 @@ pub fn is_filler_or_empty(transcript: &str) -> bool {
     cleaned.iter().all(|w| {
         matches!(
             w.as_str(),
-            "um" | "uh" | "umm" | "uhh" | "hmm" | "hm" | "mm" | "ah" | "oh" | "er" | "err"
+            "um" | "uh"
+                | "umm"
+                | "ummm"
+                | "uhh"
+                | "uhhh"
+                | "hmm"
+                | "hm"
+                | "mm"
+                | "ah"
+                | "ahh"
+                | "oh"
+                | "er"
+                | "err"
+                | "erm"
         )
     })
 }
@@ -1240,7 +1297,7 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
     // - Allow genuinely complete English constructions (embedded/direct wh-clauses, phrasal verbs,
     //   elliptical confirmations) to score normally.
     // - When punctuated at the end of a multi-word sentence (excluding bare infinitive "to"), apply
-    //   a soft penalty (0.42) so Smart Turn v3 prosody (`p_eou`) breaks the tie instead of
+    //   a soft penalty (0.42) so Smart Turn prosody (`p_eou`) breaks the tie instead of
     //   permanently deadlocking auto-submit.
     // - When unpunctuated or bare infinitive "to", hold cleanly (`0.18`).
     if AMBIGUOUS_TRAILING_WORDS.contains(&last)
@@ -1343,7 +1400,7 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
     }
 }
 
-/// Fuses Smart Turn v3 `p_eou`, syntactic closure, and desktop interaction cues into an
+/// Fuses Smart Turn `p_eou`, syntactic closure, and desktop interaction cues into an
 /// adaptive wait decision (`Hold` vs `WaitMs(fast)` vs `WaitMs(breathing_room)`).
 pub fn compute_adaptive_turn_score(
     p_eou: Option<f32>,
@@ -1415,7 +1472,7 @@ pub fn compute_adaptive_turn_score(
         0.0
     };
 
-    let (combined, fast_ms, slow_ms, min_send_threshold) = match p_eou {
+    let (combined, fast_ms, slow_ms, min_send_threshold) = match p_eou.filter(|v| v.is_finite()) {
         Some(eou) => {
             let eou_clamped = eou.clamp(0.0, 1.0);
             let raw = (0.55 * eou_clamped + 0.35 * syntactic + 0.10 * context_score
@@ -1455,7 +1512,7 @@ pub fn compute_adaptive_turn_score(
 }
 
 // ============================================================================
-// Whisper 80-Mel Log-Mel Feature Extraction for Pipecat Smart Turn v3 ONNX
+// Whisper 80-Mel Log-Mel Feature Extraction for Smart Turn ONNX
 // Matches Hugging Face `WhisperFeatureExtractor(chunk_length=8, do_normalize=True)`
 // + `truncate_audio_to_last_n_seconds(audio, n_seconds=8, sample_rate=16000)`.
 // ============================================================================
@@ -1492,9 +1549,12 @@ struct WhisperMelTables {
     mel_filters: Vec<f32>,
     /// Per-mel non-zero bin range `(start_k, end_k_exclusive)` for sparse dot products (~10x faster).
     mel_ranges: Vec<(usize, usize)>,
-    /// Twiddle factors for 25-point DFT (`cos` / `sin` of `-2*pi*m*n/25`).
-    dft25_re: [[f32; 25]; 25],
-    dft25_im: [[f32; 25]; 25],
+    /// Twiddle factors for 5-point DFT (`cos` / `sin` of `-2*pi*m*n/5`).
+    dft5_re: [[f32; 5]; 5],
+    dft5_im: [[f32; 5]; 5],
+    /// Twiddle factors between 5×5 radix-5 stages of 25-point FFT (`W_25^(r * c)`).
+    tw25_re: [[f32; 5]; 5],
+    tw25_im: [[f32; 5]; 5],
     /// Twiddle factors for 16-point radix-2 FFT (`W_16^k` for `k = 0..8`).
     fft16_re: [f32; 8],
     fft16_im: [f32; 8],
@@ -1554,14 +1614,19 @@ fn whisper_mel_tables() -> &'static WhisperMelTables {
             }
         }
 
-        // 3. Mixed-radix 400-point FFT tables (N = 16 * 25).
-        let mut dft25_re = [[0.0_f32; 25]; 25];
-        let mut dft25_im = [[0.0_f32; 25]; 25];
-        for k in 0..25 {
-            for n in 0..25 {
-                let angle = -2.0 * std::f64::consts::PI * (k * n) as f64 / 25.0;
-                dft25_re[k][n] = angle.cos() as f32;
-                dft25_im[k][n] = angle.sin() as f32;
+        // 3. Mixed-radix 400-point FFT tables (N = 16 * 25, with 25 = 5 * 5).
+        let mut dft5_re = [[0.0_f32; 5]; 5];
+        let mut dft5_im = [[0.0_f32; 5]; 5];
+        let mut tw25_re = [[0.0_f32; 5]; 5];
+        let mut tw25_im = [[0.0_f32; 5]; 5];
+        for k in 0..5 {
+            for n in 0..5 {
+                let a5 = -2.0 * std::f64::consts::PI * (k * n) as f64 / 5.0;
+                dft5_re[k][n] = a5.cos() as f32;
+                dft5_im[k][n] = a5.sin() as f32;
+                let a25 = -2.0 * std::f64::consts::PI * (k * n) as f64 / 25.0;
+                tw25_re[k][n] = a25.cos() as f32;
+                tw25_im[k][n] = a25.sin() as f32;
             }
         }
 
@@ -1587,8 +1652,10 @@ fn whisper_mel_tables() -> &'static WhisperMelTables {
             hann,
             mel_filters,
             mel_ranges,
-            dft25_re,
-            dft25_im,
+            dft5_re,
+            dft5_im,
+            tw25_re,
+            tw25_im,
             fft16_re,
             fft16_im,
             tw400_re,
@@ -1665,35 +1732,63 @@ fn power_spectrum_400(frame: &[f32; SMART_TURN_N_FFT], tables: &WhisperMelTables
         }
     }
 
-    // Stage 2: For each row k1 in 0..16, compute 25-point DFT -> frequency bin k = k1 + 16 * k2.
-    // Only bins k <= 200 are needed for the real power spectrum!
+    // Stage 2: For each row k1 in 0..16, compute 25-point FFT via 5×5 radix-5 Cooley-Tukey
+    // -> frequency bin k = k1 + 16 * (r1 + 5 * r2). Only bins k < 201 are needed.
     for k1 in 0..16 {
         let row_re = &mid_re[k1];
         let row_im = &mid_im[k1];
-        for k2 in 0..25 {
-            let bin = k1 + 16 * k2;
-            if bin >= SMART_TURN_FREQ_BINS {
-                break;
+        let mut sub_re = [[0.0_f32; 5]; 5];
+        let mut sub_im = [[0.0_f32; 5]; 5];
+        for c in 0..5 {
+            for r1 in 0..5 {
+                let w_re = &tables.dft5_re[r1];
+                let w_im = &tables.dft5_im[r1];
+                let mut sr = 0.0_f32;
+                let mut si = 0.0_f32;
+                for m in 0..5 {
+                    let idx = m * 5 + c;
+                    let ar = row_re[idx];
+                    let ai = row_im[idx];
+                    let br = w_re[m];
+                    let bi = w_im[m];
+                    sr += ar * br - ai * bi;
+                    si += ar * bi + ai * br;
+                }
+                let tr = tables.tw25_re[r1][c];
+                let ti = tables.tw25_im[r1][c];
+                sub_re[r1][c] = sr * tr - si * ti;
+                sub_im[r1][c] = sr * ti + si * tr;
             }
-            let w_re = &tables.dft25_re[k2];
-            let w_im = &tables.dft25_im[k2];
-            let mut sum_re = 0.0_f32;
-            let mut sum_im = 0.0_f32;
-            for n2 in 0..25 {
-                let ar = row_re[n2];
-                let ai = row_im[n2];
-                let br = w_re[n2];
-                let bi = w_im[n2];
-                sum_re += ar * br - ai * bi;
-                sum_im += ar * bi + ai * br;
+        }
+        for r1 in 0..5 {
+            let sr_row = &sub_re[r1];
+            let si_row = &sub_im[r1];
+            for r2 in 0..5 {
+                let k2 = r1 + 5 * r2;
+                let bin = k1 + 16 * k2;
+                if bin >= SMART_TURN_FREQ_BINS {
+                    break;
+                }
+                let w_re = &tables.dft5_re[r2];
+                let w_im = &tables.dft5_im[r2];
+                let mut sum_re = 0.0_f32;
+                let mut sum_im = 0.0_f32;
+                for c in 0..5 {
+                    let ar = sr_row[c];
+                    let ai = si_row[c];
+                    let br = w_re[c];
+                    let bi = w_im[c];
+                    sum_re += ar * br - ai * bi;
+                    sum_im += ar * bi + ai * br;
+                }
+                out_power[bin] = sum_re * sum_re + sum_im * sum_im;
             }
-            out_power[bin] = sum_re * sum_re + sum_im * sum_im;
         }
     }
 }
 
-/// Extracts the exact `[80, 800]` (64,000 float32) log-mel spectrogram expected by
-/// `pipecat-ai/smart-turn-v3` (`smart-turn-v3.2-cpu.onnx` input `"input_features"` of shape `[1, 80, 800]`).
+/// Extracts the exact `[80, 800]` (64,000 float32) log-mel spectrogram expected by the
+/// Smart Turn ONNX model (input `"input_features"` of shape `[1, 80, 800]`).
 ///
 /// Steps (matching `pipecat-ai/smart-turn/inference.py` + `WhisperFeatureExtractor(chunk_length=8, do_normalize=True)`):
 /// 1. Truncate to last 8 seconds (128,000 samples) or left-pad with zeros so speech ends at right edge.
@@ -2134,6 +2229,12 @@ mod tests {
             "I think we should",
             "Check the",
             "Put this in",
+            "How do I fix the bug in",
+            "Why is this failing with",
+            "When we deploy a new version of",
+            "Where is the list of",
+            "What if the user is",
+            "How do we make sure the server will",
         ] {
             let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
             assert_eq!(
@@ -2142,6 +2243,11 @@ mod tests {
                 "expected Hold for incomplete utterance `{incomplete}`, got {eval:?}"
             );
         }
+
+        // NaN acoustic p_eou must fall back cleanly instead of producing NaN combined_score.
+        let nan_eval = compute_adaptive_turn_score(Some(f32::NAN), "Explain this error?", &signals);
+        assert!(nan_eval.combined_score.is_finite());
+        assert!(matches!(nan_eval.decision, TurnDecision::WaitMs(_)));
 
         // Soft-ambiguous punctuated sentence: acoustic prosody breaks the tie!
         // High p_eou -> calm breathing-room countdown; low p_eou -> Hold.

@@ -704,20 +704,17 @@ pub(crate) fn spawn_route_prompt_with_capture(
             AgentTargetKind::ManagedAntigravity => "Managed Antigravity Agent".to_string(),
         });
 
-        // Fast-path 1: explicit slash commands ("/click ...", "/find ...", "/scroll down") in Ask mode.
-        // Normal Ask prompts never trigger clicks; use the dedicated `Act` mode (`run_fast_action`) for actions.
+        // Conservative automatic unified Ask/Act router:
+        // - Explicit slash commands ("/click ...", "/find ...", "/scroll ...") always route to Act.
+        // - Explicit imperative verbs ("click Submit", "scroll down") probe the screen and fall
+        //   back to normal Ask if no confident target exists.
+        // - Bare 2-4 word control labels ("toggle sidebar") route ONLY on a verbatim live AX
+        //   match against an enabled clickable control (risky/ambiguous controls show a 1-click
+        //   Preview card instead of auto-clicking).
         if target_cfg.kind == AgentTargetKind::DirectVlm && preset_override.is_none() {
             if let Some(raw_cmd) = explicit_prompt.as_deref() {
-                if raw_cmd.trim_start().starts_with('/') {
-                    if let Some(action_cmd) = perception::parse_fast_action_command(raw_cmd) {
-                        crate::fast_action::handle_fast_action_prompt(
-                            state.clone(),
-                            action_cmd,
-                            raw_cmd.to_string(),
-                        )
-                        .await;
-                        return;
-                    }
+                if crate::fast_action::try_auto_route_fast_action(&state, raw_cmd).await {
+                    return;
                 }
             }
         }

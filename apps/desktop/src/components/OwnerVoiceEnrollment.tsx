@@ -371,7 +371,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
                 )}
                 <span>
                   {captureMode === "saving"
-                    ? "Saving on ANE…"
+                    ? "Saving voiceprint…"
                     : !micGranted
                       ? "Enable Microphone first"
                       : `Record Sample ${Math.min(sampleCount + 1, targetSamples)}/${targetSamples}`}

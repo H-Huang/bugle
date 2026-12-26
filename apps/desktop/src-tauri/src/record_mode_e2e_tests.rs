@@ -4,11 +4,13 @@ use crate::{
     should_auto_trigger_call_copilot,
 };
 use context_engine::ContextStore;
-use dictation_core::{
-    compute_rms, dedup_overlap_prefix, effective_mic_vad_threshold, is_record_stt_noise,
-    AcousticVoiceprintEmbedder, CallSessionState, CallSessionTracker, EchoDeduplicator,
-    RecordAudioChunker, RecoveryAction, SegmentDisposition, SpeakerClusterer, SpeakerEmbedder,
+use call_core::{
+    effective_mic_vad_threshold, is_record_stt_noise, CallSessionState, CallSessionTracker,
+    EchoDeduplicator, RecordAudioChunker, RecoveryAction, SegmentDisposition, SpeakerClusterer,
     StreamRecoveryPolicy,
+};
+use dictation_core::{
+    compute_rms, dedup_overlap_prefix, AcousticVoiceprintEmbedder, SpeakerEmbedder,
 };
 use perception::diarization::{HybridSpeakerEmbedder, VoiceprintStore};
 use perception::{

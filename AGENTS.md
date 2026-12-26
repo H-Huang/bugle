@@ -73,3 +73,18 @@ When the user mentions a recent dictation miss, dropped word, noise-gate choke, 
    - Inspect `logs.txt` for audio stream drops, IPC errors, or hotkey/window focus warnings.
 3. **Lock in a regression test:**
    - Add a unit test in `crates/dictation-core/src/dsp.rs` (DSP/noise gate), `crates/dictation-core/src/engine.rs` (diff/rollover), `crates/perception/src/audio.rs` (stream/VAD), or `crates/hud-devtools/tests/live_dictation_e2e.rs` before closing out the fix.
+
+## Voice & Auto-Submit Feature Glossary & Code Map
+
+> **Full Architecture & Tuning Reference:** See [VOICE_PIPELINE.md](VOICE_PIPELINE.md) for the end-to-end 7-stage pipeline diagram, all `settings.stt.*` degrees of freedom, opt-in modules, and hardcoded tuning constants.
+
+> **Product Naming Rule:** Keep user-facing feature names **versionless** (e.g., **Smart Turn**, not "Smart Turn v3") so features can iterate cleanly without renaming UI or docs. Keep explicit version strings strictly for underlying model filenames, download URLs, and third-party license notices.
+
+Use these canonical names when referencing or modifying hands-free submission features:
+
+| Feature Name | Settings Key(s) | Primary Code Locations |
+| --- | --- | --- |
+| **Smart Auto-Submit** *(external AI/agent apps)* | `stt.dictationAutoSubmitEnabled`, `stt.dictationAutoSubmitMode` (`timed` = *"Slow ring + switch"*, `switchOnly` = *"Switch / keyword only"*), `stt.dictationAutoSubmitApps` | Policy & allowlist: `crates/dictation-core/src/auto_submit.rs`, `apps/desktop/src-tauri/src/adapters_ext.rs`<br>Turn detector & countdown timing: `crates/dictation-core/src/turn_detector.rs`<br>Runtime loop: `apps/desktop/src-tauri/src/dictation.rs`<br>UI settings & ring: `apps/desktop/src/settings/SettingsDrawer.tsx`, `apps/desktop/src/cards/HudCardItem.tsx` |
+| **Switch-to-Submit** *(Accelerate on context switch / "Fire & Walk Away")* | `stt.autoSubmitAccelerateOnSwitch` | Transition handler (`LiveContextTransition::SwitchContext` + `SWITCH_GESTURE_GRACE_MS`): `apps/desktop/src-tauri/src/dictation.rs`<br>Orca targeted pane submit (`send_enter_to_orca_pane`, `recent_handles` cache, `--worktree` fallback): `crates/adapters/src/orca.rs`, `crates/adapters/src/lib.rs`<br>Cross-app background submit (`CGEventPostToPid`): `crates/perception/src/platform_window.rs`, `crates/perception/native/macos_native.m`<br>Click/focus polling & cache invalidation: `apps/desktop/src-tauri/src/background.rs` |
+| **Smart Auto-Send** *(Ask HUD)* | `stt.askAutoSendEnabled`, `stt.autoSubmitAccelerateOnSwitch` | `apps/desktop/src-tauri/src/dictation.rs` (Ask countdown + switch acceleration) |
+| **Focus-Armed Always-On Voice Type** | `stt.alwaysOnVoiceType`, `stt.alwaysOnVoiceScope`, `stt.alwaysOnIdleStandbySecs` | `apps/desktop/src-tauri/src/always_on_voice.rs` |

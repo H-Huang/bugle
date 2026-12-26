@@ -196,7 +196,7 @@ export const ScreenPreviewPanel = memo(function ScreenPreviewPanel({
                 ? "bg-sky-500/20 text-sky-200"
                 : "text-slate-400 hover:bg-white/10 hover:text-slate-200"
             }`}
-            title="Extracted OCR Text"
+            title="Extracted Screen Text"
             aria-label="Extracted Text"
           >
             <FileText className="h-3 w-3" />
@@ -208,8 +208,8 @@ export const ScreenPreviewPanel = memo(function ScreenPreviewPanel({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={onRefreshOcr}
                 disabled={refreshingOcr}
-                aria-label="Run OCR refresh"
-                title="Refresh OCR"
+                aria-label="Refresh screen text"
+                title="Refresh screen text"
                 className="rounded-md p-1 text-slate-400 transition hover:bg-white/10 hover:text-slate-200 disabled:opacity-50"
               >
                 <RefreshCw
@@ -270,7 +270,7 @@ export const ScreenPreviewPanel = memo(function ScreenPreviewPanel({
             {refreshingOcr
               ? "Reading screen text..."
               : extractedText ||
-                "No text extracted yet. Click the refresh icon to run OCR."}
+                "No text extracted yet. Click refresh to scan the screen."}
           </div>
         )}
       </div>

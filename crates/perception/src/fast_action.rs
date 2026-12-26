@@ -10,7 +10,15 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 /// Minimum confidence to auto-execute an immediate click without asking for confirmation.
-pub const AUTO_EXECUTE_MIN_CONFIDENCE: f32 = 0.78;
+/// Kept conservative (`0.85`) so borderline matches always render a 1-click Preview card.
+pub const AUTO_EXECUTE_MIN_CONFIDENCE: f32 = 0.85;
+
+/// Minimum confidence to intercept a non-slash natural-language action (e.g. `"click Submit"`);
+/// below this threshold, automatic routing falls back to normal Ask rather than dead-ending.
+pub const AUTO_ROUTE_MIN_CONFIDENCE: f32 = 0.72;
+
+/// Minimum confidence gap between top hit and runner-up before auto-clicking without confirmation.
+pub const AMBIGUITY_MIN_MARGIN: f32 = 0.10;
 
 /// Minimum confidence to surface a candidate for 1-click confirmation.
 pub const SUGGEST_MIN_CONFIDENCE: f32 = 0.52;
@@ -212,22 +220,26 @@ pub fn parse_fast_action_command(raw: &str) -> Option<FastActionCommand> {
         });
     }
 
-    let prefixes: &[(&str, MouseButtonKind, u8, bool)] = &[
-        ("dry-run click ", MouseButtonKind::Left, 1, true),
-        ("dry run click ", MouseButtonKind::Left, 1, true),
-        ("double-click ", MouseButtonKind::Left, 2, false),
-        ("double click ", MouseButtonKind::Left, 2, false),
-        ("right-click ", MouseButtonKind::Right, 1, false),
-        ("right click ", MouseButtonKind::Right, 1, false),
-        ("click on ", MouseButtonKind::Left, 1, false),
-        ("click ", MouseButtonKind::Left, 1, false),
-        ("tap on ", MouseButtonKind::Left, 1, false),
-        ("tap ", MouseButtonKind::Left, 1, false),
-        ("find ", MouseButtonKind::Left, 1, true),
-        ("locate ", MouseButtonKind::Left, 1, true),
+    let prefixes: &[(&str, MouseButtonKind, u8, bool, bool)] = &[
+        ("dry-run click ", MouseButtonKind::Left, 1, true, false),
+        ("dry run click ", MouseButtonKind::Left, 1, true, false),
+        ("double-click ", MouseButtonKind::Left, 2, false, false),
+        ("double click ", MouseButtonKind::Left, 2, false, false),
+        ("right-click ", MouseButtonKind::Right, 1, false, false),
+        ("right click ", MouseButtonKind::Right, 1, false, false),
+        ("click on ", MouseButtonKind::Left, 1, false, false),
+        ("click ", MouseButtonKind::Left, 1, false, false),
+        ("tap on ", MouseButtonKind::Left, 1, false, false),
+        ("tap ", MouseButtonKind::Left, 1, false, false),
+        // `find` / `locate` are common in Ask queries ("find the memory leak"), so require `/`.
+        ("find ", MouseButtonKind::Left, 1, true, true),
+        ("locate ", MouseButtonKind::Left, 1, true, true),
     ];
 
-    for &(prefix, button, click_count, dry_run) in prefixes {
+    for &(prefix, button, click_count, dry_run, slash_only) in prefixes {
+        if slash_only && !explicit_slash {
+            continue;
+        }
         if lower.starts_with(prefix) {
             let target_raw = body[prefix.len()..].trim();
             let target = strip_wrapping_quotes(target_raw);
@@ -236,7 +248,7 @@ pub fn parse_fast_action_command(raw: &str) -> Option<FastActionCommand> {
             }
             // Guard against conversational multi-clause sentences unless slash-prefixed.
             let word_count = target.split_whitespace().count();
-            if !explicit_slash && word_count > 7 {
+            if !explicit_slash && word_count > 5 {
                 return None;
             }
             if !explicit_slash && looks_like_conversational_prose(target) {
@@ -321,6 +333,261 @@ fn looks_like_conversational_prose(target: &str) -> bool {
         " won't ",
     ];
     prose_markers.iter().any(|m| lower.contains(m))
+}
+
+/// Returns `true` if the matched UI label represents a destructive or side-effecting control
+/// (e.g. Delete, Send, Submit, Merge, Pay, Quit, Sign Out) that must **never** be auto-clicked
+/// without explicit 1-click user confirmation.
+pub fn is_risky_action_target(label: &str) -> bool {
+    let norm = normalize_text(label);
+    if norm.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    const RISKY_SINGLE_TOKENS: &[&str] = &[
+        "delete",
+        "remove",
+        "destroy",
+        "drop",
+        "reset",
+        "erase",
+        "wipe",
+        "clear",
+        "format",
+        "kill",
+        "terminate",
+        "quit",
+        "shutdown",
+        "restart",
+        "logout",
+        "send",
+        "submit",
+        "publish",
+        "deploy",
+        "merge",
+        "pay",
+        "buy",
+        "purchase",
+        "confirm",
+        "approve",
+        "archive",
+        "unsubscribe",
+        "revoke",
+        "force",
+        "discard",
+        "uninstall",
+    ];
+    if tokens.iter().any(|t| RISKY_SINGLE_TOKENS.contains(t)) {
+        return true;
+    }
+    const RISKY_PHRASES: &[&str] = &[
+        "sign out",
+        "log out",
+        "close window",
+        "shut down",
+        "empty trash",
+    ];
+    RISKY_PHRASES.iter().any(|p| norm.contains(p))
+}
+
+/// Returns `true` if a runner-up candidate is close enough in confidence to `best` that
+/// auto-clicking could pick the wrong control (downgrade to a 1-click Preview card instead).
+pub fn is_ambiguous_match(
+    best: &ResolvedVisualTarget,
+    alternatives: &[ResolvedVisualTarget],
+) -> bool {
+    alternatives
+        .first()
+        .is_some_and(|runner_up| (best.confidence - runner_up.confidence) < AMBIGUITY_MIN_MARGIN)
+}
+
+/// Ultra-conservative linguistic gate for bare (no-verb) UI control commands like `"toggle sidebar"`.
+///
+/// Only short 2-4 word non-question phrases pass; single generic nouns (`"settings"`, `"diff"`),
+/// questions, and conversational Ask prompts return `false` in ~0 ms without touching AX.
+pub fn is_bare_ui_control_candidate(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return false;
+    }
+    if trimmed.contains(['?', ':', ';', '\n', '\r', ',']) {
+        return false;
+    }
+    let cleaned = strip_wrapping_quotes(trimmed.trim_end_matches(['.', '!']).trim());
+    if cleaned.is_empty() || cleaned.len() > 36 || cleaned.contains(['.', '!']) {
+        return false;
+    }
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if !(2..=4).contains(&words.len()) {
+        return false;
+    }
+    let first = words[0].to_lowercase();
+    const ASK_OR_PROSE_STARTERS: &[&str] = &[
+        "what",
+        "why",
+        "how",
+        "where",
+        "when",
+        "who",
+        "which",
+        "can",
+        "could",
+        "would",
+        "should",
+        "is",
+        "are",
+        "was",
+        "were",
+        "do",
+        "does",
+        "did",
+        "will",
+        "explain",
+        "tell",
+        "describe",
+        "summarize",
+        "analyze",
+        "review",
+        "check",
+        "fix",
+        "debug",
+        "write",
+        "draft",
+        "translate",
+        "define",
+        "compare",
+        "list",
+        "help",
+        "please",
+        "hey",
+        "hi",
+        "hello",
+        "thanks",
+        "thank",
+        "look",
+        "read",
+        "find",
+        "search",
+        "ask",
+        "make",
+        "give",
+    ];
+    if ASK_OR_PROSE_STARTERS.contains(&first.as_str()) {
+        return false;
+    }
+    !looks_like_conversational_prose(cleaned)
+}
+
+/// Result of a strict live-AX bare-label match against the currently focused window.
+#[derive(Debug, Clone)]
+pub struct StrictAxMatch {
+    pub target: ResolvedVisualTarget,
+    /// Number of distinct clickable AX controls matching this exact normalized label.
+    pub duplicate_count: usize,
+    pub ax_element_count: usize,
+    pub elapsed_ms: u64,
+}
+
+fn is_clickable_ax_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXToolbarButton"
+            | "AXMenuItem"
+            | "AXMenuButton"
+            | "AXTab"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXPopUpButton"
+            | "AXDisclosureTriangle"
+    )
+}
+
+/// Match a bare UI command (e.g. `"toggle sidebar"`) strictly against **enabled, clickable** AX
+/// controls whose title/description/help is a verbatim normalized match. Never matches static text,
+/// text inputs, disabled controls, or partial substrings.
+pub fn match_strict_ax_bare_command(raw: &str, elements: &[AxUiElement]) -> Option<StrictAxMatch> {
+    if !is_bare_ui_control_candidate(raw) {
+        return None;
+    }
+    let cleaned = strip_wrapping_quotes(raw.trim().trim_end_matches(['.', '!']).trim());
+    let query = parse_target_query(cleaned);
+    if query.normalized.is_empty() {
+        return None;
+    }
+
+    let mut exact_hits: Vec<ResolvedVisualTarget> = Vec::new();
+    for el in elements {
+        if !el.enabled || el.w < 4.0 || el.h < 4.0 || !is_clickable_ax_role(&el.role) {
+            continue;
+        }
+        let mut matched_label: Option<&str> = None;
+        for candidate in [el.title.as_str(), el.description.as_str(), el.help.as_str()] {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() && normalize_text(trimmed) == query.normalized {
+                matched_label = Some(trimmed);
+                break;
+            }
+        }
+        let Some(label) = matched_label else {
+            continue;
+        };
+        let rect = el.rect();
+        let (cx, cy) = rect.center();
+        exact_hits.push(ResolvedVisualTarget {
+            label: label.to_string(),
+            role: Some(el.role.clone()),
+            tier: FastActionTier::Ax,
+            confidence: 1.0,
+            bounds: rect,
+            center_x: cx,
+            center_y: cy,
+        });
+    }
+
+    if exact_hits.is_empty() {
+        return None;
+    }
+    dedup_nearby_targets(&mut exact_hits, 12.0);
+    let duplicate_count = exact_hits.len();
+    let target = exact_hits.into_iter().next()?;
+    Some(StrictAxMatch {
+        target,
+        duplicate_count,
+        ax_element_count: elements.len(),
+        elapsed_ms: 0,
+    })
+}
+
+/// Live AX-only probe (~20-40 ms, 0 MB RAM, zero screen capture) for conservative bare-label
+/// action routing in the currently focused app window.
+pub fn probe_strict_ax_bare_command(
+    raw: &str,
+    window_pid: Option<u32>,
+    window_bounds: Option<ScreenRect>,
+) -> Option<StrictAxMatch> {
+    if !is_bare_ui_control_candidate(raw) {
+        return None;
+    }
+    let pid = window_pid.filter(|&p| p > 0)?;
+    let started = Instant::now();
+    let mut elements = list_ax_interactive_elements(pid, 450);
+    if let Some(win) = window_bounds {
+        let in_win: Vec<AxUiElement> = elements
+            .iter()
+            .filter(|el| {
+                let (cx, cy) = el.rect().center();
+                win.contains_point(cx, cy, 8.0)
+            })
+            .cloned()
+            .collect();
+        if !in_win.is_empty() {
+            elements = in_win;
+        }
+    }
+    let mut matched = match_strict_ax_bare_command(raw, &elements)?;
+    matched.elapsed_ms = started.elapsed().as_millis() as u64;
+    Some(matched)
 }
 
 #[derive(Debug, Clone)]
@@ -996,7 +1263,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_fast_action_command("find Settings"),
+            parse_fast_action_command("/find Settings"),
             Some(FastActionCommand::Click {
                 target: "Settings".to_string(),
                 button: MouseButtonKind::Left,
@@ -1004,6 +1271,12 @@ mod tests {
                 dry_run: true,
             })
         );
+        // Bare "find ..." without slash must NOT hijack normal coding/Ask queries.
+        assert_eq!(
+            parse_fast_action_command("find the memory leak in auth.rs"),
+            None
+        );
+        assert_eq!(parse_fast_action_command("find Settings"), None);
         assert_eq!(
             parse_fast_action_command("scroll down 10"),
             Some(FastActionCommand::Scroll {
@@ -1148,45 +1421,171 @@ mod tests {
         // Bare target label defaults to left click respecting dry_run_default.
         assert_eq!(
             parse_explicit_fast_action("Toggle sidebar", true),
-            Some(FastActionCommand {
-                kind: FastActionKind::Click,
+            Some(FastActionCommand::Click {
                 target: "Toggle sidebar".into(),
+                button: MouseButtonKind::Left,
+                click_count: 1,
                 dry_run: true,
             })
         );
         assert_eq!(
             parse_explicit_fast_action("Toggle sidebar", false),
-            Some(FastActionCommand {
-                kind: FastActionKind::Click,
+            Some(FastActionCommand::Click {
                 target: "Toggle sidebar".into(),
+                button: MouseButtonKind::Left,
+                click_count: 1,
                 dry_run: false,
             })
         );
         // Explicit verb still works, and Preview mode (dry_run_default = true) keeps it safe.
         assert_eq!(
             parse_explicit_fast_action("click Submit", true),
-            Some(FastActionCommand {
-                kind: FastActionKind::Click,
+            Some(FastActionCommand::Click {
                 target: "Submit".into(),
+                button: MouseButtonKind::Left,
+                click_count: 1,
                 dry_run: true,
             })
         );
         assert_eq!(
             parse_explicit_fast_action("double click README.md", false),
-            Some(FastActionCommand {
-                kind: FastActionKind::DoubleClick,
+            Some(FastActionCommand::Click {
                 target: "README.md".into(),
+                button: MouseButtonKind::Left,
+                click_count: 2,
                 dry_run: false,
             })
         );
         assert_eq!(
             parse_explicit_fast_action("scroll down", false),
-            Some(FastActionCommand {
-                kind: FastActionKind::ScrollDown,
-                target: String::new(),
+            Some(FastActionCommand::Scroll {
+                delta_lines: -6,
                 dry_run: false,
             })
         );
         assert_eq!(parse_explicit_fast_action("   ", false), None);
+    }
+
+    #[test]
+    fn conservative_risky_target_and_ambiguity_guards_protect_auto_click() {
+        assert!(is_risky_action_target("Delete branch"));
+        assert!(is_risky_action_target("Send"));
+        assert!(is_risky_action_target("Submit Form"));
+        assert!(is_risky_action_target("Merge pull request"));
+        assert!(is_risky_action_target("Sign Out"));
+        assert!(!is_risky_action_target("Toggle sidebar"));
+        assert!(!is_risky_action_target("New tab"));
+        assert!(!is_risky_action_target("Show inspector"));
+
+        let top = ResolvedVisualTarget {
+            label: "Open".into(),
+            role: Some("AXButton".into()),
+            tier: FastActionTier::Ax,
+            confidence: 0.92,
+            bounds: ScreenRect {
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 20.0,
+            },
+            center_x: 20.0,
+            center_y: 10.0,
+        };
+        let close_alt = ResolvedVisualTarget {
+            confidence: 0.86,
+            center_x: 120.0,
+            ..top.clone()
+        };
+        let distant_alt = ResolvedVisualTarget {
+            confidence: 0.70,
+            center_x: 120.0,
+            ..top.clone()
+        };
+        assert!(is_ambiguous_match(&top, &[close_alt]));
+        assert!(!is_ambiguous_match(&top, &[distant_alt]));
+        assert!(!is_ambiguous_match(&top, &[]));
+    }
+
+    #[test]
+    fn bare_ui_control_candidate_and_strict_ax_matcher_are_very_conservative() {
+        // Allowed short 2-4 word control names:
+        assert!(is_bare_ui_control_candidate("Toggle sidebar"));
+        assert!(is_bare_ui_control_candidate("toggle sidebar."));
+        assert!(is_bare_ui_control_candidate("New chat"));
+        assert!(is_bare_ui_control_candidate("Show diff panel"));
+
+        // Rejected single words, questions, Ask verbs, and long sentences:
+        assert!(!is_bare_ui_control_candidate("settings"));
+        assert!(!is_bare_ui_control_candidate("Toggle sidebar?"));
+        assert!(!is_bare_ui_control_candidate("how do I toggle sidebar"));
+        assert!(!is_bare_ui_control_candidate("explain toggle sidebar"));
+        assert!(!is_bare_ui_control_candidate("check sidebar state"));
+        assert!(!is_bare_ui_control_candidate("toggle the left sidebar panel right now"));
+
+        let elements = vec![
+            AxUiElement {
+                role: "AXStaticText".into(),
+                title: "Toggle sidebar".into(),
+                description: String::new(),
+                help: String::new(),
+                value: String::new(),
+                x: 10.0,
+                y: 10.0,
+                w: 80.0,
+                h: 20.0,
+                enabled: true,
+            },
+            AxUiElement {
+                role: "AXButton".into(),
+                title: "Toggle sidebar".into(),
+                description: String::new(),
+                help: String::new(),
+                value: String::new(),
+                x: 200.0,
+                y: 20.0,
+                w: 28.0,
+                h: 28.0,
+                enabled: false,
+            },
+            AxUiElement {
+                role: "AXButton".into(),
+                title: "Toggle sidebar".into(),
+                description: String::new(),
+                help: String::new(),
+                value: String::new(),
+                x: 400.0,
+                y: 20.0,
+                w: 28.0,
+                h: 28.0,
+                enabled: true,
+            },
+        ];
+
+        // Matches ONLY the enabled AXButton, ignoring AXStaticText and disabled AXButton.
+        let hit = match_strict_ax_bare_command("toggle sidebar", &elements)
+            .expect("should match exact enabled AXButton");
+        assert_eq!(hit.duplicate_count, 1);
+        assert!((hit.target.center_x - 414.0).abs() < 1e-6);
+
+        // Partial substring must NEVER match in strict bare mode.
+        assert!(match_strict_ax_bare_command("toggle side", &elements).is_none());
+
+        // Duplicate enabled buttons are flagged so the router downgrades to Preview confirmation.
+        let mut dup_elements = elements;
+        dup_elements.push(AxUiElement {
+            role: "AXButton".into(),
+            title: "Toggle sidebar".into(),
+            description: String::new(),
+            help: String::new(),
+            value: String::new(),
+            x: 600.0,
+            y: 20.0,
+            w: 28.0,
+            h: 28.0,
+            enabled: true,
+        });
+        let dup_hit = match_strict_ax_bare_command("toggle sidebar", &dup_elements)
+            .expect("should report duplicate count");
+        assert_eq!(dup_hit.duplicate_count, 2);
     }
 }

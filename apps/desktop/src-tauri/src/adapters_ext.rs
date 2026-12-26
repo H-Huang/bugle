@@ -62,6 +62,10 @@ pub fn adapter_submit_hint(resolved: &ResolvedAdapter) -> Option<AdapterSubmitHi
         policy,
         submit_key,
         accelerate_on_switch: resolved.submit.accelerate_on_switch,
+        is_surface_specific: matches!(
+            resolved.adapter_id.as_str(),
+            "code-editor-chat" | "terminal-agent"
+        ),
     })
 }
 
@@ -319,5 +323,22 @@ mod tests {
         );
         assert_eq!(gh_submit.policy, DictationSubmitPolicy::KeywordOnly);
         assert_eq!(gh_submit.submit_key, SubmitKeyKind::CmdReturn);
+
+        // 4. Spotlight resolves to system-utility -> Disabled (no contradiction with defaults)
+        let spotlight_win = ActiveWindowInfo {
+            app_name: "Spotlight".to_string(),
+            ..Default::default()
+        };
+        let spotlight_resolved = reg.resolve(&spotlight_win);
+        let spotlight_submit = resolve_dictation_submit_policy_with_adapter(
+            &spotlight_win.app_name,
+            &spotlight_win.window_title,
+            None,
+            &dictation_core::default_auto_submit_apps(),
+            true,
+            true,
+            adapter_submit_hint(&spotlight_resolved),
+        );
+        assert_eq!(spotlight_submit.policy, DictationSubmitPolicy::Disabled);
     }
 }

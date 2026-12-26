@@ -7,9 +7,11 @@
 
 use crate::*;
 use perception::{
-    encode_jpeg_base64, execute_click_at, execute_scroll_at, parse_vlm_grounding_json,
-    resolve_visual_target_local, FastActionCommand, MouseButtonKind, ResolvedVisualTarget,
-    ScreenRect, AUTO_EXECUTE_MIN_CONFIDENCE,
+    encode_jpeg_base64, execute_click_at, execute_scroll_at, is_ambiguous_match,
+    is_bare_ui_control_candidate, is_risky_action_target, parse_fast_action_command,
+    parse_vlm_grounding_json, probe_strict_ax_bare_command, resolve_visual_target_local,
+    FastActionCommand, MouseButtonKind, ResolvedVisualTarget, ScreenRect,
+    AUTO_EXECUTE_MIN_CONFIDENCE, AUTO_ROUTE_MIN_CONFIDENCE,
 };
 use shared_types::ActiveWindowInfo;
 use std::time::{Duration, Instant};
@@ -91,11 +93,153 @@ async fn try_vlm_grounding_fallback(
     parse_vlm_grounding_json(&reply, display_bounds)
 }
 
+/// Conservative automatic unified Ask/Act router.
+///
+/// Returns `true` when the prompt was confidently routed to a local Fast Action (or a safe
+/// 1-click Preview card), or `false` to fall straight through to normal Ask without side effects.
+pub(crate) async fn try_auto_route_fast_action(state: &AppState, raw_prompt: &str) -> bool {
+    let trimmed = raw_prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let explicit_slash = trimmed.starts_with('/');
+
+    // Tier A & B: Explicit slash command ("/click ...", "/find ...", "/scroll ...") or
+    // explicit imperative verb ("click Submit", "double click README.md", "scroll down").
+    if let Some(cmd) = parse_fast_action_command(trimmed) {
+        return handle_fast_action_prompt(
+            state.clone(),
+            cmd,
+            trimmed.to_string(),
+            !explicit_slash,
+            explicit_slash,
+        )
+        .await;
+    }
+
+    // Tier C: Ultra-conservative bare control match (e.g. "toggle sidebar").
+    // 0 ms cost for questions/prose; ~25 ms live AX-only exact-match check for 2-4 word labels.
+    if !is_bare_ui_control_candidate(trimmed) {
+        return false;
+    }
+
+    let win = active_target_window(state);
+    let app_name = win
+        .as_ref()
+        .map(|w| w.app_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Active App".to_string());
+    let target_pid = win.as_ref().and_then(|w| w.pid);
+    let win_bounds = win.as_ref().and_then(window_rect);
+    let query = trimmed.to_string();
+
+    let strict_hit = tokio::task::spawn_blocking(move || {
+        probe_strict_ax_bare_command(&query, target_pid, win_bounds)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(matched) = strict_hit else {
+        return false;
+    };
+
+    let hit = matched.target;
+    let risky = is_risky_action_target(&hit.label);
+    let ambiguous = matched.duplicate_count > 1;
+    let should_auto_execute = !risky && !ambiguous;
+
+    let started = Instant::now();
+    let executed = if should_auto_execute {
+        let cx = hit.center_x;
+        let cy = hit.center_y;
+        tokio::task::spawn_blocking(move || {
+            execute_click_at(target_pid, cx, cy, MouseButtonKind::Left, 1)
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    let elapsed_ms = matched.elapsed_ms + started.elapsed().as_millis() as u64;
+
+    let role_suffix = hit
+        .role
+        .as_deref()
+        .map(|r| format!(" (`{r}`)"))
+        .unwrap_or_default();
+
+    let (title, status, md) = if executed {
+        (
+            format!("Fast Action · Clicked \"{}\"", hit.label),
+            HudCardStatus::Done,
+            format!(
+                "Clicked **\"{}\"**{role_suffix} in **{app_name}** at `({:.0}, {:.0})`.\n\nAuto-routed via **AX Tree** exact match (100% · {elapsed_ms} ms).",
+                hit.label, hit.center_x, hit.center_y
+            ),
+        )
+    } else if should_auto_execute {
+        (
+            format!("Fast Action · Click failed for \"{}\"", hit.label),
+            HudCardStatus::Error,
+            format!(
+                "Matched **\"{}\"**{role_suffix} at `({:.0}, {:.0})` via **AX Tree**, but OS click injection failed. Verify **Accessibility** permission is enabled for Computer HUD.",
+                hit.label, hit.center_x, hit.center_y
+            ),
+        )
+    } else {
+        let reason = if risky {
+            "Destructive or side-effect control — confirm before clicking"
+        } else {
+            "Multiple matching controls found — confirm before clicking"
+        };
+        (
+            format!("Fast Action · Click \"{}\"?", hit.label),
+            HudCardStatus::Info,
+            format!(
+                "{reason}: matched **\"{}\"**{role_suffix} in **{app_name}** at `({:.0}, {:.0})` via **AX Tree** (100% · {elapsed_ms} ms).",
+                hit.label, hit.center_x, hit.center_y
+            ),
+        )
+    };
+
+    let mut card = HudCard::new(title, Some(app_name.clone()), md, "fast-action", status);
+    card.actions.clear();
+    card.metadata = serde_json::json!({
+        "appName": app_name,
+        "pid": target_pid,
+        "fastAction": {
+            "kind": "click",
+            "query": trimmed,
+            "label": hit.label,
+            "role": hit.role,
+            "tier": hit.tier,
+            "confidence": hit.confidence,
+            "x": hit.center_x,
+            "y": hit.center_y,
+            "targetPid": target_pid,
+            "appName": app_name,
+            "button": MouseButtonKind::Left,
+            "clickCount": 1,
+            "executed": executed,
+            "dryRun": !should_auto_execute,
+            "elapsedMs": elapsed_ms,
+            "axCount": matched.ax_element_count,
+            "ocrCount": 0,
+        }
+    });
+    state.upsert_card(card);
+    true
+}
+
 pub(crate) async fn handle_fast_action_prompt(
     state: AppState,
     cmd: FastActionCommand,
     raw_prompt: String,
-) {
+    fallback_to_ask_on_miss: bool,
+    allow_vlm_fallback: bool,
+) -> bool {
     let started = Instant::now();
     let win = active_target_window(&state);
     let app_name = win
@@ -173,6 +317,7 @@ pub(crate) async fn handle_fast_action_prompt(
                 }
             });
             state.upsert_card(card);
+            true
         }
         FastActionCommand::Click {
             target,
@@ -182,11 +327,19 @@ pub(crate) async fn handle_fast_action_prompt(
         } => {
             let target_for_scan = target.clone();
             let local_res = tokio::task::spawn_blocking(move || {
-                resolve_visual_target_local(&target_for_scan, target_pid, win_bounds, true)
+                resolve_visual_target_local(
+                    &target_for_scan,
+                    target_pid,
+                    win_bounds,
+                    allow_vlm_fallback,
+                )
             })
             .await;
 
             let Ok(local_res) = local_res else {
+                if fallback_to_ask_on_miss {
+                    return false;
+                }
                 let mut card = HudCard::new(
                     "Fast Action · Scan failed",
                     Some(app_name),
@@ -196,14 +349,15 @@ pub(crate) async fn handle_fast_action_prompt(
                 );
                 card.actions.clear();
                 state.upsert_card(card);
-                return;
+                return true;
             };
 
             let mut best = local_res.best.clone();
-            let needs_vlm_fallback = best
-                .as_ref()
-                .map(|b| b.confidence < 0.72)
-                .unwrap_or(true);
+            let needs_vlm_fallback = allow_vlm_fallback
+                && best
+                    .as_ref()
+                    .map(|b| b.confidence < AUTO_ROUTE_MIN_CONFIDENCE)
+                    .unwrap_or(true);
             if needs_vlm_fallback {
                 if let (Some(jpeg), Some(dbounds)) =
                     (local_res.captured_jpeg.as_deref(), local_res.display_bounds)
@@ -222,6 +376,17 @@ pub(crate) async fn handle_fast_action_prompt(
                 }
             }
 
+            // Conservative fallback: for non-slash natural language (e.g. "click handler bug"),
+            // if no strong on-screen match exists, hand the prompt back to normal Ask.
+            if fallback_to_ask_on_miss
+                && best
+                    .as_ref()
+                    .map(|b| b.confidence < AUTO_ROUTE_MIN_CONFIDENCE)
+                    .unwrap_or(true)
+            {
+                return false;
+            }
+
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let (verb_base, verb_past) = click_verb(button, click_count);
 
@@ -230,7 +395,7 @@ pub(crate) async fn handle_fast_action_prompt(
                     format!("Fast Action · Not found: \"{target}\""),
                     Some(app_name.clone()),
                     format!(
-                        "No confident UI match for **\"{target}\"** in **{app_name}** ({elapsed_ms} ms).\n\n- Scanned **{}** AX elements and **{}** Vision OCR text boxes.\n- Tip: try `find <visible text>` to inspect exact matches, or configure a VLM in Settings for unlabeled icons.",
+                        "No confident UI match for **\"{target}\"** in **{app_name}** ({elapsed_ms} ms).\n\n- Scanned **{}** AX elements and **{}** Vision OCR text boxes.\n- Tip: try `/find <visible text>` to inspect exact matches, or configure a VLM in Settings for unlabeled icons.",
                         local_res.ax_element_count, local_res.ocr_box_count
                     ),
                     "fast-action",
@@ -242,10 +407,13 @@ pub(crate) async fn handle_fast_action_prompt(
                     "pid": target_pid,
                 });
                 state.upsert_card(card);
-                return;
+                return true;
             };
 
-            let should_auto_execute = !dry_run && hit.confidence >= AUTO_EXECUTE_MIN_CONFIDENCE;
+            let risky = is_risky_action_target(&hit.label);
+            let ambiguous = is_ambiguous_match(&hit, &local_res.alternatives);
+            let should_auto_execute =
+                !dry_run && !risky && !ambiguous && hit.confidence >= AUTO_EXECUTE_MIN_CONFIDENCE;
             let executed = if should_auto_execute {
                 let cx = hit.center_x;
                 let cy = hit.center_y;
@@ -287,6 +455,10 @@ pub(crate) async fn handle_fast_action_prompt(
             } else {
                 let reason = if dry_run {
                     "Dry-run preview"
+                } else if risky {
+                    "Destructive or side-effect control — confirm before clicking"
+                } else if ambiguous {
+                    "Multiple similar targets found — confirm before clicking"
                 } else {
                     "Borderline confidence — confirm before clicking"
                 };
@@ -344,26 +516,9 @@ pub(crate) async fn handle_fast_action_prompt(
                 }
             });
             state.upsert_card(card);
+            true
         }
     }
-}
-
-#[tauri::command]
-pub(crate) async fn run_fast_action(
-    state: State<'_, AppState>,
-    input: String,
-    dry_run: Option<bool>,
-) -> Result<(), String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a target to click or scroll (e.g. \"Toggle sidebar\", \"scroll down\").".to_string());
-    }
-    let dry_run_default = dry_run.unwrap_or(false);
-    let Some(cmd) = perception::parse_explicit_fast_action(trimmed, dry_run_default) else {
-        return Err("Could not parse fast action command.".to_string());
-    };
-    handle_fast_action_prompt(state.inner().clone(), cmd, trimmed.to_string()).await;
-    Ok(())
 }
 
 #[tauri::command]

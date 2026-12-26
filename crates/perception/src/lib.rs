@@ -18,15 +18,16 @@ pub mod window;
 pub mod zoom_speaker;
 
 pub use audio::{
-    check_always_on_wake_rms, compute_rms, dedup_overlap_prefix, effective_mic_vad_threshold,
-    encode_pcm_16khz_to_wav, encode_pcm_16khz_to_wav_base64, encode_pcm_to_wav_16khz,
-    is_record_stt_noise, list_input_devices,
-    passes_always_on_wake_gate, passes_silero_speech_gate, process_mic_pcm,
-    process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample, transcribe_wav,
-    transcribe_wav_with_context, transcribe_wav_with_progress, AudioRecorderHandle,
-    CallSessionState, CallSessionTracker, DefaultSystemAudioCapturer, EchoDeduplicator,
-    MicLevelTracker, RecordAudioChunker, RecoveryAction, SegmentDisposition, StreamRecoveryPolicy,
-    SystemAudioCapturer, SystemAudioHandle, SystemAudioStatus, DEV_RING_CAPACITY_SAMPLES,
+    check_always_on_raw_near_field, check_always_on_wake_rms, compute_rms, dedup_overlap_prefix,
+    effective_mic_vad_threshold, encode_pcm_16khz_to_wav, encode_pcm_16khz_to_wav_base64,
+    encode_pcm_to_wav_16khz, is_record_stt_noise, list_input_devices,
+    passes_always_on_wake_gate, passes_always_on_wake_gate_with_stats, passes_silero_speech_gate,
+    process_mic_pcm, process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample,
+    transcribe_wav, transcribe_wav_with_context, transcribe_wav_with_progress,
+    AudioRecorderHandle, CallSessionState, CallSessionTracker, DefaultSystemAudioCapturer,
+    EchoDeduplicator, MicLevelTracker, RecordAudioChunker, RecoveryAction, SegmentDisposition,
+    StreamRecoveryPolicy, SystemAudioCapturer, SystemAudioHandle, SystemAudioStatus,
+    VadWakeSnapshot, DEV_RING_CAPACITY_SAMPLES,
 };
 pub use capture::{
     capture_fast_preview, capture_screen_png, compute_dhash, compute_dhash_pixels,
@@ -38,11 +39,14 @@ pub use diarization::{
     VoiceprintStore,
 };
 pub use fast_action::{
-    encode_jpeg_base64, execute_click_at, execute_scroll_at, list_ax_interactive_elements,
-    match_ax_elements, match_ocr_boxes, ocr_boxes_from_image_bytes, parse_explicit_fast_action,
-    parse_fast_action_command, parse_vlm_grounding_json, resolve_visual_target_local, AxUiElement,
-    FastActionCommand, FastActionTier, LocalTargetResolution, MouseButtonKind, OcrTextBox,
-    ResolvedVisualTarget, ScreenRect, AUTO_EXECUTE_MIN_CONFIDENCE, SUGGEST_MIN_CONFIDENCE,
+    encode_jpeg_base64, execute_click_at, execute_scroll_at, is_ambiguous_match,
+    is_bare_ui_control_candidate, is_risky_action_target, list_ax_interactive_elements,
+    match_ax_elements, match_ocr_boxes, match_strict_ax_bare_command, ocr_boxes_from_image_bytes,
+    parse_explicit_fast_action, parse_fast_action_command, parse_vlm_grounding_json,
+    probe_strict_ax_bare_command, resolve_visual_target_local, AxUiElement, FastActionCommand,
+    FastActionTier, LocalTargetResolution, MouseButtonKind, OcrTextBox, ResolvedVisualTarget,
+    ScreenRect, StrictAxMatch, AUTO_EXECUTE_MIN_CONFIDENCE, AUTO_ROUTE_MIN_CONFIDENCE,
+    SUGGEST_MIN_CONFIDENCE,
 };
 pub use ocr::{DefaultOcrEngine, OcrEngine};
 pub use process_tree::{

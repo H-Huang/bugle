@@ -5,13 +5,16 @@ import {
   AmbientSuggestionStrip,
 } from "../components/AmbientInsightCard";
 import {
+  cardMatchesFocusedContext,
   computeAutoMorphCompact,
   computeCompactHudMetrics,
   getFollowupQuestions,
   getHudWindowSizeDimensions,
   isRedundantAppSubContext,
+  mergeFocusedWindowUpdate,
   resolveDistinctSubContext,
   resolveHudContextScope,
+  shouldHideCardContextBadge,
   stripLeadingTitleDecoration,
 } from "../lib/hudSurface";
 import type { AnchorPillPayload } from "../types";
@@ -502,5 +505,126 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
       width: 560,
       height: 720,
     });
+  });
+
+  it("preserves enriched focused sub-context when an un-enriched contextChanged snapshot arrives for the same window", () => {
+    const enriched = {
+      appName: "Orca",
+      windowTitle: "● Orca",
+      pid: 9354,
+      contextLabel: "computer-hud / main · Improving UI",
+      contextKey: "orca:wt-1|pane:tab-a",
+      focusedElementEditable: true,
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    };
+    const snapshotWithoutSubContext = {
+      appName: "Orca",
+      windowTitle: "● Orca",
+      pid: 9354,
+      contextLabel: null,
+      contextKey: null,
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    };
+
+    const merged = mergeFocusedWindowUpdate(enriched, snapshotWithoutSubContext);
+    expect(merged.contextLabel).toBe("computer-hud / main · Improving UI");
+    expect(merged.contextKey).toBe("orca:wt-1|pane:tab-a");
+    expect(merged.focusedElementEditable).toBe(true);
+
+    // Switching to another app replaces the context cleanly.
+    const chromeWin = {
+      appName: "Google Chrome",
+      windowTitle: "Docs — Google Chrome",
+      pid: 1200,
+      url: "https://docs.example.com",
+      contextLabel: null,
+      contextKey: null,
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    };
+    const switched = mergeFocusedWindowUpdate(enriched, chromeWin);
+    expect(switched.appName).toBe("Google Chrome");
+    expect(switched.contextKey).toBeNull();
+  });
+
+  it("never conflates distinct tabs of the same app when one side lacks granular context and always keeps dictation context badges", () => {
+    const unenrichedOrca = {
+      appName: "Orca",
+      windowTitle: "● Orca",
+      contextLabel: null,
+      contextKey: null,
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    };
+    const tabAMeta = {
+      appName: "Orca",
+      contextLabel: "computer-hud / main · Tab A",
+      contextKey: "orca:wt-1|pane:tab-a",
+      targetMode: "focusedAppPaste" as const,
+    };
+
+    // Un-enriched focused Orca window must NOT match a card tagged with a specific Orca tab.
+    expect(cardMatchesFocusedContext(tabAMeta, unenrichedOrca, false)).toBe(false);
+
+    // Even when focused on the exact same Orca tab, dictation cards must keep their submitted context badge.
+    const focusedTabA = {
+      ...unenrichedOrca,
+      contextLabel: "computer-hud / main · Tab A",
+      contextKey: "orca:wt-1|pane:tab-a",
+    };
+    expect(cardMatchesFocusedContext(tabAMeta, focusedTabA, false)).toBe(true);
+    expect(
+      shouldHideCardContextBadge(
+        { source: "live-dictation", metadata: tabAMeta },
+        {
+          transcriptOpen: false,
+          feedContextFilter: "all",
+          focusedWindow: focusedTabA,
+          focusedWindowRedacted: false,
+        }
+      )
+    ).toBe(false);
+    expect(
+      shouldHideCardContextBadge(
+        { source: "live-dictation", metadata: tabAMeta },
+        {
+          transcriptOpen: false,
+          feedContextFilter: "current",
+          focusedWindow: focusedTabA,
+          focusedWindowRedacted: false,
+        }
+      )
+    ).toBe(false);
+
+    // Non-dictation cards matching the exact focused context still hide duplicate header badges.
+    expect(
+      shouldHideCardContextBadge(
+        {
+          source: "voice",
+          metadata: {
+            appName: "Orca",
+            contextLabel: "computer-hud / main · Tab A",
+            contextKey: "orca:wt-1|pane:tab-a",
+            targetMode: "directVlm",
+          },
+        },
+        {
+          transcriptOpen: false,
+          feedContextFilter: "all",
+          focusedWindow: focusedTabA,
+          focusedWindowRedacted: false,
+        }
+      )
+    ).toBe(true);
   });
 });

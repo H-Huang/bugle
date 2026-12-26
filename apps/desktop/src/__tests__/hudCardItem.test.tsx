@@ -182,7 +182,9 @@ describe("HudCardItem Ask HUD visibility", () => {
       screen.getByText(/Auto-sending to Orca · main…/i)
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/Speak to pause · switch context or say "submit"/i)
+      screen.getByText(
+        /Speak to pause · switch context · say "submit" or "send"/i
+      )
     ).toBeInTheDocument();
     expect(screen.queryByText(/Smart Turn v3/i)).not.toBeInTheDocument();
 
@@ -227,23 +229,81 @@ describe("HudCardItem Ask HUD visibility", () => {
       screen.getByText(/Ready to send to Orca · main/i)
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/Switch context, say "submit", or send now/i)
+      screen.getByText(
+        /Switch context · say "submit" or "send" · or send now/i
+      )
     ).toBeInTheDocument();
   });
 
-  it("renders a confirmation pill after accelerated context-switch submit", () => {
-    render(
+  it("renders configurable single, dual, or disabled send keyword hints in the pre-submit banner", () => {
+    const baseCard = makeCard({
+      source: "live-dictation",
+      title: "Live Dictation",
+      status: "streaming",
+      markdown: "Check the logs",
+      metadata: {
+        appName: "Orca",
+        autoSendTotalMs: 1200,
+        autoSendStartedAtMs: Date.now() - 100,
+        autoSendKind: "dictation",
+        autoSendTarget: "Orca · main",
+        autoSendCanAccelerate: false,
+      },
+    });
+
+    const { rerender } = render(
+      <HudCardItem
+        card={baseCard}
+        sendKeywords={["over", "go ahead"]}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+    expect(
+      screen.getByText(/Keep speaking to pause · say "over" or "go ahead"/i)
+    ).toBeInTheDocument();
+
+    rerender(
+      <HudCardItem
+        card={baseCard}
+        sendKeywords={["over"]}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+    expect(
+      screen.getByText(/Keep speaking to pause · say "over"/i)
+    ).toBeInTheDocument();
+
+    rerender(
+      <HudCardItem
+        card={baseCard}
+        sendKeywords={[]}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+    expect(screen.getByText("Keep speaking to pause")).toBeInTheDocument();
+    expect(screen.queryByText(/say "/i)).not.toBeInTheDocument();
+  });
+
+  it("renders a compact header status chip without repeating the context pill text", () => {
+    const { rerender } = render(
       <HudCardItem
         card={makeCard({
           source: "live-dictation",
           title: "Live Dictation",
           status: "done",
-          subtitle: "✓ Sent to Orca · main on switch",
+          subtitle: "✓ Sent to Orca · computer-hud / main on switch",
           markdown: "Run cargo test",
           metadata: {
             appName: "Orca",
+            contextLabel: "computer-hud / main",
             autoSendStatus: "accelerated",
-            autoSendTarget: "Orca · main",
+            autoSendTarget: "Orca · computer-hud / main",
           },
         })}
         onDismiss={vi.fn()}
@@ -252,9 +312,75 @@ describe("HudCardItem Ask HUD visibility", () => {
       />
     );
 
-    expect(screen.getByTestId("auto-send-status-pill")).toHaveTextContent(
-      "Sent to Orca · main on switch"
+    const switchPill = screen.getByTestId("auto-send-status-pill");
+    expect(switchPill).toHaveTextContent("Sent on switch");
+    expect(switchPill).toHaveAttribute(
+      "title",
+      "Sent to Orca · computer-hud / main on switch"
     );
+    // Target context appears once (in the context pill), never repeated in the status chip.
+    expect(screen.getAllByText("Orca · computer-hud / main")).toHaveLength(1);
+
+    rerender(
+      <HudCardItem
+        card={makeCard({
+          source: "live-dictation",
+          title: "Live Dictation",
+          status: "done",
+          subtitle: "✓ Auto-sent to Orca · computer-hud / main",
+          markdown: "Run cargo test",
+          metadata: {
+            appName: "Orca",
+            contextLabel: "computer-hud / main",
+            autoSendStatus: "sent",
+            autoSendTarget: "Orca · computer-hud / main",
+          },
+        })}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    const sentPill = screen.getByTestId("auto-send-status-pill");
+    expect(sentPill).toHaveTextContent("Sent");
+    expect(sentPill).toHaveAttribute(
+      "title",
+      "Submitted to Orca · computer-hud / main"
+    );
+    expect(screen.getAllByText("Orca · computer-hud / main")).toHaveLength(1);
+  });
+
+  it("omits duplicate target string from countdown banner when the context pill already shows it", () => {
+    render(
+      <HudCardItem
+        card={makeCard({
+          source: "live-dictation",
+          title: "Live Dictation",
+          status: "streaming",
+          markdown: "Clean up the card header",
+          metadata: {
+            appName: "Orca",
+            contextLabel: "computer-hud / main · Improving UI",
+            autoSendTotalMs: 1200,
+            autoSendStartedAtMs: Date.now() - 100,
+            autoSendKind: "dictation",
+            autoSendTarget: "Orca · computer-hud / main · Improving UI",
+            autoSendCanAccelerate: true,
+          },
+        })}
+        onSendAskVoice={vi.fn()}
+        onCancelAutoSend={vi.fn()}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("Auto-sending…")).toBeInTheDocument();
+    expect(
+      screen.getAllByText("Orca · computer-hud / main · Improving UI")
+    ).toHaveLength(1);
   });
 
   it("renders a one-click Ask HUD button on unsent ask-draft cards", () => {
@@ -362,7 +488,7 @@ describe("HudCardItem Ask HUD visibility", () => {
     );
 
     const bar = screen.getByTestId("fast-action-bar");
-    expect(bar).toHaveTextContent("AX Tree");
+    expect(bar).toHaveTextContent("UI Element");
     expect(bar).toHaveTextContent("96%");
     expect(bar).toHaveTextContent("(612, 488)");
     expect(bar).toHaveTextContent("31 ms");

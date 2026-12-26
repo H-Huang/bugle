@@ -43,9 +43,17 @@ import { setAudioLevel } from "./lib/audioLevelStore";
 import { getContextPalette } from "./lib/contextColor";
 import { formatShortTime, useTransientFlag } from "./lib/hooks";
 import {
+  DEFAULT_ASK_SEND_KEYWORD,
+  formatQuotedKeywordOptions,
+  parseSendKeywordOptions,
+} from "./lib/sendKeywords";
+import {
+  cardMatchesFocusedContext,
   computeCompactHudMetrics,
   isReadingAppName,
+  mergeFocusedWindowUpdate,
   resolveDistinctSubContext,
+  shouldHideCardContextBadge,
 } from "./lib/hudSurface";
 import { api } from "./lib/ipc";
 import { getMcpAwarenessSuggestion } from "./lib/mcpDetection";
@@ -693,7 +701,11 @@ export default function App() {
               setPausedForPrivacy(evt.data.redacted);
               if (evt.data.window.appName || evt.data.window.windowTitle) {
                 focusedWindowRedactedRef.current = evt.data.redacted;
-                setFocusedWindow(evt.data.window);
+                setFocusedWindow((prev) =>
+                  evt.data.redacted
+                    ? evt.data.window
+                    : mergeFocusedWindowUpdate(prev, evt.data.window)
+                );
                 setFocusedWindowRedacted(evt.data.redacted);
                 setFocusedWindowRedactionReason(
                   evt.data.redactionReason ?? null
@@ -702,7 +714,11 @@ export default function App() {
               break;
             case "focusedWindowChanged":
               focusedWindowRedactedRef.current = evt.data.redacted;
-              setFocusedWindow(evt.data.window);
+              setFocusedWindow((prev) =>
+                evt.data.redacted
+                  ? evt.data.window
+                  : mergeFocusedWindowUpdate(prev, evt.data.window)
+              );
               setFocusedWindowRedacted(evt.data.redacted);
               setFocusedWindowRedactionReason(evt.data.redactionReason ?? null);
               setPausedForPrivacy(evt.data.redacted);
@@ -2783,14 +2799,21 @@ export default function App() {
       ) {
         return true;
       }
-      const ck = card.metadata?.contextKey?.trim();
-      if (focusedContextKey && ck) {
-        return ck === focusedContextKey;
-      }
-      const app = card.metadata?.appName?.trim();
-      return Boolean(focusedAppName && app && app.toLowerCase() === focusedAppName.toLowerCase());
+      return cardMatchesFocusedContext(
+        card.metadata,
+        focusedWindow,
+        focusedWindowRedacted
+      );
     });
-  }, [modeCards, transcriptOpen, feedContextFilter, focusedContextKey, focusedAppName]);
+  }, [
+    modeCards,
+    transcriptOpen,
+    feedContextFilter,
+    focusedContextKey,
+    focusedAppName,
+    focusedWindow,
+    focusedWindowRedacted,
+  ]);
 
   const latestDictationCard = useMemo(
     () =>
@@ -2920,39 +2943,30 @@ export default function App() {
     [handleSubmitPrompt]
   );
 
-  const handleRunFastAction = useCallback(
-    async (input: string, dryRun: boolean) => {
-      try {
-        await api.runFastAction(input, dryRun);
-      } catch (err) {
-        notify(`Action failed: ${String(err)}`);
-      }
-    },
-    [notify]
-  );
-
   const handleClearAutoFlag = useCallback(() => {
     setAutoFlagCardId(null);
   }, []);
 
-  const primaryAskSendKeyword = useMemo(() => {
+  const activeSendKeywords = useMemo(() => {
     if (
       settings?.stt.provider !== "localWhisper" ||
       !(settings?.stt.askSendKeywordEnabled ?? true)
     ) {
-      return null;
+      return [];
     }
-    return (
-      (settings?.stt.askSendKeyword ?? "submit, send, send it")
-        .split(/[,;|\n]/)
-        .map((s) => s.trim())
-        .find(Boolean) ?? null
+    return parseSendKeywordOptions(
+      settings?.stt.askSendKeyword ?? DEFAULT_ASK_SEND_KEYWORD,
+      2
     );
   }, [
     settings?.stt.provider,
     settings?.stt.askSendKeywordEnabled,
     settings?.stt.askSendKeyword,
   ]);
+  const activeSendKeywordOptions = useMemo(
+    () => formatQuotedKeywordOptions(activeSendKeywords),
+    [activeSendKeywords]
+  );
 
   const handleSendActiveAskVoice = useCallback(() => {
     void api.sendActiveAskVoice().catch((err) => {
@@ -3464,8 +3478,8 @@ export default function App() {
                 <span className="italic text-slate-400">
                   {voiceState === "listening"
                     ? activeAskListeningCard
-                      ? primaryAskSendKeyword
-                        ? `Ask HUD · press ${hotkeyLabels.sendAsk} or say "${primaryAskSendKeyword}" to send`
+                      ? activeSendKeywordOptions
+                        ? `Ask HUD · press ${hotkeyLabels.sendAsk} or say ${activeSendKeywordOptions} to send`
                         : `Ask HUD · press ${hotkeyLabels.sendAsk} to send`
                       : "Listening…"
                     : voiceState === "transcribing"
@@ -4494,37 +4508,19 @@ export default function App() {
                           </p>
                         </div>
                       ) : (
-                        visibleCards.map((card) => {
-                          const meta = card.metadata;
-                          const cardKey = meta?.contextKey?.trim();
-                          const cardApp = meta?.appName?.trim();
-                          const cardLabel = meta?.contextLabel?.trim();
-                          const matchesFocused =
-                            Boolean(focusedAppName && !focusedWindowRedacted) &&
-                            (focusedContextKey && cardKey
-                              ? cardKey === focusedContextKey
-                              : focusedContextLabel && cardLabel
-                                ? cardLabel.toLowerCase() ===
-                                    focusedContextLabel.toLowerCase() &&
-                                  (!cardApp ||
-                                    cardApp.toLowerCase() ===
-                                      focusedAppName.toLowerCase())
-                                : Boolean(
-                                    cardApp &&
-                                      cardApp.toLowerCase() ===
-                                        focusedAppName.toLowerCase()
-                                  ));
-                          return (
+                        visibleCards.map((card) => (
                             <HudCardItem
                               key={card.id}
                               card={card}
                               activeTargetKind={
                                 callActive ? "directVlm" : settings?.activeTarget.kind
                               }
-                              hideContextBadge={
-                                (!transcriptOpen && feedContextFilter === "current") ||
-                                matchesFocused
-                              }
+                              hideContextBadge={shouldHideCardContextBadge(card, {
+                                transcriptOpen,
+                                feedContextFilter,
+                                focusedWindow,
+                                focusedWindowRedacted,
+                              })}
                               onDismiss={handleDismissCard}
                               onCopy={handleCopyText}
                               onAction={handleCardAction}
@@ -4532,6 +4528,7 @@ export default function App() {
                               onOpenReprosFolder={handleOpenDictationReprosFolder}
                               sendAskHotkeyLabel={hotkeyLabels.sendAsk}
                               cancelAutoSendHotkeyLabel={hotkeyLabels.cancelAutoSend}
+                              sendKeywords={activeSendKeywords}
                               onSendAskVoice={handleSendActiveAskVoice}
                               onCancelAutoSend={handleCancelActiveAutoSend}
                               onAskDraft={handleAskDraft}
@@ -4541,8 +4538,7 @@ export default function App() {
                               autoFlag={autoFlagCardId === card.id}
                               onAutoFlagConsumed={handleClearAutoFlag}
                             />
-                          );
-                        })
+                        ))
                       )}
                     </>
                   )}
@@ -4569,7 +4565,7 @@ export default function App() {
                   shortcutBadgesVisible={shortcutBadgesVisible}
                   askSendKeyword={
                     activeAskListeningCard || !dictateArmed
-                      ? primaryAskSendKeyword
+                      ? activeSendKeywords.join(", ") || null
                       : null
                   }
                   codePresets={codePresets}
@@ -4579,10 +4575,8 @@ export default function App() {
                       ? "Reply or ask what Computer HUD can do..."
                       : undefined
                   }
-                  focusedAppName={focusedAppName}
                   onToggleVoice={handleToggleVoice}
                   onSubmitPrompt={handlePromptBarSubmit}
-                  onRunFastAction={handleRunFastAction}
                   onCopyAgentBrief={handleCopyAgentBrief}
                   onCancelStream={handleCancelStream}
                   onSelectPreset={handleSelectPreset}

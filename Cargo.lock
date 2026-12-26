@@ -745,6 +745,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "call-core"
+version = "0.1.0"
+dependencies = [
+ "dictation-core",
+]
+
+[[package]]
 name = "camino"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1105,6 +1112,7 @@ dependencies = [
  "adapters",
  "agent-bus",
  "anyhow",
+ "call-core",
  "chrono",
  "context-engine",
  "desktop-core",
@@ -4630,6 +4638,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "base64 0.22.1",
+ "call-core",
  "cc",
  "chrono",
  "cpal",

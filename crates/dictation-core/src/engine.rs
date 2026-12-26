@@ -93,6 +93,7 @@ pub fn pcm_peak_and_rms(pcm: &[f32]) -> (f32, f32) {
     let mut peak = 0.0f32;
     let mut sum_sq = 0.0f64;
     for &s in pcm {
+        let s = if s.is_finite() { s } else { 0.0 };
         let a = s.abs();
         if a > peak {
             peak = a;
@@ -216,21 +217,10 @@ pub fn trim_outer_silence_slice(pcm_16k: &[f32]) -> &[f32] {
 }
 
 pub fn is_ptt_noise(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
-        return true;
-    }
-    let lower = trimmed.to_lowercase();
-    matches!(
-        lower.as_str(),
-        "[blank_audio]"
-            | "(blank audio)"
-            | "[silence]"
-            | "(silence)"
-            | "[music]"
-            | "(music)"
-            | "[applause]"
-    ) || (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() < 28)
+    crate::hallucination::is_stt_noise_with_profile(
+        text,
+        crate::hallucination::SttNoiseProfile::LiveDictation,
+    )
 }
 
 pub fn normalize_stream_word(word: &str) -> String {
@@ -297,8 +287,11 @@ pub fn compute_live_target_text(
         && allow_pause_commit
         && limit + 1 == already_word_count
         && limit > 0
-        && normalize_stream_word(curr_words[limit - 1]).len()
-            > normalize_stream_word(already_words[limit - 1]).len();
+        && !already_norm[limit - 1].is_empty()
+        && !already_norm[limit].is_empty()
+        && curr_norm[limit - 1].len() > already_norm[limit - 1].len()
+        && (curr_norm[limit - 1].starts_with(&already_norm[limit - 1])
+            || curr_norm[limit - 1].ends_with(&already_norm[limit]));
     // Allow a 2-pass-agreed 1-word contraction inside the unlocked opening editable window
     // (e.g. "and the other" [3w, 13 chars] -> "any other" [2w, 9 chars] before subsequent words
     // lock it) ONLY when the entire typed prefix is unlocked, the agreed prefix ends on the exact
@@ -572,23 +565,30 @@ pub fn stabilize_prefix_casing(already_typed: &str, desired: &str) -> String {
 ///    that already has subsequent text typed after it.
 /// 2. Everything more than `max_backspaces` characters behind the live cursor.
 pub fn locked_prefix_chars(already_typed: &str, max_backspaces: usize) -> usize {
-    let chars: Vec<char> = already_typed.chars().collect();
-    let total = chars.len();
+    let total = already_typed.chars().count();
     let distance_lock = total.saturating_sub(max_backspaces);
+    if max_backspaces == 0 {
+        return distance_lock;
+    }
 
-    let mut sentence_lock = 0usize;
-    for i in 0..total {
-        if matches!(chars[i], '.' | '?' | '!') {
-            // Only lock a sentence boundary once whitespace + at least one real character follow it.
-            if let Some(next_ch) = chars.get(i + 1) {
-                if next_ch.is_whitespace() && chars[i + 1..].iter().any(|c| !c.is_whitespace()) {
-                    sentence_lock = i + 1;
-                }
-            }
+    let mut seen_non_ws = false;
+    let mut prev_is_ws = false;
+    for (rev_idx, ch) in already_typed.chars().rev().enumerate() {
+        if rev_idx >= max_backspaces {
+            break;
+        }
+        if matches!(ch, '.' | '?' | '!') && prev_is_ws && seen_non_ws {
+            return total - rev_idx;
+        }
+        if ch.is_whitespace() {
+            prev_is_ws = true;
+        } else {
+            prev_is_ws = false;
+            seen_non_ws = true;
         }
     }
 
-    distance_lock.max(sentence_lock)
+    distance_lock
 }
 
 /// Applies `(backspaces, insert)` to `already_typed` so our local shadow buffer always matches
@@ -1070,7 +1070,11 @@ pub fn merge_windowed_live_transcript(committed_prefix: &str, window_text: &str)
 
     let p_words: Vec<&str> = prefix.split_whitespace().collect();
     let w_words: Vec<&str> = window.split_whitespace().collect();
-    let p_norm: Vec<String> = p_words.iter().map(|w| normalize_stream_word(w)).collect();
+    let p_tail_start = p_words.len().saturating_sub(48);
+    let p_norm: Vec<String> = p_words[p_tail_start..]
+        .iter()
+        .map(|w| normalize_stream_word(w))
+        .collect();
     let w_norm: Vec<String> = w_words.iter().map(|w| normalize_stream_word(w)).collect();
 
     // 1. Exact suffix-of-prefix == prefix-of-window overlap (up to 32 words so generous 5s–10s
@@ -1146,7 +1150,7 @@ pub fn merge_windowed_live_transcript(committed_prefix: &str, window_text: &str)
             }
             for j in (0..=w_search_limit - anchor_len).rev() {
                 if &w_norm[j..j + anchor_len] == anchor && prefix_overlaps_window_head(j) {
-                    let kept_prefix = p_words[..anchor_end].join(" ");
+                    let kept_prefix = p_words[..p_tail_start + anchor_end].join(" ");
                     let after = j + anchor_len;
                     let rest = w_words[after..].join(" ");
                     return match (kept_prefix.is_empty(), rest.is_empty()) {
@@ -1182,12 +1186,29 @@ pub fn merge_windowed_live_transcript(committed_prefix: &str, window_text: &str)
                 if anchor_len == 1 && overlap_in_prefix > 3 {
                     continue;
                 }
+                let trailing_after_anchor = p_norm.len() - (idx + anchor_len);
+                if trailing_after_anchor > 2 {
+                    let verify_len = overlap_in_prefix
+                        .min(w_norm.len())
+                        .saturating_sub(anchor_len);
+                    if verify_len > 0 {
+                        let verified = w_norm[anchor_len..anchor_len + verify_len]
+                            .iter()
+                            .zip(&p_norm[idx + anchor_len..idx + anchor_len + verify_len])
+                            .filter(|(a, b)| !a.is_empty() && a == b)
+                            .count();
+                        if verified * 2 < verify_len {
+                            continue;
+                        }
+                    } else if anchor_len <= 2 {
+                        continue;
+                    }
+                }
                 if w_norm.len() <= overlap_in_prefix {
                     return prefix.to_string();
                 }
-                let trailing_after_anchor = p_norm.len() - (idx + anchor_len);
                 if trailing_after_anchor <= 2 {
-                    let kept_prefix = p_words[..idx].join(" ");
+                    let kept_prefix = p_words[..p_tail_start + idx].join(" ");
                     return if kept_prefix.is_empty() {
                         window.to_string()
                     } else {
@@ -1420,6 +1441,7 @@ impl LiveDictationEngine {
         self.pause_polished_lock_chars = 0;
         self.last_pause_polish_attempted_speech_sample = sample_count;
         self.last_pause_polished_speech_sample = sample_count;
+        self.rollover_events.clear();
     }
 
     /// Cleanly skips audio recorded while live dictation was paused (e.g., while the user focused
@@ -1455,13 +1477,18 @@ impl LiveDictationEngine {
             .count();
         self.last_pause_polish_attempted_speech_sample = sample_count;
         self.last_pause_polished_speech_sample = sample_count;
+        self.rollover_events.clear();
     }
 
     /// Scales speech-frame and idle-silence thresholds from the user's configured
     /// `stt.vad_threshold` (default `0.025`, range `0.008..=0.120`) so noisy rooms
     /// reject distant background chatter while quiet rooms stay responsive.
     pub fn with_noise_gate(mut self, vad_threshold: f32) -> Self {
-        let t = vad_threshold.clamp(0.008, 0.12);
+        let t = if vad_threshold.is_finite() {
+            vad_threshold.clamp(0.008, 0.12)
+        } else {
+            0.025
+        };
         self.vad_threshold = t;
         self.speech_frame_rms = (t * 0.36).clamp(0.006, 0.055);
         self.speech_frame_peak = (self.speech_frame_rms * 2.6).clamp(0.020, 0.16);
@@ -1504,14 +1531,24 @@ impl LiveDictationEngine {
         if pcm.is_empty() {
             return false;
         }
-        let (peak, rms) = pcm_peak_and_rms(pcm);
-        if self.vad_threshold > 0.035 {
-            let min_peak = (self.speech_frame_peak * 0.55).max(0.014);
-            let min_rms = (self.speech_frame_rms * 0.50).max(0.004);
-            peak >= min_peak && rms >= min_rms
+        let (min_peak, min_rms) = if self.vad_threshold > 0.035 {
+            (
+                (self.speech_frame_peak * 0.55).max(0.014),
+                (self.speech_frame_rms * 0.50).max(0.004),
+            )
         } else {
-            peak >= 0.0025 && rms >= 0.0008
+            (0.0025, 0.0008)
+        };
+        let mut offset = 0usize;
+        while offset < pcm.len() {
+            let end = (offset + SPEECH_FRAME_SAMPLES).min(pcm.len());
+            let (peak, rms) = pcm_peak_and_rms(&pcm[offset..end]);
+            if peak >= min_peak && rms >= min_rms {
+                return true;
+            }
+            offset = end;
         }
+        false
     }
 
     fn silero_has_human_speech(&self, pcm: &[f32], min_frames: usize) -> Option<bool> {
@@ -1655,7 +1692,7 @@ impl LiveDictationEngine {
         if self.scan_speech_bounds(pcm, 0).is_some() {
             return true;
         }
-        if self.use_silero_vad {
+        if self.use_silero_vad && self.silero_prefloor_met(pcm) {
             return self.silero_has_human_speech(pcm, 2) == Some(true);
         }
         false
@@ -1676,7 +1713,6 @@ impl LiveDictationEngine {
         let tail_peak = (self.speech_frame_peak * 0.70).max(0.016);
         let tail_rms = (self.speech_frame_rms * 0.70).max(0.005);
         let last_speech = scan_consecutive_speech_bounds(pcm, 0, tail_peak, tail_rms, 2)
-            .or_else(|| self.scan_speech_bounds(pcm, 0))
             .map(|(_, last)| last);
         if let Some(mut last_speech) = last_speech {
             if pcm.len().saturating_sub(last_speech) >= MIN_TRIM_TRAILING_SILENCE_SAMPLES {
@@ -1782,8 +1818,13 @@ impl LiveDictationEngine {
                 .max(self.typed_text.chars().count());
         }
         self.idle_silence_checked_samples = new_window_start;
-        self.last_pause_polish_attempted_speech_sample = new_window_start;
-        self.last_pause_polished_speech_sample = new_window_start;
+        if kind == RolloverKind::PauseBoundary {
+            self.last_pause_polish_attempted_speech_sample = new_window_start;
+            self.last_pause_polished_speech_sample = new_window_start;
+        }
+        if self.rollover_events.len() >= 64 {
+            self.rollover_events.remove(0);
+        }
         self.rollover_events.push(RolloverEvent {
             kind,
             sample_count,
@@ -1903,7 +1944,15 @@ impl LiveDictationEngine {
                 }
             } else {
                 let rel_search = search_start_abs - base_sample;
-                let rel_onset = self.find_onset(&pcm_slice[rel_search..])?;
+                let Some(rel_onset) = self.find_onset(&pcm_slice[rel_search..]) else {
+                    self.onset_scan_cursor = sample_count;
+                    if sample_count.saturating_sub(self.window_start_sample) >= 16_000 * 2 {
+                        self.window_start_sample = sample_count
+                            .saturating_sub(6_400)
+                            .max(self.window_start_sample);
+                    }
+                    return None;
+                };
                 let onset = search_start_abs + rel_onset;
                 if sample_count.saturating_sub(onset) < MIN_SPEECH_AFTER_ONSET_SAMPLES
                     || self.count_active_frames(&pcm_slice[rel_search + rel_onset..])
@@ -1949,7 +1998,6 @@ impl LiveDictationEngine {
                 };
 
             let confirmed = if self.silero_available() {
-                step2_scanned_silero = true;
                 if self.silero_prefloor_met(&pcm_slice[rel_scan..]) {
                     let silero_target = if is_currently_idle {
                         scan_from
@@ -1961,9 +2009,11 @@ impl LiveDictationEngine {
                     };
                     match self.silero_speech_bounds_in_range(pcm_slice, base_sample, silero_target)
                     {
-                        Some(bounds) => bounds,
+                        Some(bounds) => {
+                            step2_scanned_silero = true;
+                            bounds
+                        }
                         None => {
-                            step2_scanned_silero = false;
                             let in_mid_sentence = sample_count
                                 .saturating_sub(self.last_speech_sample)
                                 < MID_SENTENCE_CONTINUATION_SAMPLES;
@@ -2030,8 +2080,12 @@ impl LiveDictationEngine {
                     if self.count_active_frames(&pcm_slice[rel_resume..])
                         >= MIN_WINDOW_SPEECH_FRAMES
                     {
-                        if sample_count > self.last_speech_sample {
-                            self.last_speech_sample = sample_count;
+                        let detected_last = self
+                            .scan_speech_bounds(&pcm_slice[rel_resume..], resume_onset)
+                            .map(|(_, last)| last)
+                            .unwrap_or(sample_count);
+                        if detected_last > self.last_speech_sample {
+                            self.last_speech_sample = detected_last.min(sample_count);
                         }
                         Some(resume_onset)
                     } else {
@@ -2046,6 +2100,7 @@ impl LiveDictationEngine {
             };
             let new_start = final_onset
                 .saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES)
+                .max(self.window_start_sample)
                 .max(self.context_start_sample);
             self.commit_prefix_and_roll_window(new_start, RolloverKind::PauseBoundary, sample_count);
         }
@@ -2350,12 +2405,18 @@ impl LiveDictationEngine {
             self.prev_transcript = plan.merged_transcript.clone();
             self.stable_same_passes = self.stable_same_passes.max(1);
             self.last_pause_polished_speech_sample = self.last_speech_sample;
-            self.pause_polished_lock_chars = self.pause_polished_lock_chars.max(
-                self.typed_text
-                    .trim_end_matches(['.', ',', ';', '?', '!'])
-                    .chars()
-                    .count(),
-            );
+            let typed_len = self.typed_text.chars().count();
+            self.confirmed_sentence_lock_chars =
+                self.confirmed_sentence_lock_chars.min(typed_len);
+            self.pause_polished_lock_chars = self
+                .pause_polished_lock_chars
+                .min(typed_len)
+                .max(
+                    self.typed_text
+                        .trim_end_matches(['.', ',', ';', '?', '!'])
+                        .chars()
+                        .count(),
+                );
         }
         if !self.typed_text.is_empty() {
             self.typed_text.clone()
@@ -2369,11 +2430,18 @@ impl LiveDictationEngine {
         let normalized_raw = raw_transcript.replace("\r\n", "\n");
         let raw_window = normalized_raw.trim();
         if is_ptt_noise(raw_window) {
-            // If a brief click/cough triggered a post-pause rollover and Whisper confirmed there
-            // is no speech yet, mark the empty pass checked so the idle-silence guard puts the GPU
-            // right back to sleep until real speech arrives.
-            if !self.committed_window_prefix.is_empty()
-                && self.typed_text.trim() == self.committed_window_prefix.trim()
+            const MIN_POST_SPEECH_SLEEP_SILENCE_SAMPLES: usize = 16_000 / 4; // 250ms
+            let settled_empty = self.typed_text.trim().is_empty()
+                && sample_count
+                    >= self
+                        .last_speech_sample
+                        .saturating_add(MIN_POST_SPEECH_SLEEP_SILENCE_SAMPLES);
+            // If a brief click/cough triggered a post-pause rollover or initial wake and Whisper
+            // confirmed there is no speech yet, mark the empty pass checked so the idle-silence
+            // guard puts the GPU right back to sleep until real speech arrives.
+            if (!self.committed_window_prefix.is_empty()
+                && self.typed_text.trim() == self.committed_window_prefix.trim())
+                || settled_empty
             {
                 self.last_transcribed_samples = sample_count;
                 self.idle_silence_checked_samples = sample_count;
@@ -2391,18 +2459,26 @@ impl LiveDictationEngine {
         self.last_transcribed_samples = sample_count;
         self.idle_silence_checked_samples = sample_count;
 
-        let prev_norm_joined: String = self
-            .prev_transcript
-            .split_whitespace()
-            .map(normalize_stream_word)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let curr_norm_joined: String = curr
-            .split_whitespace()
-            .map(normalize_stream_word)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !curr_norm_joined.is_empty() && curr_norm_joined == prev_norm_joined {
+        let same_as_prev = {
+            let mut prev_it = self.prev_transcript.split_whitespace().map(normalize_stream_word);
+            let mut curr_it = curr.split_whitespace().map(normalize_stream_word);
+            let mut any_non_empty = false;
+            loop {
+                match (prev_it.next(), curr_it.next()) {
+                    (Some(pw), Some(cw)) => {
+                        if pw != cw {
+                            break false;
+                        }
+                        if !cw.is_empty() {
+                            any_non_empty = true;
+                        }
+                    }
+                    (None, None) => break any_non_empty,
+                    _ => break false,
+                }
+            }
+        };
+        if same_as_prev {
             self.stable_same_passes += 1;
         } else {
             self.stable_same_passes = 0;
@@ -2570,8 +2646,12 @@ impl LiveDictationEngine {
                                 });
                             }
                         }
-                        // Reject equal-length or shorter in-place wobbles without new words.
-                        if inserted_words.len() <= deleted_words.len() {
+                        // Reject equal-length or shorter in-place wobbles without new words,
+                        // and never append mid-word fragments (e.g. `keep` cutting inside a word).
+                        let starts_mid_word = keep > 0
+                            && !typed_chars[keep - 1].is_whitespace()
+                            && !diff.insert.starts_with(char::is_whitespace);
+                        if inserted_words.len() <= deleted_words.len() || starts_mid_word {
                             return None;
                         }
                         let mut append = String::new();
@@ -2681,7 +2761,17 @@ impl LiveDictationEngine {
             .last_transcribed_samples
             .saturating_sub(base_sample)
             .min(final_pcm.len());
-        self.stable_same_passes >= 1 && self.is_idle_silence(&final_pcm[rel_last..])
+        let tail = &final_pcm[rel_last..];
+        if self.stable_same_passes < 1 || !self.is_idle_silence(tail) {
+            return false;
+        }
+        if self.silero_available()
+            && self.silero_prefloor_met(tail)
+            && self.silero_has_human_speech(tail, 2) == Some(true)
+        {
+            return false;
+        }
+        true
     }
 
     /// Plans the final primary-model audio pass on stop (`⌥Space`).
@@ -2709,7 +2799,7 @@ impl LiveDictationEngine {
                 .min(final_pcm.len());
             let tail = &final_pcm[start..];
             if tail.len() < MIN_LIVE_WINDOW_SAMPLES
-                || self.is_idle_silence(tail)
+                || (!self.silero_available() && self.is_idle_silence(tail))
                 || !self.has_speech(tail)
             {
                 let prefix_words = self.committed_window_prefix.split_whitespace().count();
@@ -2741,7 +2831,7 @@ impl LiveDictationEngine {
             .min(final_pcm.len());
         let active_pcm = &final_pcm[active_start..];
         let has_no_speech_in_active = active_pcm.len() < MIN_LIVE_WINDOW_SAMPLES
-            || self.is_idle_silence(active_pcm)
+            || (!self.silero_available() && self.is_idle_silence(active_pcm))
             || !self.has_speech(active_pcm)
             || (self.use_silero_vad
                 && !self.speech_onset_detected
@@ -4314,5 +4404,112 @@ mod tests {
             engine.last_speech_sample, speech_end_before,
             "rejected false start must leave last_speech_sample unchanged"
         );
+    }
+
+    #[test]
+    fn blank_audio_after_false_wake_sleeps_gpu_instead_of_spinning() {
+        let mut engine = LiveDictationEngine::new(true);
+        // 0.6s burst triggers onset, followed by 0.5s silence.
+        let mut pcm: Vec<f32> = (0..9_600)
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * (i as f32 / 16_000.0)).sin() * 0.14)
+            .collect();
+        pcm.extend(std::iter::repeat_n(0.0f32, 8_000));
+        assert!(engine.slice_window_from(0, &pcm).is_some());
+
+        // Whisper returns [BLANK_AUDIO] once speech has settled into silence.
+        assert!(engine.plan_pass(pcm.len(), "[BLANK_AUDIO]").is_none());
+        assert!(engine.stable_same_passes >= 1);
+
+        // Next silent poll must park Whisper asleep (None) instead of spinning for 23s.
+        pcm.extend(std::iter::repeat_n(0.0f32, 4_000));
+        assert!(
+            engine.slice_window_from(0, &pcm).is_none(),
+            "engine must sleep after settled [BLANK_AUDIO] pass"
+        );
+    }
+
+    #[test]
+    fn merge_windowed_step4_does_not_swallow_new_sentence_reusing_common_two_word_phrase() {
+        let prefix = "I think we should refactor the audio pipeline carefully and then run tests.";
+        let new_short = "I think it works.";
+        assert_eq!(
+            merge_windowed_live_transcript(prefix, new_short),
+            format!("{prefix} {new_short}")
+        );
+        let new_long = "I think we can ship this change right now after checking clippy and running the entire desktop suite.";
+        assert_eq!(
+            merge_windowed_live_transcript(prefix, new_long),
+            format!("{prefix} {new_long}")
+        );
+    }
+
+    #[test]
+    fn silero_prefloor_met_detects_short_soft_speech_after_long_silence() {
+        let engine = LiveDictationEngine::new(true).with_noise_gate(0.025);
+        // 1.5s digital silence + 120ms soft speech (peak 0.005, rms ~0.0035):
+        // whole-slice RMS would be ~0.0009, or even lower after 3s silence (~0.0006 < 0.0008),
+        // but per-20ms-frame scan must immediately detect the soft speech frame.
+        let mut pcm = vec![0.0f32; 48_000];
+        for i in 0..1_920 {
+            let t = i as f32 / 16_000.0;
+            pcm.push((2.0 * std::f32::consts::PI * 300.0 * t).sin() * 0.005);
+        }
+        assert!(engine.silero_prefloor_met(&pcm));
+        assert!(!engine.silero_prefloor_met(&vec![0.0f32; 48_000]));
+    }
+
+    #[test]
+    fn energy_only_pre_onset_slides_window_start_to_bound_buffer() {
+        let mut engine = LiveDictationEngine::new(true).with_silero_vad(false);
+        let silence = vec![0.0f32; 16_000 * 4]; // 4s silence
+        assert!(engine.slice_window_from(0, &silence).is_none());
+        assert!(
+            engine.window_start_sample >= 16_000 * 3,
+            "energy-only pre-onset silence must advance window_start_sample, got {}",
+            engine.window_start_sample
+        );
+    }
+
+    #[test]
+    fn compound_contraction_does_not_drop_unrelated_trailing_word() {
+        let target = compute_live_target_text(
+            "I want to stay",
+            "I want to stay",
+            "I want to go home",
+            true,
+        );
+        // "stay" neither starts with "go" nor ends with "home", so it must not contract & drop "home".
+        assert!(
+            target.as_deref() != Some("I want to stay"),
+            "unrelated 1-word rewrite must not drop trailing word 'home', got {target:?}"
+        );
+        // Genuine compound ("air plane" -> "airplane") still contracts cleanly on pause commit.
+        let compound = compute_live_target_text(
+            "take the airplane",
+            "take the airplane",
+            "take the air plane",
+            true,
+        );
+        assert_eq!(compound.as_deref(), Some("take the airplane"));
+    }
+
+    #[test]
+    fn locked_prefix_chars_handles_sentence_boundaries_and_max_backspaces() {
+        assert_eq!(locked_prefix_chars("Hello. World", 50), 6);
+        assert_eq!(locked_prefix_chars("Hello. World", 3), 9);
+        assert_eq!(locked_prefix_chars("Hello. ", 50), 0);
+        assert_eq!(locked_prefix_chars("v1.2 test", 50), 0);
+        assert_eq!(locked_prefix_chars("One? Two! Three", 50), 9);
+        assert_eq!(locked_prefix_chars("One? Two! Three", 0), 15);
+    }
+
+    #[test]
+    fn nan_pcm_and_nan_vad_threshold_do_not_poison_engine() {
+        let engine = LiveDictationEngine::new(true).with_noise_gate(f32::NAN);
+        assert!(engine.vad_threshold.is_finite());
+        let pcm = [0.0, f32::NAN, 0.1, f32::INFINITY, -0.1];
+        let (peak, rms) = pcm_peak_and_rms(&pcm);
+        assert!(peak.is_finite() && (peak - 0.1).abs() < 1e-6);
+        assert!(rms.is_finite() && rms > 0.0);
     }
 }

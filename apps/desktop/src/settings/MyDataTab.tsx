@@ -341,7 +341,7 @@ export function MyDataTab({
       {/* Local Speech & Model Personalization */}
       <SettingCard
         title="Local Speech & Model Personalization"
-        description="Use your own voice clips, domain terms, and transcript edits to personalize local Whisper models — zero cloud upload."
+        description="Use your own voice clips, terms, and transcript edits to personalize local speech recognition — zero cloud upload."
         icon={<Brain className="h-3.5 w-3.5 text-emerald-300" />}
         right={
           personalization?.datasetDir ? (
@@ -360,10 +360,10 @@ export function MyDataTab({
           settingId="data-personalization"
           highlighted={highlightedSettingId === "data-personalization"}
           title="Auto-learn personal vocabulary & corrections"
-          description="Automatically bias local Whisper toward your project jargon, names, and manual transcript fixes."
+          description="Automatically adapt local speech recognition to your project terms, names, and manual fixes."
           badge={
             <span className="rounded-full border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-200">
-              Active Bias
+              Active
             </span>
           }
         >
@@ -384,7 +384,7 @@ export function MyDataTab({
         </SettingRow>
 
         <SettingRow
-          title="Save local voice training clips (16 kHz WAV + manifest.jsonl)"
+          title="Save local voice clips for voice model personalization"
           description="Opt in to collect paired audio + transcripts locally so you can fine-tune a personal speech model on your own voice."
           badge={
             voiceCollectionOn ? (

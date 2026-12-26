@@ -22,8 +22,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use perception::{inspect_focused_element_editable, inspect_focused_window_basic};
 use shared_types::{
-    ActiveWindowInfo, AlwaysOnVoiceScope, AlwaysOnVoiceStatus, HudEvent, SttProviderKind,
-    VoiceState,
+    ActiveWindowInfo, AlwaysOnVoiceScope, AlwaysOnVoiceStatus, HudCardStatus, HudEvent,
+    SttProviderKind, VoiceState,
 };
 use tauri::State;
 
@@ -501,6 +501,44 @@ pub fn spawn_return_auto_armed_to_standby(
     });
 }
 
+/// Immediately releases any auto-armed external Live Dictation session back to VAD standby when
+/// the user focuses the HUD's `PromptBar` chat box, preventing the paused external session from
+/// holding the microphone open and starving hands-free PromptBar wake.
+pub fn release_auto_armed_live_dictation_for_prompt_bar(state: &AppState) -> bool {
+    let info = {
+        let guard = state.live_dictation.lock();
+        guard.as_ref().and_then(|s| {
+            if s.auto_armed {
+                Some((
+                    s.stop_flag.clone(),
+                    s.card_id.lock().clone(),
+                    s.typed_text.lock().clone(),
+                    s.target_app_name.lock().clone(),
+                ))
+            } else {
+                None
+            }
+        })
+    };
+    let Some((stop_flag, card_id, typed, display)) = info else {
+        return false;
+    };
+    let trimmed = typed.trim();
+    if trimmed.is_empty() {
+        state.dismiss_card(&card_id);
+    } else {
+        {
+            let mut guard = state.cards.write();
+            if let Some(c) = guard.iter_mut().find(|c| c.id == card_id) {
+                c.subtitle = Some(format!("Dictated into {display}"));
+            }
+        }
+        state.finish_card_if_streaming(&card_id, HudCardStatus::Done, Some(trimmed.to_string()));
+    }
+    spawn_return_auto_armed_to_standby(state.clone(), stop_flag);
+    true
+}
+
 /// Updates `always_on_voice_muted`, cancels any active live dictation when muting,
 /// syncs OS mic VAD (closing the mic stream on mute when not otherwise required), and emits UI state.
 pub async fn set_always_on_voice_muted_internal(
@@ -697,7 +735,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 let mut win = inspect_focused_window_basic();
                 win.focused_element_editable =
                     win.pid.and_then(inspect_focused_element_editable);
-                let vad_snap = audio_for_check.snapshot_vad_pcm_16khz().ok();
+                let vad_snap = audio_for_check.snapshot_vad_wake_16khz().ok();
                 (win, vad_snap)
             })
             .await;
@@ -715,17 +753,17 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 continue;
             }
 
-            let Some((snap_epoch, pcm_16k)) = vad_snap else {
+            let Some(wake_snap) = vad_snap else {
                 continue;
             };
-            if snap_epoch != epoch || pcm_16k.len() < STANDBY_WAKE_MIN_SAMPLES {
+            if wake_snap.epoch != epoch || wake_snap.pcm_16k.len() < STANDBY_WAKE_MIN_SAMPLES {
                 continue;
             }
 
-            // Gate on near-field RMS + higher-continuity Silero VAD (~1 ms CPU, 0% Metal GPU) AND
-            // optional Own-Voice Print verification (~1.7 ms Apple Neural Engine, 0% Metal GPU)
-            // inside a single blocking hop so clicks, throat clears, across-the-room chatter, and
-            // YouTube/speaker bleed never wake Live Dictation.
+            // Gate on pre-AGC near-field SNR/distance + post-AGC continuity + Silero VAD
+            // (~1 ms CPU, 0% Metal GPU) AND optional Own-Voice Print verification (~1.7 ms Apple
+            // Neural Engine, 0% Metal GPU) inside a single blocking hop so clicks, throat clears,
+            // across-the-room chatter, and YouTube/speaker bleed never wake Live Dictation.
             let (vp_enabled, vp_threshold, vad_threshold) = {
                 let s = state.settings.read();
                 (
@@ -743,22 +781,23 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             let strict_bleed_guard = system_audio_speaking && !check_owner_vp;
             let state_for_gate = state.clone();
             let gate_res = tokio::task::spawn_blocking(move || {
-                if !perception::passes_always_on_wake_gate(
-                    &pcm_16k,
+                let snap_len = wake_snap.pcm_16k.len();
+                if !perception::passes_always_on_wake_gate_with_stats(
+                    &wake_snap,
                     vad_threshold,
                     strict_bleed_guard,
                 ) {
-                    return (false, None, pcm_16k.len());
+                    return (false, None, snap_len);
                 }
                 if !check_owner_vp {
-                    return (true, None, pcm_16k.len());
+                    return (true, None, snap_len);
                 }
                 let outcome = crate::owner_voice::verify_owner_pcm(
                     &state_for_gate,
-                    &pcm_16k,
+                    &wake_snap.pcm_16k,
                     vp_threshold,
                 );
-                (true, outcome, pcm_16k.len())
+                (true, outcome, snap_len)
             })
             .await
             .unwrap_or((false, None, 0));

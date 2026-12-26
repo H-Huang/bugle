@@ -876,3 +876,17 @@ fn reveal_local_path_roots_reject_outside_paths_and_allow_configured_files() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn peak_frame_rms_preserves_short_speech_after_vad_preroll_silence() {
+    // 0.7 s silent VAD pre-roll (11,200 samples) + 0.3 s quiet speech (4,800 samples at 0.020 RMS).
+    let mut pcm = vec![0.0f32; 11_200];
+    pcm.extend(std::iter::repeat_n(0.020f32, 4_800));
+    let speech_gate = (0.025f32 * 0.6).clamp(0.008, 0.04); // 0.015
+
+    // Whole-slice RMS is diluted below `speech_gate` by the leading silent pre-roll.
+    assert!(dictation_core::compute_rms(&pcm) < speech_gate);
+    // Peak 100 ms frame RMS cleanly detects the speech burst.
+    assert!(peak_frame_rms(&pcm, 1_600) >= speech_gate);
+    assert_eq!(peak_frame_rms(&[], 1_600), 0.0);
+}
