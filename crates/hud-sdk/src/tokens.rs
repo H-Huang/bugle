@@ -89,6 +89,24 @@ impl ToolTokenStore {
         self.by_tool.write().remove(tool_id).is_some()
     }
 
+    /// Returns true if `tool_id` currently holds an active (unrevoked) scoped token.
+    pub fn is_active(&self, tool_id: &str) -> bool {
+        self.by_tool.read().contains_key(tool_id)
+    }
+
+    /// Returns true if `presented_token` matches the *exact* currently active token for `tool_id`.
+    /// Rejects both revoked tokens and stale pre-rotation tokens.
+    pub fn matches_active_token(&self, tool_id: &str, presented_token: &str) -> bool {
+        let trimmed = presented_token.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.by_tool
+            .read()
+            .get(tool_id)
+            .is_some_and(|entry| constant_time_eq(trimmed.as_bytes(), entry.token.as_bytes()))
+    }
+
     /// Authenticates `presented_token` against either `master_token` or a scoped tool token.
     pub fn authenticate(&self, presented_token: &str, master_token: &str) -> Option<ToolPrincipal> {
         let trimmed = presented_token.trim();

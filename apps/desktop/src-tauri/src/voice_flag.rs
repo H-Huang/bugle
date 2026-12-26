@@ -28,7 +28,7 @@ use hud_devtools::dictation_trace::{
 };
 use shared_types::{
     ActiveWindowInfo, AppSettings, DevFlagCaptureState, DevFlagSummary, HudCardStatus, HudEvent,
-    SttProviderKind, TranscriptSpeaker,
+    SttProviderKind, TranscriptSpeaker, VoiceState,
 };
 use tokio::sync::mpsc;
 
@@ -47,8 +47,42 @@ pub enum VoiceFlagCommand {
     Cancel,
 }
 
-pub struct ActiveVoiceFlagSession {
-    pub cmd_tx: mpsc::UnboundedSender<VoiceFlagCommand>,
+static NEXT_VOICE_FLAG_SESSION_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub enum ActiveVoiceFlagSession {
+    Starting {
+        id: u64,
+    },
+    Active {
+        id: u64,
+        cmd_tx: mpsc::UnboundedSender<VoiceFlagCommand>,
+    },
+}
+
+impl ActiveVoiceFlagSession {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Starting { id } | Self::Active { id, .. } => *id,
+        }
+    }
+}
+
+struct VoiceFlagStartingGuard {
+    state: AppState,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for VoiceFlagStartingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.state.voice_flag.lock();
+            if guard.as_ref().is_some_and(|s| s.id() == self.id) {
+                *guard = None;
+            }
+        }
+    }
 }
 
 /// Frozen repro context captured at the exact instant the user initiates a flag.
@@ -199,6 +233,16 @@ pub async fn freeze_flag_snapshot(
 /// Cleanly aborts any active live dictation session before starting voice-flag capture so the
 /// user's spoken bug report is never injected into the active app.
 async fn abort_active_dictation_for_voice_flag(state: &AppState) {
+    state.ptt_toggle_active.store(false, Ordering::Relaxed);
+    *state.ptt_pressed_at.lock() = None;
+    state.ptt_release_pending.store(false, Ordering::SeqCst);
+    state
+        .owner_enroll_capture_active
+        .store(false, Ordering::SeqCst);
+    state.voice_session_gen.fetch_add(1, Ordering::SeqCst);
+    crate::abort_ask_keyword_listener(state);
+    crate::cancel_anchor_pill_dictation(state, false);
+    crate::cancel_prompt_bar_dictation(state, false);
     let live_sess = state.live_dictation.lock().take();
     if let Some(sess) = live_sess {
         sess.stop_flag.store(true, Ordering::Relaxed);
@@ -206,10 +250,19 @@ async fn abort_active_dictation_for_voice_flag(state: &AppState) {
         let _ = sess.handle.await;
         state.finish_card(&card_id, HudCardStatus::Done, None);
     }
+    if !crate::is_voice_send_shortcut_needed(state) {
+        crate::set_cancel_auto_send_hotkey_armed(state, false);
+        crate::set_ask_send_hotkey_armed(state, false);
+    }
     if state.audio.is_recording() {
         let audio = state.audio.clone();
         let _ = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz()).await;
     }
+    let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+        state: VoiceState::Idle,
+        level: 0.0,
+        message: None,
+    });
 }
 
 async fn transcribe_voice_note(state: &AppState, pcm_16k: Vec<f32>) -> Result<String, String> {
@@ -386,16 +439,34 @@ pub async fn toggle_voice_flag_capture(
     excerpt: Option<String>,
     seconds: Option<u32>,
 ) -> Result<bool, String> {
-    // Second tap while listening → finish immediately and transcribe/save.
-    {
-        let guard = state.voice_flag.lock();
-        if let Some(active) = guard.as_ref() {
-            let _ = active.cmd_tx.send(VoiceFlagCommand::Finish {
-                typed_note_override: None,
-            });
-            return Ok(false);
+    // Atomically check-or-claim the single voice-flag slot before any `.await`:
+    // - If already Active: finish immediately and transcribe/save.
+    // - If another invocation is Starting (freezing snapshot / opening mic): ignore duplicate press.
+    // - Otherwise reserve Starting { id } with a drop guard so errors/cancellations always release it.
+    let session_id = {
+        let mut guard = state.voice_flag.lock();
+        match guard.as_ref() {
+            Some(ActiveVoiceFlagSession::Active { cmd_tx, .. }) => {
+                let _ = cmd_tx.send(VoiceFlagCommand::Finish {
+                    typed_note_override: None,
+                });
+                return Ok(false);
+            }
+            Some(ActiveVoiceFlagSession::Starting { .. }) => {
+                return Ok(false);
+            }
+            None => {
+                let id = NEXT_VOICE_FLAG_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+                *guard = Some(ActiveVoiceFlagSession::Starting { id });
+                id
+            }
         }
-    }
+    };
+    let mut starting_guard = VoiceFlagStartingGuard {
+        state: state.clone(),
+        id: session_id,
+        armed: true,
+    };
 
     let chimes_enabled = state.settings.read().dev_recorder.flag_audio_chimes;
     let vad_threshold = state.settings.read().stt.vad_threshold;
@@ -424,8 +495,12 @@ pub async fn toggle_voice_flag_capture(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<VoiceFlagCommand>();
     {
         let mut guard = state.voice_flag.lock();
-        *guard = Some(ActiveVoiceFlagSession { cmd_tx });
+        *guard = Some(ActiveVoiceFlagSession::Active {
+            id: session_id,
+            cmd_tx,
+        });
     }
+    starting_guard.armed = false;
 
     play_flag_chime(chimes_enabled, FlagChime::Start);
     emit_capture_state(
@@ -529,8 +604,13 @@ pub async fn toggle_voice_flag_capture(
             .and_then(|r| r.ok())
             .unwrap_or_default();
 
-        // Release active session slot so the user can start another flag immediately.
-        st_bg.voice_flag.lock().take();
+        // Release active session slot only if it still belongs to this session.
+        {
+            let mut guard = st_bg.voice_flag.lock();
+            if guard.as_ref().is_some_and(|s| s.id() == session_id) {
+                *guard = None;
+            }
+        }
 
         let Some(typed_note_override) = outcome else {
             // Cancelled explicitly by user.
@@ -595,8 +675,8 @@ pub async fn toggle_voice_flag_capture(
 /// Immediately finishes an active voice-flag capture (optionally overriding with a typed note).
 pub fn finish_active_voice_flag(state: &AppState, typed_note_override: Option<String>) -> bool {
     let guard = state.voice_flag.lock();
-    if let Some(active) = guard.as_ref() {
-        let _ = active.cmd_tx.send(VoiceFlagCommand::Finish {
+    if let Some(ActiveVoiceFlagSession::Active { cmd_tx, .. }) = guard.as_ref() {
+        let _ = cmd_tx.send(VoiceFlagCommand::Finish {
             typed_note_override,
         });
         true
@@ -608,8 +688,8 @@ pub fn finish_active_voice_flag(state: &AppState, typed_note_override: Option<St
 /// Cancels an active voice-flag capture without writing a bundle.
 pub fn cancel_active_voice_flag(state: &AppState) -> bool {
     let guard = state.voice_flag.lock();
-    if let Some(active) = guard.as_ref() {
-        let _ = active.cmd_tx.send(VoiceFlagCommand::Cancel);
+    if let Some(ActiveVoiceFlagSession::Active { cmd_tx, .. }) = guard.as_ref() {
+        let _ = cmd_tx.send(VoiceFlagCommand::Cancel);
         true
     } else {
         false

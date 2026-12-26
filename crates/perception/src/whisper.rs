@@ -1979,9 +1979,7 @@ fn run_whisper_pass_locked(
 
     let joined = parts.join(" ");
     let deduped = dedup_whisper_repetitions(&joined);
-    if deduped.is_empty() {
-        timed_segments.clear();
-    }
+    timed_segments = sanitize_timed_segments_for_repetitions(timed_segments, &joined, &deduped);
 
     let avg_prob = if token_prob_count > 0 && !deduped.is_empty() {
         Some((token_prob_sum / token_prob_count as f64) as f32)
@@ -2000,6 +1998,52 @@ fn run_whisper_pass_locked(
         avg_prob,
         min_prob,
     })
+}
+
+fn normalize_segment_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn sanitize_timed_segments_for_repetitions(
+    segments: Vec<WhisperTimedSegment>,
+    joined: &str,
+    deduped: &str,
+) -> Vec<WhisperTimedSegment> {
+    if deduped.is_empty() {
+        return Vec::new();
+    }
+    let mut cleaned: Vec<WhisperTimedSegment> = Vec::with_capacity(segments.len());
+    let mut prev_norm = String::new();
+    for mut seg in segments {
+        seg.text = dedup_whisper_repetitions(&seg.text);
+        if seg.text.trim().is_empty() {
+            continue;
+        }
+        let norm = normalize_segment_key(&seg.text);
+        if !norm.is_empty() && norm == prev_norm {
+            continue;
+        }
+        prev_norm = norm;
+        cleaned.push(seg);
+    }
+    let cleaned_words: usize = cleaned
+        .iter()
+        .map(|s| s.text.split_whitespace().count())
+        .sum();
+    let deduped_words = deduped.split_whitespace().count();
+    let joined_words = joined.split_whitespace().count();
+    if deduped_words < joined_words && cleaned_words > deduped_words {
+        // Cross-segment repetition loop was stripped from `deduped`; clear `timed_segments`
+        // so downstream diarization falls back to the cleanly deduplicated `res.text`.
+        return Vec::new();
+    }
+    cleaned
 }
 
 fn run_whisper_inference(
@@ -2874,5 +2918,38 @@ mod tests {
         assert!(!should_drop_low_confidence_hallucination(0.852, 16, 0.05));
         assert!(!should_drop_low_confidence_hallucination(0.550, 4, 0.20));
         assert!(!should_drop_low_confidence_hallucination(0.420, 1, 0.15));
+    }
+
+    #[test]
+    fn sanitize_timed_segments_collapses_cross_segment_repetition_loops() {
+        let segs = vec![
+            WhisperTimedSegment {
+                start_ms: 0,
+                end_ms: 1000,
+                text: "We should ship on Friday.".into(),
+            },
+            WhisperTimedSegment {
+                start_ms: 1000,
+                end_ms: 2000,
+                text: "Thanks for watching.".into(),
+            },
+            WhisperTimedSegment {
+                start_ms: 2000,
+                end_ms: 3000,
+                text: "Thanks for watching.".into(),
+            },
+            WhisperTimedSegment {
+                start_ms: 3000,
+                end_ms: 4000,
+                text: "Thanks for watching.".into(),
+            },
+        ];
+        let joined = segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+        let deduped = dedup_whisper_repetitions(&joined);
+        let cleaned = sanitize_timed_segments_for_repetitions(segs, &joined, &deduped);
+        assert!(
+            cleaned.len() <= 2,
+            "duplicate repeated segments must not leak through, got {cleaned:?}"
+        );
     }
 }

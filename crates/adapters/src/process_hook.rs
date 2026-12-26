@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use shared_types::{ActiveWindowInfo, DiscoveredSession};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,10 +60,18 @@ pub struct ProcessExecConfig {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub timeout_ms: u64,
+    pub source_dir: Option<PathBuf>,
 }
 
 impl ProcessExecConfig {
     pub fn from_runtime(runtime: &AdapterRuntime) -> Option<Self> {
+        Self::from_runtime_with_dir(runtime, None)
+    }
+
+    pub fn from_runtime_with_dir(
+        runtime: &AdapterRuntime,
+        source_dir: Option<PathBuf>,
+    ) -> Option<Self> {
         match runtime {
             AdapterRuntime::Process {
                 command,
@@ -74,6 +83,7 @@ impl ProcessExecConfig {
                 args: args.clone(),
                 env: env.clone(),
                 timeout_ms: (*timeout_ms).clamp(200, 5000),
+                source_dir,
             }),
             _ => None,
         }
@@ -81,6 +91,17 @@ impl ProcessExecConfig {
 }
 
 /// Async JSON-over-stdio hook invocation (used by `discover`, `dispatch`, `submit`).
+/// Sensitive host environment variables stripped before spawning third-party adapter hooks.
+const HOST_SECRET_ENV_VARS: &[&str] = &[
+    "COMPUTER_HUD_MCP_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPGRAM_API_KEY",
+    "OPENAI_COMPATIBLE_API_KEY",
+    "ANTIGRAVITY_CSRF_TOKEN",
+];
+
 pub async fn run_process_hook_async(
     cfg: &ProcessExecConfig,
     req: &ProcessHookRequest<'_>,
@@ -88,28 +109,36 @@ pub async fn run_process_hook_async(
     let payload = serde_json::to_vec(req).context("failed to serialize process hook request")?;
 
     let mut cmd = tokio::process::Command::new(&cfg.command);
+    for var in HOST_SECRET_ENV_VARS {
+        cmd.env_remove(var);
+    }
     cmd.args(&cfg.args)
         .envs(&cfg.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(dir) = &cfg.source_dir {
+        cmd.current_dir(dir);
+    }
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn adapter process `{}`", cfg.command))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload).await;
-        let _ = stdin.write_all(b"\n").await;
-        let _ = stdin.shutdown().await;
-    }
-
     let timeout = Duration::from_millis(cfg.timeout_ms);
+    let mut stdin_pipe = child.stdin.take();
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
     let run_fut = async move {
+        let in_fut = async move {
+            if let Some(mut stdin) = stdin_pipe.take() {
+                let _ = stdin.write_all(&payload).await;
+                let _ = stdin.write_all(b"\n").await;
+                let _ = stdin.shutdown().await;
+            }
+        };
         let out_fut = async {
             let mut buf = Vec::new();
             if let Some(out) = stdout_pipe.as_mut() {
@@ -124,7 +153,7 @@ pub async fn run_process_hook_async(
             }
             buf
         };
-        let (stdout, stderr, status) = tokio::join!(out_fut, err_fut, child.wait());
+        let (_, stdout, stderr, status) = tokio::join!(in_fut, out_fut, err_fut, child.wait());
         let status = status?;
         Ok::<_, std::io::Error>((status, stdout, stderr))
     };
@@ -151,24 +180,27 @@ pub fn run_process_hook_blocking(
 ) -> Result<ProcessHookResponse> {
     let payload = serde_json::to_vec(req).context("failed to serialize process hook request")?;
 
-    let mut child = std::process::Command::new(&cfg.command)
-        .args(&cfg.args)
+    let mut cmd = std::process::Command::new(&cfg.command);
+    for var in HOST_SECRET_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.args(&cfg.args)
         .envs(&cfg.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = &cfg.source_dir {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn adapter process `{}`", cfg.command))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload);
-        let _ = stdin.write_all(b"\n");
-    }
-
-    // Drain stdout and stderr concurrently BEFORE waiting on the child so hooks emitting
-    // >64 KB never fill the OS pipe buffer and deadlock until timeout.
+    // Drain stdout/stderr AND feed stdin concurrently on worker threads BEFORE polling the
+    // deadline so a stalled child or >64 KB payload can never block outside the timeout budget.
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
     let stdout_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(out) = stdout_pipe {
@@ -183,6 +215,12 @@ pub fn run_process_hook_blocking(
         }
         buf
     });
+    let stdin_writer = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin_pipe {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.write_all(b"\n");
+        }
+    });
 
     let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
     let status = loop {
@@ -192,6 +230,7 @@ pub fn run_process_hook_blocking(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdin_writer.join();
                     let _ = stdout_reader.join();
                     let _ = stderr_reader.join();
                     return Err(anyhow!(
@@ -205,6 +244,7 @@ pub fn run_process_hook_blocking(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdin_writer.join();
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 return Err(anyhow!("adapter process `{}` wait failed: {e}", cfg.command));
@@ -212,6 +252,7 @@ pub fn run_process_hook_blocking(
         }
     };
 
+    let _ = stdin_writer.join();
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
 
@@ -263,6 +304,7 @@ mod tests {
             ],
             env: HashMap::new(),
             timeout_ms: 1500,
+            source_dir: None,
         };
         let win = ActiveWindowInfo {
             app_name: "Linear".to_string(),
@@ -296,6 +338,7 @@ mod tests {
             ],
             env: HashMap::new(),
             timeout_ms: 1500,
+            source_dir: None,
         };
         let resp = run_process_hook_blocking(
             &cfg,
@@ -309,5 +352,62 @@ mod tests {
         .expect("blocking hook should succeed");
         assert_eq!(resp.context_label.as_deref(), Some("Ops / #alerts"));
         assert_eq!(resp.context_key.as_deref(), Some("ops:alerts"));
+    }
+
+    #[test]
+    fn process_hook_blocking_enforces_timeout_on_stalled_large_stdin_and_honors_source_dir() {
+        // 1. Stalled child that ignores stdin with >128KB payload must time out cleanly instead of deadlocking.
+        let big_payload = "x".repeat(160 * 1024);
+        let stall_cfg = ProcessExecConfig {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 5".to_string()],
+            env: HashMap::new(),
+            timeout_ms: 200,
+            source_dir: None,
+        };
+        let started = Instant::now();
+        let res = run_process_hook_blocking(
+            &stall_cfg,
+            &ProcessHookRequest {
+                op: "enrich",
+                window: None,
+                target_id: None,
+                payload: Some(&big_payload),
+            },
+        );
+        assert!(res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "blocking hook should respect timeout even with >64KB payload"
+        );
+
+        // 2. source_dir sets current working directory.
+        let tmp = std::env::temp_dir().join(format!("hud-hook-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cwd_cfg = ProcessExecConfig {
+            command: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"cat >/dev/null; printf '{"contextLabel":"%s"}' "$(basename "$PWD")""#.to_string(),
+            ],
+            env: HashMap::new(),
+            timeout_ms: 1500,
+            source_dir: Some(tmp.clone()),
+        };
+        let resp = run_process_hook_blocking(
+            &cwd_cfg,
+            &ProcessHookRequest {
+                op: "enrich",
+                window: None,
+                target_id: None,
+                payload: None,
+            },
+        )
+        .expect("cwd hook should succeed");
+        assert_eq!(
+            resp.context_label.as_deref(),
+            tmp.file_name().and_then(|n| n.to_str())
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

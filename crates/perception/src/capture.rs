@@ -246,7 +246,29 @@ impl DefaultScreenCapturer {
         app_name_hint: Option<&str>,
         title_hint: Option<&str>,
     ) -> Result<CapturedFrame> {
+        self.capture_target_window_guarded(target_pid, app_name_hint, title_hint, |_, _| true)?
+            .ok_or_else(|| anyhow!("target window rejected by capture guard"))
+    }
+
+    /// Like `capture_target_window`, but evaluates `allow(live_app_name, live_title)` on the
+    /// matched `xcap::Window` *before* capturing pixels. Returns `Ok(None)` when `allow` returns
+    /// `false` (e.g. PrivacyGuard rejected a background window that navigated to a sensitive page).
+    pub fn capture_target_window_guarded<F>(
+        &self,
+        target_pid: Option<u32>,
+        app_name_hint: Option<&str>,
+        title_hint: Option<&str>,
+        allow: F,
+    ) -> Result<Option<CapturedFrame>>
+    where
+        F: FnOnce(&str, &str) -> bool,
+    {
         let chosen = Self::find_target_window(target_pid, app_name_hint, title_hint)?;
+        let live_app = chosen.app_name().unwrap_or_default();
+        let live_title = chosen.title().unwrap_or_default();
+        if !allow(&live_app, &live_title) {
+            return Ok(None);
+        }
         let rgba = chosen
             .capture_image()
             .context("failed to capture target window image")?;
@@ -255,6 +277,44 @@ impl DefaultScreenCapturer {
         let stride = orig_w as usize * 4;
         let image_hash = compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
         self.encode_captured_pixels(raw, orig_w, orig_h, stride, false, image_hash)
+            .map(Some)
+    }
+
+    /// Privacy-guarded pure-in-memory target window capture for on-demand OCR.
+    /// Evaluates `allow(live_app, live_title)` on the matched `xcap::Window` before reading pixels
+    /// and NEVER falls back to capturing the full display if window capture fails or is blocked.
+    pub fn capture_target_window_jpeg_in_memory_guarded<F>(
+        &self,
+        target_pid: Option<u32>,
+        app_name_hint: Option<&str>,
+        title_hint: Option<&str>,
+        mut allow: F,
+    ) -> Result<Option<Vec<u8>>>
+    where
+        F: FnMut(&str, &str) -> bool,
+    {
+        let chosen = Self::find_target_window(target_pid, app_name_hint, title_hint)?;
+        let live_app = chosen.app_name().unwrap_or_default();
+        let live_title = chosen.title().unwrap_or_default();
+        if !allow(&live_app, &live_title) {
+            return Ok(None);
+        }
+        let rgba = chosen
+            .capture_image()
+            .context("failed to capture target window image for OCR")?;
+        let (orig_w, orig_h) = rgba.dimensions();
+        let raw = rgba.as_raw();
+        let stride = orig_w as usize * 4;
+        let (rgb, width, height) = downsample_strided_pixels_to_rgb(
+            raw,
+            orig_w,
+            orig_h,
+            4,
+            stride,
+            false,
+            self.max_dimension,
+        );
+        encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality).map(Some)
     }
 
     /// Lightweight pure-in-memory window capture for on-demand OCR (e.g. Anchor Pill browser

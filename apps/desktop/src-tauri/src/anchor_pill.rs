@@ -16,8 +16,8 @@ use perception::{
 use serde::{Deserialize, Serialize};
 use shared_types::{
     ActiveWindowInfo, AnchorLocalModelStatus, AnchorPillMode, AnchorPillPayload,
-    AnchorPillSettings, EmbeddedLlmModelInfo, HudEvent, ModelConfig, ProviderKind,
-    VoiceAppRoutingConfig,
+    AnchorPillSettings, EmbeddedLlmModelInfo, HudCard, HudCardStatus, HudEvent, ModelConfig,
+    ProviderKind, VoiceAppRoutingConfig,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +33,8 @@ const AMBIENT_COLLAPSED_H: f64 = 46.0;
 const AMBIENT_EXPANDED_W: f64 = 424.0;
 const AMBIENT_EXPANDED_H: f64 = 408.0;
 
-const HIGHLIGHT_COLLAPSED_W: f64 = 384.0;
-const HIGHLIGHT_COLLAPSED_H: f64 = 46.0;
+const HIGHLIGHT_COLLAPSED_W: f64 = 112.0;
+const HIGHLIGHT_COLLAPSED_H: f64 = 42.0;
 const HIGHLIGHT_EXPANDED_W: f64 = 424.0;
 const HIGHLIGHT_EXPANDED_H: f64 = 408.0;
 
@@ -71,6 +71,10 @@ pub struct AnchorPillRuntime {
     pub generation: u64,
     pub window_focused: bool,
     pub input_focused: bool,
+    /// Set to `true` once the user explicitly asks/explains or expands a cached answer on the active pill.
+    pub has_user_asked: bool,
+    /// Deduplication key `(pill_id, active_question, answer_markdown)` for the last answer archived to main HUD history.
+    pub last_archived_key: Option<(String, String, String)>,
     pub dwell_task: Option<tauri::async_runtime::JoinHandle<()>>,
     pub ask_task: Option<tauri::async_runtime::JoinHandle<()>>,
     pub preload_task: Option<tauri::async_runtime::JoinHandle<()>>,
@@ -365,22 +369,165 @@ pub fn selection_is_near_point(sel: &SelectedTextInfo, ax_x: f64, ax_y: f64) -> 
         && ax_y <= sel.y + sel.height + margin
 }
 
-/// Strips `<think>...</think>` blocks emitted by local open-source reasoning models (e.g. Qwen3, DeepSeek-R1)
-/// so both JSON parsing and rendered markdown bullets stay crisp and concise.
-pub fn strip_think_blocks(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(start) = rest.find("<think>") {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + "<think>".len()..];
-        if let Some(end) = after_open.find("</think>") {
-            rest = &after_open[end + "</think>".len()..];
-        } else {
-            // Unclosed think block while streaming — omit trailing thought fragment.
-            return out.trim().to_string();
+const THINK_OPEN_TAGS: &[(&str, &str)] = &[
+    ("<think>", "</think>"),
+    ("<thought>", "</thought>"),
+    ("<|thought|>", "<|/thought|>"),
+];
+
+const SPECIAL_CHAT_TOKENS: &[&str] = &[
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|assistant|>",
+    "<|user|>",
+];
+
+fn trailing_partial_tag_len(text: &str, tags: &[&str]) -> usize {
+    let max_probe = tags
+        .iter()
+        .map(|t| t.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0)
+        .min(text.len());
+    for len in (1..=max_probe).rev() {
+        let start = text.len() - len;
+        if !text.is_char_boundary(start) {
+            continue;
+        }
+        let suffix = &text[start..];
+        if tags.iter().any(|tag| tag.starts_with(suffix)) {
+            return len;
         }
     }
-    out.push_str(rest);
+    0
+}
+
+/// Stateful streaming filter that suppresses `<think>...</think>` / `<thought>...</thought>`
+/// reasoning spans and leaked special chat tokens even when tags split across arbitrary token
+/// boundaries (e.g. `"<"`, `"think"`, `">"`).
+#[derive(Debug, Default)]
+pub struct ThinkStreamFilter {
+    in_think: bool,
+    close_tag: &'static str,
+    pending: String,
+    emitted_any: bool,
+}
+
+impl ThinkStreamFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn push_visible(&mut self, out: &mut String, segment: &str) {
+        if segment.is_empty() {
+            return;
+        }
+        if !self.emitted_any {
+            let trimmed = segment.trim_start();
+            if trimmed.is_empty() {
+                return;
+            }
+            out.push_str(trimmed);
+            self.emitted_any = true;
+        } else {
+            out.push_str(segment);
+        }
+    }
+
+    pub fn push(&mut self, delta: &str) -> String {
+        if delta.is_empty() {
+            return String::new();
+        }
+        self.pending.push_str(delta);
+        let mut out = String::new();
+
+        loop {
+            if self.in_think {
+                if let Some(end_idx) = self.pending.find(self.close_tag) {
+                    let after = end_idx + self.close_tag.len();
+                    self.pending.drain(..after);
+                    self.in_think = false;
+                    self.close_tag = "";
+                    continue;
+                }
+                let keep = trailing_partial_tag_len(&self.pending, &[self.close_tag]);
+                let drop_len = self.pending.len().saturating_sub(keep);
+                if drop_len > 0 {
+                    self.pending.drain(..drop_len);
+                }
+                break;
+            }
+
+            // Find earliest opening think tag or leaked special token in `self.pending`.
+            let mut earliest: Option<(usize, usize, Option<&'static str>)> = None;
+            for &(open, close) in THINK_OPEN_TAGS {
+                if let Some(idx) = self.pending.find(open) {
+                    if earliest.is_none_or(|(best, _, _)| idx < best) {
+                        earliest = Some((idx, open.len(), Some(close)));
+                    }
+                }
+            }
+            for &tok in SPECIAL_CHAT_TOKENS {
+                if let Some(idx) = self.pending.find(tok) {
+                    if earliest.is_none_or(|(best, _, _)| idx < best) {
+                        earliest = Some((idx, tok.len(), None));
+                    }
+                }
+            }
+
+            if let Some((idx, tag_len, close_opt)) = earliest {
+                let before = self.pending[..idx].to_string();
+                self.push_visible(&mut out, &before);
+                self.pending.drain(..idx + tag_len);
+                if let Some(close) = close_opt {
+                    self.in_think = true;
+                    self.close_tag = close;
+                }
+                continue;
+            }
+
+            const ALL_OPEN_AND_SPECIAL: &[&str] = &[
+                "<think>",
+                "<thought>",
+                "<|thought|>",
+                "<|im_start|>",
+                "<|im_end|>",
+                "<|endoftext|>",
+                "<|assistant|>",
+                "<|user|>",
+            ];
+            let keep = trailing_partial_tag_len(&self.pending, ALL_OPEN_AND_SPECIAL);
+            let emit_len = self.pending.len().saturating_sub(keep);
+            if emit_len > 0 {
+                let chunk = self.pending[..emit_len].to_string();
+                self.push_visible(&mut out, &chunk);
+                self.pending.drain(..emit_len);
+            }
+            break;
+        }
+
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.in_think || self.pending.is_empty() {
+            self.pending.clear();
+            return String::new();
+        }
+        let rem = std::mem::take(&mut self.pending);
+        let mut out = String::new();
+        self.push_visible(&mut out, &rem);
+        out
+    }
+}
+
+/// Strips `<think>...</think>` / `<thought>...</thought>` blocks and leaked special chat tokens
+/// emitted by local open-source models (e.g. Qwen, DeepSeek-R1) so rendered markdown stays crisp.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut filter = ThinkStreamFilter::new();
+    let mut out = filter.push(raw);
+    out.push_str(&filter.finish());
     out.trim().to_string()
 }
 
@@ -881,11 +1028,126 @@ pub fn sync_after_settings_change(state: &AppState, app: &AppHandle) {
     }
 }
 
+/// Builds a main-HUD history card from a completed (or partially answered) Anchor Pill Q&A.
+pub fn build_anchor_history_card(
+    payload: &AnchorPillPayload,
+    anchor_win: Option<&ActiveWindowInfo>,
+) -> Option<HudCard> {
+    if payload.mode == AnchorPillMode::Hidden {
+        return None;
+    }
+    let question = payload.active_question.trim();
+    let answer = strip_think_blocks(&payload.answer_markdown);
+    if question.is_empty() || answer.is_empty() {
+        return None;
+    }
+
+    let selected = payload
+        .selected_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let title = match payload.mode {
+        AnchorPillMode::Highlight if question.to_ascii_lowercase().starts_with("explain") => {
+            "Explain"
+        }
+        AnchorPillMode::Highlight => "Highlight Ask",
+        AnchorPillMode::Ambient => "Anchor Ask",
+        AnchorPillMode::Hidden => return None,
+    };
+
+    let subtitle = match selected {
+        Some(sel) if question.eq_ignore_ascii_case("explain this") => {
+            Some(format!("“{}”", truncate_clean(sel, 84)))
+        }
+        _ => Some(truncate_clean(question, 96)),
+    };
+
+    let markdown = match selected {
+        Some(sel) => format!("> “{}”\n\n{}", truncate_clean(sel, 240), answer),
+        None => answer,
+    };
+
+    let status = if payload.error.is_some() {
+        HudCardStatus::Error
+    } else {
+        HudCardStatus::Done
+    };
+
+    let mut card = HudCard::new(title, subtitle, markdown, "anchor-pill", status);
+    let mut meta = if let Some(win) = anchor_win {
+        crate::build_card_context_metadata(win, None, None, Some("anchor-pill"))
+    } else {
+        serde_json::json!({
+            "appName": payload.app_name,
+            "windowTitle": payload.window_title,
+            "contextKey": payload.context_key,
+            "targetMode": "anchor-pill",
+        })
+    };
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert(
+            "anchorMode".to_string(),
+            serde_json::json!(match payload.mode {
+                AnchorPillMode::Highlight => "highlight",
+                AnchorPillMode::Ambient => "ambient",
+                AnchorPillMode::Hidden => "hidden",
+            }),
+        );
+        obj.insert("activeQuestion".to_string(), serde_json::json!(question));
+        if let Some(sel) = selected {
+            obj.insert(
+                "selectedText".to_string(),
+                serde_json::json!(truncate_clean(sel, 320)),
+            );
+        }
+    }
+    card.metadata = meta;
+    Some(card)
+}
+
+/// Archives the active Anchor Pill Q&A into the main HUD feed & `activity-log.jsonl`,
+/// deduplicating so archiving on stream completion and again on dismiss never inserts twice.
+fn archive_anchor_qa_to_hud(
+    state: &AppState,
+    payload: &AnchorPillPayload,
+    anchor_win: Option<&ActiveWindowInfo>,
+) {
+    let Some(card) = build_anchor_history_card(payload, anchor_win) else {
+        return;
+    };
+    let dedup_key = (
+        payload.id.clone(),
+        payload.active_question.trim().to_string(),
+        strip_think_blocks(&payload.answer_markdown),
+    );
+    {
+        let mut rt = state.anchor_pill.lock();
+        if rt.last_archived_key.as_ref() == Some(&dedup_key) {
+            return;
+        }
+        rt.last_archived_key = Some(dedup_key);
+    }
+
+    state.upsert_card(card.clone());
+    let _ = state
+        .activity_log_tx
+        .send((card, anchor_win.cloned()));
+}
+
 /// Immediately cancels in-flight dwell/ask tasks and hides the floating pill.
 pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool) {
-    let restore_pid = {
+    let (restore_pid, archive_candidate) = {
         let mut rt = state.anchor_pill.lock();
         rt.cancel_inflight_tasks();
+        let candidate = if rt.has_user_asked {
+            rt.current
+                .clone()
+                .map(|cur| (cur, rt.anchor_window.clone()))
+        } else {
+            None
+        };
         if record_dismissal {
             if let Some(cur) = rt.current.clone() {
                 match cur.mode {
@@ -908,8 +1170,13 @@ pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool)
         rt.user_moved_origin = None;
         rt.window_focused = false;
         rt.input_focused = false;
-        rt.anchor_window.as_ref().and_then(|w| w.pid)
+        rt.has_user_asked = false;
+        (rt.anchor_window.as_ref().and_then(|w| w.pid), candidate)
     };
+
+    if let Some((cur, win_opt)) = archive_candidate {
+        archive_anchor_qa_to_hud(state, &cur, win_opt.as_ref());
+    }
 
     crate::cancel_anchor_pill_dictation(state, true);
 
@@ -1011,20 +1278,48 @@ pub fn is_summarization_question(question: &str, lens: &str) -> bool {
         || q.contains("key takeaways")
 }
 
-fn capture_browser_window_ocr(win: &ActiveWindowInfo) -> Option<String> {
+fn capture_browser_window_ocr(state: &AppState, win: &ActiveWindowInfo) -> Option<String> {
+    let privacy = state.settings.read().privacy.clone();
+    if context_engine::PrivacyGuard::check(win, &privacy).is_some() {
+        return None;
+    }
+    let expected_title = win.window_title.trim().to_string();
+    let is_browser = is_browser_app_name(&win.app_name);
     let capturer = DefaultScreenCapturer {
         max_dimension: 1600,
         jpeg_quality: 82,
         ..Default::default()
     };
     let jpeg = capturer
-        .capture_target_window_jpeg_in_memory(
+        .capture_target_window_jpeg_in_memory_guarded(
             win.pid,
             Some(&win.app_name),
             Some(&win.window_title),
-            Some(win),
+            |live_app, live_title| {
+                let mut probe = win.clone();
+                if !live_app.trim().is_empty() {
+                    probe.app_name = live_app.to_string();
+                }
+                if !live_title.trim().is_empty() {
+                    probe.window_title = live_title.to_string();
+                }
+                if context_engine::PrivacyGuard::check(&probe, &privacy).is_some() {
+                    return false;
+                }
+                // Fail closed if a browser window navigated to a different tab title while URL
+                // privacy rules are configured (we cannot verify the new tab's URL from xcap).
+                if is_browser
+                    && !privacy.blocked_url_patterns.is_empty()
+                    && !expected_title.is_empty()
+                    && !live_title.trim().is_empty()
+                    && live_title.trim() != expected_title
+                {
+                    return false;
+                }
+                true
+            },
         )
-        .ok()?;
+        .ok()??;
     let ocr = DefaultOcrEngine;
     let raw = ocr.extract_text(&jpeg).ok()??;
     let cleaned = clean_browser_ocr_text(&raw);
@@ -1035,21 +1330,60 @@ fn capture_browser_window_ocr(win: &ActiveWindowInfo) -> Option<String> {
     }
 }
 
+/// Strips browser names and Chrome profile suffixes (`- Google Chrome - Sam`, `— Mozilla Firefox`, etc.)
+/// so small local and cloud LLMs never echo browser chrome as content.
+fn clean_page_title(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_end_matches('🔊')
+        .trim_end_matches('🔇')
+        .trim()
+        .to_string();
+    const BROWSER_MARKERS: &[&str] = &[
+        " - Google Chrome",
+        " — Google Chrome",
+        " - Brave",
+        " — Brave",
+        " - Arc",
+        " — Arc",
+        " - Safari",
+        " — Safari",
+        " - Microsoft Edge",
+        " — Microsoft Edge",
+        " — Mozilla Firefox",
+        " - Mozilla Firefox",
+        " - Chromium",
+        " - Vivaldi",
+        " - Opera",
+    ];
+    for marker in BROWSER_MARKERS {
+        if let Some(idx) = s.rfind(marker) {
+            s.truncate(idx);
+            s = s.trim().to_string();
+            break;
+        }
+    }
+    s
+}
+
 fn gather_lightweight_page_context(
     state: &AppState,
     win: &ActiveWindowInfo,
     force_fresh_ocr: bool,
 ) -> String {
     let mut parts = Vec::new();
-    if !win.app_name.trim().is_empty() {
+    let cleaned_title = clean_page_title(&win.window_title);
+    let is_browser = is_browser_app_name(&win.app_name);
+    if !is_browser && !win.app_name.trim().is_empty() {
         parts.push(format!("App: {}", win.app_name.trim()));
     }
-    if !win.window_title.trim().is_empty() {
-        parts.push(format!("Window: {}", win.window_title.trim()));
+    if !cleaned_title.is_empty() {
+        parts.push(format!("Page: {cleaned_title}"));
     }
     if let Some(ref lbl) = win.context_label {
-        if !lbl.trim().is_empty() {
-            parts.push(format!("Context: {}", lbl.trim()));
+        let trimmed = lbl.trim();
+        if !trimmed.is_empty() && !cleaned_title.contains(trimmed) {
+            parts.push(format!("Context: {trimmed}"));
         }
     }
     if let Some(ref url) = win.url {
@@ -1098,7 +1432,7 @@ fn gather_lightweight_page_context(
 
         let browser_ocr = cached_ocr.or_else(|| {
             if state.settings.read().enable_ocr {
-                capture_browser_window_ocr(win)
+                capture_browser_window_ocr(state, win)
             } else {
                 None
             }
@@ -1214,6 +1548,31 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
         if state_bg.anchor_pill.lock().generation != gen {
             return;
         }
+        // Re-check PrivacyGuard after dwell in case privacy rules changed or focus/URL drifted
+        // to a blocked window before the 450ms poller updated `generation`.
+        if state_bg.focused_window_redaction.read().is_some() {
+            return;
+        }
+        let privacy_now = state_bg.settings.read().privacy.clone();
+        if context_engine::PrivacyGuard::check(&win_bg, &privacy_now).is_some() {
+            return;
+        }
+        let live_still_allowed = {
+            let win_check = win_bg.clone();
+            tokio::task::spawn_blocking(move || {
+                let need_url = !privacy_now.blocked_url_patterns.is_empty();
+                let live_win = perception::inspect_focused_window_for_privacy(need_url);
+                if context_engine::PrivacyGuard::check(&live_win, &privacy_now).is_some() {
+                    return false;
+                }
+                win_check.pid.is_none() || live_win.pid == win_check.pid
+            })
+            .await
+            .unwrap_or(false)
+        };
+        if !live_still_allowed || state_bg.anchor_pill.lock().generation != gen {
+            return;
+        }
 
         let (local_status, resolved_local_model) =
             resolve_local_anchor_model(&state_bg, &anchor_cfg.local_model, false).await;
@@ -1321,6 +1680,7 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
                 return;
             }
             rt.anchor_context_text = context_text;
+            rt.has_user_asked = false;
             let p = AnchorPillPayload {
                 id: format!("anchor-{}", Uuid::new_v4()),
                 mode: AnchorPillMode::Ambient,
@@ -1349,7 +1709,12 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
         emit_anchor_state(&app_bg, &payload);
     });
 
-    state.anchor_pill.lock().dwell_task = Some(handle);
+    let mut rt = state.anchor_pill.lock();
+    if rt.generation == gen {
+        rt.dwell_task = Some(handle);
+    } else {
+        handle.abort();
+    }
 }
 
 async fn present_highlight_pill(
@@ -1375,18 +1740,13 @@ async fn present_highlight_pill(
 
     let payload = {
         let mut rt = state_bg.anchor_pill.lock();
-        rt.generation = rt.generation.wrapping_add(1);
-        if let Some(h) = rt.dwell_task.take() {
-            h.abort();
-        }
-        if let Some(h) = rt.ask_task.take() {
-            h.abort();
-        }
+        let _ = rt.cancel_inflight_tasks();
         rt.anchor_window = Some(win.clone());
         rt.anchor_selection = Some(sel.clone());
         rt.anchor_context_text = context_text;
         rt.last_pill_rect = Some(rect);
         rt.user_moved_origin = None;
+        rt.has_user_asked = false;
         let p = AnchorPillPayload {
             id: format!("anchor-{}", Uuid::new_v4()),
             mode: AnchorPillMode::Highlight,
@@ -1395,9 +1755,9 @@ async fn present_highlight_pill(
             context_badge: badge,
             window_title: win.window_title.clone(),
             selected_text: Some(sel.text.clone()),
-            primary_question: format!("Explain \"{}\"", short_sel),
+            primary_question: "Explain this".to_string(),
             secondary_questions: vec![
-                format!("How does \"{}\" apply in this context?", short_sel),
+                "How does this apply in context?".to_string(),
                 "Give a quick concrete example".to_string(),
             ],
             active_question: String::new(),
@@ -1468,10 +1828,24 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
         // Let the target app finalize its selection range (~110ms).
         tokio::time::sleep(Duration::from_millis(110)).await;
 
-        let selected = tokio::task::spawn_blocking(move || inspect_selected_text(pid))
-            .await
-            .ok()
-            .flatten();
+        if state_bg.focused_window_redaction.read().is_some() {
+            return;
+        }
+        let privacy = state_bg.settings.read().privacy.clone();
+        let selected = tokio::task::spawn_blocking(move || {
+            let need_url = !privacy.blocked_url_patterns.is_empty();
+            let live_win = perception::inspect_focused_window_for_privacy(need_url);
+            if context_engine::PrivacyGuard::check(&live_win, &privacy).is_some() {
+                return None;
+            }
+            if live_win.pid != Some(pid) {
+                return None;
+            }
+            inspect_selected_text(pid)
+        })
+        .await
+        .ok()
+        .flatten();
 
         let Some(sel) = selected else {
             // If user clicked elsewhere and cleared selection while a collapsed highlight pill was showing, hide it.
@@ -1559,26 +1933,71 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
         // Give the target app ~90ms to auto-select any word under the cursor on right-click.
         tokio::time::sleep(Duration::from_millis(90)).await;
 
+        if state_bg.focused_window_redaction.read().is_some() {
+            return;
+        }
+        let privacy = state_bg.settings.read().privacy.clone();
+        let win_for_probe = win.clone();
         let target = tokio::task::spawn_blocking(move || {
-            if let Some(mut sel) = inspect_selected_text(pid) {
-                if selection_is_near_point(&sel, ax_x, ax_y) {
-                    sel.mouse_x = ax_x;
-                    sel.mouse_y = ax_y;
-                    return Some(sel);
+            let need_url = !privacy.blocked_url_patterns.is_empty();
+            let live_win = perception::inspect_focused_window_for_privacy(need_url);
+            let live_redacted =
+                context_engine::PrivacyGuard::check(&live_win, &privacy).is_some();
+            if !live_redacted && live_win.pid == Some(pid) {
+                if let Some(mut sel) = inspect_selected_text(pid) {
+                    if selection_is_near_point(&sel, ax_x, ax_y) {
+                        sel.mouse_x = ax_x;
+                        sel.mouse_y = ax_y;
+                        return Some((sel, win_for_probe));
+                    }
                 }
             }
-            inspect_text_at_position(ax_x, ax_y)
+            let hit = inspect_text_at_position(ax_x, ax_y)?;
+            // Enforce PrivacyGuard on the exact clicked window (including visible side-by-side
+            // or secondary-monitor blocked apps such as 1Password or Incognito windows).
+            let hit_win = ActiveWindowInfo {
+                pid: hit.hit_pid,
+                app_name: hit.hit_app_name.clone().unwrap_or_default(),
+                bundle_id: hit
+                    .hit_bundle_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty()),
+                window_title: hit.hit_window_title.clone().unwrap_or_default(),
+                ..Default::default()
+            };
+            if context_engine::PrivacyGuard::check(&hit_win, &privacy).is_some() {
+                return None;
+            }
+            // If the clicked element belongs to the focused app and the focused window is redacted
+            // (e.g. blocked URL pattern), fail closed.
+            if live_redacted && hit.hit_pid == live_win.pid {
+                return None;
+            }
+            // If clicking an unfocused browser window while URL privacy rules are active, fail
+            // closed because `inspect_text_at_position` does not inspect unfocused browser URLs.
+            if is_browser_app_name(&hit_win.app_name)
+                && hit.hit_pid != live_win.pid
+                && !privacy.blocked_url_patterns.is_empty()
+            {
+                return None;
+            }
+            let effective_win = if hit.hit_pid.is_some() && hit.hit_pid != win_for_probe.pid {
+                hit_win
+            } else {
+                win_for_probe
+            };
+            Some((hit, effective_win))
         })
         .await
         .ok()
         .flatten();
 
-        let Some(sel) = target else {
+        let Some((sel, effective_win)) = target else {
             return;
         };
 
         let rect = compute_right_click_rect(&sel, false);
-        present_highlight_pill(&state_bg, &app_bg, win, sel, rect).await;
+        present_highlight_pill(&state_bg, &app_bg, effective_win, sel, rect).await;
     });
 }
 
@@ -1672,9 +2091,14 @@ pub fn set_expanded(
         if !expanded {
             rt.input_focused = false;
             rt.window_focused = false;
-        } else if focus_input {
-            rt.input_focused = true;
-            rt.window_focused = true;
+        } else {
+            if payload.cached && !payload.answer_markdown.trim().is_empty() {
+                rt.has_user_asked = true;
+            }
+            if focus_input {
+                rt.input_focused = true;
+                rt.window_focused = true;
+            }
         }
         let highlight_rect = if payload.mode == AnchorPillMode::Highlight {
             rt.anchor_selection.as_ref().map(|sel| {
@@ -1717,7 +2141,15 @@ pub fn ask_question(
         return state.anchor_pill.lock().current.clone();
     }
 
-    let local_model_cfg = state.settings.read().anchor_pill.local_model.clone();
+    let (local_model_cfg, primary_model_cfg, speak_replies) = {
+        let s = state.settings.read();
+        (
+            s.anchor_pill.local_model.clone(),
+            s.primary_model.clone(),
+            s.speak_agent_replies,
+        )
+    };
+    state.stop_tts_playback();
 
     let (payload, rect, gen, context_text, selected_text, app_name, win_title, anchor_win) = {
         let mut rt = state.anchor_pill.lock();
@@ -1745,8 +2177,22 @@ pub fn ask_question(
             cur.streaming = false;
             cur.error = None;
             let p = cur.clone();
+            let cached_win = rt.anchor_window.clone();
+            rt.has_user_asked = true;
             drop(rt);
             emit_anchor_state(app, &p);
+            archive_anchor_qa_to_hud(state, &p, cached_win.as_ref());
+            let in_call = state.call_mode_active.load(Ordering::Relaxed);
+            let in_active_meeting =
+                context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
+                    .is_some();
+            if speak_replies && !in_call && !in_active_meeting {
+                let tts_cfg = state.tts_speak_config();
+                if perception::speak_tts_markdown_reply_with_config(&p.answer_markdown, &tts_cfg) > 0
+                {
+                    state.notify_tts_started(Some(p.id.clone()));
+                }
+            }
             return Some(p);
         }
 
@@ -1757,6 +2203,7 @@ pub fn ask_question(
         cur.streaming = true;
         cur.answer_markdown.clear();
         let p = cur.clone();
+        rt.has_user_asked = true;
         let r = if p.mode == AnchorPillMode::Highlight {
             rt.anchor_selection.as_ref().map(|sel| {
                 let (def_x, def_y, w, h) = compute_highlight_rect(sel, true);
@@ -1798,33 +2245,57 @@ pub fn ask_question(
     let pill_id = payload.id.clone();
 
     let handle = tauri::async_runtime::spawn(async move {
-        let (local_status, resolved_cfg) =
-            resolve_local_anchor_model(&state_bg, &local_model_cfg, false).await;
+        // For explicit user-triggered Explain / Ask clicks, prefer the user's configured primary
+        // model (e.g. gpt-4o / Claude / Gemini) when an API key is already set — it gives far
+        // deeper, clearer explanations than a tiny 1.5B GGUF. Background ambient dwell remains
+        // 100% local, and we always fall back to local GGUF/Ollama if no cloud key is present.
+        let primary_key = state_bg
+            .secrets
+            .get_for_provider(&primary_model_cfg.provider);
+        let primary_is_cloud_with_key = matches!(
+            primary_model_cfg.provider,
+            ProviderKind::OpenAi | ProviderKind::Anthropic | ProviderKind::Gemini
+        ) && primary_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| !k.is_empty());
 
-        let Some(mut cfg) = resolved_cfg else {
-            let final_payload = {
-                let mut rt = state_bg.anchor_pill.lock();
-                if rt.generation != gen {
-                    return;
-                }
-                let Some(cur) = rt.current.as_mut() else {
-                    return;
+        let (mut cfg, api_key_for_call) = if primary_is_cloud_with_key {
+            (primary_model_cfg.clone(), primary_key)
+        } else {
+            let (local_status, resolved_cfg) =
+                resolve_local_anchor_model(&state_bg, &local_model_cfg, false).await;
+
+            let Some(local_cfg) = resolved_cfg else {
+                let final_payload = {
+                    let mut rt = state_bg.anchor_pill.lock();
+                    if rt.generation != gen {
+                        return;
+                    }
+                    let Some(cur) = rt.current.as_mut() else {
+                        return;
+                    };
+                    cur.streaming = false;
+                    cur.api_key_configured = false;
+                    cur.answer_markdown = local_setup_markdown(&local_model_cfg, &local_status);
+                    cur.error = local_status.error.clone();
+                    cur.clone()
                 };
-                cur.streaming = false;
-                cur.api_key_configured = false;
-                cur.answer_markdown = local_setup_markdown(&local_model_cfg, &local_status);
-                cur.error = local_status.error.clone();
-                cur.clone()
+                emit_anchor_state(&app_bg, &final_payload);
+                return;
             };
-            emit_anchor_state(&app_bg, &final_payload);
-            return;
+            (local_cfg, None)
         };
 
         cfg.max_tokens = cfg.max_tokens.min(600);
         cfg.temperature = 0.25;
 
-        // Gather page context lazily on demand (highlight pills & ambient cache hits skip OCR
-        // until the user actually asks) and refresh visible webpage OCR for browsers.
+        // Unconditionally re-check PrivacyGuard before sending cached or fresh context to the LLM,
+        // and lazily gather page context / browser OCR when allowed.
+        enum AnchorAskContextOutcome {
+            Ready(String),
+            PrivacyBlocked,
+        }
         let effective_context = if let Some(ref win) = anchor_win {
             let prefer_ocr = state_bg
                 .adapter_registry
@@ -1832,56 +2303,109 @@ pub fn ask_question(
                 .context
                 .prefer_ocr_over_ax
                 || is_browser_app_name(&win.app_name);
-            if prefer_ocr || context_text.trim().is_empty() {
-                let st_ctx = state_bg.clone();
-                let win_ctx = win.clone();
-                let fresh = tokio::task::spawn_blocking(move || {
-                    gather_lightweight_page_context(&st_ctx, &win_ctx, prefer_ocr)
-                })
-                .await
-                .unwrap_or_default();
-                if !fresh.trim().is_empty()
-                    && (!prefer_ocr
-                        || fresh.contains("[Visible Webpage Text (OCR)]")
-                        || context_text.trim().is_empty())
-                {
-                    let mut rt = state_bg.anchor_pill.lock();
-                    if rt.generation == gen {
-                        rt.anchor_context_text = fresh.clone();
-                    }
-                    fresh
-                } else {
-                    context_text
+            let need_refresh = prefer_ocr || context_text.trim().is_empty();
+            let st_ctx = state_bg.clone();
+            let win_ctx = win.clone();
+            let own_pid = std::process::id();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let privacy = st_ctx.settings.read().privacy.clone();
+                if context_engine::PrivacyGuard::check(&win_ctx, &privacy).is_some() {
+                    return AnchorAskContextOutcome::PrivacyBlocked;
                 }
-            } else {
-                context_text
+                if st_ctx.focused_window_redaction.read().is_some() {
+                    return AnchorAskContextOutcome::PrivacyBlocked;
+                }
+                let need_url = !privacy.blocked_url_patterns.is_empty();
+                let live_win = perception::inspect_focused_window_for_privacy(need_url);
+                if live_win.pid != Some(own_pid)
+                    && context_engine::PrivacyGuard::check(&live_win, &privacy).is_some()
+                {
+                    return AnchorAskContextOutcome::PrivacyBlocked;
+                }
+                if !need_refresh {
+                    return AnchorAskContextOutcome::Ready(String::new());
+                }
+                AnchorAskContextOutcome::Ready(gather_lightweight_page_context(
+                    &st_ctx, &win_ctx, prefer_ocr,
+                ))
+            })
+            .await
+            .unwrap_or(AnchorAskContextOutcome::Ready(String::new()));
+
+            match outcome {
+                AnchorAskContextOutcome::PrivacyBlocked => {
+                    clear_and_hide(&state_bg, &app_bg, false);
+                    return;
+                }
+                AnchorAskContextOutcome::Ready(fresh) => {
+                    if need_refresh
+                        && !fresh.trim().is_empty()
+                        && (!prefer_ocr
+                            || fresh.contains("[Visible Webpage Text (OCR)]")
+                            || context_text.trim().is_empty())
+                    {
+                        let mut rt = state_bg.anchor_pill.lock();
+                        if rt.generation == gen {
+                            rt.anchor_context_text = fresh.clone();
+                        }
+                        fresh
+                    } else {
+                        context_text
+                    }
+                }
             }
         } else {
             context_text
         };
 
+        let in_call = state_bg.call_mode_active.load(Ordering::Relaxed);
+        let in_active_meeting =
+            context_engine::detect_active_meeting_from_activity(&state_bg.computer_activity.read())
+                .is_some();
+        let should_speak = speak_replies && !in_call && !in_active_meeting;
+        let tts_cfg = if should_speak {
+            state_bg.tts_speak_config()
+        } else {
+            perception::TtsSpeakConfig::default()
+        };
+
         let is_summary = is_summarization_question(&trimmed_q, &lens);
         let system_prompt = if is_summary {
-            "You are a fast, ultra-scannable local Anchor Pill summarizer.\nSummarize the actual main content of the page (ignore browser tabs, bookmarks, nav menus, and UI chrome). Cite concrete facts, claims, or figures directly from the visible text.\nFormat: 3-4 crisp markdown bullets (<= 135 words total) with **bold** lead-ins covering: main thesis, key details/evidence, and takeaway. No preamble or filler.".to_string()
+            "You are a sharp, conversational reading companion summarizing the page for a user who may be listening aloud.\nSummarize the actual substance of the page (ignore browser tabs, bookmarks, nav menus, and UI chrome). Cite concrete ideas, facts, or takeaways directly from the visible text.\nFormat: 3 crisp markdown bullets (<= 135 words total) with **bold** lead-ins covering the core idea, key detail/example, and takeaway. Start immediately with the first `- ` bullet. Never repeat the browser name or page title, never narrate UI chrome, and never output thinking tags.".to_string()
         } else {
             let lens_hint = match lens.as_str() {
-                "explain" => "Explain the highlighted term or snippet clearly in plain language first, then tie it directly to the surrounding page.",
-                "inContext" => "Focus strictly on why this highlighted snippet matters in the specific file, article, or thread shown.",
-                _ => "Answer the user's question directly using the visible page content (ignore browser chrome/tabs/menus).",
+                "explain" => "Explain the highlighted concept like a sharp colleague sitting next to the user. NEVER just reword or repeat the highlighted sentence, and NEVER copy the page title or browser name. Give: (1) **How it works:** plain-English intuition + a concrete 1-sentence real-world example, (2) **In this page:** how it connects to the surrounding concepts on screen, and (3) **Takeaway:** the practical mental model, implication, or defense.",
+                "inContext" => "Focus strictly on why this highlighted snippet matters in the specific article, training page, file, or thread shown — never restate the quote or browser title.",
+                _ => "Answer the user's question directly and insightfully using the visible page content. Never narrate browser UI ('You are looking at Chrome...'), never repeat the tab title, and never end with filler like 'Feel free to ask!'.",
             };
             format!(
-                "You are a fast, ultra-scannable local Anchor Pill assistant. {lens_hint}\nFormat: 3 crisp markdown bullets (<= 120 words total) with **bold** lead-ins and inline `code` when helpful. No preamble or filler."
+                "You are a sharp, concise on-screen companion whose answers are also read aloud so the user can understand without reading closely. {lens_hint}\nFormat: 3 crisp markdown bullets (<= 130 words total) with **bold** lead-ins and natural spoken prose (avoid raw URLs). Start immediately with the first `- ` bullet. Never echo prompt labels or thinking tags, and respond in English unless the highlighted text is in another language."
             )
         };
 
-        let mut user_text =
-            format!("Question: {trimmed_q}\nActive App: {app_name}\nWindow: {win_title}");
-        if let Some(sel) = selected_text {
-            user_text.push_str(&format!("\nHighlighted Text: \"{}\"", sel));
-        }
+        let clean_title = clean_page_title(&win_title);
+        let mut user_text = if let Some(ref sel) = selected_text {
+            let mut body = format!("Highlighted text: \"{sel}\"");
+            if !trimmed_q.eq_ignore_ascii_case("explain this") {
+                body.push_str(&format!("\nQuestion: {trimmed_q}"));
+            }
+            if !clean_title.is_empty() {
+                body.push_str(&format!("\nTopic / page: {clean_title}"));
+            }
+            body
+        } else if !clean_title.is_empty() {
+            format!("Question: {trimmed_q}\nTopic / page: {clean_title}")
+        } else {
+            format!("Question: {trimmed_q} ({app_name})")
+        };
         if !effective_context.trim().is_empty() {
-            user_text.push_str("\n\n[Page Context]\n");
-            user_text.push_str(&truncate_clean(&effective_context, 5200));
+            let ctx_limit = if lens == "explain" && selected_text.is_some() {
+                2800
+            } else {
+                5200
+            };
+            user_text.push_str("\n\n[Surrounding Page Context]\n");
+            user_text.push_str(&truncate_clean(&effective_context, ctx_limit));
         }
 
         let msg = VisionMessage {
@@ -1892,9 +2416,14 @@ pub fn ask_question(
         };
 
         let buf = Arc::new(Mutex::new(String::new()));
-        let in_think = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream_filter = Arc::new(Mutex::new(ThinkStreamFilter::new()));
+        let tts_chunker = Arc::new(Mutex::new(perception::SpeechStreamChunker::new()));
+        let tts_started = Arc::new(AtomicBool::new(false));
         let buf_cb = buf.clone();
-        let think_cb = in_think.clone();
+        let filter_cb = stream_filter.clone();
+        let tts_chunker_cb = tts_chunker.clone();
+        let tts_started_cb = tts_started.clone();
+        let tts_cfg_cb = tts_cfg.clone();
         let app_cb = app_bg.clone();
         let state_cb = state_bg.clone();
         let pid_cb = pill_id.clone();
@@ -1919,52 +2448,108 @@ pub fn ask_question(
                 cfg.max_tokens,
                 cancel_flag,
                 move |delta| {
-                    if state_cb.anchor_pill.lock().generation != gen {
-                        cancel_cb.store(true, Ordering::Relaxed);
-                        return;
-                    }
                     buf_cb.lock().push_str(delta);
-                    if delta.contains("<think>") {
-                        think_cb.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                    if think_cb.load(Ordering::Relaxed) {
-                        if let Some((_, after)) = delta.split_once("</think>") {
-                            think_cb.store(false, Ordering::Relaxed);
-                            if !after.is_empty() {
-                                emit_anchor_delta(&app_cb, &pid_cb, after);
+                    let visible = filter_cb.lock().push(delta);
+                    {
+                        let mut rt = state_cb.anchor_pill.lock();
+                        if rt.generation != gen {
+                            cancel_cb.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        if !visible.is_empty() {
+                            if let Some(cur) = rt.current.as_mut() {
+                                cur.answer_markdown.push_str(&visible);
                             }
                         }
-                        return;
                     }
-                    emit_anchor_delta(&app_cb, &pid_cb, delta);
+                    if !visible.is_empty() {
+                        emit_anchor_delta(&app_cb, &pid_cb, &visible);
+                        if should_speak {
+                            let chunks = tts_chunker_cb.lock().push_delta(&visible);
+                            for chunk in chunks {
+                                if perception::speak_tts_chunk_with_config(&chunk, &tts_cfg_cb)
+                                    && !tts_started_cb.swap(true, Ordering::SeqCst)
+                                {
+                                    state_cb.notify_tts_started(Some(pid_cb.clone()));
+                                }
+                            }
+                        }
+                    }
                 },
             )
             .await
         } else {
-            stream_completion(&cfg, None, &msg, move |delta| {
-                if state_cb.anchor_pill.lock().generation != gen {
-                    return;
-                }
+            stream_completion(&cfg, api_key_for_call.as_deref(), &msg, move |delta| {
                 buf_cb.lock().push_str(delta);
-                // Suppress raw `<think>...</think>` reasoning spans during live streaming.
-                if delta.contains("<think>") {
-                    think_cb.store(true, Ordering::Relaxed);
-                    return;
-                }
-                if think_cb.load(Ordering::Relaxed) {
-                    if let Some((_, after)) = delta.split_once("</think>") {
-                        think_cb.store(false, Ordering::Relaxed);
-                        if !after.is_empty() {
-                            emit_anchor_delta(&app_cb, &pid_cb, after);
+                let visible = filter_cb.lock().push(delta);
+                {
+                    let mut rt = state_cb.anchor_pill.lock();
+                    if rt.generation != gen {
+                        return;
+                    }
+                    if !visible.is_empty() {
+                        if let Some(cur) = rt.current.as_mut() {
+                            cur.answer_markdown.push_str(&visible);
                         }
                     }
-                    return;
                 }
-                emit_anchor_delta(&app_cb, &pid_cb, delta);
+                if !visible.is_empty() {
+                    emit_anchor_delta(&app_cb, &pid_cb, &visible);
+                    if should_speak {
+                        let chunks = tts_chunker_cb.lock().push_delta(&visible);
+                        for chunk in chunks {
+                            if perception::speak_tts_chunk_with_config(&chunk, &tts_cfg_cb)
+                                && !tts_started_cb.swap(true, Ordering::SeqCst)
+                            {
+                                state_cb.notify_tts_started(Some(pid_cb.clone()));
+                            }
+                        }
+                    }
+                }
             })
             .await
         };
+
+        let tail = stream_filter.lock().finish();
+        if !tail.is_empty() {
+            let still_current = {
+                let mut rt = state_bg.anchor_pill.lock();
+                if rt.generation == gen {
+                    if let Some(cur) = rt.current.as_mut() {
+                        cur.answer_markdown.push_str(&tail);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if still_current {
+                emit_anchor_delta(&app_bg, &pill_id, &tail);
+                if should_speak {
+                    let chunks = tts_chunker.lock().push_delta(&tail);
+                    for chunk in chunks {
+                        if perception::speak_tts_chunk_with_config(&chunk, &tts_cfg)
+                            && !tts_started.swap(true, Ordering::SeqCst)
+                        {
+                            state_bg.notify_tts_started(Some(pill_id.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if should_speak && res.is_ok() {
+            let still_current = state_bg.anchor_pill.lock().generation == gen;
+            if still_current {
+                let fin_chunks = tts_chunker.lock().finish();
+                for chunk in fin_chunks {
+                    if perception::speak_tts_chunk_with_config(&chunk, &tts_cfg)
+                        && !tts_started.swap(true, Ordering::SeqCst)
+                    {
+                        state_bg.notify_tts_started(Some(pill_id.clone()));
+                    }
+                }
+            }
+        }
 
         let final_payload = {
             let mut rt = state_bg.anchor_pill.lock();
@@ -1997,9 +2582,17 @@ pub fn ask_question(
         };
 
         emit_anchor_state(&app_bg, &final_payload);
+        archive_anchor_qa_to_hud(&state_bg, &final_payload, anchor_win.as_ref());
     });
 
-    state.anchor_pill.lock().ask_task = Some(handle);
+    {
+        let mut rt = state.anchor_pill.lock();
+        if rt.generation == gen {
+            rt.ask_task = Some(handle);
+        } else {
+            handle.abort();
+        }
+    }
     Some(payload)
 }
 
@@ -2358,6 +2951,7 @@ mod tests {
             height: 20.0,
             mouse_x: 470.0,
             mouse_y: 310.0,
+            ..Default::default()
         };
         let (x, y, w, h) = compute_highlight_rect(&mid_sel, false);
         assert_eq!(w, HIGHLIGHT_COLLAPSED_W);
@@ -2385,6 +2979,7 @@ mod tests {
             height: 18.0,
             mouse_x: 640.0,
             mouse_y: 428.0,
+            ..Default::default()
         };
         let (x, y, w, h) = compute_right_click_rect(&word, false);
         assert_eq!(w, HIGHLIGHT_COLLAPSED_W);
@@ -2636,29 +3231,30 @@ mod tests {
 
     #[test]
     fn anchor_window_move_updates_hit_rect_and_records_user_drag() {
-        let mut rt = AnchorPillRuntime::default();
-        rt.current = Some(AnchorPillPayload {
-            id: "pill-1".to_string(),
-            mode: AnchorPillMode::Highlight,
-            context_key: "chrome:docs".to_string(),
-            app_name: "Google Chrome".to_string(),
-            context_badge: "Google Chrome".to_string(),
-            window_title: "Docs".to_string(),
-            selected_text: Some("CRDT".to_string()),
-            primary_question: "Explain CRDT".to_string(),
-            secondary_questions: vec![],
-            active_question: String::new(),
-            answer_markdown: String::new(),
-            cached: false,
-            streaming: false,
-            expanded: false,
-            api_key_configured: true,
-            error: None,
-        });
-        rt.last_pill_rect = Some((100.0, 200.0, 340.0, 46.0));
-
-        // Programmatic move updates last_pill_rect but must NOT mark user_moved_origin.
-        rt.last_programmatic_move_at = Some(Instant::now());
+        let mut rt = AnchorPillRuntime {
+            current: Some(AnchorPillPayload {
+                id: "pill-1".to_string(),
+                mode: AnchorPillMode::Highlight,
+                context_key: "chrome:docs".to_string(),
+                app_name: "Google Chrome".to_string(),
+                context_badge: "Google Chrome".to_string(),
+                window_title: "Docs".to_string(),
+                selected_text: Some("CRDT".to_string()),
+                primary_question: "Explain CRDT".to_string(),
+                secondary_questions: vec![],
+                active_question: String::new(),
+                answer_markdown: String::new(),
+                cached: false,
+                streaming: false,
+                expanded: false,
+                api_key_configured: true,
+                error: None,
+            }),
+            last_pill_rect: Some((100.0, 200.0, 340.0, 46.0)),
+            // Programmatic move updates last_pill_rect but must NOT mark user_moved_origin.
+            last_programmatic_move_at: Some(Instant::now()),
+            ..Default::default()
+        };
         apply_anchor_window_moved(&mut rt, 400, 500, 2.0);
         assert_eq!(rt.last_pill_rect, Some((200.0, 250.0, 340.0, 46.0)));
         assert_eq!(rt.user_moved_origin, None);
@@ -2668,5 +3264,89 @@ mod tests {
         apply_anchor_window_moved(&mut rt, 1200, 840, 2.0);
         assert_eq!(rt.last_pill_rect, Some((600.0, 420.0, 340.0, 46.0)));
         assert_eq!(rt.user_moved_origin, Some((600.0, 420.0)));
+    }
+
+    #[test]
+    fn think_stream_filter_strips_split_token_tags_and_special_tokens() {
+        let mut filter = ThinkStreamFilter::new();
+        let chunks = [
+            "<", "thi", "nk>", "internal reasoning ", "with <angle", " brackets>",
+            "</", "think", ">\n\n", "- **What it is:** ", "a < b", "<|im_end|>",
+        ];
+        let mut streamed = String::new();
+        for c in chunks {
+            streamed.push_str(&filter.push(c));
+        }
+        streamed.push_str(&filter.finish());
+        assert_eq!(streamed, "- **What it is:** a < b");
+
+        // Inline tag + trailing answer in a single delta
+        let mut inline = ThinkStreamFilter::new();
+        let out = inline.push("<think>hidden</think>  - **Clean:** answer");
+        assert_eq!(out + &inline.finish(), "- **Clean:** answer");
+    }
+
+    #[test]
+    fn build_anchor_history_card_preserves_highlight_quote_and_context_metadata() {
+        let win = sample_window("Google Chrome", "Secure Code Training", 1440, 900);
+        let payload = AnchorPillPayload {
+            id: "pill-42".to_string(),
+            mode: AnchorPillMode::Highlight,
+            context_key: "app:google chrome".to_string(),
+            app_name: "Google Chrome".to_string(),
+            context_badge: "Google Chrome · \"CSRF\"".to_string(),
+            window_title: "Secure Code Training".to_string(),
+            selected_text: Some("Cross-Site Request Forgery (CSRF)".to_string()),
+            primary_question: "Explain this".to_string(),
+            secondary_questions: vec![],
+            active_question: "Explain this".to_string(),
+            answer_markdown: "- **CSRF:** tricks an authenticated browser into issuing unwanted requests.".to_string(),
+            cached: false,
+            streaming: false,
+            expanded: true,
+            api_key_configured: true,
+            error: None,
+        };
+
+        let card = build_anchor_history_card(&payload, Some(&win)).expect("should build card");
+        assert_eq!(card.title, "Explain");
+        assert_eq!(card.source, "anchor-pill");
+        assert_eq!(card.status, HudCardStatus::Done);
+        assert_eq!(
+            card.subtitle.as_deref(),
+            Some("“Cross-Site Request Forgery (CSRF)”")
+        );
+        assert!(card.markdown.starts_with("> “Cross-Site Request Forgery (CSRF)”\n\n- **CSRF:**"));
+        assert_eq!(
+            card.metadata.get("appName").and_then(|v| v.as_str()),
+            Some("Google Chrome")
+        );
+        assert_eq!(
+            card.metadata.get("anchorMode").and_then(|v| v.as_str()),
+            Some("highlight")
+        );
+
+        // Unanswered payload must not create a history card.
+        let mut unanswered = payload.clone();
+        unanswered.answer_markdown.clear();
+        assert!(build_anchor_history_card(&unanswered, Some(&win)).is_none());
+    }
+
+    #[test]
+    fn clean_page_title_strips_browser_and_profile_suffixes() {
+        assert_eq!(
+            clean_page_title(
+                "Systems Design 101: Distributed Consensus - Acme Learning - Google Chrome - Sam"
+            ),
+            "Systems Design 101: Distributed Consensus - Acme Learning"
+        );
+        assert_eq!(
+            clean_page_title("PyTorch: A Reference Language - YouTube 🔊 - Google Chrome"),
+            "PyTorch: A Reference Language - YouTube 🔊"
+        );
+        assert_eq!(
+            clean_page_title("Rust Book — Mozilla Firefox"),
+            "Rust Book"
+        );
     }
 }

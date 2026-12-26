@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod capture;
 pub mod diarization;
+pub mod fast_action;
 pub mod linux_a11y;
 #[cfg(target_os = "macos")]
 pub mod macos_ffi;
@@ -9,6 +10,7 @@ pub mod platform_window;
 pub mod process_tree;
 pub mod silero_vad;
 pub mod smart_turn;
+pub mod tts;
 pub mod voice_dataset;
 pub mod voice_prompt;
 pub mod whisper;
@@ -16,10 +18,12 @@ pub mod window;
 pub mod zoom_speaker;
 
 pub use audio::{
-    compute_rms, dedup_overlap_prefix, effective_mic_vad_threshold, encode_pcm_16khz_to_wav,
-    encode_pcm_to_wav_16khz, is_record_stt_noise, list_input_devices, passes_silero_speech_gate,
-    process_mic_pcm, process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample,
-    transcribe_wav, transcribe_wav_with_context, transcribe_wav_with_progress, AudioRecorderHandle,
+    check_always_on_wake_rms, compute_rms, dedup_overlap_prefix, effective_mic_vad_threshold,
+    encode_pcm_16khz_to_wav, encode_pcm_16khz_to_wav_base64, encode_pcm_to_wav_16khz,
+    is_record_stt_noise, list_input_devices,
+    passes_always_on_wake_gate, passes_silero_speech_gate, process_mic_pcm,
+    process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample, transcribe_wav,
+    transcribe_wav_with_context, transcribe_wav_with_progress, AudioRecorderHandle,
     CallSessionState, CallSessionTracker, DefaultSystemAudioCapturer, EchoDeduplicator,
     MicLevelTracker, RecordAudioChunker, RecoveryAction, SegmentDisposition, StreamRecoveryPolicy,
     SystemAudioCapturer, SystemAudioHandle, SystemAudioStatus, DEV_RING_CAPACITY_SAMPLES,
@@ -32,6 +36,13 @@ pub use capture::{
 pub use diarization::{
     ensure_coreml_speaker_model, find_cached_coreml_speaker_model, HybridSpeakerEmbedder,
     VoiceprintStore,
+};
+pub use fast_action::{
+    encode_jpeg_base64, execute_click_at, execute_scroll_at, list_ax_interactive_elements,
+    match_ax_elements, match_ocr_boxes, ocr_boxes_from_image_bytes, parse_explicit_fast_action,
+    parse_fast_action_command, parse_vlm_grounding_json, resolve_visual_target_local, AxUiElement,
+    FastActionCommand, FastActionTier, LocalTargetResolution, MouseButtonKind, OcrTextBox,
+    ResolvedVisualTarget, ScreenRect, AUTO_EXECUTE_MIN_CONFIDENCE, SUGGEST_MIN_CONFIDENCE,
 };
 pub use ocr::{DefaultOcrEngine, OcrEngine};
 pub use process_tree::{
@@ -54,6 +65,14 @@ pub use silero_vad::{
 pub use smart_turn::{
     clear_smart_turn_cache, ensure_smart_turn_model, find_cached_smart_turn_model,
     is_smart_turn_available, predict_smart_turn_eou, SMART_TURN_FILENAME,
+};
+pub use tts::{
+    clean_text_for_speech, is_speaking as is_tts_speaking,
+    is_speaking_or_recent as is_tts_speaking_or_recent, speak_chunk as speak_tts_chunk,
+    speak_chunk_with_config as speak_tts_chunk_with_config,
+    speak_markdown_reply as speak_tts_markdown_reply,
+    speak_markdown_reply_with_config as speak_tts_markdown_reply_with_config, stop as stop_tts,
+    SpeechStreamChunker, TtsSpeakConfig, DEFAULT_TTS_RATE,
 };
 pub use voice_dataset::{
     default_voice_dataset_dir, LearnedVocabEntry, NewVoiceClipInput, VoiceClipRecord,

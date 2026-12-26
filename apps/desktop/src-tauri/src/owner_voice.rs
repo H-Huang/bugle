@@ -17,10 +17,14 @@ use dictation_core::diarization::{
 };
 use shared_types::{
     HudCardStatus, HudEvent, OwnerVoiceSampleResult, OwnerVoiceTestResult, OwnerVoiceprintStatus,
+    VoiceState,
 };
 use tauri::State;
 
-use crate::{save_settings, spawn_speaker_model_ensure, sync_diarizer_backend, AppState, VOICEPRINT_IO_LOCK};
+use crate::{
+    save_latest_settings, spawn_speaker_model_ensure, sync_diarizer_backend, AppState,
+    VOICEPRINT_IO_LOCK,
+};
 
 /// Refreshes the in-RAM cached owner voiceprint for the currently active speaker backend.
 pub fn refresh_owner_voiceprint_cache(state: &AppState) {
@@ -68,7 +72,8 @@ pub fn build_owner_voiceprint_status(state: &AppState) -> OwnerVoiceprintStatus 
         )
     };
 
-    let enrollment_clips_saved = state.voice_dataset.count_enrollment_clips();
+    let enrollment_clips = state.voice_dataset.list_enrollment_clips();
+    let enrollment_clips_saved = enrollment_clips.len();
     let dataset_dir = state.voice_dataset.root_dir().to_string_lossy().into_owned();
 
     OwnerVoiceprintStatus {
@@ -83,6 +88,7 @@ pub fn build_owner_voiceprint_status(state: &AppState) -> OwnerVoiceprintStatus 
         strict_manual,
         enrollment_clips_saved,
         dataset_dir,
+        enrollment_clips,
     }
 }
 
@@ -141,6 +147,13 @@ pub fn verify_owner_pcm(
 }
 
 async fn stop_conflicting_mic_sessions_for_enrollment(state: &AppState) {
+    state.ptt_toggle_active.store(false, Ordering::Relaxed);
+    *state.ptt_pressed_at.lock() = None;
+    state.ptt_release_pending.store(false, Ordering::SeqCst);
+    state.voice_session_gen.fetch_add(1, Ordering::SeqCst);
+    crate::abort_ask_keyword_listener(state);
+    crate::cancel_anchor_pill_dictation(state, false);
+    crate::cancel_prompt_bar_dictation(state, false);
     let live_sess = state.live_dictation.lock().take();
     if let Some(sess) = live_sess {
         sess.stop_flag.store(true, Ordering::Relaxed);
@@ -148,19 +161,19 @@ async fn stop_conflicting_mic_sessions_for_enrollment(state: &AppState) {
         let _ = sess.handle.await;
         state.finish_card(&card_id, HudCardStatus::Done, None);
     }
-    if state.audio.is_recording() {
+    if !crate::is_voice_send_shortcut_needed(state) {
+        crate::set_cancel_auto_send_hotkey_armed(state, false);
+        crate::set_ask_send_hotkey_armed(state, false);
+    }
+    if state.audio.is_recording() && state.voice_flag.lock().is_none() {
         let audio = state.audio.clone();
         let _ = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz()).await;
     }
-}
-
-struct EnrollmentCaptureGuard<'a>(&'a AppState);
-impl Drop for EnrollmentCaptureGuard<'_> {
-    fn drop(&mut self) {
-        self.0
-            .owner_enroll_capture_active
-            .store(false, Ordering::SeqCst);
-    }
+    let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+        state: VoiceState::Idle,
+        level: 0.0,
+        message: None,
+    });
 }
 
 #[tauri::command]
@@ -179,32 +192,67 @@ pub async fn get_owner_voiceprint_status(
 #[tauri::command]
 pub async fn start_owner_voice_capture(state: State<'_, AppState>) -> Result<(), String> {
     let st = state.inner();
+    if st.voice_flag.lock().is_some() {
+        return Err(
+            "Finish or cancel the active voice bug report before recording a voiceprint sample."
+                .to_string(),
+        );
+    }
     if !st.call_embedder.is_neural_active() {
         spawn_speaker_model_ensure(st.clone());
     }
     // Pause Always-On Voice watcher & abort any active live dictation before opening enrollment mic.
     st.owner_enroll_capture_active
         .store(true, Ordering::SeqCst);
+    // RAII guard ensures `owner_enroll_capture_active` is cleared on ANY error path (including
+    // `spawn_blocking` JoinError or cancellation) unless `audio.start()` succeeds.
+    struct StartEnrollmentGuard<'a>(&'a AppState, bool);
+    impl Drop for StartEnrollmentGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0
+                    .owner_enroll_capture_active
+                    .store(false, Ordering::SeqCst);
+            }
+        }
+    }
+    let mut start_guard = StartEnrollmentGuard(st, true);
     stop_conflicting_mic_sessions_for_enrollment(st).await;
+
+    if st.voice_flag.lock().is_some()
+        || !st.owner_enroll_capture_active.load(Ordering::SeqCst)
+    {
+        return Err(
+            "Voice enrollment capture was interrupted — please try recording again.".to_string(),
+        );
+    }
 
     let audio = st.audio.clone();
     let res = tokio::task::spawn_blocking(move || audio.start())
         .await
         .map_err(|e| format!("enrollment mic worker error: {e}"))?;
     if let Err(err) = res {
-        st.owner_enroll_capture_active
-            .store(false, Ordering::SeqCst);
         return Err(format!("Failed to start microphone capture: {err}"));
     }
+    if st.voice_flag.lock().is_some()
+        || !st.owner_enroll_capture_active.load(Ordering::SeqCst)
+    {
+        if st.voice_flag.lock().is_none() {
+            let audio = st.audio.clone();
+            let _ = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz()).await;
+        }
+        return Err(
+            "Voice enrollment capture was interrupted — please try recording again.".to_string(),
+        );
+    }
+    start_guard.1 = false;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn cancel_owner_voice_capture(state: State<'_, AppState>) -> Result<(), String> {
     let st = state.inner();
-    st.owner_enroll_capture_active
-        .store(false, Ordering::SeqCst);
-    if st.audio.is_recording() {
+    if st.owner_enroll_capture_active.swap(false, Ordering::SeqCst) && st.audio.is_recording() {
         let audio = st.audio.clone();
         let _ = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz()).await;
     }
@@ -218,7 +266,9 @@ pub async fn finish_owner_voice_sample(
     save_for_training: Option<bool>,
 ) -> Result<OwnerVoiceSampleResult, String> {
     let st = state.inner();
-    let _capture_guard = EnrollmentCaptureGuard(st);
+    if !st.owner_enroll_capture_active.swap(false, Ordering::SeqCst) {
+        return Err("Voice enrollment capture was interrupted — please record again.".to_string());
+    }
 
     let audio = st.audio.clone();
     let pcm = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz())
@@ -265,7 +315,7 @@ pub async fn finish_owner_voice_sample(
 
     let st_work = st.clone();
     let prompt_clean = prompt_text.trim().to_string();
-    let (vp, sim_to_existing, clip_id) = tokio::task::spawn_blocking(move || {
+    let (vp, sim_to_existing, clip_id, playback_wav_base64) = tokio::task::spawn_blocking(move || {
         if !perception::passes_silero_speech_gate(&trimmed) {
             return Err(
                 "No clear human speech detected — check your microphone input and speak naturally."
@@ -305,7 +355,8 @@ pub async fn finish_owner_voice_sample(
             None
         };
 
-        Ok((vp, sim_to_existing, clip_id))
+        let playback_wav_base64 = perception::encode_pcm_16khz_to_wav_base64(&trimmed, 10).ok();
+        Ok((vp, sim_to_existing, clip_id, playback_wav_base64))
     })
     .await
     .map_err(|e| format!("enrollment embedding worker error: {e}"))??;
@@ -322,8 +373,9 @@ pub async fn finish_owner_voice_sample(
             }
         };
         if let Some(next_settings) = updated_settings {
-            let to_save = next_settings.clone();
-            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || save_settings(&to_save)).await
+            let settings_lock = st.settings.clone();
+            if let Ok(Err(err)) =
+                tokio::task::spawn_blocking(move || save_latest_settings(&settings_lock)).await
             {
                 tracing::warn!(%err, "failed to persist auto-enabled owner_voice_lock_enabled");
             }
@@ -352,6 +404,7 @@ pub async fn finish_owner_voice_sample(
         similarity_to_existing: sim_to_existing,
         duration_secs,
         clip_id,
+        playback_wav_base64,
     })
 }
 
@@ -360,7 +413,9 @@ pub async fn test_owner_voice_match(
     state: State<'_, AppState>,
 ) -> Result<OwnerVoiceTestResult, String> {
     let st = state.inner();
-    let _capture_guard = EnrollmentCaptureGuard(st);
+    if !st.owner_enroll_capture_active.swap(false, Ordering::SeqCst) {
+        return Err("Voice enrollment capture was interrupted — please record again.".to_string());
+    }
 
     let audio = st.audio.clone();
     let pcm = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz())
@@ -392,16 +447,30 @@ pub async fn test_owner_voice_match(
             .embed(&trimmed)
             .ok_or_else(|| "Could not extract a voiceprint from that clip — please try again.".to_string())?;
         let outcome = verify_owner_embedding(&owner_vp.embedding, &emb, threshold, &[]);
+        let playback_wav_base64 = perception::encode_pcm_16khz_to_wav_base64(&trimmed, 10).ok();
         Ok(OwnerVoiceTestResult {
             matched: outcome.is_accepted(),
             similarity: outcome.similarity(),
             threshold,
             duration_secs,
             backend_id,
+            playback_wav_base64,
         })
     })
     .await
     .map_err(|e| format!("voice test worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_owner_voice_enrollment_clip_wav(
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<String, String> {
+    let dataset = state.inner().voice_dataset.clone();
+    tokio::task::spawn_blocking(move || dataset.read_enrollment_clip_wav_base64(&clip_id))
+        .await
+        .map_err(|e| format!("enrollment clip reader worker error: {e}"))?
+        .map_err(|e| format!("Failed to read enrolled sample audio: {e}"))
 }
 
 #[tauri::command]
@@ -432,8 +501,10 @@ pub async fn clear_owner_voiceprint(
         }
     };
     if let Some(next_settings) = updated_settings {
-        let to_save = next_settings.clone();
-        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || save_settings(&to_save)).await {
+        let settings_lock = st.settings.clone();
+        if let Ok(Err(err)) =
+            tokio::task::spawn_blocking(move || save_latest_settings(&settings_lock)).await
+        {
             tracing::warn!(%err, "failed to persist cleared owner_voice_lock_enabled");
         }
         let _ = st

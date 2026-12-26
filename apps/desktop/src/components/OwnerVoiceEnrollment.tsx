@@ -1,7 +1,21 @@
-import { memo, useEffect, useRef, useState } from "react";
-import { Check, CheckCircle2, Loader2, Mic, Shield, X } from "lucide-react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import {
+  Check,
+  CheckCircle2,
+  Loader2,
+  Mic,
+  Shield,
+  Square,
+  Volume2,
+  X,
+} from "lucide-react";
+import { useWavPlayback } from "../lib/audioPlayback";
 import { api } from "../lib/ipc";
 import type { OwnerVoiceprintStatus, OwnerVoiceTestResult } from "../types";
+import { EnrolledVoiceClipsList } from "./EnrolledVoiceClipsList";
+import { LiveVoiceWaveform } from "./LiveVoiceWaveform";
+
+export const OWNER_TEST_AUTO_STOP_SECS = 4;
 
 export const OWNER_VOICE_PROMPTS = [
   "Deploy the quantized Whisper service and check the latency metrics.",
@@ -39,7 +53,6 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
   const [promptIdx, setPromptIdx] = useState(() =>
     initialStatus ? initialStatus.sampleCount % OWNER_VOICE_PROMPTS.length : 0
   );
-  const [saveForTraining, setSaveForTraining] = useState(true);
   const [feedback, setFeedback] = useState<{
     text: string;
     tone: "ok" | "err";
@@ -47,6 +60,14 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
   const [testResult, setTestResult] = useState<OwnerVoiceTestResult | null>(
     null
   );
+  const [lastSampleWav, setLastSampleWav] = useState<string | null>(null);
+  const [preloadedClipWavs, setPreloadedClipWavs] = useState<
+    Record<string, string>
+  >({});
+  const [testCountdownSecs, setTestCountdownSecs] = useState<number>(
+    OWNER_TEST_AUTO_STOP_SECS
+  );
+  const wavPlayback = useWavPlayback();
 
   useEffect(() => {
     if (initialStatus) {
@@ -95,8 +116,10 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
       onRequestMicPermission();
       return;
     }
+    wavPlayback.stop();
     setFeedback(null);
     setTestResult(null);
+    setLastSampleWav(null);
     try {
       await api.startOwnerVoiceCapture();
       setCaptureMode("enroll");
@@ -114,14 +137,22 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     try {
       const res = await api.finishOwnerVoiceSample(
         OWNER_VOICE_PROMPTS[promptIdx],
-        saveForTraining
+        true
       );
       setStatus(res.status);
       onStatusChange?.(res.status);
       setPromptIdx((idx) => (idx + 1) % OWNER_VOICE_PROMPTS.length);
-      const clipNote = res.clipId ? " · saved for fine-tuning" : "";
+      setLastSampleWav(res.playbackWavBase64 ?? null);
+      if (res.clipId && res.playbackWavBase64) {
+        const clipId = res.clipId;
+        const wavB64 = res.playbackWavBase64;
+        setPreloadedClipWavs((prev) => ({
+          ...prev,
+          [clipId]: wavB64,
+        }));
+      }
       setFeedback({
-        text: `Sample ${res.status.sampleCount}/${targetSamples} saved (${res.durationSecs.toFixed(1)}s${clipNote}).`,
+        text: `Sample ${res.status.sampleCount}/${targetSamples} saved (${res.durationSecs.toFixed(1)}s).`,
         tone: "ok",
       });
     } catch (err) {
@@ -134,11 +165,54 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     }
   };
 
+  const handleFinishTest = useCallback(async () => {
+    if (captureModeRef.current !== "test") return;
+    captureModeRef.current = "saving";
+    setCaptureMode("saving");
+    setFeedback(null);
+    try {
+      const res = await api.testOwnerVoiceMatch();
+      setTestResult(res);
+      if (res.playbackWavBase64) {
+        wavPlayback.play(res.playbackWavBase64, "test");
+      }
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : String(err),
+        tone: "err",
+      });
+    } finally {
+      captureModeRef.current = "idle";
+      setCaptureMode("idle");
+    }
+  }, [wavPlayback]);
+
+  useEffect(() => {
+    if (captureMode !== "test") {
+      setTestCountdownSecs(OWNER_TEST_AUTO_STOP_SECS);
+      return;
+    }
+    setTestCountdownSecs(OWNER_TEST_AUTO_STOP_SECS);
+    let remaining = OWNER_TEST_AUTO_STOP_SECS;
+    const timer = window.setInterval(() => {
+      remaining -= 1;
+      setTestCountdownSecs(Math.max(0, remaining));
+      if (remaining <= 0) {
+        window.clearInterval(timer);
+        void handleFinishTest();
+      }
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [captureMode, handleFinishTest]);
+
   const handleStartTest = async () => {
     if (!micGranted && onRequestMicPermission) {
       onRequestMicPermission();
       return;
     }
+    wavPlayback.stop();
     setFeedback(null);
     setTestResult(null);
     try {
@@ -152,23 +226,8 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     }
   };
 
-  const handleFinishTest = async () => {
-    setCaptureMode("saving");
-    setFeedback(null);
-    try {
-      const res = await api.testOwnerVoiceMatch();
-      setTestResult(res);
-    } catch (err) {
-      setFeedback({
-        text: err instanceof Error ? err.message : String(err),
-        tone: "err",
-      });
-    } finally {
-      setCaptureMode("idle");
-    }
-  };
-
   const handleCancel = async () => {
+    wavPlayback.stop();
     setCaptureMode("idle");
     try {
       await api.cancelOwnerVoiceCapture();
@@ -226,12 +285,31 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
       <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
         {completedRecommended
           ? "HUD will ignore YouTube, TV, and nearby voices (<2 ms on Apple Neural Engine)."
-          : "Read 3 short sentences so HUD only wakes on your voice — and saves gold clips for future local fine-tuning."}
+          : "Read 3 short sentences so HUD only wakes on your voice."}
       </p>
 
       {!completedRecommended && (
         <div className="mt-2 rounded-lg border border-white/8 bg-black/25 px-2.5 py-1.5 text-[10.5px] leading-snug text-slate-100">
           &ldquo;{OWNER_VOICE_PROMPTS[promptIdx]}&rdquo;
+        </div>
+      )}
+
+      {(captureMode === "enroll" || captureMode === "test") && (
+        <div className="mt-2">
+          <LiveVoiceWaveform
+            tone={captureMode}
+            compact={compact}
+            idleLabel={
+              captureMode === "test"
+                ? `Speak now… playing back in ${testCountdownSecs}s`
+                : "Recording… read sentence"
+            }
+            activeLabel={
+              captureMode === "test"
+                ? `Hearing audio… playing back in ${testCountdownSecs}s`
+                : "Hearing your voice"
+            }
+          />
         </div>
       )}
 
@@ -255,10 +333,6 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
               <X className="h-3 w-3" />
               <span>Cancel</span>
             </button>
-            <span className="inline-flex items-center gap-1 text-[10px] text-rose-300">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-400" />
-              <span>Reading…</span>
-            </span>
           </>
         ) : captureMode === "test" ? (
           <>
@@ -269,7 +343,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
               className="inline-flex items-center gap-1 rounded-lg border border-sky-400/50 bg-sky-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-sky-100 transition hover:bg-sky-500/30"
             >
               <Check className="h-3 w-3" />
-              <span>Score Match</span>
+              <span>Stop &amp; Play Now</span>
             </button>
             <button
               type="button"
@@ -279,10 +353,6 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
               <X className="h-3 w-3" />
               <span>Cancel</span>
             </button>
-            <span className="inline-flex items-center gap-1 text-[10px] text-sky-300">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
-              <span>Speak or play audio…</span>
-            </span>
           </>
         ) : (
           <>
@@ -325,43 +395,87 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
         )}
       </div>
 
-      {!completedRecommended && (
-        <label className="mt-2 flex cursor-pointer items-center gap-1.5 text-[9.5px] text-slate-400">
-          <input
-            type="checkbox"
-            checked={saveForTraining}
-            onChange={(e) => setSaveForTraining(e.target.checked)}
-            className="h-3 w-3 rounded border-white/20 bg-black/40 accent-emerald-400"
-          />
-          <span>Save clips locally for future Whisper fine-tuning</span>
-        </label>
-      )}
-
       {feedback && (
         <div
-          className={`mt-1.5 rounded-md border px-2 py-1 text-[9.5px] ${
+          className={`mt-1.5 flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[9.5px] ${
             feedback.tone === "ok"
               ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
               : "border-rose-400/30 bg-rose-500/10 text-rose-200"
           }`}
         >
-          {feedback.text}
+          <span className="min-w-0">{feedback.text}</span>
+          {feedback.tone === "ok" && lastSampleWav && (
+            <button
+              type="button"
+              data-testid="owner-voice-replay-sample"
+              onClick={() => wavPlayback.toggle(lastSampleWav, "sample")}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-300/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-100 transition hover:bg-emerald-500/25"
+            >
+              {wavPlayback.playingKey === "sample" ? (
+                <>
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span>Stop</span>
+                </>
+              ) : (
+                <>
+                  <Volume2 className="h-2.5 w-2.5" />
+                  <span>Play</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       )}
 
       {testResult && (
         <div
-          className={`mt-1.5 rounded-md border px-2 py-1 text-[9.5px] ${
+          className={`mt-1.5 flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[9.5px] ${
             testResult.matched
               ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-100"
               : "border-amber-400/35 bg-amber-500/15 text-amber-100"
           }`}
         >
-          <span className="font-semibold">
-            {testResult.matched ? "Matched your voice" : "Different voice"}
-          </span>{" "}
-          · {Math.round(testResult.similarity * 100)}% (threshold{" "}
-          {Math.round(testResult.threshold * 100)}%)
+          <span className="min-w-0">
+            <span className="font-semibold">
+              {testResult.matched ? "Matched your voice" : "Different voice"}
+            </span>{" "}
+            · {Math.round(testResult.similarity * 100)}% (threshold{" "}
+            {Math.round(testResult.threshold * 100)}%)
+          </span>
+          {testResult.playbackWavBase64 && (
+            <button
+              type="button"
+              data-testid="owner-voice-replay-test"
+              onClick={() =>
+                wavPlayback.toggle(testResult.playbackWavBase64!, "test")
+              }
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-white/20 bg-white/10 px-1.5 py-0.5 text-[9.5px] font-medium text-white transition hover:bg-white/20"
+            >
+              {wavPlayback.playingKey === "test" ? (
+                <>
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span>Stop</span>
+                </>
+              ) : (
+                <>
+                  <Volume2 className="h-2.5 w-2.5" />
+                  <span>Replay</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      )}
+
+      {status?.enrollmentClips && status.enrollmentClips.length > 0 && (
+        <div className="mt-2">
+          <EnrolledVoiceClipsList
+            clips={status.enrollmentClips}
+            playback={wavPlayback}
+            preloadedWavs={preloadedClipWavs}
+            compact={compact}
+            disabled={captureMode !== "idle"}
+          />
         </div>
       )}
     </div>

@@ -7,7 +7,7 @@ use shared_types::{
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -40,6 +40,10 @@ pub struct ContextStore {
     db: Mutex<Connection>,
     frames_dir: PathBuf,
     latest_json_path: PathBuf,
+    /// Monotonic sequence assigned under `self.db.lock()` and checked under `latest_json_lock`
+    /// so concurrent writers outside `self.db.lock()` can never clobber a newer `latest.json`.
+    latest_json_seq: AtomicU64,
+    latest_json_lock: Mutex<u64>,
     dir_ready: AtomicBool,
     active_session: RwLock<Option<ActivePinnedSession>>,
     /// Timestamp of the last actual Vision OCR execution for `(app_name, window_title, url)`
@@ -74,6 +78,8 @@ impl ContextStore {
             db: Mutex::new(conn),
             frames_dir,
             latest_json_path,
+            latest_json_seq: AtomicU64::new(0),
+            latest_json_lock: Mutex::new(0),
             dir_ready: AtomicBool::new(false),
             active_session: RwLock::new(None),
             last_ocr_run: Mutex::new(None),
@@ -126,6 +132,19 @@ impl ContextStore {
              PRAGMA busy_timeout=5000;",
         );
         init_schema(&conn)?;
+        // Any `pinned_session_id` left over from a prior process crash or abrupt quit has no
+        // active in-memory session; unpin those rows on startup so retention/Clear Dashcam works.
+        let _ = with_immediate_tx(&conn, |tx| {
+            tx.execute(
+                "UPDATE snapshots SET pinned_session_id = NULL WHERE pinned_session_id IS NOT NULL",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE transcripts SET pinned_session_id = NULL WHERE pinned_session_id IS NOT NULL",
+                [],
+            )?;
+            Ok(())
+        });
 
         let max_snapshots = 40;
         let max_transcripts = 400;
@@ -140,6 +159,8 @@ impl ContextStore {
             db: Mutex::new(conn),
             frames_dir,
             latest_json_path,
+            latest_json_seq: AtomicU64::new(0),
+            latest_json_lock: Mutex::new(0),
             dir_ready: AtomicBool::new(false),
             active_session: RwLock::new(None),
             last_ocr_run: Mutex::new(None),
@@ -185,7 +206,6 @@ impl ContextStore {
     }
 
     pub fn push_snapshot(&self, snapshot: ContextSnapshot) -> PathBuf {
-        let pinned_session_id = self.active_session.read().as_ref().map(|s| s.id.clone());
         {
             let mut guard = self.snapshots.write();
             if guard.len() >= self.max_snapshots {
@@ -203,13 +223,15 @@ impl ContextStore {
             .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
             .unwrap_or(0);
         if let Ok(json) = serde_json::to_string(&persisted) {
-            {
+            let write_seq = {
                 let conn = self.db.lock();
+                let pinned_session_id =
+                    self.active_session.read().as_ref().map(|s| s.id.clone());
                 let ts_ms = persisted.timestamp.timestamp_millis();
                 let id_str = persisted.id.to_string();
                 let img_hash_i64 = persisted.image_hash.map(|h| h as i64);
-                with_immediate_tx(&conn, |tx| {
-                    let _ = tx.execute(
+                let _ = with_immediate_tx(&conn, |tx| {
+                    tx.execute(
                         "INSERT OR REPLACE INTO snapshots (
                             id, ts_ms, app_name, bundle_id, window_title, url, context_label, context_key,
                             ax_text, ocr_text, combined_text, image_hash, frame_path, frame_bytes,
@@ -235,10 +257,10 @@ impl ContextStore {
                             pinned_session_id,
                             json,
                         ],
-                    );
+                    )?;
                     // PrivacyGuard: NEVER index redacted snapshots in FTS5.
                     if persisted.redacted {
-                        fts_delete_item(tx, "screen", &id_str);
+                        fts_delete_item(tx, "screen", &id_str)?;
                     } else {
                         fts_upsert_item(
                             tx,
@@ -249,20 +271,34 @@ impl ContextStore {
                             "",
                             &persisted.window.window_title,
                             &persisted.combined_text,
-                        );
+                        )?;
                     }
+                    Ok(())
                 });
-            }
+                self.latest_json_seq.fetch_add(1, Ordering::SeqCst) + 1
+            };
 
             // Atomic sibling write for latest.json outside the SQLite lock so external MCP
-            // readers stay 100% compatible without blocking DB reads/writes on disk rename I/O.
-            self.write_latest_json(&json);
+            // readers stay 100% compatible without blocking DB reads/writes on disk rename I/O,
+            // serialized with monotonic sequence checking so older writers cannot clobber newer ones.
+            self.write_latest_json_ordered(write_seq, Some(&json));
         }
 
         self.latest_json_path.clone()
     }
 
-    fn write_latest_json(&self, json: &str) {
+    fn write_latest_json_ordered(&self, seq: u64, json: Option<&str>) {
+        let mut last_seq = self.latest_json_lock.lock();
+        if seq < *last_seq {
+            return;
+        }
+        *last_seq = seq;
+
+        let Some(json) = json else {
+            let _ = std::fs::remove_file(&self.latest_json_path);
+            return;
+        };
+
         if !self.dir_ready.load(Ordering::Relaxed) {
             if let Some(parent) = self.latest_json_path.parent() {
                 if std::fs::create_dir_all(parent).is_ok() {
@@ -347,7 +383,6 @@ impl ContextStore {
     }
 
     pub fn push_transcript(&self, segment: TranscriptSegment) {
-        let pinned_session_id = self.active_session.read().as_ref().map(|s| s.id.clone());
         {
             let mut guard = self.transcripts.write();
             if guard.len() >= self.max_transcripts {
@@ -358,6 +393,7 @@ impl ContextStore {
 
         if let Ok(json) = serde_json::to_string(&segment) {
             let conn = self.db.lock();
+            let pinned_session_id = self.active_session.read().as_ref().map(|s| s.id.clone());
             let id_str = segment.id.to_string();
             let ts_ms = segment.timestamp.timestamp_millis();
             let speaker_str = serde_json::to_string(&segment.speaker)
@@ -365,8 +401,8 @@ impl ContextStore {
             let source_str = serde_json::to_string(&segment.source)
                 .unwrap_or_else(|_| "\"systemAudio\"".to_string());
             let display_speaker = segment.display_speaker().to_string();
-            with_immediate_tx(&conn, |tx| {
-                let _ = tx.execute(
+            let _ = with_immediate_tx(&conn, |tx| {
+                tx.execute(
                     "INSERT OR REPLACE INTO transcripts (
                         id, ts_ms, speaker, source, speaker_id, speaker_label, speaker_color,
                         text, pinned_session_id, payload_json
@@ -383,7 +419,7 @@ impl ContextStore {
                         pinned_session_id,
                         json,
                     ],
-                );
+                )?;
                 fts_upsert_item(
                     tx,
                     "transcript",
@@ -393,7 +429,8 @@ impl ContextStore {
                     &display_speaker,
                     "",
                     &segment.text,
-                );
+                )?;
+                Ok(())
             });
         }
     }
@@ -407,37 +444,48 @@ impl ContextStore {
     }
 
     pub fn clear_transcripts(&self) {
-        let pinned_ids: std::collections::HashSet<String> = {
+        let cleared_ok = {
             let conn = self.db.lock();
-            with_immediate_tx(&conn, |tx| {
-                let _ = tx.execute(
+            let tx_ok = with_immediate_tx(&conn, |tx| {
+                tx.execute(
                     "DELETE FROM memory_fts WHERE rowid IN (
                         SELECT m.fts_rowid FROM fts_item_map m
                         JOIN transcripts t ON t.id = m.item_id
                         WHERE m.kind = 'transcript' AND t.pinned_session_id IS NULL
                     )",
                     [],
-                );
-                let _ = tx.execute(
+                )?;
+                tx.execute(
                     "DELETE FROM fts_item_map WHERE kind = 'transcript' AND item_id IN (
                         SELECT id FROM transcripts WHERE pinned_session_id IS NULL
                     )",
                     [],
-                );
-                let _ = tx.execute(
+                )?;
+                tx.execute(
                     "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
                     [],
-                );
-            });
-            conn.prepare("SELECT id FROM transcripts WHERE pinned_session_id IS NOT NULL")
-                .ok()
-                .and_then(|mut s| {
-                    s.query_map([], |r| r.get::<_, String>(0))
-                        .ok()
-                        .map(|it| it.flatten().collect())
-                })
-                .unwrap_or_default()
+                )?;
+                Ok(())
+            })
+            .is_ok();
+            let pinned_ids: std::collections::HashSet<String> = if tx_ok {
+                conn.prepare("SELECT id FROM transcripts WHERE pinned_session_id IS NOT NULL")
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_map([], |r| r.get::<_, String>(0))
+                            .ok()
+                            .map(|it| it.flatten().collect())
+                    })
+                    .unwrap_or_default()
+            } else {
+                std::collections::HashSet::new()
+            };
+            (tx_ok, pinned_ids)
         };
+        if !cleared_ok.0 {
+            return;
+        }
+        let pinned_ids = cleared_ok.1;
         let mut guard = self.transcripts.write();
         if pinned_ids.is_empty() {
             guard.clear();
@@ -452,8 +500,9 @@ impl ContextStore {
         let mut frames_to_delete: Vec<String> = Vec::new();
         let mut pinned_snap_ids = std::collections::HashSet::<String>::new();
         let mut pinned_tr_ids = std::collections::HashSet::<String>::new();
+        let mut newest_pinned_json: Option<String> = None;
 
-        {
+        let (tx_ok, clear_seq) = {
             let conn = self.db.lock();
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT frame_path FROM snapshots WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL",
@@ -464,64 +513,105 @@ impl ContextStore {
                     }
                 }
             }
-            with_immediate_tx(&conn, |tx| {
-                let _ = tx.execute(
+            let tx_ok = with_immediate_tx(&conn, |tx| {
+                tx.execute(
                     "DELETE FROM memory_fts WHERE rowid IN (
                         SELECT m.fts_rowid FROM fts_item_map m
                         JOIN snapshots s ON s.id = m.item_id
                         WHERE m.kind = 'screen' AND s.pinned_session_id IS NULL
                     )",
                     [],
-                );
-                let _ = tx.execute(
+                )?;
+                tx.execute(
                     "DELETE FROM fts_item_map WHERE kind = 'screen' AND item_id IN (
                         SELECT id FROM snapshots WHERE pinned_session_id IS NULL
                     )",
                     [],
-                );
-                let _ = tx.execute(
+                )?;
+                tx.execute(
                     "DELETE FROM snapshots WHERE pinned_session_id IS NULL",
                     [],
-                );
-                let _ = tx.execute(
+                )?;
+                tx.execute(
                     "DELETE FROM memory_fts WHERE rowid IN (
                         SELECT m.fts_rowid FROM fts_item_map m
                         JOIN transcripts t ON t.id = m.item_id
                         WHERE m.kind = 'transcript' AND t.pinned_session_id IS NULL
                     )",
                     [],
-                );
-                let _ = tx.execute(
+                )?;
+                tx.execute(
                     "DELETE FROM fts_item_map WHERE kind = 'transcript' AND item_id IN (
                         SELECT id FROM transcripts WHERE pinned_session_id IS NULL
                     )",
                     [],
-                );
-                let _ = tx.execute(
+                )?;
+                tx.execute(
                     "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
                     [],
-                );
-            });
+                )?;
+                Ok(())
+            })
+            .is_ok();
 
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT id FROM snapshots WHERE pinned_session_id IS NOT NULL")
-            {
-                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                    pinned_snap_ids.extend(rows.flatten());
+            if tx_ok {
+                if let Ok(mut stmt) =
+                    conn.prepare("SELECT id FROM snapshots WHERE pinned_session_id IS NOT NULL")
+                {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                        pinned_snap_ids.extend(rows.flatten());
+                    }
                 }
+                if let Ok(mut stmt) =
+                    conn.prepare("SELECT id FROM transcripts WHERE pinned_session_id IS NOT NULL")
+                {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                        pinned_tr_ids.extend(rows.flatten());
+                    }
+                }
+                newest_pinned_json = conn
+                    .query_row(
+                        "SELECT payload_json FROM snapshots WHERE pinned_session_id IS NOT NULL ORDER BY ts_ms DESC, rowid DESC LIMIT 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
             }
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT id FROM transcripts WHERE pinned_session_id IS NOT NULL")
-            {
-                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                    pinned_tr_ids.extend(rows.flatten());
-                }
-            };
+            let seq = self.latest_json_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            (tx_ok, seq)
+        };
+
+        if !tx_ok {
+            return;
         }
 
         for frame_path in frames_to_delete {
-            let _ = std::fs::remove_file(&frame_path);
+            let _ = self.delete_if_inside_frames_dir(&frame_path);
         }
+        // Remove the hard-linked `frames/latest.jpg` pointer so cleared unpinned frame bytes
+        // are not left behind on disk.
+        let _ = std::fs::remove_file(self.frames_dir.join("latest.jpg"));
+        // Also remove transient snapshots (`snap-*.jpg`, `latest.jpg`, `latest.png`) stored
+        // alongside `latest.json` (e.g. from routed agent briefs or clipboard screenshots).
+        if let Some(snap_dir) = self.latest_json_path.parent() {
+            let _ = std::fs::remove_file(snap_dir.join("latest.jpg"));
+            let _ = std::fs::remove_file(snap_dir.join("latest.png"));
+            if let Ok(entries) = std::fs::read_dir(snap_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if name.starts_with("snap-") && name.ends_with(".jpg") {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
+        // Remove or refresh `latest.json` so cleared unpinned context cannot linger for MCP readers.
+        self.write_latest_json_ordered(clear_seq, newest_pinned_json.as_deref());
+
         {
             let mut snaps = self.snapshots.write();
             if pinned_snap_ids.is_empty() {
@@ -569,20 +659,21 @@ impl ContextStore {
 
         let mut db_count = 0usize;
         if !rows.is_empty() {
-            with_immediate_tx(&conn, |tx| {
+            let _ = with_immediate_tx(&conn, |tx| {
                 for (id_str, payload) in rows {
                     if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
                         seg.speaker_label = Some(new_label.to_string());
                         if let Ok(updated_json) = serde_json::to_string(&seg) {
-                            let _ = tx.execute(
+                            tx.execute(
                                 "UPDATE transcripts SET speaker_label = ?1, payload_json = ?2 WHERE id = ?3",
                                 params![new_label, updated_json, id_str],
-                            );
-                            fts_update_speaker_label(tx, &id_str, new_label);
+                            )?;
+                            fts_update_speaker_label(tx, &id_str, new_label)?;
                             db_count += 1;
                         }
                     }
                 }
+                Ok(())
             });
         }
 
@@ -626,14 +717,14 @@ impl ContextStore {
 
         let mut db_count = 0usize;
         if !rows.is_empty() {
-            with_immediate_tx(&conn, |tx| {
+            let _ = with_immediate_tx(&conn, |tx| {
                 for (id_str, payload) in rows {
                     if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
                         seg.speaker_id = Some(target_id.to_string());
                         seg.speaker_label = Some(target_label.to_string());
                         seg.speaker_color = target_color;
                         if let Ok(updated_json) = serde_json::to_string(&seg) {
-                            let _ = tx.execute(
+                            tx.execute(
                                 "UPDATE transcripts SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3, payload_json = ?4 WHERE id = ?5",
                                 params![
                                     target_id,
@@ -642,12 +733,13 @@ impl ContextStore {
                                     updated_json,
                                     id_str
                                 ],
-                            );
-                            fts_update_speaker_label(tx, &id_str, target_label);
+                            )?;
+                            fts_update_speaker_label(tx, &id_str, target_label)?;
                             db_count += 1;
                         }
                     }
                 }
+                Ok(())
             });
         }
 
@@ -987,11 +1079,19 @@ impl ContextStore {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("Session {}", started_at.format("%Y-%m-%d %H:%M")));
-        *self.active_session.write() = Some(ActivePinnedSession {
-            id: id.clone(),
-            title: clean_title.clone(),
-            started_at,
-        });
+        let prev_session_id = {
+            let mut guard = self.active_session.write();
+            let prev = guard.as_ref().map(|s| s.id.clone());
+            *guard = Some(ActivePinnedSession {
+                id: id.clone(),
+                title: clean_title.clone(),
+                started_at,
+            });
+            prev
+        };
+        if let Some(prev_id) = prev_session_id {
+            self.unpin_session(&prev_id);
+        }
         (id, clean_title, started_at)
     }
 
@@ -1022,9 +1122,29 @@ impl ContextStore {
         let mut expired_transcript_ids = std::collections::HashSet::<String>::new();
         let mut frame_cleared_snap_ids = std::collections::HashSet::<String>::new();
         let mut frames_to_delete: Vec<(String, u64)> = Vec::new();
+        let mut latest_refresh: Option<(u64, bool, Option<String>)> = None;
 
         {
             let conn = self.db.lock();
+
+            let prev_latest_id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM snapshots ORDER BY ts_ms DESC, rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let prev_latest_frame_id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM snapshots WHERE frame_path IS NOT NULL ORDER BY ts_ms DESC, rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
 
             // 1. Collect expired unpinned snapshots & transcripts before mutating in one transaction.
             let expired_snaps: Vec<(String, Option<String>, i64)> = conn
@@ -1070,57 +1190,55 @@ impl ContextStore {
             }
 
             // Batch time-based SQL + FTS deletes inside a single RAII transaction.
-            with_immediate_tx(&conn, |tx| {
+            let tx_ok = with_immediate_tx(&conn, |tx| {
                 if !expired_snap_ids.is_empty() {
-                    let _ = tx.execute(
+                    tx.execute(
                         "DELETE FROM memory_fts WHERE rowid IN (
                             SELECT m.fts_rowid FROM fts_item_map m
                             JOIN snapshots s ON s.id = m.item_id
                             WHERE m.kind = 'screen' AND s.pinned_session_id IS NULL AND s.ts_ms < ?1
                         )",
                         params![cutoff_ms],
-                    );
-                    let _ = tx.execute(
+                    )?;
+                    tx.execute(
                         "DELETE FROM fts_item_map WHERE kind = 'screen' AND item_id IN (
                             SELECT id FROM snapshots WHERE pinned_session_id IS NULL AND ts_ms < ?1
                         )",
                         params![cutoff_ms],
-                    );
-                    report.deleted_snapshots += tx
-                        .execute(
-                            "DELETE FROM snapshots WHERE pinned_session_id IS NULL AND ts_ms < ?1",
-                            params![cutoff_ms],
-                        )
-                        .unwrap_or(0);
+                    )?;
+                    report.deleted_snapshots += tx.execute(
+                        "DELETE FROM snapshots WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+                        params![cutoff_ms],
+                    )?;
                 }
 
                 if !expired_transcript_ids.is_empty() {
-                    let _ = tx.execute(
+                    tx.execute(
                         "DELETE FROM memory_fts WHERE rowid IN (
                             SELECT m.fts_rowid FROM fts_item_map m
                             JOIN transcripts t ON t.id = m.item_id
                             WHERE m.kind = 'transcript' AND t.pinned_session_id IS NULL AND t.ts_ms < ?1
                         )",
                         params![cutoff_ms],
-                    );
-                    let _ = tx.execute(
+                    )?;
+                    tx.execute(
                         "DELETE FROM fts_item_map WHERE kind = 'transcript' AND item_id IN (
                             SELECT id FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1
                         )",
                         params![cutoff_ms],
-                    );
-                    report.deleted_transcripts += tx
-                        .execute(
-                            "DELETE FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1",
-                            params![cutoff_ms],
-                        )
-                        .unwrap_or(0);
+                    )?;
+                    report.deleted_transcripts += tx.execute(
+                        "DELETE FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1",
+                        params![cutoff_ms],
+                    )?;
                 }
 
                 // 3. Disk-budget eviction of oldest unpinned frame files (keeps text metadata, drops bulky images)
+                // Scope the rolling disk budget to unpinned frames so active pinned sessions cannot
+                // starve rolling capture into deleting 100% of newly captured unpinned keyframes.
                 let mut total_bytes: u64 = tx
                     .query_row(
-                        "SELECT COALESCE(SUM(frame_bytes), 0) FROM snapshots WHERE frame_path IS NOT NULL",
+                        "SELECT COALESCE(SUM(frame_bytes), 0) FROM snapshots WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL",
                         [],
                         |r| r.get::<_, i64>(0),
                     )
@@ -1165,20 +1283,50 @@ impl ContextStore {
                                     serde_json::to_string(&snap).ok()
                                 });
                         if let Some(new_json) = updated_payload {
-                            let _ = tx.execute(
+                            tx.execute(
                                 "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0, payload_json = ?2 WHERE id = ?1",
                                 params![id, new_json],
-                            );
+                            )?;
                         } else {
-                            let _ = tx.execute(
+                            tx.execute(
                                 "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0 WHERE id = ?1",
                                 params![id],
-                            );
+                            )?;
                         }
                         total_bytes = total_bytes.saturating_sub(b);
                     }
                 }
+                Ok(())
+            })
+            .is_ok();
+
+            if !tx_ok {
+                return PruneReport::default();
+            }
+
+            let latest_affected = prev_latest_id.as_deref().is_some_and(|id| {
+                expired_snap_ids.contains(id) || frame_cleared_snap_ids.contains(id)
             });
+            let latest_frame_affected = prev_latest_frame_id.as_deref().is_some_and(|id| {
+                expired_snap_ids.contains(id) || frame_cleared_snap_ids.contains(id)
+            });
+            if latest_affected {
+                let prune_seq = self.latest_json_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let newest_remaining: Option<String> = conn
+                    .query_row(
+                        "SELECT payload_json FROM snapshots ORDER BY ts_ms DESC, rowid DESC LIMIT 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                latest_refresh = Some((prune_seq, true, newest_remaining));
+            } else if latest_frame_affected {
+                // Even if a newer frame-less (e.g. redacted) snapshot sits ahead of the evicted
+                // frame-bearing row, unlink `frames/latest.jpg` so the hard-linked image dies.
+                latest_refresh = Some((0, true, None));
+            }
         }
 
         // Delete evicted frame files outside the SQLite lock.
@@ -1186,6 +1334,15 @@ impl ContextStore {
             if self.delete_if_inside_frames_dir(&path) {
                 report.deleted_frame_files += 1;
                 report.freed_bytes += bytes;
+            }
+        }
+
+        if let Some((prune_seq, unlink_latest_jpg, newest_remaining_json)) = latest_refresh {
+            if unlink_latest_jpg {
+                let _ = std::fs::remove_file(self.frames_dir.join("latest.jpg"));
+            }
+            if prune_seq > 0 {
+                self.write_latest_json_ordered(prune_seq, newest_remaining_json.as_deref());
             }
         }
 
@@ -1210,6 +1367,24 @@ impl ContextStore {
         }
 
         report
+    }
+
+    /// Unpins all snapshots and transcripts belonging to `session_id` (typically right after
+    /// exporting the session clip to disk) so they return to normal rolling retention and can
+    /// be cleared by "Clear Dashcam" / `prune`.
+    pub fn unpin_session(&self, session_id: &str) {
+        let conn = self.db.lock();
+        let _ = with_immediate_tx(&conn, |tx| {
+            tx.execute(
+                "UPDATE snapshots SET pinned_session_id = NULL WHERE pinned_session_id = ?1",
+                params![session_id],
+            )?;
+            tx.execute(
+                "UPDATE transcripts SET pinned_session_id = NULL WHERE pinned_session_id = ?1",
+                params![session_id],
+            )?;
+            Ok(())
+        });
     }
 
     fn delete_if_inside_frames_dir(&self, path_str: &str) -> bool {
@@ -1410,46 +1585,46 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         .unwrap_or(false);
     if needs_sync {
         with_immediate_tx(conn, |tx| {
-            let _ = tx.execute("DELETE FROM fts_item_map", []);
-            let _ = tx.execute(
+            tx.execute("DELETE FROM fts_item_map", [])?;
+            tx.execute(
                 "INSERT OR REPLACE INTO fts_item_map (kind, item_id, fts_rowid)
                  SELECT kind, item_id, rowid FROM memory_fts",
                 [],
-            );
-        });
+            )?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
 
 /// Runs `f` inside an RAII `BEGIN IMMEDIATE` transaction that automatically rolls back on drop
 /// if a panic or error unwinds, preventing a stuck open transaction on `self.db`.
-fn with_immediate_tx<F>(conn: &Connection, f: F)
+fn with_immediate_tx<F>(conn: &Connection, f: F) -> rusqlite::Result<()>
 where
-    F: FnOnce(&Connection),
+    F: FnOnce(&Connection) -> rusqlite::Result<()>,
 {
-    if let Ok(tx) = Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
-        f(&tx);
-        let _ = tx.commit();
-    } else {
-        f(conn);
-    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    f(&tx)?;
+    tx.commit()?;
+    Ok(())
 }
 
-fn fts_delete_item(conn: &Connection, kind: &str, item_id: &str) {
-    if let Ok(Some(fts_rowid)) = conn
+fn fts_delete_item(conn: &Connection, kind: &str, item_id: &str) -> rusqlite::Result<()> {
+    if let Some(fts_rowid) = conn
         .query_row(
             "SELECT fts_rowid FROM fts_item_map WHERE kind = ?1 AND item_id = ?2",
             params![kind, item_id],
             |r| r.get::<_, i64>(0),
         )
-        .optional()
+        .optional()?
     {
-        let _ = conn.execute("DELETE FROM memory_fts WHERE rowid = ?1", params![fts_rowid]);
-        let _ = conn.execute(
+        conn.execute("DELETE FROM memory_fts WHERE rowid = ?1", params![fts_rowid])?;
+        conn.execute(
             "DELETE FROM fts_item_map WHERE kind = ?1 AND item_id = ?2",
             params![kind, item_id],
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1462,38 +1637,40 @@ fn fts_upsert_item(
     speaker_label: &str,
     title: &str,
     content: &str,
-) {
-    fts_delete_item(conn, kind, item_id);
-    if conn
-        .execute(
-            "INSERT INTO memory_fts (kind, item_id, ts_ms, app_name, speaker_label, title, content)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![kind, item_id, ts_ms, app_name, speaker_label, title, content],
-        )
-        .is_ok()
-    {
-        let rowid = conn.last_insert_rowid();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO fts_item_map (kind, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
-            params![kind, item_id, rowid],
-        );
-    }
+) -> rusqlite::Result<()> {
+    fts_delete_item(conn, kind, item_id)?;
+    conn.execute(
+        "INSERT INTO memory_fts (kind, item_id, ts_ms, app_name, speaker_label, title, content)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![kind, item_id, ts_ms, app_name, speaker_label, title, content],
+    )?;
+    let rowid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT OR REPLACE INTO fts_item_map (kind, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
+        params![kind, item_id, rowid],
+    )?;
+    Ok(())
 }
 
-fn fts_update_speaker_label(conn: &Connection, item_id: &str, new_label: &str) {
-    if let Ok(Some(fts_rowid)) = conn
+fn fts_update_speaker_label(
+    conn: &Connection,
+    item_id: &str,
+    new_label: &str,
+) -> rusqlite::Result<()> {
+    if let Some(fts_rowid) = conn
         .query_row(
             "SELECT fts_rowid FROM fts_item_map WHERE kind = 'transcript' AND item_id = ?1",
             params![item_id],
             |r| r.get::<_, i64>(0),
         )
-        .optional()
+        .optional()?
     {
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE memory_fts SET speaker_label = ?1 WHERE rowid = ?2",
             params![new_label, fts_rowid],
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn load_recent_snapshots_from_db(conn: &Connection, limit: usize) -> VecDeque<ContextSnapshot> {
@@ -1863,6 +2040,130 @@ mod tests {
             assert_eq!(map_count, 0);
             assert_eq!(fts_count, 0);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_all_unpinned_removes_latest_jpg_and_latest_json() {
+        let dir = std::env::temp_dir().join(format!("hud-clear-files-{}", Uuid::new_v4()));
+        let frames_dir = dir.join("frames");
+        let latest_json = dir.join("latest.json");
+        let store = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            frames_dir.clone(),
+            latest_json.clone(),
+        )
+        .expect("init persistent store");
+
+        let snap_jpg = frames_dir.join("snap-1.jpg");
+        let latest_jpg = frames_dir.join("latest.jpg");
+        std::fs::write(&snap_jpg, b"fakejpeg").unwrap();
+        std::fs::write(&latest_jpg, b"fakejpeg").unwrap();
+
+        let mut snap = sample_snap("Chrome", "Secrets", "sensitive page", Utc::now());
+        snap.screenshot_path = Some(snap_jpg.to_string_lossy().to_string());
+        store.push_snapshot(snap);
+        assert!(latest_json.exists());
+
+        store.clear_all_unpinned();
+        assert!(!snap_jpg.exists(), "unpinned snap jpeg must be deleted");
+        assert!(!latest_jpg.exists(), "latest.jpg hardlink/copy must be deleted");
+        assert!(!latest_json.exists(), "latest.json must be removed when no pinned snaps remain");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_removes_latest_jpg_and_latest_json_on_expiry_and_unpin_session_releases_rows() {
+        let dir = std::env::temp_dir().join(format!("hud-prune-unpin-{}", Uuid::new_v4()));
+        let frames_dir = dir.join("frames");
+        let latest_json = dir.join("latest.json");
+        let store = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            frames_dir.clone(),
+            latest_json.clone(),
+        )
+        .expect("init persistent store");
+
+        // 1. Expired latest snapshot: prune must unlink frames/latest.jpg and remove latest.json.
+        let old_ts = Utc::now() - chrono::Duration::hours(48);
+        let old_jpg = frames_dir.join("snap-old.jpg");
+        let latest_jpg = frames_dir.join("latest.jpg");
+        std::fs::write(&old_jpg, b"oldjpeg").unwrap();
+        std::fs::write(&latest_jpg, b"oldjpeg").unwrap();
+        let mut old_snap = sample_snap("Chrome", "Expired", "old secret", old_ts);
+        old_snap.screenshot_path = Some(old_jpg.to_string_lossy().to_string());
+        store.push_snapshot(old_snap);
+        assert!(latest_json.exists());
+
+        let rep = store.prune(24, 500);
+        assert_eq!(rep.deleted_snapshots, 1);
+        assert!(!old_jpg.exists());
+        assert!(!latest_jpg.exists(), "prune must remove stale frames/latest.jpg");
+        assert!(!latest_json.exists(), "prune must remove stale latest.json");
+
+        // 2. Pinned session rows survive clear_all_unpinned until unpin_session is called.
+        let session = store.start_pinned_session(Some("Demo".into()));
+        store.push_snapshot(sample_snap("VS Code", "main.rs", "pinned code", Utc::now()));
+        let _ = store.stop_pinned_session();
+        store.clear_all_unpinned();
+        assert_eq!(
+            store.list_snapshots(10).len(),
+            1,
+            "pinned row survives while pinned"
+        );
+
+        store.unpin_session(&session.0);
+        store.clear_all_unpinned();
+        assert_eq!(
+            store.list_snapshots(10).len(),
+            0,
+            "unpinned session rows must be clearable after export"
+        );
+
+        // 3. Prune unlinks frames/latest.jpg when newest frame-bearing snapshot is expired
+        // even if a newer frame-less (redacted) snapshot sits ahead of it.
+        let exp_jpg = frames_dir.join("snap-behind-redacted.jpg");
+        std::fs::write(&exp_jpg, b"secretframe").unwrap();
+        std::fs::write(&latest_jpg, b"secretframe").unwrap();
+        let mut exp_snap = sample_snap("Chrome", "Old", "old text", old_ts);
+        exp_snap.screenshot_path = Some(exp_jpg.to_string_lossy().to_string());
+        store.push_snapshot(exp_snap);
+        let mut redacted_snap = sample_snap("1Password", "", "", Utc::now());
+        redacted_snap.redacted = true;
+        store.push_snapshot(redacted_snap);
+        let _ = store.prune(24, 500);
+        assert!(
+            !latest_jpg.exists(),
+            "prune must remove frames/latest.jpg when newest frame-bearing row expires behind redacted row"
+        );
+
+        // 4. clear_all_unpinned removes transient snapshots alongside latest.json.
+        let transient_snap = dir.join("snap-999.jpg");
+        let transient_png = dir.join("latest.png");
+        std::fs::write(&transient_snap, b"jpg").unwrap();
+        std::fs::write(&transient_png, b"png").unwrap();
+        store.clear_all_unpinned();
+        assert!(!transient_snap.exists());
+        assert!(!transient_png.exists());
+
+        // 5. Reopening persistent store clears orphaned pins left from a prior process crash.
+        let _ = store.start_pinned_session(Some("CrashSession".into()));
+        store.push_snapshot(sample_snap("VS Code", "crash.rs", "orphaned", Utc::now()));
+        drop(store);
+        let reopened = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            frames_dir.clone(),
+            latest_json.clone(),
+        )
+        .expect("reopen persistent store");
+        reopened.clear_all_unpinned();
+        assert_eq!(
+            reopened.list_snapshots(10).len(),
+            0,
+            "reopening store must clear orphaned pins from previous process lifetimes"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

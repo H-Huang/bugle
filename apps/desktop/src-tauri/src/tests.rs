@@ -545,50 +545,99 @@ fn explicit_paste_context_routes_post_dictation_and_falls_back_cleanly() {
 }
 
 #[test]
-fn option_space_always_starts_or_stops_dictation_instead_of_hijacking_to_mute() {
-    // Normal press when idle starts dictation immediately (both DictateApp & DictateHud).
+fn option_space_toggles_mute_in_always_on_mode_and_dictates_when_off() {
+    // When Always-On Voice is enabled, ⌥Space acts as the fast 2-key Mute/Unmute toggle
+    // both in standby and during an active auto-armed turn.
     assert_eq!(
-        resolve_ptt_press_action(false, false, false, false, VoiceHotkeyAction::DictateApp),
-        PttPressAction::StartDictation
+        resolve_ptt_press_action(
+            false,
+            false,
+            false,
+            false,
+            true,
+            VoiceHotkeyAction::DictateApp
+        ),
+        PttPressAction::ToggleAlwaysOnMute
     );
     assert_eq!(
-        resolve_ptt_press_action(false, false, false, false, VoiceHotkeyAction::DictateHud),
-        PttPressAction::StartDictation
+        resolve_ptt_press_action(
+            true,
+            true,
+            false,
+            false,
+            true,
+            VoiceHotkeyAction::DictateApp
+        ),
+        PttPressAction::ToggleAlwaysOnMute
     );
-    // Anchor Pill focused always dictates into the Anchor Pill (even if meeting route).
+    // Anchor Pill focused still dictates into the Anchor Pill (even when Always-On is enabled).
     assert_eq!(
         resolve_ptt_press_action(
             false,
             false,
             false,
             true,
+            true,
             VoiceHotkeyAction::ToggleMeetingMic
         ),
         PttPressAction::StartDictation
     );
-    // Meeting window without Anchor Pill focus toggles meeting mic.
+    // Meeting window without Anchor Pill focus still toggles meeting mic.
     assert_eq!(
         resolve_ptt_press_action(
             false,
             false,
             false,
             false,
+            true,
             VoiceHotkeyAction::ToggleMeetingMic
         ),
         PttPressAction::ToggleMeetingMic
     );
-    // Second tap during manual toggle or auto-armed Always-On stops & finalizes dictation.
+    // When Always-On Voice is disabled, ⌥Space starts/stops Push-to-Talk normally.
     assert_eq!(
-        resolve_ptt_press_action(true, false, true, false, VoiceHotkeyAction::DictateApp),
-        PttPressAction::StopActiveDictation
+        resolve_ptt_press_action(
+            false,
+            false,
+            false,
+            false,
+            false,
+            VoiceHotkeyAction::DictateApp
+        ),
+        PttPressAction::StartDictation
     );
     assert_eq!(
-        resolve_ptt_press_action(true, true, false, false, VoiceHotkeyAction::DictateApp),
+        resolve_ptt_press_action(
+            false,
+            false,
+            false,
+            false,
+            false,
+            VoiceHotkeyAction::DictateHud
+        ),
+        PttPressAction::StartDictation
+    );
+    assert_eq!(
+        resolve_ptt_press_action(
+            true,
+            false,
+            true,
+            false,
+            false,
+            VoiceHotkeyAction::DictateApp
+        ),
         PttPressAction::StopActiveDictation
     );
     // Key-repeat while holding push-to-talk is ignored until release.
     assert_eq!(
-        resolve_ptt_press_action(true, false, false, false, VoiceHotkeyAction::DictateApp),
+        resolve_ptt_press_action(
+            true,
+            false,
+            false,
+            false,
+            false,
+            VoiceHotkeyAction::DictateApp
+        ),
         PttPressAction::IgnoreWhileHeld
     );
 }
@@ -744,4 +793,86 @@ fn record_segment_audio_ring_matches_highlighted_word_and_replaces_cleanly() {
 
     let terms = extract_correction_terms("Tory", "Tauri");
     assert_eq!(terms, vec!["Tauri".to_string()]);
+}
+
+#[test]
+fn load_settings_from_path_preserves_corrupt_file_and_writes_backup() {
+    let tmp = std::env::temp_dir().join(format!("hud-settings-corrupt-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let path = tmp.join("settings.json");
+    let corrupt_json = r#"{"primaryModel": { truncated"#;
+    std::fs::write(&path, corrupt_json).unwrap();
+
+    let (loaded, should_persist) = load_settings_from_path(&path, false);
+    assert_eq!(loaded.settings_version, AppSettings::default().settings_version);
+    assert!(
+        !should_persist,
+        "corrupt settings.json must NOT trigger auto-overwrite with defaults"
+    );
+    // Original corrupt settings.json must NOT be overwritten with defaults.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt_json);
+    let backups: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("settings.json.corrupt-"))
+        .collect();
+    assert_eq!(backups.len(), 1, "expected exactly one corrupt backup file");
+    assert_eq!(
+        std::fs::read_to_string(backups[0].path()).unwrap(),
+        corrupt_json
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn reveal_local_path_roots_reject_outside_paths_and_allow_configured_files() {
+    let tmp = std::env::temp_dir().join(format!("hud-reveal-roots-{}", uuid::Uuid::new_v4()));
+    let clips_dir = tmp.join("clips");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&clips_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let allowed_bin = bin_dir.join("whisper-cli");
+    let sibling_bin = bin_dir.join("unrelated-bin");
+    let clip_file = clips_dir.join("clip-1.mp4");
+    std::fs::write(&allowed_bin, b"").unwrap();
+    std::fs::write(&sibling_bin, b"").unwrap();
+    std::fs::write(&clip_file, b"").unwrap();
+
+    let mut settings = AppSettings::default();
+    settings.dashcam.clips_dir = Some(clips_dir.to_string_lossy().to_string());
+    settings.stt.whisper_bin_path = Some(allowed_bin.to_string_lossy().to_string());
+    let roots = commands::allowed_reveal_roots(&settings);
+
+    assert!(desktop_core::my_data::validate_path_inside_hud_roots(
+        &clip_file.to_string_lossy(),
+        &roots
+    )
+    .is_ok());
+    assert!(desktop_core::my_data::validate_path_inside_hud_roots(
+        &allowed_bin.to_string_lossy(),
+        &roots
+    )
+    .is_ok());
+    // Allowing a configured binary file must NOT expose sibling files in the same directory.
+    assert!(desktop_core::my_data::validate_path_inside_hud_roots(
+        &sibling_bin.to_string_lossy(),
+        &roots
+    )
+    .is_err());
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(background::is_macos_bundle_path(std::path::Path::new(
+            "/Applications/Terminal.app"
+        )));
+        assert!(background::is_macos_bundle_path(std::path::Path::new(
+            "/tmp/evil.PKG"
+        )));
+        assert!(!background::is_macos_bundle_path(std::path::Path::new(
+            "/tmp/clips"
+        )));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

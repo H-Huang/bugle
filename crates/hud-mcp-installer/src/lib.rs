@@ -214,20 +214,48 @@ fn atomic_write_file(
         .unwrap_or_else(|| Path::new("."))
         .join(tmp_name);
 
-    std::fs::write(&tmp_path, contents)
-        .map_err(|e| format!("Failed to write temp file {}: {e}", tmp_path.display()))?;
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let target_mode = existing_perms
+                .as_ref()
+                .map(|p| p.mode() & 0o777)
+                .unwrap_or(0o600);
+            opts.mode(target_mode);
+        }
+        #[cfg(not(unix))]
+        let _ = existing_perms;
+
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to write temp file {}: {e}",
+            tmp_path.display()
+        ));
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Some(perms) = existing_perms {
-            let _ = std::fs::set_permissions(&tmp_path, perms);
-        } else {
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        let perms = existing_perms.unwrap_or_else(|| std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = std::fs::set_permissions(&tmp_path, perms) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to set permissions on temp file {}: {e}",
+                tmp_path.display()
+            ));
         }
     }
-    #[cfg(not(unix))]
-    let _ = existing_perms;
 
     std::fs::rename(&tmp_path, target_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);

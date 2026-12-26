@@ -39,10 +39,15 @@ impl ChangeDetector {
             return true;
         }
 
-        if let (Some(h1), Some(h2)) = (prev.image_hash, current.image_hash) {
-            if hamming_distance(h1, h2) >= self.image_hash_threshold {
+        match (prev.image_hash, current.image_hash) {
+            (Some(h1), Some(h2)) if hamming_distance(h1, h2) >= self.image_hash_threshold => {
                 return true;
             }
+            (None, Some(_)) => {
+                // Visual frame became available where previous snapshot had none.
+                return true;
+            }
+            _ => {}
         }
 
         // Compare comparable text fields: when `current` is a pre-OCR snapshot
@@ -151,5 +156,14 @@ mod tests {
         let mut curr = sample_snap("Docs", "hello world rust tauri", 42);
         curr.combined_text = String::new(); // pre-OCR snapshot
         assert!(!detector.has_changed(Some(&prev), &curr));
+    }
+
+    #[test]
+    fn detects_new_visual_frame_when_previous_image_hash_was_none() {
+        let detector = ChangeDetector::default();
+        let mut prev = sample_snap("Docs", "hello world", 42);
+        prev.image_hash = None;
+        let curr = sample_snap("Docs", "hello world", 42);
+        assert!(detector.has_changed(Some(&prev), &curr));
     }
 }

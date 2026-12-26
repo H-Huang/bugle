@@ -271,7 +271,7 @@ pub(crate) fn spawn_vad_consumer(state: AppState) {
             // When VAD is only open for Focus-Armed Always-On Voice Type standby (and legacy
             // Hands-Free VAD is off), ignore finalized non-call VAD segments so speaking on a
             // non-editable webpage never triggers rogue Ask HUD transcriptions or GPU work.
-            if !in_call && !stt_cfg.enable_vad {
+            if !in_call && (!stt_cfg.enable_vad || perception::is_tts_speaking_or_recent(500)) {
                 continue;
             }
             if stt_cfg.provider == SttProviderKind::LocalWhisper {
@@ -1773,8 +1773,11 @@ pub(crate) fn spawn_call_transcript_inspect(
 pub(crate) async fn abort_active_mic_dictation_for_call(state: &AppState) {
     state.ptt_toggle_active.store(false, Ordering::Relaxed);
     *state.ptt_pressed_at.lock() = None;
+    state.ptt_release_pending.store(false, Ordering::SeqCst);
     state.voice_session_gen.fetch_add(1, Ordering::SeqCst);
     abort_ask_keyword_listener(state);
+    crate::cancel_anchor_pill_dictation(state, false);
+    crate::cancel_prompt_bar_dictation(state, false);
     if let Some(prev) = state.whisper_preload_task.lock().take() {
         prev.abort();
     }
@@ -1794,7 +1797,10 @@ pub(crate) async fn abort_active_mic_dictation_for_call(state: &AppState) {
             state.finish_card(&cid, HudCardStatus::Done, Some(typed));
         }
     }
-    if state.audio.is_recording() {
+    if state.audio.is_recording()
+        && state.voice_flag.lock().is_none()
+        && !state.owner_enroll_capture_active.load(Ordering::SeqCst)
+    {
         let audio = state.audio.clone();
         let _ = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz()).await;
         let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
@@ -1902,6 +1908,15 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
             // Keep always-on Dashcam system audio running silently in the background without
             // leaving foreground Record Mode active (no Ask-mode hijacking or privacy bypass).
             state.dashcam_sys_audio_active.store(true, Ordering::SeqCst);
+            emit_call_state(state, 0.0, None);
+            crate::always_on_voice::emit_always_on_voice_status(state);
+            return Ok(false);
+        }
+
+        if state.tool_sys_audio_lease_active.load(Ordering::SeqCst) {
+            // An extensibility tool holds an active system-audio transcription lease:
+            // exit foreground Record Mode without stopping the shared `sys_audio` capture.
+            state.dashcam_sys_audio_active.store(false, Ordering::SeqCst);
             emit_call_state(state, 0.0, None);
             crate::always_on_voice::emit_always_on_voice_status(state);
             return Ok(false);
@@ -2026,15 +2041,17 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
 }
 
 pub(crate) async fn persist_last_hud_mode_unlocked(state: &AppState, mode: &str) {
-    let to_save = {
+    {
         let mut guard = state.settings.write();
         if guard.last_hud_mode.as_deref() == Some(mode) {
             return;
         }
         guard.last_hud_mode = Some(mode.to_string());
-        guard.clone()
-    };
-    if let Ok(Err(err)) = tokio::task::spawn_blocking(move || save_settings(&to_save)).await {
+    }
+    let settings_lock = state.settings.clone();
+    if let Ok(Err(err)) =
+        tokio::task::spawn_blocking(move || save_latest_settings(&settings_lock)).await
+    {
         tracing::warn!(%err, mode, "failed to persist last HUD mode");
     }
 }
@@ -2084,7 +2101,9 @@ pub(crate) async fn ensure_dashcam_system_audio(state: &AppState) -> Result<bool
 pub(crate) async fn stop_dashcam_background_audio_internal(state: &AppState) {
     let _mode_guard = state.mode_lock.lock().await;
     let was_bg = state.dashcam_sys_audio_active.swap(false, Ordering::SeqCst);
-    if state.call_mode_active.load(Ordering::SeqCst) {
+    if state.call_mode_active.load(Ordering::SeqCst)
+        || state.tool_sys_audio_lease_active.load(Ordering::SeqCst)
+    {
         return;
     }
     if !was_bg && !state.sys_audio.is_active() && state.sys_audio.status().reconnecting.is_none() {
@@ -2122,47 +2141,60 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
     };
     *state.mcp_clips_dir.write() = clips_dir;
 
-    let mut slot = state.mcp_server_task.lock();
-    if !mcp_enabled {
-        if let Some((_, handle)) = slot.take() {
-            handle.abort();
-        }
-        return;
-    }
-    if let Some((running_port, handle)) = slot.as_ref() {
-        if *running_port == mcp_port && !handle.inner().is_finished() {
+    let should_resync_tools = {
+        let mut slot = state.mcp_server_task.lock();
+        if !mcp_enabled {
+            let had_server = if let Some((_, handle)) = slot.take() {
+                handle.abort();
+                true
+            } else {
+                false
+            };
+            drop(slot);
+            if had_server || !state.tool_registry.list().is_empty() {
+                state.tool_supervisor.sync_with_registry(state);
+            }
             return;
         }
-    }
-    if let Some((_, prev_handle)) = slot.take() {
-        prev_handle.abort();
-    }
-
-    let st_for_cap = state.clone();
-    let capture_cb = Arc::new(move || {
-        let (snap, frame, _) = collect_now(&st_for_cap, true)?;
-        Ok((snap, frame))
-    });
-    let bus_state = BusServerState::new(
-        state.mcp_token.clone(),
-        state.store.clone(),
-        state.cards.clone(),
-        state.events_tx.clone(),
-        Some(capture_cb),
-    )
-    .with_clips_dir(state.mcp_clips_dir.clone())
-    .with_tool_runtime(
-        state.tool_registry.clone(),
-        state.tool_tokens.clone(),
-        state.transcription_leases.clone(),
-        crate::tools::extensibility::build_tool_bus_bridge(state),
-    );
-    let handle = tauri::async_runtime::spawn(async move {
-        if let Err(err) = start_local_server(mcp_port, bus_state).await {
-            tracing::error!(%err, mcp_port, "failed to start local MCP/WS server");
+        if let Some((running_port, handle)) = slot.as_ref() {
+            if *running_port == mcp_port && !handle.inner().is_finished() {
+                return;
+            }
         }
-    });
-    *slot = Some((mcp_port, handle));
+        if let Some((_, prev_handle)) = slot.take() {
+            prev_handle.abort();
+        }
+
+        let st_for_cap = state.clone();
+        let capture_cb = Arc::new(move || {
+            let (snap, frame, _) = collect_now(&st_for_cap, true)?;
+            Ok((snap, frame))
+        });
+        let bus_state = BusServerState::new(
+            state.mcp_token.clone(),
+            state.store.clone(),
+            state.cards.clone(),
+            state.events_tx.clone(),
+            Some(capture_cb),
+        )
+        .with_clips_dir(state.mcp_clips_dir.clone())
+        .with_tool_runtime(
+            state.tool_registry.clone(),
+            state.tool_tokens.clone(),
+            state.transcription_leases.clone(),
+            crate::tools::extensibility::build_tool_bus_bridge(state),
+        );
+        let handle = tauri::async_runtime::spawn(async move {
+            if let Err(err) = serve_local_server(mcp_port, bus_state).await {
+                tracing::error!(%err, mcp_port, "local MCP/WS server exited with error");
+            }
+        });
+        *slot = Some((mcp_port, handle));
+        true
+    };
+    if should_resync_tools {
+        state.tool_supervisor.sync_with_registry(state);
+    }
 }
 
 pub(crate) async fn set_call_mode_internal(state: &AppState, enabled: bool) -> Result<bool, String> {
@@ -2204,18 +2236,20 @@ pub(crate) async fn switch_hud_mode_internal(state: &AppState, mode: &str) -> Re
             } else {
                 AgentTargetKind::DirectVlm
             };
-            let (prev_kind, prev_mode, to_save) = {
+            let (prev_kind, prev_mode) = {
                 let mut guard = state.settings.write();
                 let prev = guard.active_target.kind.clone();
                 let prev_m = guard.last_hud_mode.clone();
                 guard.active_target.kind = next_kind.clone();
                 guard.last_hud_mode = Some(mode.to_string());
-                (prev, prev_m, guard.clone())
+                (prev, prev_m)
             };
-            if let Err(err) = tokio::task::spawn_blocking(move || save_settings(&to_save))
-                .await
-                .map_err(|e| format!("settings worker error: {e}"))?
-                .map_err(|e| e.to_string())
+            let settings_lock = state.settings.clone();
+            if let Err(err) =
+                tokio::task::spawn_blocking(move || save_latest_settings(&settings_lock))
+                    .await
+                    .map_err(|e| format!("settings worker error: {e}"))?
+                    .map_err(|e| e.to_string())
             {
                 let mut guard = state.settings.write();
                 if guard.active_target.kind == next_kind {
@@ -2241,7 +2275,7 @@ pub(crate) async fn toggle_call_mic_internal(state: &AppState) -> Result<bool, S
     if !state.call_mode_active.load(Ordering::SeqCst) {
         // Composable Mic tool: automatically spin up the transcript session (without forcing mic yet)
         // so clicking Mic works anytime without needing to switch into a legacy mode first.
-        let _ = set_call_mode_unlocked_with_mic_policy(state, true, false).await;
+        set_call_mode_unlocked_with_mic_policy(state, true, false).await?;
     }
     let next = !state.call_mic_active.load(Ordering::SeqCst);
     if next {

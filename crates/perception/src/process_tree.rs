@@ -376,6 +376,8 @@ fn run_command_bounded(program: &str, args: &[&str], timeout_ms: u64) -> Option<
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
+    const MAX_STDOUT_BYTES: u64 = 4 * 1024 * 1024;
+
     let mut child = std::process::Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -383,6 +385,18 @@ fn run_command_bounded(program: &str, args: &[&str], timeout_ms: u64) -> Option<
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+
+    // Drain stdout concurrently on a helper thread BEFORE polling `try_wait()` so commands
+    // producing >64 KB (e.g. `ps -eo pid=,ppid=,args=` on macOS/Linux) never fill the OS pipe
+    // buffer and deadlock until timeout.
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let status = loop {
@@ -392,6 +406,7 @@ fn run_command_bounded(program: &str, args: &[&str], timeout_ms: u64) -> Option<
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = reader.join();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -399,18 +414,16 @@ fn run_command_bounded(program: &str, args: &[&str], timeout_ms: u64) -> Option<
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
         }
     };
+    let bytes = reader.join().ok()?;
     if !status.success() {
         return None;
     }
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut out);
-    }
-    Some(out)
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -617,5 +630,19 @@ mod tests {
         assert!(is_known_terminal_app("Warp", None));
         assert!(!is_known_terminal_app("Google Chrome", Some("com.google.Chrome")));
         assert!(!is_known_terminal_app("Slack", Some("com.tinyspeck.slackmacgap")));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn run_command_bounded_drains_large_stdout_without_pipe_buffer_deadlock() {
+        // Emit ~160 KB (exceeds the 64 KB OS pipe buffer) and ensure it completes cleanly
+        // without blocking until timeout.
+        let out = run_command_bounded(
+            "/bin/sh",
+            &["-c", "yes 0123456789abcdef0123456789abcdef | head -n 5000"],
+            2000,
+        )
+        .expect("large stdout command must not deadlock on pipe buffer");
+        assert!(out.len() > 128 * 1024);
     }
 }

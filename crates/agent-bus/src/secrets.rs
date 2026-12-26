@@ -120,9 +120,7 @@ impl SecretStore {
             ProviderKind::Anthropic => self.get_key("anthropic"),
             ProviderKind::Gemini => self.get_key("gemini"),
             ProviderKind::Ollama | ProviderKind::Embedded => None,
-            ProviderKind::OpenAiCompatible => self
-                .get_key("openai_compatible")
-                .or_else(|| self.get_key("openai")),
+            ProviderKind::OpenAiCompatible => self.get_key("openai_compatible"),
         }
     }
 
@@ -328,5 +326,39 @@ mod tests {
         let loaded = read_secrets_file(&tmp).expect("read secrets");
         assert_eq!(loaded.get("openai").map(String::as_str), Some("sk-test-123"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn openai_compatible_does_not_leak_openai_api_key() {
+        let store = SecretStore;
+        let prev_state = {
+            let mut guard = cache_lock().write().unwrap_or_else(|e| e.into_inner());
+            let mut map = HashMap::new();
+            map.insert("openai".to_string(), "sk-real-openai-key".to_string());
+            std::mem::replace(&mut *guard, SecretCacheState::Loaded(map))
+        };
+        assert_eq!(
+            store.get_for_provider(&ProviderKind::OpenAi).as_deref(),
+            Some("sk-real-openai-key")
+        );
+        assert_eq!(
+            store.get_for_provider(&ProviderKind::OpenAiCompatible),
+            None,
+            "OpenAiCompatible must not fall back to OpenAI key"
+        );
+        {
+            let mut guard = cache_lock().write().unwrap_or_else(|e| e.into_inner());
+            if let SecretCacheState::Loaded(ref mut map) = *guard {
+                map.insert("openai_compatible".to_string(), "sk-compat-key".to_string());
+            }
+        }
+        assert_eq!(
+            store.get_for_provider(&ProviderKind::OpenAiCompatible).as_deref(),
+            Some("sk-compat-key")
+        );
+        {
+            let mut guard = cache_lock().write().unwrap_or_else(|e| e.into_inner());
+            *guard = prev_state;
+        }
     }
 }

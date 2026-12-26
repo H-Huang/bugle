@@ -280,7 +280,11 @@ pub(crate) async fn assemble_routed_agent_brief(
     include_screenshot_setting: bool,
     fallback_snapshot: Option<&ContextSnapshot>,
 ) -> (String, Option<String>, Option<shared_types::ActiveWindowInfo>) {
-    let chosen_win: Option<shared_types::ActiveWindowInfo> = match &decision.window {
+    let privacy = state.settings.read().privacy.clone();
+    let cached_redacted = state.focused_window_redaction.read().is_some();
+    let cached_focused_pid = state.focused_window.read().as_ref().and_then(|w| w.pid);
+
+    let mut chosen_win: Option<shared_types::ActiveWindowInfo> = match &decision.window {
         ContextWindowChoice::None => None,
         ContextWindowChoice::Hud => Some(shared_types::ActiveWindowInfo {
             app_name: "Computer HUD".to_string(),
@@ -310,37 +314,135 @@ pub(crate) async fn assemble_routed_agent_brief(
             .or_else(|| state.focused_window.read().clone()),
     };
 
-    let want_screenshot = decision.attach_screenshot && include_screenshot_setting;
+    let mut target_redacted = match &decision.window {
+        ContextWindowChoice::None | ContextWindowChoice::Hud => false,
+        ContextWindowChoice::Focused => {
+            cached_redacted
+                || fallback_snapshot.is_some_and(|s| s.redacted)
+                || chosen_win
+                    .as_ref()
+                    .is_some_and(|w| context_engine::PrivacyGuard::check(w, &privacy).is_some())
+        }
+        ContextWindowChoice::Recent { .. } => chosen_win.as_ref().is_some_and(|w| {
+            context_engine::PrivacyGuard::check(w, &privacy).is_some()
+                || (cached_redacted && w.pid.is_some() && w.pid == cached_focused_pid)
+        }),
+    };
+    let scrub_chosen_win = |win: &mut Option<shared_types::ActiveWindowInfo>| {
+        if let Some(ref mut w) = win {
+            w.window_title.clear();
+            w.url = None;
+            w.context_label = None;
+            w.context_key = None;
+            w.focused_element_role = None;
+            w.focused_element_label = None;
+            w.active_child_process = None;
+        }
+    };
+    if target_redacted {
+        scrub_chosen_win(&mut chosen_win);
+    }
+
+    let want_screenshot = decision.attach_screenshot && include_screenshot_setting && !target_redacted;
     let mut screenshot_path: Option<String> = None;
     let mut captured_hash: Option<u64> = None;
+
+    enum BriefCaptureOutcome {
+        Captured(perception::CapturedFrame),
+        PrivacyBlocked,
+        Failed,
+    }
 
     if want_screenshot {
         if let Some(target_win) = chosen_win.clone() {
             let is_hud = matches!(decision.window, ContextWindowChoice::Hud);
             let is_recent = matches!(decision.window, ContextWindowChoice::Recent { .. });
-            let cap_res = tokio::task::spawn_blocking(move || {
+            let privacy_for_cap = privacy.clone();
+            let cap_outcome = tokio::task::spawn_blocking(move || {
+                if !is_hud && !is_recent {
+                    let need_url = !privacy_for_cap.blocked_url_patterns.is_empty();
+                    let live_win = inspect_focused_window_for_privacy(need_url);
+                    if context_engine::PrivacyGuard::check(&live_win, &privacy_for_cap).is_some() {
+                        return BriefCaptureOutcome::PrivacyBlocked;
+                    }
+                }
                 let capturer = DefaultScreenCapturer::default();
                 let pid = target_win.pid;
                 let app = Some(target_win.app_name.as_str());
                 let title = Some(target_win.window_title.as_str());
-                capturer
-                    .capture_target_window(pid, app, title)
-                    .or_else(|_| {
-                        if is_hud || is_recent {
-                            Err(anyhow::anyhow!("target window capture unavailable"))
-                        } else {
-                            perception::ScreenCapturer::capture_active(&capturer, Some(&target_win))
+                let mut blocked_by_guard = false;
+                let guarded_res = capturer.capture_target_window_guarded(
+                    pid,
+                    app,
+                    title,
+                    |live_app, live_title| {
+                        if is_hud {
+                            return true;
                         }
-                    })
+                        let mut live_meta = target_win.clone();
+                        if !live_app.trim().is_empty() {
+                            live_meta.app_name = live_app.to_string();
+                        }
+                        live_meta.window_title = live_title.to_string();
+                        if context_engine::PrivacyGuard::check(&live_meta, &privacy_for_cap)
+                            .is_some()
+                        {
+                            blocked_by_guard = true;
+                            return false;
+                        }
+                        // For background recent browser windows, we cannot query live tab URL;
+                        // if URL blocking is configured and the window title drifted, fail closed.
+                        if is_recent
+                            && !privacy_for_cap.blocked_url_patterns.is_empty()
+                            && !target_win.window_title.trim().is_empty()
+                            && live_title.trim() != target_win.window_title.trim()
+                        {
+                            blocked_by_guard = true;
+                            return false;
+                        }
+                        true
+                    },
+                );
+                if blocked_by_guard {
+                    return BriefCaptureOutcome::PrivacyBlocked;
+                }
+                match guarded_res {
+                    Ok(Some(frame)) => BriefCaptureOutcome::Captured(frame),
+                    Ok(None) => BriefCaptureOutcome::PrivacyBlocked,
+                    Err(_) => {
+                        if is_hud || is_recent {
+                            BriefCaptureOutcome::Failed
+                        } else {
+                            match perception::ScreenCapturer::capture_active(
+                                &capturer,
+                                Some(&target_win),
+                            ) {
+                                Ok(frame) => BriefCaptureOutcome::Captured(frame),
+                                Err(_) => BriefCaptureOutcome::Failed,
+                            }
+                        }
+                    }
+                }
             })
-            .await;
+            .await
+            .unwrap_or(BriefCaptureOutcome::Failed);
 
-            if let Ok(Ok(frame)) = cap_res {
-                screenshot_path = frame.saved_path;
-                captured_hash = Some(frame.image_hash);
+            match cap_outcome {
+                BriefCaptureOutcome::Captured(frame) => {
+                    screenshot_path = frame.saved_path;
+                    captured_hash = Some(frame.image_hash);
+                }
+                BriefCaptureOutcome::PrivacyBlocked => {
+                    target_redacted = true;
+                    scrub_chosen_win(&mut chosen_win);
+                }
+                BriefCaptureOutcome::Failed => {}
             }
         }
-        if screenshot_path.is_none() {
+        if !target_redacted
+            && screenshot_path.is_none()
+            && !fallback_snapshot.is_some_and(|s| s.redacted)
+        {
             screenshot_path = fallback_snapshot.and_then(|s| s.screenshot_path.clone());
             captured_hash = captured_hash.or_else(|| fallback_snapshot.and_then(|s| s.image_hash));
         }
@@ -528,6 +630,7 @@ pub(crate) fn spawn_route_prompt_with_capture(
     if let Some(prev) = slot_guard.take() {
         prev.abort();
     }
+    state.stop_tts_playback();
     state.finish_streaming_feed_cards();
 
     let handle = tauri::async_runtime::spawn(async move {
@@ -600,6 +703,24 @@ pub(crate) fn spawn_route_prompt_with_capture(
             AgentTargetKind::ActiveTerminal => "Sent to Terminal Agent".to_string(),
             AgentTargetKind::ManagedAntigravity => "Managed Antigravity Agent".to_string(),
         });
+
+        // Fast-path 1: explicit slash commands ("/click ...", "/find ...", "/scroll down") in Ask mode.
+        // Normal Ask prompts never trigger clicks; use the dedicated `Act` mode (`run_fast_action`) for actions.
+        if target_cfg.kind == AgentTargetKind::DirectVlm && preset_override.is_none() {
+            if let Some(raw_cmd) = explicit_prompt.as_deref() {
+                if raw_cmd.trim_start().starts_with('/') {
+                    if let Some(action_cmd) = perception::parse_fast_action_command(raw_cmd) {
+                        crate::fast_action::handle_fast_action_prompt(
+                            state.clone(),
+                            action_cmd,
+                            raw_cmd.to_string(),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+        }
 
         // Fast-path: pure speech-to-text / direct text paste into the focused app.
         // Skips screenshot capture, Vision OCR, AX text extraction, and LLM calls completely.
@@ -923,13 +1044,28 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         combined_user.push_str(&mem_block);
                     }
                 }
-                let effective_system_prompt = if image_base64.is_some() {
+                let in_active_meeting =
+                    context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
+                        .is_some();
+                let should_speak = settings.speak_agent_replies && !in_call && !in_active_meeting;
+                let tts_cfg = if should_speak {
+                    state.tts_speak_config()
+                } else {
+                    perception::TtsSpeakConfig::default()
+                };
+
+                let mut effective_system_prompt = if image_base64.is_some() {
                     format!(
                         "{system_prompt}\n\nA live screenshot of the user's currently focused screen is attached directly to this message along with extracted screen text (OCR/AX/URL). Use the attached screenshot and screen text directly to answer what is visible on screen — never claim you cannot see the screen or current page."
                     )
                 } else {
                     system_prompt
                 };
+                if should_speak {
+                    effective_system_prompt.push_str(
+                        "\n\nSpoken-reply mode is active: the user is listening aloud so they can understand without reading.\n- Jump straight into the real answer, explanation, or concrete example in 2-4 crisp, natural spoken sentences.\n- NEVER narrate browser chrome or state the obvious ('You're looking at a webpage in Google Chrome...', 'There is a sidebar...', 'If you need help, feel free to ask!').\n- NEVER just reword/parrot a highlighted quote or read back a tab title — actually explain how/why it works or what matters.\n- Avoid raw URLs or code syntax in the opening summary; put any code snippets or deep reference bullets below.",
+                    );
+                }
                 let msg = VisionMessage {
                     system_prompt: effective_system_prompt,
                     user_text: combined_user,
@@ -957,6 +1093,11 @@ pub(crate) fn spawn_route_prompt_with_capture(
 
                 let state_delta = state.clone();
                 let cid_delta = card_id.clone();
+                let tts_chunker = Arc::new(Mutex::new(perception::SpeechStreamChunker::new()));
+                let tts_chunker_delta = tts_chunker.clone();
+                let tts_started = Arc::new(AtomicBool::new(false));
+                let tts_started_delta = tts_started.clone();
+                let tts_cfg_delta = tts_cfg.clone();
 
                 match stream_completion(
                     &settings.primary_model,
@@ -964,16 +1105,43 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     &msg,
                     move |delta| {
                         state_delta.append_card_delta(&cid_delta, delta);
+                        if should_speak {
+                            let chunks = tts_chunker_delta.lock().push_delta(delta);
+                            for chunk in chunks {
+                                if perception::speak_tts_chunk_with_config(&chunk, &tts_cfg_delta)
+                                    && !tts_started_delta.swap(true, Ordering::SeqCst)
+                                {
+                                    state_delta.notify_tts_started(Some(cid_delta.clone()));
+                                }
+                            }
+                        }
                     },
                 )
                 .await
                 {
-                    Ok(_) => state.finish_card(&card_id, HudCardStatus::Done, None),
-                    Err(err) => state.finish_card(
-                        &card_id,
-                        HudCardStatus::Error,
-                        Some(format!("**Model Error:** {err}")),
-                    ),
+                    Ok(_) => {
+                        if should_speak {
+                            let tail_chunks = tts_chunker.lock().finish();
+                            for chunk in tail_chunks {
+                                if perception::speak_tts_chunk_with_config(&chunk, &tts_cfg)
+                                    && !tts_started.swap(true, Ordering::SeqCst)
+                                {
+                                    state.notify_tts_started(Some(card_id.clone()));
+                                }
+                            }
+                        }
+                        state.finish_card(&card_id, HudCardStatus::Done, None);
+                    }
+                    Err(err) => {
+                        if should_speak && !tts_started.load(Ordering::SeqCst) {
+                            state.stop_tts_playback();
+                        }
+                        state.finish_card(
+                            &card_id,
+                            HudCardStatus::Error,
+                            Some(format!("**Model Error:** {err}")),
+                        );
+                    }
                 }
             }
             AgentTargetKind::FocusedAppPaste => {
@@ -1188,17 +1356,41 @@ pub(crate) fn spawn_paste_context(
 
         let privacy = state.settings.read().privacy.clone();
         let cached_focused = state.focused_window.read().clone();
+        let cached_redaction = state.focused_window_redaction.read().clone();
+        let latest_snap_redacted = state
+            .store
+            .latest_snapshot()
+            .is_some_and(|s| s.redacted);
         let own_pid = std::process::id();
 
+        let privacy_for_win = privacy.clone();
         let win_res = tokio::task::spawn_blocking(move || {
             let live_win = inspect_focused_window_for_privacy(true);
-            let target_win = if live_win.pid == Some(own_pid) || live_win.app_name.trim().is_empty()
-            {
+            if live_win.pid != Some(own_pid) {
+                if let Some(reason) =
+                    context_engine::PrivacyGuard::check(&live_win, &privacy_for_win)
+                {
+                    return Err(Box::new((live_win, reason)));
+                }
+            }
+            let used_cached =
+                live_win.pid == Some(own_pid) || live_win.app_name.trim().is_empty();
+            let target_win = if used_cached {
                 cached_focused.unwrap_or(live_win)
             } else {
                 live_win
             };
-            if let Some(reason) = context_engine::PrivacyGuard::check(&target_win, &privacy) {
+            if used_cached {
+                if let Some(reason) = cached_redaction.or_else(|| {
+                    latest_snap_redacted
+                        .then(|| "Focused background window is redacted".to_string())
+                }) {
+                    return Err(Box::new((target_win, reason)));
+                }
+            }
+            if let Some(reason) =
+                context_engine::PrivacyGuard::check(&target_win, &privacy_for_win)
+            {
                 return Err(Box::new((target_win, reason)));
             }
             Ok(target_win)
@@ -1209,8 +1401,7 @@ pub(crate) fn spawn_paste_context(
             Ok(Ok(win)) => win,
             Ok(Err(blocked)) => {
                 let (mut blocked_win, reason) = *blocked;
-                blocked_win.window_title.clear();
-                blocked_win.url = None;
+                crate::scrub_sensitive_window_fields(&mut blocked_win);
                 let meta = build_card_context_metadata(
                     &blocked_win,
                     Some(&state.settings.read().active_target),
@@ -1270,7 +1461,22 @@ pub(crate) fn spawn_paste_context(
             // Non-coding app with no explicit text override: paste raw PNG screenshot instead
             // of local file paths the target app cannot read.
             let target_win_for_cap = target_win.clone();
+            let privacy_recheck = state.settings.read().privacy.clone();
+            let cached_redaction_recheck = state.focused_window_redaction.read().clone();
             let cap_res = tokio::task::spawn_blocking(move || {
+                // Re-check PrivacyGuard immediately before full-display PNG capture in case the
+                // user switched to a blocked app/URL while `resolve_local_context_decision` ran.
+                let need_url = !privacy_recheck.blocked_url_patterns.is_empty();
+                let live_win = inspect_focused_window_for_privacy(need_url);
+                if live_win.pid != Some(own_pid) {
+                    if let Some(reason) =
+                        context_engine::PrivacyGuard::check(&live_win, &privacy_recheck)
+                    {
+                        return Ok::<_, anyhow::Error>(Err(reason));
+                    }
+                } else if let Some(reason) = cached_redaction_recheck {
+                    return Ok(Err(reason));
+                }
                 let (png_bytes, width, height, saved_path) =
                     capture_screen_png(Some(&target_win_for_cap), 1920)?;
                 if !copy_png_to_clipboard(&png_bytes) {
@@ -1279,12 +1485,30 @@ pub(crate) fn spawn_paste_context(
                     ));
                 }
                 let pasted = paste_into_focused_app(target_win_for_cap.pid, false);
-                Ok::<_, anyhow::Error>((width, height, saved_path, pasted))
+                Ok(Ok((width, height, saved_path, pasted)))
             })
             .await;
 
             match cap_res {
-                Ok(Ok((width, height, saved_path, pasted))) => {
+                Ok(Ok(Err(reason))) => {
+                    let mut blocked_win = target_win.clone();
+                    crate::scrub_sensitive_window_fields(&mut blocked_win);
+                    let meta = build_card_context_metadata(
+                        &blocked_win,
+                        Some(&state.settings.read().active_target),
+                        None,
+                        None,
+                    );
+                    upsert_result_card(
+                        &state,
+                        HudCardStatus::Info,
+                        Some("Paused for privacy".to_string()),
+                        format!("Context attach skipped for privacy: {reason}"),
+                        Some(meta),
+                    );
+                    return;
+                }
+                Ok(Ok(Ok((width, height, saved_path, pasted)))) => {
                     let app_name = if target_win.app_name.trim().is_empty() {
                         "focused app".to_string()
                     } else {
@@ -1427,10 +1651,36 @@ pub(crate) fn spawn_paste_screenshot(state: AppState, source_label: String) {
         ));
         let card_id = card.id.clone();
         let privacy = state.settings.read().privacy.clone();
+        let cached_focused = state.focused_window.read().clone();
+        let cached_redaction = state.focused_window_redaction.read().clone();
+        let latest_snap_redacted = state
+            .store
+            .latest_snapshot()
+            .is_some_and(|s| s.redacted);
+        let own_pid = std::process::id();
 
         let cap_res = tokio::task::spawn_blocking(move || {
             let need_url = !privacy.blocked_url_patterns.is_empty();
-            let target_win = inspect_focused_window_for_privacy(need_url);
+            let live_win = inspect_focused_window_for_privacy(need_url);
+            if live_win.pid != Some(own_pid) {
+                if let Some(reason) = context_engine::PrivacyGuard::check(&live_win, &privacy) {
+                    return Ok::<_, anyhow::Error>(Err((live_win, reason)));
+                }
+            }
+            let used_cached =
+                live_win.pid == Some(own_pid) || live_win.app_name.trim().is_empty();
+            let target_win = if used_cached {
+                cached_focused.unwrap_or(live_win)
+            } else {
+                live_win
+            };
+            if used_cached {
+                if let Some(reason) = cached_redaction.or_else(|| {
+                    latest_snap_redacted.then(|| "Focused background window is redacted".to_string())
+                }) {
+                    return Ok::<_, anyhow::Error>(Err((target_win, reason)));
+                }
+            }
             if let Some(reason) = context_engine::PrivacyGuard::check(&target_win, &privacy) {
                 return Ok::<_, anyhow::Error>(Err((target_win, reason)));
             }
@@ -1449,8 +1699,7 @@ pub(crate) fn spawn_paste_screenshot(state: AppState, source_label: String) {
 
         match cap_res {
             Ok(Ok(Err((mut target_win, reason)))) => {
-                target_win.window_title.clear();
-                target_win.url = None;
+                crate::scrub_sensitive_window_fields(&mut target_win);
                 let meta = build_card_context_metadata(
                     &target_win,
                     Some(&state.settings.read().active_target),

@@ -81,16 +81,41 @@ pub struct PromptTemplateVars {
     pub screen_ocr: String,
 }
 
-/// Safely renders `{{var}}` placeholders in a declarative tool prompt template.
+/// Safely renders `{{var}}` placeholders in a declarative tool prompt template in a single pass
+/// so substituted values containing `{{...}}` are never recursively expanded.
 pub fn render_prompt_template(template: &str, vars: &PromptTemplateVars) -> String {
-    template
-        .replace("{{selectedText}}", &vars.selected_text)
-        .replace("{{customPrompt}}", &vars.custom_prompt)
-        .replace("{{transcriptWindow}}", &vars.transcript_window)
-        .replace("{{appName}}", &vars.app_name)
-        .replace("{{windowTitle}}", &vars.window_title)
-        .replace("{{url}}", &vars.url)
-        .replace("{{screenOcr}}", &vars.screen_ocr)
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let key = &after_open[..close];
+            let replacement = match key {
+                "selectedText" => Some(vars.selected_text.as_str()),
+                "customPrompt" => Some(vars.custom_prompt.as_str()),
+                "transcriptWindow" => Some(vars.transcript_window.as_str()),
+                "appName" => Some(vars.app_name.as_str()),
+                "windowTitle" => Some(vars.window_title.as_str()),
+                "url" => Some(vars.url.as_str()),
+                "screenOcr" => Some(vars.screen_ocr.as_str()),
+                _ => None,
+            };
+            if let Some(val) = replacement {
+                out.push_str(val);
+            } else {
+                out.push_str("{{");
+                out.push_str(key);
+                out.push_str("}}");
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Thread-safe registry of disk-installed, built-in, and dynamically connected HUD tools.
@@ -395,5 +420,22 @@ mod tests {
         assert!(reg.unregister_external("ext.demo"));
         assert!(reg.get("ext.demo").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_prompt_template_does_not_recursively_expand_substituted_values() {
+        let rendered = render_prompt_template(
+            "User text: {{selectedText}} | Unknown: {{unknownVar}}",
+            &PromptTemplateVars {
+                selected_text: "Literal {{screenOcr}} and {{transcriptWindow}}".into(),
+                screen_ocr: "TOP_SECRET_OCR".into(),
+                transcript_window: "TOP_SECRET_TRANSCRIPT".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            rendered,
+            "User text: Literal {{screenOcr}} and {{transcriptWindow}} | Unknown: {{unknownVar}}"
+        );
     }
 }

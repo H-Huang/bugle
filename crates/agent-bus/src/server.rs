@@ -128,9 +128,26 @@ impl BusServerState {
     }
 
     pub fn upsert_card(&self, card: HudCard) -> HudCard {
+        self.upsert_card_for_owner(card, None)
+            .expect("unrestricted upsert cannot fail ownership check")
+    }
+
+    /// Atomically verifies card ownership (when `required_owner` is `Some`) and upserts `card`
+    /// under a single `self.cards.write()` lock, preventing TOCTOU overwrites across tools/host.
+    /// Returns `None` if an existing card with `card.id` is owned by a different source.
+    pub fn upsert_card_for_owner(
+        &self,
+        card: HudCard,
+        required_owner: Option<&str>,
+    ) -> Option<HudCard> {
         {
             let mut guard = self.cards.write();
             if let Some(existing) = guard.iter_mut().find(|c| c.id == card.id) {
+                if let Some(owner) = required_owner {
+                    if existing.source != owner {
+                        return None;
+                    }
+                }
                 *existing = card.clone();
             } else {
                 guard.insert(0, card.clone());
@@ -142,12 +159,33 @@ impl BusServerState {
         let _ = self
             .events_tx
             .send(HudEvent::CardUpserted(Box::new(card.clone())));
-        card
+        Some(card)
     }
 
     pub fn dismiss_card(&self, card_id: &str) -> bool {
+        self.dismiss_card_for_owner(card_id, None)
+            .expect("unrestricted dismiss cannot fail ownership check")
+    }
+
+    /// Atomically verifies card ownership (when `required_owner` is `Some`) and removes `card_id`
+    /// under a single `self.cards.write()` lock. Returns `None` if an existing card with `card_id`
+    /// is owned by another source, or `Some(removed)` otherwise.
+    pub fn dismiss_card_for_owner(
+        &self,
+        card_id: &str,
+        required_owner: Option<&str>,
+    ) -> Option<bool> {
         let removed = {
             let mut guard = self.cards.write();
+            if let Some(owner) = required_owner {
+                if guard
+                    .iter()
+                    .find(|c| c.id == card_id)
+                    .is_some_and(|c| c.source != owner)
+                {
+                    return None;
+                }
+            }
             let before = guard.len();
             guard.retain(|c| c.id != card_id);
             guard.len() < before
@@ -157,11 +195,11 @@ impl BusServerState {
                 card_id: card_id.to_string(),
             });
         }
-        removed
+        Some(removed)
     }
 }
 
-fn is_allowed_cors_origin(origin: &axum::http::HeaderValue) -> bool {
+pub(crate) fn is_allowed_cors_origin(origin: &axum::http::HeaderValue) -> bool {
     let Ok(s) = origin.to_str() else {
         return false;
     };
@@ -278,6 +316,16 @@ pub fn build_router(state: BusServerState) -> Router {
         .layer(middleware::from_fn(check_host_header))
         .layer(cors)
         .with_state(state)
+}
+
+pub async fn serve_local_server(port: u16, state: BusServerState) -> Result<()> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    let router = build_router(state);
+    tracing::info!(%bound, "started local Computer HUD MCP + WebSocket server");
+    axum::serve(listener, router).await?;
+    Ok(())
 }
 
 pub async fn start_local_server(

@@ -270,13 +270,29 @@ impl VoiceDatasetStore {
         let Ok(file) = fs::File::open(&path) else {
             return Vec::new();
         };
-        let reader = BufReader::new(file);
-        reader
-            .lines()
-            .map_while(Result::ok)
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str::<VoiceClipRecord>(&l).ok())
-            .collect()
+        let mut reader = BufReader::new(file);
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let Ok(line) = std::str::from_utf8(&buf) else {
+                        continue;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(rec) = serde_json::from_str::<VoiceClipRecord>(trimmed) {
+                        out.push(rec);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        out
     }
 
     fn write_manifest_locked(&self, records: &[VoiceClipRecord]) -> Result<()> {
@@ -623,6 +639,54 @@ impl VoiceDatasetStore {
             .into_iter()
             .filter(|r| r.app_category == VOICE_ENROLLMENT_APP_CATEGORY)
             .count()
+    }
+
+    /// Lists archived voice-enrollment clips whose WAV files still exist on disk
+    /// in chronological order (Sample #1, #2, ...) so the UI can play back any enrolled sample.
+    pub fn list_enrollment_clips(&self) -> Vec<shared_types::OwnerVoiceEnrollmentClip> {
+        let _io = self.io_lock.lock();
+        self.read_manifest_locked()
+            .into_iter()
+            .filter(|r| {
+                r.app_category == VOICE_ENROLLMENT_APP_CATEGORY
+                    && self.root_dir.join(&r.audio_path).is_file()
+            })
+            .map(|r| shared_types::OwnerVoiceEnrollmentClip {
+                id: r.id,
+                prompt_text: r.user_corrected_text.unwrap_or(r.raw_final_text),
+                duration_secs: r.duration_ms as f64 / 1000.0,
+                created_at: r.timestamp.to_rfc3339(),
+            })
+            .collect()
+    }
+
+    /// Reads an archived enrollment clip WAV by manifest ID and returns it as base64.
+    /// Looks up the exact manifest entry to prevent arbitrary path access.
+    pub fn read_enrollment_clip_wav_base64(&self, clip_id: &str) -> Result<String> {
+        use base64::Engine as _;
+        let target_id = clip_id.trim();
+        if target_id.is_empty() {
+            anyhow::bail!("clip_id must not be empty");
+        }
+        let _io = self.io_lock.lock();
+        let rec = self
+            .read_manifest_locked()
+            .into_iter()
+            .find(|r| r.app_category == VOICE_ENROLLMENT_APP_CATEGORY && r.id == target_id)
+            .ok_or_else(|| anyhow::anyhow!("Enrollment clip not found"))?;
+        let full_path = self.root_dir.join(&rec.audio_path);
+        let canonical_root = self
+            .root_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.root_dir.clone());
+        let canonical_clip = full_path
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("Enrollment audio file missing: {e}"))?;
+        if !canonical_clip.starts_with(&canonical_root) {
+            anyhow::bail!("Enrollment clip path escapes dataset root");
+        }
+        let bytes = std::fs::read(&canonical_clip)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
     fn add_cached_bytes(&self, added: u64) {
@@ -972,6 +1036,58 @@ mod tests {
             Some("Deploy the quantized Whisper service and verify latency metrics.")
         );
         assert!(dir.join(&records[0].audio_path).exists());
+
+        let listed = store.list_enrollment_clips();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, clip_id);
+        assert_eq!(
+            listed[0].prompt_text,
+            "Deploy the quantized Whisper service and verify latency metrics."
+        );
+        assert!((listed[0].duration_secs - 1.5).abs() < 0.05);
+
+        let wav_b64 = store
+            .read_enrollment_clip_wav_base64(&clip_id)
+            .expect("enrollment clip WAV should be readable");
+        use base64::Engine as _;
+        let wav_bytes = base64::engine::general_purpose::STANDARD
+            .decode(wav_b64)
+            .expect("valid base64");
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        assert!(store.read_enrollment_clip_wav_base64("../escape").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_manifest_skips_corrupt_non_utf8_line_without_truncating_following_records() {
+        let (dir, store) = temp_store();
+        let rec1 = store
+            .save_gold_enrollment_clip(&vec![0.1f32; 24_000], "First valid clip.", "en", "m", 500)
+            .unwrap()
+            .unwrap();
+        let rec2 = store
+            .save_gold_enrollment_clip(&vec![0.1f32; 24_000], "Second valid clip.", "en", "m", 500)
+            .unwrap()
+            .unwrap();
+        let orig = fs::read(store.manifest_path()).unwrap();
+        let mut lines = orig.split(|&b| b == b'\n').filter(|l| !l.is_empty());
+        let line1 = lines.next().unwrap();
+        let line2 = lines.next().unwrap();
+
+        let mut corrupted = Vec::new();
+        corrupted.extend_from_slice(line1);
+        corrupted.push(b'\n');
+        corrupted.extend_from_slice(&[0xff, 0xfe, b'{', 0x80, b'\n']);
+        corrupted.extend_from_slice(line2);
+        corrupted.push(b'\n');
+        fs::write(store.manifest_path(), corrupted).unwrap();
+
+        let loaded = store.read_manifest_locked();
+        assert_eq!(loaded.len(), 2, "must not truncate records after invalid UTF-8 line");
+        assert_eq!(loaded[0].id, rec1);
+        assert_eq!(loaded[1].id, rec2);
 
         let _ = fs::remove_dir_all(&dir);
     }

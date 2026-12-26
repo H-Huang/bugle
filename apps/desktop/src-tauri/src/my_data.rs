@@ -22,9 +22,22 @@ use crate::{open_or_reveal_path_blocking, AppState};
 
 pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
     let root = hud_data_root_dir();
-    let dashcam_dir = root.join("dashcam");
+    let dashcam_dir = state
+        .store
+        .frames_dir()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .or_else(dirs::config_dir)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("computer-hud")
+                .join("dashcam")
+        });
     let activity_path = root.join("activity-log.jsonl");
+    let activity_rotated_path = root.join("activity-log.jsonl.1");
     let traces_path = root.join("dictation-traces.jsonl");
+    let traces_rotated_path = root.join("dictation-traces.jsonl.1");
     let repros_dir = crate::tools::dictation_trace::dictation_repros_dir();
     let dev_rec_dir = crate::dashcam::dev_recorder::dev_recorder_dir();
     let voice_dir = state.voice_dataset.root_dir().to_path_buf();
@@ -49,13 +62,15 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         .collect();
 
     let dashcam_bytes = dir_size_bytes(&dashcam_dir);
-    let activity_bytes = dir_size_bytes(&activity_path);
-    let activity_count = count_non_empty_lines(&activity_path);
+    let activity_bytes = dir_size_bytes(&activity_path) + dir_size_bytes(&activity_rotated_path);
+    let activity_count =
+        count_non_empty_lines(&activity_path) + count_non_empty_lines(&activity_rotated_path);
     let voice_bytes = dir_size_bytes(&voice_dir);
     let repros_bytes = dir_size_bytes(&repros_dir);
     let repros_count = count_dir_entries(&repros_dir);
-    let traces_bytes = dir_size_bytes(&traces_path);
-    let traces_count = count_non_empty_lines(&traces_path);
+    let traces_bytes = dir_size_bytes(&traces_path) + dir_size_bytes(&traces_rotated_path);
+    let traces_count =
+        count_non_empty_lines(&traces_path) + count_non_empty_lines(&traces_rotated_path);
     let dev_rec_bytes = dir_size_bytes(&dev_rec_dir);
     let dev_rec_clips = count_dir_entries(&dev_rec_dir.join("clips"));
     let dev_rec_flags = count_dir_entries(&dev_rec_dir.join("flags"));
@@ -268,6 +283,10 @@ pub async fn clear_my_data_store(
                     std::fs::write(&p, b"")
                         .map_err(|e| format!("failed to clear activity log: {e}"))?;
                 }
+                let rotated = root.join("activity-log.jsonl.1");
+                if rotated.exists() {
+                    let _ = std::fs::remove_file(&rotated);
+                }
             }
             "dashcam" => {
                 st.store.clear_all_unpinned();
@@ -289,11 +308,15 @@ pub async fn clear_my_data_store(
                     std::fs::write(&p, b"")
                         .map_err(|e| format!("failed to clear dictation traces: {e}"))?;
                 }
+                let rotated = root.join("dictation-traces.jsonl.1");
+                if rotated.exists() {
+                    let _ = std::fs::remove_file(&rotated);
+                }
             }
             "devRecorder" => {
                 let dir = crate::dashcam::dev_recorder::dev_recorder_dir();
-                crate::dashcam::dev_recorder::clear_fifo_clips(&dir)
-                    .map_err(|e| format!("failed to clear dev-recorder clips: {e}"))?;
+                crate::dashcam::dev_recorder::clear_fifo_clips_and_timelines(&dir)
+                    .map_err(|e| format!("failed to clear dev-recorder data: {e}"))?;
             }
             "dictationRepros" => {
                 let dir = crate::tools::dictation_trace::dictation_repros_dir();
@@ -326,6 +349,12 @@ pub async fn open_my_data_path(path: String) -> Result<(), String> {
         let root = hud_data_root_dir();
         let _ = std::fs::create_dir_all(&root);
         let mut allowed = vec![root];
+        if let Some(local_data) = dirs::data_local_dir() {
+            let local_hud = local_data.join("computer-hud");
+            if !allowed.contains(&local_hud) {
+                allowed.push(local_hud);
+            }
+        }
         if let Some(docs) = dirs::document_dir() {
             allowed.push(docs.join("Computer HUD"));
         }

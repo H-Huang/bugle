@@ -789,6 +789,21 @@ pub fn clear_fifo_clips(base_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Clears rolling FIFO clips AND daily `*.jsonl` utterance timelines while preserving
+/// explicitly pinned `flags/` investigation bundles.
+pub fn clear_fifo_clips_and_timelines(base_dir: &Path) -> std::io::Result<()> {
+    clear_fifo_clips(base_dir)?;
+    if base_dir.exists() {
+        for entry in std::fs::read_dir(base_dir)?.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn compute_dev_recorder_stats(
     base_dir: &Path,
     cfg: &DevRecorderConfig,
@@ -937,6 +952,15 @@ mod tests {
         let stats_after = compute_dev_recorder_stats(&tmp, &cfg, true, 12.34, false);
         assert_eq!(stats_after.clip_count, 0);
         assert_eq!(stats_after.flag_count, 1, "flags must never be cleared with clips");
+        assert!(Path::new(&summary.timeline_path).exists());
+
+        clear_fifo_clips_and_timelines(&tmp).expect("clear clips and timelines");
+        assert!(
+            !Path::new(&summary.timeline_path).exists(),
+            "daily jsonl timelines must be deleted on clear_fifo_clips_and_timelines"
+        );
+        let stats_after_full = compute_dev_recorder_stats(&tmp, &cfg, true, 12.34, false);
+        assert_eq!(stats_after_full.flag_count, 1, "pinned flags stay intact");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -184,13 +184,18 @@ pub fn validate_saved_transcript_filename(file_name: &str) -> Result<&str, Strin
     if trimmed.is_empty()
         || trimmed.contains('/')
         || trimmed.contains('\\')
+        || trimmed.contains(':')
         || trimmed.contains("..")
         || trimmed.contains('\0')
         || !trimmed.ends_with(".md")
     {
         return Err("Invalid transcript filename".to_string());
     }
-    Ok(trimmed)
+    let mut comps = std::path::Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(trimmed),
+        _ => Err("Invalid transcript filename".to_string()),
+    }
 }
 
 fn format_short_clock(ts: Option<&str>) -> Option<String> {
@@ -428,4 +433,22 @@ pub fn write_saved_transcript_to_dir(
         flag_count: clean_flags.len(),
         page_context_count: clean_contexts.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_saved_transcript_filename_rejects_drive_relative_and_traversal() {
+        assert_eq!(
+            validate_saved_transcript_filename("meeting-notes.md").as_deref(),
+            Ok("meeting-notes.md")
+        );
+        assert!(validate_saved_transcript_filename("C:evil.md").is_err());
+        assert!(validate_saved_transcript_filename("foo:bar.md").is_err());
+        assert!(validate_saved_transcript_filename("../secret.md").is_err());
+        assert!(validate_saved_transcript_filename("sub/file.md").is_err());
+        assert!(validate_saved_transcript_filename("notes.txt").is_err());
+    }
 }

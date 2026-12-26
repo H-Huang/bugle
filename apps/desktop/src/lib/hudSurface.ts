@@ -1,6 +1,7 @@
 import type {
   AnchorPillPayload,
   HudScenario,
+  HudWindowSizePreset,
   VoiceAppRoutingConfig,
 } from "../types";
 
@@ -191,6 +192,53 @@ export function getFollowupQuestions(
   return out;
 }
 
+export interface HudWindowSizeOption {
+  id: HudWindowSizePreset;
+  label: string;
+  hint: string;
+  width: number;
+  height: number;
+}
+
+export const HUD_WINDOW_SIZE_PRESETS: readonly HudWindowSizeOption[] = [
+  {
+    id: "compact",
+    label: "Compact",
+    hint: "Slim floating overlay",
+    width: 488,
+    height: 620,
+  },
+  {
+    id: "standard",
+    label: "Standard",
+    hint: "Balanced log & transcript",
+    width: 560,
+    height: 720,
+  },
+  {
+    id: "large",
+    label: "Large",
+    hint: "Roomy transcript & replies",
+    width: 660,
+    height: 820,
+  },
+  {
+    id: "extraLarge",
+    label: "Extra Large",
+    hint: "Spacious monitor view",
+    width: 760,
+    height: 860,
+  },
+] as const;
+
+export function getHudWindowSizeDimensions(
+  preset?: HudWindowSizePreset | null
+): { width: number; height: number } {
+  const found = HUD_WINDOW_SIZE_PRESETS.find((p) => p.id === preset);
+  const resolved = found ?? HUD_WINDOW_SIZE_PRESETS[1];
+  return { width: resolved.width, height: resolved.height };
+}
+
 export interface CompactHudLayoutInput {
   showDictationStrip: boolean;
   dictationHasQuickActions: boolean;
@@ -251,3 +299,51 @@ export function computeCompactHudMetrics(
     height: 10 + headerHeight + bodyHeight,
   };
 }
+
+/**
+ * Strips leading decorative status glyphs (e.g. Orca's `"● Orca"`, Slack's
+ * `"• Slack"`, or unread counts like `"(3) Messages"`) and collapses whitespace
+ * so we can detect when a window title or context label merely repeats the app name.
+ */
+const LEADING_TITLE_DECORATION_RE =
+  /^(?:[\s●•◉○◌◎◐◑◒◓◆◇■□▪▫▸▹►▻★☆✦✧🔴🟠🟡🟢🔵🟣⚫⚪🔔]+|\(\d+\+?\)\s*)+/gu;
+
+export function stripLeadingTitleDecoration(value?: string | null): string {
+  return (value ?? "")
+    .replace(LEADING_TITLE_DECORATION_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function isRedundantAppSubContext(
+  appName?: string | null,
+  candidate?: string | null
+): boolean {
+  const cleanCandidate = stripLeadingTitleDecoration(candidate).toLowerCase();
+  if (!cleanCandidate) return true;
+  const cleanApp = stripLeadingTitleDecoration(appName).toLowerCase();
+  if (!cleanApp) return false;
+  return cleanCandidate === cleanApp;
+}
+
+/**
+ * Picks the most informative distinct sub-context label (preferring structured
+ * `contextLabel` over raw `windowTitle`), returning `""` when it only repeats
+ * `appName` (e.g. `appName: "Orca"` with `windowTitle: "● Orca"`).
+ */
+export function resolveDistinctSubContext(
+  appName?: string | null,
+  contextLabel?: string | null,
+  windowTitle?: string | null
+): { label: string; isStructured: boolean } {
+  const cleanCtx = stripLeadingTitleDecoration(contextLabel);
+  if (cleanCtx && !isRedundantAppSubContext(appName, cleanCtx)) {
+    return { label: cleanCtx, isStructured: true };
+  }
+  const cleanWin = stripLeadingTitleDecoration(windowTitle);
+  if (cleanWin && !isRedundantAppSubContext(appName, cleanWin)) {
+    return { label: cleanWin, isStructured: false };
+  }
+  return { label: "", isStructured: false };
+}
+

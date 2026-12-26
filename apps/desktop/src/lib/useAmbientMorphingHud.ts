@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./ipc";
 import {
-  computeAutoMorphCompact,
   resolveHudContextScope,
   type HudContextScope,
 } from "./hudSurface";
@@ -50,15 +49,14 @@ export interface UseAmbientMorphingHudResult {
 }
 
 /**
- * Owns the Single Morphing HUD lifecycle and inline Ambient Page Insight state:
- * - Classifies desktop context into `"workspace"` (Full HUD) vs `"reading"` (Compact Pill).
- * - Auto-morphs the Main HUD on scope transitions while respecting manual overrides,
- *   onboarding, Settings, and active streaming.
+ * Owns inline Ambient Page Insight state and context scope classification:
+ * - Classifies desktop context into `"workspace"` vs `"reading"` for ambient banners/strips.
+ * - Preserves whatever expanded or collapsed state the user chose across app switches
+ *   (never auto-collapses on Chrome/browsers or auto-expands on workspace apps).
  * - Subscribes to `anchor-pill-state` / `anchor-pill-delta` IPC events for ambient suggestions.
  */
 export function useAmbientMorphingHud({
   settings,
-  focusedWindow,
   focusedAppName,
   focusedWindowRedacted,
   scenario,
@@ -69,15 +67,13 @@ export function useAmbientMorphingHud({
   setCompact,
   showSettings,
   setShowSettings,
-  isStreaming,
   showCompactDictationStrip,
   notify,
 }: UseAmbientMorphingHudOptions): UseAmbientMorphingHudResult {
   const [ambientSuggestion, setAmbientSuggestion] =
     useState<AnchorPillPayload | null>(null);
-  const lastAutoScopeRef = useRef<HudContextScope | null>(null);
-  const manualCompactScopeRef = useRef<HudContextScope | null>(null);
-  const hudScopeRef = useRef<HudContextScope>("workspace");
+  const expandedFromCompactRef = useRef(false);
+  const stateEpochRef = useRef(0);
 
   const hudScope = useMemo<HudContextScope>(
     () =>
@@ -98,14 +94,9 @@ export function useAmbientMorphingHud({
       settings?.voiceAppRouting,
     ]
   );
-  hudScopeRef.current = hudScope;
-
-  const autoMorphEnabled = Boolean(
-    settings?.anchorPill?.enabled && settings?.anchorPill?.ambientPill
-  );
 
   const markManualCompactOverride = useCallback(() => {
-    manualCompactScopeRef.current = hudScopeRef.current;
+    expandedFromCompactRef.current = false;
   }, []);
 
   // Subscribe to backend ambient suggestion state & streaming deltas.
@@ -114,35 +105,27 @@ export function useAmbientMorphingHud({
     let unlistenState: (() => void) | null = null;
     let unlistenDelta: (() => void) | null = null;
 
+    const initEpoch = ++stateEpochRef.current;
     api
       .getAnchorPillState?.()
       ?.then((st) => {
-        if (!active) return;
+        if (!active || stateEpochRef.current !== initEpoch) return;
         setAmbientSuggestion(st && st.mode === "ambient" ? st : null);
-      })
-      .catch(() => {});
-
-    api
-      .onAnchorPillState?.((next) => {
-        if (!active) return;
-        if (next.mode === "ambient") {
-          setAmbientSuggestion(next);
-        } else if (next.mode === "hidden") {
-          setAmbientSuggestion(null);
-        }
-      })
-      ?.then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlistenState = fn;
-        }
       })
       .catch(() => {});
 
     let pendingDeltaId: string | null = null;
     let pendingDeltaBuf = "";
     let deltaRafId: number | null = null;
+
+    const clearPendingDelta = () => {
+      pendingDeltaId = null;
+      pendingDeltaBuf = "";
+      if (deltaRafId !== null) {
+        window.cancelAnimationFrame(deltaRafId);
+        deltaRafId = null;
+      }
+    };
 
     const flushPendingDelta = () => {
       deltaRafId = null;
@@ -163,8 +146,31 @@ export function useAmbientMorphingHud({
     };
 
     api
+      .onAnchorPillState?.((next) => {
+        if (!active) return;
+        stateEpochRef.current += 1;
+        // Clear any buffered delta tokens before applying an authoritative state snapshot
+        // so a late rAF flush cannot duplicate tokens or flip `streaming` back to `true`.
+        clearPendingDelta();
+        if (next.mode === "ambient") {
+          setAmbientSuggestion(next);
+        } else {
+          setAmbientSuggestion(null);
+        }
+      })
+      ?.then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenState = fn;
+        }
+      })
+      .catch(() => {});
+
+    api
       .onAnchorPillDelta?.(({ id, delta }) => {
         if (!active || !delta) return;
+        stateEpochRef.current += 1;
         if (pendingDeltaId !== null && pendingDeltaId !== id && pendingDeltaBuf) {
           flushPendingDelta();
         }
@@ -195,53 +201,6 @@ export function useAmbientMorphingHud({
       unlistenDelta?.();
     };
   }, []);
-
-  // Auto-morph between Full HUD (workspace) and Compact Pill (reading).
-  useEffect(() => {
-    if (!settings || !focusedWindow) return;
-    if (settings.onboardingCompleted === false) return;
-
-    const decision = computeAutoMorphCompact({
-      autoMorphEnabled,
-      prevScope: lastAutoScopeRef.current,
-      nextScope: hudScope,
-      manualOverrideScope: manualCompactScopeRef.current,
-      isCompact: compactRef.current,
-      showSettings,
-      isStreaming,
-      ambientStreaming: Boolean(
-        ambientSuggestion?.mode === "ambient" && ambientSuggestion.streaming
-      ),
-      ambientExpanded: Boolean(
-        ambientSuggestion?.mode === "ambient" && ambientSuggestion.expanded
-      ),
-    });
-
-    if (!decision.deferred) {
-      lastAutoScopeRef.current = hudScope;
-    }
-    if (decision.clearManualOverride) {
-      manualCompactScopeRef.current = null;
-    }
-    if (decision.nextCompact !== null) {
-      setCompact(decision.nextCompact);
-      if (!decision.nextCompact) {
-        void api.setCompactMode(false);
-      }
-    }
-  }, [
-    settings,
-    focusedWindow,
-    hudScope,
-    autoMorphEnabled,
-    showSettings,
-    isStreaming,
-    compactRef,
-    setCompact,
-    ambientSuggestion?.mode,
-    ambientSuggestion?.streaming,
-    ambientSuggestion?.expanded,
-  ]);
 
   const isAmbientActive =
     !focusedWindowRedacted && ambientSuggestion?.mode === "ambient";
@@ -274,7 +233,7 @@ export function useAmbientMorphingHud({
     if (!ambientSuggestion || ambientSuggestion.mode !== "ambient") return;
     const question =
       ambientSuggestion.primaryQuestion.trim() || "Summarize this page";
-    manualCompactScopeRef.current = hudScopeRef.current;
+    expandedFromCompactRef.current = compactRef.current;
     if (compactRef.current) {
       setCompact(false);
       await api.setCompactMode(false);
@@ -284,12 +243,24 @@ export function useAmbientMorphingHud({
         ? { ...prev, expanded: true, activeQuestion: question }
         : prev
     );
+    const reqEpoch = ++stateEpochRef.current;
     try {
       const updated = await api.anchorPillAsk({ question, lens: "ambient" });
-      if (updated && updated.mode === "ambient") {
-        setAmbientSuggestion(updated);
+      if (stateEpochRef.current === reqEpoch) {
+        if (updated && updated.mode === "ambient") {
+          setAmbientSuggestion(updated);
+        } else {
+          setAmbientSuggestion(null);
+        }
       }
     } catch (err) {
+      if (stateEpochRef.current === reqEpoch) {
+        setAmbientSuggestion((prev) =>
+          prev && prev.mode === "ambient"
+            ? { ...prev, streaming: false, error: String(err) }
+            : prev
+        );
+      }
       notify(`Page insight failed: ${String(err)}`);
     }
   }, [ambientSuggestion, compactRef, notify, setCompact]);
@@ -298,6 +269,7 @@ export function useAmbientMorphingHud({
     async (question: string, lens: AmbientAskLens = "custom") => {
       const trimmed = question.trim();
       if (!trimmed) return;
+      const reqEpoch = ++stateEpochRef.current;
       setAmbientSuggestion((prev) =>
         prev && prev.mode === "ambient"
           ? {
@@ -311,10 +283,21 @@ export function useAmbientMorphingHud({
       );
       try {
         const updated = await api.anchorPillAsk({ question: trimmed, lens });
-        if (updated && updated.mode === "ambient") {
-          setAmbientSuggestion(updated);
+        if (stateEpochRef.current === reqEpoch) {
+          if (updated && updated.mode === "ambient") {
+            setAmbientSuggestion(updated);
+          } else {
+            setAmbientSuggestion(null);
+          }
         }
       } catch (err) {
+        if (stateEpochRef.current === reqEpoch) {
+          setAmbientSuggestion((prev) =>
+            prev && prev.mode === "ambient"
+              ? { ...prev, streaming: false, error: String(err) }
+              : prev
+          );
+        }
         notify(`Page insight failed: ${String(err)}`);
       }
     },
@@ -322,18 +305,20 @@ export function useAmbientMorphingHud({
   );
 
   const handleCollapseAmbientInsight = useCallback(async () => {
+    stateEpochRef.current += 1;
     setAmbientSuggestion((prev) =>
       prev && prev.mode === "ambient" ? { ...prev, expanded: false } : prev
     );
     void api.anchorPillSetExpanded(false, false).catch(() => {});
-    if (hudScopeRef.current === "reading") {
-      manualCompactScopeRef.current = hudScopeRef.current;
+    if (expandedFromCompactRef.current) {
+      expandedFromCompactRef.current = false;
       setShowSettings(false);
       setCompact(true);
     }
   }, [setCompact, setShowSettings]);
 
   const handleDismissAmbientInsight = useCallback(() => {
+    stateEpochRef.current += 1;
     setAmbientSuggestion(null);
     void api.anchorPillDismiss().catch(() => {});
   }, []);
@@ -342,6 +327,7 @@ export function useAmbientMorphingHud({
     async (question: string) => {
       const trimmed = question.trim();
       if (!trimmed) return;
+      stateEpochRef.current += 1;
       setAmbientSuggestion(null);
       try {
         await api.anchorPillSendToHud(trimmed);

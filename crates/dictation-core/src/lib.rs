@@ -14,10 +14,11 @@ pub use auto_submit::{
 };
 
 pub use turn_detector::{
-    apply_sustained_silence_override, compute_adaptive_turn_score, external_dictation_countdown_ms,
-    external_dictation_remaining_ms, extract_smart_turn_mel_features, has_mid_sentence_restart,
-    is_filler_or_empty, next_hold_retry_silence_ms, slice_smart_turn_audio_window,
-    syntactic_closure_score, TurnContextSignals, TurnDecision, TurnEvaluation,
+    apply_sustained_silence_override, auto_submit_accidental_guard_reason,
+    compute_adaptive_turn_score, external_dictation_countdown_ms, external_dictation_remaining_ms,
+    extract_smart_turn_mel_features, has_mid_sentence_restart, is_filler_or_empty,
+    next_hold_retry_silence_ms, slice_smart_turn_audio_window, syntactic_closure_score,
+    TurnContextSignals, TurnDecision, TurnEvaluation, AUTO_ARMED_MIN_TOKEN_PROB,
     BREATHING_ROOM_WAIT_MS, EXTERNAL_BREATHING_ROOM_WAIT_MS, EXTERNAL_FAST_SEND_WAIT_MS,
     EXTERNAL_MIN_COUNTDOWN_MS, FALLBACK_BREATHING_ROOM_WAIT_MS, FALLBACK_FAST_SEND_WAIT_MS,
     FAST_SEND_WAIT_MS, SMART_TURN_N_FRAMES, SMART_TURN_N_MELS, SMART_TURN_SAMPLE_RATE,

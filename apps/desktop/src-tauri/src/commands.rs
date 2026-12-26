@@ -60,7 +60,13 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
         let sys_audio = DefaultSystemAudioCapturer;
         let mut recent_transcripts = st.store.recent_transcripts(200);
         recent_transcripts.reverse();
-        let focused_window_raw = st.focused_window.read().clone().or_else(|| {
+        let cached_window = st.focused_window.read().clone();
+        let cached_redaction = if cached_window.is_some() {
+            st.focused_window_redaction.read().clone()
+        } else {
+            None
+        };
+        let focused_window_raw = cached_window.or_else(|| {
             let need_url = !settings.privacy.blocked_url_patterns.is_empty();
             let w = inspect_focused_window_for_privacy(need_url);
             if w.app_name.trim().is_empty() && w.window_title.trim().is_empty() {
@@ -72,7 +78,7 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
         let (focused_window, redaction_reason) = match focused_window_raw {
             Some(w) => {
                 let (scrubbed, reason) = scrub_window_if_redacted(w, &settings.privacy);
-                (Some(scrubbed), reason)
+                (Some(scrubbed), reason.or(cached_redaction))
             }
             None => (None, None),
         };
@@ -394,26 +400,87 @@ pub(crate) async fn pick_local_path(
     .map_err(|e| format!("picker worker error: {e}"))?
 }
 
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        dirs::home_dir()
+            .map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+pub(crate) fn allowed_reveal_roots(settings: &AppSettings) -> Vec<PathBuf> {
+    let mut allowed = vec![desktop_core::my_data::hud_data_root_dir()];
+    if let Some(local_data) = dirs::data_local_dir() {
+        let local_hud = local_data.join("computer-hud");
+        if !allowed.contains(&local_hud) {
+            allowed.push(local_hud);
+        }
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        let cache_hud = cache.join("computer-hud");
+        if !allowed.contains(&cache_hud) {
+            allowed.push(cache_hud);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let dot_cache = home.join(".cache").join("computer-hud");
+        if !allowed.contains(&dot_cache) {
+            allowed.push(dot_cache);
+        }
+    }
+    if let Some(docs) = dirs::document_dir() {
+        let docs_hud = docs.join("Computer HUD");
+        if !allowed.contains(&docs_hud) {
+            allowed.push(docs_hud);
+        }
+    }
+    // Include currently configured user paths (clips directory, Whisper model/binary files).
+    // `validate_path_inside_hud_roots` matches exact file paths as well as directory prefixes,
+    // so allowing a configured binary file never exposes sibling executables in `/opt/homebrew/bin`.
+    for configured in [
+        settings.dashcam.clips_dir.as_deref(),
+        settings.stt.whisper_model_path.as_deref(),
+        settings.stt.whisper_bin_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            let expanded = expand_tilde_path(trimmed);
+            if !allowed.contains(&expanded) {
+                allowed.push(expanded);
+            }
+        }
+    }
+    allowed
+}
+
 #[tauri::command]
-pub(crate) async fn reveal_local_path(path: String) -> Result<(), String> {
+pub(crate) async fn reveal_local_path(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
     let trimmed = path.trim().to_string();
     if trimmed.is_empty() {
         return Err("path is empty".into());
     }
+    let allowed = allowed_reveal_roots(&state.settings.read());
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
-            dirs::home_dir()
-                .map(|h| h.join(rest))
-                .unwrap_or_else(|| PathBuf::from(&trimmed))
-        } else {
-            PathBuf::from(&trimmed)
-        };
-        let target = if expanded.exists() {
-            expanded
-        } else if let Some(parent) = expanded.parent().filter(|p| p.exists()) {
+        let expanded = expand_tilde_path(&trimmed);
+        let validated = desktop_core::my_data::validate_path_inside_hud_roots(
+            &expanded.to_string_lossy(),
+            &allowed,
+        )?;
+        let target = if validated.exists() {
+            validated
+        } else if let Some(parent) = validated.parent().filter(|p| p.exists()) {
             parent.to_path_buf()
         } else {
-            return Err(format!("path does not exist: {}", expanded.display()));
+            return Err(format!("path does not exist: {}", validated.display()));
         };
         open_or_reveal_path_blocking(&target, true)
     })
@@ -562,6 +629,10 @@ pub(crate) async fn update_settings(
     .map_err(|e| format!("settings worker error: {e}"))?
     .map_err(|e| e.to_string())?;
 
+    if prev.speak_agent_replies && !settings.speak_agent_replies {
+        state.stop_tts_playback();
+    }
+
     if prev.stt.input_device != settings.stt.input_device {
         let _ = state
             .audio
@@ -585,10 +656,17 @@ pub(crate) async fn update_settings(
         );
         let audio = state.audio.clone();
         let threshold = settings.stt.vad_threshold;
-        tokio::task::spawn_blocking(move || audio.configure_vad(effective_vad, threshold))
+        match tokio::task::spawn_blocking(move || audio.configure_vad(effective_vad, threshold))
             .await
-            .map_err(|e| format!("audio worker error: {e}"))?
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "failed to reconfigure mic VAD after saving settings; continuing runtime sync");
+            }
+            Err(err) => {
+                tracing::warn!(%err, "audio VAD reconfigure worker failed after saving settings; continuing runtime sync");
+            }
+        }
     }
     if prev.stt.always_on_voice_type != settings.stt.always_on_voice_type
         || prev.stt.always_on_voice_scope != settings.stt.always_on_voice_scope
@@ -602,10 +680,15 @@ pub(crate) async fn update_settings(
     if prev_dev_rec != next_dev_rec {
         let _mode_guard = state.mode_lock.lock().await;
         let audio = state.audio.clone();
-        tokio::task::spawn_blocking(move || audio.configure_dev_ring(next_dev_rec))
-            .await
-            .map_err(|e| format!("audio worker error: {e}"))?
-            .map_err(|e| e.to_string())?;
+        match tokio::task::spawn_blocking(move || audio.configure_dev_ring(next_dev_rec)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "failed to reconfigure dev-recorder audio ring after saving settings; continuing runtime sync");
+            }
+            Err(err) => {
+                tracing::warn!(%err, "dev-recorder audio ring worker failed after saving settings; continuing runtime sync");
+            }
+        }
     }
 
     if prev.hotkeys != settings.hotkeys {
@@ -655,25 +738,26 @@ pub(crate) async fn update_settings(
         let _ = crate::dashcam::emit_dashcam_status(state.inner());
     }
 
+    let fresh_settings = state.settings.read().clone();
     let _ = state.events_tx.send(HudEvent::WatcherStateChanged {
-        watching: settings.watching_enabled,
-        click_through: settings.click_through,
+        watching: fresh_settings.watching_enabled,
+        click_through: fresh_settings.click_through,
         paused_for_privacy: false,
     });
     let _ = state
         .events_tx
-        .send(HudEvent::SettingsUpdated(Box::new(settings.clone())));
+        .send(HudEvent::SettingsUpdated(Box::new(fresh_settings.clone())));
 
-    let stt_model_changed = prev.stt.provider != settings.stt.provider
-        || prev.stt.model != settings.stt.model
-        || prev.stt.streaming_model != settings.stt.streaming_model
-        || prev.stt.whisper_model_path != settings.stt.whisper_model_path
-        || prev.stt.language != settings.stt.language;
+    let stt_model_changed = prev.stt.provider != fresh_settings.stt.provider
+        || prev.stt.model != fresh_settings.stt.model
+        || prev.stt.streaming_model != fresh_settings.stt.streaming_model
+        || prev.stt.whisper_model_path != fresh_settings.stt.whisper_model_path
+        || prev.stt.language != fresh_settings.stt.language;
     if stt_model_changed {
         spawn_whisper_preload(state.inner().clone(), false);
     }
 
-    Ok(settings)
+    Ok(fresh_settings)
 }
 
 #[tauri::command]
@@ -739,9 +823,10 @@ pub(crate) async fn start_personal_lora_training(
     allow_battery: Option<bool>,
     force: Option<bool>,
 ) -> Result<personal_lora::PersonalLoraStatus, String> {
-    if state.personal_lora.is_running() {
-        return Err("Personal LoRA training is already running.".to_string());
-    }
+    let launch_guard = state
+        .personal_lora
+        .try_begin_launch()
+        .ok_or_else(|| "Personal LoRA training is already running.".to_string())?;
     let trainer = personal_lora::discover_trainer_command().ok_or_else(|| {
         "Standalone trainer (`tools/whisper-lora` + `uv` or `whisper-lora` on PATH) was not found."
             .to_string()
@@ -772,7 +857,7 @@ pub(crate) async fn start_personal_lora_training(
         .spawn()
         .map_err(|e| format!("Failed to start personal LoRA trainer: {e}"))?;
     let pid = child.id();
-    state.personal_lora.set_active_pid(pid);
+    launch_guard.commit_pid(pid);
 
     let initial_status = current_personal_lora_status(state.inner());
     let _ = app.emit("personal-lora-status", &initial_status);
@@ -1780,13 +1865,56 @@ pub(crate) async fn capture_fast_preview_frame(
     state: State<'_, AppState>,
 ) -> Result<FastPreviewFrame, String> {
     let privacy = state.settings.read().privacy.clone();
+    let cached_win = state.focused_window.read().clone();
+    let cached_redaction = state.focused_window_redaction.read().clone();
+    let latest_snap_redacted = state
+        .store
+        .latest_snapshot()
+        .is_some_and(|s| s.redacted);
+    let own_pid = std::process::id();
     tokio::task::spawn_blocking(move || {
         // Fast metadata + cached URL privacy check — skips expensive 240-node AX text dump.
         let need_url = !privacy.blocked_url_patterns.is_empty();
         let win_info = inspect_focused_window_for_privacy(need_url);
-        if let Some(reason) = context_engine::PrivacyGuard::check(&win_info, &privacy) {
+        if win_info.pid != Some(own_pid) {
+            let (scrubbed, live_reason) = scrub_window_if_redacted(win_info.clone(), &privacy);
+            if let Some(reason) = live_reason {
+                return Ok(FastPreviewFrame {
+                    window: scrubbed,
+                    thumb_base64: None,
+                    width: None,
+                    height: None,
+                    redacted: true,
+                    redaction_reason: Some(reason),
+                });
+            }
+        }
+        let used_cached = win_info.pid == Some(own_pid) || win_info.app_name.trim().is_empty();
+        let effective_win = if used_cached {
+            cached_win.unwrap_or(win_info)
+        } else {
+            win_info
+        };
+        if used_cached {
+            if let Some(reason) = cached_redaction.or_else(|| {
+                latest_snap_redacted.then(|| "Focused background window is redacted".to_string())
+            }) {
+                let mut scrubbed = effective_win;
+                crate::scrub_sensitive_window_fields(&mut scrubbed);
+                return Ok(FastPreviewFrame {
+                    window: scrubbed,
+                    thumb_base64: None,
+                    width: None,
+                    height: None,
+                    redacted: true,
+                    redaction_reason: Some(reason),
+                });
+            }
+        }
+        let (scrubbed, redaction_reason) = scrub_window_if_redacted(effective_win, &privacy);
+        if let Some(reason) = redaction_reason {
             return Ok(FastPreviewFrame {
-                window: win_info,
+                window: scrubbed,
                 thumb_base64: None,
                 width: None,
                 height: None,
@@ -1795,9 +1923,9 @@ pub(crate) async fn capture_fast_preview_frame(
             });
         }
         let (thumb, w, h) =
-            capture_fast_preview(Some(&win_info)).map_err(|e| e.to_string())?;
+            capture_fast_preview(Some(&scrubbed)).map_err(|e| e.to_string())?;
         Ok(FastPreviewFrame {
-            window: win_info,
+            window: scrubbed,
             thumb_base64: Some(thumb),
             width: Some(w),
             height: Some(h),
@@ -1901,6 +2029,11 @@ pub(crate) fn paste_context_to_app(
 
 #[tauri::command]
 pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<(), String> {
+    if state.voice_flag.lock().is_some()
+        || state.owner_enroll_capture_active.load(Ordering::SeqCst)
+    {
+        return Ok(());
+    }
     if state.audio.is_recording() {
         return Ok(());
     }
@@ -1912,6 +2045,7 @@ pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<
         return Ok(());
     }
     let _start_guard = AtomicBoolResetGuard(state.ptt_start_in_flight.clone());
+    state.stop_tts_playback();
     crate::anchor_pill::cancel_inflight_ambient_llm(state.inner());
     state.ptt_release_pending.store(false, Ordering::SeqCst);
     let my_gen = state.voice_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1935,16 +2069,24 @@ pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<
         });
         return Err(msg);
     }
-    if state.ptt_release_pending.swap(false, Ordering::SeqCst) {
-        spawn_stop_voice_and_route(state.inner().clone());
+    if state.voice_session_gen.load(Ordering::SeqCst) != my_gen
+        || state.voice_flag.lock().is_some()
+        || state.owner_enroll_capture_active.load(Ordering::SeqCst)
+    {
+        state.ptt_release_pending.store(false, Ordering::SeqCst);
+        if state.voice_flag.lock().is_none()
+            && !state.owner_enroll_capture_active.load(Ordering::SeqCst)
+        {
+            let audio = state.audio.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = audio.stop_and_take_pcm_16khz();
+            })
+            .await;
+        }
         return Ok(());
     }
-    if state.voice_session_gen.load(Ordering::SeqCst) != my_gen {
-        let audio = state.audio.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = audio.stop_and_take_pcm_16khz();
-        })
-        .await;
+    if state.ptt_release_pending.load(Ordering::SeqCst) {
+        let _ = finish_ptt_start_and_check_release(state.inner(), _start_guard);
         return Ok(());
     }
     {
@@ -1955,6 +2097,11 @@ pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<
     }
     state.ptt_toggle_active.store(true, Ordering::Relaxed);
     *state.ptt_pressed_at.lock() = None;
+    if is_prompt_bar_dictation_target_active(state.inner()) {
+        start_prompt_bar_dictation(state.inner(), my_gen, 0, true, false);
+        let _ = finish_ptt_start_and_check_release(state.inner(), _start_guard);
+        return Ok(());
+    }
     let (target_win, force_ask_hud) = resolve_voice_start_target(
         target_win,
         state.focused_window.read().clone(),
@@ -1970,9 +2117,8 @@ pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<
     if !live {
         maybe_start_ask_keyword_listener(state.inner(), my_gen, Some(target_win));
     }
-    if state.ptt_release_pending.swap(false, Ordering::SeqCst) {
-        drop(_start_guard);
-        spawn_stop_voice_and_route(state.inner().clone());
+    if state.ptt_release_pending.load(Ordering::SeqCst) {
+        let _ = finish_ptt_start_and_check_release(state.inner(), _start_guard);
         return Ok(());
     }
     let (stt_cfg, hotkeys) = {
@@ -1988,6 +2134,7 @@ pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<
             format_ask_listening_message(&stt_cfg, &hotkeys, &ask_app_label, true, true)
         }),
     });
+    let _ = finish_ptt_start_and_check_release(state.inner(), _start_guard);
     Ok(())
 }
 
@@ -1995,11 +2142,21 @@ pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<
 pub(crate) fn stop_voice_and_submit(state: State<'_, AppState>) {
     state.ptt_toggle_active.store(false, Ordering::Relaxed);
     *state.ptt_pressed_at.lock() = None;
-    if state.ptt_start_in_flight.load(Ordering::SeqCst) {
-        state.ptt_release_pending.store(true, Ordering::SeqCst);
-        return;
+    request_ptt_stop_or_defer(state.inner());
+}
+
+#[tauri::command]
+pub(crate) fn set_prompt_bar_focused(state: State<'_, AppState>, focused: bool) {
+    state.prompt_bar_focused.store(focused, Ordering::Relaxed);
+    if focused {
+        state.hud_focused.store(true, Ordering::Relaxed);
     }
-    spawn_stop_voice_and_route(state.inner().clone());
+    let _ = crate::always_on_voice::emit_always_on_voice_status(state.inner());
+}
+
+#[tauri::command]
+pub(crate) fn cancel_prompt_bar_dictation(state: State<'_, AppState>) {
+    crate::cancel_prompt_bar_dictation(state.inner(), true);
 }
 
 #[tauri::command]
@@ -2025,11 +2182,42 @@ pub(crate) fn cancel_active_stream(state: State<'_, AppState>) {
     if let Some(handle) = state.active_stream_task.lock().take() {
         handle.abort();
     }
+    state.stop_tts_playback();
     state.finish_streaming_feed_cards();
 }
 
 #[tauri::command]
+pub(crate) fn stop_tts_speech(state: State<'_, AppState>) {
+    state.stop_tts_playback();
+}
+
+#[tauri::command]
+pub(crate) fn speak_card_reply(
+    state: State<'_, AppState>,
+    card_id: String,
+    text: String,
+) -> bool {
+    state.stop_tts_playback();
+    let tts_cfg = state.tts_speak_config();
+    let spoken = perception::speak_tts_markdown_reply_with_config(&text, &tts_cfg);
+    if spoken > 0 {
+        state.notify_tts_started(Some(card_id));
+        true
+    } else {
+        false
+    }
+}
+
+#[tauri::command]
 pub(crate) fn dismiss_card(state: State<'_, AppState>, card_id: String) -> bool {
+    if state
+        .tts_active_card_id
+        .lock()
+        .as_deref()
+        == Some(card_id.as_str())
+    {
+        state.stop_tts_playback();
+    }
     state.dismiss_card(&card_id)
 }
 
@@ -2135,12 +2323,20 @@ pub(crate) async fn trigger_card_action(
             let url = action
                 .payload
                 .ok_or_else(|| "missing webhook URL on action".to_string())?;
+            let sanitized_snapshot = if card.source.starts_with("tool:") {
+                None
+            } else {
+                state.store.latest_snapshot().map(|mut snap| {
+                    snap.screenshot_thumb_base64 = None;
+                    snap
+                })
+            };
             let status = fire_webhook(
                 &url,
                 json!({
                     "event": "hud.action_clicked",
                     "card": card,
-                    "snapshot": state.store.latest_snapshot(),
+                    "snapshot": sanitized_snapshot,
                 }),
             )
             .await

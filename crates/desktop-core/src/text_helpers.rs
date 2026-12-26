@@ -58,16 +58,33 @@ pub fn replace_excerpt_in_text(full_text: &str, excerpt: &str, replacement: &str
         out.push_str(&full_text[pos + exc.len()..]);
         return out;
     }
-    let lower_full = full_text.to_lowercase();
+    // Case-insensitive match mapped back to exact `full_text` byte boundaries so non-ASCII
+    // characters whose lowercase changes UTF-8 byte length (e.g. `'İ'` -> `"i\u{307}"`) never
+    // shift splice offsets.
     let lower_exc = exc.to_lowercase();
-    if let Some(byte_pos) = lower_full.find(&lower_exc) {
-        if full_text.is_char_boundary(byte_pos) && full_text.is_char_boundary(byte_pos + exc.len())
-        {
-            let mut out = String::with_capacity(full_text.len() + rep.len());
-            out.push_str(&full_text[..byte_pos]);
-            out.push_str(rep);
-            out.push_str(&full_text[byte_pos + exc.len()..]);
-            return out;
+    let full_chars: Vec<(usize, char)> = full_text.char_indices().collect();
+    for start_idx in 0..full_chars.len() {
+        let mut folded = String::new();
+        for end_idx in start_idx..full_chars.len() {
+            for lc in full_chars[end_idx].1.to_lowercase() {
+                folded.push(lc);
+            }
+            if folded == lower_exc {
+                let byte_start = full_chars[start_idx].0;
+                let byte_end = if end_idx + 1 < full_chars.len() {
+                    full_chars[end_idx + 1].0
+                } else {
+                    full_text.len()
+                };
+                let mut out = String::with_capacity(full_text.len() + rep.len());
+                out.push_str(&full_text[..byte_start]);
+                out.push_str(rep);
+                out.push_str(&full_text[byte_end..]);
+                return out;
+            }
+            if folded.len() >= lower_exc.len() || !lower_exc.starts_with(&folded) {
+                break;
+            }
         }
     }
     full_text.trim().to_string()
@@ -701,6 +718,7 @@ pub fn is_record_conversation_card(card: &HudCard) -> bool {
 pub enum PttPressAction {
     StartDictation,
     StopActiveDictation,
+    ToggleAlwaysOnMute,
     ToggleMeetingMic,
     IgnoreWhileHeld,
 }
@@ -1532,5 +1550,19 @@ mod tests {
         assert!(extract_media_source_scope(&github_tab).is_none());
         assert!(extract_media_source_scope(&hud).is_none());
         assert!(extract_media_source_scope(&orca).is_none());
+    }
+
+    #[test]
+    fn replace_excerpt_handles_unicode_case_fold_byte_length_changes() {
+        // `'İ'` (U+0130, 2 UTF-8 bytes) lowercases to `"i\u{307}"` (3 UTF-8 bytes),
+        // which previously shifted ASCII match offsets and corrupted the replacement.
+        assert_eq!(
+            replace_excerpt_in_text("İstanbul hello world", "HELLO", "HI"),
+            "İstanbul HI world"
+        );
+        assert_eq!(
+            replace_excerpt_in_text("İstanbul is great", "i\u{307}stanbul", "Ankara"),
+            "Ankara is great"
+        );
     }
 }

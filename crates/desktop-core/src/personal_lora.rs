@@ -81,8 +81,35 @@ impl TrainerCommand {
 #[derive(Default)]
 struct InnerState {
     active_pid: Option<u32>,
+    launching: bool,
     last_status: Option<String>,
     last_message: Option<String>,
+}
+
+/// RAII reservation returned by `PersonalLoraManager::try_begin_launch`.
+/// Automatically clears the `launching` flag on drop if `commit_pid` was never called.
+pub struct PersonalLoraLaunchGuard {
+    inner: Arc<Mutex<InnerState>>,
+    committed: bool,
+}
+
+impl PersonalLoraLaunchGuard {
+    pub fn commit_pid(mut self, pid: u32) {
+        let mut g = self.inner.lock();
+        g.launching = false;
+        g.active_pid = Some(pid);
+        g.last_status = Some("running".to_string());
+        g.last_message = Some("Training in low-memory mode…".to_string());
+        self.committed = true;
+    }
+}
+
+impl Drop for PersonalLoraLaunchGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.inner.lock().launching = false;
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -96,7 +123,22 @@ impl PersonalLoraManager {
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner.lock().active_pid.is_some()
+        let g = self.inner.lock();
+        g.launching || g.active_pid.is_some()
+    }
+
+    /// Atomically reserves the single training slot before spawning the child process so
+    /// concurrent `start_personal_lora_training` calls cannot spawn duplicate trainers.
+    pub fn try_begin_launch(&self) -> Option<PersonalLoraLaunchGuard> {
+        let mut g = self.inner.lock();
+        if g.launching || g.active_pid.is_some() {
+            return None;
+        }
+        g.launching = true;
+        Some(PersonalLoraLaunchGuard {
+            inner: self.inner.clone(),
+            committed: false,
+        })
     }
 
     pub fn set_active_pid(&self, pid: u32) {
@@ -421,34 +463,52 @@ pub fn discover_trainer_command() -> Option<TrainerCommand> {
     find_executable_in_paths(bin_name, &extra).map(|bin| TrainerCommand::DirectBinary { bin })
 }
 
+fn extract_last_json_object(text: &str) -> Option<Value> {
+    // Scan candidate `{` offsets from the end so leading logs/warnings or trailing non-JSON
+    // notices from Python/uv never prevent parsing the trainer's JSON status document.
+    let mut fallback: Option<Value> = None;
+    for (idx, _) in text.rmatch_indices('{') {
+        let mut de = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
+        if let Some(Ok(val)) = de.next() {
+            if val.is_object() {
+                if val.get("status").is_some() {
+                    return Some(val);
+                }
+                if fallback.is_none() {
+                    fallback = Some(val);
+                }
+            }
+        }
+    }
+    fallback
+}
+
 pub fn parse_background_run_output(stdout: &str, stderr: &str, success: bool) -> (String, String) {
     // `whisper-lora background run` emits a JSON document on stdout.
     let trimmed = stdout.trim();
-    if let Some(start) = trimmed.find('{') {
-        if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..]) {
-            let status = val
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or(if success { "completed" } else { "failed" })
-                .to_string();
-            let reason = val
-                .get("reason")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    val.get("readiness")
-                        .and_then(|r| r.get("reason"))
-                        .and_then(Value::as_str)
-                })
-                .or_else(|| {
-                    val.get("eval")
-                        .and_then(|e| e.get("gate"))
-                        .and_then(|g| g.get("reason"))
-                        .and_then(Value::as_str)
-                })
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("Background run finished with status: {status}"));
-            return (status, reason);
-        }
+    if let Some(val) = extract_last_json_object(trimmed) {
+        let status = val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(if success { "completed" } else { "failed" })
+            .to_string();
+        let reason = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                val.get("readiness")
+                    .and_then(|r| r.get("reason"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                val.get("eval")
+                    .and_then(|e| e.get("gate"))
+                    .and_then(|g| g.get("reason"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Background run finished with status: {status}"));
+        return (status, reason);
     }
 
     if success {
@@ -573,5 +633,38 @@ mod tests {
             parse_background_run_output("", "traceback...\nMemoryError: low RAM\n", false),
             ("failed".to_string(), "MemoryError: low RAM".to_string())
         );
+
+        let noisy = "Loading {config}...\n{\"status\":\"skipped\",\"reason\":\"Need 12 more clips\"}\nDone cleaning up.\n";
+        assert_eq!(
+            parse_background_run_output(noisy, "", true),
+            ("skipped".to_string(), "Need 12 more clips".to_string())
+        );
+    }
+
+    #[test]
+    fn launch_reservation_blocks_concurrent_starts_and_releases_on_drop() {
+        let mgr = PersonalLoraManager::new();
+        assert!(!mgr.is_running());
+
+        // Dropping an uncommitted guard releases the slot immediately (e.g. spawn failure).
+        {
+            let guard = mgr.try_begin_launch().expect("first launch acquires slot");
+            assert!(mgr.is_running());
+            assert!(
+                mgr.try_begin_launch().is_none(),
+                "concurrent launch must be rejected while first is launching"
+            );
+            drop(guard);
+        }
+        assert!(!mgr.is_running());
+
+        // Committing transitions slot from `launching` to `active_pid`.
+        let guard = mgr.try_begin_launch().expect("reacquire after failed launch");
+        guard.commit_pid(42_424);
+        assert!(mgr.is_running());
+        assert!(mgr.try_begin_launch().is_none());
+
+        mgr.finish_run(42_424, "promoted".to_string(), None);
+        assert!(!mgr.is_running());
     }
 }

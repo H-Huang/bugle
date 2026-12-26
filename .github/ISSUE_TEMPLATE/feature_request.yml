@@ -1,0 +1,38 @@
+name: Feature Request
+description: Propose a new feature, tool/adapter integration, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the workflow friction or use case you want to improve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working in Computer HUD.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Voice Type / Dictation
+        - Dashcam Memory / Search
+        - On-Page Anchor Pill / Local LLM
+        - Call & Meeting Copilot
+        - Agent Bridge & MCP
+        - Extensible Tools / Adapters SDK
+        - UI / UX & Settings
+        - Linux / Windows Support
+        - Other
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered or additional context
+      description: Optional mockups, links, or notes on whether this could be built as a declarative `tool.json`.

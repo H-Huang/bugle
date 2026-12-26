@@ -15,8 +15,8 @@
       {
         "label": "main",
         "title": "Computer HUD",
-        "width": 488,
-        "height": 620,
+        "width": 560,
+        "height": 720,
         "minWidth": 220,
         "minHeight": 38,
         "resizable": true,

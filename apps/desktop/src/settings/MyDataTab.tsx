@@ -115,6 +115,7 @@ export function MyDataTab({
   const [clearingId, setClearingId] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const confirmTimerRef = useRef<number | null>(null);
+  const timelineReqIdRef = useRef(0);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -152,6 +153,7 @@ export function MyDataTab({
 
   const loadTimeline = useCallback(
     async (filter: TimelineFilter, query: string) => {
+      const reqId = ++timelineReqIdRef.current;
       if (typeof api.queryMyDataTimeline !== "function") {
         setTimelineLoading(false);
         return;
@@ -163,11 +165,15 @@ export function MyDataTab({
           query: query || null,
           limit: 80,
         });
+        if (reqId !== timelineReqIdRef.current) return;
         setTimeline(Array.isArray(items) ? items : []);
       } catch {
+        if (reqId !== timelineReqIdRef.current) return;
         setTimeline([]);
       } finally {
-        setTimelineLoading(false);
+        if (reqId === timelineReqIdRef.current) {
+          setTimelineLoading(false);
+        }
       }
     },
     []

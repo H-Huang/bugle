@@ -370,6 +370,15 @@ pub struct VoiceDatasetStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct OwnerVoiceEnrollmentClip {
+    pub id: String,
+    pub prompt_text: String,
+    pub duration_secs: f64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct OwnerVoiceprintStatus {
     pub enrolled: bool,
     pub sample_count: u32,
@@ -382,6 +391,8 @@ pub struct OwnerVoiceprintStatus {
     pub strict_manual: bool,
     pub enrollment_clips_saved: usize,
     pub dataset_dir: String,
+    #[serde(default)]
+    pub enrollment_clips: Vec<OwnerVoiceEnrollmentClip>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -391,6 +402,8 @@ pub struct OwnerVoiceSampleResult {
     pub similarity_to_existing: Option<f32>,
     pub duration_secs: f64,
     pub clip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_wav_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -401,6 +414,8 @@ pub struct OwnerVoiceTestResult {
     pub threshold: f32,
     pub duration_secs: f64,
     pub backend_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_wav_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1168,6 +1183,10 @@ pub enum HudEvent {
     },
     ToolsUpdated,
     AdaptersUpdated,
+    TtsSpeakingChanged {
+        speaking: bool,
+        card_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1467,6 +1486,17 @@ pub struct AnchorPillPayload {
     pub error: Option<String>,
 }
 
+/// Preset expanded window sizes for the main HUD window, selectable in Settings.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HudWindowSizePreset {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+    ExtraLarge,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -1525,6 +1555,12 @@ pub struct AppSettings {
     /// and `false` for brand-new installs (`AppSettings::default()`).
     #[serde(default = "default_true")]
     pub onboarding_completed: bool,
+    /// Automatically speak Ask HUD & Anchor Pill replies aloud via TTS (opt-in; auto-muted during meetings).
+    #[serde(default)]
+    pub speak_agent_replies: bool,
+    /// Preferred default expanded window size preset for the main HUD window.
+    #[serde(default)]
+    pub hud_window_size: HudWindowSizePreset,
 }
 
 impl AppSettings {
@@ -1546,7 +1582,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 7,
+            settings_version: 8,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),
@@ -1645,6 +1681,8 @@ impl Default for AppSettings {
             enabled_adapters: Vec::new(),
             disabled_adapters: Vec::new(),
             onboarding_completed: false,
+            speak_agent_replies: false,
+            hud_window_size: HudWindowSizePreset::Standard,
         }
     }
 }
@@ -1841,5 +1879,28 @@ mod tests {
         let trv = serde_json::to_value(&tr_item).unwrap();
         assert_eq!(trv["kind"], "transcript");
         assert_eq!(trv["speakerLabel"], "Alice");
+    }
+
+    #[test]
+    fn hud_window_size_preset_defaults_and_serializes_camel_case() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.hud_window_size, HudWindowSizePreset::Standard);
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["hudWindowSize"],
+            "standard"
+        );
+
+        settings.hud_window_size = HudWindowSizePreset::ExtraLarge;
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["hudWindowSize"], "extraLarge");
+        let parsed: AppSettings = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(parsed.hud_window_size, HudWindowSizePreset::ExtraLarge);
+
+        // Legacy settings JSON missing `hudWindowSize` defaults cleanly to `Standard`.
+        let mut legacy = json.as_object().unwrap().clone();
+        legacy.remove("hudWindowSize");
+        let from_legacy: AppSettings =
+            serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
+        assert_eq!(from_legacy.hud_window_size, HudWindowSizePreset::Standard);
     }
 }

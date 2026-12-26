@@ -124,6 +124,14 @@ pub struct SelectedTextInfo {
     pub height: f64,
     pub mouse_x: f64,
     pub mouse_y: f64,
+    #[serde(default)]
+    pub hit_pid: Option<u32>,
+    #[serde(default)]
+    pub hit_app_name: Option<String>,
+    #[serde(default)]
+    pub hit_bundle_id: Option<String>,
+    #[serde(default)]
+    pub hit_window_title: Option<String>,
 }
 
 /// Fast (<1ms on macOS) computer-wide activity probe across all displays:

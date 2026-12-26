@@ -121,7 +121,10 @@ pub async fn dispatch_submit_via_adapter(
         .capabilities
         .contains(&AdapterCapability::InputSubmit)
     {
-        if let Some(cfg) = ProcessExecConfig::from_runtime(&resolved.runtime) {
+        if let Some(cfg) = ProcessExecConfig::from_runtime_with_dir(
+            &resolved.runtime,
+            resolved.source_dir.as_deref().map(std::path::PathBuf::from),
+        ) {
             let res = run_process_hook_async(
                 &cfg,
                 &ProcessHookRequest {
@@ -169,7 +172,11 @@ pub async fn discover_live_sessions_with_registry(
                     .contains(&AdapterCapability::SessionDiscover)
         })
         .filter_map(|a| {
-            ProcessExecConfig::from_runtime(&a.manifest.runtime).map(|cfg| (a.manifest.id, cfg))
+            ProcessExecConfig::from_runtime_with_dir(
+                &a.manifest.runtime,
+                a.source_dir.map(std::path::PathBuf::from),
+            )
+            .map(|cfg| (a.manifest.id, cfg))
         })
         .collect();
 
