@@ -7,10 +7,11 @@ use context_engine::{
     is_browser_app_name, is_meeting_window, routing::tool_router::resolve_voice_app_dictate,
 };
 use parking_lot::Mutex;
+#[cfg(target_os = "macos")]
+use perception::{configure_anchor_window, show_anchor_window_without_focus};
 use perception::{
-    activate_app_by_pid, configure_anchor_window, extract_window_ax_text, inspect_selected_text,
-    show_anchor_window_without_focus, DefaultOcrEngine, DefaultScreenCapturer, OcrEngine,
-    SelectedTextInfo,
+    activate_app_by_pid, extract_window_ax_text, inspect_selected_text, inspect_text_at_position,
+    DefaultOcrEngine, DefaultScreenCapturer, OcrEngine, SelectedTextInfo,
 };
 use serde::{Deserialize, Serialize};
 use shared_types::{
@@ -32,7 +33,7 @@ const AMBIENT_COLLAPSED_H: f64 = 46.0;
 const AMBIENT_EXPANDED_W: f64 = 424.0;
 const AMBIENT_EXPANDED_H: f64 = 408.0;
 
-const HIGHLIGHT_COLLAPSED_W: f64 = 316.0;
+const HIGHLIGHT_COLLAPSED_W: f64 = 384.0;
 const HIGHLIGHT_COLLAPSED_H: f64 = 46.0;
 const HIGHLIGHT_EXPANDED_W: f64 = 424.0;
 const HIGHLIGHT_EXPANDED_H: f64 = 408.0;
@@ -58,6 +59,7 @@ pub struct AnchorPillRuntime {
     pub anchor_window: Option<ActiveWindowInfo>,
     pub anchor_selection: Option<SelectedTextInfo>,
     pub anchor_context_text: String,
+    pub last_pill_rect: Option<(f64, f64, f64, f64)>,
     pub dismissed_contexts: HashMap<String, Instant>,
     pub dismissed_selection: Option<(String, Instant)>,
     pub ambient_cache: HashMap<String, CachedAmbientSuggestion>,
@@ -70,6 +72,27 @@ pub struct AnchorPillRuntime {
     pub preload_task: Option<tauri::async_runtime::JoinHandle<()>>,
     pub active_cancel: Option<Arc<AtomicBool>>,
     pub ambient_cancel: Option<Arc<AtomicBool>>,
+}
+
+impl AnchorPillRuntime {
+    /// Bumps the generation counter, aborts pending dwell/ask tasks, and signals
+    /// in-flight LLM cancellations. Returns the new generation.
+    fn cancel_inflight_tasks(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(h) = self.dwell_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.ask_task.take() {
+            h.abort();
+        }
+        if let Some(flag) = self.active_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = self.ambient_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.generation
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -220,10 +243,7 @@ pub fn should_offer_ambient_suggestion(
     // (clicking Chrome's URL bar or a webpage search box should not drop reading-mode suggestions).
     let mut app_level_win = win.clone();
     app_level_win.focused_element_editable = None;
-    if resolve_voice_app_dictate(&app_level_win, voice_routing) {
-        return false;
-    }
-    true
+    !resolve_voice_app_dictate(&app_level_win, voice_routing)
 }
 
 /// Computes `(x, y, width, height)` in top-left screen coordinates for the Ambient Pill
@@ -278,6 +298,67 @@ pub fn compute_highlight_rect(sel: &SelectedTextInfo, expanded: bool) -> (f64, f
         bottom_y + 10.0
     };
     (x, y, w, h)
+}
+
+/// Computes `(x, y, width, height)` in top-left screen coordinates for the Right-Click Explain
+/// pill, floating cleanly above the cursor so it does not collide with the app's native context
+/// menu (which typically opens below-right of the click point).
+pub fn compute_right_click_rect(sel: &SelectedTextInfo, expanded: bool) -> (f64, f64, f64, f64) {
+    let (w, h) = if expanded {
+        (HIGHLIGHT_EXPANDED_W, HIGHLIGHT_EXPANDED_H)
+    } else {
+        (HIGHLIGHT_COLLAPSED_W, HIGHLIGHT_COLLAPSED_H)
+    };
+    let anchor_x = if sel.has_bounds && sel.width > 1.0 && (sel.x + sel.width * 0.5 - sel.mouse_x).abs() <= 140.0 {
+        sel.x + sel.width * 0.5
+    } else {
+        sel.mouse_x
+    };
+    let top_y = if sel.has_bounds && sel.height > 1.0 && (sel.y - sel.mouse_y).abs() <= 80.0 {
+        sel.y.min(sel.mouse_y)
+    } else {
+        sel.mouse_y
+    };
+
+    let above_y = top_y - h - 16.0;
+    // Allow negative Y on upper secondary displays (macOS native show clamps to visibleFrame).
+    if above_y >= 36.0 || top_y < 0.0 {
+        let x = if anchor_x >= 0.0 {
+            (anchor_x - w * 0.5).max(8.0)
+        } else {
+            anchor_x - w * 0.5
+        };
+        (x, above_y, w, h)
+    } else {
+        // Near the very top edge of the primary monitor: offset left of the cursor so we stay clear
+        // of the native context menu opening to the right.
+        let left_x = sel.mouse_x - w - 16.0;
+        if left_x >= 8.0 {
+            (left_x, top_y.max(36.0), w, h)
+        } else {
+            ((sel.mouse_x + 16.0).max(8.0), top_y.max(36.0), w, h)
+        }
+    }
+}
+
+/// Returns `true` when `(px, py)` lies within `rect = (x, y, w, h)` (with a small 6px hit-slop).
+pub fn point_in_rect(px: f64, py: f64, rect: (f64, f64, f64, f64)) -> bool {
+    let (x, y, w, h) = rect;
+    let pad = 6.0;
+    px >= x - pad && px <= x + w + pad && py >= y - pad && py <= y + h + pad
+}
+
+/// Returns `true` when an AX selection is near the right-click point (or has no known bounds),
+/// preventing a stale selection elsewhere on the page from hijacking a right-click on a new word.
+pub fn selection_is_near_point(sel: &SelectedTextInfo, ax_x: f64, ax_y: f64) -> bool {
+    if !sel.has_bounds || sel.width <= 1.0 || sel.height <= 1.0 {
+        return true;
+    }
+    let margin = 140.0;
+    ax_x >= sel.x - margin
+        && ax_x <= sel.x + sel.width + margin
+        && ax_y >= sel.y - margin
+        && ax_y <= sel.y + sel.height + margin
 }
 
 /// Strips `<think>...</think>` blocks emitted by local open-source reasoning models (e.g. Qwen3, DeepSeek-R1)
@@ -735,19 +816,7 @@ pub fn sync_after_settings_change(state: &AppState, app: &AppHandle) {
 pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool) {
     let restore_pid = {
         let mut rt = state.anchor_pill.lock();
-        rt.generation = rt.generation.wrapping_add(1);
-        if let Some(h) = rt.dwell_task.take() {
-            h.abort();
-        }
-        if let Some(h) = rt.ask_task.take() {
-            h.abort();
-        }
-        if let Some(flag) = rt.active_cancel.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        if let Some(flag) = rt.ambient_cancel.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
+        rt.cancel_inflight_tasks();
         if record_dismissal {
             if let Some(cur) = rt.current.clone() {
                 match cur.mode {
@@ -766,6 +835,7 @@ pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool)
         }
         rt.current = None;
         rt.anchor_selection = None;
+        rt.last_pill_rect = None;
         rt.window_focused = false;
         rt.input_focused = false;
         rt.anchor_window.as_ref().and_then(|w| w.pid)
@@ -780,7 +850,7 @@ pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool)
     hide_anchor_window(app);
     emit_anchor_state(app, &hidden_payload());
     if was_focused && restore_pid.is_some() {
-        tokio::task::spawn_blocking(move || {
+        tauri::async_runtime::spawn_blocking(move || {
             let _ = activate_app_by_pid(restore_pid);
         });
     }
@@ -1022,23 +1092,11 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
     // Cancel previous dwell/ask and hide while dwelling on the new context.
     let gen = {
         let mut rt = state.anchor_pill.lock();
-        rt.generation = rt.generation.wrapping_add(1);
-        if let Some(h) = rt.dwell_task.take() {
-            h.abort();
-        }
-        if let Some(h) = rt.ask_task.take() {
-            h.abort();
-        }
-        if let Some(flag) = rt.active_cancel.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        if let Some(flag) = rt.ambient_cancel.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
+        let gen = rt.cancel_inflight_tasks();
         rt.current = None;
         rt.anchor_selection = None;
         rt.anchor_window = Some(window.clone());
-        rt.generation
+        gen
     };
     hide_anchor_window(&app);
     emit_anchor_state(&app, &hidden_payload());
@@ -1208,9 +1266,78 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
     state.anchor_pill.lock().dwell_task = Some(handle);
 }
 
+async fn present_highlight_pill(
+    state_bg: &AppState,
+    app_bg: &AppHandle,
+    win: ActiveWindowInfo,
+    sel: SelectedTextInfo,
+    rect: (f64, f64, f64, f64),
+) {
+    let local_model_cfg = state_bg.settings.read().anchor_pill.local_model.clone();
+    let local_valid = validate_local_open_source_model(&local_model_cfg).is_ok();
+
+    let context_text = {
+        let st_ctx = state_bg.clone();
+        let win_ctx = win.clone();
+        tokio::task::spawn_blocking(move || {
+            gather_lightweight_page_context(&st_ctx, &win_ctx, false)
+        })
+        .await
+        .unwrap_or_default()
+    };
+
+    let ctx_key = win
+        .context_key
+        .clone()
+        .unwrap_or_else(|| format!("app:{}", win.app_name.to_lowercase()));
+    let short_sel = truncate_clean(&sel.text, 44);
+    let badge = format!("{} · \"{}\"", truncate_clean(&win.app_name, 16), short_sel);
+
+    let payload = {
+        let mut rt = state_bg.anchor_pill.lock();
+        rt.generation = rt.generation.wrapping_add(1);
+        if let Some(h) = rt.dwell_task.take() {
+            h.abort();
+        }
+        if let Some(h) = rt.ask_task.take() {
+            h.abort();
+        }
+        rt.anchor_window = Some(win.clone());
+        rt.anchor_selection = Some(sel.clone());
+        rt.anchor_context_text = context_text;
+        rt.last_pill_rect = Some(rect);
+        let p = AnchorPillPayload {
+            id: format!("anchor-{}", Uuid::new_v4()),
+            mode: AnchorPillMode::Highlight,
+            context_key: ctx_key,
+            app_name: win.app_name.clone(),
+            context_badge: badge,
+            window_title: win.window_title.clone(),
+            selected_text: Some(sel.text.clone()),
+            primary_question: format!("Explain \"{}\"", short_sel),
+            secondary_questions: vec![
+                format!("How does \"{}\" apply in this context?", short_sel),
+                "Give a quick concrete example".to_string(),
+            ],
+            active_question: String::new(),
+            answer_markdown: String::new(),
+            cached: false,
+            streaming: false,
+            expanded: false,
+            api_key_configured: local_valid,
+            error: None,
+        };
+        rt.current = Some(p.clone());
+        p
+    };
+
+    emit_anchor_state(app_bg, &payload);
+    position_and_show_anchor_window(app_bg, rect, true, false);
+}
+
 /// Called by `spawn_focused_window_poller` when a global left-mouse-up happens outside Computer HUD.
 /// Inspects AX selected text after a short settle delay and shows the Highlight-to-Ask floating pill.
-pub fn on_mouse_up(state: &AppState, _ax_x: f64, _ax_y: f64, current_redacted: bool) {
+pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: bool) {
     if current_redacted {
         return;
     }
@@ -1219,6 +1346,17 @@ pub fn on_mouse_up(state: &AppState, _ax_x: f64, _ax_y: f64, current_redacted: b
     };
     let anchor_cfg = state.settings.read().anchor_pill.clone();
     if !anchor_cfg.enabled || !anchor_cfg.highlight_to_ask {
+        return;
+    }
+
+    // Never disturb or hide the pill when the user clicked inside the pill window itself
+    // (including when clicking Explain while a native context menu was open before focus transferred).
+    if state
+        .anchor_pill
+        .lock()
+        .last_pill_rect
+        .is_some_and(|r| point_in_rect(ax_x, ax_y, r))
+    {
         return;
     }
 
@@ -1286,66 +1424,80 @@ pub fn on_mouse_up(state: &AppState, _ax_x: f64, _ax_y: f64, current_redacted: b
             }
         }
 
-        let local_model_cfg = state_bg.settings.read().anchor_pill.local_model.clone();
-        let local_valid = validate_local_open_source_model(&local_model_cfg).is_ok();
-
-        let context_text = {
-            let st_ctx = state_bg.clone();
-            let win_ctx = win.clone();
-            tokio::task::spawn_blocking(move || {
-                gather_lightweight_page_context(&st_ctx, &win_ctx, false)
-            })
-            .await
-            .unwrap_or_default()
-        };
-
-        let ctx_key = win
-            .context_key
-            .clone()
-            .unwrap_or_else(|| format!("app:{}", win.app_name.to_lowercase()));
-        let short_sel = truncate_clean(&sel.text, 44);
-        let badge = format!("{} · \"{}\"", truncate_clean(&win.app_name, 16), short_sel);
-
-        let payload = {
-            let mut rt = state_bg.anchor_pill.lock();
-            rt.generation = rt.generation.wrapping_add(1);
-            if let Some(h) = rt.dwell_task.take() {
-                h.abort();
-            }
-            if let Some(h) = rt.ask_task.take() {
-                h.abort();
-            }
-            rt.anchor_window = Some(win.clone());
-            rt.anchor_selection = Some(sel.clone());
-            rt.anchor_context_text = context_text;
-            let p = AnchorPillPayload {
-                id: format!("anchor-{}", Uuid::new_v4()),
-                mode: AnchorPillMode::Highlight,
-                context_key: ctx_key,
-                app_name: win.app_name.clone(),
-                context_badge: badge,
-                window_title: win.window_title.clone(),
-                selected_text: Some(sel.text.clone()),
-                primary_question: format!("Explain \"{}\"", short_sel),
-                secondary_questions: vec![
-                    format!("How does \"{}\" apply in this context?", short_sel),
-                    "Give a quick concrete example".to_string(),
-                ],
-                active_question: String::new(),
-                answer_markdown: String::new(),
-                cached: false,
-                streaming: false,
-                expanded: false,
-                api_key_configured: local_valid,
-                error: None,
-            };
-            rt.current = Some(p.clone());
-            p
-        };
-
         let rect = compute_highlight_rect(&sel, false);
-        emit_anchor_state(&app_bg, &payload);
-        position_and_show_anchor_window(&app_bg, rect, true, false);
+        present_highlight_pill(&state_bg, &app_bg, win, sel, rect).await;
+    });
+}
+
+/// Called by `spawn_focused_window_poller` when a global right-click (or Control+Click) happens
+/// outside Computer HUD. Inspects either nearby highlighted text or the exact word/element under
+/// the cursor via macOS Accessibility and floats the Explain pill cleanly above the native menu.
+pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: bool) {
+    if current_redacted {
+        return;
+    }
+    let Some(app) = state.app_handle.lock().clone() else {
+        return;
+    };
+    let anchor_cfg = state.settings.read().anchor_pill.clone();
+    if !anchor_cfg.enabled || !anchor_cfg.highlight_to_ask {
+        return;
+    }
+
+    if state
+        .anchor_pill
+        .lock()
+        .last_pill_rect
+        .is_some_and(|r| point_in_rect(ax_x, ax_y, r))
+    {
+        return;
+    }
+
+    if app
+        .get_webview_window(ANCHOR_PILL_WINDOW_LABEL)
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let focused_win = state.focused_window.read().clone();
+    let Some(win) = focused_win else {
+        return;
+    };
+    let Some(pid) = win.pid else {
+        return;
+    };
+    if pid == std::process::id() {
+        return;
+    }
+
+    let state_bg = state.clone();
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Give the target app ~90ms to auto-select any word under the cursor on right-click.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        let target = tokio::task::spawn_blocking(move || {
+            if let Some(mut sel) = inspect_selected_text(pid) {
+                if selection_is_near_point(&sel, ax_x, ax_y) {
+                    sel.mouse_x = ax_x;
+                    sel.mouse_y = ax_y;
+                    return Some(sel);
+                }
+            }
+            inspect_text_at_position(ax_x, ax_y)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(sel) = target else {
+            return;
+        };
+
+        let rect = compute_right_click_rect(&sel, false);
+        present_highlight_pill(&state_bg, &app_bg, win, sel, rect).await;
     });
 }
 
@@ -1443,18 +1595,17 @@ pub fn set_expanded(
             rt.input_focused = true;
             rt.window_focused = true;
         }
-        let rect = match payload.mode {
-            AnchorPillMode::Highlight => rt
-                .anchor_selection
+        let highlight_rect = if payload.mode == AnchorPillMode::Highlight {
+            rt.anchor_selection
                 .as_ref()
-                .map(|sel| compute_highlight_rect(sel, expanded)),
-            AnchorPillMode::Ambient => rt
-                .anchor_window
-                .as_ref()
-                .and_then(|win| compute_ambient_rect(win, expanded)),
-            AnchorPillMode::Hidden => None,
+                .map(|sel| compute_highlight_rect(sel, expanded))
+        } else {
+            None
         };
-        (payload, rect)
+        if let Some(r) = highlight_rect {
+            rt.last_pill_rect = Some(r);
+        }
+        (payload, highlight_rect)
     };
 
     if !expanded {
@@ -1462,10 +1613,8 @@ pub fn set_expanded(
     }
 
     emit_anchor_state(app, &payload);
-    if payload.mode == AnchorPillMode::Highlight {
-        if let Some(r) = rect {
-            position_and_show_anchor_window(app, r, true, focus_input);
-        }
+    if let Some(r) = rect {
+        position_and_show_anchor_window(app, r, true, focus_input);
     }
     Some(payload)
 }
@@ -1510,17 +1659,8 @@ pub fn ask_question(
             cur.streaming = false;
             cur.error = None;
             let p = cur.clone();
-            let r = rt
-                .anchor_window
-                .as_ref()
-                .and_then(|win| compute_ambient_rect(win, true));
             drop(rt);
             emit_anchor_state(app, &p);
-            if p.mode == AnchorPillMode::Highlight {
-                if let Some(rect) = r {
-                    position_and_show_anchor_window(app, rect, true, false);
-                }
-            }
             return Some(p);
         }
 
@@ -1531,17 +1671,16 @@ pub fn ask_question(
         cur.streaming = true;
         cur.answer_markdown.clear();
         let p = cur.clone();
-        let r = match p.mode {
-            AnchorPillMode::Highlight => rt
-                .anchor_selection
+        let r = if p.mode == AnchorPillMode::Highlight {
+            rt.anchor_selection
                 .as_ref()
-                .map(|sel| compute_highlight_rect(sel, true)),
-            AnchorPillMode::Ambient => rt
-                .anchor_window
-                .as_ref()
-                .and_then(|win| compute_ambient_rect(win, true)),
-            AnchorPillMode::Hidden => None,
+                .map(|sel| compute_highlight_rect(sel, true))
+        } else {
+            None
         };
+        if let Some(rect_val) = r {
+            rt.last_pill_rect = Some(rect_val);
+        }
         let sel_text = p.selected_text.clone();
         let app_name = p.app_name.clone();
         let win_title = p.window_title.clone();
@@ -1559,10 +1698,8 @@ pub fn ask_question(
     };
 
     emit_anchor_state(app, &payload);
-    if payload.mode == AnchorPillMode::Highlight {
-        if let Some(r) = rect {
-            position_and_show_anchor_window(app, r, true, false);
-        }
+    if let Some(r) = rect {
+        position_and_show_anchor_window(app, r, true, false);
     }
 
     let state_bg = state.clone();
@@ -2134,6 +2271,61 @@ mod tests {
         };
         let (_, flipped_y, _, _) = compute_highlight_rect(&top_sel, false);
         assert_eq!(flipped_y, 28.0 + 20.0 + 10.0);
+    }
+
+    #[test]
+    fn computes_right_click_rect_above_native_menu_and_handles_secondary_negative_y_display() {
+        let word = SelectedTextInfo {
+            text: "ScreenCaptureKit".to_string(),
+            has_bounds: true,
+            x: 600.0,
+            y: 420.0,
+            width: 110.0,
+            height: 18.0,
+            mouse_x: 640.0,
+            mouse_y: 428.0,
+        };
+        let (x, y, w, h) = compute_right_click_rect(&word, false);
+        assert_eq!(w, HIGHLIGHT_COLLAPSED_W);
+        assert_eq!(h, HIGHLIGHT_COLLAPSED_H);
+        // Floats cleanly above the word/cursor so the native context menu opening below-right is unobstructed.
+        assert!(y + h < word.y);
+        assert!(x >= 8.0);
+
+        // Multi-monitor negative-Y upper display should still place above (native show clamps to visibleFrame).
+        let ext_display_word = SelectedTextInfo {
+            x: 2100.0,
+            y: -480.0,
+            mouse_x: 2140.0,
+            mouse_y: -472.0,
+            ..word.clone()
+        };
+        let (_, ext_y, _, ext_h) = compute_right_click_rect(&ext_display_word, false);
+        assert!(ext_y + ext_h < ext_display_word.y);
+
+        // Near top edge of primary display: shifts left of cursor instead of colliding with native menu below-right.
+        let top_edge_word = SelectedTextInfo {
+            x: 600.0,
+            y: 22.0,
+            mouse_x: 640.0,
+            mouse_y: 26.0,
+            ..word.clone()
+        };
+        let (left_x, top_y, left_w, _) = compute_right_click_rect(&top_edge_word, false);
+        assert!(left_x + left_w < top_edge_word.mouse_x);
+        assert!(top_y >= 36.0);
+
+        // Selection proximity & click-inside-pill helpers.
+        assert!(selection_is_near_point(&word, 645.0, 430.0));
+        assert!(!selection_is_near_point(&word, 1200.0, 900.0));
+        let no_bounds = SelectedTextInfo {
+            has_bounds: false,
+            ..word
+        };
+        assert!(selection_is_near_point(&no_bounds, 10.0, 10.0));
+
+        assert!(point_in_rect(500.0, 200.0, (400.0, 180.0, 384.0, 46.0)));
+        assert!(!point_in_rect(100.0, 100.0, (400.0, 180.0, 384.0, 46.0)));
     }
 
     #[test]

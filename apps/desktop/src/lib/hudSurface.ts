@@ -1,4 +1,8 @@
-import type { HudScenario, VoiceAppRoutingConfig } from "../types";
+import type {
+  AnchorPillPayload,
+  HudScenario,
+  VoiceAppRoutingConfig,
+} from "../types";
 
 export type HudContextScope = "workspace" | "reading";
 
@@ -162,4 +166,27 @@ export function computeAutoMorphCompact(
     clearManualOverride,
     deferred: false,
   };
+}
+
+/**
+ * Returns deduplicated, non-empty suggested follow-up chip questions excluding the currently active question.
+ */
+export function getFollowupQuestions(
+  payload: Pick<
+    AnchorPillPayload,
+    "primaryQuestion" | "secondaryQuestions" | "activeQuestion"
+  >
+): string[] {
+  const activeLower = payload.activeQuestion.trim().toLowerCase();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [payload.primaryQuestion, ...payload.secondaryQuestions]) {
+    const q = raw.trim();
+    if (!q) continue;
+    const lower = q.toLowerCase();
+    if (lower === activeLower || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(q);
+  }
+  return out;
 }

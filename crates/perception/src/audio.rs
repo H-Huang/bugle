@@ -2329,7 +2329,7 @@ struct LinuxSystemAudioCapture {
     alive: Arc<AtomicBool>,
     child: Option<std::process::Child>,
     reader: Option<std::thread::JoinHandle<()>>,
-    cpal_stream: Option<cpal::Stream>,
+    cpal_stop_tx: Option<std::sync::mpsc::Sender<()>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2411,7 +2411,7 @@ impl LinuxSystemAudioCapture {
                     alive,
                     child: Some(child),
                     reader: Some(reader),
-                    cpal_stream: None,
+                    cpal_stop_tx: None,
                 });
             } else {
                 let _ = child.kill();
@@ -2420,67 +2420,100 @@ impl LinuxSystemAudioCapture {
         }
 
         // 2. Fallback: look for a PipeWire/PulseAudio monitor or ALSA loopback input device via cpal.
-        let host = cpal::default_host();
-        if let Ok(devices) = host.input_devices() {
-            for device in devices {
-                let name = device.name().unwrap_or_default().to_ascii_lowercase();
-                if !(name.contains("monitor") || name.contains("loopback")) {
-                    continue;
+        // Keep `cpal::Stream` (which is `!Send` on Linux) owned strictly by its dedicated worker thread.
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let thread_alive = alive.clone();
+        let thread_buf = buffer;
+        let thread_rms = rms_bits;
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("hud-linux-cpal-loopback".to_string())
+            .spawn(move || {
+                let host = cpal::default_host();
+                let mut started_stream: Option<cpal::Stream> = None;
+                if let Ok(devices) = host.input_devices() {
+                    for device in devices {
+                        let name = device.name().unwrap_or_default().to_ascii_lowercase();
+                        if !(name.contains("monitor") || name.contains("loopback")) {
+                            continue;
+                        }
+                        let Ok(supported) = device.default_input_config() else {
+                            continue;
+                        };
+                        let sample_format = supported.sample_format();
+                        let sample_rate = supported.sample_rate().0;
+                        let channels = supported.channels();
+                        let config: cpal::StreamConfig = supported.into();
+                        let err_alive = thread_alive.clone();
+                        let err_fn = move |err| {
+                            tracing::warn!(error = %err, "Linux monitor cpal stream error");
+                            err_alive.store(false, Ordering::Relaxed);
+                        };
+                        let stream_res = match sample_format {
+                            cpal::SampleFormat::F32 => {
+                                let b = thread_buf.clone();
+                                let r = thread_rms.clone();
+                                device.build_input_stream(
+                                    &config,
+                                    move |data: &[f32], _| {
+                                        push_system_audio_samples(&b, &r, data, sample_rate, channels)
+                                    },
+                                    err_fn,
+                                    None,
+                                )
+                            }
+                            cpal::SampleFormat::I16 => {
+                                let b = thread_buf.clone();
+                                let r = thread_rms.clone();
+                                let mut scratch = Vec::<f32>::with_capacity(2048);
+                                device.build_input_stream(
+                                    &config,
+                                    move |data: &[i16], _| {
+                                        scratch.clear();
+                                        scratch.extend(
+                                            data.iter().map(|&s| s as f32 / i16::MAX as f32),
+                                        );
+                                        push_system_audio_samples(
+                                            &b,
+                                            &r,
+                                            &scratch,
+                                            sample_rate,
+                                            channels,
+                                        );
+                                    },
+                                    err_fn,
+                                    None,
+                                )
+                            }
+                            _ => continue,
+                        };
+                        if let Ok(stream) = stream_res {
+                            if stream.play().is_ok() {
+                                started_stream = Some(stream);
+                                break;
+                            }
+                        }
+                    }
                 }
-                let Ok(supported) = device.default_input_config() else {
-                    continue;
-                };
-                let sample_format = supported.sample_format();
-                let sample_rate = supported.sample_rate().0;
-                let channels = supported.channels();
-                let config: cpal::StreamConfig = supported.into();
-                let err_alive = alive.clone();
-                let err_fn = move |err| {
-                    tracing::warn!(error = %err, "Linux monitor cpal stream error");
-                    err_alive.store(false, Ordering::Relaxed);
-                };
-                let stream_res = match sample_format {
-                    cpal::SampleFormat::F32 => {
-                        let b = buffer.clone();
-                        let r = rms_bits.clone();
-                        device.build_input_stream(
-                            &config,
-                            move |data: &[f32], _| {
-                                push_system_audio_samples(&b, &r, data, sample_rate, channels)
-                            },
-                            err_fn,
-                            None,
-                        )
-                    }
-                    cpal::SampleFormat::I16 => {
-                        let b = buffer.clone();
-                        let r = rms_bits.clone();
-                        let mut scratch = Vec::<f32>::with_capacity(2048);
-                        device.build_input_stream(
-                            &config,
-                            move |data: &[i16], _| {
-                                scratch.clear();
-                                scratch.extend(data.iter().map(|&s| s as f32 / i16::MAX as f32));
-                                push_system_audio_samples(&b, &r, &scratch, sample_rate, channels);
-                            },
-                            err_fn,
-                            None,
-                        )
-                    }
-                    _ => continue,
-                };
-                if let Ok(stream) = stream_res {
-                    if stream.play().is_ok() {
-                        return Ok(Self {
-                            stop,
-                            alive,
-                            child: None,
-                            reader: None,
-                            cpal_stream: Some(stream),
-                        });
-                    }
+                if let Some(_stream) = started_stream {
+                    let _ = ready_tx.send(true);
+                    let _ = stop_rx.recv();
+                } else {
+                    thread_alive.store(false, Ordering::Relaxed);
+                    let _ = ready_tx.send(false);
                 }
+            })
+        {
+            if ready_rx.recv().unwrap_or(false) {
+                return Ok(Self {
+                    stop,
+                    alive,
+                    child: None,
+                    reader: Some(handle),
+                    cpal_stop_tx: Some(stop_tx),
+                });
             }
+            let _ = handle.join();
         }
 
         Err(anyhow!(
@@ -2494,7 +2527,9 @@ impl LinuxSystemAudioCapture {
 
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.cpal_stream.take();
+        if let Some(tx) = self.cpal_stop_tx.take() {
+            let _ = tx.send(());
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();

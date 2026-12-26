@@ -7,11 +7,13 @@ import {
   Download,
   Flag,
   FolderOpen,
+  HardDrive,
   KeyRound,
   Keyboard,
   Loader2,
   Maximize2,
   Mic,
+  MicOff,
   Minimize2,
   Plus,
   Puzzle,
@@ -29,6 +31,7 @@ import { api } from "../lib/ipc";
 import { detectIsMac, formatHotkey, pasteShortcutLabel } from "../lib/platform";
 import type {
   AgentTargetKind,
+  AlwaysOnVoiceStatus,
   AnchorLocalModelStatus,
   AnchorPillSettings,
   AppSettings,
@@ -68,6 +71,7 @@ import {
   type SettingsSearchEntry,
   type SettingsTabKey,
 } from "./settingsIndex";
+import { MyDataTab } from "./MyDataTab";
 
 const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
   enabled: true,
@@ -148,6 +152,12 @@ const SHORTCUT_DEFINITIONS: Array<{
     defaultValue: "Alt+Space",
   },
   {
+    key: "toggleVoiceMute",
+    label: "Mute / Unmute Dictation",
+    description: "Close or reopen the always-on dictation microphone",
+    defaultValue: "Alt+Shift+M",
+  },
+  {
     key: "sendAsk",
     label: "Send Now (Voice / Auto-Submit)",
     description:
@@ -225,6 +235,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: "dashcam", label: "Dashcam", shortLabel: "Dashcam", icon: Database },
   { id: "voice", label: "Voice & Dictation", shortLabel: "Voice", icon: Mic },
+  { id: "data", label: "My Data", shortLabel: "My Data", icon: HardDrive },
   { id: "agents", label: "Agents & MCP", shortLabel: "Agents", icon: Terminal },
   { id: "tools", label: "Tools & Extensions", shortLabel: "Tools", icon: Puzzle },
   { id: "models", label: "Models & Keys", shortLabel: "Models", icon: Cpu },
@@ -245,12 +256,14 @@ interface Props {
   settings: AppSettings;
   initialTab?: SettingsTabKey;
   dashcamStatus?: DashcamStatus | null;
+  alwaysOnVoice?: AlwaysOnVoiceStatus | null;
   permissions: PermissionStatus | null;
   secretStatus: SecretKeyStatus;
   sessions: DiscoveredSession[];
   mcpEndpoint: string;
   mcpTokenPath: string;
   systemAudioBackend: string;
+  onToggleAlwaysOnMute?: () => void;
   onSaveSettings: (
     next: AppSettings,
     opts?: { close?: boolean; silent?: boolean }
@@ -266,12 +279,14 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   settings,
   initialTab = "dashcam",
   dashcamStatus,
+  alwaysOnVoice,
   permissions,
   secretStatus,
   sessions,
   mcpEndpoint,
   mcpTokenPath,
   systemAudioBackend,
+  onToggleAlwaysOnMute,
   onSaveSettings,
   onSaveSecret,
   onRefreshSessions,
@@ -1190,7 +1205,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
               {renderSearchResultsList()}
             </div>
           ) : (
-            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+            <div className="flex flex-wrap items-center gap-1 pb-0.5">
               {NAV_ITEMS.map(({ id, shortLabel, icon: Icon }) => {
                 const active = tab === id;
                 return (
@@ -1379,7 +1394,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   <>
                     <SettingRow
                       title="Highlight-to-Ask"
-                      description="Float a compact Explain / In context / Ask… pill right above text you highlight in any app."
+                      description="Float a compact Explain / In context / Ask… pill above text you highlight or any word/element you right-click in any app."
                     >
                       <ToggleSwitch
                         tone="purple"
@@ -2126,7 +2141,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 provider,
                                 model:
                                   provider === "localWhisper"
-                                    ? "base.en"
+                                    ? "large-v3-turbo-q8_0"
                                     : provider === "appleSpeech"
                                       ? "on-device"
                                       : provider === "deepgram"
@@ -2360,19 +2375,22 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             }}
                           >
                             <option value="auto">
-                              Auto Dual-Model (base.en-q5_1 live ~30ms → primary final)
+                              Auto Dual-Model (small.en-q5_1 live → primary final)
                             </option>
-                            <option value="tiny.en-q5_1">
-                              Tiny Q5 English (tiny.en-q5_1, 31 MB) — Ultra-Light Live
+                            <option value="small.en-q5_1">
+                              Small Q5 English (small.en-q5_1, 181 MB) — Recommended Live
+                            </option>
+                            <option value="small-q5_1">
+                              Small Q5 Multilingual (small-q5_1, 181 MB) — Multilingual Live
                             </option>
                             <option value="base.en-q5_1">
                               Base Q5 English (base.en-q5_1, 57 MB) — Compact Fast Live
                             </option>
-                            <option value="small.en-q5_1">
-                              Small Q5 English (small.en-q5_1, 181 MB) — Fast &amp; Accurate
-                            </option>
                             <option value="base-q5_1">
-                              Base Q5 Multilingual (base-q5_1, 57 MB) — Multilingual Live
+                              Base Q5 Multilingual (base-q5_1, 57 MB) — Compact Multilingual
+                            </option>
+                            <option value="tiny.en-q5_1">
+                              Tiny Q5 English (tiny.en-q5_1, 31 MB) — Ultra-Light Live
                             </option>
                             <option value="tiny.en">
                               Tiny FP16 English (tiny.en, 75 MB)
@@ -2578,7 +2596,23 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   settingId="voice-always-on"
                   highlighted={highlightedSettingId === "voice-always-on"}
                   title="Focus-Armed Always-On Voice Type"
-                  description="Stay in silent local Silero VAD standby (0% GPU) and automatically dictate + Smart Auto-Submit whenever you speak inside an editable text field. Never types on reading pages, password fields, or during Call Mode. Click the Always-On status pill to Mute (closes mic) or Unmute — ⌥Space always starts or stops manual dictation anytime."
+                  description={
+                    <span>
+                      Always on by default in silent local Silero VAD standby (0% GPU) — automatically dictates + Smart Auto-Submits whenever you speak inside an editable text field. Never types on reading pages, password fields, or during Call Mode. Mute anytime from the HUD, tray, or{" "}
+                      <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[9.5px] text-emerald-200">
+                        {formatHotkey(
+                          draft.hotkeys.toggleVoiceMute,
+                          "Alt+Shift+M",
+                          isMac
+                        )}
+                      </kbd>{" "}
+                      (closes mic completely);{" "}
+                      <kbd className="rounded bg-white/10 px-1 py-0.2 font-mono text-[9.5px] text-slate-200">
+                        {formatHotkey(draft.hotkeys.pushToTalk, "Alt+Space", isMac)}
+                      </kbd>{" "}
+                      always starts or stops manual dictation.
+                    </span>
+                  }
                   vertical
                   badge={
                     <ToggleSwitch
@@ -2596,6 +2630,45 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 >
                   {(draft.stt.alwaysOnVoiceType ?? true) && (
                     <div className="space-y-2.5 pt-1">
+                      {onToggleAlwaysOnMute && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-2">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium text-slate-200">
+                              Dictation microphone
+                            </div>
+                            <div className="truncate text-[9.5px] text-slate-400">
+                              {alwaysOnVoice?.muted
+                                ? "Muted — dictation mic stream is closed"
+                                : alwaysOnVoice?.reason ||
+                                  "Always on — ready whenever you focus a text input"}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="settings-always-on-mute-btn"
+                            onClick={onToggleAlwaysOnMute}
+                            aria-pressed={Boolean(alwaysOnVoice?.muted)}
+                            className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-[10.5px] font-semibold transition ${
+                              alwaysOnVoice?.muted
+                                ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
+                                : "border-rose-400/35 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25"
+                            }`}
+                          >
+                            {alwaysOnVoice?.muted ? (
+                              <>
+                                <Mic className="h-3 w-3" />
+                                Unmute Dictation
+                              </>
+                            ) : (
+                              <>
+                                <MicOff className="h-3 w-3" />
+                                Mute Dictation
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+
                       <div className="rounded-lg border border-white/8 bg-white/[0.03] p-2">
                         <div className="mb-1.5 text-[11px] font-medium text-slate-200">
                           Auto-arm scope
@@ -4051,6 +4124,14 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           )}
 
           {/* ===================== PRIVACY & RULES ===================== */}
+          {tab === "data" && (
+            <MyDataTab
+              draft={draft}
+              commitDraft={commitDraft}
+              highlightedSettingId={highlightedSettingId}
+            />
+          )}
+
           {tab === "privacy" && (
             <>
               <SettingCard
@@ -4434,6 +4515,48 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   </div>
                 </SettingCard>
               )}
+
+              {permissions && permissions.platform === "linux" && (
+                <SettingCard title="Linux Voice & Input Diagnostics">
+                  <div
+                    data-setting-id="privacy-permissions"
+                    className={`space-y-1.5 py-2.5 text-[10.5px] transition-all duration-300 ${
+                      highlightedSettingId === "privacy-permissions"
+                        ? "-mx-2 rounded-lg bg-sky-500/12 px-2 ring-1 ring-sky-400/55"
+                        : ""
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-slate-950/60 px-2.5 py-1.5">
+                      <span className="text-slate-300">
+                        Live Keystroke Injection (wtype / ydotool / xdotool)
+                      </span>
+                      {permissions.accessibility ? (
+                        <span className="rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9.5px] text-emerald-200">
+                          Ready
+                        </span>
+                      ) : (
+                        <span className="rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[9.5px] text-amber-200">
+                          Missing Tool
+                        </span>
+                      )}
+                    </div>
+                    {permissions.details && (
+                      <div className="rounded-lg border border-white/[0.06] bg-slate-950/45 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">
+                        {permissions.details}
+                      </div>
+                    )}
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => onRequestPermission("accessibility")}
+                        className="rounded-md border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:bg-white/10"
+                      >
+                        Re-check Tools
+                      </button>
+                    </div>
+                  </div>
+                </SettingCard>
+              )}
             </>
           )}
 
@@ -4676,6 +4799,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       commitDraft((prev) => ({
                         ...prev,
                         devRecorder: {
+                          ...prev.devRecorder,
                           enabled,
                           clipRetentionMins:
                             prev.devRecorder?.clipRetentionMins ?? 30,
@@ -4729,6 +4853,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         commitDraft((prev) => ({
                           ...prev,
                           devRecorder: {
+                            ...prev.devRecorder,
                             enabled: prev.devRecorder?.enabled ?? false,
                             clipRetentionMins: Number(e.target.value),
                             maxClipStorageMb:
@@ -4749,6 +4874,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         commitDraft((prev) => ({
                           ...prev,
                           devRecorder: {
+                            ...prev.devRecorder,
                             enabled: prev.devRecorder?.enabled ?? false,
                             clipRetentionMins:
                               prev.devRecorder?.clipRetentionMins ?? 30,
@@ -4761,6 +4887,16 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       <option value="120">Cap: 120 MB</option>
                       <option value="250">Cap: 250 MB</option>
                     </select>
+                    <button
+                      type="button"
+                      disabled={flaggingDevIssue}
+                      onClick={() => void api.toggleVoiceFlag({ seconds: 60 })}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-1 text-[10px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                      title="Freezes last 60s and listens for your spoken bug note (or tap ⌘⌥⇧F)"
+                    >
+                      <Mic className="h-3 w-3" />
+                      Voice Flag
+                    </button>
                     <button
                       type="button"
                       disabled={flaggingDevIssue}
@@ -4795,6 +4931,61 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       {devFlagFeedback}
                     </div>
                   )}
+                </SettingRow>
+                <SettingRow
+                  title="Spoken Flag Phrases"
+                  description="Say one of these during dictation (e.g. “flag bug, dropped kubernetes”) to erase the command and save a flag with your note. Leave blank to disable."
+                  vertical
+                >
+                  <input
+                    type="text"
+                    aria-label="Spoken flag phrases"
+                    value={
+                      draft.devRecorder?.voiceFlagPhrases ??
+                      "flag bug, flag issue"
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      commitDraft((prev) => ({
+                        ...prev,
+                        devRecorder: {
+                          ...prev.devRecorder,
+                          enabled: prev.devRecorder?.enabled ?? false,
+                          clipRetentionMins:
+                            prev.devRecorder?.clipRetentionMins ?? 30,
+                          maxClipStorageMb:
+                            prev.devRecorder?.maxClipStorageMb ?? 120,
+                          voiceFlagPhrases: val,
+                        },
+                      }));
+                    }}
+                    placeholder="flag bug, flag issue"
+                    className="w-full select-text rounded-md border border-white/10 bg-slate-900/90 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-amber-400/50 focus:outline-none"
+                  />
+                </SettingRow>
+                <SettingRow
+                  title="Flag Audio Chimes"
+                  description="Play subtle native macOS sounds when voice-flag capture starts, saves, or cancels."
+                >
+                  <ToggleSwitch
+                    tone="amber"
+                    ariaLabel="Flag Audio Chimes"
+                    checked={draft.devRecorder?.flagAudioChimes ?? true}
+                    onChange={(flagAudioChimes) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        devRecorder: {
+                          ...prev.devRecorder,
+                          enabled: prev.devRecorder?.enabled ?? false,
+                          clipRetentionMins:
+                            prev.devRecorder?.clipRetentionMins ?? 30,
+                          maxClipStorageMb:
+                            prev.devRecorder?.maxClipStorageMb ?? 120,
+                          flagAudioChimes,
+                        },
+                      }))
+                    }
+                  />
                 </SettingRow>
               </SettingCard>
 

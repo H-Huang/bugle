@@ -59,6 +59,7 @@ export interface PermissionStatus {
   accessibility: boolean;
   microphone: boolean;
   platform: string;
+  details?: string | null;
 }
 
 export interface ActiveWindowInfo {
@@ -235,6 +236,8 @@ export interface DevRecorderConfig {
   enabled: boolean;
   clipRetentionMins: number;
   maxClipStorageMb: number;
+  voiceFlagPhrases?: string;
+  flagAudioChimes?: boolean;
 }
 
 export interface DashcamSettings {
@@ -355,8 +358,20 @@ export interface DevFlagSummary {
   manifestPath: string;
   rawWavPath?: string | null;
   processedWavPath?: string | null;
+  voiceNoteWavPath?: string | null;
+  note?: string | null;
   audioSeconds: number;
   timelinePath: string;
+}
+
+export interface DevFlagCaptureState {
+  active: boolean;
+  phase: "idle" | "listening" | "transcribing";
+  trigger?: string | null;
+  elapsedMs: number;
+  speechDetected: boolean;
+  frozenAudioSeconds: number;
+  excerpt?: string | null;
 }
 
 export interface HotkeyConfig {
@@ -374,6 +389,7 @@ export interface HotkeyConfig {
   toggleWatching: string;
   flagIssue?: string;
   toggleStealth?: string;
+  toggleVoiceMute?: string;
 }
 
 export interface StealthVerification {
@@ -806,6 +822,10 @@ export type HudEvent =
       data: DevFlagSummary;
     }
   | {
+      type: "devFlagCaptureStateChanged";
+      data: DevFlagCaptureState;
+    }
+  | {
       type: "dashcamStatusChanged";
       data: DashcamStatus;
     }
@@ -903,4 +923,53 @@ export interface CustomTranscriptAction {
   actionId: string;
   label: string;
   hint?: string | null;
+}
+
+export interface DataStoreSummary {
+  id: string;
+  label: string;
+  description: string;
+  itemCount: number;
+  sizeBytes: number;
+  path: string;
+  usedForLocalTraining: boolean;
+  retentionNote: string;
+}
+
+export interface LearnedCorrectionSummary {
+  heard: string;
+  intended: string;
+  timestamp: string;
+}
+
+export interface PersonalizationProfileSummary {
+  voiceCollectionEnabled: boolean;
+  autoLearnVocabulary: boolean;
+  clipCount: number;
+  goldCount: number;
+  totalDurationSecs: number;
+  totalBytes: number;
+  learnedVocabCount: number;
+  correctionCount: number;
+  topLearnedTerms: string[];
+  recentCorrections: LearnedCorrectionSummary[];
+  datasetDir: string;
+}
+
+export interface MyDataOverview {
+  dataRootDir: string;
+  totalBytes: number;
+  stores: DataStoreSummary[];
+  personalization: PersonalizationProfileSummary;
+}
+
+export interface MyDataTimelineItem {
+  id: string;
+  timestamp: string;
+  kind: string;
+  appName: string;
+  subtitle?: string | null;
+  text: string;
+  source: string;
+  trainingEligible: boolean;
 }

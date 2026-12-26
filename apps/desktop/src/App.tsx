@@ -29,20 +29,19 @@ import {
   X,
 } from "lucide-react";
 import { HudCardItem } from "./cards/HudCardItem";
-import { AmbientInsightCard } from "./components/AmbientInsightCard";
+import {
+  AmbientInsightCard,
+  AmbientSuggestionStrip,
+} from "./components/AmbientInsightCard";
 import { AutoSendRing } from "./components/AutoSendRing";
 import { WelcomeFlow, type WelcomeFlowHandle } from "./components/WelcomeFlow";
 import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
 import { setAudioLevel } from "./lib/audioLevelStore";
 import { getContextPalette } from "./lib/contextColor";
 import { formatShortTime, useTransientFlag } from "./lib/hooks";
-import {
-  computeAutoMorphCompact,
-  resolveHudContextScope,
-  type HudContextScope,
-} from "./lib/hudSurface";
 import { api } from "./lib/ipc";
 import { getMcpAwarenessSuggestion } from "./lib/mcpDetection";
+import { useAmbientMorphingHud } from "./lib/useAmbientMorphingHud";
 import type { SettingsTabKey } from "./settings/settingsIndex";
 import { detectIsMac, formatHotkey } from "./lib/platform";
 import { PermissionsBanner } from "./settings/PermissionsBanner";
@@ -54,12 +53,12 @@ import type {
   ActiveWindowInfo,
   AgentTargetKind,
   AlwaysOnVoiceStatus,
-  AnchorPillPayload,
   AppSettings,
   CallInspectLens,
   ContextOverride,
   ContextSnapshot,
   DashcamStatus,
+  DevFlagCaptureState,
   DiscoveredSession,
   FlaggedExcerpt,
   HudCard,
@@ -171,11 +170,6 @@ export default function App() {
   const [compact, setCompact] = useState(false);
   const compactRef = useRef(false);
   compactRef.current = compact;
-  const [ambientSuggestion, setAmbientSuggestion] =
-    useState<AnchorPillPayload | null>(null);
-  const lastAutoScopeRef = useRef<HudContextScope | null>(null);
-  const manualCompactScopeRef = useRef<HudContextScope | null>(null);
-  const hudScopeRef = useRef<HudContextScope>("workspace");
   const [autoFlagCardId, setAutoFlagCardId] = useState<string | null>(null);
   const [compactLiveText, setCompactLiveText] = useState("");
   const [compactDictationLinger, setCompactDictationLinger] = useState<
@@ -205,6 +199,9 @@ export default function App() {
   const [copiedAll, triggerCopiedAll] = useTransientFlag(1600);
   const [compactFlagSaved, triggerCompactFlagSaved] = useTransientFlag(1600);
   const [toast, setToast] = useState<string | null>(null);
+  const [devFlagCapture, setDevFlagCapture] =
+    useState<DevFlagCaptureState | null>(null);
+  const [voiceFlagTypedNote, setVoiceFlagTypedNote] = useState("");
 
   const toastTimer = useRef<number | null>(null);
   const compactLingerTimerRef = useRef<number | null>(null);
@@ -953,12 +950,33 @@ export default function App() {
               setSettings(evt.data);
               void refreshToolRoute();
               break;
-            case "devFlagSaved":
-              notify(
+            case "devFlagSaved": {
+              const notePreview = evt.data.note?.trim();
+              const clippedNote =
+                notePreview && notePreview.length > 64
+                  ? `${notePreview.slice(0, 64)}…`
+                  : notePreview;
+              const secsLabel =
                 evt.data.audioSeconds > 0
-                  ? `Flagged ${evt.data.audioSeconds.toFixed(0)}s (${evt.data.id})`
-                  : `Saved flag (${evt.data.id})`
+                  ? ` (${evt.data.audioSeconds.toFixed(0)}s)`
+                  : "";
+              notify(
+                clippedNote
+                  ? `Flagged · “${clippedNote}”${secsLabel}`
+                  : evt.data.audioSeconds > 0
+                    ? `Flagged ${evt.data.audioSeconds.toFixed(0)}s (${evt.data.id})`
+                    : `Saved flag (${evt.data.id})`,
+                3800
               );
+              break;
+            }
+            case "devFlagCaptureStateChanged":
+              if (evt.data.active) {
+                setDevFlagCapture(evt.data);
+              } else {
+                setDevFlagCapture(null);
+                setVoiceFlagTypedNote("");
+              }
               break;
             case "dashcamStatusChanged":
               setDashcamStatus(evt.data);
@@ -1248,6 +1266,11 @@ export default function App() {
       toggleStealth: formatHotkey(
         hk?.toggleStealth,
         "CommandOrControl+Alt+Shift+G",
+        isMacPlatform
+      ),
+      toggleVoiceMute: formatHotkey(
+        hk?.toggleVoiceMute,
+        "Alt+Shift+M",
         isMacPlatform
       ),
     };
@@ -2032,17 +2055,6 @@ export default function App() {
     [runTranscriptInspect]
   );
 
-  const handleToggleCompact = async () => {
-    const next = !compact;
-    manualCompactScopeRef.current = hudScopeRef.current;
-    setCompact(next);
-    if (next) {
-      setShowSettings(false);
-      return;
-    }
-    await api.setCompactMode(false);
-  };
-
   const handleSelectTarget = useCallback(
     async (kind: AgentTargetKind, session?: DiscoveredSession) => {
       if (!settings) return;
@@ -2523,24 +2535,6 @@ export default function App() {
       )
   );
 
-  const handleFlagFromCompact = useCallback(async () => {
-    if (!latestDictationCard) return;
-    if (voiceStateRef.current !== "idle") {
-      await handleFlagDictationDrop({
-        cardId: latestDictationCard.id,
-        expectedNote: null,
-        correctedText: null,
-      });
-      return;
-    }
-    setAutoFlagCardId(latestDictationCard.id);
-    if (compact) {
-      manualCompactScopeRef.current = hudScopeRef.current;
-      setCompact(false);
-      await api.setCompactMode(false);
-    }
-  }, [compact, handleFlagDictationDrop, latestDictationCard]);
-
   const activeAskListeningCard = useMemo(
     () =>
       cards.find(
@@ -2655,261 +2649,101 @@ export default function App() {
         Boolean(compactDictationLinger))
   );
 
-  const hudScope = useMemo<HudContextScope>(
-    () =>
-      resolveHudContextScope({
-        scenario: toolRoute?.scenario ?? null,
-        dictateArmed,
-        callActive,
-        focusedAppName,
-        redacted: focusedWindowRedacted,
-        voiceAppRouting: settings?.voiceAppRouting ?? null,
-      }),
-    [
-      toolRoute?.scenario,
-      dictateArmed,
-      callActive,
-      focusedAppName,
-      focusedWindowRedacted,
-      settings?.voiceAppRouting,
-    ]
-  );
-  hudScopeRef.current = hudScope;
-
-  const autoMorphEnabled = Boolean(
-    settings?.anchorPill?.enabled && settings?.anchorPill?.ambientPill
-  );
-
-  useEffect(() => {
-    let active = true;
-    let unlistenState: (() => void) | null = null;
-    let unlistenDelta: (() => void) | null = null;
-
-    api
-      .getAnchorPillState?.()
-      ?.then((st) => {
-        if (!active) return;
-        if (st && st.mode === "ambient") {
-          setAmbientSuggestion(st);
-        } else {
-          setAmbientSuggestion(null);
-        }
-      })
-      .catch(() => {});
-
-    api
-      .onAnchorPillState?.((next) => {
-        if (!active) return;
-        if (next.mode === "ambient") {
-          setAmbientSuggestion(next);
-        } else if (next.mode === "hidden") {
-          setAmbientSuggestion(null);
-        }
-      })
-      ?.then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlistenState = fn;
-        }
-      })
-      .catch(() => {});
-
-    api
-      .onAnchorPillDelta?.(({ id, delta }) => {
-        if (!active) return;
-        setAmbientSuggestion((prev) => {
-          if (!prev || prev.mode !== "ambient" || prev.id !== id) return prev;
-          return {
-            ...prev,
-            streaming: true,
-            answerMarkdown: prev.answerMarkdown + delta,
-          };
-        });
-      })
-      ?.then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlistenDelta = fn;
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      active = false;
-      unlistenState?.();
-      unlistenDelta?.();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!settings || !focusedWindow) return;
-    if (settings.onboardingCompleted === false) return;
-    const prevScope = lastAutoScopeRef.current;
-    const decision = computeAutoMorphCompact({
-      autoMorphEnabled,
-      prevScope,
-      nextScope: hudScope,
-      manualOverrideScope: manualCompactScopeRef.current,
-      isCompact: compactRef.current,
-      showSettings,
-      isStreaming,
-      ambientStreaming: Boolean(
-        ambientSuggestion?.mode === "ambient" && ambientSuggestion.streaming
-      ),
-      ambientExpanded: Boolean(
-        ambientSuggestion?.mode === "ambient" && ambientSuggestion.expanded
-      ),
-    });
-    if (!decision.deferred) {
-      lastAutoScopeRef.current = hudScope;
-    }
-    if (decision.clearManualOverride) {
-      manualCompactScopeRef.current = null;
-    }
-    if (decision.nextCompact !== null) {
-      setCompact(decision.nextCompact);
-      if (!decision.nextCompact) {
-        void api.setCompactMode(false);
-      }
-    }
-  }, [
+  const {
+    ambientSuggestion,
+    showCompactAmbientStrip,
+    showExpandedAmbientInsight,
+    showExpandedAmbientBanner,
+    markManualCompactOverride,
+    handleOpenAmbientSuggestion,
+    handleAskAmbientInsight,
+    handleCollapseAmbientInsight,
+    handleDismissAmbientInsight,
+    handleSendAmbientToHud,
+  } = useAmbientMorphingHud({
     settings,
     focusedWindow,
-    hudScope,
-    autoMorphEnabled,
+    focusedAppName,
+    focusedWindowRedacted,
+    scenario: toolRoute?.scenario ?? null,
+    dictateArmed,
+    callActive,
+    compact,
+    compactRef,
+    setCompact,
     showSettings,
+    setShowSettings,
     isStreaming,
-    ambientSuggestion?.mode,
-    ambientSuggestion?.streaming,
-    ambientSuggestion?.expanded,
-  ]);
+    showCompactDictationStrip,
+    notify,
+  });
 
-  const showCompactAmbientStrip = Boolean(
-    compact &&
-      hudScope === "reading" &&
-      !showCompactDictationStrip &&
-      !focusedWindowRedacted &&
-      ambientSuggestion?.mode === "ambient" &&
-      ambientSuggestion.primaryQuestion.trim().length > 0
-  );
+  const handleToggleCompact = useCallback(async () => {
+    const next = !compactRef.current;
+    markManualCompactOverride();
+    setCompact(next);
+    if (next) {
+      setShowSettings(false);
+      return;
+    }
+    await api.setCompactMode(false);
+  }, [markManualCompactOverride]);
 
-  const showExpandedAmbientInsight = Boolean(
-    !compact &&
-      !showSettings &&
-      !focusedWindowRedacted &&
-      ambientSuggestion?.mode === "ambient" &&
-      ambientSuggestion.expanded
-  );
-
-  const showExpandedAmbientBanner = Boolean(
-    !compact &&
-      !showSettings &&
-      !focusedWindowRedacted &&
-      hudScope === "reading" &&
-      ambientSuggestion?.mode === "ambient" &&
-      !ambientSuggestion.expanded &&
-      ambientSuggestion.primaryQuestion.trim().length > 0
-  );
-
-  const handleOpenAmbientSuggestion = useCallback(async () => {
-    if (!ambientSuggestion || ambientSuggestion.mode !== "ambient") return;
-    const question =
-      ambientSuggestion.primaryQuestion.trim() || "Summarize this page";
-    manualCompactScopeRef.current = hudScopeRef.current;
-    if (compactRef.current) {
+  const handleFlagFromCompact = useCallback(async () => {
+    if (!latestDictationCard) return;
+    if (voiceStateRef.current !== "idle") {
+      await handleFlagDictationDrop({
+        cardId: latestDictationCard.id,
+        expectedNote: null,
+        correctedText: null,
+      });
+      return;
+    }
+    setAutoFlagCardId(latestDictationCard.id);
+    if (compact) {
+      markManualCompactOverride();
       setCompact(false);
       await api.setCompactMode(false);
     }
-    setAmbientSuggestion((prev) =>
-      prev && prev.mode === "ambient"
-        ? { ...prev, expanded: true, activeQuestion: question }
-        : prev
-    );
-    try {
-      const updated = await api.anchorPillAsk({
-        question,
-        lens: "ambient",
-      });
-      if (updated && updated.mode === "ambient") {
-        setAmbientSuggestion(updated);
-      }
-    } catch (err) {
-      notify(`Page insight failed: ${String(err)}`);
-    }
-  }, [ambientSuggestion, notify]);
+  }, [
+    compact,
+    handleFlagDictationDrop,
+    latestDictationCard,
+    markManualCompactOverride,
+  ]);
 
-  const handleAskAmbientInsight = useCallback(
-    async (
-      question: string,
-      lens: "explain" | "inContext" | "custom" | "ambient" = "custom"
-    ) => {
-      const trimmed = question.trim();
-      if (!trimmed) return;
-      setAmbientSuggestion((prev) =>
-        prev && prev.mode === "ambient"
-          ? {
-              ...prev,
-              expanded: true,
-              activeQuestion: trimmed,
-              streaming: true,
-              error: null,
-            }
-          : prev
-      );
-      try {
-        const updated = await api.anchorPillAsk({ question: trimmed, lens });
-        if (updated && updated.mode === "ambient") {
-          setAmbientSuggestion(updated);
-        }
-      } catch (err) {
-        notify(`Page insight failed: ${String(err)}`);
-      }
-    },
-    [notify]
-  );
-
-  const handleCollapseAmbientInsight = useCallback(async () => {
-    setAmbientSuggestion((prev) =>
-      prev && prev.mode === "ambient" ? { ...prev, expanded: false } : prev
-    );
-    void api.anchorPillSetExpanded(false, false).catch(() => {});
-    if (hudScopeRef.current === "reading") {
-      manualCompactScopeRef.current = hudScopeRef.current;
-      setShowSettings(false);
-      setCompact(true);
-    }
-  }, []);
-
-  const handleDismissAmbientInsight = useCallback(() => {
-    setAmbientSuggestion(null);
-    void api.anchorPillDismiss().catch(() => {});
-  }, []);
-
-  const handleSendAmbientToHud = useCallback(
-    async (question: string) => {
-      const trimmed = question.trim();
-      if (!trimmed) return;
-      setAmbientSuggestion(null);
-      try {
-        await api.anchorPillSendToHud(trimmed);
-      } catch (err) {
-        notify(`Ask in HUD failed: ${String(err)}`);
-      }
-    },
-    [notify]
+  const compactHasBody = Boolean(
+    showCompactDictationStrip ||
+      showCompactAmbientStrip ||
+      devFlagCapture?.active ||
+      bannerMessage
   );
 
   useEffect(() => {
     if (!compact) return;
-    const compactHeight = showCompactDictationStrip
-      ? 144
-      : showCompactAmbientStrip
-        ? 126
-        : 88;
-    void api.setCompactMode(true, compactHeight);
-  }, [compact, showCompactDictationStrip, showCompactAmbientStrip]);
+    const baseHeight = showCompactDictationStrip
+      ? 98
+      : devFlagCapture?.active
+        ? 86
+        : showCompactAmbientStrip
+          ? 84
+          : 44;
+    const compactHeight = bannerMessage ? baseHeight + 28 : baseHeight;
+    const compactWidth = showCompactDictationStrip
+      ? 360
+      : devFlagCapture?.active || showCompactAmbientStrip
+        ? 340
+        : bannerMessage
+          ? 300
+          : 248;
+    void api.setCompactMode(true, compactHeight, compactWidth);
+  }, [
+    compact,
+    showCompactDictationStrip,
+    showCompactAmbientStrip,
+    devFlagCapture?.active,
+    bannerMessage,
+  ]);
 
   useEffect(() => {
     if (!showCompactDictationStrip) return;
@@ -2921,8 +2755,8 @@ export default function App() {
 
   return (
     <div
-      className={`flex h-full w-full p-1.5 select-none ${
-        compact ? "flex-col" : "flex-row gap-1.5"
+      className={`flex h-full w-full select-none ${
+        compact ? "flex-col p-1" : "flex-row gap-1.5 p-1.5"
       }`}
     >
       {/* Floating Vertical Tool Boxes on the left of the entire HUD box */}
@@ -2940,6 +2774,7 @@ export default function App() {
           shortcutBadgesVisible={shortcutBadgesVisible}
           hotkeyLabels={hotkeyLabels}
           onToggleDictateTool={() => void handleToggleDictateVoice()}
+          onToggleAlwaysOnMute={() => void handleToggleAlwaysOnMute()}
           onToggleTranscriptTool={handleToggleTranscriptTool}
           onSaveRetroactiveClip={handleSaveRetroactiveClip}
           onStartDashcamSession={handleStartDashcamSession}
@@ -2948,7 +2783,9 @@ export default function App() {
       )}
 
       <div
-        className={`relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border bg-[#0c0f16]/[0.97] shadow-2xl transition-colors ${
+        className={`relative flex min-w-0 flex-1 flex-col overflow-hidden border bg-[#0c0f16]/[0.97] shadow-2xl transition-colors ${
+          compact ? "rounded-xl" : "rounded-2xl"
+        } ${
           voiceState === "listening"
             ? "border-rose-400/55"
             : settings?.excludeFromCapture
@@ -2966,6 +2803,9 @@ export default function App() {
           voiceState={voiceState}
           dictateArmed={dictateArmed}
           compact={compact}
+          compactHasBody={compactHasBody}
+          focusedAppName={focusedAppName}
+          focusedWindowRedacted={focusedWindowRedacted}
           showPreview={showPreview}
           showSettings={showSettings}
           shortcutBadgesVisible={shortcutBadgesVisible}
@@ -2985,11 +2825,10 @@ export default function App() {
           onToggleCompact={handleToggleCompact}
         />
 
-        {/* Focused App Band — always makes the currently targeted / focused app crystal clear */}
-        <div
-          className={`flex shrink-0 items-center justify-between gap-2 px-3 transition-colors ${
-            compact ? "py-1 text-[10.5px]" : "border-b py-1.5 text-[11px]"
-          } ${
+        {/* Focused App Band — shown when expanded; collapsed HUD merges app indicator into the single mini bar */}
+        {!compact && (
+          <div
+            className={`flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] transition-colors ${
             focusedWindowRedacted
               ? "border-amber-400/25 bg-amber-950/35 text-amber-100"
               : dictateArmed
@@ -3140,6 +2979,7 @@ export default function App() {
             )}
           </div>
         </div>
+        )}
 
         {/* Compact Live Dictation / Ask HUD Strip — shows live speech when HUD is collapsed */}
         {showCompactDictationStrip && (
@@ -3303,42 +3143,12 @@ export default function App() {
 
         {/* Compact Ambient Pill Strip — unified reading-context suggestion inside Main HUD */}
         {showCompactAmbientStrip && ambientSuggestion && (
-          <div
-            data-testid="compact-ambient-strip"
-            className="flex shrink-0 items-center justify-between gap-2 border-t border-indigo-400/20 bg-indigo-950/35 px-3 py-1.5"
-          >
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void handleOpenAmbientSuggestion()}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-medium text-indigo-100 transition hover:text-white"
-              title={ambientSuggestion.primaryQuestion}
-            >
-              <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-              <span className="truncate">
-                {ambientSuggestion.primaryQuestion}
-              </span>
-              {ambientSuggestion.cached &&
-              ambientSuggestion.answerMarkdown.trim().length > 0 ? (
-                <span className="shrink-0 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-300">
-                  Ready
-                </span>
-              ) : ambientSuggestion.secondaryQuestions.length > 0 ? (
-                <span className="shrink-0 rounded-full bg-indigo-500/20 px-1.5 py-0.5 text-[9.5px] font-medium text-indigo-200">
-                  +{ambientSuggestion.secondaryQuestions.length}
-                </span>
-              ) : null}
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={handleDismissAmbientInsight}
-              aria-label="Dismiss page suggestion"
-              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-white/10 hover:text-slate-100"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          </div>
+          <AmbientSuggestionStrip
+            variant="compact"
+            payload={ambientSuggestion}
+            onOpen={handleOpenAmbientSuggestion}
+            onDismiss={handleDismissAmbientInsight}
+          />
         )}
 
         {/* Orca-style Floating Shortcut Keycap Legend Strip (toggled by ⌥/ or holding ⌥) */}
@@ -3367,6 +3177,25 @@ export default function App() {
                 </kbd>
                 <span>Transcript</span>
               </button>
+              {alwaysOnVoice?.enabled && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void handleToggleAlwaysOnMute()}
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 transition ${
+                    alwaysOnVoice.muted
+                      ? "border-slate-500/35 bg-white/[0.04] text-slate-300 hover:border-emerald-400/40 hover:text-emerald-200"
+                      : "border-emerald-400/25 bg-emerald-500/10 text-emerald-100 hover:border-rose-400/35 hover:text-rose-200"
+                  }`}
+                >
+                  <kbd className="font-mono font-semibold text-emerald-200">
+                    {hotkeyLabels.toggleVoiceMute}
+                  </kbd>
+                  <span>
+                    {alwaysOnVoice.muted ? "Unmute Dictation" : "Mute Dictation"}
+                  </span>
+                </button>
+              )}
               <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-slate-200">
                 <kbd className="font-mono font-semibold text-rose-200">
                   {hotkeyLabels.ptt}
@@ -3554,6 +3383,74 @@ export default function App() {
           </div>
         )}
 
+        {devFlagCapture?.active && (
+          <div
+            data-testid="voice-flag-capture-pill"
+            className="flex flex-wrap items-center gap-1.5 border-b border-amber-400/30 bg-amber-500/[0.12] px-3 py-1.5 text-[11px] text-amber-100"
+          >
+            {devFlagCapture.phase === "transcribing" ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-300" />
+                <span className="font-medium text-amber-100">
+                  Transcribing flag note…
+                </span>
+              </>
+            ) : (
+              <>
+                <span
+                  className={`inline-flex h-2 w-2 shrink-0 rounded-full ${
+                    devFlagCapture.speechDetected
+                      ? "animate-pulse bg-emerald-400"
+                      : "animate-pulse bg-amber-400"
+                  }`}
+                />
+                <span className="shrink-0 font-medium text-amber-100">
+                  Flag note · {(devFlagCapture.elapsedMs / 1000).toFixed(1)}s
+                </span>
+                <input
+                  type="text"
+                  aria-label="Flag note override"
+                  value={voiceFlagTypedNote}
+                  onChange={(e) => setVoiceFlagTypedNote(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const typed = voiceFlagTypedNote.trim() || null;
+                      void api.finishVoiceFlag(typed);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void api.cancelVoiceFlag();
+                    }
+                  }}
+                  placeholder="Speak what happened, or type & Enter…"
+                  className="min-w-[120px] flex-1 select-text rounded border border-amber-400/25 bg-slate-950/60 px-2 py-0.5 text-[10.5px] text-white placeholder:text-amber-200/55 focus:border-amber-300/60 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    const typed = voiceFlagTypedNote.trim() || null;
+                    void api.finishVoiceFlag(typed);
+                  }}
+                  className="shrink-0 rounded border border-amber-300/45 bg-amber-500/25 px-2 py-0.5 text-[10px] font-medium text-amber-50 transition hover:bg-amber-500/35"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void api.cancelVoiceFlag()}
+                  aria-label="Cancel voice flag"
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-amber-200/80 transition hover:bg-white/10 hover:text-white"
+                >
+                  Cancel
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
         {!compact && (
           <>
             {permissions && !onboardingActive && (
@@ -3646,12 +3543,14 @@ export default function App() {
                   settings={settings}
                   initialTab={settingsInitialTab}
                   dashcamStatus={dashcamStatus}
+                  alwaysOnVoice={alwaysOnVoice}
                   permissions={permissions}
                   secretStatus={secretStatus}
                   sessions={sessions}
                   mcpEndpoint={mcpEndpoint}
                   mcpTokenPath={mcpTokenPath}
                   systemAudioBackend={systemAudioBackend}
+                  onToggleAlwaysOnMute={() => void handleToggleAlwaysOnMute()}
                   onSaveSettings={handleSaveSettings}
                   onSaveSecret={handleSaveSecret}
                   onRefreshSessions={refreshSessions}
@@ -3771,37 +3670,12 @@ export default function App() {
                     />
                   )}
                   {showExpandedAmbientBanner && ambientSuggestion && (
-                    <div
-                      data-testid="expanded-ambient-banner"
-                      className="flex items-center justify-between gap-2 rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-3 py-2"
-                    >
-                      <button
-                        type="button"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => void handleOpenAmbientSuggestion()}
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left text-[11.5px] font-medium text-indigo-100 transition hover:text-white"
-                      >
-                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-                        <span className="truncate">
-                          {ambientSuggestion.primaryQuestion}
-                        </span>
-                        {ambientSuggestion.cached &&
-                          ambientSuggestion.answerMarkdown.trim().length > 0 && (
-                            <span className="shrink-0 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-300">
-                              Ready
-                            </span>
-                          )}
-                      </button>
-                      <button
-                        type="button"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={handleDismissAmbientInsight}
-                        aria-label="Dismiss page suggestion"
-                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-white/10 hover:text-slate-100"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
+                    <AmbientSuggestionStrip
+                      variant="banner"
+                      payload={ambientSuggestion}
+                      onOpen={handleOpenAmbientSuggestion}
+                      onDismiss={handleDismissAmbientInsight}
+                    />
                   )}
                   {modeCards.length === 0 && !showExpandedAmbientInsight ? (
                     <div className="flex h-full flex-col items-center justify-center px-4 text-center">
@@ -3858,12 +3732,16 @@ export default function App() {
                       ) : dictateArmed ? (
                         <div className="max-w-[290px] space-y-1.5">
                           <p className="text-[13px] font-medium text-slate-200">
-                            Dashcam &amp; Voice Type ready
+                            {alwaysOnVoice?.enabled && alwaysOnVoice.muted
+                              ? "Dictation muted"
+                              : alwaysOnVoice?.enabled
+                                ? "Always-on dictation ready"
+                                : "Dashcam & Voice Type ready"}
                           </p>
                           <p className="text-[12px] leading-relaxed text-slate-400">
-                            Everything you say types straight into your focused
-                            app, while Dashcam remembers your screen &amp; audio
-                            for queries below.
+                            {alwaysOnVoice?.enabled && alwaysOnVoice.muted
+                              ? `Microphone is closed. Unmute (${hotkeyLabels.toggleVoiceMute}) for hands-free dictation, or press ${hotkeyLabels.ptt} for one-off voice typing.`
+                              : "Everything you say types straight into your focused app, while Dashcam remembers your screen & audio for queries below."}
                           </p>
                         </div>
                       ) : (

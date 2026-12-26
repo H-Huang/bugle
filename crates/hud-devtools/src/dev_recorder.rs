@@ -368,6 +368,10 @@ pub struct DevFlagInput<'a> {
     pub trace: Option<&'a DictationTraceRecord>,
     pub raw_pcm_16k: Option<&'a [f32]>,
     pub fallback_processed_pcm_16k: Option<&'a [f32]>,
+    /// Optional spoken bug explanation recorded separately from the frozen repro audio.
+    pub voice_note_pcm_16k: Option<&'a [f32]>,
+    /// Optional backend log snapshot captured at trigger time (before voice-note transcription).
+    pub logs_override: Option<&'a str>,
     pub card_id: Option<&'a str>,
     pub card_text: Option<&'a str>,
     pub corrected_text: Option<&'a str>,
@@ -422,6 +426,8 @@ struct DevFlagManifest<'a> {
 struct DevFlagFiles {
     raw_wav: Option<String>,
     processed_wav: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voice_note_wav: Option<String>,
     trace_json: Option<String>,
     logs_txt: String,
 }
@@ -473,6 +479,16 @@ pub fn save_dev_flag_bundle(
             input.settings.stt.vad_threshold,
         )?;
 
+    let voice_note_wav_path = if let Some(vn_pcm) = input.voice_note_pcm_16k.filter(|p| !p.is_empty())
+    {
+        let vn_bytes = encode_pcm_16khz_to_wav(vn_pcm).map_err(std::io::Error::other)?;
+        let vn_path = flag_dir.join("voice_note.wav");
+        write_private_file(&vn_path, &vn_bytes)?;
+        Some(vn_path)
+    } else {
+        None
+    };
+
     let trace_json_path = if let Some(trace) = input.trace {
         let p = flag_dir.join("trace.json");
         let bytes = serde_json::to_vec_pretty(trace)
@@ -484,7 +500,10 @@ pub fn save_dev_flag_bundle(
     };
 
     let logs_path = flag_dir.join("logs.txt");
-    let logs = snapshot_recent_logs();
+    let logs = input
+        .logs_override
+        .map(str::to_string)
+        .unwrap_or_else(snapshot_recent_logs);
     write_private_file(&logs_path, logs.as_bytes())?;
 
     let cleaned_note = input.note.map(str::trim).filter(|s| !s.is_empty());
@@ -551,6 +570,9 @@ pub fn save_dev_flag_bundle(
             processed_wav: processed_wav_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string()),
+            voice_note_wav: voice_note_wav_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
             trace_json: trace_json_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string()),
@@ -559,10 +581,14 @@ pub fn save_dev_flag_bundle(
         settings_summary,
     };
 
+    // Write manifest.json atomically last so external watchers (e.g. watch-repros) always
+    // observe all sibling WAV/trace/log artifacts fully written on disk.
     let manifest_path = flag_dir.join("manifest.json");
+    let manifest_tmp = flag_dir.join("manifest.json.tmp");
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_private_file(&manifest_path, &manifest_bytes)?;
+    write_private_file(&manifest_tmp, &manifest_bytes)?;
+    std::fs::rename(&manifest_tmp, &manifest_path)?;
 
     let timeline_path = timeline_path_for(base_dir, now);
     let timeline_flag = DevTimelineFlag {
@@ -589,6 +615,8 @@ pub fn save_dev_flag_bundle(
         manifest_path: manifest_path.to_string_lossy().to_string(),
         raw_wav_path: raw_wav_path.map(|p| p.to_string_lossy().to_string()),
         processed_wav_path: processed_wav_path.map(|p| p.to_string_lossy().to_string()),
+        voice_note_wav_path: voice_note_wav_path.map(|p| p.to_string_lossy().to_string()),
+        note: cleaned_note.map(str::to_string),
         audio_seconds,
         timeline_path: timeline_path.to_string_lossy().to_string(),
     })
@@ -767,6 +795,7 @@ mod tests {
             enabled: true,
             clip_retention_mins: 30,
             max_clip_storage_mb: 120,
+            ..DevRecorderConfig::default()
         };
         let pcm = synthetic_speech(1.0);
         let dropped = vec!["colima".to_string()];
@@ -798,6 +827,9 @@ mod tests {
             context_label: Some("computer-hud / main".to_string()),
             ..Default::default()
         };
+        let voice_note_pcm: Vec<f32> = (0..8_000)
+            .map(|i| (i as f32 * 0.03).sin() * 0.08)
+            .collect();
         let summary = save_dev_flag_bundle(
             &tmp,
             DevFlagInput {
@@ -808,6 +840,8 @@ mod tests {
                 trace: None,
                 raw_pcm_16k: Some(&pcm),
                 fallback_processed_pcm_16k: None,
+                voice_note_pcm_16k: Some(&voice_note_pcm),
+                logs_override: Some("frozen trigger-time log line\n"),
                 card_id: None,
                 card_text: None,
                 corrected_text: None,
@@ -817,9 +851,14 @@ mod tests {
         .expect("save flag bundle");
 
         assert!(Path::new(&summary.manifest_path).exists());
+        assert!(!Path::new(&summary.flag_dir).join("manifest.json.tmp").exists());
         assert!(Path::new(summary.raw_wav_path.as_deref().unwrap()).exists());
         assert!(Path::new(summary.processed_wav_path.as_deref().unwrap()).exists());
-        assert!(Path::new(&summary.flag_dir).join("logs.txt").exists());
+        assert!(Path::new(summary.voice_note_wav_path.as_deref().unwrap()).exists());
+        assert_eq!(summary.note.as_deref(), Some("dropped Colima"));
+        let saved_logs = std::fs::read_to_string(Path::new(&summary.flag_dir).join("logs.txt"))
+            .expect("read logs.txt");
+        assert!(saved_logs.contains("frozen trigger-time log line"));
 
         let timeline = std::fs::read_to_string(&summary.timeline_path).expect("read jsonl");
         assert!(timeline.contains("\"kind\":\"utterance\""));

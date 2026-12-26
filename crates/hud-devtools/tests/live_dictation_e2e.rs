@@ -1,3 +1,6 @@
+// The TTS `say` + live cassette helpers are macOS-only, while the core dictation tests run on all OSes.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
+
 use hud_devtools::live_dictation::{
     apply_tail_edit, find_speech_onset_sample, is_ptt_noise, FinalAudioPlan, LiveDictationEngine,
     MIN_LIVE_WINDOW_SAMPLES,

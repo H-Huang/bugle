@@ -388,6 +388,80 @@ impl ContextStore {
         }
     }
 
+    /// Deletes all unpinned snapshots (and their JPEG keyframes on disk), FTS index entries,
+    /// and unpinned transcripts. Pinned recording sessions are preserved.
+    pub fn clear_all_unpinned(&self) {
+        let mut frames_to_delete: Vec<String> = Vec::new();
+        let mut pinned_snap_ids = std::collections::HashSet::<String>::new();
+        let mut pinned_tr_ids = std::collections::HashSet::<String>::new();
+
+        {
+            let conn = self.db.lock();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT frame_path FROM snapshots WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for p in rows.flatten() {
+                        frames_to_delete.push(p);
+                    }
+                }
+            }
+            let _ = conn.execute_batch("BEGIN IMMEDIATE;");
+            let _ = conn.execute(
+                "DELETE FROM memory_fts WHERE kind = 'screen' AND item_id IN (SELECT id FROM snapshots WHERE pinned_session_id IS NULL)",
+                [],
+            );
+            let _ = conn.execute(
+                "DELETE FROM snapshots WHERE pinned_session_id IS NULL",
+                [],
+            );
+            let _ = conn.execute(
+                "DELETE FROM memory_fts WHERE kind = 'transcript' AND item_id IN (SELECT id FROM transcripts WHERE pinned_session_id IS NULL)",
+                [],
+            );
+            let _ = conn.execute(
+                "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
+                [],
+            );
+            let _ = conn.execute_batch("COMMIT;");
+
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT id FROM snapshots WHERE pinned_session_id IS NOT NULL")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    pinned_snap_ids.extend(rows.flatten());
+                }
+            }
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT id FROM transcripts WHERE pinned_session_id IS NOT NULL")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    pinned_tr_ids.extend(rows.flatten());
+                }
+            };
+        }
+
+        for frame_path in frames_to_delete {
+            let _ = std::fs::remove_file(&frame_path);
+        }
+        {
+            let mut snaps = self.snapshots.write();
+            if pinned_snap_ids.is_empty() {
+                snaps.clear();
+            } else {
+                snaps.retain(|s| pinned_snap_ids.contains(&s.id.to_string()));
+            }
+        }
+        {
+            let mut trs = self.transcripts.write();
+            if pinned_tr_ids.is_empty() {
+                trs.clear();
+            } else {
+                trs.retain(|t| pinned_tr_ids.contains(&t.id.to_string()));
+            }
+        }
+    }
+
     /// Retroactively updates `speaker_label` on all stored transcripts belonging to `speaker_id`.
     /// Returns the number of segments updated.
     pub fn rename_transcript_speaker(&self, speaker_id: &str, new_label: &str) -> usize {

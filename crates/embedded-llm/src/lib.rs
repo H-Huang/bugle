@@ -23,9 +23,13 @@ use parking_lot::Mutex;
 use shared_types::EmbeddedLlmModelInfo;
 use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
-/// Recommended default built-in model: Qwen2.5 1.5B Instruct Q4_K_M (~1.1 GB, Apache-2.0).
-/// Fast on Apple Silicon Metal (~70-120 tok/s) with strong code & reading comprehension.
+/// Recommended default built-in model:
+/// - Apple Silicon Metal: Qwen2.5 1.5B Instruct Q4_K_M (~1.1 GB, Apache-2.0).
+/// - CPU-only Linux/Windows builds: Qwen2.5 0.5B Instruct Q4_K_M (~491 MB, snappy CPU prefill/decode).
+#[cfg(target_os = "macos")]
 pub const DEFAULT_EMBEDDED_LLM_ID: &str = "qwen2.5-1.5b-q4";
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_EMBEDDED_LLM_ID: &str = "qwen2.5-0.5b-q4";
 
 /// Maximum prompt tokens fed into the local model to keep prefill sub-second on always-on dwell.
 const MAX_PROMPT_TOKENS: usize = 2560;
@@ -53,7 +57,7 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
         size_mb: 491,
         gguf_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
         tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-        recommended: false,
+        recommended: !cfg!(target_os = "macos"),
     },
     EmbeddedLlmSpec {
         id: "qwen2.5-1.5b-q3",
@@ -73,7 +77,7 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
         size_mb: 1120,
         gguf_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
         tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/main/tokenizer.json",
-        recommended: true,
+        recommended: cfg!(target_os = "macos"),
     },
     EmbeddedLlmSpec {
         id: "qwen2.5-3b-q4",

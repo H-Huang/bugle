@@ -145,6 +145,9 @@ const mockApi = vi.hoisted(() => ({
   flagRecordMishear: vi.fn(),
   openDictationReprosFolder: vi.fn(),
   flagDevIssue: vi.fn(),
+  toggleVoiceFlag: vi.fn(),
+  finishVoiceFlag: vi.fn(),
+  cancelVoiceFlag: vi.fn(),
   getDevRecorderStats: vi.fn(),
   openDevRecorderFolder: vi.fn(),
   clearDevRecorderClips: vi.fn(),
@@ -1831,7 +1834,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
     });
   });
 
-  it("shows Focus-Armed Always-On Voice status pill and toggles mute cleanly via IPC", async () => {
+  it("shows Focus-Armed Always-On Voice status pill and toggles mute cleanly across header pill, left rail, and compact mode", async () => {
     const user = userEvent.setup({ delay: null });
     mockApi.getBootstrapState.mockResolvedValue(
       createBootstrap({
@@ -1844,16 +1847,32 @@ describe("Record Mode End-to-End UI Workflows", () => {
         },
       })
     );
-    mockApi.toggleAlwaysOnVoiceMute.mockResolvedValue({
-      enabled: true,
-      muted: true,
-      armed: false,
-      active: false,
-      reason: "Muted (⌥Space)",
-    });
+    mockApi.toggleAlwaysOnVoiceMute
+      .mockResolvedValueOnce({
+        enabled: true,
+        muted: true,
+        armed: false,
+        active: false,
+        reason: "Muted",
+      })
+      .mockResolvedValueOnce({
+        enabled: true,
+        muted: false,
+        armed: true,
+        active: false,
+        reason: "Armed · Orca",
+      })
+      .mockResolvedValueOnce({
+        enabled: true,
+        muted: true,
+        armed: false,
+        active: false,
+        reason: "Muted",
+      });
 
     render(<App />);
 
+    // 1. Expanded header pill mutes Always-On Voice
     const pill = await screen.findByTestId("always-on-voice-pill");
     expect(pill).toHaveTextContent("Voice Armed");
 
@@ -1865,7 +1884,34 @@ describe("Record Mode End-to-End UI Workflows", () => {
       );
     });
 
-    // Live backend event transitions pill back to Standby when unmuted on non-editable page
+    // 2. Left-rail Voice Type tile unmutes Always-On Voice (does not trigger manual PTT)
+    const railTile = screen.getByTestId("rail-voice-type-btn");
+    expect(railTile).toHaveTextContent("Muted");
+    await user.click(railTile);
+    expect(mockApi.toggleAlwaysOnVoiceMute).toHaveBeenCalledTimes(2);
+    expect(mockApi.startVoiceRecording).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.getByTestId("rail-voice-type-btn")).toHaveTextContent(
+        "Armed"
+      );
+    });
+
+    // 3. Compact Mode exposes 1-click Mute/Unmute button
+    const collapseBtn = screen.getByRole("button", { name: /Collapse HUD/i });
+    await user.click(collapseBtn);
+    const compactMuteBtn = await screen.findByTestId("compact-always-on-mute-btn");
+    expect(compactMuteBtn).toHaveAttribute("aria-label", "Mute Always-On Voice");
+    await user.click(compactMuteBtn);
+    expect(mockApi.toggleAlwaysOnVoiceMute).toHaveBeenCalledTimes(3);
+    await waitFor(() => {
+      expect(screen.getByTestId("compact-always-on-mute-btn")).toHaveAttribute(
+        "aria-label",
+        "Unmute Always-On Voice"
+      );
+    });
+
+    // 4. Expand back and verify live backend event transitions pill to Standby
+    await user.click(screen.getByRole("button", { name: /Expand HUD/i }));
     emitHudEvent({
       type: "alwaysOnVoiceStatusChanged",
       data: {
@@ -1880,6 +1926,115 @@ describe("Record Mode End-to-End UI Workflows", () => {
       expect(screen.getByTestId("always-on-voice-pill")).toHaveTextContent(
         "Voice Standby"
       );
+    });
+  });
+
+  it("renders the hybrid Voice Flag capture pill (speak or type override) and shows transcribed note in saved toast", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.finishVoiceFlag.mockResolvedValue(true);
+    mockApi.cancelVoiceFlag.mockResolvedValue(true);
+
+    render(<App />);
+    await screen.findByLabelText("Transcript tool (⌥3)");
+
+    // Backend emits listening state when user taps ⌘⌥⇧F
+    emitHudEvent({
+      type: "devFlagCaptureStateChanged",
+      data: {
+        active: true,
+        phase: "listening",
+        trigger: "hotkey",
+        elapsedMs: 1400,
+        speechDetected: true,
+        frozenAudioSeconds: 60,
+        excerpt: null,
+      },
+    });
+
+    const flagPill = await screen.findByTestId("voice-flag-capture-pill");
+    expect(flagPill).toHaveTextContent("Flag note · 1.4s");
+
+    // User can optionally type a note override and submit with Enter
+    const noteInput = screen.getByLabelText("Flag note override");
+    await user.type(noteInput, "dropped kubectl{Enter}");
+    expect(mockApi.finishVoiceFlag).toHaveBeenCalledWith("dropped kubectl");
+
+    // Transcribing state shows spinner message
+    emitHudEvent({
+      type: "devFlagCaptureStateChanged",
+      data: {
+        active: true,
+        phase: "transcribing",
+        trigger: "hotkey",
+        elapsedMs: 2100,
+        speechDetected: true,
+        frozenAudioSeconds: 60,
+        excerpt: null,
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("voice-flag-capture-pill")).toHaveTextContent(
+        "Transcribing flag note…"
+      );
+    });
+
+    // Idle + DevFlagSaved clears pill and shows note preview in toast
+    emitHudEvent({
+      type: "devFlagCaptureStateChanged",
+      data: {
+        active: false,
+        phase: "idle",
+        trigger: null,
+        elapsedMs: 0,
+        speechDetected: false,
+        frozenAudioSeconds: 0,
+        excerpt: null,
+      },
+    });
+    emitHudEvent({
+      type: "devFlagSaved",
+      data: {
+        id: "flag-20261226-123000-abc123",
+        flagDir: "/tmp/flags/flag-1",
+        manifestPath: "/tmp/flags/flag-1/manifest.json",
+        rawWavPath: "/tmp/flags/flag-1/raw.wav",
+        processedWavPath: "/tmp/flags/flag-1/processed.wav",
+        voiceNoteWavPath: "/tmp/flags/flag-1/voice_note.wav",
+        note: "dropped kubectl",
+        audioSeconds: 60,
+        timelinePath: "/tmp/2026-12-26.jsonl",
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("voice-flag-capture-pill")).toBeNull();
+    });
+    expect(
+      await screen.findByText(/Flagged · “dropped kubectl” \(60s\)/)
+    ).toBeInTheDocument();
+  });
+
+  it("collapses into a single-row mini pill (248x44) and restores expanded size cleanly", async () => {
+    const user = userEvent.setup({ delay: null });
+
+    render(<App />);
+    const collapseBtn = await screen.findByRole("button", {
+      name: "Collapse HUD",
+    });
+
+    await user.click(collapseBtn);
+
+    await waitFor(() => {
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 44, 248);
+    });
+    expect(screen.getByTestId("compact-app-indicator")).toHaveTextContent(
+      "Zoom"
+    );
+    expect(screen.queryByTestId("voice-app-action-toggle")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Expand HUD" }));
+    await waitFor(() => {
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(false);
     });
   });
 });

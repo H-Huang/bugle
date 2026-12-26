@@ -2,18 +2,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use dictation_core::diarization::{
-    l2_normalize, AcousticVoiceprintEmbedder, SavedVoiceprint, SpeakerEmbedder,
-    ACOUSTIC_EMBEDDING_DIM, KALDI_FBANK_BINS,
+    AcousticVoiceprintEmbedder, SavedVoiceprint, SpeakerEmbedder, ACOUSTIC_EMBEDDING_DIM,
 };
+#[cfg(target_os = "macos")]
+use dictation_core::diarization::{l2_normalize, KALDI_FBANK_BINS};
+#[cfg(target_os = "macos")]
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+#[cfg(target_os = "macos")]
 const COREML_BACKEND_ID: &str = "coreml-campplus-v1";
 /// Tuned for real-world YouTube / meeting audio on CAM++ (VoxCeleb EER ~0.38-0.45):
 /// keeps a single expressive speaker unified across intonation/music shifts while cleanly
 /// separating distinct voices (including same-gender pairs).
+#[cfg(target_os = "macos")]
 const COREML_DEFAULT_THRESHOLD: f32 = 0.44;
+#[cfg(target_os = "macos")]
 const COREML_DEFAULT_DIM: usize = 192;
 
 const CAMPLUSPLUS_DIR_NAME: &str = "CamPlusPlus.mlmodelc";

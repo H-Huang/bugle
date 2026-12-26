@@ -12,6 +12,7 @@ import {
   Square,
   X,
 } from "lucide-react";
+import { getFollowupQuestions } from "../lib/hudSurface";
 import { api } from "../lib/ipc";
 import type { AnchorPillPayload, AnchorPillVoiceEvent } from "../types";
 
@@ -352,35 +353,50 @@ export default function AnchorPillApp({
     return null;
   }
 
-  // 1. Collapsed Highlight-to-Ask floating pill
+  // 1. Collapsed Highlight / Right-Click Explain floating pill
   if (!payload.expanded && payload.mode === "highlight") {
+    const snippetPreview = payload.selectedText?.trim() || "";
     return (
       <div className="flex h-full w-full items-center justify-center p-1 select-none">
         <div
           data-testid="anchor-highlight-pill"
-          className="inline-flex items-center gap-0.5 rounded-full border border-indigo-400/35 bg-slate-950/92 px-1.5 py-1 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.62)] backdrop-blur-xl"
+          className="inline-flex max-w-full items-center gap-0.5 rounded-full border border-indigo-400/35 bg-slate-950/92 px-1.5 py-1 text-[12px] text-slate-100 shadow-[0_10px_28px_rgba(2,6,23,0.62)] backdrop-blur-xl"
         >
           <button
             type="button"
             onClick={() => void handleHighlightAction("explain")}
-            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium text-indigo-200 transition hover:bg-indigo-500/20 hover:text-white"
+            title={payload.primaryQuestion || "Explain"}
+            className="inline-flex min-w-0 items-center gap-1.5 rounded-full px-2.5 py-1 font-medium text-indigo-200 transition hover:bg-indigo-500/20 hover:text-white"
           >
-            <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-            <span>Explain</span>
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+            <span className="shrink-0">Explain</span>
+            {snippetPreview && (
+              <span
+                data-testid="anchor-highlight-snippet"
+                className="max-w-[92px] truncate text-[11px] font-normal text-indigo-300/80"
+              >
+                “{snippetPreview}”
+              </span>
+            )}
           </button>
-          <span className="h-3.5 w-px bg-slate-700/70" />
+          <span className="h-3.5 w-px shrink-0 bg-slate-700/70" />
           <button
             type="button"
             onClick={() => void handleHighlightAction("inContext")}
-            className="rounded-full px-2.5 py-1 text-slate-300 transition hover:bg-slate-800/80 hover:text-white"
+            title={
+              snippetPreview
+                ? `Explain "${snippetPreview}" in context of this page`
+                : "Explain in context"
+            }
+            className="shrink-0 rounded-full px-2.5 py-1 text-slate-300 transition hover:bg-slate-800/80 hover:text-white"
           >
             In context
           </button>
-          <span className="h-3.5 w-px bg-slate-700/70" />
+          <span className="h-3.5 w-px shrink-0 bg-slate-700/70" />
           <button
             type="button"
             onClick={() => void handleHighlightAction("custom")}
-            className="rounded-full px-2.5 py-1 text-slate-300 transition hover:bg-slate-800/80 hover:text-white"
+            className="shrink-0 rounded-full px-2.5 py-1 text-slate-300 transition hover:bg-slate-800/80 hover:text-white"
           >
             Ask…
           </button>
@@ -388,7 +404,7 @@ export default function AnchorPillApp({
             type="button"
             onClick={handleDismiss}
             aria-label="Dismiss highlight pill"
-            className="ml-0.5 inline-flex h-6 w-6 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-100"
+            className="ml-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-100"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -435,15 +451,7 @@ export default function AnchorPillApp({
   }
 
   // 3. Expanded Popover (shared by both Ambient and Highlight modes)
-  const chipQuestions = [
-    payload.primaryQuestion,
-    ...payload.secondaryQuestions,
-  ].filter(
-    (q, idx, arr) =>
-      q.trim().length > 0 &&
-      arr.indexOf(q) === idx &&
-      q.toLowerCase() !== payload.activeQuestion.trim().toLowerCase()
-  );
+  const chipQuestions = getFollowupQuestions(payload);
 
   return (
     <div className="flex h-full w-full flex-col p-1.5 select-none">

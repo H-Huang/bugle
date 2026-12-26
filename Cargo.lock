@@ -4630,7 +4630,9 @@ dependencies = [
  "tracing",
  "uuid",
  "whisper-rs",
+ "x11rb",
  "xcap",
+ "zbus 5.19.0",
 ]
 
 [[package]]

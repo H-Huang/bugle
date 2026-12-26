@@ -27,7 +27,7 @@ jobs:
       - run: pnpm --filter desktop build
 
   rust-macos:
-    name: Rust Workspace (Clippy + Unit & Contract Tests)
+    name: Rust Workspace — macOS (Clippy + Unit & Contract Tests)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,3 +39,52 @@ jobs:
         run: cargo cl-all
       - name: Workspace Unit, E2E & IPC Contract Tests
         run: cargo t
+
+  rust-linux:
+    name: Rust Workspace — Linux (Clippy + Unit & Contract Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Tauri, Audio, PipeWire & X11 build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            clang \
+            libclang-dev \
+            pkg-config \
+            libssl-dev \
+            libasound2-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-xfixes0-dev \
+            libxrandr-dev \
+            libxdo-dev \
+            patchelf \
+            xvfb \
+            dbus-x11 \
+            at-spi2-core \
+            xdotool \
+            xclip \
+            xsel \
+            x11-utils
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Workspace Clippy (-D warnings)
+        run: cargo cl-all
+      - name: Workspace Unit, E2E & Linux X11/D-Bus Runtime Tests
+        run: xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- cargo t

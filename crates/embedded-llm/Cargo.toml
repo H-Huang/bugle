@@ -16,6 +16,8 @@ tokenizers = { version = "1.0", default-features = false, features = ["bpe", "co
 tokio = { workspace = true }
 tracing = { workspace = true }
 
+# Note: candle-core 0.11.1's `cuda` feature currently pins an unpublished `cudarc ^0.19.10` on
+# crates.io, so keep non-macOS builds on CPU until upstream candle-core publishes a fix.
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11", features = ["metal", "accelerate"] }
 candle-transformers = { version = "0.11", features = ["metal", "accelerate"] }
