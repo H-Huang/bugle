@@ -25,6 +25,7 @@ import {
 } from "../lib/audioLevelStore";
 import { AudioLevelBars } from "../tools/AudioLevelBars";
 import type {
+  AlwaysOnVoiceStatus,
   AppSettings,
   DashcamStatus,
   ToolRouteState,
@@ -38,6 +39,7 @@ const CONVERSATION_HOLD_MS = 1200;
 export interface DashcamHeaderProps {
   settings: AppSettings | null;
   dashcamStatus: DashcamStatus | null;
+  alwaysOnVoice?: AlwaysOnVoiceStatus | null;
   voiceState: VoiceState;
   dictateArmed: boolean;
   compact: boolean;
@@ -55,6 +57,7 @@ export interface DashcamHeaderProps {
     toggleStealth: string;
   };
   onToggleDashcamPause: () => Promise<void>;
+  onToggleAlwaysOnMute?: () => void;
   onToggleVoice: () => void;
   onCompactPrimaryAction: () => void;
   onToggleShortcutHints: () => void;
@@ -67,6 +70,7 @@ export interface DashcamHeaderProps {
 export interface DashcamToolRailProps {
   dashcamStatus: DashcamStatus | null;
   toolRoute: ToolRouteState | null;
+  alwaysOnVoice?: AlwaysOnVoiceStatus | null;
   voiceState: VoiceState;
   dictateArmed: boolean;
   transcriptOpen: boolean;
@@ -128,6 +132,7 @@ function usePinnedSessionElapsed(
 export const DashcamToolRail = memo(function DashcamToolRail({
   dashcamStatus,
   toolRoute,
+  alwaysOnVoice,
   voiceState,
   dictateArmed,
   transcriptOpen,
@@ -244,58 +249,92 @@ export const DashcamToolRail = memo(function DashcamToolRail({
       aria-orientation="vertical"
       className="relative z-40 flex w-[54px] shrink-0 flex-col gap-1.5 py-0.5"
     >
-      {/* Voice Type Tool Box — starts/stops live always-on voice typing into focused app */}
-      <button
-        type="button"
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={onToggleDictateTool}
-        disabled={voiceState === "transcribing"}
-        aria-pressed={voiceState === "listening"}
-        aria-label={
-          voiceState === "listening"
-            ? `Stop Voice Type (${hotkeyLabels.ptt})`
-            : `Voice Type tool (${hotkeyLabels.ptt})`
-        }
-        title={
-          voiceState === "listening"
-            ? `Voice Type active — typing into focused app (click or tap ${hotkeyLabels.ptt} to stop)`
-            : voiceState === "transcribing"
-              ? "Finalizing Voice Type..."
-              : `Start Voice Type — stream your voice straight into the focused input (${hotkeyLabels.ptt} · ${toolRoute?.reason ?? "ready"})`
-        }
-        className={`${tileBase} disabled:opacity-60 ${
-          voiceState === "listening"
-            ? "border-rose-400/60 bg-[#251019]/[0.97] text-rose-100 shadow-rose-950/40"
-            : voiceState === "transcribing"
-              ? "border-amber-400/45 bg-[#1f180c]/[0.96] text-amber-100"
-              : dictateArmed
-                ? "border-amber-400/35 bg-[#18140c]/[0.95] text-amber-100/90 hover:border-rose-400/45 hover:text-rose-100"
-                : "border-white/12 bg-[#0c0f16]/[0.95] text-slate-400 hover:border-rose-400/40 hover:text-rose-100"
-        }`}
-      >
-        {voiceState === "listening" ? (
-          <>
-            <MicOff className="h-3.5 w-3.5 shrink-0 text-rose-300" />
-            <span className="text-[8.5px] tracking-tight">Listening</span>
-            <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-rose-400 shadow-[0_0_6px_#fb7185] animate-pulse" />
-          </>
-        ) : voiceState === "transcribing" ? (
-          <>
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-300" />
-            <span className="text-[8.5px] tracking-tight">Finish</span>
-          </>
-        ) : (
-          <>
-            <Mic className="h-3.5 w-3.5 shrink-0" />
-            <span className="text-[8.5px] tracking-tight">Voice Type</span>
-          </>
-        )}
-        {shortcutBadgesVisible && (
-          <kbd className="pointer-events-none absolute -right-1 -top-1 z-40 rounded border border-rose-300/60 bg-[#1f1017] px-1 py-0 font-mono text-[8.5px] font-semibold leading-[12px] text-rose-200 shadow-md">
-            {hotkeyLabels.ptt}
-          </kbd>
-        )}
-      </button>
+      {/* Voice Type Tool Box — Always-On Focus-Armed (1-click Mute/Unmute) or manual PTT */}
+      {(() => {
+        const alwaysOn = Boolean(alwaysOnVoice?.enabled);
+        const alwaysOnMuted = alwaysOn && Boolean(alwaysOnVoice?.muted);
+        const alwaysOnArmed = alwaysOn && Boolean(alwaysOnVoice?.armed) && !alwaysOnMuted;
+        const listening =
+          voiceState === "listening" || (alwaysOn && Boolean(alwaysOnVoice?.active));
+        const ariaLabel = listening
+          ? `Stop Voice Type (${hotkeyLabels.ptt})`
+          : `Voice Type tool (${hotkeyLabels.ptt})`;
+        const title = listening
+          ? `Voice Type active — typing into focused app (click or tap ${hotkeyLabels.ptt} to stop)`
+          : voiceState === "transcribing"
+            ? "Finalizing Voice Type..."
+            : alwaysOn
+              ? alwaysOnMuted
+                ? `Start Voice Type manually (${hotkeyLabels.ptt}) · Always-On standby is muted`
+                : alwaysOnArmed
+                  ? `Start Voice Type (${hotkeyLabels.ptt}) · Always-On armed (${alwaysOnVoice?.reason ?? "ready"})`
+                  : `Start Voice Type (${hotkeyLabels.ptt}) · Always-On standby (${alwaysOnVoice?.reason ?? "focus a text input"})`
+              : `Start Voice Type — stream your voice straight into the focused input (${hotkeyLabels.ptt} · ${toolRoute?.reason ?? "ready"})`;
+        const tileStyle = listening
+          ? "border-rose-400/60 bg-[#251019]/[0.97] text-rose-100 shadow-rose-950/40"
+          : voiceState === "transcribing"
+            ? "border-amber-400/45 bg-[#1f180c]/[0.96] text-amber-100"
+            : alwaysOnMuted
+              ? "border-slate-500/35 bg-[#0f131d]/[0.95] text-slate-400 hover:border-emerald-400/40 hover:text-emerald-200"
+              : alwaysOnArmed
+                ? "border-emerald-400/45 bg-[#0c1d17]/[0.96] text-emerald-100 hover:border-rose-400/45 hover:text-rose-100"
+                : alwaysOn
+                  ? "border-sky-400/30 bg-[#0d1422]/[0.95] text-sky-100/85 hover:border-rose-400/40 hover:text-rose-100"
+                  : dictateArmed
+                    ? "border-amber-400/35 bg-[#18140c]/[0.95] text-amber-100/90 hover:border-rose-400/45 hover:text-rose-100"
+                    : "border-white/12 bg-[#0c0f16]/[0.95] text-slate-400 hover:border-rose-400/40 hover:text-rose-100";
+        return (
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onToggleDictateTool}
+            disabled={voiceState === "transcribing"}
+            aria-pressed={alwaysOn ? !alwaysOnMuted : listening}
+            aria-label={ariaLabel}
+            title={title}
+            className={`${tileBase} disabled:opacity-60 ${tileStyle}`}
+          >
+            {listening ? (
+              <>
+                <MicOff className="h-3.5 w-3.5 shrink-0 text-rose-300" />
+                <span className="text-[8.5px] tracking-tight">Listening</span>
+                <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-rose-400 shadow-[0_0_6px_#fb7185] animate-pulse" />
+              </>
+            ) : voiceState === "transcribing" ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-300" />
+                <span className="text-[8.5px] tracking-tight">Finish</span>
+              </>
+            ) : alwaysOnMuted ? (
+              <>
+                <MicOff className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span className="text-[8.5px] tracking-tight">Muted</span>
+              </>
+            ) : alwaysOnArmed ? (
+              <>
+                <Mic className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                <span className="text-[8.5px] tracking-tight">Armed</span>
+                <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
+              </>
+            ) : alwaysOn ? (
+              <>
+                <Mic className="h-3.5 w-3.5 shrink-0 text-sky-300/80" />
+                <span className="text-[8.5px] tracking-tight">Standby</span>
+              </>
+            ) : (
+              <>
+                <Mic className="h-3.5 w-3.5 shrink-0" />
+                <span className="text-[8.5px] tracking-tight">Voice Type</span>
+              </>
+            )}
+            {shortcutBadgesVisible && (
+              <kbd className="pointer-events-none absolute -right-1 -top-1 z-40 rounded border border-rose-300/60 bg-[#1f1017] px-1 py-0 font-mono text-[8.5px] font-semibold leading-[12px] text-rose-200 shadow-md">
+                {hotkeyLabels.ptt}
+              </kbd>
+            )}
+          </button>
+        );
+      })()}
 
       {/* Transcript Tool Box */}
       <button
@@ -445,6 +484,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
 export const DashcamHeader = memo(function DashcamHeader({
   settings,
   dashcamStatus,
+  alwaysOnVoice,
   voiceState,
   dictateArmed,
   compact,
@@ -453,6 +493,7 @@ export const DashcamHeader = memo(function DashcamHeader({
   shortcutBadgesVisible,
   hotkeyLabels,
   onToggleDashcamPause,
+  onToggleAlwaysOnMute,
   onToggleVoice,
   onCompactPrimaryAction,
   onToggleShortcutHints,
@@ -534,6 +575,55 @@ export const DashcamHeader = memo(function DashcamHeader({
           <Pause className="h-3.5 w-3.5" />
         )}
       </button>
+
+      {/* Focus-Armed Always-On Voice Type status pill (1-click Mute/Unmute) */}
+      {!compact && alwaysOnVoice?.enabled && onToggleAlwaysOnMute && (
+        <button
+          type="button"
+          data-testid="always-on-voice-pill"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onToggleAlwaysOnMute}
+          aria-pressed={!alwaysOnVoice.muted}
+          aria-label={
+            alwaysOnVoice.muted
+              ? "Unmute Always-On Voice"
+              : "Mute Always-On Voice"
+          }
+          title={`${alwaysOnVoice.reason} · Click to ${alwaysOnVoice.muted ? "unmute Always-On standby" : "mute Always-On standby (closes mic)"} · ${hotkeyLabels.ptt} always starts dictation`}
+          className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[10px] font-medium transition ${
+            alwaysOnVoice.active || voiceState === "listening"
+              ? "border-rose-400/50 bg-rose-500/20 text-rose-100"
+              : alwaysOnVoice.muted
+                ? "border-white/10 bg-white/[0.04] text-slate-400 hover:border-emerald-400/35 hover:text-emerald-200"
+                : alwaysOnVoice.armed
+                  ? "border-emerald-400/35 bg-emerald-500/12 text-emerald-200 hover:border-rose-400/35 hover:text-rose-200"
+                  : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-rose-400/35 hover:text-rose-200"
+          }`}
+        >
+          {alwaysOnVoice.muted ? (
+            <MicOff className="h-3 w-3 shrink-0 text-slate-400" />
+          ) : (
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                alwaysOnVoice.active || voiceState === "listening"
+                  ? "bg-rose-400 animate-pulse"
+                  : alwaysOnVoice.armed
+                    ? "bg-emerald-400 shadow-[0_0_6px_#34d399]"
+                    : "bg-sky-400/75"
+              }`}
+            />
+          )}
+          <span className="max-w-[110px] truncate">
+            {alwaysOnVoice.active || voiceState === "listening"
+              ? "Listening"
+              : alwaysOnVoice.muted
+                ? "Mic Muted"
+                : alwaysOnVoice.armed
+                  ? "Voice Armed"
+                  : "Voice Standby"}
+          </span>
+        </button>
+      )}
 
       {/* Wide Center Drag Spacer */}
       <div

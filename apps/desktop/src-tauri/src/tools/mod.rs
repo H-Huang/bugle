@@ -1,6 +1,5 @@
-pub mod dictation_trace;
 pub mod extensibility;
-pub mod live_dictation;
+pub use hud_devtools::{dictation_trace, live_dictation};
 
 use crate::AppState;
 use chrono::Utc;

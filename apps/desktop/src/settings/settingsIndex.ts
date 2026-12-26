@@ -117,6 +117,14 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ["dictionary", "vocabulary", "alias", "accent", "filler", "um", "polish", "beam"],
   },
   {
+    id: "voice-always-on",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Focus-Armed Always-On Voice Type",
+    description: "Speak into any focused text input with zero hotkey; Silero VAD standby + ⌥Space mute toggle",
+    keywords: ["always on", "always-on", "voice type", "hands-free", "focus", "mute", "vad", "standby", "dictation"],
+  },
+  {
     id: "voice-app-routing",
     tab: "voice",
     tabLabel: "Voice",

@@ -9,6 +9,9 @@ members = [
     "crates/adapters",
     "crates/context-engine",
     "crates/agent-bus",
+    "crates/hud-devtools",
+    "crates/hud-mcp-installer",
+    "crates/hud-dev-dylib",
     "apps/desktop/src-tauri",
 ]
 
@@ -54,6 +57,7 @@ cc = "1"
 [profile.dev]
 debug = 0
 split-debuginfo = "off"
+strip = "none"
 
 [profile.dev.package."*"]
 debug = false

@@ -177,19 +177,58 @@ describe("HudCardItem Ask HUD visibility", () => {
     );
 
     expect(screen.getByTestId("ask-auto-send-countdown")).toBeInTheDocument();
+    expect(screen.getByTestId("auto-send-ring")).toBeInTheDocument();
     expect(
       screen.getByText(/Auto-sending to Orca · main…/i)
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/Speak to pause · switch context to send now/i)
+      screen.getByText(/Speak to pause · switch context or say "submit"/i)
     ).toBeInTheDocument();
-    expect(screen.getByText("Smart Turn v3")).toBeInTheDocument();
+    expect(screen.queryByText(/Smart Turn v3/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("auto-send-now-btn"));
     expect(onSendAskVoice).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByTestId("auto-send-cancel-btn"));
     expect(onCancelAutoSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders circular armed ring without timer in switch-only mode", () => {
+    render(
+      <HudCardItem
+        card={makeCard({
+          source: "live-dictation",
+          title: "Live Dictation",
+          status: "streaming",
+          markdown: "Implement the circular countdown ring",
+          metadata: {
+            appName: "Orca",
+            autoSendArmedOnly: true,
+            autoSendKind: "dictation",
+            autoSendTarget: "Orca · main",
+            autoSendCanAccelerate: true,
+          },
+        })}
+        sendAskHotkeyLabel="⌥↩"
+        cancelAutoSendHotkeyLabel="Esc"
+        onSendAskVoice={vi.fn()}
+        onCancelAutoSend={vi.fn()}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("auto-send-ring")).toHaveAttribute(
+      "aria-label",
+      "Armed to submit on switch"
+    );
+    expect(
+      screen.getByText(/Ready to send to Orca · main/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Switch context, say "submit", or send now/i)
+    ).toBeInTheDocument();
   });
 
   it("renders a confirmation pill after accelerated context-switch submit", () => {

@@ -1,4 +1,4 @@
-pub mod dev_recorder;
+pub use hud_devtools::dev_recorder;
 
 use crate::{save_settings, AppState};
 use context_engine::{

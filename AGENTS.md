@@ -63,4 +63,4 @@ When the user mentions a recent dictation miss, dropped word, noise-gate choke, 
    - If Whisper transcribes accurately in `replay_wav` but `trace.json` shows missing/scrambled words in `typedText`, the bug is in `LiveDictationEngine` (`crates/dictation-core/src/engine.rs` / `apps/desktop/src-tauri/src/tools/live_dictation.rs`) or OS keystroke injection (`crates/perception/src/platform_window.rs`).
    - Inspect `logs.txt` for audio stream drops, IPC errors, or hotkey/window focus warnings.
 3. **Lock in a regression test:**
-   - Add a unit test in `crates/dictation-core/src/dsp.rs` (DSP/noise gate), `crates/dictation-core/src/engine.rs` (diff/rollover), `crates/perception/src/audio.rs` (stream/VAD), or `apps/desktop/src-tauri/tests/live_dictation_e2e.rs` before closing out the fix.
+   - Add a unit test in `crates/dictation-core/src/dsp.rs` (DSP/noise gate), `crates/dictation-core/src/engine.rs` (diff/rollover), `crates/perception/src/audio.rs` (stream/VAD), or `crates/hud-devtools/tests/live_dictation_e2e.rs` before closing out the fix.

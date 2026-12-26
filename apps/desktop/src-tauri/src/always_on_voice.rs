@@ -1,0 +1,710 @@
+//! Focus-Armed Always-On Voice Type:
+//!
+//! Keeps local Silero VAD standby running at ~1% CPU / 0% Metal GPU and automatically wakes
+//! zero-clip Live Dictation (+ Smart Turn auto-submit) ONLY when:
+//! 1. Always-On Voice Type is enabled and not muted (`⌥Space` toggles Mute/Unmute).
+//! 2. Call Mode is inactive and Anchor Pill is not dictating.
+//! 3. The focused window is not Privacy-Guarded / redacted and is not the HUD itself.
+//! 4. macOS Accessibility confirms the cursor is inside a non-password editable text input
+//!    (`focused_element_editable == Some(true)` — `AXSecureTextField` always returns `Some(false)`).
+//! 5. Per-app Voice App Routing & Always-On scope permit dictation into that app.
+//! 6. Local Silero VAD confirms human speech (rejecting mechanical keyboards, clicks, desk bumps).
+//!
+//! When muted (and neither legacy Hands-Free VAD nor Call Mic is active), the CoreAudio input
+//! stream is closed completely so the macOS orange mic indicator turns off and Bluetooth headsets
+//! return to full-quality A2DP audio.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use perception::{inspect_focused_element_editable, inspect_focused_window_basic};
+use shared_types::{
+    ActiveWindowInfo, AlwaysOnVoiceScope, AlwaysOnVoiceStatus, HudEvent, SttProviderKind,
+    VoiceState,
+};
+use tauri::State;
+
+use crate::{
+    maybe_start_live_dictation, scrub_window_if_redacted,
+    should_voice_dictate_to_focused_app_for_window, AppState,
+};
+
+/// Minimum 16 kHz sample count (including VAD pre-roll) before the standby watcher inspects
+/// focus and runs the ~1 ms Silero speech gate (~150 ms of buffered audio).
+const STANDBY_WAKE_MIN_SAMPLES: usize = 2_400;
+
+/// Single source of truth for whether the CoreAudio microphone VAD loop should remain open.
+/// Returns `false` when Always-On is muted (and neither legacy `enable_vad` nor Call Mic is on),
+/// guaranteeing that muting closes the OS mic stream cleanly.
+pub fn should_keep_mic_vad_open(
+    enable_vad: bool,
+    always_on_voice_type: bool,
+    always_on_muted: bool,
+    call_mic_active: bool,
+) -> bool {
+    call_mic_active || enable_vad || (always_on_voice_type && !always_on_muted)
+}
+
+/// Pure classifier for `AlwaysOnVoiceScope::AiAndCodingAppsOnly`.
+pub fn is_ai_or_coding_app(
+    app_name: &str,
+    window_title: &str,
+    url: Option<&str>,
+    auto_submit_apps: &[String],
+) -> bool {
+    let app_low = app_name.trim().to_ascii_lowercase();
+    let title_low = window_title.trim().to_ascii_lowercase();
+    let url_low = url.unwrap_or("").trim().to_ascii_lowercase();
+
+    // 1. Anything matching the user's AI/agent auto-submit allowlist or AI web URLs.
+    let submit_policy = dictation_core::resolve_dictation_submit_policy(
+        app_name,
+        window_title,
+        url,
+        auto_submit_apps,
+        true,
+        false,
+    );
+    if submit_policy.policy == dictation_core::DictationSubmitPolicy::AutoSubmit {
+        return true;
+    }
+
+    // 2. Explicit coding editors, terminals, and developer tools.
+    const CODING_APPS: &[&str] = &[
+        "orca",
+        "antigravity",
+        "cursor",
+        "windsurf",
+        "visual studio code",
+        "code",
+        "zed",
+        "xcode",
+        "terminal",
+        "iterm2",
+        "iterm",
+        "ghostty",
+        "warp",
+        "wezterm",
+        "alacritty",
+        "kitty",
+        "hyper",
+        "intellij",
+        "webstorm",
+        "pycharm",
+        "clion",
+        "rustrover",
+        "goland",
+        "android studio",
+        "sublime text",
+        "neovim",
+        "nvim",
+        "emacs",
+        "claude",
+        "chatgpt",
+        "perplexity",
+        "linear",
+    ];
+    if CODING_APPS
+        .iter()
+        .any(|needle| app_low == *needle || app_low.contains(needle))
+    {
+        return true;
+    }
+
+    // 3. Browser tabs on common AI / dev work surfaces.
+    const AI_DEV_DOMAINS: &[&str] = &[
+        "claude.ai",
+        "chatgpt.com",
+        "chat.openai.com",
+        "perplexity.ai",
+        "gemini.google.com",
+        "aistudio.google.com",
+        "github.com",
+        "linear.app",
+    ];
+    AI_DEV_DOMAINS
+        .iter()
+        .any(|dom| url_low.contains(dom) || title_low.contains(dom))
+}
+
+#[derive(Debug, Clone)]
+pub struct AlwaysOnEligibilityInput<'a> {
+    pub enabled: bool,
+    pub muted: bool,
+    pub provider_supported: bool,
+    pub call_mode_active: bool,
+    pub window_redacted: bool,
+    pub hud_focused: bool,
+    pub anchor_pill_dictating: bool,
+    pub dictate_ready: bool,
+    pub focused_element_editable: Option<bool>,
+    pub scope: AlwaysOnVoiceScope,
+    pub app_name: &'a str,
+    pub window_title: &'a str,
+    pub url: Option<&'a str>,
+    pub auto_submit_apps: &'a [String],
+}
+
+/// Pure eligibility gate deciding whether Always-On Voice Type is currently armed for the
+/// focused window & element. Returns `(armed, human_reason)`.
+pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>) -> (bool, String) {
+    if !input.enabled {
+        return (false, "Always-On off".to_string());
+    }
+    if input.muted {
+        return (false, "Muted".to_string());
+    }
+    if !input.provider_supported {
+        return (false, "Requires Local Whisper".to_string());
+    }
+    if input.call_mode_active {
+        return (false, "Paused in Call Mode".to_string());
+    }
+    if input.anchor_pill_dictating {
+        return (false, "Anchor Pill dictating".to_string());
+    }
+    if input.window_redacted {
+        return (false, "Paused · Privacy Guard".to_string());
+    }
+    if input.hud_focused {
+        return (false, "Standby · HUD focused".to_string());
+    }
+    if !input.dictate_ready {
+        return (false, "Standby · App set to Ask HUD".to_string());
+    }
+    if input.focused_element_editable != Some(true) {
+        return (false, "Standby · Focus a text input".to_string());
+    }
+    if input.scope == AlwaysOnVoiceScope::AiAndCodingAppsOnly
+        && !is_ai_or_coding_app(
+            input.app_name,
+            input.window_title,
+            input.url,
+            input.auto_submit_apps,
+        )
+    {
+        return (false, "Standby · AI & coding apps only".to_string());
+    }
+    let app_label = input.app_name.trim();
+    if app_label.is_empty() {
+        (true, "Armed".to_string())
+    } else {
+        (true, format!("Armed · {app_label}"))
+    }
+}
+
+pub fn compute_always_on_voice_status(
+    state: &AppState,
+    window_override: Option<&ActiveWindowInfo>,
+) -> AlwaysOnVoiceStatus {
+    let (stt_cfg, privacy_cfg) = {
+        let s = state.settings.read();
+        (s.stt.clone(), s.privacy.clone())
+    };
+    let muted = state.always_on_voice_muted.load(Ordering::Relaxed);
+    let call_mode_active = state.call_mode_active.load(Ordering::Relaxed);
+    let hud_focused = state.hud_focused.load(Ordering::Relaxed);
+    let anchor_pill_dictating = state.anchor_pill_dictation.lock().is_some();
+    let active = state
+        .live_dictation
+        .lock()
+        .as_ref()
+        .is_some_and(|s| s.auto_armed);
+
+    let win = window_override
+        .cloned()
+        .or_else(|| state.focused_window.read().clone());
+
+    let (window_redacted, dictate_ready, app_name, window_title, url, focused_editable) =
+        match win {
+            Some(w) => {
+                let (_, redaction_reason) = scrub_window_if_redacted(w.clone(), &privacy_cfg);
+                let dictate_ok = should_voice_dictate_to_focused_app_for_window(state, Some(&w));
+                (
+                    redaction_reason.is_some(),
+                    dictate_ok,
+                    w.app_name,
+                    w.window_title,
+                    w.url,
+                    w.focused_element_editable,
+                )
+            }
+            None => (false, false, String::new(), String::new(), None, None),
+        };
+
+    let (armed, reason) = evaluate_always_on_voice_eligibility(&AlwaysOnEligibilityInput {
+        enabled: stt_cfg.always_on_voice_type,
+        muted,
+        provider_supported: stt_cfg.provider == SttProviderKind::LocalWhisper,
+        call_mode_active,
+        window_redacted,
+        hud_focused,
+        anchor_pill_dictating,
+        dictate_ready,
+        focused_element_editable: focused_editable,
+        scope: stt_cfg.always_on_voice_scope,
+        app_name: &app_name,
+        window_title: &window_title,
+        url: url.as_deref(),
+        auto_submit_apps: &stt_cfg.dictation_auto_submit_apps,
+    });
+
+    AlwaysOnVoiceStatus {
+        enabled: stt_cfg.always_on_voice_type,
+        muted,
+        armed,
+        active,
+        reason: if active && !app_name.trim().is_empty() {
+            format!("Listening · {}", app_name.trim())
+        } else if active {
+            "Listening".to_string()
+        } else {
+            reason
+        },
+    }
+}
+
+pub fn is_window_eligible_for_auto_arm(state: &AppState, win: &ActiveWindowInfo) -> bool {
+    compute_always_on_voice_status(state, Some(win)).armed
+}
+
+pub fn emit_always_on_voice_status(state: &AppState) -> AlwaysOnVoiceStatus {
+    let status = compute_always_on_voice_status(state, None);
+    let _ = state
+        .events_tx
+        .send(HudEvent::AlwaysOnVoiceStatusChanged(status.clone()));
+    status
+}
+
+/// Applies the effective mic VAD state (`should_keep_mic_vad_open`) to the CoreAudio worker thread.
+pub async fn sync_effective_mic_vad(state: &AppState) -> Result<(), String> {
+    let (enable_vad, always_on, threshold) = {
+        let s = state.settings.read();
+        (
+            s.stt.enable_vad,
+            s.stt.always_on_voice_type,
+            s.stt.vad_threshold,
+        )
+    };
+    let muted = state.always_on_voice_muted.load(Ordering::Relaxed);
+    let call_mic = state.call_mic_active.load(Ordering::Relaxed);
+    let effective = should_keep_mic_vad_open(enable_vad, always_on, muted, call_mic);
+    let audio = state.audio.clone();
+    tokio::task::spawn_blocking(move || audio.configure_vad(effective, threshold))
+        .await
+        .map_err(|e| format!("audio worker error: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// Drops an active auto-armed Live Dictation session cleanly back into silent VAD standby
+/// (only if `expected_stop_flag` still matches the active session so newer sessions are untouched).
+pub fn spawn_return_auto_armed_to_standby(
+    state: AppState,
+    expected_stop_flag: Arc<AtomicBool>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let removed = {
+            let mut guard = state.live_dictation.lock();
+            if guard
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, &expected_stop_flag))
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        let Some(session) = removed else {
+            return;
+        };
+        session.stop_flag.store(true, Ordering::Relaxed);
+        if state.audio.is_recording() {
+            let audio = state.audio.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = audio.stop_and_take_pcm_16khz();
+            })
+            .await;
+        }
+        let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+            state: VoiceState::Idle,
+            level: 0.0,
+            message: None,
+        });
+        emit_always_on_voice_status(&state);
+    });
+}
+
+/// Updates `always_on_voice_muted`, cancels any active auto-armed dictation when muting,
+/// syncs CoreAudio VAD (closing the mic stream on mute when not otherwise required), and emits UI state.
+pub async fn set_always_on_voice_muted_internal(
+    state: &AppState,
+    muted: bool,
+) -> Result<AlwaysOnVoiceStatus, String> {
+    state.always_on_voice_muted.store(muted, Ordering::SeqCst);
+
+    if muted {
+        // Immediately stop any active auto-armed dictation session so Mute feels instantaneous.
+        let active_auto = {
+            let mut guard = state.live_dictation.lock();
+            if guard.as_ref().is_some_and(|s| s.auto_armed) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(session) = active_auto {
+            session.stop_flag.store(true, Ordering::Relaxed);
+            session.handle.abort();
+            let typed = session.typed_text.lock().clone();
+            let card_id = session.card_id.lock().clone();
+            if typed.trim().is_empty() {
+                state.dismiss_card(&card_id);
+            } else {
+                state.finish_card_if_streaming(
+                    &card_id,
+                    shared_types::HudCardStatus::Done,
+                    Some(typed),
+                );
+            }
+            if state.audio.is_recording() {
+                let audio = state.audio.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = audio.stop_and_take_pcm_16khz();
+                })
+                .await;
+            }
+            let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                state: VoiceState::Idle,
+                level: 0.0,
+                message: None,
+            });
+        }
+    }
+
+    {
+        let _mode_guard = state.mode_lock.lock().await;
+        if let Err(err) = sync_effective_mic_vad(state).await {
+            tracing::warn!(%err, muted, "failed to sync mic VAD after always-on mute change");
+        }
+    }
+
+    Ok(emit_always_on_voice_status(state))
+}
+
+#[tauri::command]
+pub fn get_always_on_voice_status(state: State<'_, AppState>) -> AlwaysOnVoiceStatus {
+    compute_always_on_voice_status(state.inner(), None)
+}
+
+#[tauri::command]
+pub async fn set_always_on_voice_muted(
+    state: State<'_, AppState>,
+    muted: bool,
+) -> Result<AlwaysOnVoiceStatus, String> {
+    set_always_on_voice_muted_internal(state.inner(), muted).await
+}
+
+#[tauri::command]
+pub async fn toggle_always_on_voice_mute(
+    state: State<'_, AppState>,
+) -> Result<AlwaysOnVoiceStatus, String> {
+    let next = !state.always_on_voice_muted.load(Ordering::Relaxed);
+    set_always_on_voice_muted_internal(state.inner(), next).await
+}
+
+/// Background standby watcher:
+/// - Tracks status transitions cleanly for the HUD pill (no polling spam).
+/// - On Silero-verified speech onset while focused on an eligible editable text input,
+///   promotes the VAD pre-roll + onset buffer straight into zero-clip Live Dictation.
+pub fn spawn_always_on_voice_watcher(state: AppState) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_emitted: Option<AlwaysOnVoiceStatus> = None;
+        let mut last_checked_epoch: u64 = 0;
+        let mut last_checked_window_sig: (Option<u32>, Option<bool>) = (None, None);
+
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+
+            let status = compute_always_on_voice_status(&state, None);
+            if last_emitted.as_ref() != Some(&status) {
+                let _ = state
+                    .events_tx
+                    .send(HudEvent::AlwaysOnVoiceStatusChanged(status.clone()));
+                last_emitted = Some(status.clone());
+            }
+
+            if !status.enabled
+                || status.muted
+                || state.call_mode_active.load(Ordering::Relaxed)
+                || state.audio.is_recording()
+                || state.voice_stopping.load(Ordering::Relaxed)
+                || state.ptt_start_in_flight.load(Ordering::Relaxed)
+                || state.live_dictation.lock().is_some()
+                || state.anchor_pill_dictation.lock().is_some()
+            {
+                continue;
+            }
+
+            let (epoch, active_samples) = state.audio.vad_progress();
+            if active_samples < STANDBY_WAKE_MIN_SAMPLES {
+                continue;
+            }
+
+            // Re-check within the same speech epoch only if the focused window/editability changed.
+            let cached_sig = {
+                let guard = state.focused_window.read();
+                guard
+                    .as_ref()
+                    .map(|w| (w.pid, w.focused_element_editable))
+                    .unwrap_or((None, None))
+            };
+            if epoch == last_checked_epoch && cached_sig == last_checked_window_sig {
+                continue;
+            }
+
+            // Run a fresh <2 ms Accessibility editable check right at speech onset so we never
+            // act on a stale 450 ms cached window after a rapid Cmd+Tab or click.
+            let audio_for_check = state.audio.clone();
+            let probe = tokio::task::spawn_blocking(move || {
+                let mut win = inspect_focused_window_basic();
+                win.focused_element_editable =
+                    win.pid.and_then(inspect_focused_element_editable);
+                let vad_snap = audio_for_check.snapshot_vad_pcm_16khz().ok();
+                (win, vad_snap)
+            })
+            .await;
+
+            let Ok((live_win, vad_snap)) = probe else {
+                continue;
+            };
+
+            let live_sig = (live_win.pid, live_win.focused_element_editable);
+            let live_status = compute_always_on_voice_status(&state, Some(&live_win));
+            if !live_status.armed {
+                last_checked_epoch = epoch;
+                last_checked_window_sig = live_sig;
+                continue;
+            }
+
+            let Some((snap_epoch, pcm_16k)) = vad_snap else {
+                continue;
+            };
+            if snap_epoch != epoch || pcm_16k.len() < STANDBY_WAKE_MIN_SAMPLES {
+                continue;
+            }
+
+            // Gate on local Silero VAD (~1 ms CPU, 0% Metal GPU) so keyboard clacks, clicks,
+            // coughs, or fan noise never wake Live Dictation or touch the Metal GPU.
+            let is_human_speech = tokio::task::spawn_blocking(move || {
+                perception::passes_silero_speech_gate(&pcm_16k)
+            })
+            .await
+            .unwrap_or(false);
+
+            if !is_human_speech {
+                // Only defer until more samples arrive if it's a very short transient; once we've
+                // inspected >0.6s of non-speech in this epoch, ignore the rest of the epoch.
+                if active_samples >= 9_600 {
+                    last_checked_epoch = epoch;
+                    last_checked_window_sig = live_sig;
+                }
+                continue;
+            }
+
+            // Acquire the same CAS guard as manual `⌥Space` so hotkey presses never race.
+            if state
+                .ptt_start_in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                continue;
+            }
+
+            let my_gen = state.voice_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let audio_promote = state.audio.clone();
+            let promote_res = tokio::task::spawn_blocking(move || audio_promote.start_from_vad())
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("audio worker error: {e}")));
+
+            match promote_res {
+                Ok(seed_samples) => {
+                    if state.voice_session_gen.load(Ordering::SeqCst) != my_gen
+                        || state.always_on_voice_muted.load(Ordering::Relaxed)
+                        || state.call_mode_active.load(Ordering::Relaxed)
+                    {
+                        let audio_abort = state.audio.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = audio_abort.stop_and_take_pcm_16khz();
+                        })
+                        .await;
+                        state.ptt_start_in_flight.store(false, Ordering::SeqCst);
+                        continue;
+                    }
+
+                    let started =
+                        maybe_start_live_dictation(&state, Some(live_win.clone()), false, true);
+                    state.ptt_start_in_flight.store(false, Ordering::SeqCst);
+
+                    if started {
+                        tracing::info!(
+                            app = %live_win.app_name,
+                            seed_samples,
+                            "focus-armed always-on voice type woke into live dictation"
+                        );
+                        let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                            state: VoiceState::Listening,
+                            level: 0.0,
+                            message: Some(format!(
+                                "Always-On listening · {} (tap ⌥Space to stop)",
+                                live_win.app_name.trim()
+                            )),
+                        });
+                        let active_status = compute_always_on_voice_status(&state, Some(&live_win));
+                        let _ = state.events_tx.send(HudEvent::AlwaysOnVoiceStatusChanged(
+                            active_status.clone(),
+                        ));
+                        last_emitted = Some(active_status);
+                    } else {
+                        let audio_abort = state.audio.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = audio_abort.stop_and_take_pcm_16khz();
+                        })
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    state.ptt_start_in_flight.store(false, Ordering::SeqCst);
+                    tracing::warn!(%err, "failed to promote VAD speech into always-on live dictation");
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_apps() -> Vec<String> {
+        vec![
+            "Orca".to_string(),
+            "Claude".to_string(),
+            "ChatGPT".to_string(),
+            "Cursor".to_string(),
+            "Antigravity".to_string(),
+        ]
+    }
+
+    fn base_input<'a>(apps: &'a [String]) -> AlwaysOnEligibilityInput<'a> {
+        AlwaysOnEligibilityInput {
+            enabled: true,
+            muted: false,
+            provider_supported: true,
+            call_mode_active: false,
+            window_redacted: false,
+            hud_focused: false,
+            anchor_pill_dictating: false,
+            dictate_ready: true,
+            focused_element_editable: Some(true),
+            scope: AlwaysOnVoiceScope::AllEditableInputs,
+            app_name: "Orca",
+            window_title: "computer-hud",
+            url: None,
+            auto_submit_apps: apps,
+        }
+    }
+
+    #[test]
+    fn arms_only_when_cursor_is_in_editable_input_and_guards_pass() {
+        let apps = default_apps();
+        let inp = base_input(&apps);
+        let (armed, reason) = evaluate_always_on_voice_eligibility(&inp);
+        assert!(armed);
+        assert_eq!(reason, "Armed · Orca");
+
+        // Non-editable reading webpage -> NEVER arms
+        let mut reading = base_input(&apps);
+        reading.app_name = "Google Chrome";
+        reading.focused_element_editable = Some(false);
+        assert!(!evaluate_always_on_voice_eligibility(&reading).0);
+
+        // Unknown Accessibility focus (e.g., AXSecureTextField or ungranted AX) -> NEVER arms
+        let mut unknown = base_input(&apps);
+        unknown.focused_element_editable = None;
+        assert!(!evaluate_always_on_voice_eligibility(&unknown).0);
+
+        // Privacy-guarded / redacted window (e.g., 1Password) -> NEVER arms
+        let mut redacted = base_input(&apps);
+        redacted.window_redacted = true;
+        let (armed, reason) = evaluate_always_on_voice_eligibility(&redacted);
+        assert!(!armed);
+        assert!(reason.contains("Privacy Guard"));
+
+        // Call Mode active -> NEVER arms
+        let mut call = base_input(&apps);
+        call.call_mode_active = true;
+        assert!(!evaluate_always_on_voice_eligibility(&call).0);
+
+        // Muted via ⌥Space -> NEVER arms
+        let mut muted = base_input(&apps);
+        muted.muted = true;
+        let (armed, reason) = evaluate_always_on_voice_eligibility(&muted);
+        assert!(!armed);
+        assert!(reason.contains("Muted"));
+
+        // Disabled in settings -> NEVER arms
+        let mut disabled = base_input(&apps);
+        disabled.enabled = false;
+        assert!(!evaluate_always_on_voice_eligibility(&disabled).0);
+
+        // App explicitly routed to Ask HUD -> NEVER arms
+        let mut ask_only = base_input(&apps);
+        ask_only.dictate_ready = false;
+        assert!(!evaluate_always_on_voice_eligibility(&ask_only).0);
+
+        // HUD itself focused -> NEVER arms
+        let mut hud = base_input(&apps);
+        hud.hud_focused = true;
+        assert!(!evaluate_always_on_voice_eligibility(&hud).0);
+    }
+
+    #[test]
+    fn ai_and_coding_scope_restricts_to_ai_and_dev_apps() {
+        let apps = default_apps();
+
+        let mut orca = base_input(&apps);
+        orca.scope = AlwaysOnVoiceScope::AiAndCodingAppsOnly;
+        assert!(evaluate_always_on_voice_eligibility(&orca).0);
+
+        let mut slack = base_input(&apps);
+        slack.scope = AlwaysOnVoiceScope::AiAndCodingAppsOnly;
+        slack.app_name = "Slack";
+        slack.window_title = "#general";
+        assert!(!evaluate_always_on_voice_eligibility(&slack).0);
+
+        let mut chrome_claude = base_input(&apps);
+        chrome_claude.scope = AlwaysOnVoiceScope::AiAndCodingAppsOnly;
+        chrome_claude.app_name = "Google Chrome";
+        chrome_claude.url = Some("https://claude.ai/chat/123");
+        assert!(evaluate_always_on_voice_eligibility(&chrome_claude).0);
+
+        let mut vscode = base_input(&apps);
+        vscode.scope = AlwaysOnVoiceScope::AiAndCodingAppsOnly;
+        vscode.app_name = "Visual Studio Code";
+        assert!(evaluate_always_on_voice_eligibility(&vscode).0);
+    }
+
+    #[test]
+    fn muting_always_on_closes_mic_stream_when_no_other_consumer_needs_vad() {
+        // Always-On enabled & unmuted -> VAD stays open in silent standby
+        assert!(should_keep_mic_vad_open(false, true, false, false));
+        // Always-On muted & no legacy VAD & no Call Mic -> mic stream closes completely!
+        assert!(!should_keep_mic_vad_open(false, true, true, false));
+        // Legacy hands-free VAD enabled -> stays open even if Always-On is muted
+        assert!(should_keep_mic_vad_open(true, true, true, false));
+        // Call Mic active -> stays open even if Always-On is muted
+        assert!(should_keep_mic_vad_open(false, true, true, true));
+        // Everything off -> mic stream closed
+        assert!(!should_keep_mic_vad_open(false, false, false, false));
+    }
+}

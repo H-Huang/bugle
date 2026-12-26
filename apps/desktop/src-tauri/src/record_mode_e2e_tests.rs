@@ -1,5 +1,5 @@
 use chrono::{Duration, Utc};
-use computer_hud_desktop_lib::{
+use crate::{
     format_flagged_excerpts, format_transcript_for_prompt, is_record_conversation_card,
     should_auto_trigger_call_copilot,
 };
@@ -478,21 +478,148 @@ fn record_qa_prompt_formatting_respects_flagged_excerpts_and_16k_transcript_budg
 
 // ---------------------------------------------------------------------------
 // Layer 1B: Live Whisper Metal GPU + Diarization + Echo E2E Scenarios
+// Content-addressed Whisper cassette cache makes repeat runs finish in <0.5s while
+// auto-invalidating on any edit to `whisper.rs` or `silero_vad.rs`.
+// Pass `HUD_E2E_LIVE=1` to bypass the cache and run 100% live Whisper Metal GPU inference.
+//
 // Run explicitly with:
-//   cargo test -p computer-hud-desktop --test record_mode_e2e -- --ignored --nocapture
+//   cargo test -p computer-hud-desktop --lib record_e2e_live_whisper_full_suite -- --ignored --nocapture
 // ---------------------------------------------------------------------------
+
+const RECORD_WHISPER_RS_SOURCE: &str = include_str!("../../../../crates/perception/src/whisper.rs");
+const RECORD_SILERO_VAD_RS_SOURCE: &str =
+    include_str!("../../../../crates/perception/src/silero_vad.rs");
+
+fn record_fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn record_fnv1a_128_pcm(pcm: &[f32]) -> u128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &s in pcm {
+        let bits = s.to_bits() as u64;
+        h1 ^= bits & 0xFFFF_FFFF;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= bits.rotate_left(17);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((h1 as u128) << 64) | (h2 as u128)
+}
+
+struct RecordWhisperCassette {
+    path: PathBuf,
+    live_only: bool,
+    code_hash: u64,
+    entries: std::collections::HashMap<String, String>,
+    dirty: bool,
+    hits: usize,
+    misses: usize,
+}
+
+impl RecordWhisperCassette {
+    fn load() -> Self {
+        let live_only = matches!(
+            std::env::var("HUD_E2E_LIVE").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+        );
+        let path = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("computer-hud")
+            .join("test-fixtures")
+            .join("record-whisper-cassette-v1.json");
+        let entries = if !live_only && path.exists() {
+            std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let code_hash = record_fnv1a_64_bytes(RECORD_WHISPER_RS_SOURCE.as_bytes())
+            ^ record_fnv1a_64_bytes(RECORD_SILERO_VAD_RS_SOURCE.as_bytes()).rotate_left(13);
+        Self {
+            path,
+            live_only,
+            code_hash,
+            entries,
+            dirty: false,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    async fn transcribe(&mut self, stt: &SttConfig, pcm: Vec<f32>) -> String {
+        let key = format!(
+            "{:016x}:{}:{}:{}:{:032x}",
+            self.code_hash,
+            stt.model,
+            stt.language,
+            pcm.len(),
+            record_fnv1a_128_pcm(&pcm)
+        );
+        if !self.live_only {
+            if let Some(cached) = self.entries.get(&key) {
+                self.hits += 1;
+                return cached.clone();
+            }
+        }
+        self.misses += 1;
+        let (text, _ms, _model) = transcribe_embedded_whisper_pcm_with_options(
+            stt,
+            pcm,
+            None,
+            false,
+            false,
+            None,
+            |_| {},
+        )
+        .await
+        .expect("Whisper transcription should succeed");
+        if !self.live_only {
+            self.entries.insert(key, text.clone());
+            self.dirty = true;
+        }
+        text
+    }
+
+    fn save_if_dirty(&self) {
+        if !self.dirty || self.live_only {
+            return;
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&self.entries) {
+            let _ = std::fs::write(&self.path, bytes);
+        }
+    }
+}
 
 #[tokio::test]
 #[ignore = "Runs real Whisper Metal GPU + Silero VAD + Diarization + Rolling Chunker end-to-end"]
 async fn record_e2e_live_whisper_full_suite() {
-    run_live_whisper_two_speaker_call_with_diarization_and_echo_cancellation().await;
-    run_live_whisper_continuous_monologue_rolling_chunks_without_duplication().await;
+    let mut cassette = RecordWhisperCassette::load();
+    run_live_whisper_two_speaker_call_with_diarization_and_echo_cancellation(&mut cassette).await;
+    run_live_whisper_continuous_monologue_rolling_chunks_without_duplication(&mut cassette).await;
+    cassette.save_if_dirty();
+    eprintln!(
+        "  [record-cassette] hits={} misses={} live_only={}",
+        cassette.hits, cassette.misses, cassette.live_only
+    );
     // Release cached Metal Whisper contexts once after all GPU scenarios finish so
     // ggml_metal_device_free exits cleanly with status 0.
     perception::clear_whisper_cache();
 }
 
-async fn run_live_whisper_two_speaker_call_with_diarization_and_echo_cancellation() {
+async fn run_live_whisper_two_speaker_call_with_diarization_and_echo_cancellation(
+    cassette: &mut RecordWhisperCassette,
+) {
     let wav_a = load_fixture_wav_16k("librispeech_0.wav");
     let ref_a = load_fixture_transcript("librispeech_0.txt");
     let wav_b = load_fixture_wav_16k("librispeech_3.wav");
@@ -549,17 +676,7 @@ async fn run_live_whisper_two_speaker_call_with_diarization_and_echo_cancellatio
                 dur_secs, assignment.label, assignment.speaker_id, assignment.similarity
             );
         }
-        let (text, _ms, _model) = transcribe_embedded_whisper_pcm_with_options(
-            &stt,
-            chunk.clone(),
-            None,
-            false,
-            false,
-            None,
-            |_| {},
-        )
-        .await
-        .expect("Whisper transcription should succeed");
+        let text = cassette.transcribe(&stt, chunk.clone()).await;
         let deduped = dedup_overlap_prefix(&prev_line, text.trim());
         eprintln!("  [whisper]  {deduped}");
         if !deduped.is_empty() {
@@ -596,7 +713,9 @@ async fn run_live_whisper_two_speaker_call_with_diarization_and_echo_cancellatio
     ));
 }
 
-async fn run_live_whisper_continuous_monologue_rolling_chunks_without_duplication() {
+async fn run_live_whisper_continuous_monologue_rolling_chunks_without_duplication(
+    cassette: &mut RecordWhisperCassette,
+) {
     let wav_a = load_fixture_wav_16k("librispeech_0.wav");
     let ref_a = load_fixture_transcript("librispeech_0.txt");
     let wav_b = load_fixture_wav_16k("librispeech_3.wav");
@@ -637,17 +756,7 @@ async fn run_live_whisper_continuous_monologue_rolling_chunks_without_duplicatio
     let mut combined = String::new();
     let mut prev_line = String::new();
     for (idx, chunk) in chunks.iter().enumerate() {
-        let (text, _ms, _model) = transcribe_embedded_whisper_pcm_with_options(
-            &stt,
-            chunk.clone(),
-            None,
-            false,
-            false,
-            None,
-            |_| {},
-        )
-        .await
-        .expect("Whisper transcription should succeed");
+        let text = cassette.transcribe(&stt, chunk.clone()).await;
         let deduped = dedup_overlap_prefix(&prev_line, text.trim());
         eprintln!("  [chunk {idx}] ({:.1}s) -> {deduped}", chunk.len() as f32 / SAMPLE_RATE as f32);
         if !deduped.is_empty() {

@@ -1,13 +1,16 @@
 [alias]
 # Ultra-fast inner-loop unit tests for pure-Rust dictation engine + audio DSP (<0.5s rebuild + run).
 t-core = "test -p dictation-core --lib"
-# Fast inner-loop unit tests across all crates (skips empty doc-tests, bin harnesses, and integration E2E).
-t-unit = "test --workspace --lib"
-# Fast default workspace test suite including mock/Silero integration tests (skips empty doc-tests & bin harnesses).
-t = "test --workspace --lib --tests"
+# Fast inner-loop unit tests across all crates (skips empty doc-tests, bin harnesses, dev-dylib, and integration E2E).
+t-unit = "test --workspace --exclude hud-dev-dylib --lib"
+# Fast default workspace test suite including mock/Silero integration tests (skips empty doc-tests, bin harnesses, & dev-dylib).
+t = "test --workspace --exclude hud-dev-dylib --lib --tests"
+# Opt-in dynamically linked local desktop test suite (reuses libhud_dev_dylib.dylib for ~2x faster desktop test links).
+t-fast = "test -p computer-hud-desktop --features dev-dylib --lib"
 # Full suite including slow OS/ML integration tests (Apple Vision OCR, full Whisper GPU E2E, etc.).
-t-all = "test --workspace --lib --tests -- --include-ignored"
-# Fast typecheck & Clippy loops (avoids RUSTFLAGS="-D warnings" which busts the whisper-rs-sys C++ dep cache).
-chk = "check --workspace --lib --tests"
-cl = "clippy --workspace --lib -- -D warnings"
-cl-all = "clippy --workspace --all-targets -- -D warnings"
+t-all = "test --workspace --exclude hud-dev-dylib --lib --tests -- --include-ignored"
+# Fast typecheck & Clippy loops (avoids RUSTFLAGS="-D warnings" which busts the whisper-rs-sys C++ dep cache,
+# and excludes dev-only `hud-dev-dylib` so clippy doesn't force `--emit=link` on all dylib deps).
+chk = "check --workspace --exclude hud-dev-dylib --lib --tests"
+cl = "clippy --workspace --exclude hud-dev-dylib --lib -- -D warnings"
+cl-all = "clippy --workspace --exclude hud-dev-dylib --all-targets -- -D warnings"

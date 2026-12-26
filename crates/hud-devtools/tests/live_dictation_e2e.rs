@@ -1,4 +1,4 @@
-use computer_hud_desktop_lib::live_dictation::{
+use hud_devtools::live_dictation::{
     apply_tail_edit, find_speech_onset_sample, is_ptt_noise, FinalAudioPlan, LiveDictationEngine,
     MIN_LIVE_WINDOW_SAMPLES,
 };
@@ -15,8 +15,8 @@ use std::time::Instant;
 /// Compiled source hashes of `whisper.rs` and `silero_vad.rs` so ANY edit to Whisper decoding,
 /// prompt handling, Silero VAD gating, or hallucination filtering automatically invalidates
 /// cached Whisper outputs.
-const WHISPER_RS_SOURCE: &str = include_str!("../../../../crates/perception/src/whisper.rs");
-const SILERO_VAD_RS_SOURCE: &str = include_str!("../../../../crates/perception/src/silero_vad.rs");
+const WHISPER_RS_SOURCE: &str = include_str!("../../perception/src/whisper.rs");
+const SILERO_VAD_RS_SOURCE: &str = include_str!("../../perception/src/silero_vad.rs");
 
 fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -399,7 +399,7 @@ async fn run_live_dictation_simulation(
     cassette: &WhisperCassette,
     step_ms: f64,
 ) -> SimulationReport {
-    computer_hud_desktop_lib::live_dictation::register_perception_vad();
+    hud_devtools::live_dictation::register_perception_vad();
     let dual_model = perception::is_dual_model_active(stt_cfg);
     let mut engine = LiveDictationEngine::new(dual_model)
         .with_noise_gate(stt_cfg.vad_threshold)
@@ -850,7 +850,7 @@ fn live_dictation_engine_rolls_clean_window_after_pause_and_resumes_typing() {
 
 #[test]
 fn live_dictation_trims_trailing_silence_and_extends_locked_stem_words() {
-    use computer_hud_desktop_lib::live_dictation::{
+    use hud_devtools::live_dictation::{
         compute_safe_tail_diff, trim_outer_silence_slice, MAX_LIVE_BACKSPACES,
     };
 
@@ -900,7 +900,7 @@ fn live_dictation_trims_trailing_silence_and_extends_locked_stem_words() {
 #[cfg(target_os = "macos")]
 #[test]
 fn silero_vad_blocks_sustained_keyboard_typing_and_passes_quiet_speech() {
-    computer_hud_desktop_lib::live_dictation::register_perception_vad();
+    hud_devtools::live_dictation::register_perception_vad();
     if !perception::is_silero_vad_available() {
         eprintln!("skipping Silero VAD integration test: ggml-silero model not cached locally");
         return;
@@ -1140,7 +1140,7 @@ fn record_mode_chunker_silero_gate_and_echo_dedup_torture_test() {
 /// (`large-v3-turbo` by default) + the exact production `LiveDictationEngine`.
 ///
 /// Run with:
-/// `cargo test -p computer-hud-desktop --test live_dictation_e2e live_whisper_dictation_end_to_end_suite -- --ignored --nocapture`
+/// `cargo test -p hud-devtools --test live_dictation_e2e live_whisper_dictation_end_to_end_suite -- --ignored --nocapture`
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore = "runs real Whisper GPU inference on synthesized live speech streams"]
@@ -1229,6 +1229,11 @@ async fn live_whisper_dictation_end_to_end_suite() {
     //       prefer checked-in repo fixtures (`tests/fixtures/`), falling back to local cache
     //       (`~/Library/Caches/computer-hud/test-fixtures/`).
     let repo_fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("apps")
+        .join("desktop")
+        .join("src-tauri")
         .join("tests")
         .join("fixtures");
     let cache_fixtures = dirs::cache_dir().map(|d| d.join("computer-hud").join("test-fixtures"));

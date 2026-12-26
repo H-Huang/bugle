@@ -12,9 +12,11 @@ pub use auto_submit::{
 };
 
 pub use turn_detector::{
-    compute_adaptive_turn_score, extract_smart_turn_mel_features, is_filler_or_empty,
+    compute_adaptive_turn_score, external_dictation_countdown_ms, external_dictation_remaining_ms,
+    extract_smart_turn_mel_features, has_mid_sentence_restart, is_filler_or_empty,
     syntactic_closure_score, TurnContextSignals, TurnDecision, TurnEvaluation,
-    BREATHING_ROOM_WAIT_MS, FALLBACK_BREATHING_ROOM_WAIT_MS, FALLBACK_FAST_SEND_WAIT_MS,
+    BREATHING_ROOM_WAIT_MS, EXTERNAL_BREATHING_ROOM_WAIT_MS, EXTERNAL_FAST_SEND_WAIT_MS,
+    EXTERNAL_MIN_COUNTDOWN_MS, FALLBACK_BREATHING_ROOM_WAIT_MS, FALLBACK_FAST_SEND_WAIT_MS,
     FAST_SEND_WAIT_MS, SMART_TURN_N_FRAMES, SMART_TURN_N_MELS, SMART_TURN_SAMPLE_RATE,
     SMART_TURN_WINDOW_SAMPLES,
 };

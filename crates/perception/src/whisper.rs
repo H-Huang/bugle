@@ -1,6 +1,6 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
 
-pub const DEFAULT_WHISPER_MODEL_ID: &str = "base.en";
+pub const DEFAULT_WHISPER_MODEL_ID: &str = "base.en-q5_1";
 
 const HF_MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
@@ -28,24 +28,40 @@ struct ModelCatalogEntry {
 
 const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry {
+        id: "tiny.en-q5_1",
+        label: "Tiny Q5 (English) — Ultra-Light (~31 MB)",
+        filename: "ggml-tiny.en-q5_1.bin",
+        size_mb: 31,
+        multilingual: false,
+        recommended: false,
+    },
+    ModelCatalogEntry {
         id: "tiny.en",
-        label: "Tiny (English) — Fastest",
+        label: "Tiny FP16 (English) — Fastest",
         filename: "ggml-tiny.en.bin",
         size_mb: 75,
         multilingual: false,
         recommended: false,
     },
     ModelCatalogEntry {
-        id: "base.en",
-        label: "Base (English) — Recommended",
-        filename: "ggml-base.en.bin",
-        size_mb: 142,
+        id: "base.en-q5_1",
+        label: "Base Q5 (English) — Recommended, Fast & Compact (~57 MB)",
+        filename: "ggml-base.en-q5_1.bin",
+        size_mb: 57,
         multilingual: false,
         recommended: true,
     },
     ModelCatalogEntry {
+        id: "base.en",
+        label: "Base FP16 (English)",
+        filename: "ggml-base.en.bin",
+        size_mb: 142,
+        multilingual: false,
+        recommended: false,
+    },
+    ModelCatalogEntry {
         id: "small.en-q5_1",
-        label: "Small Q5 (English) — Fast + Accurate Streaming",
+        label: "Small Q5 (English) — Fast + Accurate Streaming (~181 MB)",
         filename: "ggml-small.en-q5_1.bin",
         size_mb: 181,
         multilingual: false,
@@ -53,23 +69,39 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     },
     ModelCatalogEntry {
         id: "small.en",
-        label: "Small (English) — Higher Accuracy",
+        label: "Small FP16 (English) — Higher Accuracy",
         filename: "ggml-small.en.bin",
         size_mb: 466,
         multilingual: false,
         recommended: false,
     },
     ModelCatalogEntry {
+        id: "base-q5_1",
+        label: "Base Q5 (Multilingual) — Compact (~57 MB)",
+        filename: "ggml-base-q5_1.bin",
+        size_mb: 57,
+        multilingual: true,
+        recommended: false,
+    },
+    ModelCatalogEntry {
         id: "base",
-        label: "Base (Multilingual)",
+        label: "Base FP16 (Multilingual)",
         filename: "ggml-base.bin",
         size_mb: 142,
         multilingual: true,
         recommended: false,
     },
     ModelCatalogEntry {
+        id: "small-q5_1",
+        label: "Small Q5 (Multilingual) — Fast + Accurate (~181 MB)",
+        filename: "ggml-small-q5_1.bin",
+        size_mb: 181,
+        multilingual: true,
+        recommended: false,
+    },
+    ModelCatalogEntry {
         id: "small",
-        label: "Small (Multilingual)",
+        label: "Small FP16 (Multilingual)",
         filename: "ggml-small.bin",
         size_mb: 466,
         multilingual: true,
@@ -77,7 +109,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     },
     ModelCatalogEntry {
         id: "large-v3-turbo-q5_0",
-        label: "Large v3 Turbo Q5 (Multilingual) — Fast & Accurate",
+        label: "Large v3 Turbo Q5 (Multilingual) — Recommended Polish (~547 MB)",
         filename: "ggml-large-v3-turbo-q5_0.bin",
         size_mb: 547,
         multilingual: true,
@@ -85,7 +117,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     },
     ModelCatalogEntry {
         id: "large-v3-turbo-q8_0",
-        label: "Large v3 Turbo Q8 (Multilingual) — High Accuracy",
+        label: "Large v3 Turbo Q8 (Multilingual) — High Accuracy (~834 MB)",
         filename: "ggml-large-v3-turbo-q8_0.bin",
         size_mb: 834,
         multilingual: true,
@@ -93,7 +125,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     },
     ModelCatalogEntry {
         id: "large-v3-turbo",
-        label: "Large v3 Turbo FP16 (Multilingual) — Best Accuracy + Fast",
+        label: "Large v3 Turbo FP16 (Multilingual) — Full Precision (~1.5 GB)",
         filename: "ggml-large-v3-turbo.bin",
         size_mb: 1549,
         multilingual: true,
@@ -144,14 +176,36 @@ struct WhisperInferenceOutput {
     min_prob: Option<f32>,
 }
 
+static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_ms() -> u64 {
+    MONOTONIC_ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Models at or below this on-disk size (tiny/base/small-q5) are cheap enough (~31–181 MB) to
+/// keep hot in Metal while voice dictation is armed, whereas larger polish models
+/// (`large-v3-turbo*`, `small` FP16) are evicted when idle to reclaim 0.6–2 GB of RAM.
+const FAST_STREAMING_MAX_BYTES: u64 = 250 * 1024 * 1024;
+
 struct CachedWhisperEngine {
     model_path: PathBuf,
+    model_size_bytes: u64,
+    last_used_ms: AtomicU64,
     // Drop `state` before `ctx` because whisper_state references the underlying whisper_context.
     state: Mutex<WhisperState>,
     ctx: WhisperContext,
 }
 
-/// Keep up to 2 models hot simultaneously (e.g. `base.en` for ~25-50ms live streaming +
+impl CachedWhisperEngine {
+    fn touch(&self) {
+        self.last_used_ms.store(monotonic_ms(), Ordering::Relaxed);
+    }
+}
+
+/// Keep up to 2 models hot simultaneously (e.g. `base.en-q5_1` for ~25-50ms live streaming +
 /// `large-v3-turbo-q5_0` for high-accuracy finalization) with independent `WhisperState` locks.
 const MAX_CACHED_ENGINES: usize = 2;
 
@@ -190,6 +244,56 @@ pub fn clear_whisper_cache() {
         }
         drop(engines);
     }
+}
+
+/// Evicts cached Whisper Metal/GGML engines that have been idle for at least `idle_after`
+/// without ever blocking or interrupting an in-flight transcription.
+///
+/// When `keep_fast_streaming` is `true` (e.g. while live dictation or always-on voice is armed),
+/// compact streaming models (`<= 250 MB` on disk such as `base.en-q5_1` / `small.en-q5_1`) remain
+/// hot for zero-lag onset while heavy polish models (`large-v3-turbo*`) are released to reclaim
+/// Metal/unified RAM.
+pub fn evict_idle_whisper_engines(idle_after: Duration, keep_fast_streaming: bool) -> usize {
+    if SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let Some(cache) = CONTEXT_CACHE.get() else {
+        return 0;
+    };
+    let now_ms = monotonic_ms();
+    let idle_ms = idle_after.as_millis() as u64;
+    let evicted: Vec<Arc<CachedWhisperEngine>> = {
+        let mut guard = cache.lock();
+        let mut kept = Vec::with_capacity(guard.len());
+        let mut removed = Vec::new();
+        for engine in guard.drain(..) {
+            let size_evictable =
+                !keep_fast_streaming || engine.model_size_bytes > FAST_STREAMING_MAX_BYTES;
+            let age_ms = now_ms.saturating_sub(engine.last_used_ms.load(Ordering::Relaxed));
+            let idle_ready = age_ms >= idle_ms
+                && Arc::strong_count(&engine) == 1
+                && engine.state.try_lock().is_some();
+            if size_evictable && idle_ready {
+                removed.push(engine);
+            } else {
+                kept.push(engine);
+            }
+        }
+        *guard = kept;
+        removed
+    };
+    let count = evicted.len();
+    if count > 0 {
+        tracing::info!(
+            evicted = count,
+            keep_fast_streaming,
+            idle_secs = idle_after.as_secs(),
+            "whisper: evicted idle Metal model(s) to reclaim RAM"
+        );
+    }
+    // Drop evicted Metal/GGML engines outside `context_cache()` lock.
+    drop(evicted);
+    count
 }
 
 fn is_engine_cached(model_path: &std::path::Path) -> bool {
@@ -234,7 +338,8 @@ fn find_catalog_entry(model_id: &str) -> &'static ModelCatalogEntry {
     MODEL_CATALOG
         .iter()
         .find(|e| e.id == normalized)
-        .unwrap_or(&MODEL_CATALOG[1])
+        .or_else(|| MODEL_CATALOG.iter().find(|e| e.id == DEFAULT_WHISPER_MODEL_ID))
+        .unwrap_or(&MODEL_CATALOG[0])
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -362,7 +467,10 @@ fn is_english_language(raw: &str) -> bool {
 }
 
 fn is_fast_streaming_model_id(id: &str) -> bool {
-    matches!(id, "tiny.en" | "base.en" | "base")
+    matches!(
+        id,
+        "tiny.en" | "tiny.en-q5_1" | "base.en" | "base.en-q5_1" | "base" | "base-q5_1"
+    )
 }
 
 /// Resolve the fast live-streaming model path for Dual-Model mode,
@@ -404,9 +512,9 @@ pub fn resolve_streaming_whisper_model_target(config: &SttConfig) -> (PathBuf, b
     }
 
     let auto_id = if is_english_language(&config.language) {
-        "base.en"
+        "base.en-q5_1"
     } else {
-        "base"
+        "base-q5_1"
     };
     let entry = find_catalog_entry(auto_id);
     let path = whisper_models_dir().join(entry.filename);
@@ -459,9 +567,9 @@ fn resolve_streaming_whisper_model_path_only(config: &SttConfig) -> (PathBuf, St
     }
 
     let auto_id = if is_english_language(&config.language) {
-        "base.en"
+        "base.en-q5_1"
     } else {
-        "base"
+        "base-q5_1"
     };
     let entry = find_catalog_entry(auto_id);
     (
@@ -676,6 +784,7 @@ fn load_or_get_engine(model_path: &Path) -> Result<Arc<CachedWhisperEngine>> {
         let mut cache = context_cache().lock();
         if let Some(pos) = cache.iter().position(|e| e.model_path == model_path) {
             let engine = cache.remove(pos);
+            engine.touch();
             cache.push(engine.clone());
             return Ok(engine);
         }
@@ -691,6 +800,7 @@ fn load_or_get_engine(model_path: &Path) -> Result<Arc<CachedWhisperEngine>> {
         let mut cache = context_cache().lock();
         if let Some(pos) = cache.iter().position(|e| e.model_path == model_path) {
             let engine = cache.remove(pos);
+            engine.touch();
             cache.push(engine.clone());
             return Ok(engine);
         }
@@ -728,8 +838,11 @@ fn load_or_get_engine(model_path: &Path) -> Result<Arc<CachedWhisperEngine>> {
     let state = ctx
         .create_state()
         .map_err(|e| anyhow!("failed to allocate persistent Whisper state: {e}"))?;
+    let model_size_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
     let engine = Arc::new(CachedWhisperEngine {
         model_path: model_path.to_path_buf(),
+        model_size_bytes,
+        last_used_ms: AtomicU64::new(monotonic_ms()),
         state: Mutex::new(state),
         ctx,
     });
@@ -1278,7 +1391,30 @@ fn should_drop_low_confidence_hallucination(
 /// Pre-loads the configured Whisper model(s) (both primary and fast streaming model in Dual-Model
 /// mode) and persistent Metal/CPU states if already on disk, running a tiny silent warmup pass so
 /// Metal shader pipelines are already compiled before the very first dictation/call chunk.
-pub fn prewarm_whisper_model(config: &SttConfig) -> Result<()> {
+/// Pre-warms ONLY the fast streaming Whisper model (e.g. `base.en-q5_1` / `small.en-q5_1`) so
+/// Pass 1 of live dictation has zero cold-start lag without blocking on the larger primary model.
+pub fn prewarm_streaming_whisper_model(config: &SttConfig) -> Result<()> {
+    let warmup_pcm = vec![0.0f32; 4_000]; // 0.25s silence to warm Metal compute pipelines
+    let (stream_path, stream_needs_dl, _) = resolve_streaming_whisper_model_target(config);
+    if !stream_needs_dl && !is_engine_cached(&stream_path) && is_valid_model_file(&stream_path) {
+        let engine = load_or_get_engine(&stream_path)?;
+        let _ = run_whisper_inference_inner(
+            &engine,
+            &warmup_pcm,
+            &config.language,
+            None,
+            true,
+            1,
+            None,
+            false,
+        );
+    }
+    Ok(())
+}
+
+/// Pre-warms the primary (high-accuracy polish / finalization) Whisper model if it differs from
+/// an already-cached streaming model.
+pub fn prewarm_primary_whisper_model(config: &SttConfig) -> Result<()> {
     let warmup_pcm = vec![0.0f32; 4_000]; // 0.25s silence to warm Metal compute pipelines
     let (primary_path, primary_needs_dl, _) = resolve_whisper_model_target(config);
     if !primary_needs_dl && !is_engine_cached(&primary_path) && is_valid_model_file(&primary_path) {
@@ -1294,24 +1430,13 @@ pub fn prewarm_whisper_model(config: &SttConfig) -> Result<()> {
             false,
         );
     }
-    let (stream_path, stream_needs_dl, _) = resolve_streaming_whisper_model_target(config);
-    if stream_path != primary_path
-        && !stream_needs_dl
-        && !is_engine_cached(&stream_path)
-        && is_valid_model_file(&stream_path)
-    {
-        let engine = load_or_get_engine(&stream_path)?;
-        let _ = run_whisper_inference_inner(
-            &engine,
-            &warmup_pcm,
-            &config.language,
-            None,
-            true,
-            1,
-            None,
-            false,
-        );
-    }
+    Ok(())
+}
+
+/// Pre-warms streaming FIRST (fast onset for live dictation), then primary (polish / finalization).
+pub fn prewarm_whisper_model(config: &SttConfig) -> Result<()> {
+    prewarm_streaming_whisper_model(config)?;
+    prewarm_primary_whisper_model(config)?;
     Ok(())
 }
 
@@ -1779,6 +1904,7 @@ fn run_whisper_inference_inner(
     }
 
     let mut state = engine.state.lock();
+    engine.touch();
     if SHUTTING_DOWN.load(Ordering::SeqCst)
         || abort_flag
             .map(|f| f.load(Ordering::Relaxed))
@@ -1804,6 +1930,7 @@ fn run_whisper_inference_inner(
         abort_flag,
         vad_analysis.as_ref(),
     )?;
+    engine.touch();
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(WhisperInferenceOutput {
@@ -2133,11 +2260,11 @@ mod tests {
             streaming_model: None,
             ..SttConfig::default()
         };
-        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "base.en");
+        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "base.en-q5_1");
         assert!(is_dual_model_active(&cfg));
 
         cfg.language = "auto".to_string();
-        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "base");
+        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "base-q5_1");
 
         cfg.streaming_model = Some("same".to_string());
         assert_eq!(
@@ -2146,12 +2273,17 @@ mod tests {
         );
         assert!(!is_dual_model_active(&cfg));
 
-        cfg.streaming_model = Some("tiny.en".to_string());
-        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "tiny.en");
+        cfg.streaming_model = Some("tiny.en-q5_1".to_string());
+        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "tiny.en-q5_1");
         assert!(is_dual_model_active(&cfg));
 
-        cfg.model = "base.en".to_string();
+        cfg.model = "base.en-q5_1".to_string();
         cfg.streaming_model = None;
+        assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "base.en-q5_1");
+        assert!(!is_dual_model_active(&cfg));
+
+        // Legacy FP16 `base.en` still works seamlessly as a fast streaming model.
+        cfg.model = "base.en".to_string();
         assert_eq!(resolve_streaming_whisper_model_target(&cfg).2, "base.en");
         assert!(!is_dual_model_active(&cfg));
     }
@@ -2159,8 +2291,12 @@ mod tests {
     #[test]
     fn normalizes_legacy_model_names() {
         assert_eq!(normalize_model_id("base.en"), "base.en");
+        assert_eq!(normalize_model_id("base.en-q5_1"), "base.en-q5_1");
+        assert_eq!(normalize_model_id("ggml-base.en-q5_1.bin"), "base.en-q5_1");
         assert_eq!(normalize_model_id("ggml-base.en"), "base.en");
         assert_eq!(normalize_model_id("ggml-tiny.en.bin"), "tiny.en");
+        assert_eq!(normalize_model_id("ggml-tiny.en-q5_1.bin"), "tiny.en-q5_1");
+        assert_eq!(normalize_model_id("small-q5_1"), "small-q5_1");
         assert_eq!(normalize_model_id("on-device"), DEFAULT_WHISPER_MODEL_ID);
         assert_eq!(normalize_model_id(""), DEFAULT_WHISPER_MODEL_ID);
     }

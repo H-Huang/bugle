@@ -182,7 +182,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
   });
 
   it("renders removable chips for Ignored Audio Apps with quick-add suggestions and auto-saves immediately", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const onSaveSettings = vi.fn().mockResolvedValue(undefined);
 
     render(
@@ -249,7 +249,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
   });
 
   it("supports global settings search jumping across tabs and structured Personal Dictionary chips", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const onSaveSettings = vi.fn().mockResolvedValue(undefined);
 
     render(
@@ -315,7 +315,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
   });
 
   it("records a global shortcut via keycap recorder and wires per-agent MCP switches", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const onSaveSettings = vi.fn().mockResolvedValue(undefined);
 
     render(
@@ -388,7 +388,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
   });
 
   it("configures Ask mode voice send keyword via search, presets, and toggle", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const onSaveSettings = vi.fn().mockResolvedValue(undefined);
 
     render(
@@ -424,7 +424,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     await user.click(await screen.findByText(/Ask mode voice send keyword/i));
 
     const kwInput = await screen.findByLabelText("Ask send keyword");
-    expect(kwInput).toHaveValue("send it");
+    expect(kwInput).toHaveValue("submit, send it");
 
     // Click a 1-click preset ("over") -> auto-saves immediately
     await user.click(screen.getByRole("button", { name: /^[“"]over[”"]$/i }));
@@ -441,7 +441,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
 
     // Toggle off -> auto-saves disabled state
     await user.click(
-      screen.getByRole("switch", { name: "Ask Mode Voice Send Keyword" })
+      screen.getByRole("switch", { name: "Voice Submit Keyword" })
     );
     await waitFor(() => {
       expect(onSaveSettings).toHaveBeenLastCalledWith(
@@ -497,7 +497,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     mockApi.createStarterTool.mockResolvedValue([starterTool]);
     mockApi.setToolEnabled.mockResolvedValue([{ ...starterTool, enabled: false }]);
 
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <SettingsDrawer
         settings={createSettings()}
@@ -536,5 +536,80 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       "starter.action-items",
       false
     );
+  });
+
+  it("exposes Focus-Armed Always-On Voice Type controls (toggle, scope, idle standby) in Voice tab", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsDrawer
+        initialTab="voice"
+        settings={createSettings()}
+        permissions={null}
+        secretStatus={{
+          openai: true,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    const alwaysOnSwitch = await screen.findByRole("switch", {
+      name: "Focus-Armed Always-On Voice Type",
+    });
+    expect(alwaysOnSwitch).toHaveAttribute("aria-checked", "true");
+
+    // Switch scope to AI & coding apps only
+    await user.click(
+      screen.getByRole("button", { name: /AI & coding apps only/i })
+    );
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stt: expect.objectContaining({
+            alwaysOnVoiceScope: "aiAndCodingAppsOnly",
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+
+    // Change idle standby return window to 8s
+    await user.click(screen.getByRole("button", { name: "8s" }));
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stt: expect.objectContaining({
+            alwaysOnIdleStandbySecs: 8,
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+
+    // Toggle Always-On OFF -> persists false
+    await user.click(alwaysOnSwitch);
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stt: expect.objectContaining({
+            alwaysOnVoiceType: false,
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
   });
 });

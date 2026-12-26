@@ -47,7 +47,7 @@ pub struct EmbeddedLlmSpec {
 pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
     EmbeddedLlmSpec {
         id: "qwen2.5-0.5b-q4",
-        label: "Qwen2.5 0.5B Instruct (Ultra-Light, ~491 MB)",
+        label: "Qwen2.5 0.5B Instruct Q4 (Ultra-Light, ~491 MB)",
         filename: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
         tokenizer_filename: "qwen2.5-0.5b-q4.tokenizer.json",
         size_mb: 491,
@@ -56,8 +56,18 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
         recommended: false,
     },
     EmbeddedLlmSpec {
+        id: "qwen2.5-1.5b-q3",
+        label: "Qwen2.5 1.5B Instruct Q3 (Compact, ~924 MB)",
+        filename: "qwen2.5-1.5b-instruct-q3_k_m.gguf",
+        tokenizer_filename: "qwen2.5-1.5b-q3.tokenizer.json",
+        size_mb: 924,
+        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q3_k_m.gguf",
+        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/main/tokenizer.json",
+        recommended: false,
+    },
+    EmbeddedLlmSpec {
         id: "qwen2.5-1.5b-q4",
-        label: "Qwen2.5 1.5B Instruct (Recommended, ~1.1 GB)",
+        label: "Qwen2.5 1.5B Instruct Q4 (Recommended, ~1.1 GB)",
         filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
         tokenizer_filename: "qwen2.5-1.5b-q4.tokenizer.json",
         size_mb: 1120,
@@ -89,6 +99,7 @@ struct LoadedEmbeddedModel {
     model: ModelWeights,
     tokenizer: Tokenizer,
     eos_token_ids: Vec<u32>,
+    last_used: Instant,
 }
 
 static DOWNLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -230,6 +241,34 @@ pub fn delete_embedded_llm_model(model_id: &str) -> Result<Vec<EmbeddedLlmModelI
 pub fn clear_embedded_llm_cache() {
     let mut slot = loaded_model_slot().lock();
     *slot = None;
+}
+
+/// Evicts the resident built-in LLM from Metal GPU / unified memory if it has been idle for at
+/// least `idle_after`. Uses `try_lock()` so it never blocks or interrupts an active generation.
+pub fn evict_idle_embedded_llm_model(idle_after: Duration) -> bool {
+    let Some(slot_mutex) = LOADED_MODEL.get() else {
+        return false;
+    };
+    let Some(mut guard) = slot_mutex.try_lock() else {
+        return false;
+    };
+    let should_evict = guard
+        .as_ref()
+        .is_some_and(|loaded| loaded.last_used.elapsed() >= idle_after);
+    if should_evict {
+        let evicted = guard.take();
+        drop(guard);
+        if let Some(model) = evicted {
+            tracing::info!(
+                model = %model.model_id,
+                idle_secs = idle_after.as_secs(),
+                "embedded-llm: evicted idle Metal model to reclaim RAM"
+            );
+            drop(model);
+            return true;
+        }
+    }
+    false
 }
 
 /// Downloads the model's `tokenizer.json` and `.gguf` weights atomically into `models_dir()`.
@@ -476,11 +515,15 @@ fn ensure_model_loaded<'a>(
             model,
             tokenizer,
             eos_token_ids,
+            last_used: Instant::now(),
         });
     }
 
-    slot.as_mut()
-        .ok_or_else(|| anyhow!("failed to initialize embedded model"))
+    let loaded = slot
+        .as_mut()
+        .ok_or_else(|| anyhow!("failed to initialize embedded model"))?;
+    loaded.last_used = Instant::now();
+    Ok(loaded)
 }
 
 /// Preloads a downloaded built-in model into Metal GPU / unified memory on a blocking thread.
@@ -558,6 +601,7 @@ where
 
         // Always free KV cache right after finishing or cancelling so idle RAM stays minimal.
         loaded.model.clear_kv_cache();
+        loaded.last_used = Instant::now();
         run_res
     });
 
@@ -731,6 +775,10 @@ mod tests {
             "qwen2.5-0.5b-q4"
         );
         assert_eq!(
+            resolve_embedded_llm_id("qwen2.5-1.5b-q3"),
+            "qwen2.5-1.5b-q3"
+        );
+        assert_eq!(
             resolve_embedded_llm_id("QWEN2.5-3B-Q4"),
             "qwen2.5-3b-q4"
         );
@@ -738,6 +786,7 @@ mod tests {
             resolve_embedded_llm_id("nonexistent-model"),
             DEFAULT_EMBEDDED_LLM_ID
         );
+        assert!(!evict_idle_embedded_llm_model(Duration::from_secs(0)));
     }
 
     #[test]

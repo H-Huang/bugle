@@ -11,6 +11,7 @@ use std::time::Instant;
 const MAX_DICTATION_TRACE_BYTES: u64 = 4 * 1024 * 1024; // 4 MB cap with single .jsonl.1 rotation
 const MAX_PASSES_PER_RECORD: usize = 240;
 const MAX_RECENT_REPRO_PASSES: usize = 80;
+const MAX_TURN_EVALS_PER_RECORD: usize = 32;
 /// Maximum raw 16kHz audio captured in a user-flagged drop repro bundle (30 seconds so
 /// typing a comment in the Flag composer never pushes the flagged utterance out of the WAV).
 pub const MAX_REPRO_PCM_SAMPLES: usize = 16_000 * 30;
@@ -82,6 +83,25 @@ impl From<&RolloverEvent> for RolloverTrace {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TurnEvalTrace {
+    pub ts_ms: u64,
+    pub candidate_tail: String,
+    pub decision: String,
+    pub combined_score: f32,
+    pub syntactic_score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acoustic_eou: Option<f32>,
+    pub context_score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed_reason: Option<String>,
+    pub silence_ms: u64,
+    pub due_hold_retry: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub countdown_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DictationTraceRecord {
     pub timestamp: String,
     pub session_id: String,
@@ -102,6 +122,8 @@ pub struct DictationTraceRecord {
     pub anomalies: Vec<String>,
     pub rollovers: Vec<RolloverTrace>,
     pub passes: Vec<DictationPassTrace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_evals: Vec<TurnEvalTrace>,
 }
 
 /// Captures per-pass live dictation telemetry and flushes bounded JSONL diagnostic records
@@ -116,6 +138,7 @@ pub struct DictationTraceRecorder {
     dual_model: bool,
     passes: Vec<DictationPassTrace>,
     recent_passes: VecDeque<DictationPassTrace>,
+    turn_evals: Vec<TurnEvalTrace>,
     total_passes_in_segment: usize,
     failed_injections: usize,
     flushed_rollovers: usize,
@@ -132,6 +155,7 @@ impl DictationTraceRecorder {
             dual_model,
             passes: Vec::new(),
             recent_passes: VecDeque::new(),
+            turn_evals: Vec::new(),
             total_passes_in_segment: 0,
             failed_injections: 0,
             flushed_rollovers: 0,
@@ -178,6 +202,48 @@ impl DictationTraceRecorder {
         }
         self.recent_passes.push_back(pass.clone());
         self.passes.push(pass);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_turn_eval(
+        &mut self,
+        candidate: &str,
+        eval: &dictation_core::TurnEvaluation,
+        silence_ms: u64,
+        due_hold_retry: bool,
+        countdown_ms: Option<u64>,
+    ) {
+        if self.turn_evals.len() >= MAX_TURN_EVALS_PER_RECORD {
+            self.turn_evals.remove(0);
+        }
+        let trimmed = candidate.trim();
+        let tail_chars: Vec<char> = trimmed.chars().collect();
+        let candidate_tail = if tail_chars.len() > 80 {
+            format!(
+                "…{}",
+                tail_chars[tail_chars.len() - 80..].iter().collect::<String>()
+            )
+        } else {
+            trimmed.to_string()
+        };
+        let decision = match eval.decision {
+            dictation_core::TurnDecision::Hold => "hold".to_string(),
+            dictation_core::TurnDecision::WaitMs(ms) => format!("wait:{ms}ms"),
+        };
+        let round3 = |v: f32| (v * 1000.0).round() / 1000.0;
+        self.turn_evals.push(TurnEvalTrace {
+            ts_ms: self.started_instant.elapsed().as_millis() as u64,
+            candidate_tail,
+            decision,
+            combined_score: round3(eval.combined_score),
+            syntactic_score: round3(eval.syntactic_score),
+            acoustic_eou: eval.acoustic_eou.map(round3),
+            context_score: round3(eval.context_score),
+            suppressed_reason: eval.suppressed_reason.map(str::to_string),
+            silence_ms,
+            due_hold_retry,
+            countdown_ms,
+        });
     }
 
     pub fn has_new_rollover(&self, engine: &LiveDictationEngine) -> bool {
@@ -266,6 +332,7 @@ impl DictationTraceRecorder {
             anomalies,
             rollovers,
             passes,
+            turn_evals: self.turn_evals.clone(),
         }
     }
 
@@ -342,6 +409,7 @@ impl DictationTraceRecorder {
             anomalies,
             rollovers: new_rollovers,
             passes: std::mem::take(&mut self.passes),
+            turn_evals: std::mem::take(&mut self.turn_evals),
         };
 
         self.total_passes_in_segment = 0;
@@ -403,6 +471,7 @@ impl DictationTraceRecorder {
         self.app_name = next_app_name.into();
         self.passes.clear();
         self.recent_passes.clear();
+        self.turn_evals.clear();
         self.total_passes_in_segment = 0;
         self.failed_injections = 0;
         self.flushed_rollovers = engine.rollover_events.len();
@@ -1103,5 +1172,39 @@ mod tests {
         assert!(std::path::Path::new(parsed["micWavPath"].as_str().unwrap()).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_turn_eval_captures_smart_turn_telemetry_and_clears_across_episodes() {
+        let mut rec = DictationTraceRecorder::new("ep-1", "Orca", true);
+        let mut engine = LiveDictationEngine::new(true);
+        engine.typed_text = "See what the flow looks like.".to_string();
+        engine.last_transcript = engine.typed_text.clone();
+
+        let eval = dictation_core::TurnEvaluation {
+            decision: dictation_core::TurnDecision::WaitMs(900),
+            combined_score: 0.8642,
+            syntactic_score: 0.9,
+            acoustic_eou: Some(0.9123),
+            context_score: 0.6,
+            suppressed_reason: None,
+        };
+        rec.record_turn_eval(&engine.typed_text, &eval, 420, false, Some(1080));
+
+        let snap = rec.snapshot_record("auto_submit", &engine, None, None);
+        assert_eq!(snap.turn_evals.len(), 1);
+        assert_eq!(snap.turn_evals[0].decision, "wait:900ms");
+        assert_eq!(snap.turn_evals[0].acoustic_eou, Some(0.912));
+        assert_eq!(snap.turn_evals[0].countdown_ms, Some(1080));
+        assert_eq!(snap.turn_evals[0].suppressed_reason, None);
+
+        let flushed = rec
+            .build_record("auto_submit", &engine, None, None)
+            .expect("record");
+        assert_eq!(flushed.turn_evals.len(), 1);
+
+        let _ = rec.start_new_episode("auto_submit", "ep-2", "Orca", &engine);
+        let snap2 = rec.snapshot_record("stop", &engine, None, None);
+        assert!(snap2.turn_evals.is_empty());
     }
 }
