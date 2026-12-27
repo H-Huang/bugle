@@ -242,9 +242,14 @@ export default function AnchorPillApp({
           voiceMsgTimerRef.current = null;
         }
         if (evt.state === "listening") {
-          // A fresh listening start (without a late partial from a cancelled session) re-arms voice.
+          // Only a fresh listening start (non-empty start message without a late partial) re-arms voice;
+          // in-flight 15 Hz level ticks (`message: null, partialText: null`) and late partials are ignored.
           if (ignoreCancelledVoiceRef.current) {
-            if (typeof evt.partialText === "string" && evt.partialText.trim()) {
+            const isFreshStart =
+              typeof evt.message === "string" &&
+              evt.message.trim().length > 0 &&
+              !(typeof evt.partialText === "string" && evt.partialText.trim());
+            if (!isFreshStart) {
               return;
             }
             ignoreCancelledVoiceRef.current = false;
@@ -408,6 +413,7 @@ export default function AnchorPillApp({
     (e: React.FormEvent) => {
       e.preventDefault();
       if (voiceState === "listening" || voiceState === "transcribing") {
+        ignoreCancelledVoiceRef.current = true;
         dictationBaseRef.current = null;
         setVoiceState("idle");
         updateMicGlow(0);

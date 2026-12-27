@@ -1757,17 +1757,20 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       if (sections.length === 0 && contexts.length === 0) {
         return null;
       }
+      let awaitedFileName: string | null = null;
       if (inFlightSaveRef.current) {
         if (!opts?.stopAfterSave) {
           return null;
         }
         // Wait for an in-flight manual save to finish so the final timed-recording save
-        // never returns `null` and pretends the session was empty.
-        await inFlightSaveRef.current.catch(() => null);
+        // never returns `null` and reuses any filename created by the earlier save.
+        const prevSummary = await inFlightSaveRef.current.catch(() => null);
+        awaitedFileName = prevSummary?.fileName ?? null;
       }
       setSavingTranscript(true);
       setSaveTranscriptError(null);
-      const savePromise = (async () => {
+      let savePromise: Promise<SavedTranscriptSummary | null> | null = null;
+      savePromise = (async () => {
         try {
           const elapsedSecs =
             opts?.overrideDurationSecs ??
@@ -1793,7 +1796,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             pageContexts: includePageContext ? contexts : null,
             includePageContext,
             durationSecs: elapsedSecs,
-            existingFileName: savedTranscript?.fileName ?? null,
+            existingFileName: awaitedFileName ?? savedTranscript?.fileName ?? null,
           });
           if (!activeRef.current) return summary;
           setSavedTranscript(summary);
@@ -1808,7 +1811,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           setSaveTranscriptError(`Save failed: ${String(err)}`);
           return null;
         } finally {
-          inFlightSaveRef.current = null;
+          if (inFlightSaveRef.current === savePromise) {
+            inFlightSaveRef.current = null;
+          }
           setSavingTranscript(false);
         }
       })();
