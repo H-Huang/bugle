@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { HudCardItem } from "../cards/HudCardItem";
 import { formatHotkey } from "../lib/platform";
@@ -574,5 +574,129 @@ describe("HudCardItem Ask HUD visibility", () => {
       "title",
       "POST webhook to https://hooks.example.com/trigger/123"
     );
+  });
+
+  it("supports Thumbs Up 1-click positive feedback and Thumbs Down chip + note composer", async () => {
+    const onFlagDrop = vi.fn().mockResolvedValue(undefined);
+    const submittedCard = makeCard({
+      id: "dict-submitted-1",
+      source: "live-dictation",
+      title: "Live Dictation",
+      status: "done",
+      markdown: "Ship the release now.",
+      metadata: {
+        appName: "Orca",
+        autoSendStatus: "sent",
+        autoSendTarget: "Orca",
+      },
+    });
+
+    const { rerender } = render(
+      <HudCardItem
+        card={submittedCard}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+        onFlagDrop={onFlagDrop}
+      />
+    );
+
+    // No separate Flag button; Thumbs Up and Thumbs Down sit in the footer underneath the transcript text.
+    expect(
+      screen.queryByRole("button", { name: /Flag or edit dictation/i })
+    ).not.toBeInTheDocument();
+    const bodyText = screen.getByText("Ship the release now.");
+    const footer = screen.getByTestId("dictation-feedback-footer");
+    expect(
+      bodyText.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    const upBtn = screen.getByRole("button", { name: "Thumbs up dictation" });
+    const downBtn = screen.getByRole("button", {
+      name: "Thumbs down or edit dictation",
+    });
+    expect(footer).toContainElement(upBtn);
+    expect(footer).toContainElement(downBtn);
+
+    fireEvent.click(upBtn);
+    await waitFor(() =>
+      expect(onFlagDrop).toHaveBeenCalledWith({
+        cardId: "dict-submitted-1",
+        expectedNote: null,
+        correctedText: null,
+        feedbackTags: ["good"],
+      })
+    );
+
+    // Once positive metadata arrives, renders the emerald Good badge.
+    rerender(
+      <HudCardItem
+        card={{
+          ...submittedCard,
+          metadata: {
+            ...submittedCard.metadata,
+            dictationFlaggedPath: "/tmp/good-1.json",
+            dictationFlaggedTags: ["good"],
+            dictationFeedbackSentiment: "up",
+            dictationFlaggedAudioSecs: 3.2,
+          },
+        }}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+        onFlagDrop={onFlagDrop}
+      />
+    );
+    expect(screen.getByText("Good")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Thumbs up dictation" })
+    ).toHaveAttribute("aria-pressed", "true");
+
+    // Clicking Thumbs Down opens the composer with 3 focused chips and forwards selected tags + note.
+    onFlagDrop.mockClear();
+    fireEvent.click(downBtn);
+
+    const chips = await screen.findByTestId("dictation-feedback-chips");
+    expect(chips).toHaveTextContent("Sent too early");
+    expect(chips).toHaveTextContent("Slow submit");
+    expect(chips).toHaveTextContent("Wrong words");
+
+    fireEvent.click(screen.getByRole("button", { name: "Slow submit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Wrong words" }));
+    fireEvent.change(screen.getByLabelText("Describe what went wrong"), {
+      target: { value: "waited 3s" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Feedback" }));
+
+    await waitFor(() =>
+      expect(onFlagDrop).toHaveBeenCalledWith({
+        cardId: "dict-submitted-1",
+        expectedNote: "waited 3s",
+        correctedText: null,
+        feedbackTags: ["slow_submit", "wrong_words"],
+      })
+    );
+
+    // Once negative metadata arrives, renders the amber Reported badge with tags & duration.
+    rerender(
+      <HudCardItem
+        card={{
+          ...submittedCard,
+          metadata: {
+            ...submittedCard.metadata,
+            dictationFlaggedPath: "/tmp/drop-1.json",
+            dictationFlaggedTags: ["slow_submit", "wrong_words"],
+            dictationFeedbackSentiment: "down",
+            dictationFlaggedAudioSecs: 3.2,
+          },
+        }}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+        onFlagDrop={onFlagDrop}
+      />
+    );
+    expect(
+      screen.getByText(/Reported · Slow submit, Wrong words · 3\.2s/)
+    ).toBeInTheDocument();
   });
 });

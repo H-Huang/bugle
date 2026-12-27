@@ -925,6 +925,197 @@ pub(crate) fn maybe_start_live_dictation(
                 *engine_snapshot_clone.lock() = engine.clone();
             }
             if st.hud_focused.load(Ordering::Relaxed) {
+                // Never deadlock an already-armed external Smart Auto-Submit countdown (or an
+                // explicit "Send now" click on the HUD card) when the user focuses the HUD window
+                // (e.g. glancing at cards or scrolling the Activity Log). Deliver Enter in the
+                // background to the target app/pane without stealing focus from the HUD.
+                let mut hud_can_release_to_standby = auto_fsm.is_external_idle_for_standby();
+                if current_dictates_to_app {
+                    let now_hud = std::time::Instant::now();
+                    let manual_send_now = send_ask_requested_clone.swap(false, Ordering::SeqCst);
+                    let bg_submit_req = if manual_send_now {
+                        let cur_stt_cfg = st.settings.read().stt.clone();
+                        let res = crate::adapters_ext::resolve_dictation_submit_for_window(
+                            &st,
+                            &current_win,
+                            &cur_stt_cfg,
+                        );
+                        let prev_cd = auto_fsm.external_countdown.take();
+                        if prev_cd.is_some() {
+                            set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                        }
+                        auto_fsm.pending_external_keyword = None;
+                        let draft = engine.typed_text.trim().to_string();
+                        if !draft.is_empty() || prev_cd.is_some() {
+                            let target_pid = prev_cd
+                                .as_ref()
+                                .and_then(|cd| cd.target.target_pid)
+                                .or(current_pid);
+                            let orca_pane = prev_cd
+                                .as_ref()
+                                .and_then(|cd| cd.target.orca_pane.clone())
+                                .or_else(|| current_orca_pane.clone());
+                            let final_text = if !draft.is_empty() {
+                                draft
+                            } else {
+                                prev_cd
+                                    .as_ref()
+                                    .map(|cd| cd.typed_text.clone())
+                                    .unwrap_or_default()
+                            };
+                            Some((
+                                target_pid,
+                                orca_pane,
+                                res.submit_key,
+                                final_text,
+                                format!("✓ Sent to {current_display}"),
+                                true,
+                                1.0_f32,
+                                false,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        match auto_fsm.poll_hud_focused_external_action(now_hud) {
+                            dictation_core::HudFocusedExternalAction::BackgroundSubmit(fired) => {
+                                set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                                let final_text = if !engine.typed_text.trim().is_empty() {
+                                    engine.typed_text.trim().to_string()
+                                } else {
+                                    fired.typed_text.clone()
+                                };
+                                Some((
+                                    fired.target.target_pid.or(current_pid),
+                                    fired
+                                        .target
+                                        .orca_pane
+                                        .clone()
+                                        .or_else(|| current_orca_pane.clone()),
+                                    fired.submit_key,
+                                    final_text,
+                                    format!("✓ Auto-sent to {current_display}"),
+                                    false,
+                                    fired.score,
+                                    fired.used_smart_turn,
+                                ))
+                            }
+                            dictation_core::HudFocusedExternalAction::CanReleaseToStandby => {
+                                hud_can_release_to_standby = true;
+                                None
+                            }
+                            dictation_core::HudFocusedExternalAction::KeepWaiting => {
+                                hud_can_release_to_standby = false;
+                                None
+                            }
+                        }
+                    };
+
+                    if let Some((
+                        target_pid,
+                        orca_pane,
+                        submit_key,
+                        final_submitted,
+                        subtitle,
+                        is_manual,
+                        score,
+                        used_smart_turn,
+                    )) = bg_submit_req
+                    {
+                        tracing::info!(
+                            score = format!("{:.2}", score),
+                            smart_turn = used_smart_turn,
+                            manual = is_manual,
+                            target = %current_display,
+                            "external dictation Smart Auto-Submit firing in background while HUD focused"
+                        );
+                        let resolved_target = st.adapter_registry.resolve(&current_win);
+                        let delivered = if resolved_target.submit.submit_key
+                            == hud_sdk::AdapterSubmitKey::AdapterCustom
+                        {
+                            dispatch_submit_via_adapter(
+                                &st.adapter_registry,
+                                &current_win,
+                                orca_pane
+                                    .as_ref()
+                                    .map(|(wt, pk)| (wt.as_str(), pk.as_deref())),
+                            )
+                            .await
+                            .unwrap_or(false)
+                        } else if let Some(pid) = target_pid {
+                            let use_cmd_enter =
+                                submit_key == dictation_core::SubmitKeyKind::CmdReturn;
+                            tokio::task::spawn_blocking(move || {
+                                press_submit_key_in_app(Some(pid), use_cmd_enter, true)
+                            })
+                            .await
+                            .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if delivered {
+                            last_injected_at = Some(std::time::Instant::now());
+                            last_word_injected_at = None;
+                            cancel_pending_turn_eval(&mut pending_turn_eval);
+                            auto_fsm.reset_external_episode();
+                            let audio_for_repro = st.audio.clone();
+                            let auto_pcm = tokio::task::spawn_blocking(move || {
+                                audio_for_repro
+                                    .snapshot_pcm_16khz_tail(dictation_trace::MAX_REPRO_PCM_SAMPLES)
+                                    .map(|p| tail_repro_pcm(&p))
+                                    .ok()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            let auto_prompt = initial_prompt_clone.lock().clone();
+                            if auto_armed {
+                                seal_submitted_dictation_card_only(
+                                    &st,
+                                    &current_card_id,
+                                    &current_display,
+                                    &final_submitted,
+                                    "sent",
+                                    subtitle,
+                                    &trace_clone,
+                                    &engine,
+                                    last_sample_count,
+                                    auto_prompt,
+                                    auto_pcm,
+                                );
+                                stop_clone.store(true, Ordering::Relaxed);
+                                crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                    st.clone(),
+                                    stop_clone.clone(),
+                                );
+                                break;
+                            }
+                            seal_submitted_dictation_and_open_next(
+                                &st,
+                                &mut current_card_id,
+                                &card_id_clone,
+                                &current_display,
+                                &current_meta,
+                                &final_submitted,
+                                "sent",
+                                subtitle,
+                                &trace_clone,
+                                &mut engine,
+                                &typed_clone,
+                                &engine_snapshot_clone,
+                                last_sample_count,
+                                auto_prompt,
+                                auto_pcm,
+                            );
+                            episode_start_sample = last_sample_count;
+                            hud_was_focused = true;
+                            last_active_pass_finished_at = None;
+                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                            continue;
+                        }
+                        hud_can_release_to_standby = true;
+                    }
+                }
                 // If this is an auto-armed external session and the user focused the HUD's
                 // PromptBar (or left the HUD focused past the idle standby timeout), release
                 // the external session back to VAD standby immediately instead of holding the
@@ -937,7 +1128,7 @@ pub(crate) fn maybe_start_live_dictation(
                         .stt
                         .always_on_idle_standby_secs
                         .clamp(2, 30);
-                    let idle_timed_out = auto_fsm.is_external_idle_for_standby()
+                    let idle_timed_out = hud_can_release_to_standby
                         && auto_armed_last_activity_at.elapsed()
                             >= std::time::Duration::from_secs(standby_secs);
                     if prompt_bar_wants_mic || idle_timed_out {

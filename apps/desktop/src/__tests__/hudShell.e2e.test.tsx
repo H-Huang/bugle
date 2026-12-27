@@ -579,7 +579,7 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     expect(screen.getByText("Audit Loop")).toBeInTheDocument();
   });
 
-  it("merges Flag and Edit on dictation cards into a single composer that saves transcript edits, diff, and note", async () => {
+  it("merges Thumbs Down and Edit on dictation cards into a single composer that saves transcript edits, diff, and note", async () => {
     const user = userEvent.setup({ delay: null });
     mockApi.flagDictationDrop.mockResolvedValue({
       jsonPath: "/tmp/drop-card-flag-1.json",
@@ -615,20 +615,23 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     render(<App />);
     await screen.findByText("restart call lima for inter gravity");
 
-    // Only one unified Flag button exists (no separate Fix/Pencil button)
-    const flagBtn = screen.getByRole("button", {
-      name: /Flag or edit dictation/i,
+    // Thumbs up + Thumbs down buttons exist (no separate Fix/Pencil or Flag button)
+    expect(
+      screen.getByRole("button", { name: /Thumbs up dictation/i })
+    ).toBeInTheDocument();
+    const downBtn = screen.getByRole("button", {
+      name: /Thumbs down or edit dictation/i,
     });
     expect(
       screen.queryByRole("button", { name: /Fix transcript/i })
     ).not.toBeInTheDocument();
 
-    await user.click(flagBtn);
+    await user.click(downBtn);
     await screen.findByTestId("dictation-flag-composer");
 
-    // Initially shows "Save Flag"; editing the transcript switches it to "Save Flag & Diff"
+    // Initially shows "Save Feedback"; editing the transcript switches it to "Save Feedback & Diff"
     expect(
-      screen.getByRole("button", { name: /^Save Flag$/i })
+      screen.getByRole("button", { name: /^Save Feedback$/i })
     ).toBeInTheDocument();
 
     const transcriptBox = screen.getByLabelText("Edit transcript");
@@ -636,10 +639,12 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     await user.clear(transcriptBox);
     await user.type(transcriptBox, "restart Colima for Antigravity");
 
-    const noteInput = screen.getByLabelText("What went wrong");
+    const noteInput = screen.getByLabelText("Describe what went wrong");
     await user.type(noteInput, "misheard Colima and Antigravity");
 
-    const saveBtn = screen.getByRole("button", { name: /Save Flag & Diff/i });
+    const saveBtn = screen.getByRole("button", {
+      name: /Save Feedback & Diff/i,
+    });
     await user.click(saveBtn);
 
     await waitFor(() => {

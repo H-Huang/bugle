@@ -537,6 +537,8 @@ export interface HudCardContextMetadata {
   dictationDroppedWords?: string[] | null;
   dictationFlaggedPath?: string | null;
   dictationFlaggedNote?: string | null;
+  dictationFlaggedTags?: string[] | null;
+  dictationFeedbackSentiment?: "up" | "down" | null;
   dictationFlaggedAudioSecs?: number | null;
   autoSendTotalMs?: number | null;
   autoSendStartedAtMs?: number | null;
@@ -561,6 +563,7 @@ export interface DictationReproSummary {
   passCount: number;
   reprosDir: string;
   edited?: boolean;
+  feedbackTags?: string[];
 }
 
 export interface HudCard {
