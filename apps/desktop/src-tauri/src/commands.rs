@@ -369,6 +369,7 @@ pub(crate) async fn pick_local_path(
         }
         #[cfg(target_os = "windows")]
         {
+            let _ = &prompt_text;
             let ps = if pick_dir {
                 "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
             } else {

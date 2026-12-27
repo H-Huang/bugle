@@ -196,7 +196,7 @@ jobs:
       - name: Ensure cached ort-sys matches present ONNX Runtime libs
         run: |
           if ! find "${HOME}/Library/Caches/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
-            rm -rf target/debug/build/ort-sys-*
+            rm -rf target/debug/build/ort-sys-* target/debug/.fingerprint/ort-sys-* target/debug/deps/libort_sys*
           fi
       - name: Workspace Clippy (-D warnings)
         run: cargo cl-all
@@ -219,6 +219,8 @@ jobs:
     env:
       # Disable incremental compilation in CI: faster non-incremental codegen & smaller rust-cache.
       CARGO_INCREMENTAL: 0
+      # Keep ort-sys ONNX Runtime cache inside the workspace so container HOME differences never split caches.
+      XDG_CACHE_HOME: ${{ github.workspace }}/.cache
       # Use lld (~5x faster & lower peak RAM than GNU ld when linking workspace test binaries).
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
@@ -230,12 +232,12 @@ jobs:
       - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
         uses: actions/cache@v4
         with:
-          path: ~/.cache/ort.pyke.io
-          key: ort-sys-linux-${{ hashFiles('Cargo.lock') }}
+          path: ${{ github.workspace }}/.cache/ort.pyke.io
+          key: ort-sys-linux-v2-${{ hashFiles('Cargo.lock') }}
       - name: Ensure cached ort-sys matches present ONNX Runtime libs
         run: |
-          if ! find "${HOME}/.cache/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
-            rm -rf target/debug/build/ort-sys-*
+          if ! find "${XDG_CACHE_HOME}/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
+            rm -rf target/debug/build/ort-sys-* target/debug/.fingerprint/ort-sys-* target/debug/deps/libort_sys*
           fi
       # Match `cargo t` (`--lib --tests`) on Linux/Windows so Clippy and Test share the exact
       # dependency/feature graph without recompiling unused bins/examples (`hud-llm-worker` llama.cpp CMake).
@@ -285,7 +287,7 @@ jobs:
           $ortDir = Join-Path $env:LOCALAPPDATA "ort.pyke.io"
           $found = if (Test-Path $ortDir) { Get-ChildItem -Path $ortDir -Recurse -Filter "*onnxruntime*" -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
           if (-not $found) {
-            Get-ChildItem -Path "target/debug/build/ort-sys-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+            Get-ChildItem -Path "target/debug/build/ort-sys-*", "target/debug/.fingerprint/ort-sys-*", "target/debug/deps/libort_sys*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
           }
       - name: Workspace Clippy (--lib --tests, -D warnings)
         run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings

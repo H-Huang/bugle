@@ -7,8 +7,10 @@ use context_engine::{
     is_browser_app_name, is_meeting_window, routing::tool_router::resolve_voice_app_dictate,
 };
 use parking_lot::Mutex;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use perception::configure_anchor_window;
 #[cfg(target_os = "macos")]
-use perception::{configure_anchor_window, show_anchor_window_without_focus};
+use perception::show_anchor_window_without_focus;
 use perception::{
     activate_app_by_pid, extract_window_ax_text, inspect_selected_text, inspect_text_at_position,
     DefaultOcrEngine, DefaultScreenCapturer, OcrEngine, SelectedTextInfo,
