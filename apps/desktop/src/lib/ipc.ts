@@ -869,7 +869,7 @@ export const api = {
     void lastKnownCompactMode;
   },
   setSettingsWindowExpanded: async (expanded: boolean) => {
-    if (!expanded && lastKnownCompactMode) {
+    if (!expanded && (lastKnownCompactMode || !savedPreSettingsSize)) {
       savedPreSettingsSize = null;
       return;
     }

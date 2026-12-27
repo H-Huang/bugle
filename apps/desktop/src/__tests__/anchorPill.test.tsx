@@ -429,4 +429,91 @@ describe("AnchorPillApp", () => {
     });
     expect(input.value).toBe("My typed question");
   });
+
+  it("ignores in-flight 15Hz level ticks and late finalText after manual typing or submit while listening", async () => {
+    let voiceHandler: ((evt: AnchorPillVoiceEvent) => void) | null = null;
+    mockedApi.onAnchorPillVoice.mockImplementationOnce(async (cb) => {
+      voiceHandler = cb;
+      return () => {};
+    });
+
+    const expanded: AnchorPillPayload = {
+      ...AMBIENT_PAYLOAD,
+      expanded: true,
+    };
+    mockedApi.anchorPillAsk.mockResolvedValueOnce({
+      ...expanded,
+      activeQuestion: "Typed while listening",
+      answerMarkdown: "Answered.",
+    });
+
+    render(<AnchorPillApp initialPayload={expanded} />);
+    const input = screen.getByPlaceholderText(
+      "Ask a follow-up about this page…"
+    ) as HTMLInputElement;
+    await waitFor(() => {
+      expect(voiceHandler).not.toBeNull();
+    });
+
+    // Start listening
+    act(() => {
+      voiceHandler?.({
+        state: "listening",
+        level: 0.1,
+        message: "Listening — speak now",
+      });
+    });
+
+    // User types manually -> cancels dictation
+    fireEvent.change(input, { target: { value: "Typed while listening" } });
+    expect(mockedApi.anchorPillCancelDictation).toHaveBeenCalledTimes(1);
+
+    // In-flight 15Hz audio meter tick (`message` omitted, `partialText` omitted) must NOT re-arm voice
+    act(() => {
+      voiceHandler?.({
+        state: "listening",
+        level: 0.35,
+      });
+    });
+    // Followed by late partialText and late idle finalText from the cancelled session
+    act(() => {
+      voiceHandler?.({
+        state: "listening",
+        level: 0.2,
+        partialText: "stale mic audio",
+      });
+      voiceHandler?.({
+        state: "idle",
+        level: 0,
+        finalText: "stale mic final",
+      });
+    });
+    expect(input.value).toBe("Typed while listening");
+
+    // Genuine fresh listening session (`message` present, no partialText) re-arms voice
+    act(() => {
+      voiceHandler?.({
+        state: "listening",
+        level: 0.05,
+        message: "Listening — tap mic to stop",
+      });
+    });
+
+    // User hits Enter to submit while listening -> cancels dictation and clears input
+    fireEvent.submit(input.closest("form")!);
+    await waitFor(() => {
+      expect(mockedApi.anchorPillCancelDictation).toHaveBeenCalledTimes(2);
+    });
+    expect(input.value).toBe("");
+
+    // Late idle finalText after submit must NOT repopulate the cleared input
+    act(() => {
+      voiceHandler?.({
+        state: "idle",
+        level: 0,
+        finalText: "late trailing words",
+      });
+    });
+    expect(input.value).toBe("");
+  });
 });

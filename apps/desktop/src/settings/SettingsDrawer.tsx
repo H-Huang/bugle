@@ -116,7 +116,7 @@ const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
 
 const DEFAULT_ANCHOR_LOCAL_MODEL = {
   provider: "embedded" as ProviderKind,
-  model: "qwen3.5-4b-q4",
+  model: "qwen2.5-1.5b-q4",
   baseUrl: null as string | null,
   temperature: 0.2,
   maxTokens: 480,
@@ -166,7 +166,7 @@ const PRIMARY_MODEL_PRESETS: Record<ProviderKind, string[]> = {
   gemini: ["gemini-2.5-flash", "gemini-2.5-pro"],
   ollama: ["qwen2.5vl:7b", "llama3.2-vision:11b"],
   openAiCompatible: ["gpt-4o"],
-  embedded: ["qwen3.5-4b-q4", "qwen3.5-2b-q4", "qwen3.5-0.8b-q4"],
+  embedded: ["qwen2.5-1.5b-q4", "qwen2.5-0.5b-q4", "qwen2.5-3b-q4"],
 };
 
 const SHORTCUT_DEFINITIONS: Array<{
@@ -2154,7 +2154,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                     if (nextProvider === "embedded") {
                                       updateLocalModel({
                                         provider: "embedded",
-                                        model: "qwen3.5-4b-q4",
+                                        model: "qwen2.5-1.5b-q4",
                                         baseUrl: null,
                                       });
                                     } else {
@@ -2225,35 +2225,35 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                     ? embeddedLlmModels
                                     : [
                                         {
-                                          id: "qwen3.5-0.8b-q4",
+                                          id: "qwen2.5-0.5b-q4",
                                           label:
-                                            "Qwen3.5 0.8B (Ultra-Light, ~508 MB)",
+                                            "Qwen2.5 0.5B (Ultra-Light, ~491 MB)",
                                           filename:
-                                            "Qwen3.5-0.8B-Q4_K_M.gguf",
-                                          sizeMb: 508,
+                                            "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                                          sizeMb: 491,
                                           recommended: false,
                                           downloaded: false,
                                           path: "",
                                         },
                                         {
-                                          id: "qwen3.5-2b-q4",
+                                          id: "qwen2.5-1.5b-q4",
                                           label:
-                                            "Qwen3.5 2B (Compact, ~1.2 GB)",
+                                            "Qwen2.5 1.5B (Recommended, ~1.1 GB)",
                                           filename:
-                                            "Qwen3.5-2B-Q4_K_M.gguf",
-                                          sizeMb: 1222,
-                                          recommended: false,
-                                          downloaded: false,
-                                          path: "",
-                                        },
-                                        {
-                                          id: "qwen3.5-4b-q4",
-                                          label:
-                                            "Qwen3.5 4B (Recommended, ~2.6 GB)",
-                                          filename:
-                                            "Qwen3.5-4B-Q4_K_M.gguf",
-                                          sizeMb: 2614,
+                                            "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                                          sizeMb: 1120,
                                           recommended: true,
+                                          downloaded: false,
+                                          path: "",
+                                        },
+                                        {
+                                          id: "qwen2.5-3b-q4",
+                                          label:
+                                            "Qwen2.5 3B (Higher Quality, ~2.1 GB)",
+                                          filename:
+                                            "qwen2.5-3b-instruct-q4_k_m.gguf",
+                                          sizeMb: 2100,
+                                          recommended: false,
                                           downloaded: false,
                                           path: "",
                                         },

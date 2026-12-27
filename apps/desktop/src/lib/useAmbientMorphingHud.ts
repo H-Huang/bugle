@@ -345,6 +345,7 @@ export function useAmbientMorphingHud({
     async (question: string) => {
       const trimmed = question.trim();
       if (!trimmed) return;
+      askReqSeqRef.current += 1;
       stateEpochRef.current += 1;
       setAmbientSuggestion(null);
       try {
