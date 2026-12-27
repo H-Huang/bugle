@@ -841,14 +841,10 @@ pub fn should_drop_decode_loop_segment_with_speech_confirmation(
             return true;
         }
     }
-    if seg_token_count >= 20
+    seg_token_count >= 20
         && seg_dur_ms >= 500
         && tokens_per_sec >= 28.0
         && seg_avg_prob.unwrap_or(0.0) < 0.72
-    {
-        return true;
-    }
-    false
 }
 
 fn normalize_segment_key(text: &str) -> String {
