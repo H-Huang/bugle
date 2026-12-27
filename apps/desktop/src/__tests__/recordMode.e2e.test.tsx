@@ -756,4 +756,56 @@ describe("Record Mode End-to-End UI Workflows", () => {
       ].join("\n")
     );
   });
+
+  it("preserves flagged excerpts on live interim rows when subsequent finalized transcripts arrive", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    // Stream a standalone live interim utterance and highlight a phrase on it
+    emitHudEvent({
+      type: "callTranscriptInterim",
+      data: {
+        speaker: "system",
+        text: "We need to check the quorum timeout on leader election.",
+        latencyMs: 38,
+      },
+    });
+    const interimText = await screen.findByText(
+      /quorum timeout on leader election/i
+    );
+    const textNode = interimText.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 21);
+    range.setEnd(textNode, 35);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    fireEvent.mouseUp(document);
+
+    // Flag the highlighted phrase on the live interim row
+    const flagBtn = await screen.findByRole("button", { name: "Flag" });
+    await user.click(flagBtn);
+
+    // Verify 1 flag is attached
+    expect(
+      await screen.findAllByRole("button", { name: "Flagged (1)" })
+    ).toHaveLength(2);
+    expect(
+      screen.getByText(/1 flagged excerpt attached to your next question/i)
+    ).toBeInTheDocument();
+
+    // Now a finalized segment arrives — the synthetic interim flag MUST survive!
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("seg-final-1", 2_000, "We need to check the quorum timeout on leader election."),
+    });
+    await screen.findByText("We need to check the quorum timeout on leader election.");
+    expect(
+      screen.getAllByRole("button", { name: "Flagged (1)" })
+    ).toHaveLength(2);
+    expect(
+      screen.getByText(/1 flagged excerpt attached to your next question/i)
+    ).toBeInTheDocument();
+  });
 });

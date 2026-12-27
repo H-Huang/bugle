@@ -1280,7 +1280,7 @@ impl ContextStore {
                 // starve rolling capture into deleting 100% of newly captured unpinned keyframes.
                 let mut total_bytes: u64 = tx
                     .query_row(
-                        "SELECT COALESCE(SUM(frame_bytes), 0) FROM snapshots WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL",
+                        "SELECT COALESCE(SUM(frame_bytes), 0) FROM snapshots WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0",
                         [],
                         |r| r.get::<_, i64>(0),
                     )
@@ -1805,8 +1805,9 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_snapshots_ts ON snapshots(ts_ms);
         CREATE INDEX IF NOT EXISTS idx_snapshots_ts_frame_bytes ON snapshots(ts_ms, frame_bytes);
         CREATE INDEX IF NOT EXISTS idx_snapshots_session ON snapshots(pinned_session_id);
-        CREATE INDEX IF NOT EXISTS idx_snapshots_unpinned_frames
-            ON snapshots(ts_ms, frame_bytes)
+        DROP INDEX IF EXISTS idx_snapshots_unpinned_frames;
+        CREATE INDEX IF NOT EXISTS idx_snapshots_unpinned_frames_ts
+            ON snapshots(pinned_session_id, ts_ms)
             WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0;
 
         CREATE TABLE IF NOT EXISTS transcripts (
@@ -2987,6 +2988,48 @@ mod tests {
             assert_eq!(jsonl_mode, 0o600);
             assert_eq!(manifest_mode, 0o600);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_queries_use_partial_unpinned_frames_index_without_temp_btree() {
+        let dir = std::env::temp_dir().join(format!("hud-eqp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContextStore::new(10, 10, dir.join("latest.json"));
+        let conn = store.db.lock();
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .flatten()
+                .collect();
+            details.join(" | ")
+        };
+
+        let sum_plan = explain(
+            "SELECT COALESCE(SUM(frame_bytes), 0) FROM snapshots \
+             WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0",
+        );
+        let evict_plan = explain(
+            "SELECT id, frame_path, frame_bytes FROM snapshots \
+             WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0 \
+             ORDER BY ts_ms ASC, rowid ASC",
+        );
+        assert!(
+            sum_plan.contains("idx_snapshots_unpinned_frames_ts"),
+            "SUM query should use partial index, got: {sum_plan}"
+        );
+        assert!(
+            evict_plan.contains("idx_snapshots_unpinned_frames_ts"),
+            "eviction query should use partial index, got: {evict_plan}"
+        );
+        assert!(
+            !evict_plan.contains("TEMP B-TREE"),
+            "eviction query must stream in index order without temp B-tree sort, got: {evict_plan}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
