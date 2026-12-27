@@ -5,3 +5,7 @@ accb4b711336708d9a026dc222c5ea1657049fd5:crates/shared-types/src/redact.rs:jwt:3
 7f4d48a2cde8d88822036dce31e57d2cd0daf26b:apps/docs/src/content/docs/surfaces/record-and-dashcam.mdx:generic-api-key:34
 # Historical comment in this file that echoed the docs prose bullet above:
 afa59b0deef9a2d662cc5b263618734b2ec2bca2:.gitleaksignore:generic-api-key:4
+# Synthetic redaction unit-test fixtures (fake sk-proj-... and jwt.io example token):
+9513479f1741c0b91261b48818806c2fc79eedd8:crates/context-engine/src/memory/store.rs:generic-api-key:2915
+9513479f1741c0b91261b48818806c2fc79eedd8:crates/hud-devtools/src/dictation_trace.rs:generic-api-key:2189
+9513479f1741c0b91261b48818806c2fc79eedd8:crates/hud-devtools/src/dictation_trace.rs:jwt:2191

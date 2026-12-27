@@ -160,7 +160,7 @@ pub fn configure_anchor_pill_window(app: &AppHandle, exclude_from_capture: bool)
         let _ = win.set_skip_taskbar(true);
         if let Ok(hwnd) = win.hwnd() {
             unsafe {
-                configure_anchor_window(hwnd.0 as *mut std::ffi::c_void, exclude_from_capture);
+                configure_anchor_window(hwnd.0, exclude_from_capture);
             }
         }
     }

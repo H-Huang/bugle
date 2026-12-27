@@ -616,7 +616,7 @@ pub(crate) fn apply_window_platform_flags(app: &AppHandle, window: &WebviewWindo
         if let Ok(hwnd) = window.hwnd() {
             unsafe {
                 configure_hud_window(
-                    hwnd.0 as *mut std::ffi::c_void,
+                    hwnd.0,
                     settings.exclude_from_capture,
                     true,
                 );
