@@ -740,7 +740,7 @@ mod tests {
         let picked = resolve_external_target_window(
             cached_ext.clone(),
             Some(recent_ext.clone()),
-            &[recent_ext.clone()],
+            std::slice::from_ref(&recent_ext),
             own_pid,
         );
         assert_eq!(picked.as_ref().map(|w| w.app_name.as_str()), Some("Google Chrome"));
@@ -749,7 +749,7 @@ mod tests {
         let picked = resolve_external_target_window(
             self_win.clone(),
             Some(cached_ext.clone()),
-            &[recent_ext.clone()],
+            std::slice::from_ref(&recent_ext),
             own_pid,
         );
         assert_eq!(picked.as_ref().map(|w| w.app_name.as_str()), Some("Google Chrome"));
