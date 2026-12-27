@@ -408,7 +408,12 @@ pub fn evaluate_active_tools(
 
     let (scenario, mut dictate_ready, mut transcript_recommended, mut meeting_mic_recommended, brief_ready, mut reason) =
         if meeting_signal && is_coding_or_text && !focused_is_meeting {
+            let adapter_forbids_dictate = !explicit_type
+                && signals
+                    .adapter_hint
+                    .is_some_and(|h| h.is_shell_command_translate || h.is_speech_disabled);
             let allow_dictate = !explicit_ask
+                && !adapter_forbids_dictate
                 && (app_allows_dictate
                     || (signals.voice_app_routing.mode != VoiceRoutingMode::SelectedAppsOnly
                         && is_coding_or_text));
@@ -900,5 +905,40 @@ mod tests {
         assert!(!state.meeting_mic_recommended);
         assert!(!state.dictate_ready);
         assert_eq!(state.voice_hotkey_action, VoiceHotkeyAction::DictateHud);
+    }
+
+    #[test]
+    fn active_call_does_not_override_shell_command_translate_or_disabled_adapter() {
+        let base_win = win("Terminal", "zsh — ~/mycode", None);
+
+        let shell_sig = ContextSignals {
+            focused_window: base_win.clone(),
+            recent_system_speech: true,
+            adapter_hint: Some(AdapterRouteHint {
+                is_shell_command_translate: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let shell_state = evaluate_active_tools(&shell_sig, &ToolOverrides::default());
+        assert!(
+            !shell_state.dictate_ready,
+            "raw shell terminal with CommandTranslate must stay non-dictating during active call"
+        );
+
+        let disabled_sig = ContextSignals {
+            focused_window: base_win,
+            recent_system_speech: true,
+            adapter_hint: Some(AdapterRouteHint {
+                is_speech_disabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let disabled_state = evaluate_active_tools(&disabled_sig, &ToolOverrides::default());
+        assert!(
+            !disabled_state.dictate_ready,
+            "speech-disabled adapter must stay non-dictating during active call"
+        );
     }
 }

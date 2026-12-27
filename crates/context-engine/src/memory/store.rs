@@ -248,25 +248,19 @@ impl ContextStore {
     }
 
     pub fn push_snapshot(&self, snapshot: ContextSnapshot) -> PathBuf {
-        {
-            let mut guard = self.snapshots.write();
-            if guard.len() >= self.max_snapshots {
-                guard.pop_front();
-            }
-            guard.push_back(snapshot.clone());
-        }
-
         // Persist to SQLite WAL + FTS5 (excluding bulky base64 thumbnail & redacted content)
-        let mut persisted = snapshot;
+        let mut persisted = snapshot.clone();
         persisted.screenshot_thumb_base64 = None;
         let frame_bytes = persisted
             .screenshot_path
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
             .unwrap_or(0);
-        if let Ok(json) = serde_json::to_string(&persisted) {
-            let write_seq = {
-                let conn = self.db.lock();
+        let serialized_json = serde_json::to_string(&persisted).ok();
+
+        let write_seq = {
+            let conn = self.db.lock();
+            if let Some(ref json) = serialized_json {
                 let pinned_session_id =
                     self.active_session.read().as_ref().map(|s| s.id.clone());
                 let ts_ms = persisted.timestamp.timestamp_millis();
@@ -317,13 +311,26 @@ impl ContextStore {
                     }
                     Ok(())
                 });
-                self.latest_json_seq.fetch_add(1, Ordering::SeqCst) + 1
-            };
+            }
+            // Update the hot RAM ring under `self.db.lock()` so concurrent `clear_all_unpinned`
+            // and `push_snapshot` calls serialize identically across SQLite, RAM ring, and `latest.json`.
+            {
+                let mut guard = self.snapshots.write();
+                if guard.len() >= self.max_snapshots {
+                    guard.pop_front();
+                }
+                guard.push_back(snapshot);
+            }
+            serialized_json
+                .as_ref()
+                .map(|_| self.latest_json_seq.fetch_add(1, Ordering::SeqCst) + 1)
+        };
 
+        if let (Some(seq), Some(json)) = (write_seq, serialized_json.as_deref()) {
             // Atomic sibling write for latest.json outside the SQLite lock so external MCP
             // readers stay 100% compatible without blocking DB reads/writes on disk rename I/O,
             // serialized with monotonic sequence checking so older writers cannot clobber newer ones.
-            self.write_latest_json_ordered(write_seq, Some(&json));
+            self.write_latest_json_ordered(seq, Some(json));
         }
 
         self.latest_json_path.clone()
@@ -426,16 +433,9 @@ impl ContextStore {
 
     pub fn push_transcript(&self, mut segment: TranscriptSegment) {
         segment.text = shared_types::redact::redact_secrets_and_pii(&segment.text);
-        {
-            let mut guard = self.transcripts.write();
-            if guard.len() >= self.max_transcripts {
-                guard.pop_front();
-            }
-            guard.push_back(segment.clone());
-        }
-
-        if let Ok(json) = serde_json::to_string(&segment) {
-            let conn = self.db.lock();
+        let serialized = serde_json::to_string(&segment).ok();
+        let conn = self.db.lock();
+        if let Some(json) = serialized {
             let pinned_session_id = self.active_session.read().as_ref().map(|s| s.id.clone());
             let id_str = segment.id.to_string();
             let ts_ms = segment.timestamp.timestamp_millis();
@@ -476,6 +476,11 @@ impl ContextStore {
                 Ok(())
             });
         }
+        let mut guard = self.transcripts.write();
+        if guard.len() >= self.max_transcripts {
+            guard.pop_front();
+        }
+        guard.push_back(segment);
     }
 
     pub fn recent_transcripts(&self, limit: usize) -> Vec<TranscriptSegment> {
@@ -487,48 +492,41 @@ impl ContextStore {
     }
 
     pub fn clear_transcripts(&self) {
-        let cleared_ok = {
-            let conn = self.db.lock();
-            let tx_ok = with_immediate_tx(&conn, |tx| {
-                tx.execute(
-                    "DELETE FROM memory_fts WHERE rowid IN (
-                        SELECT m.fts_rowid FROM fts_item_map m
-                        JOIN transcripts t ON t.id = m.item_id
-                        WHERE m.kind = 'transcript' AND t.pinned_session_id IS NULL
-                    )",
-                    [],
-                )?;
-                tx.execute(
-                    "DELETE FROM fts_item_map WHERE kind = 'transcript' AND item_id IN (
-                        SELECT id FROM transcripts WHERE pinned_session_id IS NULL
-                    )",
-                    [],
-                )?;
-                tx.execute(
-                    "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
-                    [],
-                )?;
-                Ok(())
-            })
-            .is_ok();
-            let pinned_ids: std::collections::HashSet<String> = if tx_ok {
-                conn.prepare("SELECT id FROM transcripts WHERE pinned_session_id IS NOT NULL")
-                    .ok()
-                    .and_then(|mut s| {
-                        s.query_map([], |r| r.get::<_, String>(0))
-                            .ok()
-                            .map(|it| it.flatten().collect())
-                    })
-                    .unwrap_or_default()
-            } else {
-                std::collections::HashSet::new()
-            };
-            (tx_ok, pinned_ids)
-        };
-        if !cleared_ok.0 {
+        let conn = self.db.lock();
+        let tx_ok = with_immediate_tx(&conn, |tx| {
+            tx.execute(
+                "DELETE FROM memory_fts WHERE rowid IN (
+                    SELECT m.fts_rowid FROM fts_item_map m
+                    JOIN transcripts t ON t.id = m.item_id
+                    WHERE m.kind = 'transcript' AND t.pinned_session_id IS NULL
+                )",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM fts_item_map WHERE kind = 'transcript' AND item_id IN (
+                    SELECT id FROM transcripts WHERE pinned_session_id IS NULL
+                )",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM transcripts WHERE pinned_session_id IS NULL",
+                [],
+            )?;
+            Ok(())
+        })
+        .is_ok();
+        if !tx_ok {
             return;
         }
-        let pinned_ids = cleared_ok.1;
+        let pinned_ids: std::collections::HashSet<String> = conn
+            .prepare("SELECT id FROM transcripts WHERE pinned_session_id IS NOT NULL")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
         let mut guard = self.transcripts.write();
         if pinned_ids.is_empty() {
             guard.clear();
@@ -621,6 +619,25 @@ impl ContextStore {
                     .optional()
                     .ok()
                     .flatten();
+
+                // Update RAM rings while holding `self.db.lock()` so concurrent `push_snapshot` /
+                // `push_transcript` cannot interleave between DB clear and ring clear.
+                {
+                    let mut snaps = self.snapshots.write();
+                    if pinned_snap_ids.is_empty() {
+                        snaps.clear();
+                    } else {
+                        snaps.retain(|s| pinned_snap_ids.contains(&s.id.to_string()));
+                    }
+                }
+                {
+                    let mut trs = self.transcripts.write();
+                    if pinned_tr_ids.is_empty() {
+                        trs.clear();
+                    } else {
+                        trs.retain(|t| pinned_tr_ids.contains(&t.id.to_string()));
+                    }
+                }
             }
             let seq = self.latest_json_seq.fetch_add(1, Ordering::SeqCst) + 1;
             (tx_ok, seq)
@@ -654,23 +671,6 @@ impl ContextStore {
         }
         // Remove or refresh `latest.json` so cleared unpinned context cannot linger for MCP readers.
         self.write_latest_json_ordered(clear_seq, newest_pinned_json.as_deref());
-
-        {
-            let mut snaps = self.snapshots.write();
-            if pinned_snap_ids.is_empty() {
-                snaps.clear();
-            } else {
-                snaps.retain(|s| pinned_snap_ids.contains(&s.id.to_string()));
-            }
-        }
-        {
-            let mut trs = self.transcripts.write();
-            if pinned_tr_ids.is_empty() {
-                trs.clear();
-            } else {
-                trs.retain(|t| pinned_tr_ids.contains(&t.id.to_string()));
-            }
-        }
     }
 
     /// Retroactively updates `speaker_label` on all stored transcripts belonging to `speaker_id`.
@@ -1432,7 +1432,25 @@ impl ContextStore {
 
     fn delete_if_inside_frames_dir(&self, path_str: &str) -> bool {
         let p = Path::new(path_str);
-        if p.starts_with(&self.frames_dir) {
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        let Ok(frames_canon) = std::fs::canonicalize(&self.frames_dir) else {
+            return false;
+        };
+        // Reject symlinks so a symlink placed inside `frames_dir` cannot unlink files outside it.
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        let Ok(parent) = p.parent().ok_or(()).and_then(|d| std::fs::canonicalize(d).map_err(|_| ())) else {
+            return false;
+        };
+        if parent.starts_with(&frames_canon) {
             return std::fs::remove_file(p).is_ok();
         }
         false
@@ -1577,8 +1595,12 @@ impl ContextStore {
         let cutoff_ms = Utc::now().timestamp_millis()
             - (max_age_days.clamp(1, 3650) as i64).saturating_mul(86_400_000);
         let conn = self.db.lock();
-        let pruned = super::dev_telemetry::prune_dev_telemetry(&conn, cutoff_ms)?;
-        let _ = super::work_traces::prune_work_traces(&conn, cutoff_ms);
+        let mut pruned = (0usize, 0usize);
+        with_immediate_tx(&conn, |tx| {
+            pruned = super::dev_telemetry::prune_dev_telemetry(tx, cutoff_ms)?;
+            let _ = super::work_traces::prune_work_traces(tx, cutoff_ms)?;
+            Ok(())
+        })?;
         Ok(pruned)
     }
 
@@ -2854,5 +2876,100 @@ mod tests {
         let short = clean_screen_excerpt(raw, 20);
         assert!(short.ends_with('…'));
         assert!(short.chars().count() <= 21);
+    }
+
+    #[test]
+    fn delete_if_inside_frames_dir_rejects_traversal_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("hud-frames-guard-{}", Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("hud-frames-out-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let store = ContextStore::new(4, 4, dir.join("latest.json"));
+        let frames_dir = store.frames_dir().to_path_buf();
+        std::fs::create_dir_all(&frames_dir).unwrap();
+
+        let inside_file = frames_dir.join("ok.jpg");
+        let outside_file = outside.join("victim.jpg");
+        std::fs::write(&inside_file, b"ok").unwrap();
+        std::fs::write(&outside_file, b"keep").unwrap();
+
+        // Reject `..` traversal path even if lexical prefix looks like frames_dir.
+        let traversal = format!("{}/../outside.jpg", frames_dir.display());
+        assert!(!store.delete_if_inside_frames_dir(&traversal));
+
+        #[cfg(unix)]
+        {
+            let link = frames_dir.join("evil-link.jpg");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            assert!(!store.delete_if_inside_frames_dir(link.to_str().unwrap()));
+            assert!(outside_file.exists(), "symlink target outside frames_dir must remain");
+        }
+
+        // Legitimate file inside frames_dir is deleted.
+        assert!(store.delete_if_inside_frames_dir(inside_file.to_str().unwrap()));
+        assert!(!inside_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn trace_export_scrubs_workspace_project_omits_friction_flag_text_and_sets_private_perms() {
+        let dir = std::env::temp_dir().join(format!("hud-trace-sec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContextStore::new(4, 4, dir.join("latest.json"));
+
+        let ep_id = store
+            .record_work_event(&crate::WorkEventInput {
+                ts_ms: 1_700_000_000_000,
+                kind: "friction".to_string(),
+                source: "dev".to_string(),
+                app_name: "Cursor".to_string(),
+                window_title: Some("secret.rs".to_string()),
+                context_label: None,
+                url: None,
+                workspace_project: Some("/Users/alice/private-repo".to_string()),
+                trigger_action: None,
+                summary: "Spoken secret draft text".to_string(),
+                ref_table: None,
+                ref_id: None,
+                metadata: serde_json::json!({}),
+            })
+            .expect("record friction event");
+        store
+            .update_work_episode_share_state(&ep_id, "approved", Some("usr_test123"))
+            .expect("approve");
+
+        let exports_root = dir.join("exports");
+        let res = store
+            .export_approved_work_traces(
+                &exports_root,
+                "usr_test123",
+                "google",
+                &crate::TraceExportOptions {
+                    include_dictation_text: false,
+                    scrub_pii_and_paths: true,
+                },
+            )
+            .expect("export");
+        let jsonl = std::fs::read_to_string(&res.jsonl_path).unwrap();
+        assert!(!jsonl.contains("/Users/alice"), "workspace_project must be scrubbed");
+        assert!(jsonl.contains("~/private-repo"));
+        assert!(!jsonl.contains("Spoken secret draft text"), "friction text must be omitted");
+        assert!(jsonl.contains("[TEXT_OMITTED]"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&res.export_dir).unwrap().permissions().mode() & 0o777;
+            let jsonl_mode = std::fs::metadata(&res.jsonl_path).unwrap().permissions().mode() & 0o777;
+            let manifest_mode = std::fs::metadata(&res.manifest_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(jsonl_mode, 0o600);
+            assert_eq!(manifest_mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

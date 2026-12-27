@@ -416,6 +416,10 @@ pub fn collect_context_snapshot(
 
     // Scrub secrets, tokens, private keys, and sensitive PII before storing or returning.
     let redact_start = std::time::Instant::now();
+    if !snapshot.window.window_title.is_empty() {
+        snapshot.window.window_title =
+            shared_types::redact::redact_secrets_and_pii(&snapshot.window.window_title);
+    }
     if let Some(url) = snapshot.window.url.as_deref() {
         snapshot.window.url = Some(shared_types::redact::redact_url(url));
     }

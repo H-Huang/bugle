@@ -215,6 +215,7 @@ fn match_orca_terminal_handle_in_json(
     let wanted_pane = pane_key.map(str::trim).filter(|s| !s.is_empty());
     let wanted_wt = worktree_id.trim();
 
+    let mut fallback_pane_match: Option<String> = None;
     for t in terminals {
         let connected = t.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
         let writable = t.get("writable").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -238,13 +239,18 @@ fn match_orca_terminal_handle_in_json(
 
         if let Some(wp) = wanted_pane {
             if candidate_pane.eq_ignore_ascii_case(wp) {
-                return Some(handle.to_string());
+                if wanted_wt.is_empty() || t_wt == wanted_wt {
+                    return Some(handle.to_string());
+                }
+                if t_wt.is_empty() && fallback_pane_match.is_none() {
+                    fallback_pane_match = Some(handle.to_string());
+                }
             }
         } else if !wanted_wt.is_empty() && t_wt == wanted_wt {
             return Some(handle.to_string());
         }
     }
-    None
+    fallback_pane_match
 }
 
 fn build_orca_send_enter_args(handle: &str) -> Vec<String> {
@@ -496,17 +502,40 @@ fn cached_orca_active_worktree() -> Option<OrcaActiveWorktree> {
     cached
 }
 
+fn kill_child_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // Terminate the entire process group created via `process_group(0)` so any
+            // descendant subprocesses holding stdout open are reaped immediately.
+            unsafe {
+                let _ = kill(-(pid as i32), 9);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_orca_cli_stdout(cli: &str, args: &[&str], timeout: Duration) -> Option<String> {
     use std::io::Read;
     use std::process::Stdio;
 
-    let mut child = std::process::Command::new(cli)
-        .args(args)
+    let mut cmd = std::process::Command::new(cli);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
 
     // Drain stdout concurrently on a helper thread BEFORE waiting on the child.
     // With dozens/hundreds of worktrees, `orca worktree ps --json` outputs >600 KB,
@@ -525,17 +554,13 @@ fn run_orca_cli_stdout(cli: &str, args: &[&str], timeout: Duration) -> Option<St
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
+                    kill_child_process_tree(&mut child);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
+                kill_child_process_tree(&mut child);
                 return None;
             }
         }
@@ -1587,5 +1612,45 @@ mod tests {
             Some(("wt-1::/code/computer-hud".to_string(), None))
         );
         assert_eq!(parse_orca_pane_from_context_key("slack:general"), None);
+
+        // Worktree disambiguation: identical pane key in another worktree must NOT match
+        // when a different worktreeId is requested.
+        let cross_wt_json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "result": {
+                    "terminals": [
+                        {
+                            "handle": "term_wt_a",
+                            "worktreeId": "wt-a",
+                            "tabId": "Tab-1",
+                            "leafId": "Leaf-1",
+                            "connected": true,
+                            "writable": true,
+                            "orphaned": false
+                        },
+                        {
+                            "handle": "term_wt_b",
+                            "worktreeId": "wt-b",
+                            "tabId": "Tab-1",
+                            "leafId": "Leaf-1",
+                            "connected": true,
+                            "writable": true,
+                            "orphaned": false
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .expect("valid json");
+        assert_eq!(
+            match_orca_terminal_handle_in_json(&cross_wt_json, "wt-b", Some("Tab-1:Leaf-1"))
+                .as_deref(),
+            Some("term_wt_b")
+        );
+        assert_eq!(
+            match_orca_terminal_handle_in_json(&cross_wt_json, "wt-c", Some("Tab-1:Leaf-1")),
+            None
+        );
     }
 }

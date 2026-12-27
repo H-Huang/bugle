@@ -578,6 +578,21 @@ pub(crate) fn list_work_episodes(
     Ok(rows.flatten().collect())
 }
 
+pub(crate) fn list_all_approved_work_episodes(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<WorkEpisodeRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, started_at_ms, ended_at_ms, workspace_project, primary_app, apps_json,
+                title, event_count, dictation_count, ask_count, friction_count, flag_count,
+                share_state, user_id
+         FROM work_episodes
+         WHERE share_state = 'approved'
+         ORDER BY ended_at_ms DESC",
+    )?;
+    let rows = stmt.query_map([], parse_episode_row)?;
+    Ok(rows.flatten().collect())
+}
+
 pub(crate) fn list_work_events(
     conn: &Connection,
     query: Option<&str>,

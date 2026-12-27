@@ -218,6 +218,9 @@ pub fn list_visible_windows_with_privacy(
             context_engine::PrivacyGuard::check(&w.to_active_window_info(), privacy).is_none()
         })
         .map(|mut w| {
+            if !w.window_title.is_empty() {
+                w.window_title = shared_types::redact::redact_secrets_and_pii(&w.window_title);
+            }
             if let Some(ref url) = w.url {
                 w.url = Some(shared_types::redact::redact_url(url));
             }
@@ -265,6 +268,10 @@ pub fn capture_window_with_privacy(
             ))
         }
         WindowCaptureOutcome::Captured { mut window, frame } => {
+            if !window.window_title.is_empty() {
+                window.window_title =
+                    shared_types::redact::redact_secrets_and_pii(&window.window_title);
+            }
             if let Some(ref url) = window.url {
                 window.url = Some(shared_types::redact::redact_url(url));
             }
@@ -335,6 +342,7 @@ pub struct BusServerState {
     pub tool_bridge: Arc<crate::tools_api::ToolBusBridge>,
     pub(crate) ws_conn_limit: Arc<Semaphore>,
     pub(crate) capture_lock: Arc<Semaphore>,
+    pub(crate) active_tool_ws_counts: Arc<RwLock<std::collections::HashMap<(String, String), usize>>>,
 }
 
 impl BusServerState {
@@ -403,6 +411,7 @@ impl BusServerState {
             tool_bridge: Arc::new(crate::tools_api::ToolBusBridge::default()),
             ws_conn_limit: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
             capture_lock: Arc::new(Semaphore::new(1)),
+            active_tool_ws_counts: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -487,7 +496,7 @@ impl BusServerState {
         card: HudCard,
         required_owner: Option<&str>,
     ) -> Option<HudCard> {
-        {
+        let evicted_ids: Vec<String> = {
             let mut guard = self.cards.write();
             if let Some(existing) = guard.iter_mut().find(|c| c.id == card.id) {
                 if let Some(owner) = required_owner {
@@ -496,16 +505,24 @@ impl BusServerState {
                     }
                 }
                 *existing = card.clone();
+                Vec::new()
             } else {
                 guard.insert(0, card.clone());
                 if guard.len() > MAX_HUD_CARDS {
-                    guard.truncate(MAX_HUD_CARDS);
+                    guard.drain(MAX_HUD_CARDS..).map(|c| c.id).collect()
+                } else {
+                    Vec::new()
                 }
             }
-        }
+        };
         let _ = self
             .events_tx
             .send(HudEvent::CardUpserted(Box::new(card.clone())));
+        for evicted_id in evicted_ids {
+            let _ = self
+                .events_tx
+                .send(HudEvent::CardDismissed { card_id: evicted_id });
+        }
         Some(card)
     }
 
@@ -1064,7 +1081,8 @@ async fn ws_handler(
             return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
         }
     }
-    if !check_auth(&headers, q.token.as_deref(), &state.current_token()) {
+    let expected = state.current_token();
+    if !check_auth(&headers, q.token.as_deref(), &expected) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     let Ok(permit) = state.ws_conn_limit.clone().try_acquire_owned() else {
@@ -1072,17 +1090,30 @@ async fn ws_handler(
     };
     ws.max_frame_size(MAX_WS_FRAME_BYTES)
         .max_message_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_ws_client(socket, state, permit))
+        .on_upgrade(move |socket| handle_ws_client(socket, state, expected, permit))
 }
 
-async fn handle_ws_client(socket: WebSocket, state: BusServerState, _permit: OwnedSemaphorePermit) {
+async fn handle_ws_client(
+    socket: WebSocket,
+    state: BusServerState,
+    presented_token: String,
+    _permit: OwnedSemaphorePermit,
+) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.events_tx.subscribe();
+    let token_valid = |s: &BusServerState, tok: &str| {
+        let cur = s.current_token();
+        !cur.is_empty() && constant_time_eq(tok.as_bytes(), cur.as_bytes())
+    };
 
     let send_loop = async {
         loop {
             match rx.recv().await {
                 Ok(mut evt) => {
+                    if !token_valid(&state, &presented_token) {
+                        let _ = sender.send(Message::Close(None)).await;
+                        break;
+                    }
                     if let HudEvent::ContextChanged(ref mut snap) = evt {
                         snap.screenshot_thumb_base64 = None;
                     }
@@ -1103,6 +1134,9 @@ async fn handle_ws_client(socket: WebSocket, state: BusServerState, _permit: Own
 
     let recv_loop = async {
         while let Some(Ok(msg)) = receiver.next().await {
+            if !token_valid(&state, &presented_token) {
+                break;
+            }
             if let Message::Text(txt) = msg {
                 if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                     let cmd = val.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
@@ -1578,7 +1612,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     .map(|w| {
                         json!({
                             "appName": w.app_name,
-                            "windowTitle": w.window_title,
+                            "windowTitle": shared_types::redact::redact_secrets_and_pii(&w.window_title),
                         })
                     })
                     .collect();
@@ -1595,19 +1629,28 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             if include_image {
                 if let Some(ref snap) = latest {
                     if !snap.redacted {
-                        if let Some(path) = snap.screenshot_path.as_deref() {
-                            if let Ok(bytes) = tokio::fs::read(path).await {
-                                use base64::Engine;
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                                let mime = snap
-                                    .screenshot_mime
-                                    .clone()
-                                    .unwrap_or_else(|| "image/jpeg".to_string());
-                                content.push(json!({
-                                    "type": "image",
-                                    "data": b64,
-                                    "mimeType": mime
-                                }));
+                        if let Some(path) = snap.screenshot_path.clone() {
+                            let store = state.store.clone();
+                            let safe_path = tokio::task::spawn_blocking(move || {
+                                resolve_allowed_snapshot_frame_path(&path, &store)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(safe_path) = safe_path {
+                                if let Ok(bytes) = tokio::fs::read(&safe_path).await {
+                                    use base64::Engine;
+                                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                    let mime = snap
+                                        .screenshot_mime
+                                        .clone()
+                                        .unwrap_or_else(|| "image/jpeg".to_string());
+                                    content.push(json!({
+                                        "type": "image",
+                                        "data": b64,
+                                        "mimeType": mime
+                                    }));
+                                }
                             }
                         }
                     }
@@ -1907,15 +1950,23 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("sinceMinutes")
                 .and_then(|v| v.as_u64())
                 .map(|m| m.clamp(1, 1440));
-            let app_name = args.get("appName").and_then(|v| v.as_str());
+            let query = query.to_string();
+            let kind = kind.map(str::to_string);
+            let app_name = args
+                .get("appName")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(10)
                 .clamp(1, 50) as usize;
-            let hits = state
-                .store
-                .search_memory(query, kind, since_minutes, app_name, limit);
+            let store = state.store.clone();
+            let hits = tokio::task::spawn_blocking(move || {
+                store.search_memory(&query, kind.as_deref(), since_minutes, app_name.as_deref(), limit)
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("search_memory join error: {e}") }))?;
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "hits": hits })).unwrap_or_default() }]
             }))
@@ -1932,7 +1983,12 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .and_then(|v| v.as_u64())
                 .unwrap_or(40)
                 .clamp(1, 200) as usize;
-            let items = state.store.get_timeline(since_minutes, None, None, limit);
+            let store = state.store.clone();
+            let items = tokio::task::spawn_blocking(move || {
+                store.get_timeline(since_minutes, None, None, limit)
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("get_timeline join error: {e}") }))?;
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "items": items })).unwrap_or_default() }]
             }))
@@ -1944,16 +2000,21 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     .unwrap_or(30)
                     .clamp(1, 1440),
             );
-            let speaker = args.get("speaker").and_then(|v| v.as_str());
+            let speaker = args
+                .get("speaker")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(60)
                 .clamp(1, 200) as usize;
-            let segments =
-                state
-                    .store
-                    .get_transcript_window(since_minutes, None, None, speaker, limit);
+            let store = state.store.clone();
+            let segments = tokio::task::spawn_blocking(move || {
+                store.get_transcript_window(since_minutes, None, None, speaker.as_deref(), limit)
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("get_transcript_window join error: {e}") }))?;
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "segments": segments })).unwrap_or_default() }]
             }))
@@ -1964,14 +2025,17 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| json!({ "code": -32602, "message": "missing snapshotId" }))?;
+                .ok_or_else(|| json!({ "code": -32602, "message": "missing snapshotId" }))?
+                .to_string();
             let include_image = args
                 .get("includeImage")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let snap = state
-                .store
-                .get_snapshot_by_id(snapshot_id)
+            let store = state.store.clone();
+            let sid_lookup = snapshot_id.clone();
+            let snap = tokio::task::spawn_blocking(move || store.get_snapshot_by_id(&sid_lookup))
+                .await
+                .map_err(|e| json!({ "code": -32603, "message": format!("get_snapshot_frame join error: {e}") }))?
                 .ok_or_else(|| json!({ "code": -32602, "message": format!("snapshot not found: {snapshot_id}") }))?;
             if snap.redacted {
                 return Err(json!({ "code": -32602, "message": "snapshot was redacted by PrivacyGuard" }));
@@ -1982,9 +2046,15 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 "text": serde_json::to_string(&meta).unwrap_or_default()
             })];
             if include_image {
-                if let Some(path) = snap.screenshot_path.as_deref() {
-                    if let Some(safe_path) = resolve_allowed_snapshot_frame_path(path, &state.store)
-                    {
+                if let Some(path) = snap.screenshot_path.clone() {
+                    let store = state.store.clone();
+                    let safe_path = tokio::task::spawn_blocking(move || {
+                        resolve_allowed_snapshot_frame_path(&path, &store)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(safe_path) = safe_path {
                         if let Ok(bytes) = tokio::fs::read(&safe_path).await {
                             use base64::Engine;
                             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -3005,6 +3075,38 @@ mod tests {
         assert_eq!(json["mcp"]["recentSlowCalls"].as_array().unwrap().len(), 1);
         assert_eq!(json["mcp"]["recentSlowCalls"][0]["tool"], "capture_screen");
         assert!(json["contextPipeline"]["stages"]["excludeWindows"].is_object());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_card_eviction_broadcasts_card_dismissed() {
+        let dir = std::env::temp_dir().join(format!("hud-evict-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(ContextStore::new(4, 4, dir.join("latest.json")));
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, mut rx) = broadcast::channel(64);
+        let state = BusServerState::new("tok".to_string(), store, cards, tx, None);
+
+        for i in 0..=MAX_HUD_CARDS {
+            let mut card = HudCard::new(
+                format!("Card {i}"),
+                None,
+                "body".to_string(),
+                "test".to_string(),
+                HudCardStatus::Info,
+            );
+            card.id = format!("card-{i}");
+            state.upsert_card(card);
+        }
+
+        let mut dismissed = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let HudEvent::CardDismissed { card_id } = ev {
+                dismissed.push(card_id);
+            }
+        }
+        assert_eq!(dismissed, vec!["card-0".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
