@@ -1,4 +1,3 @@
-use crate::diff::token_change_ratio;
 use crate::memory::store::ContextStore;
 use chrono::Local;
 use regex::Regex;
@@ -175,9 +174,50 @@ pub fn retrieve_dashcam_context(
         Vec::new()
     };
 
-    // Deduplicate near-identical snippets
+    // Deduplicate near-identical snippets using sorted 64-bit FNV-1a token-hash sets so each
+    // snippet is tokenized once with zero per-word `String` heap allocations and O(M + N) merge.
     let mut deduped_lines: Vec<String> = Vec::new();
-    let mut seen_snippets: Vec<String> = Vec::new();
+    let mut seen_token_hashes: Vec<Vec<u64>> = Vec::new();
+    let hash_tokens = |text: &str| -> Vec<u64> {
+        let mut hashes: Vec<u64> = text
+            .split_whitespace()
+            .map(|tok| {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in tok.as_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                h
+            })
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes
+    };
+    let sorted_hash_diff = |a: &[u64], b: &[u64]| -> f32 {
+        if a.is_empty() && b.is_empty() {
+            return 0.0;
+        }
+        if a.is_empty() || b.is_empty() {
+            return 1.0;
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut intersection = 0usize;
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Equal => {
+                    intersection += 1;
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        let union = a.len() + b.len() - intersection;
+        1.0 - (intersection as f32 / union as f32)
+    };
 
     if !hits.is_empty() {
         for h in &hits {
@@ -188,13 +228,14 @@ pub fn retrieve_dashcam_context(
             if clean.is_empty() {
                 continue;
             }
-            if seen_snippets
+            let cand_hashes = hash_tokens(&clean);
+            if seen_token_hashes
                 .iter()
-                .any(|prev| token_change_ratio(prev, &clean) < 0.25)
+                .any(|prev| sorted_hash_diff(prev, &cand_hashes) < 0.25)
             {
                 continue;
             }
-            seen_snippets.push(clean.clone());
+            seen_token_hashes.push(cand_hashes);
             let ts = h.timestamp.with_timezone(&Local).format("%H:%M:%S");
             let label = if h.kind == "transcript" {
                 format!(
@@ -226,13 +267,14 @@ pub fn retrieve_dashcam_context(
                 } if !redacted => {
                     let ts = timestamp.with_timezone(&Local).format("%H:%M:%S");
                     let clean: String = excerpt.trim().replace('\n', " ").chars().take(240).collect();
-                    if seen_snippets
+                    let cand_hashes = hash_tokens(&clean);
+                    if seen_token_hashes
                         .iter()
-                        .any(|prev| token_change_ratio(prev, &clean) < 0.25)
+                        .any(|prev| sorted_hash_diff(prev, &cand_hashes) < 0.25)
                     {
                         continue;
                     }
-                    seen_snippets.push(clean.clone());
+                    seen_token_hashes.push(cand_hashes);
                     deduped_lines.push(format!(
                         "- [{ts}] (Screen · {app_name} — {window_title}) {clean}"
                     ));
