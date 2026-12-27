@@ -2825,6 +2825,32 @@ impl LiveDictationEngine {
                     return None;
                 }
             }
+            if diff.backspaces > 0 {
+                let typed_chars_vec: Vec<char> = self.typed_text.chars().collect();
+                let keep_chars = typed_chars_vec.len().saturating_sub(diff.backspaces);
+                let deleted_tail: String = typed_chars_vec[keep_chars..].iter().collect();
+                // Never allow pause-polish to purely delete already-typed words at the tail
+                // (e.g. "work for me." -> "work..."). Punctuation-only trims remain allowed.
+                let deleted_has_word = deleted_tail.chars().any(|c| c.is_alphanumeric());
+                let insert_has_word = diff.insert.chars().any(|c| c.is_alphanumeric());
+                if deleted_has_word && !insert_has_word {
+                    return None;
+                }
+                // Guard against distilled primary-model pause-polish (`large-v3-turbo-q8_0`
+                // greedy beam=1) overwriting a valid mid-sentence lowercase word from streaming
+                // with a different TitleCase phonetic proper-noun hallucination (e.g.
+                // "I said ablations" -> "I said Appalations."). Same-word capitalization
+                // ("orca" -> "Orca"), acronyms ("gpus" -> "GPUs"), and lowercase repairs
+                // ("find" -> "flag") remain allowed.
+                if is_mid_sentence_proper_noun_hallucination(
+                    &typed_chars_vec,
+                    keep_chars,
+                    &deleted_tail,
+                    &diff.insert,
+                ) {
+                    return None;
+                }
+            }
         }
         let strategy = detailed.as_ref().map(|d| d.strategy);
         let delta = detailed.map(|d| (d.backspaces, d.insert));
@@ -3367,6 +3393,47 @@ impl LiveDictationEngine {
             strategy,
         })
     }
+}
+
+fn is_mid_sentence_proper_noun_hallucination(
+    typed_chars: &[char],
+    keep_chars: usize,
+    deleted_tail: &str,
+    insert: &str,
+) -> bool {
+    let kept_prefix: String = typed_chars[..keep_chars].iter().collect();
+    if !kept_prefix.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let Some(prev_ch) = kept_prefix.trim_end().chars().last() else {
+        return false;
+    };
+    if matches!(prev_ch, '.' | '?' | '!' | '\n' | ':' | ';' | '—' | '-') {
+        return false;
+    }
+    let old_words: Vec<&str> = deleted_tail.split_whitespace().collect();
+    let new_words: Vec<&str> = insert.split_whitespace().collect();
+    if old_words.len() != 1 || new_words.len() != 1 {
+        return false;
+    }
+    fn strip_punct(w: &str) -> &str {
+        w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+    }
+    let old_w = strip_punct(old_words[0]);
+    let new_w = strip_punct(new_words[0]);
+    if old_w.len() < 3 || new_w.len() < 3 {
+        return false;
+    }
+    if old_w.eq_ignore_ascii_case(new_w) {
+        return false;
+    }
+    let old_all_lower = old_w.chars().all(|c| c.is_alphabetic() && c.is_lowercase());
+    let mut new_chars = new_w.chars();
+    let new_title_case = new_chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() && c.is_uppercase())
+        && new_chars.all(|c| c.is_alphabetic() && c.is_lowercase());
+    old_all_lower && new_title_case
 }
 
 #[cfg(test)]
@@ -4095,6 +4162,88 @@ mod tests {
         // Genuine truncation (>40% of active words/chars dropped) is still rejected!
         engine.typed_text = "I want to check the whole repo and run all tests".to_string();
         assert!(engine.plan_pause_polish_diff("I want to check").is_none());
+    }
+
+    #[test]
+    fn pause_polish_blocks_word_deleting_truncation_and_proper_noun_hallucination() {
+        let mut engine = LiveDictationEngine::new(true);
+
+        // Repro (2026-12-27 drop-230740-398): small.en-q5_1 typed "I said ablations" cleanly,
+        // then large-v3-turbo-q8_0 pause-polish tried to backspace 9 chars and overwrite it with
+        // the TitleCase phonetic hallucination "Appalations.".
+        engine.typed_text = "It looks like we have extra GPUs, can you create a subagent to check the number of GPUs and then I want to run applications with that? I said ablations".to_string();
+        assert!(
+            engine
+                .plan_pause_polish_diff(
+                    "It looks like we have extra GPUs. Can you create a sub-agent to check the number of GPUs and then I want to run Appalations with that? I said Appalations."
+                )
+                .is_none(),
+            "pause-polish must not overwrite a mid-sentence lowercase word with a different TitleCase proper-noun hallucination"
+        );
+
+        // Repro (2026-12-27 06:00:33 trace): pause-polish truncated "work for me." -> "work..."
+        // with backspaces=7 and no alphanumeric replacement.
+        engine.typed_text = "I want you to do an exercise and work for me.".to_string();
+        assert!(
+            engine
+                .plan_pause_polish_diff("I want you to do an exercise and work...")
+                .is_none(),
+            "pause-polish must not purely delete already-typed tail words"
+        );
+
+        // Positive controls: same-word capitalization, acronyms, lowercase repairs, sentence-start
+        // edits, and punctuation-only polish MUST still be accepted.
+        engine.typed_text = "I use orca".to_string();
+        assert!(
+            engine.plan_pause_polish_diff("I use Orca.").is_some(),
+            "same-word capitalization should not be rejected"
+        );
+
+        engine.typed_text = "switch to llama CBP".to_string();
+        let acro = engine
+            .plan_pause_polish_diff("switch to llama cpp")
+            .expect("acronym repair should be allowed");
+        let (bs, ins) = acro.delta.expect("expected acronym delta");
+        assert_eq!(
+            apply_tail_edit(&engine.typed_text, bs, &ins),
+            "switch to llama cpp"
+        );
+
+        engine.typed_text = "check the mpc".to_string();
+        let all_caps = engine
+            .plan_pause_polish_diff("check the MCP")
+            .expect("ALL-CAPS acronym repair should be allowed");
+        let (bs, ins) = all_caps.delta.expect("expected ALL-CAPS acronym delta");
+        assert_eq!(
+            apply_tail_edit(&engine.typed_text, bs, &ins),
+            "check the MCP"
+        );
+
+        engine.typed_text = "you should be able to find".to_string();
+        let repair = engine
+            .plan_pause_polish_diff("you should be able to flag")
+            .expect("lowercase word repair should be allowed");
+        let (bs, ins) = repair.delta.expect("expected word repair delta");
+        assert_eq!(
+            apply_tail_edit(&engine.typed_text, bs, &ins),
+            "you should be able to flag"
+        );
+
+        engine.typed_text = "run ablations.".to_string();
+        let punct = engine
+            .plan_pause_polish_diff("run ablations?")
+            .expect("punctuation-only edit should be allowed");
+        assert!(punct.delta.is_none() || matches!(punct.delta, Some((1, ref ins)) if ins == "?"));
+
+        engine.typed_text = "run ablations".to_string();
+        let punct_add = engine
+            .plan_pause_polish_diff("run ablations?")
+            .expect("terminal punctuation append should be allowed");
+        let (bs, ins) = punct_add.delta.expect("expected punctuation delta");
+        assert_eq!(
+            apply_tail_edit(&engine.typed_text, bs, &ins),
+            "run ablations?"
+        );
     }
 
     #[test]
