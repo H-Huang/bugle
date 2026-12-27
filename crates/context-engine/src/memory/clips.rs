@@ -208,10 +208,13 @@ fn write_clip_bundle(
                             s.window.app_name
                         ));
                     } else {
-                        let title_part = if s.window.window_title.trim().is_empty() {
+                        let clean_title = shared_types::redact::redact_secrets_and_pii(
+                            s.window.window_title.trim(),
+                        );
+                        let title_part = if clean_title.is_empty() {
                             String::new()
                         } else {
-                            format!(" — {}", s.window.window_title.trim())
+                            format!(" — {clean_title}")
                         };
                         md.push_str(&format!("### [{ts}] {}{title_part}\n", s.window.app_name));
                         if let Some(url) = s.window.url.as_deref().filter(|u| !u.is_empty()) {

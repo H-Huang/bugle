@@ -65,7 +65,7 @@ fn sensitive_query_param_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)([?&](?:access_token|id_token|refresh_token|api_key|apikey|token|secret|password|passwd|auth|sig|signature|client_secret|x-api-key|key)=)[^&\s"'<>]+"#,
+            r#"(?i)([?&#](?:access_token|id_token|refresh_token|api_key|apikey|token|secret|password|passwd|auth|sig|signature|client_secret|x-api-key|key)=)[^&#\s"'<>]+"#,
         )
         .expect("valid query param regex")
     })
@@ -166,7 +166,7 @@ pub fn redact_secrets_and_pii(input: &str) -> String {
         }
     }
 
-    if text.contains('=') && (text.contains('?') || text.contains('&')) {
+    if text.contains('=') && (text.contains('?') || text.contains('&') || text.contains('#')) {
         if let Cow::Owned(s) = sensitive_query_param_re().replace_all(&text, "${1}[REDACTED]") {
             text = Cow::Owned(s);
         }
@@ -221,14 +221,31 @@ pub fn redact_secrets_and_pii(input: &str) -> String {
     text.into_owned()
 }
 
-/// Scrubs credentials and sensitive query parameters from a URL string.
+/// Scrubs credentials, sensitive query/fragment parameters, API keys, and JWTs from a URL string.
 pub fn redact_url(url: &str) -> String {
     if url.is_empty() {
         return String::new();
     }
-    let step1 = uri_credentials_re().replace_all(url, "${1}[REDACTED]${2}");
-    let step2 = sensitive_query_param_re().replace_all(&step1, "${1}[REDACTED]");
-    step2.into_owned()
+    let mut text: Cow<'_, str> = Cow::Borrowed(url);
+    if text.contains("://") {
+        if let Cow::Owned(s) = uri_credentials_re().replace_all(&text, "${1}[REDACTED]${2}") {
+            text = Cow::Owned(s);
+        }
+    }
+    if text.contains('=') && (text.contains('?') || text.contains('&') || text.contains('#')) {
+        if let Cow::Owned(s) = sensitive_query_param_re().replace_all(&text, "${1}[REDACTED]") {
+            text = Cow::Owned(s);
+        }
+    }
+    if let Cow::Owned(s) = api_key_re().replace_all(&text, "[REDACTED_API_KEY]") {
+        text = Cow::Owned(s);
+    }
+    if text.contains("eyJ") {
+        if let Cow::Owned(s) = jwt_re().replace_all(&text, "[REDACTED_JWT]") {
+            text = Cow::Owned(s);
+        }
+    }
+    text.into_owned()
 }
 
 /// System-prompt directive instructing the model to treat `<untrusted_context>` blocks as
@@ -314,5 +331,27 @@ mod tests {
         assert_eq!(wrapped.matches("<untrusted_context ").count(), 1);
         assert!(wrapped.contains("&lt;/untrusted_context>"));
         assert!(wrapped.contains("&lt;UNTRUSTED_CONTEXT source=\"fake\">"));
+    }
+
+    #[test]
+    fn redacts_oauth_fragment_tokens_and_embedded_url_secrets() {
+        let frag_url =
+            "https://app.example.com/auth/callback#access_token=tok_frag_secret&id_token=id_secret_123&state=ok";
+        let scrubbed = redact_url(frag_url);
+        assert!(!scrubbed.contains("tok_frag_secret"));
+        assert!(!scrubbed.contains("id_secret_123"));
+        assert!(scrubbed.contains("#access_token=[REDACTED]"));
+        assert!(scrubbed.contains("&id_token=[REDACTED]"));
+        assert!(scrubbed.contains("&state=ok"));
+
+        let text_with_frag = format!("Redirected to {frag_url} after login");
+        let scrubbed_text = redact_secrets_and_pii(&text_with_frag);
+        assert!(!scrubbed_text.contains("tok_frag_secret"));
+        assert!(!scrubbed_text.contains("id_secret_123"));
+
+        let jwt_url = "https://api.example.com/v1/eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456_signature";
+        let scrubbed_jwt = redact_url(jwt_url);
+        assert!(!scrubbed_jwt.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+        assert!(scrubbed_jwt.contains("[REDACTED_JWT]"));
     }
 }

@@ -531,12 +531,27 @@ async fn v1_search_memory_handler(
         )
             .into_response();
     }
-    let kind = body.kind.as_deref().filter(|k| *k != "all");
+    let q = q.to_string();
+    let kind = body
+        .kind
+        .as_deref()
+        .filter(|k| *k != "all")
+        .map(str::to_string);
     let since = body.since_minutes.map(|m| m.clamp(1, 1440));
+    let app_name = body.app_name.clone();
     let limit = body.limit.unwrap_or(10).clamp(1, 50);
-    let mut hits = state
-        .store
-        .search_memory(q, kind, since, body.app_name.as_deref(), limit);
+    let store = state.store.clone();
+    let Ok(mut hits) = tokio::task::spawn_blocking(move || {
+        store.search_memory(&q, kind.as_deref(), since, app_name.as_deref(), limit)
+    })
+    .await
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "memory search task failed" })),
+        )
+            .into_response();
+    };
     if !principal.has_capability(ToolCapability::ScreenCapture) {
         for hit in &mut hits {
             hit.screenshot_path = None;
@@ -567,9 +582,19 @@ async fn v1_get_transcripts_handler(
     }
     let since = Some(q.since_minutes.unwrap_or(15).clamp(1, 1440));
     let limit = q.limit.unwrap_or(60).clamp(1, 200);
-    let segments = state
-        .store
-        .get_transcript_window(since, None, None, q.speaker.as_deref(), limit);
+    let speaker = q.speaker.clone();
+    let store = state.store.clone();
+    let Ok(segments) = tokio::task::spawn_blocking(move || {
+        store.get_transcript_window(since, None, None, speaker.as_deref(), limit)
+    })
+    .await
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "transcript query task failed" })),
+        )
+            .into_response();
+    };
     Json(json!({ "segments": segments })).into_response()
 }
 
@@ -625,18 +650,24 @@ async fn v1_type_text_handler(
     if let Err(resp) = require_capability(&principal, ToolCapability::InputType) {
         return resp;
     }
-    let Some(cb) = &state.tool_bridge.on_type_text else {
+    let Some(cb) = state.tool_bridge.on_type_text.clone() else {
         return (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({ "error": "type_text bridge is not attached on this host" })),
         )
             .into_response();
     };
-    match cb(body.text) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(err) => (
+    let text = body.text;
+    match tokio::task::spawn_blocking(move || cb(text)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("type_text task failed: {err}") })),
         )
             .into_response(),
     }
@@ -923,6 +954,51 @@ fn card_event_owned_by_scoped_tool(
     }
 }
 
+struct ToolWsConnGuard {
+    counts: Arc<parking_lot::RwLock<std::collections::HashMap<(String, String), usize>>>,
+    key: Option<(String, String)>,
+}
+
+impl ToolWsConnGuard {
+    fn acquire(
+        counts: Arc<parking_lot::RwLock<std::collections::HashMap<(String, String), usize>>>,
+        key: Option<(String, String)>,
+    ) -> Self {
+        if let Some(ref k) = key {
+            let mut map = counts.write();
+            *map.entry(k.clone()).or_insert(0) += 1;
+        }
+        Self { counts, key }
+    }
+
+    fn release(mut self) -> usize {
+        self.decrement()
+    }
+
+    fn decrement(&mut self) -> usize {
+        let Some(k) = self.key.take() else {
+            return 0;
+        };
+        let mut map = self.counts.write();
+        if let Some(count) = map.get_mut(&k) {
+            *count = count.saturating_sub(1);
+            let left = *count;
+            if left == 0 {
+                map.remove(&k);
+            }
+            left
+        } else {
+            0
+        }
+    }
+}
+
+impl Drop for ToolWsConnGuard {
+    fn drop(&mut self) {
+        let _ = self.decrement();
+    }
+}
+
 async fn handle_tool_ws(
     socket: WebSocket,
     state: BusServerState,
@@ -930,6 +1006,17 @@ async fn handle_tool_ws(
     presented_token: String,
     _permit: OwnedSemaphorePermit,
 ) {
+    // Track concurrent WS connections per `(tool_id, presented_token)` with a cancel-safe
+    // drop guard so closing one socket does not prematurely release transcription leases
+    // held by another open socket.
+    let ws_ref_key = match &principal {
+        ToolPrincipal::ScopedTool { tool_id, .. } => {
+            Some((tool_id.clone(), presented_token.clone()))
+        }
+        ToolPrincipal::Master => None,
+    };
+    let ws_conn_guard = ToolWsConnGuard::acquire(state.active_tool_ws_counts.clone(), ws_ref_key);
+
     let mut rx = state.events_tx.subscribe();
     let (mut sender, mut receiver) = socket.split();
 
@@ -1021,13 +1108,15 @@ async fn handle_tool_ws(
 
     // Auto-release any transcription leases held by a disconnected scoped tool so
     // crashed external tools never leave mic/system audio running — unless this socket
-    // was superseded by a newly rotated active token for the same tool.
+    // was superseded by a newly rotated active token or another WS for the same tool/token
+    // is still connected.
+    let remaining_ws_for_token = ws_conn_guard.release();
     if let ToolPrincipal::ScopedTool { tool_id, .. } = principal {
         let superseded_by_rotated_token = state.tool_tokens.is_active(&tool_id)
             && !state
                 .tool_tokens
                 .matches_active_token(&tool_id, &presented_token);
-        if !superseded_by_rotated_token {
+        if remaining_ws_for_token == 0 && !superseded_by_rotated_token {
             let (released, transition) = state
                 .transcription_leases
                 .release_all_for_owner(&tool_id);

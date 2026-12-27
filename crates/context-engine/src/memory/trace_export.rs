@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use shared_types::redact::redact_secrets_and_pii;
 use shared_types::sha256_hex;
 
-use super::work_traces::{get_work_episode_detail, list_work_episodes, WorkEpisodeRow, WorkEventRow};
+use super::work_traces::{
+    get_work_episode_detail, list_all_approved_work_episodes, WorkEpisodeRow, WorkEventRow,
+};
 
 const MAX_REDACTION_SAMPLES: usize = 6;
 const MAX_SAMPLE_CHARS: usize = 160;
@@ -221,7 +223,7 @@ fn build_scrubbed_records(
     user_id: &str,
     options: &TraceExportOptions,
 ) -> anyhow::Result<(Vec<WorkEpisodeExportRecord>, usize, Vec<TraceRedactionSample>)> {
-    let approved = list_work_episodes(conn, Some("approved"), None, 200)?;
+    let approved = list_all_approved_work_episodes(conn)?;
     let mut records = Vec::with_capacity(approved.len());
     let mut total_redactions = 0usize;
     let mut samples: Vec<TraceRedactionSample> = Vec::new();
@@ -249,12 +251,28 @@ fn build_scrubbed_records(
                 }
                 detail.episode.title = clean_title;
             }
+            if let Some(ref proj) = detail.episode.workspace_project {
+                let (clean_proj, proj_hits) = scrub_trace_text(proj);
+                if proj_hits > 0 {
+                    total_redactions += proj_hits;
+                    if samples.len() < MAX_REDACTION_SAMPLES {
+                        samples.push(TraceRedactionSample {
+                            episode_id: detail.episode.id.clone(),
+                            event_seq: None,
+                            field: "episode.workspaceProject".to_string(),
+                            before: clip_preview(proj),
+                            after: clip_preview(&clean_proj),
+                        });
+                    }
+                    detail.episode.workspace_project = Some(clean_proj);
+                }
+            }
         }
 
         for ev in &mut detail.events {
             let is_text_event = matches!(
                 ev.kind.as_str(),
-                "dictation" | "ask" | "anchor_qa" | "call"
+                "dictation" | "ask" | "anchor_qa" | "call" | "friction" | "flag"
             );
             if !options.include_dictation_text && is_text_event {
                 if !ev.summary.is_empty() {
@@ -413,10 +431,10 @@ pub(crate) fn export_approved_work_traces(
         sanitize_dir_segment(clean_uid)
     );
     let export_dir = exports_root.join(folder_name);
-    std::fs::create_dir_all(&export_dir)?;
+    create_private_dir_all(&export_dir)?;
 
     let jsonl_path = export_dir.join("episodes.jsonl");
-    std::fs::write(&jsonl_path, jsonl_buf.as_bytes())?;
+    write_private_bytes(&jsonl_path, jsonl_buf.as_bytes())?;
 
     let manifest = TraceExportManifest {
         schema_version: 1,
@@ -433,7 +451,7 @@ pub(crate) fn export_approved_work_traces(
 
     let manifest_path = export_dir.join("manifest.json");
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
-    std::fs::write(&manifest_path, manifest_json.as_bytes())?;
+    write_private_bytes(&manifest_path, manifest_json.as_bytes())?;
 
     Ok(TraceExportResult {
         export_dir: export_dir.to_string_lossy().to_string(),
@@ -441,4 +459,33 @@ pub(crate) fn export_approved_work_traces(
         jsonl_path: jsonl_path.to_string_lossy().to_string(),
         manifest,
     })
+}
+
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
