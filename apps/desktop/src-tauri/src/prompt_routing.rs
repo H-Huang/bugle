@@ -1136,32 +1136,31 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 };
                 let (fts_res, (image_base64, image_mime)) = tokio::join!(fts_fut, img_fut);
 
-                let mut combined_user = prompt_text.clone();
+                let mut context_blocks = String::new();
                 let mut has_dashcam_memory = false;
                 // Place Dashcam Memory BEFORE raw current-screen OCR so compact local models
-                // (4,800-char prompt budget) never truncate work episodes or recent UI moments
-                // behind a large currently-open webpage or editor buffer.
+                // never truncate work episodes or recent UI moments behind a large editor buffer.
                 if let Ok(retrieved) = fts_res {
                     if let Some(mem_block) = retrieved.formatted_block {
                         has_dashcam_memory = true;
-                        combined_user.push_str("\n\n");
-                        combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                        context_blocks.push_str("\n\n");
+                        context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
                             "dashcam_memory",
                             &mem_block,
                         ));
                     }
                 }
                 if !snapshot.combined_text.trim().is_empty() {
-                    combined_user.push_str("\n\n[Observed Screen Context]\n");
-                    combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                    context_blocks.push_str("\n\n[Observed Screen Context]\n");
+                    context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
                         "observed_screen",
                         &snapshot.combined_text,
                     ));
                 }
                 if in_call {
                     if let Some(flagged_block) = format_flagged_excerpts(&flagged_excerpts) {
-                        combined_user.push_str("\n\n[Flagged Moments / Phrases by User]\n");
-                        combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                        context_blocks.push_str("\n\n[Flagged Moments / Phrases by User]\n");
+                        context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
                             "flagged_moments",
                             &flagged_block,
                         ));
@@ -1170,8 +1169,9 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     call_transcripts.reverse(); // chronological: oldest -> newest
                     let formatted = format_transcript_for_prompt(&call_transcripts, 16_000);
                     if !formatted.is_empty() {
-                        combined_user.push_str("\n\n[Recording Transcript (oldest → newest)]\n");
-                        combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                        context_blocks
+                            .push_str("\n\n[Recording Transcript (oldest → newest)]\n");
+                        context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
                             "recording_transcript",
                             &formatted,
                         ));
@@ -1184,12 +1184,17 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         .rev()
                         .map(|t| format!("- {:?}: {}", t.speaker, t.text))
                         .collect();
-                    combined_user.push_str("\n\n[Recent Voice Context (oldest → newest)]\n");
-                    combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                    context_blocks.push_str("\n\n[Recent Voice Context (oldest → newest)]\n");
+                    context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
                         "recent_voice",
                         &transcript_lines.join("\n"),
                     ));
                 }
+                let combined_user = if use_local_embedded {
+                    assemble_local_context_first_user(&prompt_text, &context_blocks)
+                } else {
+                    format!("{prompt_text}{context_blocks}")
+                };
                 let in_active_meeting =
                     context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
                         .is_some();
@@ -1381,15 +1386,6 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 unreachable!("FocusedAppPaste is handled before screen capture")
             }
             AgentTargetKind::FocusedAppAiDraft => {
-                let mut combined_user = prompt_text.clone();
-                if !snapshot.combined_text.trim().is_empty() {
-                    combined_user.push_str("\n\n[Observed Screen Context]\n");
-                    combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
-                        "observed_screen",
-                        &snapshot.combined_text,
-                    ));
-                }
-
                 let api_key = state
                     .secrets
                     .get_for_provider(&settings.primary_model.provider);
@@ -1397,6 +1393,20 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     &settings.primary_model.provider,
                     api_key.as_deref(),
                 );
+
+                let mut context_blocks = String::new();
+                if !snapshot.combined_text.trim().is_empty() {
+                    context_blocks.push_str("\n\n[Observed Screen Context]\n");
+                    context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
+                        "observed_screen",
+                        &snapshot.combined_text,
+                    ));
+                }
+                let combined_user = if use_local_embedded {
+                    assemble_local_context_first_user(&prompt_text, &context_blocks)
+                } else {
+                    format!("{prompt_text}{context_blocks}")
+                };
 
                 let draft_system = format!(
                     "You are a coding and writing copilot drafting text to be pasted directly into the user's currently focused input field (IDE, PR review, chat, or browser). Return ONLY the exact text, code, or reply to paste — no preamble, no meta-commentary, and no wrapper explanations unless the user asked for them.\n\n{}",
@@ -2134,6 +2144,21 @@ pub(crate) fn should_use_embedded_local_fallback(
 
 /// Builds a concise text-only `(system_prompt, user_text)` pair suitable for the built-in local
 /// GGUF model (which uses extracted OCR/AX/URL screen text rather than raw screenshot pixels).
+/// Places stable context blocks ahead of the dynamic `[User Request]` for local GGUF
+/// inference so `computer-hud-llm`'s hybrid KV/DeltaNet prefix cache can reuse the entire
+/// observed screen/memory prefix across follow-up questions on the same screen.
+pub(crate) fn assemble_local_context_first_user(
+    prompt_text: &str,
+    context_blocks: &str,
+) -> String {
+    let ctx = context_blocks.trim();
+    let req = prompt_text.trim();
+    if ctx.is_empty() {
+        return req.to_string();
+    }
+    format!("{ctx}\n\n[User Request]\n{req}")
+}
+
 pub(crate) fn build_embedded_local_prompt(
     base_system_prompt: &str,
     user_text: &str,
@@ -2348,6 +2373,20 @@ mod local_fallback_tests {
         assert!(truncated.ends_with("TAIL_MEMORY"));
         assert!(truncated.contains("…[middle truncated for local model context]…"));
         assert!(truncated.chars().count() < 140);
+    }
+
+    #[test]
+    fn puts_stable_context_before_user_request_marker_for_local_prefix_cache() {
+        assert_eq!(
+            assemble_local_context_first_user("  What failed?  ", ""),
+            "What failed?"
+        );
+        let assembled = assemble_local_context_first_user(
+            "How do I fix it?",
+            "\n\n[Observed Screen Context]\n<observed_screen>error E0599</observed_screen>",
+        );
+        assert!(assembled.starts_with("[Observed Screen Context]"));
+        assert!(assembled.ends_with("\n\n[User Request]\nHow do I fix it?"));
     }
 
     #[test]

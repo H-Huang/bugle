@@ -98,14 +98,22 @@ debug-assertions = false
 opt-level = 3
 debug-assertions = false
 
-# Compile llama.cpp (llama-cpp-sys-2) in Release mode (-O3) inside the isolated
-# `computer-hud-llm` worker binary so dev builds run at full native Apple Metal / CPU speed.
+# Compile llama.cpp (llama-cpp-sys-2) in true CMake Release mode (-O3 -DNDEBUG) inside the isolated
+# `computer-hud-llm` worker binary (`llama-cpp-sys-2/build.rs` inspects Cargo's `DEBUG` env var,
+# which requires `debug = false` in addition to `opt-level = 3`).
 [profile.dev.package.llama-cpp-sys-2]
 opt-level = 3
+debug = false
 debug-assertions = false
 
 [profile.dev.package.llama-cpp-2]
 opt-level = 3
+debug = false
+debug-assertions = false
+
+[profile.dev.package.hud-llm-worker]
+opt-level = 3
+debug = false
 debug-assertions = false
 
 # Optimize hot transitive leaf crates used by SQLite FTS5, JPEG/PNG
