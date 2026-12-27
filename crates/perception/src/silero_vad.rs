@@ -579,4 +579,47 @@ mod tests {
     fn silero_vad_uses_single_cpu_thread_to_avoid_ggml_barrier_stalls() {
         assert_eq!(SILERO_VAD_CPU_THREADS, 1);
     }
+
+    #[test]
+    fn extract_speech_pcm_strips_leading_breath_and_isolated_clicks() {
+        // Repro #3 profile: ~1.0s audible pre-speech inhale/breath (31 frames, vad=0.027),
+        // an isolated 1-frame keyboard click (vad=0.80), then 4 frames of sustained voiced speech
+        // (vad=0.98) followed by trailing silence.
+        let mut probs = vec![0.027; 31];
+        probs.push(0.80); // frame 31: isolated 32ms click (must be dropped)
+        probs.extend([0.02, 0.01, 0.02]); // frames 32..35: gap
+        probs.extend([0.98, 0.99, 1.0, 0.96]); // frames 35..39: real voiced speech
+        probs.extend([0.01; 8]); // frames 39..47: trailing silence
+        let total_frames = probs.len();
+        let pcm: Vec<f32> = (0..total_frames * SILERO_VAD_FRAME_SAMPLES)
+            .map(|i| (i / SILERO_VAD_FRAME_SAMPLES) as f32)
+            .collect();
+        let analysis = SileroVadAnalysis {
+            probs,
+            max_prob: 1.0,
+            inference_ms: 1.0,
+        };
+
+        let extracted = analysis.extract_speech_pcm(&pcm, DEFAULT_SILERO_SPEECH_THRESHOLD);
+        // Keeps only sustained run frames 35..39 padded by ±1 frame -> frames 34..40 (6 frames).
+        assert_eq!(extracted.len(), 6 * SILERO_VAD_FRAME_SAMPLES);
+        assert_eq!(extracted[0], 34.0);
+        assert_eq!(*extracted.last().unwrap(), 39.0);
+        // Neither the 1s leading breath (0..31) nor the isolated click (31) leaked into the clip.
+        assert!(extracted.iter().all(|v| (34.0..=39.0).contains(v)));
+
+        // Pure breath / silence with zero sustained speech runs returns empty PCM so speaker
+        // verification returns `None` instead of false-rejecting on breath noise.
+        let pure_breath = SileroVadAnalysis {
+            probs: vec![0.027; 32],
+            max_prob: 0.027,
+            inference_ms: 1.0,
+        };
+        assert!(pure_breath
+            .extract_speech_pcm(
+                &pcm[..32 * SILERO_VAD_FRAME_SAMPLES],
+                DEFAULT_SILERO_SPEECH_THRESHOLD
+            )
+            .is_empty());
+    }
 }

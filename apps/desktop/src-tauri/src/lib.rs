@@ -43,7 +43,7 @@ pub(crate) use desktop_core::text_helpers::{
     format_ask_card_hint, format_ask_listening_message, format_focused_paste_payload,
     format_hotkey_label_for_platform, format_window_context_display,
     is_live_call_suppressing_auto_send, is_self_hud_window, is_stt_noise,
-    normalize_base_segment_id, post_pass_tail_is_quiet, recent_dictation_hint_from_cards,
+    normalize_base_segment_id, recent_dictation_hint_from_cards,
     replace_excerpt_in_text, resolve_call_inspect_lens, resolve_preset,
     resolve_vad_call_session_id, resolve_voice_start_target,
     should_abort_mic_on_call_mode_start, should_trigger_ask_keyword_submit,
@@ -776,6 +776,8 @@ impl Drop for DictationPriorityGuard {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let reattached_debug_sandbox = settings_io::apply_debug_sandbox_home_if_active();
+
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
@@ -790,6 +792,13 @@ pub fn run() {
         .with(tracing_subscriber::fmt::layer().compact())
         .with(LogRingLayer)
         .try_init();
+
+    if let Some(sandbox_dir) = reattached_debug_sandbox {
+        tracing::info!(
+            sandbox = %sandbox_dir.display(),
+            "re-attached Computer HUD Debug.app to active cold-onboarding sandbox HOME"
+        );
+    }
 
     // One-time migration of legacy config/data/cache directories if brand.json slug changed.
     shared_types::brand::migrate_legacy_app_dirs();

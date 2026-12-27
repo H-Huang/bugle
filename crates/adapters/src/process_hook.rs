@@ -392,7 +392,7 @@ mod tests {
             command: "/bin/sh".to_string(),
             args: vec!["-c".to_string(), "sleep 5".to_string()],
             env: HashMap::new(),
-            timeout_ms: 200,
+            timeout_ms: 80,
             source_dir: None,
         };
         let started = Instant::now();

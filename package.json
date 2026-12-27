@@ -20,9 +20,12 @@
     "build:debug": "pnpm --filter desktop tauri build --debug",
     "build:macos": "./scripts/build-macos.sh",
     "build:macos:release": "./scripts/build-macos.sh --release",
+    "onboarding:cold": "./scripts/test-cold-onboarding.sh",
+    "onboarding:cold:clean": "./scripts/test-cold-onboarding.sh --clean",
     "ui:dev": "pnpm --filter desktop dev",
     "ui:build": "pnpm --filter desktop build",
     "docs:dev": "node ./scripts/serve-docs.mjs",
+    "docs:share": "node ./scripts/share-docs.mjs",
     "guide:dev": "pnpm --filter @computer-hud/docs dev",
     "guide:build": "pnpm --filter @computer-hud/docs build",
     "guide:check": "pnpm --filter @computer-hud/docs check",
@@ -47,5 +50,8 @@
     "brand:check": "node ./scripts/sync-brand.mjs --check",
     "prune:target": "./scripts/prune-target.sh",
     "verify": "cargo cl-all && cargo t && pnpm --filter desktop test && pnpm --filter desktop build"
+  },
+  "devDependencies": {
+    "cloudflared": "^0.9.0"
   }
 }

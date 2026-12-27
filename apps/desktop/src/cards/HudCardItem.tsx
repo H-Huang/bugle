@@ -719,23 +719,36 @@ export const HudCardItem = memo(function HudCardItem({
         </div>
       )}
 
-      {/* Subtle App Window / Talking-To Context Line (only when genuinely distinct from appBadge) */}
-      {!isRecordCard && (windowSnippet || talkingTo) && (
-        <div
-          className="mt-1 flex min-w-0 items-center gap-1.5 overflow-hidden text-[10.5px] text-slate-400"
-          title={[appBadge, windowSnippet, talkingTo, ctxMeta?.url]
-            .filter(Boolean)
-            .join(" · ")}
-        >
-          {windowSnippet && <span className="min-w-0 truncate">{windowSnippet}</span>}
-          {windowSnippet && talkingTo && (
-            <span className="shrink-0 text-slate-600">→</span>
-          )}
-          {talkingTo && (
-            <span className="min-w-0 truncate text-slate-300">{talkingTo}</span>
-          )}
-        </div>
-      )}
+      {/* Subtle App Window / Talking-To Context Line (only when genuinely distinct from appBadge/title) */}
+      {(() => {
+        const visibleTalkingTo =
+          talkingTo &&
+          labelText.toLowerCase().startsWith("ask hud") &&
+          talkingTo.toLowerCase().startsWith("ask hud")
+            ? null
+            : talkingTo;
+        if (isRecordCard || (!windowSnippet && !visibleTalkingTo)) return null;
+        return (
+          <div
+            className="mt-1 flex min-w-0 items-center gap-1.5 overflow-hidden text-[10.5px] text-slate-400"
+            title={[appBadge, windowSnippet, visibleTalkingTo, ctxMeta?.url]
+              .filter(Boolean)
+              .join(" · ")}
+          >
+            {windowSnippet && (
+              <span className="min-w-0 truncate">{windowSnippet}</span>
+            )}
+            {windowSnippet && visibleTalkingTo && (
+              <span className="shrink-0 text-slate-600">→</span>
+            )}
+            {visibleTalkingTo && (
+              <span className="min-w-0 truncate text-slate-300">
+                {visibleTalkingTo}
+              </span>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Automatic Dropped-Word / Dictation Anomaly Alert Pill */}
       {dictationAlert && (
@@ -1083,7 +1096,11 @@ export const HudCardItem = memo(function HudCardItem({
               key={action.id}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => onAction(card, action)}
-              className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/[0.05] px-2 py-1 text-[11px] font-medium text-slate-200 transition hover:bg-white/12 hover:text-white"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                action.style === "primary"
+                  ? "border-sky-400/40 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30 hover:text-white"
+                  : "border-white/12 bg-white/[0.05] text-slate-200 hover:bg-white/12 hover:text-white"
+              }`}
             >
               {action.kind === "runWebhook" && <Webhook className="h-3 w-3" />}
               {action.kind === "replyByVoice" && <Mic className="h-3 w-3" />}

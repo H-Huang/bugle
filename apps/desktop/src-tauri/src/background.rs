@@ -966,7 +966,12 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Men
             .build(app)?;
     let toggle_click_through =
         MenuItemBuilder::with_id("toggle_click_through", "Toggle Click-Through").build(app)?;
-    let quit = MenuItemBuilder::with_id("quit", format!("Quit {}", shared_types::brand::APP_NAME))
+    let display_name = app
+        .config()
+        .product_name
+        .as_deref()
+        .unwrap_or(shared_types::brand::APP_NAME);
+    let quit = MenuItemBuilder::with_id("quit", format!("Quit {display_name}"))
         .build(app)?;
     MenuBuilder::new(app)
         .item(&toggle_hud)
@@ -985,9 +990,14 @@ pub(crate) fn setup_tray_and_hotkeys(app: &AppHandle, state: AppState) {
     // 1. System Tray menu so the HUD can always be recovered or toggled even in click-through mode
     if let Ok(menu) = build_tray_menu(app) {
         let st_menu = state.clone();
+        let display_name = app
+            .config()
+            .product_name
+            .as_deref()
+            .unwrap_or(shared_types::brand::APP_NAME);
         let mut builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
             .menu(&menu)
-            .tooltip(shared_types::brand::APP_NAME)
+            .tooltip(display_name)
             .on_menu_event(move |app_handle, event| match event.id().as_ref() {
                 "toggle_hud" => toggle_window_visibility(app_handle),
                 "toggle_voice_mute" => {
@@ -1181,13 +1191,20 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                 };
 
                 let always_on_enabled = st.settings.read().stt.always_on_voice_type;
+                let always_on_paused_for_meeting = always_on_enabled
+                    && !is_recording
+                    && crate::always_on_voice::is_active_meeting_for_current_focus(&st);
 
                 // Context-aware voice hotkey routing:
                 // - When the Anchor Pill's follow-up text box is open & focused, ⌥Space dictates
                 //   straight into the Anchor Pill (never stealing attention to the main HUD).
                 // - In a Meeting window (e.g. Zoom) without Anchor Pill focus, ⌥Space toggles
                 //   the Meeting Mic instead of accidentally typing into the call app.
-                // - When Focus-Armed Always-On Voice Type is enabled, ⌥Space is the fast 2-key
+                // - When Focus-Armed Always-On Voice Type is enabled and paused for an active
+                //   background meeting/call (e.g. screen-sharing an IDE on Zoom/Meet), ⌥Space
+                //   falls back to Push-to-Talk so the user can still dictate on demand without
+                //   leaking call conversation into text inputs.
+                // - Otherwise when Always-On Voice Type is enabled, ⌥Space is the fast 2-key
                 //   Mute / Unmute toggle (muting also cleanly stops any active auto-armed turn
                 //   and closes the OS microphone immediately).
                 // - When Always-On Voice Type is disabled, ⌥Space starts/stops Push-to-Talk.
@@ -1197,6 +1214,7 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                     st.ptt_toggle_active.load(Ordering::Relaxed),
                     anchor_pill_target,
                     always_on_enabled,
+                    always_on_paused_for_meeting,
                     route_action,
                 ) {
                     PttPressAction::StopActiveDictation => {
@@ -1584,6 +1602,7 @@ pub(crate) fn resolve_ptt_press_action(
     ptt_toggle_active: bool,
     anchor_pill_target: bool,
     always_on_voice_enabled: bool,
+    always_on_paused_for_meeting: bool,
     route_action: VoiceHotkeyAction,
 ) -> PttPressAction {
     if anchor_pill_target && !is_recording {
@@ -1599,6 +1618,9 @@ pub(crate) fn resolve_ptt_press_action(
             } else {
                 PttPressAction::IgnoreWhileHeld
             };
+        }
+        if always_on_paused_for_meeting && !is_recording {
+            return PttPressAction::StartDictation;
         }
         return PttPressAction::ToggleAlwaysOnMute;
     }

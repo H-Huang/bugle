@@ -243,6 +243,31 @@ impl MicLevelTracker {
 }
 
 #[inline]
+fn frame_rms_and_peak(samples: &[f32]) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0.0f32;
+    for &s in samples {
+        let v = if s.is_finite() { s } else { 0.0 };
+        let a = v.abs();
+        if a > peak {
+            peak = a;
+        }
+        let vf = v as f64;
+        sum_sq += vf * vf;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    let rms = if rms.is_finite() {
+        rms.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (rms, peak)
+}
+
+#[inline]
 fn soft_limit_sample(x: f32) -> f32 {
     const KNEE: f32 = 0.85;
     let abs = x.abs();
@@ -251,6 +276,110 @@ fn soft_limit_sample(x: f32) -> f32 {
     } else {
         let excess = (abs - KNEE) / (1.0 - KNEE);
         x.signum() * (KNEE + (1.0 - KNEE) * excess.tanh())
+    }
+}
+
+const DSP_FRAME_SAMPLES: usize = 320; // 20ms @ 16kHz
+
+/// Pre-filtered snapshot produced by [`StreamingHpfWindowCache`] so the audio capture actor only
+/// pays O(delta) HPF + frame-RMS work while the caller's blocking worker finishes the fused
+/// noise-gate + speech-AGC pass off the capture thread.
+#[derive(Debug, Clone)]
+pub struct CachedHpfSnapshot {
+    pub hpf_pcm: Vec<f32>,
+    pub frame_rms: Vec<f32>,
+    pub frame_peak: Vec<f32>,
+}
+
+/// Incremental per-window high-pass filter and 20 ms frame-statistics cache for live dictation.
+///
+/// Keyed by monotonic `window_start`, it runs [`HighPass16k`] and per-20ms-frame RMS/peak ONLY
+/// on newly appended delta samples (~40–240 ms) instead of re-filtering the entire 4–16 s active
+/// window on every live poll. Produces output mathematically equivalent to calling
+/// [`process_mic_pcm_with_tracker`] from scratch on the same window.
+#[derive(Debug, Default, Clone)]
+pub struct StreamingHpfWindowCache {
+    window_start: Option<usize>,
+    hpf: HighPass16k,
+    hpf_pcm: Vec<f32>,
+    full_frame_rms: Vec<f32>,
+    full_frame_peak: Vec<f32>,
+}
+
+impl StreamingHpfWindowCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.window_start = None;
+        self.hpf.reset();
+        self.hpf_pcm.clear();
+        self.full_frame_rms.clear();
+        self.full_frame_peak.clear();
+    }
+
+    pub fn window_start(&self) -> Option<usize> {
+        self.window_start
+    }
+
+    pub fn len(&self) -> usize {
+        self.hpf_pcm.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hpf_pcm.is_empty()
+    }
+
+    /// Updates the cache incrementally for `(window_start, raw_slice)` and returns a cloned
+    /// [`CachedHpfSnapshot`] ready for [`finish_process_mic_pcm_from_hpf`].
+    ///
+    /// If `window_start` matches the cached window and `raw_slice.len() >= self.len()`, ONLY the
+    /// newly appended tail `raw_slice[self.len()..]` is high-pass filtered and measured.
+    pub fn prepare_snapshot(
+        &mut self,
+        window_start: usize,
+        raw_slice: &[f32],
+    ) -> CachedHpfSnapshot {
+        let same_window =
+            self.window_start == Some(window_start) && raw_slice.len() >= self.hpf_pcm.len();
+        if !same_window {
+            self.window_start = Some(window_start);
+            self.hpf.reset();
+            self.hpf_pcm.clear();
+            self.full_frame_rms.clear();
+            self.full_frame_peak.clear();
+        }
+
+        let prev_len = self.hpf_pcm.len();
+        if raw_slice.len() > prev_len {
+            self.hpf_pcm.extend_from_slice(&raw_slice[prev_len..]);
+            self.hpf.process_in_place(&mut self.hpf_pcm[prev_len..]);
+            let full_frames = self.hpf_pcm.len() / DSP_FRAME_SAMPLES;
+            while self.full_frame_rms.len() < full_frames {
+                let idx = self.full_frame_rms.len();
+                let start = idx * DSP_FRAME_SAMPLES;
+                let (rms, peak) =
+                    frame_rms_and_peak(&self.hpf_pcm[start..start + DSP_FRAME_SAMPLES]);
+                self.full_frame_rms.push(rms);
+                self.full_frame_peak.push(peak);
+            }
+        }
+
+        let mut frame_rms = self.full_frame_rms.clone();
+        let mut frame_peak = self.full_frame_peak.clone();
+        let full_samples = self.full_frame_rms.len() * DSP_FRAME_SAMPLES;
+        if full_samples < self.hpf_pcm.len() {
+            let (rms, peak) = frame_rms_and_peak(&self.hpf_pcm[full_samples..]);
+            frame_rms.push(rms);
+            frame_peak.push(peak);
+        }
+
+        CachedHpfSnapshot {
+            hpf_pcm: self.hpf_pcm.clone(),
+            frame_rms,
+            frame_peak,
+        }
     }
 }
 
@@ -272,6 +401,38 @@ pub fn process_mic_pcm(pcm: &mut [f32], vad_threshold: f32) {
 pub fn process_mic_pcm_with_tracker(
     pcm: &mut [f32],
     vad_threshold: f32,
+    tracker: Option<&mut MicLevelTracker>,
+) {
+    if pcm.is_empty() {
+        return;
+    }
+
+    // 1. Strip sub-100 Hz rumble and DC offset, fused with per-20ms frame RMS & peak computation
+    //    so we only traverse the full audio buffer once instead of multiple times.
+    let num_frames = pcm.len().div_ceil(DSP_FRAME_SAMPLES);
+    let mut frame_rms = Vec::with_capacity(num_frames);
+    let mut frame_peak = Vec::with_capacity(num_frames);
+    let mut hpf = HighPass16k::default();
+    for chunk in pcm.chunks_mut(DSP_FRAME_SAMPLES) {
+        hpf.process_in_place(chunk);
+        let (rms, peak) = frame_rms_and_peak(chunk);
+        frame_rms.push(rms);
+        frame_peak.push(peak);
+    }
+
+    finish_process_mic_pcm_from_hpf(pcm, &frame_rms, &frame_peak, vad_threshold, tracker);
+}
+
+/// Finishes mic PCM conditioning (steps 2 & 3: SNR-relative soft noise gate + speech AGC with
+/// soft-knee limiter) from already high-pass-filtered PCM and per-20ms-frame RMS/peak vectors.
+///
+/// Fuses the noise-gate multiply and speech-AGC boost into a single pass over `pcm`, using
+/// branchless steady-frame scaling on the >99% of frames outside 10 ms gate ramps.
+pub fn finish_process_mic_pcm_from_hpf(
+    pcm: &mut [f32],
+    frame_rms: &[f32],
+    frame_peak: &[f32],
+    vad_threshold: f32,
     mut tracker: Option<&mut MicLevelTracker>,
 ) {
     if pcm.is_empty() {
@@ -283,13 +444,11 @@ pub fn process_mic_pcm_with_tracker(
         0.025
     };
 
-    // 1. Strip sub-100 Hz rumble and DC offset, fused with per-20ms frame RMS computation
-    //    so we only traverse the full audio buffer once instead of twice.
     // 2. Soft 20ms-frame noise gate with 240ms pre-roll & 320ms post-roll hangover.
     //    560ms combined bridge keeps natural inter-word pauses (e.g. 450ms between words)
     //    100% intact so Whisper never hears unnatural digital cuts mid-sentence, while
     //    attenuating pure background noise and multi-second idle pauses cleanly.
-    const FRAME_SAMPLES: usize = 320; // 20ms @ 16kHz
+    const FRAME_SAMPLES: usize = DSP_FRAME_SAMPLES; // 20ms @ 16kHz
     const PRE_HANGOVER_FRAMES: usize = 12; // 240ms pre-roll preserves consonant attacks
     const POST_HANGOVER_FRAMES: usize = 16; // 320ms post-roll preserves trailing words & inter-word cadence
     const CLOSED_GAIN_NO_SPEECH: f32 = 0.10; // ~-20 dB when entire clip is background noise
@@ -299,17 +458,13 @@ pub fn process_mic_pcm_with_tracker(
 
     let base_gate_rms = (vad_threshold.clamp(0.005, 0.4) * 0.42).clamp(0.004, 0.080);
     let num_frames = pcm.len().div_ceil(FRAME_SAMPLES);
-    let mut frame_rms = Vec::with_capacity(num_frames);
-    let mut hpf = HighPass16k::default();
-    for chunk in pcm.chunks_mut(FRAME_SAMPLES) {
-        hpf.process_in_place(chunk);
-        frame_rms.push(compute_rms(chunk));
-    }
+    debug_assert_eq!(frame_rms.len(), num_frames);
+    debug_assert_eq!(frame_peak.len(), num_frames);
 
     // Estimate ambient room floor (20th percentile of clip frames, stabilized by the streaming
     // tracker when available so short all-speech snapshots reuse the known room floor).
     let clip_floor = if num_frames >= 10 {
-        let mut sorted = frame_rms.clone();
+        let mut sorted = frame_rms.to_vec();
         let p20_idx = num_frames / 5;
         let (_, nth, _) = sorted.select_nth_unstable_by(p20_idx, |a, b| a.total_cmp(b));
         Some(*nth)
@@ -382,41 +537,45 @@ pub fn process_mic_pcm_with_tracker(
         CLOSED_GAIN_NO_SPEECH
     };
     let step = (1.0 - closed_gain) / RAMP_SAMPLES;
-    let mut gain = if open.first().copied().unwrap_or(false) {
-        1.0f32
-    } else {
-        closed_gain
-    };
+
+    // Collect open/closed frame stats in O(num_frames) BEFORE mutating PCM so gate + AGC fuse
+    // into a single pass over the audio buffer. Because `RAMP_SAMPLES = 160` <= `FRAME_SAMPLES = 320`,
+    // every gain ramp finishes within the first half of a transition frame, so `gain == target`
+    // across all samples of every non-transition frame.
     let mut open_peak = 0.0f32;
     let mut open_max_rms = 0.0f32;
-    let mut speech_frame_rms_vals: Vec<f32> = Vec::with_capacity(if any_open { num_frames } else { 0 });
+    let mut speech_frame_rms_vals: Vec<f32> =
+        Vec::with_capacity(if any_open { num_frames } else { 0 });
     let mut closed_frame_rms_vals: Vec<f32> = Vec::with_capacity(num_frames);
-    for (idx, chunk) in pcm.chunks_mut(FRAME_SAMPLES).enumerate() {
-        let is_open = open[idx];
-        let target = if is_open { 1.0 } else { closed_gain };
-        if is_open {
-            if frame_rms[idx] > open_max_rms {
-                open_max_rms = frame_rms[idx];
+    for idx in 0..num_frames {
+        let rms = frame_rms[idx];
+        if open[idx] {
+            if rms > open_max_rms {
+                open_max_rms = rms;
             }
-            if frame_rms[idx] >= gate_rms {
-                speech_frame_rms_vals.push(frame_rms[idx]);
+            if rms >= gate_rms {
+                speech_frame_rms_vals.push(rms);
             }
-        } else {
-            closed_frame_rms_vals.push(frame_rms[idx]);
-        }
-        for s in chunk.iter_mut() {
-            if gain < target {
-                gain = (gain + step).min(target);
-            } else if gain > target {
-                gain = (gain - step).max(target);
-            }
-            *s *= gain;
-            if is_open {
-                let a = s.abs();
-                if a > open_peak {
-                    open_peak = a;
+            let is_opening_ramp = idx > 0 && !open[idx - 1];
+            if !is_opening_ramp {
+                if frame_peak[idx] > open_peak {
+                    open_peak = frame_peak[idx];
+                }
+            } else {
+                // Exact ramp-attenuated peak on the rare closed->open transition frame.
+                let start = idx * FRAME_SAMPLES;
+                let end = (start + FRAME_SAMPLES).min(pcm.len());
+                let mut g = closed_gain;
+                for &s in &pcm[start..end] {
+                    g = (g + step).min(1.0);
+                    let a = (s * g).abs();
+                    if a > open_peak {
+                        open_peak = a;
+                    }
                 }
             }
+        } else {
+            closed_frame_rms_vals.push(rms);
         }
     }
 
@@ -449,7 +608,7 @@ pub fn process_mic_pcm_with_tracker(
     const MAX_AGC_GAIN: f32 = 10.0; // +20 dB max gain for clean low-gain USB/XLR mics
     const FALLBACK_NO_FLOOR_MAX_GAIN: f32 = 2.4;
 
-    if any_open
+    let (boost, apply_soft_limit) = if any_open
         && open_peak >= 0.001
         && open_max_rms >= gate_rms
         && !speech_frame_rms_vals.is_empty()
@@ -470,13 +629,55 @@ pub fn process_mic_pcm_with_tracker(
             Some(floor) => MAX_SILENCE_RMS / (floor.max(0.00003) * closed_gain),
             None => FALLBACK_NO_FLOOR_MAX_GAIN,
         };
-        let boost = target_gain
+        let b = target_gain
             .min(peak_cap)
             .min(noise_cap)
             .clamp(1.0, MAX_AGC_GAIN);
-        if boost > 1.001 || open_peak > 0.85 {
-            for s in pcm.iter_mut() {
-                *s = soft_limit_sample(*s * boost);
+        if b > 1.001 || open_peak > 0.85 {
+            (b, true)
+        } else {
+            (1.0, false)
+        }
+    } else {
+        (1.0, false)
+    };
+
+    // Single fused gate + AGC + soft-limiter pass over `pcm`.
+    for (idx, chunk) in pcm.chunks_mut(FRAME_SAMPLES).enumerate() {
+        let is_open = open[idx];
+        let target = if is_open { 1.0 } else { closed_gain };
+        let is_ramp = idx > 0 && open[idx] != open[idx - 1];
+        if !is_ramp {
+            let eff_gain = target * boost;
+            if apply_soft_limit && frame_peak[idx] * eff_gain > 0.85 {
+                for s in chunk.iter_mut() {
+                    *s = soft_limit_sample(*s * eff_gain);
+                }
+            } else if (eff_gain - 1.0).abs() > 1e-7 {
+                for s in chunk.iter_mut() {
+                    *s *= eff_gain;
+                }
+            }
+        } else {
+            let mut g = if open[idx - 1] { 1.0 } else { closed_gain };
+            if apply_soft_limit {
+                for s in chunk.iter_mut() {
+                    if g < target {
+                        g = (g + step).min(target);
+                    } else if g > target {
+                        g = (g - step).max(target);
+                    }
+                    *s = soft_limit_sample(*s * g * boost);
+                }
+            } else {
+                for s in chunk.iter_mut() {
+                    if g < target {
+                        g = (g + step).min(target);
+                    } else if g > target {
+                        g = (g - step).max(target);
+                    }
+                    *s *= g;
+                }
             }
         }
     }
@@ -884,6 +1085,84 @@ mod tests {
         assert!(
             rms.is_finite() && rms > 0.02,
             "NaN vad_threshold must fall back to default 0.025 instead of gating speech out: rms={rms}"
+        );
+    }
+
+    #[test]
+    fn streaming_hpf_cache_matches_full_process_mic_pcm_across_unaligned_chunks_and_rollovers() {
+        // Construct a 4.5s mixed clip: 0.8s room hum -> 1.4s speech -> 0.9s pause -> 1.4s louder speech (with peak > 0.85).
+        let total = 72_123usize; // intentionally non-aligned to 320-sample frames
+        let mut raw = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = i as f32 / 16_000.0;
+            let hum = (2.0 * std::f32::consts::PI * 60.0 * t).sin() * 0.002 + 0.0015;
+            let voice = if (0.8..2.2).contains(&t) {
+                (2.0 * std::f32::consts::PI * 340.0 * t).sin() * 0.025
+            } else if (3.1..4.5).contains(&t) {
+                let amp = if (3.6..3.7).contains(&t) { 0.92 } else { 0.09 };
+                (2.0 * std::f32::consts::PI * 420.0 * t).sin() * amp
+            } else {
+                0.0
+            };
+            raw.push((hum + voice).clamp(-1.0, 1.0));
+        }
+
+        let mut cache = StreamingHpfWindowCache::new();
+        let mut tracker_inc = MicLevelTracker::new();
+        tracker_inc.observe_standby_frame(0.0012);
+
+        // Grow window in irregular, non-320-aligned increments (simulating 40ms..300ms live polls).
+        for &end in &[1_111usize, 5_003, 14_777, 25_600, 38_919, 55_123, total] {
+            let mut snap = cache.prepare_snapshot(0, &raw[..end]);
+            let mut t_cached = tracker_inc.clone();
+            finish_process_mic_pcm_from_hpf(
+                &mut snap.hpf_pcm,
+                &snap.frame_rms,
+                &snap.frame_peak,
+                0.025,
+                Some(&mut t_cached),
+            );
+
+            let mut reference = raw[..end].to_vec();
+            let mut t_ref = tracker_inc.clone();
+            process_mic_pcm_with_tracker(&mut reference, 0.025, Some(&mut t_ref));
+
+            assert_eq!(snap.hpf_pcm.len(), reference.len());
+            let max_diff = snap
+                .hpf_pcm
+                .iter()
+                .zip(reference.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "incremental HPF cache diverged at len={end}: max_diff={max_diff:.8}"
+            );
+            assert_eq!(t_cached.noise_floor_rms(), t_ref.noise_floor_rms());
+            assert_eq!(t_cached.speech_rms(), t_ref.speech_rms());
+        }
+
+        // Window rollover to a new `window_start` must reset cleanly and still match fresh processing.
+        let rollover_start = 24_123usize;
+        let mut snap2 = cache.prepare_snapshot(rollover_start, &raw[rollover_start..]);
+        finish_process_mic_pcm_from_hpf(
+            &mut snap2.hpf_pcm,
+            &snap2.frame_rms,
+            &snap2.frame_peak,
+            0.025,
+            None,
+        );
+        let mut ref2 = raw[rollover_start..].to_vec();
+        process_mic_pcm_with_tracker(&mut ref2, 0.025, None);
+        let max_diff2 = snap2
+            .hpf_pcm
+            .iter()
+            .zip(ref2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff2 < 1e-5,
+            "rollover snapshot diverged: max_diff={max_diff2:.8}"
         );
     }
 }

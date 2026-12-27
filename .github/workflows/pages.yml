@@ -21,10 +21,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
+    name: Build Landing Page & Docs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -55,13 +53,27 @@ jobs:
           cp -R apps/docs/dist/. _site/guide/
 
       - name: Setup Pages
+        if: ${{ !github.event.repository.private }}
         uses: actions/configure-pages@v5
+        with:
+          enablement: true
 
       - name: Upload static site artifact
+        if: ${{ !github.event.repository.private }}
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    # GitHub Pages is unavailable on private repos on Free plans; auto-enables once public.
+    if: ${{ !github.event.repository.private }}
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

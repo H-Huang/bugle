@@ -22,13 +22,16 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --filter desktop --frozen-lockfile
       - run: pnpm --filter desktop test
       - run: pnpm --filter desktop build
 
   rust-macos:
     name: Rust Workspace — macOS (Clippy + Unit & Contract Tests)
     runs-on: macos-latest
+    env:
+      # Disable incremental compilation in CI: faster non-incremental codegen & smaller rust-cache.
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -43,6 +46,12 @@ jobs:
   rust-linux:
     name: Rust Workspace — Linux (Clippy + Unit & Contract Tests)
     runs-on: ubuntu-latest
+    env:
+      # Disable incremental compilation in CI: faster non-incremental codegen & smaller rust-cache.
+      CARGO_INCREMENTAL: 0
+      # Use lld (~5x faster & lower peak RAM than GNU ld when linking workspace test binaries).
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux Tauri, Audio, PipeWire & X11 build deps
@@ -51,6 +60,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake \
             clang \
+            lld \
             libclang-dev \
             pkg-config \
             libssl-dev \

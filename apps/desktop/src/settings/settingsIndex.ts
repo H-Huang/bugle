@@ -182,7 +182,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     tab: "voice",
     tabLabel: "Voice",
     title: "My Voiceprint (Voice Lock)",
-    description: "Enroll your voice on-device to ignore background YouTube or roommate speech",
+    description: "Create your unique on-device voiceprint to recognize only your voice and filter out background voices",
     keywords: ["voiceprint", "voice print", "voice lock", "speaker", "enroll", "my voice", "youtube", "bleed", "ane", "fine-tuning", "lora"],
   },
   {

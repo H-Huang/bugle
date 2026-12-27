@@ -94,7 +94,11 @@ pub fn is_self_app_name(app_name: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     for name in all_known_names() {
-        if lower == name.to_ascii_lowercase() {
+        let name_lower = name.to_ascii_lowercase();
+        if lower == name_lower
+            || lower == format!("{name_lower} debug")
+            || lower == format!("{name_lower} dev")
+        {
             return true;
         }
     }
@@ -103,6 +107,8 @@ pub fn is_self_app_name(app_name: &str) -> bool {
         if lower == slug_lower
             || lower == format!("{slug_lower}-desktop")
             || lower == format!("{slug_lower}_desktop")
+            || lower == format!("{slug_lower}-debug")
+            || lower == format!("{slug_lower}-dev")
         {
             return true;
         }
@@ -193,9 +199,12 @@ mod tests {
     #[test]
     fn self_app_name_matches_current_and_legacy_variants() {
         assert!(is_self_app_name(APP_NAME));
+        assert!(is_self_app_name(&format!("{APP_NAME} Debug")));
+        assert!(is_self_app_name(&format!("{APP_NAME} Dev")));
         assert!(is_self_app_name(&APP_NAME.to_lowercase()));
         assert!(is_self_app_name(APP_SLUG));
         assert!(is_self_app_name(&format!("{APP_SLUG}-desktop")));
+        assert!(is_self_app_name(&format!("{APP_SLUG}-debug")));
         assert!(is_self_app_name("Computer HUD"));
         assert!(is_self_app_name("computer-hud-desktop"));
         assert!(!is_self_app_name("Google Chrome"));

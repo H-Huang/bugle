@@ -276,6 +276,59 @@ pub(crate) fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
+/// Marker file written by `scripts/test-cold-onboarding.sh` so `Computer HUD Debug.app`
+/// stays attached to its isolated sandbox `HOME` even when macOS System Settings
+/// ("Quit & Reopen" after granting Screen Recording) or `Restart HUD` relaunches the
+/// debug bundle without the original `open --env HOME=...`.
+#[cfg_attr(not(all(target_os = "macos", debug_assertions)), allow(dead_code))]
+pub(crate) const DEBUG_SANDBOX_MARKER_PATH: &str = "/tmp/computer-hud-debug-sandbox-home";
+
+#[cfg_attr(not(all(target_os = "macos", debug_assertions)), allow(dead_code))]
+pub(crate) fn resolve_debug_sandbox_home(
+    exe_path: &std::path::Path,
+    marker_content: &str,
+) -> Option<PathBuf> {
+    let is_debug_bundle = exe_path
+        .components()
+        .any(|c| c.as_os_str() == "Computer HUD Debug.app");
+    if !is_debug_bundle {
+        return None;
+    }
+    let trimmed = marker_content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Re-applies the active cold-onboarding sandbox `HOME` for `Computer HUD Debug.app`
+/// before any `dirs::*` or Cocoa/WebKit call runs. Must be called at the start of `run()`
+/// prior to spawning worker threads. Compiled to a no-op in release and non-macOS builds.
+pub(crate) fn apply_debug_sandbox_home_if_active() -> Option<PathBuf> {
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let content = std::fs::read_to_string(DEBUG_SANDBOX_MARKER_PATH).ok()?;
+        let sandbox = resolve_debug_sandbox_home(&exe, &content)?;
+        if !sandbox.is_dir() {
+            return None;
+        }
+        if std::env::var_os("HOME").as_deref() != Some(sandbox.as_os_str()) {
+            std::env::set_var("HOME", &sandbox);
+            return Some(sandbox);
+        }
+        None
+    }
+    #[cfg(not(all(target_os = "macos", debug_assertions)))]
+    {
+        None
+    }
+}
+
 /// Applies idempotent schema migrations (v1 -> v8) and startup safety resets
 /// to a loaded `AppSettings` instance. Returns `true` if any field was modified.
 pub fn migrate_settings_in_place(settings: &mut AppSettings, has_openai_key: bool) -> bool {
@@ -473,4 +526,68 @@ pub(crate) fn apply_window_platform_flags(app: &AppHandle, window: &WebviewWindo
     }
 
     crate::anchor_pill::configure_anchor_pill_window(app, settings.exclude_from_capture);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_debug_sandbox_home_matches_only_debug_bundle_and_absolute_paths() {
+        let debug_exe = PathBuf::from(
+            "/Users/dev/repo/target/debug/bundle/macos/Computer HUD Debug.app/Contents/MacOS/computer-hud-desktop",
+        );
+        assert_eq!(
+            resolve_debug_sandbox_home(&debug_exe, "/tmp/computer-hud-cold-first-run\n"),
+            Some(PathBuf::from("/tmp/computer-hud-cold-first-run"))
+        );
+
+        // Must ignore release bundle and unbundled `pnpm dev` binary.
+        let release_exe = PathBuf::from(
+            "/Applications/Computer HUD.app/Contents/MacOS/computer-hud-desktop",
+        );
+        assert_eq!(
+            resolve_debug_sandbox_home(&release_exe, "/tmp/computer-hud-cold-first-run"),
+            None
+        );
+        let dev_exe = PathBuf::from("/Users/dev/repo/target/debug/computer-hud-desktop");
+        assert_eq!(
+            resolve_debug_sandbox_home(&dev_exe, "/tmp/computer-hud-cold-first-run"),
+            None
+        );
+
+        // Reject empty or relative marker contents.
+        assert_eq!(resolve_debug_sandbox_home(&debug_exe, "   \n"), None);
+        assert_eq!(
+            resolve_debug_sandbox_home(&debug_exe, "relative/sandbox"),
+            None
+        );
+    }
+
+    #[test]
+    fn load_settings_preserves_incomplete_onboarding_across_restarts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hud-settings-onboarding-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let path = tmp.join("settings.json");
+
+        // 1. Fresh install (no settings.json yet) -> onboarding stays incomplete.
+        let (fresh, should_save) = load_settings_from_path(&path, false);
+        assert!(!fresh.onboarding_completed);
+        assert!(!should_save);
+
+        // 2. Restart mid-onboarding after saving settings (e.g. cloud key added before
+        //    restarting for Screen Recording) -> onboarding must STILL remain incomplete.
+        let json = serde_json::to_string_pretty(&fresh).expect("serialize settings");
+        std::fs::write(&path, json).expect("write settings.json");
+        let (reloaded, _) = load_settings_from_path(&path, true);
+        assert!(
+            !reloaded.onboarding_completed,
+            "restarting mid-onboarding must keep onboarding_completed=false until user finishes or skips"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

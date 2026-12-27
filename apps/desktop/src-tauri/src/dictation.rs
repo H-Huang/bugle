@@ -8,16 +8,96 @@ use crate::*;
 /// passes always fire immediately with 0ms added latency.
 pub(crate) const MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES: usize = 1_920;
 
+/// Adaptive pacing delta for mid-utterance streaming passes:
+/// - Keeps speech onset & rollovers at 0ms extra delay.
+/// - On active windows < 3s with changing text: stays at 120ms (`1_920` samples).
+/// - On longer active windows (>= 3s: 180ms, >= 8s: 240ms) where autoregressive decoding
+///   re-decodes 15–50+ tokens per pass, or immediately after consecutive zero-diff passes
+///   (+80ms, capped at 280ms), waits slightly longer so the next GPU pass receives a fresh
+///   syllable instead of burning a full Metal decode for zero new text.
+pub(crate) fn adaptive_live_streaming_pass_delta_samples(
+    window_samples: usize,
+    consecutive_no_change_passes: u8,
+) -> usize {
+    let base = if window_samples >= 128_000 {
+        3_840 // >= 8.0s active window -> 240ms
+    } else if window_samples >= 48_000 {
+        2_880 // >= 3.0s active window -> 180ms
+    } else {
+        MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES // < 3.0s -> 120ms
+    };
+    let no_change_bonus = if consecutive_no_change_passes > 0 {
+        1_280 // +80ms after a zero-diff pass
+    } else {
+        0
+    };
+    (base + no_change_bonus).min(4_480) // hard cap at 280ms
+}
+
+/// Default 40ms (`640` samples @ 16 kHz) snapshot polling granularity used when idle, at speech
+/// onset, after rollovers, or while time-sensitive auto-submit/keyword/turn-eval timers are active.
+pub(crate) const BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES: usize = 640;
+
+/// Chooses the `min_delta` passed to `snapshot_pcm_16khz_window_if_ready` on each live dictation
+/// tick so mid-utterance pacing avoids 3–6× wasted full-window PCM clones, gate+AGC passes, and
+/// Silero VAD scans while preserving 40 ms wake-up whenever idle, at onset/rollover, or whenever
+/// any auto-submit / keyword / Smart Turn / HUD-focus timer is active.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn live_snapshot_poll_delta_samples(
+    hud_was_focused: bool,
+    actively_streaming: bool,
+    has_pending_timers: bool,
+    window_start_sample: usize,
+    last_transcribed_samples: usize,
+    last_sample_count: usize,
+    consecutive_no_change_passes: u8,
+) -> usize {
+    if hud_was_focused
+        || !actively_streaming
+        || has_pending_timers
+        || last_transcribed_samples <= window_start_sample
+        || last_sample_count < last_transcribed_samples
+    {
+        return BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES;
+    }
+    let window_samples = last_sample_count.saturating_sub(window_start_sample);
+    let required_delta = adaptive_live_streaming_pass_delta_samples(
+        window_samples,
+        consecutive_no_change_passes,
+    );
+    let target_sample = last_transcribed_samples.saturating_add(required_delta);
+    let remaining = target_sample.saturating_sub(last_sample_count);
+    remaining.max(BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES)
+}
+
+/// Trims an owned live-dictation PCM buffer in place to `[start..end]`, avoiding a 640 KB+
+/// full-window clone before moving PCM into Whisper inference.
+pub(crate) fn trim_pcm_vec_in_place(mut pcm: Vec<f32>, start: usize, end: usize) -> Vec<f32> {
+    let clamped_end = end.min(pcm.len());
+    let clamped_start = start.min(clamped_end);
+    pcm.truncate(clamped_end);
+    if clamped_start > 0 {
+        pcm.drain(0..clamped_start);
+    }
+    pcm
+}
+
 pub(crate) fn should_pace_live_streaming_pass(
     window_rolled: bool,
     window_start_sample: usize,
     last_transcribed_samples: usize,
     sample_count: usize,
+    consecutive_no_change_passes: u8,
 ) -> bool {
     if window_rolled || last_transcribed_samples <= window_start_sample {
         return false;
     }
-    sample_count.saturating_sub(last_transcribed_samples) < MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES
+    let window_samples = sample_count.saturating_sub(window_start_sample);
+    let required_delta = adaptive_live_streaming_pass_delta_samples(
+        window_samples,
+        consecutive_no_change_passes,
+    );
+    sample_count.saturating_sub(last_transcribed_samples) < required_delta
 }
 
 /// Dispatches structured `tracing::warn!` + bounded JSONL persistence (`slow-dictation-passes.jsonl`)
@@ -31,11 +111,19 @@ fn spawn_log_slow_dictation_pass(event: Option<dictation_trace::SlowDictationPas
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TickStageTimings {
+    snapshot_dsp_ms: f64,
+    slice_vad_ms: f64,
+    turn_eval_ms: f64,
+    post_polish_check_ms: f64,
+    voice_lock_ms: f64,
+}
+
 fn build_pass_stage_timings(
     kind: &str,
     active_gap_ms: f64,
-    snapshot_dsp_ms: f64,
-    voice_lock_ms: f64,
+    tick: TickStageTimings,
     whisper: perception::WhisperStageTimings,
     inject_ms: f64,
     total_pass_ms: f64,
@@ -43,8 +131,11 @@ fn build_pass_stage_timings(
     dictation_trace::PassStageTimings {
         kind: kind.to_string(),
         active_gap_ms,
-        snapshot_dsp_ms,
-        voice_lock_ms,
+        snapshot_dsp_ms: tick.snapshot_dsp_ms,
+        slice_vad_ms: tick.slice_vad_ms,
+        turn_eval_ms: tick.turn_eval_ms,
+        post_polish_check_ms: tick.post_polish_check_ms,
+        voice_lock_ms: tick.voice_lock_ms,
         queue_ms: whisper.queue_ms,
         model_load_ms: whisper.model_load_ms,
         vad_ms: whisper.vad_ms,
@@ -53,6 +144,337 @@ fn build_pass_stage_timings(
         inject_ms,
         total_pass_ms,
         bottleneck: None,
+    }
+}
+
+struct PendingTurnEval {
+    is_ask: bool,
+    candidate: String,
+    started_silence_ms: u64,
+    started_at: std::time::Instant,
+    due_hold_retry: bool,
+    can_accel: bool,
+    submit_key: dictation_core::SubmitKeyKind,
+    handle: tokio::task::JoinHandle<dictation_core::TurnEvaluation>,
+}
+
+fn cancel_pending_turn_eval(slot: &mut Option<PendingTurnEval>) {
+    if let Some(pending) = slot.take() {
+        pending.handle.abort();
+    }
+}
+
+/// Canonical local-Whisper pass kinds across every dictation surface (Live External/Ask,
+/// Pause-Polish, Standalone Ask Listener, Anchor Pill, Prompt Bar, and Final Stop).
+/// Routing all call sites through `dictation_whisper_pass_policy` + `run_dictation_whisper_pass`
+/// guarantees streaming model selection, beam width, eager VAD skip, glossary `initial_prompt`
+/// gating, priority grace bursts, and download progress never diverge across paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DictationWhisperPassKind {
+    /// Real-time streaming preview pass (uses `streaming_model` when dual-model is active,
+    /// `streaming_mode = true`, and suppresses glossary `initial_prompt` for quantized streaming
+    /// models where it doubles latency).
+    StreamingPreview { speech_preverified: bool },
+    /// Mid-utterance pause-polish pass on the primary model with greedy `beam = 1` so it stays
+    /// fast and 30ms-abortable if speech, focus, or manual input resumes.
+    PausePolish,
+    /// Final stop reconciliation pass on the primary model (`streaming_mode = false`, full beam
+    /// search + full `initial_prompt`).
+    FinalStop { speech_preverified: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DictationWhisperPassPolicy {
+    pub(crate) options: WhisperTranscribeOptions,
+    pub(crate) use_initial_prompt: bool,
+    pub(crate) extend_priority_grace: bool,
+}
+
+pub(crate) fn dictation_whisper_pass_policy(
+    kind: DictationWhisperPassKind,
+    stt_cfg: &SttConfig,
+) -> DictationWhisperPassPolicy {
+    match kind {
+        DictationWhisperPassKind::StreamingPreview { speech_preverified } => {
+            DictationWhisperPassPolicy {
+                options: WhisperTranscribeOptions {
+                    use_streaming_model: true,
+                    streaming_mode: true,
+                    beam_size_override: None,
+                    skip_eager_vad: speech_preverified,
+                },
+                // Do NOT pass glossary `initial_prompt` ("Context terms: ...") to quantized
+                // streaming models (`small.en-q5_1`, greedy beam=1): it doubles latency and
+                // degrades common phrases. Reserve `initial_prompt` for primary-model
+                // single-model streaming, pause-polish, and final stop passes.
+                use_initial_prompt: !is_dual_model_active(stt_cfg),
+                extend_priority_grace: true,
+            }
+        }
+        DictationWhisperPassKind::PausePolish => DictationWhisperPassPolicy {
+            options: WhisperTranscribeOptions {
+                use_streaming_model: false,
+                streaming_mode: false,
+                beam_size_override: Some(1),
+                skip_eager_vad: true,
+            },
+            use_initial_prompt: true,
+            extend_priority_grace: true,
+        },
+        DictationWhisperPassKind::FinalStop { speech_preverified } => DictationWhisperPassPolicy {
+            options: WhisperTranscribeOptions {
+                use_streaming_model: false,
+                streaming_mode: false,
+                beam_size_override: None,
+                skip_eager_vad: speech_preverified,
+            },
+            use_initial_prompt: true,
+            extend_priority_grace: false,
+        },
+    }
+}
+
+async fn run_dictation_whisper_pass(
+    state: &AppState,
+    stt_cfg: &SttConfig,
+    pcm_16k: Vec<f32>,
+    initial_prompt: Option<&str>,
+    kind: DictationWhisperPassKind,
+    abort_flag: Option<Arc<AtomicBool>>,
+) -> Result<perception::WhisperTranscriptionResult> {
+    let policy = dictation_whisper_pass_policy(kind, stt_cfg);
+    let effective_prompt = if policy.use_initial_prompt {
+        initial_prompt
+    } else {
+        None
+    };
+    let progress_tx = state.events_tx.clone();
+    let _prio = state.enter_dictation_priority(policy.extend_priority_grace);
+    transcribe_embedded_whisper_pcm_configured(
+        stt_cfg,
+        pcm_16k,
+        effective_prompt,
+        policy.options,
+        abort_flag,
+        move |p| {
+            emit_whisper_download_progress(&progress_tx, p, true);
+        },
+    )
+    .await
+}
+
+/// Shared raw-RMS speech gate derived from `settings.stt.vad_threshold` across Live Dictation
+/// (External + Ask), Standalone Ask Listener, Anchor Pill, and Prompt Bar speech detectors.
+pub(crate) fn dictation_speech_gate(vad_threshold: f32) -> f32 {
+    (vad_threshold * 0.6).clamp(0.008, 0.04)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecentSpeechFastPath {
+    Speech,
+    Silence,
+    NeedsSilero {
+        scan_len: usize,
+        target_offset: usize,
+    },
+}
+
+fn classify_recent_speech_fast_path(
+    engine: &LiveDictationEngine,
+    pcm_slice: &[f32],
+    recent_len: usize,
+    vad_threshold: f32,
+) -> RecentSpeechFastPath {
+    let clamped_recent = recent_len.min(pcm_slice.len());
+    let recent_chunk = &pcm_slice[pcm_slice.len().saturating_sub(clamped_recent)..];
+    if recent_chunk.is_empty() {
+        return RecentSpeechFastPath::Silence;
+    }
+    if engine.uses_silero_vad() {
+        // When Silero VAD is active, never short-circuit to `Speech` on raw RMS alone — loud
+        // exhales, sighs, desk taps, and mouse clicks cross `speech_gate` but are rejected by
+        // Silero. Scan at least 96 ms (3 x 512-sample Silero frames) at the tail so `min_frames=2`
+        // can fire on 40 ms poll ticks, plus up to 256 ms of leading context strictly for LSTM
+        // warmup so earlier speech never leaks into a quiet recent tick.
+        if !engine.meets_silero_prefloor(recent_chunk) {
+            return RecentSpeechFastPath::Silence;
+        }
+        const SILERO_MIN_RECENT_TAIL_SAMPLES: usize = 1_536;
+        let target_len = clamped_recent
+            .max(SILERO_MIN_RECENT_TAIL_SAMPLES)
+            .min(pcm_slice.len());
+        let scan_len = target_len.saturating_add(4_096).min(pcm_slice.len());
+        let target_offset = scan_len.saturating_sub(target_len);
+        return RecentSpeechFastPath::NeedsSilero {
+            scan_len,
+            target_offset,
+        };
+    }
+    let speech_gate = dictation_speech_gate(vad_threshold);
+    if dictation_core::compute_rms(recent_chunk) >= speech_gate {
+        return RecentSpeechFastPath::Speech;
+    }
+    RecentSpeechFastPath::Silence
+}
+
+/// Unified recent-speech detector for `LiveDictationEngine` ticks (both Continuous Ask HUD and
+/// External App Dictation). Keeps the O(1) dead-silence prefloor fast path inline (zero spawn
+/// overhead) and offloads Silero VAD onto `spawn_blocking` scoped strictly to the new delta tail
+/// so neither loud non-speech transients nor trailing prior speech false-trigger speech resets.
+async fn detect_live_engine_recent_speech_async(
+    engine: &LiveDictationEngine,
+    pcm_slice: &[f32],
+    recent_len: usize,
+    vad_threshold: f32,
+) -> bool {
+    match classify_recent_speech_fast_path(engine, pcm_slice, recent_len, vad_threshold) {
+        RecentSpeechFastPath::Speech => true,
+        RecentSpeechFastPath::Silence => false,
+        RecentSpeechFastPath::NeedsSilero {
+            scan_len,
+            target_offset,
+        } => {
+            let recent_scan = pcm_slice[pcm_slice.len().saturating_sub(scan_len)..].to_vec();
+            let probe = engine.clone();
+            tokio::task::spawn_blocking(move || {
+                probe.has_speech_in_tail(&recent_scan, target_offset)
+            })
+            .await
+            .unwrap_or(false)
+        }
+    }
+}
+
+/// Returns `true` when `latest` still matches the target dictation context (key and PID),
+/// treating missing (`None`) keys or PIDs as wildcards so incomplete OS metadata never causes
+/// false mismatches.
+pub(crate) fn window_matches_live_context(
+    latest: Option<&shared_types::ActiveWindowInfo>,
+    target_context_key: Option<&str>,
+    target_pid: Option<u32>,
+) -> bool {
+    latest.is_none_or(|w| {
+        let key_ok = w.context_key.is_none()
+            || target_context_key.is_none()
+            || w.context_key.as_deref() == target_context_key;
+        let pid_ok = w.pid.is_none() || target_pid.is_none() || w.pid == target_pid;
+        key_ok && pid_ok
+    })
+}
+
+/// Returns `true` when real human keyboard/mouse input occurred after `since` (absorbing async
+/// macOS WindowServer HID settle lag via `user_interacted_after_injection`).
+pub(crate) fn has_user_interacted_since(since: Option<std::time::Instant>) -> bool {
+    let Some(since) = since else {
+        return false;
+    };
+    user_interacted_after_injection(since.elapsed().as_secs_f64(), seconds_since_last_user_input())
+}
+
+/// Shared streaming-preview polling constants used by Standalone Ask Listener, Anchor Pill,
+/// and Prompt Bar live dictation loops.
+pub(crate) const PREVIEW_WINDOW_SAMPLES: usize = 16_000 * 30;
+pub(crate) const PREVIEW_MIN_NEW_SAMPLES: usize = 4_800; // 0.3s
+pub(crate) const PREVIEW_MIN_POLL_DELTA_SAMPLES: usize = 2_400; // 150ms
+
+pub(crate) struct StreamingPreviewPoll {
+    pub(crate) saw_speech: bool,
+    pub(crate) whisper_pcm: Option<Vec<f32>>,
+}
+
+/// Shared audio-window polling and speech-gating state machine for Anchor Pill and Prompt Bar
+/// live streaming previews.
+pub(crate) struct StreamingPreviewPoller {
+    start_sample_offset: usize,
+    last_seen_samples: usize,
+    last_speech_samples: usize,
+    last_whisper_speech_samples: usize,
+}
+
+impl StreamingPreviewPoller {
+    pub(crate) fn new(start_sample_offset: usize) -> Self {
+        Self {
+            start_sample_offset,
+            last_seen_samples: start_sample_offset,
+            last_speech_samples: start_sample_offset,
+            last_whisper_speech_samples: start_sample_offset,
+        }
+    }
+
+    /// Pure state transition for a newly snapped PCM window (unit-testable without OS audio).
+    pub(crate) fn process_snapshot_with<F>(
+        &mut self,
+        sample_count: usize,
+        pcm_slice: &[f32],
+        force_pass: bool,
+        detect_speech: F,
+    ) -> StreamingPreviewPoll
+    where
+        F: FnOnce(&[f32], usize) -> bool,
+    {
+        let delta_samples = sample_count.saturating_sub(self.last_seen_samples);
+        self.last_seen_samples = sample_count;
+
+        let recent_len = delta_samples.clamp(1_600, pcm_slice.len().max(1));
+        let saw_speech = detect_speech(pcm_slice, recent_len);
+        if saw_speech {
+            self.last_speech_samples = sample_count;
+        }
+        if force_pass && sample_count > self.start_sample_offset {
+            self.last_speech_samples = self.last_speech_samples.max(sample_count);
+        }
+
+        let whisper_pcm = if self.last_speech_samples > self.last_whisper_speech_samples {
+            let whisper_start = pcm_slice.len().saturating_sub(PREVIEW_WINDOW_SAMPLES);
+            self.last_whisper_speech_samples = self.last_speech_samples;
+            Some(pcm_slice[whisper_start..].to_vec())
+        } else {
+            None
+        };
+
+        StreamingPreviewPoll {
+            saw_speech,
+            whisper_pcm,
+        }
+    }
+
+    pub(crate) async fn poll_window(
+        &mut self,
+        audio: perception::AudioRecorderHandle,
+        vad_threshold: f32,
+        force_pass: bool,
+    ) -> Option<StreamingPreviewPoll> {
+        let req_start = self
+            .last_seen_samples
+            .saturating_sub(PREVIEW_WINDOW_SAMPLES)
+            .max(self.start_sample_offset);
+        let min_total = self
+            .start_sample_offset
+            .saturating_add(PREVIEW_MIN_NEW_SAMPLES);
+        let req_last = self.last_seen_samples;
+        let max_snap_samples = PREVIEW_WINDOW_SAMPLES + 16_000 * 4;
+        let snap = tokio::task::spawn_blocking(move || {
+            audio.snapshot_pcm_16khz_window_if_ready(
+                req_start,
+                min_total,
+                req_last,
+                PREVIEW_MIN_POLL_DELTA_SAMPLES,
+                max_snap_samples,
+            )
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+
+        let (sample_count, Some(pcm_slice)) = snap? else {
+            return None;
+        };
+        Some(self.process_snapshot_with(
+            sample_count,
+            &pcm_slice,
+            force_pass,
+            |slice, recent_len| detect_recent_dictation_speech(slice, recent_len, vad_threshold),
+        ))
     }
 }
 
@@ -615,6 +1037,7 @@ pub(crate) fn maybe_start_live_dictation(
             .with_noise_gate(vad_threshold)
             .with_silero_vad(true);
         let mut verified_owner_window_start: Option<usize> = None;
+        let mut episode_start_sample: usize = 0;
         let mut last_sample_count: usize = 0;
         let mut hud_was_focused = false;
         let mut last_injected_at: Option<std::time::Instant> = None;
@@ -650,23 +1073,16 @@ pub(crate) fn maybe_start_live_dictation(
         // stalls during continuous speech (reset whenever the loop intentionally parks idle,
         // pauses for HUD focus, or switches contexts).
         let mut last_active_pass_finished_at: Option<std::time::Instant> = None;
-
-        let user_interacted_since = |injected_at: Option<std::time::Instant>| -> bool {
-            let Some(since) = injected_at else {
-                return false;
-            };
-            let elapsed = since.elapsed().as_secs_f64();
-            // Match `stop_live_dictation`'s WindowServer HID settle margin: synthetic
-            // `CGEventPost(kCGHIDEventTap, ...)` keystrokes update `HIDSystemState` asynchronously
-            // and can land 80-220ms after `replace_tail_in_focused_app` returns under GPU/UI load.
-            if elapsed <= 0.30 {
-                return false;
-            }
-            seconds_since_last_user_input().is_some_and(|idle_secs| idle_secs + 0.25 < elapsed)
-        };
+        // Consecutive mid-utterance streaming passes that produced zero transcript diff; feeds
+        // adaptive pacing so sustained vowels / trailing silence don't spin Metal GPU back-to-back.
+        let mut consecutive_no_change_passes: u8 = 0;
+        // Background Smart Turn ONNX evaluation handle so ~100-350ms turn scoring never stalls
+        // the streaming dictation loop if the user resumes speaking mid-evaluation.
+        let mut pending_turn_eval: Option<PendingTurnEval> = None;
 
         while !stop_clone.load(Ordering::Relaxed) {
             if cancel_auto_send_clone.swap(false, Ordering::SeqCst) {
+                cancel_pending_turn_eval(&mut pending_turn_eval);
                 let cleared = auto_fsm.cancel_explicit();
                 if cleared.ask {
                     set_ask_card_countdown_metadata(&st, &current_card_id, None);
@@ -676,6 +1092,7 @@ pub(crate) fn maybe_start_live_dictation(
                 }
             }
             if split_episode_clone.swap(false, Ordering::SeqCst) {
+                cancel_pending_turn_eval(&mut pending_turn_eval);
                 // User flagged the active dictation card: seal it cleanly so future speech never
                 // appends onto the flagged clip, and start a fresh dictation episode immediately
                 // (even if the HUD is currently focused) so the user can keep dictating & flag again.
@@ -744,6 +1161,7 @@ pub(crate) fn maybe_start_live_dictation(
                 );
 
                 engine.reset_for_context_switch(split_sample_count);
+                episode_start_sample = split_sample_count;
                 last_injected_at = None;
                 last_word_injected_at = None;
                 last_active_pass_finished_at = None;
@@ -1332,9 +1750,11 @@ pub(crate) fn maybe_start_live_dictation(
                     // Reset typing shadow buffer & anchor future Whisper windows at `live_sample_count`
                     // so backspaces and audio never bleed across worktrees/channels/apps.
                     engine.reset_for_context_switch(live_sample_count);
+                    episode_start_sample = live_sample_count;
                     last_injected_at = None;
                     last_word_injected_at = None;
                     last_active_pass_finished_at = None;
+                    cancel_pending_turn_eval(&mut pending_turn_eval);
                     let cleared = auto_fsm.reset_all();
                     if cleared.ask {
                         set_ask_card_countdown_metadata(&st, &current_card_id, None);
@@ -1428,6 +1848,7 @@ pub(crate) fn maybe_start_live_dictation(
                     if delivered {
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
+                        cancel_pending_turn_eval(&mut pending_turn_eval);
                         auto_fsm.reset_external_episode();
                         let send_now_prompt = initial_prompt_clone.lock().clone();
                         if auto_armed {
@@ -1468,6 +1889,7 @@ pub(crate) fn maybe_start_live_dictation(
                             send_now_prompt,
                             None,
                         );
+                        episode_start_sample = last_sample_count;
                         continue;
                     }
                 }
@@ -1498,22 +1920,19 @@ pub(crate) fn maybe_start_live_dictation(
                     reset_sample_count = total_len.max(last_sample_count);
                     if draft.is_empty() {
                         if let Some(pcm) = maybe_pcm {
-                            let progress_tx = st.events_tx.clone();
-                            let _prio = st.enter_dictation_priority(false);
-                            if let Ok((txt, _, _)) = transcribe_embedded_whisper_pcm_with_options(
+                            if let Ok(res) = run_dictation_whisper_pass(
+                                &st,
                                 &stt_cfg,
                                 pcm,
                                 None,
-                                true,
-                                true,
-                                Some(stop_clone.clone()),
-                                move |p| {
-                                    emit_whisper_download_progress(&progress_tx, p, true);
+                                DictationWhisperPassKind::StreamingPreview {
+                                    speech_preverified: false,
                                 },
+                                Some(stop_clone.clone()),
                             )
                             .await
                             {
-                                let cleaned = text_pipeline.apply(txt.trim());
+                                let cleaned = text_pipeline.apply(res.text.trim());
                                 if !is_ptt_noise(&cleaned) {
                                     draft = cleaned;
                                 }
@@ -1554,6 +1973,7 @@ pub(crate) fn maybe_start_live_dictation(
                     );
                     last_sample_count = reset_sample_count;
                     engine.reset_for_context_switch(reset_sample_count);
+                    episode_start_sample = reset_sample_count;
                     if auto_fsm.reset_ask_episode() {
                         set_ask_card_countdown_metadata(&st, &current_card_id, None);
                     }
@@ -1607,17 +2027,37 @@ pub(crate) fn maybe_start_live_dictation(
             let audio = st.audio.clone();
             let prev_samples = last_sample_count;
             let req_window_start = engine.window_start_sample;
+            let has_pending_timers = pending_turn_eval.is_some()
+                || auto_fsm.pending_ask_keyword.is_some()
+                || auto_fsm.pending_external_keyword.is_some()
+                || auto_fsm.ask_countdown.is_some()
+                || auto_fsm.external_countdown.is_some()
+                || auto_fsm.last_auto_sent_ask.is_some()
+                || auto_fsm.ask_hold_retry_at_ms.is_some()
+                || auto_fsm.external_hold_retry_at_ms.is_some();
+            let poll_min_delta = live_snapshot_poll_delta_samples(
+                hud_was_focused,
+                last_active_pass_finished_at.is_some(),
+                has_pending_timers,
+                req_window_start,
+                engine.last_transcribed_samples,
+                prev_samples,
+                consecutive_no_change_passes,
+            );
             let snap = tokio::task::spawn_blocking(move || {
                 audio.snapshot_pcm_16khz_window_if_ready(
                     req_window_start,
                     4_000,
                     prev_samples,
-                    640, // 40ms granularity for rapid wake-up after silent pauses
+                    poll_min_delta,
                     usize::MAX,
                 )
             })
             .await;
-            let mut snapshot_dsp_ms = tick_started_at.elapsed().as_secs_f64() * 1000.0;
+            let mut tick_timings = TickStageTimings {
+                snapshot_dsp_ms: tick_started_at.elapsed().as_secs_f64() * 1000.0,
+                ..Default::default()
+            };
             let (sample_count, pcm_slice) = match snap {
                 Ok(Ok((len, Some(buf)))) => (len, buf),
                 Ok(Ok((len, None))) => {
@@ -1658,34 +2098,39 @@ pub(crate) fn maybe_start_live_dictation(
                     let s = st.settings.read();
                     (s.stt.clone(), s.hotkeys.clone())
                 };
-                let speech_gate = (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
+                let speech_gate = dictation_speech_gate(cur_stt_cfg.vad_threshold);
                 let recent_len = sample_count.saturating_sub(prev_samples).min(pcm_slice.len());
-                let recent_chunk = &pcm_slice[pcm_slice.len().saturating_sub(recent_len)..];
-                let recent_scan_len = recent_len.max(4_096).min(pcm_slice.len());
-                let recent_scan = &pcm_slice[pcm_slice.len().saturating_sub(recent_scan_len)..];
-                let recent_is_speech = (!recent_chunk.is_empty()
-                    && dictation_core::compute_rms(recent_chunk) >= speech_gate)
-                    || (!recent_chunk.is_empty()
-                        && engine.meets_silero_prefloor(recent_chunk)
-                        && !recent_scan.is_empty()
-                        && engine.has_speech_in_slice(recent_scan));
+                let recent_vad_t0 = std::time::Instant::now();
+                let recent_is_speech = detect_live_engine_recent_speech_async(
+                    &engine,
+                    &pcm_slice,
+                    recent_len,
+                    cur_stt_cfg.vad_threshold,
+                )
+                .await;
+                tick_timings.slice_vad_ms += recent_vad_t0.elapsed().as_secs_f64() * 1000.0;
 
                 let now = std::time::Instant::now();
                 if recent_is_speech {
-                    auto_armed_last_activity_at = now;
-                    let (cleared_ask_cd, amend_win) = auto_fsm.on_ask_speech(sample_count, now);
-                    if cleared_ask_cd {
-                        set_ask_card_countdown_metadata(&st, &current_card_id, None);
-                    }
-                    if let Some(prev_sent) = amend_win {
-                        tracing::info!(
-                            prev_prompt = %prev_sent.prompt,
-                            "continuous Ask Continue-to-Amend triggered — aborting partial stream"
-                        );
-                        abort_recent_auto_sent_ask(&st, &prev_sent.meta);
-                        auto_fsm.ask_amend_prefix = Some(prev_sent.prompt);
+                    let (confirmed_speech, cleared_ask_cd, amend_win) =
+                        auto_fsm.on_ask_speech_tick(sample_count, recent_len, now);
+                    if confirmed_speech {
+                        cancel_pending_turn_eval(&mut pending_turn_eval);
+                        auto_armed_last_activity_at = now;
+                        if cleared_ask_cd {
+                            set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                        }
+                        if let Some(prev_sent) = amend_win {
+                            tracing::info!(
+                                prev_prompt = %prev_sent.prompt,
+                                "continuous Ask Continue-to-Amend triggered — aborting partial stream"
+                            );
+                            abort_recent_auto_sent_ask(&st, &prev_sent.meta);
+                            auto_fsm.ask_amend_prefix = Some(prev_sent.prompt);
+                        }
                     }
                 } else {
+                    auto_fsm.on_ask_quiet_tick();
                     auto_fsm.expire_ask_amend_window(now);
                 }
 
@@ -1697,6 +2142,7 @@ pub(crate) fn maybe_start_live_dictation(
                     auto_fsm.poll_pending_ask_keyword(sample_count, ask_tail_quiet)
                 {
                     if !confirmed_kw.prompt.trim().is_empty() {
+                        cancel_pending_turn_eval(&mut pending_turn_eval);
                         let prompt = combine_ask_amend_prompt(
                             auto_fsm.ask_amend_prefix.as_deref(),
                             confirmed_kw.prompt.trim(),
@@ -1724,6 +2170,7 @@ pub(crate) fn maybe_start_live_dictation(
                             None,
                         );
                         engine.reset_for_context_switch(sample_count);
+                        episode_start_sample = sample_count;
                         typed_clone.lock().clear();
                         *engine_snapshot_clone.lock() = engine.clone();
                         let updated = {
@@ -1753,6 +2200,7 @@ pub(crate) fn maybe_start_live_dictation(
 
                 // Active Smart Auto-Send countdown check: fire once the timer completes cleanly.
                 if let Some(fired) = auto_fsm.poll_expired_ask_countdown(now) {
+                    cancel_pending_turn_eval(&mut pending_turn_eval);
                     set_ask_card_countdown_metadata(&st, &current_card_id, None);
                     let pre_send_card_ids: std::collections::HashSet<String> =
                         st.cards.read().iter().map(|c| c.id.clone()).collect();
@@ -1787,6 +2235,7 @@ pub(crate) fn maybe_start_live_dictation(
                         meta: pre_send_card_ids,
                     });
                     engine.reset_for_context_switch(sample_count);
+                    episode_start_sample = sample_count;
                     typed_clone.lock().clear();
                     *engine_snapshot_clone.lock() = engine.clone();
                     let updated = {
@@ -1839,7 +2288,55 @@ pub(crate) fn maybe_start_live_dictation(
                         .ask_hold_retry_at_ms
                         .is_some_and(|target_ms| silence_ms >= target_ms)
                         && !candidate.trim().is_empty();
-                    if (has_unevaluated_ask && silence_ms >= 400) || due_hold_retry {
+                    let pause_polish_pending = is_primary_whisper_model_cached(&cur_stt_cfg)
+                        && engine.has_pending_pause_polish(sample_count);
+                    if pending_turn_eval
+                        .as_ref()
+                        .is_some_and(|p| p.is_ask && p.handle.is_finished())
+                    {
+                        if let Some(pending) = pending_turn_eval.take() {
+                            if let Ok(raw_eval) = pending.handle.await {
+                                if pending.candidate == candidate {
+                                    let effective_silence_ms = pending
+                                        .started_silence_ms
+                                        .saturating_add(pending.started_at.elapsed().as_millis() as u64);
+                                    let eval = dictation_core::apply_sustained_silence_override(
+                                        raw_eval,
+                                        effective_silence_ms,
+                                    );
+                                    if let dictation_core::TurnDecision::WaitMs(target_wait_ms) =
+                                        eval.decision
+                                    {
+                                        let remaining_ms = target_wait_ms
+                                            .saturating_sub(effective_silence_ms)
+                                            .max(450);
+                                        let used_smart_turn = eval.acoustic_eou.is_some();
+                                        set_ask_card_countdown_metadata(
+                                            &st,
+                                            &current_card_id,
+                                            Some((remaining_ms, eval.combined_score, used_smart_turn)),
+                                        );
+                                        auto_fsm.ask_countdown = Some(AskAutoSendCountdown {
+                                            started_at: std::time::Instant::now(),
+                                            total_ms: remaining_ms,
+                                            prompt: pending.candidate,
+                                            score: eval.combined_score,
+                                            used_smart_turn,
+                                        });
+                                    } else {
+                                        auto_fsm.ask_hold_retry_at_ms =
+                                            dictation_core::next_hold_retry_silence_ms(
+                                                &eval,
+                                                effective_silence_ms,
+                                            );
+                                    }
+                                }
+                            }
+                        }
+                    } else if pending_turn_eval.is_none()
+                        && !pause_polish_pending
+                        && ((has_unevaluated_ask && silence_ms >= 400) || due_hold_retry)
+                    {
                         auto_fsm.ask_last_eval_samples = auto_fsm
                             .ask_last_speech_samples
                             .max(auto_fsm.ask_last_transcribed_samples)
@@ -1861,39 +2358,29 @@ pub(crate) fn maybe_start_live_dictation(
                             .as_ref()
                             .and_then(|w| w.focused_element_editable)
                             .unwrap_or(false);
-                        let eval = dictation_core::apply_sustained_silence_override(
+                        let st_turn = st.clone();
+                        let cand_for_task = candidate.clone();
+                        let handle = tokio::spawn(async move {
                             evaluate_ask_auto_send_turn(
-                                &st,
+                                &st_turn,
                                 tail_8s,
-                                candidate.clone(),
+                                cand_for_task,
                                 current_pid,
                                 focused_editable,
                                 speech_secs,
                             )
-                            .await,
-                            silence_ms,
-                        );
-                        if let dictation_core::TurnDecision::WaitMs(target_wait_ms) = eval.decision
-                        {
-                            let remaining_ms =
-                                target_wait_ms.saturating_sub(silence_ms).max(450);
-                            let used_smart_turn = eval.acoustic_eou.is_some();
-                            set_ask_card_countdown_metadata(
-                                &st,
-                                &current_card_id,
-                                Some((remaining_ms, eval.combined_score, used_smart_turn)),
-                            );
-                            auto_fsm.ask_countdown = Some(AskAutoSendCountdown {
-                                started_at: std::time::Instant::now(),
-                                total_ms: remaining_ms,
-                                prompt: candidate,
-                                score: eval.combined_score,
-                                used_smart_turn,
-                            });
-                        } else {
-                            auto_fsm.ask_hold_retry_at_ms =
-                                dictation_core::next_hold_retry_silence_ms(&eval, silence_ms);
-                        }
+                            .await
+                        });
+                        pending_turn_eval = Some(PendingTurnEval {
+                            is_ask: true,
+                            candidate,
+                            started_silence_ms: silence_ms,
+                            started_at: std::time::Instant::now(),
+                            due_hold_retry,
+                            can_accel: false,
+                            submit_key: dictation_core::SubmitKeyKind::Return,
+                            handle,
+                        });
                     }
                 }
             } else {
@@ -1910,38 +2397,44 @@ pub(crate) fn maybe_start_live_dictation(
                     &current_win,
                     &cur_stt_cfg,
                 );
-                let speech_gate = (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
+                let speech_gate = dictation_speech_gate(cur_stt_cfg.vad_threshold);
                 let recent_len = sample_count.saturating_sub(prev_samples).min(pcm_slice.len());
-                let recent_chunk = &pcm_slice[pcm_slice.len().saturating_sub(recent_len)..];
-                // Use Silero-backed `engine.has_speech_in_slice` on a ~256ms tail window so
-                // low-gain microphones (e.g. Fifine USB mics at ~0.001-0.009 raw RMS) accurately
-                // detect speech activity and post-speech silence for Smart Turn auto-submit.
-                let recent_scan_len = recent_len.max(4_096).min(pcm_slice.len());
-                let recent_scan = &pcm_slice[pcm_slice.len().saturating_sub(recent_scan_len)..];
-                let recent_is_speech = (!recent_chunk.is_empty()
-                    && dictation_core::compute_rms(recent_chunk) >= speech_gate)
-                    || (!recent_chunk.is_empty()
-                        && engine.meets_silero_prefloor(recent_chunk)
-                        && !recent_scan.is_empty()
-                        && engine.has_speech_in_slice(recent_scan));
+                let recent_vad_t0 = std::time::Instant::now();
+                let recent_is_speech = detect_live_engine_recent_speech_async(
+                    &engine,
+                    &pcm_slice,
+                    recent_len,
+                    cur_stt_cfg.vad_threshold,
+                )
+                .await;
+                tick_timings.slice_vad_ms += recent_vad_t0.elapsed().as_secs_f64() * 1000.0;
 
                 let now = std::time::Instant::now();
                 if recent_is_speech {
-                    auto_armed_last_activity_at = now;
-                    if current_orca_pane.is_none() && adapters::orca::is_orca_app(&current_win) {
-                        current_orca_pane = current_win
-                            .context_key
-                            .as_deref()
-                            .and_then(adapters::orca::parse_orca_pane_from_context_key)
-                            .or_else(adapters::current_cached_orca_pane_target);
+                    let (confirmed_speech, cleared_ext_cd) =
+                        auto_fsm.on_external_speech_tick(sample_count, recent_len, now);
+                    if confirmed_speech {
+                        cancel_pending_turn_eval(&mut pending_turn_eval);
+                        auto_armed_last_activity_at = now;
+                        if current_orca_pane.is_none() && adapters::orca::is_orca_app(&current_win) {
+                            current_orca_pane = current_win
+                                .context_key
+                                .as_deref()
+                                .and_then(adapters::orca::parse_orca_pane_from_context_key)
+                                .or_else(adapters::current_cached_orca_pane_target);
+                        }
+                        if cleared_ext_cd {
+                            set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                        }
                     }
-                    if auto_fsm.on_external_speech(sample_count, now) {
-                        set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                } else {
+                    auto_fsm.on_external_quiet_tick();
+                    if has_user_interacted_since(last_injected_at) {
+                        cancel_pending_turn_eval(&mut pending_turn_eval);
+                        if auto_fsm.on_external_user_interaction(now) {
+                            set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                        }
                     }
-                } else if user_interacted_since(last_injected_at)
-                    && auto_fsm.on_external_user_interaction(now)
-                {
-                    set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
                 }
 
                 // Confirm pending trailing spoken submit keyword after 250ms quiet tail.
@@ -1950,14 +2443,29 @@ pub(crate) fn maybe_start_live_dictation(
                 {
                     let tail = &pcm_slice
                         [pcm_slice.len() - dictation_core::KEYWORD_QUIET_TAIL_SAMPLES..];
-                    dictation_core::compute_rms(tail) < speech_gate
-                        && !engine.has_speech_in_slice(tail)
+                    if dictation_core::compute_rms(tail) >= speech_gate {
+                        false
+                    } else if !engine.meets_silero_prefloor(tail) {
+                        true
+                    } else {
+                        let tail_owned = tail.to_vec();
+                        let probe = engine.clone();
+                        let kw_vad_t0 = std::time::Instant::now();
+                        let has_speech = tokio::task::spawn_blocking(move || {
+                            probe.has_speech_in_slice(&tail_owned)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        tick_timings.slice_vad_ms += kw_vad_t0.elapsed().as_secs_f64() * 1000.0;
+                        !has_speech
+                    }
                 } else {
                     false
                 };
                 if let Some(confirmed_kw) =
                     auto_fsm.poll_pending_external_keyword(sample_count, ext_tail_quiet)
                 {
+                    cancel_pending_turn_eval(&mut pending_turn_eval);
                     if auto_fsm.external_countdown.take().is_some() {
                         set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
                     }
@@ -1970,20 +2478,20 @@ pub(crate) fn maybe_start_live_dictation(
                     if delivered {
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
+                        cancel_pending_turn_eval(&mut pending_turn_eval);
                         auto_fsm.reset_external_episode();
                         let cleaned = &confirmed_kw.cleaned_text;
-                        let wants_kw_pcm = cur_stt_cfg.data_collection.mode
-                            == VoiceDataCollectionMode::LocalOnly
-                            || effective_dev_recorder_enabled(&st.settings.read().dev_recorder);
-                        let kw_pcm = if wants_kw_pcm {
-                            Some(slice_live_utterance_pcm(
+                        let kw_pcm = Some(
+                            snapshot_episode_repro_pcm(
+                                &st.audio,
                                 base_sample,
                                 &pcm_slice,
+                                episode_start_sample,
                                 engine.window_start_sample,
-                            ))
-                        } else {
-                            None
-                        };
+                                sample_count,
+                            )
+                            .await,
+                        );
                         let kw_prompt = initial_prompt_clone.lock().clone();
                         if auto_armed {
                             seal_submitted_dictation_card_only(
@@ -2023,6 +2531,7 @@ pub(crate) fn maybe_start_live_dictation(
                             kw_prompt,
                             kw_pcm,
                         );
+                        episode_start_sample = sample_count;
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                         continue;
                     }
@@ -2051,19 +2560,19 @@ pub(crate) fn maybe_start_live_dictation(
                         };
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
+                        cancel_pending_turn_eval(&mut pending_turn_eval);
                         auto_fsm.reset_external_episode();
-                        let wants_auto_pcm = cur_stt_cfg.data_collection.mode
-                            == VoiceDataCollectionMode::LocalOnly
-                            || effective_dev_recorder_enabled(&st.settings.read().dev_recorder);
-                        let auto_pcm = if wants_auto_pcm {
-                            Some(slice_live_utterance_pcm(
+                        let auto_pcm = Some(
+                            snapshot_episode_repro_pcm(
+                                &st.audio,
                                 base_sample,
                                 &pcm_slice,
+                                episode_start_sample,
                                 engine.window_start_sample,
-                            ))
-                        } else {
-                            None
-                        };
+                                sample_count,
+                            )
+                            .await,
+                        );
                         let auto_prompt = initial_prompt_clone.lock().clone();
                         if auto_armed {
                             seal_submitted_dictation_card_only(
@@ -2103,6 +2612,7 @@ pub(crate) fn maybe_start_live_dictation(
                             auto_prompt,
                             auto_pcm,
                         );
+                        episode_start_sample = sample_count;
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                         continue;
                     }
@@ -2111,7 +2621,7 @@ pub(crate) fn maybe_start_live_dictation(
                     && !auto_fsm.suppressed_until_speech
                     && auto_fsm.pending_external_keyword.is_none()
                     && !recent_is_speech
-                    && !user_interacted_since(last_injected_at)
+                    && !has_user_interacted_since(last_injected_at)
                 {
                     let candidate = engine.typed_text.trim().to_string();
                     let has_unevaluated_update = !candidate.is_empty()
@@ -2135,7 +2645,100 @@ pub(crate) fn maybe_start_live_dictation(
                         .external_hold_retry_at_ms
                         .is_some_and(|target_ms| silence_ms >= target_ms)
                         && !candidate.is_empty();
-                    if inject_settle_ok
+                    let pause_polish_pending = cur_stt_cfg.dictation_auto_submit_mode
+                        != shared_types::DictationAutoSubmitMode::SwitchOnly
+                        && is_primary_whisper_model_cached(&cur_stt_cfg)
+                        && engine.has_pending_pause_polish(sample_count);
+                    if pending_turn_eval
+                        .as_ref()
+                        .is_some_and(|p| !p.is_ask && p.handle.is_finished())
+                    {
+                        if let Some(pending) = pending_turn_eval.take() {
+                            if let Ok(raw_eval) = pending.handle.await {
+                                if pending.candidate == candidate {
+                                    let effective_silence_ms = pending
+                                        .started_silence_ms
+                                        .saturating_add(pending.started_at.elapsed().as_millis() as u64);
+                                    let eval = dictation_core::apply_sustained_silence_override(
+                                        raw_eval,
+                                        effective_silence_ms,
+                                    );
+                                    let remaining_ms_opt =
+                                        dictation_core::external_dictation_remaining_ms(
+                                            eval.decision,
+                                            eval.combined_score,
+                                            effective_silence_ms,
+                                        );
+                                    trace_clone.lock().record_turn_eval(
+                                        &pending.candidate,
+                                        &eval,
+                                        effective_silence_ms,
+                                        pending.due_hold_retry,
+                                        remaining_ms_opt,
+                                    );
+                                    tracing::info!(
+                                        target = %current_display,
+                                        candidate = %pending.candidate,
+                                        decision = ?eval.decision,
+                                        combined = format!("{:.2}", eval.combined_score),
+                                        syntactic = format!("{:.2}", eval.syntactic_score),
+                                        acoustic_eou = ?eval.acoustic_eou,
+                                        suppressed = ?eval.suppressed_reason,
+                                        silence_ms = effective_silence_ms,
+                                        remaining_ms = ?remaining_ms_opt,
+                                        due_hold_retry = pending.due_hold_retry,
+                                        "external dictation Smart Turn evaluated"
+                                    );
+                                    if let Some(remaining_ms) = remaining_ms_opt {
+                                        let used_smart_turn = eval.acoustic_eou.is_some();
+                                        if current_orca_pane.is_none()
+                                            && adapters::orca::is_orca_app(&current_win)
+                                        {
+                                            current_orca_pane = current_win
+                                                .context_key
+                                                .as_deref()
+                                                .and_then(
+                                                    adapters::orca::parse_orca_pane_from_context_key,
+                                                )
+                                                .or_else(adapters::current_cached_orca_pane_target);
+                                        }
+                                        set_dictation_card_countdown_metadata(
+                                            &st,
+                                            &current_card_id,
+                                            &current_display,
+                                            pending.can_accel,
+                                            false,
+                                            Some((remaining_ms, eval.combined_score, used_smart_turn)),
+                                        );
+                                        auto_fsm.external_countdown =
+                                            Some(DictationAutoSubmitCountdown {
+                                                started_at: std::time::Instant::now(),
+                                                total_ms: remaining_ms,
+                                                armed_only: false,
+                                                typed_text: pending.candidate,
+                                                score: eval.combined_score,
+                                                used_smart_turn,
+                                                submit_key: pending.submit_key,
+                                                can_accelerate_on_switch: pending.can_accel,
+                                                target: ExternalSubmitTarget {
+                                                    target_pid: current_pid,
+                                                    target_display: current_display.clone(),
+                                                    orca_pane: current_orca_pane.clone(),
+                                                },
+                                            });
+                                    } else {
+                                        auto_fsm.external_hold_retry_at_ms =
+                                            dictation_core::next_hold_retry_silence_ms(
+                                                &eval,
+                                                effective_silence_ms,
+                                            );
+                                    }
+                                }
+                            }
+                        }
+                    } else if pending_turn_eval.is_none()
+                        && !pause_polish_pending
+                        && inject_settle_ok
                         && ((has_unevaluated_update && (400..u64::MAX).contains(&silence_ms))
                             || due_hold_retry)
                     {
@@ -2212,88 +2815,29 @@ pub(crate) fn maybe_start_live_dictation(
                                     .external_first_speech_samples
                                     .map(|s| sample_count.saturating_sub(s) as f32 / 16_000.0)
                                     .unwrap_or(1.0);
-                                let eval = dictation_core::apply_sustained_silence_override(
+                                let st_turn = st.clone();
+                                let cand_for_task = candidate.clone();
+                                let handle = tokio::spawn(async move {
                                     evaluate_ask_auto_send_turn(
-                                        &st,
+                                        &st_turn,
                                         tail_8s,
-                                        candidate.clone(),
+                                        cand_for_task,
                                         current_pid,
                                         false,
                                         speech_secs,
                                     )
-                                    .await,
-                                    silence_ms,
-                                );
-                                let remaining_ms_opt =
-                                    dictation_core::external_dictation_remaining_ms(
-                                        eval.decision,
-                                        eval.combined_score,
-                                        silence_ms,
-                                    );
-                                trace_clone.lock().record_turn_eval(
-                                    &candidate,
-                                    &eval,
-                                    silence_ms,
+                                    .await
+                                });
+                                pending_turn_eval = Some(PendingTurnEval {
+                                    is_ask: false,
+                                    candidate,
+                                    started_silence_ms: silence_ms,
+                                    started_at: std::time::Instant::now(),
                                     due_hold_retry,
-                                    remaining_ms_opt,
-                                );
-                                tracing::info!(
-                                    target = %current_display,
-                                    candidate = %candidate,
-                                    decision = ?eval.decision,
-                                    combined = format!("{:.2}", eval.combined_score),
-                                    syntactic = format!("{:.2}", eval.syntactic_score),
-                                    acoustic_eou = ?eval.acoustic_eou,
-                                    suppressed = ?eval.suppressed_reason,
-                                    silence_ms,
-                                    remaining_ms = ?remaining_ms_opt,
-                                    due_hold_retry,
-                                    "external dictation Smart Turn evaluated"
-                                );
-                                if let Some(remaining_ms) = remaining_ms_opt {
-                                    let used_smart_turn = eval.acoustic_eou.is_some();
-                                    if current_orca_pane.is_none()
-                                        && adapters::orca::is_orca_app(&current_win)
-                                    {
-                                        current_orca_pane = current_win
-                                            .context_key
-                                            .as_deref()
-                                            .and_then(
-                                                adapters::orca::parse_orca_pane_from_context_key,
-                                            )
-                                            .or_else(adapters::current_cached_orca_pane_target);
-                                    }
-                                    set_dictation_card_countdown_metadata(
-                                        &st,
-                                        &current_card_id,
-                                        &current_display,
-                                        can_accel,
-                                        false,
-                                        Some((remaining_ms, eval.combined_score, used_smart_turn)),
-                                    );
-                                    auto_fsm.external_countdown =
-                                        Some(DictationAutoSubmitCountdown {
-                                            started_at: std::time::Instant::now(),
-                                            total_ms: remaining_ms,
-                                            armed_only: false,
-                                            typed_text: candidate,
-                                            score: eval.combined_score,
-                                            used_smart_turn,
-                                            submit_key: submit_res.submit_key,
-                                            can_accelerate_on_switch: can_accel,
-                                            target: ExternalSubmitTarget {
-                                                target_pid: current_pid,
-                                                target_display: current_display.clone(),
-                                                orca_pane: current_orca_pane.clone(),
-                                            },
-                                        });
-                                } else {
-                                    auto_fsm.external_hold_retry_at_ms =
-                                        dictation_core::next_hold_retry_silence_ms(
-                                            &eval,
-                                            silence_ms,
-                                        );
-                                }
+                                    can_accel,
+                                    submit_key: submit_res.submit_key,
+                                    handle,
+                                });
                             }
                         }
                     }
@@ -2319,11 +2863,17 @@ pub(crate) fn maybe_start_live_dictation(
                                 HudCardStatus::Done,
                                 Some(typed.clone()),
                             );
-                            let idle_pcm = Some(slice_live_utterance_pcm(
-                                base_sample,
-                                &pcm_slice,
-                                engine.window_start_sample,
-                            ));
+                            let idle_pcm = Some(
+                                snapshot_episode_repro_pcm(
+                                    &st.audio,
+                                    base_sample,
+                                    &pcm_slice,
+                                    episode_start_sample,
+                                    engine.window_start_sample,
+                                    sample_count,
+                                )
+                                .await,
+                            );
                             cache_recent_dictation_repro(
                                 &st,
                                 &current_card_id,
@@ -2373,14 +2923,26 @@ pub(crate) fn maybe_start_live_dictation(
 
             let mut post_pass_hud_preview: Option<String> = None;
             let mut post_pass_was_pause_polish = false;
+            // Pre-compute tail RMS for post-pass keyword / voice-flag quiet-tail checks in O(400ms)
+            // BEFORE potentially moving `pcm_slice` zero-copy into Whisper inference.
+            let mut post_pass_tail_4000_rms: Option<f32> = None;
+            let mut post_pass_tail_6400_rms: Option<f32> = None;
             let window_start_before_slice = engine.window_start_sample;
             let slice_t0 = std::time::Instant::now();
-            let window_pcm = engine
-                .slice_window_from(base_sample, &pcm_slice)
-                .map(|s| s.to_vec());
-            snapshot_dsp_ms += slice_t0.elapsed().as_secs_f64() * 1000.0;
+            // Run `slice_window_bounds_from` (which may invoke incremental CPU Silero VAD) on a
+            // blocking worker via zero-copy move so Tokio async threads stay responsive AND we
+            // avoid cloning the full 4-16s audio window before Whisper inference.
+            let (sliced_engine, mut pcm_slice, window_bounds) =
+                tokio::task::spawn_blocking(move || {
+                    let bounds = engine.slice_window_bounds_from(base_sample, &pcm_slice);
+                    (engine, pcm_slice, bounds)
+                })
+                .await
+                .expect("slice_window_from worker panicked");
+            engine = sliced_engine;
+            tick_timings.slice_vad_ms += slice_t0.elapsed().as_secs_f64() * 1000.0;
             let window_rolled_this_tick = engine.window_start_sample != window_start_before_slice;
-            if window_pcm.is_none() {
+            if window_bounds.is_none() {
                 // Idle silence parked streaming: clear active-speech gap timer so natural pauses
                 // between sentences never false-trigger an inter-pass latency alert.
                 last_active_pass_finished_at = None;
@@ -2390,7 +2952,19 @@ pub(crate) fn maybe_start_live_dictation(
                 // ONLY if the primary model is already resident in memory (never cold-loading
                 // an ~800 MB model mid-sentence), and abort it within ~30ms if the user resumes
                 // speaking, switches focus (Switch-to-Submit), or types/clicks.
-                if let Some(polish_slice) = engine.plan_pause_polish_from(base_sample, &pcm_slice) {
+                // Never run a blocking primary-model polish pass while a timed Smart Turn
+                // countdown ring is already ticking (would stall the loop past `0.0`).
+                let timed_countdown_active = auto_fsm.ask_countdown.is_some()
+                    || auto_fsm
+                        .external_countdown
+                        .as_ref()
+                        .is_some_and(|cd| !cd.armed_only);
+                let polish_candidate = if timed_countdown_active {
+                    None
+                } else {
+                    engine.plan_pause_polish_from(base_sample, &pcm_slice)
+                };
+                if let Some(polish_slice) = polish_candidate {
                     let primary_cached = is_primary_whisper_model_cached(&stt_cfg);
                     if !primary_cached {
                         tracing::debug!(
@@ -2398,10 +2972,9 @@ pub(crate) fn maybe_start_live_dictation(
                             "skipping mid-utterance pause-polish because primary Whisper model is not cached"
                         );
                     }
-                    if primary_cached && !user_interacted_since(last_injected_at) {
+                    if primary_cached && !has_user_interacted_since(last_injected_at) {
                         let polish_pcm = polish_slice.to_vec();
                         let active_prompt = initial_prompt_clone.lock().clone();
-                        let progress_tx = st.events_tx.clone();
                         let polish_abort = Arc::new(AtomicBool::new(false));
                         let watch_abort = polish_abort.clone();
                         let watch_stop = stop_clone.clone();
@@ -2412,6 +2985,9 @@ pub(crate) fn maybe_start_live_dictation(
                         let watch_pid = current_pid;
                         let watch_injected_at = last_injected_at;
                         let watch_speech_probe = Arc::new(engine.clone());
+                        let watch_clean_up_to = Arc::new(std::sync::atomic::AtomicUsize::new(sample_count));
+                        let watch_clean_for_task = watch_clean_up_to.clone();
+                        let watch_probe_for_task = watch_speech_probe.clone();
                         let polish_watch_handle = tokio::spawn(async move {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -2423,46 +2999,38 @@ pub(crate) fn maybe_start_live_dictation(
                                     watch_abort.store(true, Ordering::Relaxed);
                                     break;
                                 }
-                                let ctx_still_ok = {
-                                    let latest = watch_st.focused_window.read().clone();
-                                    latest.as_ref().is_none_or(|w| {
-                                        let key_ok = w.context_key.is_none()
-                                            || w.context_key == watch_ctx_key;
-                                        let pid_ok = w.pid.is_none()
-                                            || watch_pid.is_none()
-                                            || w.pid == watch_pid;
-                                        key_ok && pid_ok
-                                    })
-                                };
-                                if !ctx_still_ok {
+                                let ctx_still_ok = window_matches_live_context(
+                                    watch_st.focused_window.read().as_ref(),
+                                    watch_ctx_key.as_deref(),
+                                    watch_pid,
+                                );
+                                if !ctx_still_ok || has_user_interacted_since(watch_injected_at) {
                                     watch_abort.store(true, Ordering::Relaxed);
                                     break;
                                 }
-                                if let Some(since) = watch_injected_at {
-                                    let elapsed = since.elapsed().as_secs_f64();
-                                    if elapsed > 0.30
-                                        && seconds_since_last_user_input()
-                                            .is_some_and(|idle| idle + 0.25 < elapsed)
-                                    {
-                                        watch_abort.store(true, Ordering::Relaxed);
-                                        break;
-                                    }
-                                }
                                 let audio_chk = watch_st.audio.clone();
-                                let probe = watch_speech_probe.clone();
+                                let probe = watch_probe_for_task.clone();
+                                let clean_watermark = watch_clean_for_task.clone();
+                                let prev_clean = clean_watermark.load(Ordering::Relaxed);
+                                let scan_from = prev_clean.saturating_sub(4_096).max(sample_count);
                                 let resumed = tokio::task::spawn_blocking(move || {
-                                    audio_chk
-                                        .snapshot_pcm_16khz_window_if_ready(
-                                            sample_count,
-                                            480,
-                                            sample_count,
-                                            480,
-                                            usize::MAX,
-                                        )
-                                        .ok()
-                                        .and_then(|(_, buf)| buf)
-                                        .as_deref()
-                                        .is_some_and(|t| probe.has_speech_in_slice(t))
+                                    match audio_chk.snapshot_pcm_16khz_window_if_ready(
+                                        scan_from,
+                                        480,
+                                        prev_clean,
+                                        480,
+                                        usize::MAX,
+                                    ) {
+                                        Ok((polled_len, Some(buf))) => {
+                                            if probe.has_speech_in_slice(&buf) {
+                                                true
+                                            } else {
+                                                clean_watermark.store(polled_len, Ordering::Relaxed);
+                                                false
+                                            }
+                                        }
+                                        _ => false,
+                                    }
                                 })
                                 .await
                                 .unwrap_or(false);
@@ -2474,29 +3042,16 @@ pub(crate) fn maybe_start_live_dictation(
                         });
 
                         let polish_started_at = std::time::Instant::now();
-                        let _prio = st.enter_dictation_priority(true);
-                        // `plan_pause_polish_from` already trimmed outer silence and verified
-                        // human speech with Silero VAD, so skip redundant eager full-window VAD
-                        // (which also avoids holding `vad_cache().lock()` against the 30ms abort
-                        // watcher; lazy per-segment Silero fallback remains active).
-                        let polish_res = transcribe_embedded_whisper_pcm_configured(
+                        let polish_res = run_dictation_whisper_pass(
+                            &st,
                             &stt_cfg,
                             polish_pcm,
                             active_prompt.as_deref(),
-                            WhisperTranscribeOptions {
-                                use_streaming_model: false,
-                                streaming_mode: false,
-                                beam_size_override: Some(1),
-                                skip_eager_vad: true,
-                            },
+                            DictationWhisperPassKind::PausePolish,
                             Some(polish_abort.clone()),
-                            move |p| {
-                                emit_whisper_download_progress(&progress_tx, p, true);
-                            },
                         )
                         .await;
                         polish_watch_handle.abort();
-                        drop(_prio);
 
                         if stop_clone.load(Ordering::Relaxed) {
                             *engine_snapshot_clone.lock() = engine.clone();
@@ -2518,23 +3073,29 @@ pub(crate) fn maybe_start_live_dictation(
                                     perception::WhisperStageTimings::default(),
                                 ),
                             };
-                            let slow_ev = trace_clone.lock().record_uncommitted_slow_pass(
+                            let aborted_plan = dictation_core::LivePassPlan {
+                                merged_transcript: String::new(),
+                                desired: None,
+                                delta: None,
+                                strategy: None,
+                            };
+                            let slow_ev = trace_clone.lock().record_pass_with_stages(
                                 sample_count,
                                 engine.window_start_sample,
                                 m_id,
                                 inf_ms,
                                 "",
+                                &aborted_plan,
+                                false,
                                 engine.typed_text.chars().count(),
-                                build_pass_stage_timings(
+                                Some(build_pass_stage_timings(
                                     "polish_aborted",
                                     0.0,
-                                    snapshot_dsp_ms,
-                                    0.0,
+                                    tick_timings,
                                     timings,
                                     0.0,
                                     polish_total_ms,
-                                ),
-                                "polish_aborted",
+                                )),
                             );
                             spawn_log_slow_dictation_pass(slow_ev);
                             tracing::debug!(
@@ -2546,40 +3107,45 @@ pub(crate) fn maybe_start_live_dictation(
 
                         // Verify neither focus, physical keyboard/mouse input, nor resumed speech
                         // invalidated the cursor during the ~400ms primary-model polish pass.
-                        let context_still_matches = {
-                            let latest = st.focused_window.read().clone();
-                            latest.as_ref().is_none_or(|w| {
-                                let key_ok = w.context_key.is_none()
-                                    || w.context_key == current_context_key;
-                                let pid_ok =
-                                    w.pid.is_none() || current_pid.is_none() || w.pid == current_pid;
-                                key_ok && pid_ok
-                            })
-                        };
-                        let user_touched_input = user_interacted_since(last_injected_at);
+                        let context_still_matches = window_matches_live_context(
+                            st.focused_window.read().as_ref(),
+                            current_context_key.as_deref(),
+                            current_pid,
+                        );
+                        let user_touched_input = has_user_interacted_since(last_injected_at);
+                        let post_polish_t0 = std::time::Instant::now();
                         let resumed_speech = if context_still_matches && !user_touched_input {
                             let audio_chk = st.audio.clone();
-                            let tail_opt = tokio::task::spawn_blocking(move || {
+                            let probe = watch_speech_probe.clone();
+                            let verified_clean = watch_clean_up_to.load(Ordering::Relaxed);
+                            let tail_start = verified_clean.saturating_sub(4_096).max(sample_count);
+                            tokio::task::spawn_blocking(move || {
                                 audio_chk
                                     .snapshot_pcm_16khz_window_if_ready(
-                                        sample_count,
+                                        tail_start,
                                         320,
-                                        sample_count,
+                                        verified_clean,
                                         320,
                                         usize::MAX,
                                     )
                                     .ok()
                                     .and_then(|(_, buf)| buf)
+                                    .as_deref()
+                                    .is_some_and(|t| probe.has_speech_in_slice(t))
                             })
                             .await
-                            .ok()
-                            .flatten();
-                            tail_opt
-                                .as_deref()
-                                .is_some_and(|t| engine.has_speech_in_slice(t))
+                            .unwrap_or(false)
                         } else {
                             false
                         };
+                        tick_timings.post_polish_check_ms =
+                            post_polish_t0.elapsed().as_secs_f64() * 1000.0;
+                        if !resumed_speech {
+                            // Advance the recent-speech scan cursor past audio already verified
+                            // speech-free during pause-polish so the next tick only scans fresh PCM.
+                            last_sample_count =
+                                last_sample_count.max(watch_clean_up_to.load(Ordering::Relaxed));
+                        }
 
                         if context_still_matches && !user_touched_input && !resumed_speech {
                             if let Ok(res) = polish_res {
@@ -2628,11 +3194,6 @@ pub(crate) fn maybe_start_live_dictation(
                                         if ok {
                                             let now = std::time::Instant::now();
                                             last_injected_at = Some(now);
-                                            if backspaces > 0
-                                                || insert.chars().any(|c| c.is_alphanumeric())
-                                            {
-                                                last_word_injected_at = Some(now);
-                                            }
                                             user_touched_clone.store(false, Ordering::Relaxed);
                                         }
                                         ok
@@ -2651,8 +3212,7 @@ pub(crate) fn maybe_start_live_dictation(
                                     let polish_stages = build_pass_stage_timings(
                                         "pause_polish",
                                         0.0,
-                                        snapshot_dsp_ms,
-                                        0.0,
+                                        tick_timings,
                                         res.timings,
                                         inject_ms,
                                         polish_total_ms,
@@ -2765,23 +3325,29 @@ pub(crate) fn maybe_start_live_dictation(
                                 } else {
                                     let polish_total_ms =
                                         polish_started_at.elapsed().as_secs_f64() * 1000.0;
-                                    let slow_ev = trace_clone.lock().record_uncommitted_slow_pass(
+                                    let rejected_plan = dictation_core::LivePassPlan {
+                                        merged_transcript: polished_cleaned.clone(),
+                                        desired: None,
+                                        delta: None,
+                                        strategy: None,
+                                    };
+                                    let slow_ev = trace_clone.lock().record_pass_with_stages(
                                         sample_count,
                                         engine.window_start_sample,
                                         &res.model_id,
                                         res.inference_ms,
                                         &res.text,
+                                        &rejected_plan,
+                                        false,
                                         engine.typed_text.chars().count(),
-                                        build_pass_stage_timings(
-                                            "pause_polish",
+                                        Some(build_pass_stage_timings(
+                                            "pause_polish_rejected",
                                             0.0,
-                                            snapshot_dsp_ms,
-                                            0.0,
+                                            tick_timings,
                                             res.timings,
                                             0.0,
                                             polish_total_ms,
-                                        ),
-                                        "polish_no_diff",
+                                        )),
                                     );
                                     spawn_log_slow_dictation_pass(slow_ev);
                                 }
@@ -2802,8 +3368,7 @@ pub(crate) fn maybe_start_live_dictation(
                                     build_pass_stage_timings(
                                         "pause_polish",
                                         0.0,
-                                        snapshot_dsp_ms,
-                                        0.0,
+                                        tick_timings,
                                         res.timings,
                                         0.0,
                                         polish_total_ms,
@@ -2837,25 +3402,41 @@ pub(crate) fn maybe_start_live_dictation(
                     continue;
                 }
             }
-            if let Some(pcm_window) = window_pcm {
-                // Pace back-to-back streaming Whisper passes to >=120ms of new audio (~8.3 Hz)
-                // while already mid-utterance so fast ~65ms passes never saturate Metal GPU at
-                // 15 Hz or starve WindowServer keystroke delivery. Speech onset, rollovers, and
-                // passes taking >=120ms fire with 0ms added delay.
+            if let Some((win_start, win_end)) = window_bounds {
+                // Pace back-to-back streaming Whisper passes adaptively while already mid-utterance
+                // so fast passes or zero-diff bursts never saturate Metal GPU or starve WindowServer
+                // keystroke delivery. Speech onset and rollovers always fire with 0ms added delay.
+                if window_rolled_this_tick {
+                    consecutive_no_change_passes = 0;
+                }
                 if should_pace_live_streaming_pass(
                     window_rolled_this_tick,
                     engine.window_start_sample,
                     engine.last_transcribed_samples,
                     sample_count,
+                    consecutive_no_change_passes,
                 ) {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     continue;
                 }
+                if pcm_slice.len() >= 4_000 {
+                    post_pass_tail_4000_rms = Some(dictation_core::compute_rms(
+                        &pcm_slice[pcm_slice.len() - 4_000..],
+                    ));
+                }
+                if pcm_slice.len() >= 6_400 {
+                    post_pass_tail_6400_rms = Some(dictation_core::compute_rms(
+                        &pcm_slice[pcm_slice.len() - 6_400..],
+                    ));
+                }
+                // Move `pcm_slice` zero-copy into Whisper by trimming in place; leave an empty
+                // sentinel behind so rare post-pass repro snapshots fall back cleanly to `st.audio`.
+                let pcm_window =
+                    trim_pcm_vec_in_place(std::mem::take(&mut pcm_slice), win_start, win_end);
 
                 let active_gap_ms = last_active_pass_finished_at
                     .map(|t| tick_started_at.saturating_duration_since(t).as_secs_f64() * 1000.0)
                     .unwrap_or(0.0);
-                let mut voice_lock_ms = 0.0f64;
 
                 // Own-Voice Print (Voice Lock) ANE gate (~1.7ms, cached once per utterance):
                 // Rejects YouTube/TV/roommate voices BEFORE touching Whisper Metal GPU or typing.
@@ -2886,23 +3467,15 @@ pub(crate) fn maybe_start_live_dictation(
                     .await
                     .ok()
                     .flatten();
-                    voice_lock_ms = vp_t0.elapsed().as_secs_f64() * 1000.0;
+                    tick_timings.voice_lock_ms = vp_t0.elapsed().as_secs_f64() * 1000.0;
                     if let Some(outcome) = verify_opt {
                         if !outcome.is_accepted() {
-                            // Never chop off the opening of a real owner's sentence on a short
-                            // (< 2.0s) still-speaking window (e.g. a soft start or trailing breath
-                            // artifact): hold silently without touching Whisper or resetting
-                            // `window_start_sample` until >= 2.0s of audio or >= 300ms of
-                            // post-speech silence confirms a real non-owner (or an active
-                            // YouTube/call rival matches immediately).
-                            let strong_rival =
-                                outcome.rival_similarity().is_some_and(|r| r >= 0.42);
-                            let speech_ended = sample_count
-                                >= engine.last_speech_sample.saturating_add(4_800);
-                            if !strong_rival
-                                && !speech_ended
-                                && pcm_window.len() < 16_000 * 2
-                            {
+                            if should_defer_live_voice_lock_reject(
+                                pcm_window.len(),
+                                sample_count,
+                                engine.last_speech_sample,
+                                outcome.rival_similarity(),
+                            ) {
                                 *engine_snapshot_clone.lock() = engine.clone();
                                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                                 continue;
@@ -2916,6 +3489,7 @@ pub(crate) fn maybe_start_live_dictation(
                                 "owner voice lock rejected non-owner utterance before Whisper"
                             );
                             engine.reset_for_context_switch(sample_count);
+                            episode_start_sample = sample_count;
                             *engine_snapshot_clone.lock() = engine.clone();
                             continue;
                         }
@@ -2930,39 +3504,23 @@ pub(crate) fn maybe_start_live_dictation(
                 }
                 *engine_snapshot_clone.lock() = engine.clone();
 
-            let progress_tx = st.events_tx.clone();
-            // Do NOT pass glossary `initial_prompt` ("Context terms: ...") to quantized streaming
-            // models (`small.en-q5_1`, greedy beam=1): it doubles latency (~90ms -> ~170-300ms) and
-            // degrades common phrases (e.g. "Was this updated?" -> "What's this updated?").
-            // Reserve `initial_prompt` for `large-v3-turbo` (single-model streaming, pause-polish,
-            // and final stop passes) where beam search benefits from screen/vocab context.
-            let streaming_prompt = if dual_model {
-                None
-            } else {
-                initial_prompt_clone.lock().clone()
-            };
+            let active_prompt = initial_prompt_clone.lock().clone();
             let pass_started_at = std::time::Instant::now();
-            let _prio = st.enter_dictation_priority(true);
             // `LiveDictationEngine::slice_window_from` already ran incremental Silero VAD and
-            // trimmed outer silence, so skip redundant full-window Silero CPU rescans (saves
-            // ~20–65ms per streaming pass while keeping lazy per-segment Silero fallback).
-            let stt_res = transcribe_embedded_whisper_pcm_configured(
+            // trimmed outer silence; `StreamingPreview { speech_preverified: true }` skips
+            // redundant eager full-window VAD and automatically omits `initial_prompt` on
+            // quantized dual-model streaming passes.
+            let stt_res = run_dictation_whisper_pass(
+                &st,
                 &stt_cfg,
                 pcm_window,
-                streaming_prompt.as_deref(),
-                WhisperTranscribeOptions {
-                    use_streaming_model: true,
-                    streaming_mode: true,
-                    beam_size_override: None,
-                    skip_eager_vad: true,
+                active_prompt.as_deref(),
+                DictationWhisperPassKind::StreamingPreview {
+                    speech_preverified: true,
                 },
                 Some(stop_clone.clone()),
-                move |p| {
-                    emit_whisper_download_progress(&progress_tx, p, true);
-                },
             )
             .await;
-            drop(_prio);
 
             if stop_clone.load(Ordering::Relaxed) {
                 *engine_snapshot_clone.lock() = engine.clone();
@@ -2986,8 +3544,7 @@ pub(crate) fn maybe_start_live_dictation(
                     build_pass_stage_timings(
                         "streaming",
                         active_gap_ms,
-                        snapshot_dsp_ms,
-                        voice_lock_ms,
+                        tick_timings,
                         perception::WhisperStageTimings::default(),
                         0.0,
                         err_total_ms,
@@ -3014,21 +3571,17 @@ pub(crate) fn maybe_start_live_dictation(
                 // wrong app or fights the user's fingers. Once manual input settles (>= 400ms ago)
                 // in the SAME window, lock the pre-interaction prefix against backspaces and
                 // resume 0-backspace appending instead of permanently deadlocking live dictation.
-                let context_still_matches = {
-                    let latest = st.focused_window.read().clone();
-                    latest.as_ref().is_none_or(|w| {
-                        let key_ok =
-                            w.context_key.is_none() || w.context_key == current_context_key;
-                        let pid_ok =
-                            w.pid.is_none() || current_pid.is_none() || w.pid == current_pid;
-                        key_ok && pid_ok
-                    })
-                };
-                let user_interacted = user_interacted_since(last_injected_at);
-                let active_user_input = user_interacted
-                    && seconds_since_last_user_input().is_some_and(|idle| {
-                        idle < 0.40 || idle < pass_started_at.elapsed().as_secs_f64() + 0.05
-                    });
+                let context_still_matches = window_matches_live_context(
+                    st.focused_window.read().as_ref(),
+                    current_context_key.as_deref(),
+                    current_pid,
+                );
+                let user_interacted = has_user_interacted_since(last_injected_at);
+                let active_user_input = is_active_user_input_during_pass(
+                    user_interacted,
+                    seconds_since_last_user_input(),
+                    pass_started_at.elapsed().as_secs_f64(),
+                );
                 if !context_still_matches
                     || active_user_input
                     || split_episode_clone.load(Ordering::SeqCst)
@@ -3044,8 +3597,7 @@ pub(crate) fn maybe_start_live_dictation(
                         build_pass_stage_timings(
                             "uncommitted",
                             active_gap_ms,
-                            snapshot_dsp_ms,
-                            voice_lock_ms,
+                            tick_timings,
                             whisper_timings,
                             0.0,
                             total_pass_ms,
@@ -3085,6 +3637,7 @@ pub(crate) fn maybe_start_live_dictation(
                             "suppressed system-audio speaker bleed in live dictation"
                         );
                         engine.reset_for_context_switch(sample_count);
+                        episode_start_sample = sample_count;
                         last_active_pass_finished_at = None;
                         *engine_snapshot_clone.lock() = engine.clone();
                         continue;
@@ -3121,12 +3674,16 @@ pub(crate) fn maybe_start_live_dictation(
                     };
 
                     let hud_preview = engine.commit_pass(&plan, typed_ok);
+                    if plan.delta.is_some() {
+                        consecutive_no_change_passes = 0;
+                    } else {
+                        consecutive_no_change_passes = consecutive_no_change_passes.saturating_add(1);
+                    }
                     let total_pass_ms = tick_started_at.elapsed().as_secs_f64() * 1000.0;
                     let pass_stages = build_pass_stage_timings(
                         "streaming",
                         active_gap_ms,
-                        snapshot_dsp_ms,
-                        voice_lock_ms,
+                        tick_timings,
                         whisper_timings,
                         inject_ms,
                         total_pass_ms,
@@ -3239,8 +3796,7 @@ pub(crate) fn maybe_start_live_dictation(
                         build_pass_stage_timings(
                             "uncommitted",
                             active_gap_ms,
-                            snapshot_dsp_ms,
-                            voice_lock_ms,
+                            tick_timings,
                             whisper_timings,
                             0.0,
                             total_pass_ms,
@@ -3249,6 +3805,7 @@ pub(crate) fn maybe_start_live_dictation(
                     );
                     spawn_log_slow_dictation_pass(slow_ev);
                     last_active_pass_finished_at = Some(std::time::Instant::now());
+                    consecutive_no_change_passes = consecutive_no_change_passes.saturating_add(1);
                     *engine_snapshot_clone.lock() = engine.clone();
                 }
             }
@@ -3285,13 +3842,8 @@ pub(crate) fn maybe_start_live_dictation(
                             (s.stt.clone(), s.hotkeys.clone())
                         };
                         let speech_gate = (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
-                        let tail_quiet_samples: usize = 4_000;
-                        let tail_is_quiet = post_pass_tail_is_quiet(
-                            post_pass_was_pause_polish,
-                            &pcm_slice,
-                            tail_quiet_samples,
-                            speech_gate,
-                        );
+                        let tail_is_quiet = post_pass_was_pause_polish
+                            || post_pass_tail_4000_rms.is_some_and(|rms| rms < speech_gate);
 
                         let mut auto_submit_prompt: Option<String> = None;
                         if let Some(ref kw_spec) = active_ask_send_keyword(&cur_stt_cfg) {
@@ -3345,6 +3897,7 @@ pub(crate) fn maybe_start_live_dictation(
                                 None,
                             );
                             engine.reset_for_context_switch(sample_count);
+                            episode_start_sample = sample_count;
                             typed_clone.lock().clear();
                             *engine_snapshot_clone.lock() = engine.clone();
                             let updated = {
@@ -3378,13 +3931,8 @@ pub(crate) fn maybe_start_live_dictation(
                         {
                             let flag_speech_gate =
                                 (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
-                            let flag_tail_quiet_samples: usize = 6_400; // 400ms quiet tail
-                            let flag_tail_is_quiet = post_pass_tail_is_quiet(
-                                post_pass_was_pause_polish,
-                                &pcm_slice,
-                                flag_tail_quiet_samples,
-                                flag_speech_gate,
-                            );
+                            let flag_tail_is_quiet = post_pass_was_pause_polish
+                                || post_pass_tail_6400_rms.is_some_and(|rms| rms < flag_speech_gate);
                             if flag_tail_is_quiet {
                                 if let Some(flag_match) = dictation_core::detect_voice_flag_phrase(
                                     &engine.typed_text,
@@ -3427,6 +3975,7 @@ pub(crate) fn maybe_start_live_dictation(
                                         break;
                                     } else {
                                         engine.reset_for_context_switch(sample_count);
+                                        episode_start_sample = sample_count;
                                         *typed_clone.lock() = String::new();
                                         *engine_snapshot_clone.lock() = engine.clone();
                                         auto_fsm.reset_external_episode();
@@ -3458,13 +4007,8 @@ pub(crate) fn maybe_start_live_dictation(
                         if submit_res.policy != dictation_core::DictationSubmitPolicy::Disabled {
                             let speech_gate =
                                 (cur_stt_cfg.vad_threshold * 0.6).clamp(0.008, 0.04);
-                            let tail_quiet_samples: usize = 4_000;
-                            let tail_is_quiet = post_pass_tail_is_quiet(
-                                post_pass_was_pause_polish,
-                                &pcm_slice,
-                                tail_quiet_samples,
-                                speech_gate,
-                            );
+                            let tail_is_quiet = post_pass_was_pause_polish
+                                || post_pass_tail_4000_rms.is_some_and(|rms| rms < speech_gate);
                             if let Some(ref kw_spec) = active_ask_send_keyword(&cur_stt_cfg) {
                                 if let Some((bs, suffix, cleaned)) =
                                     dictation_core::plan_external_keyword_strip(
@@ -3491,22 +4035,17 @@ pub(crate) fn maybe_start_live_dictation(
                                             last_injected_at = Some(std::time::Instant::now());
                                             last_word_injected_at = None;
                                             auto_fsm.reset_external_episode();
-                                            let wants_post_kw_pcm = cur_stt_cfg
-                                                .data_collection
-                                                .mode
-                                                == VoiceDataCollectionMode::LocalOnly
-                                                || effective_dev_recorder_enabled(
-                                                    &st.settings.read().dev_recorder,
-                                                );
-                                            let post_kw_pcm = if wants_post_kw_pcm {
-                                                Some(slice_live_utterance_pcm(
+                                            let post_kw_pcm = Some(
+                                                snapshot_episode_repro_pcm(
+                                                    &st.audio,
                                                     base_sample,
                                                     &pcm_slice,
+                                                    episode_start_sample,
                                                     engine.window_start_sample,
-                                                ))
-                                            } else {
-                                                None
-                                            };
+                                                    sample_count,
+                                                )
+                                                .await,
+                                            );
                                             let post_kw_prompt =
                                                 initial_prompt_clone.lock().clone();
                                             if auto_armed {
@@ -3547,6 +4086,7 @@ pub(crate) fn maybe_start_live_dictation(
                                                 post_kw_prompt,
                                                 post_kw_pcm,
                                             );
+                                            episode_start_sample = sample_count;
                                         }
                                     } else {
                                         auto_fsm.pending_external_keyword =
@@ -3570,6 +4110,7 @@ pub(crate) fn maybe_start_live_dictation(
                     }
             }
         }
+        cancel_pending_turn_eval(&mut pending_turn_eval);
     });
 
     *state.live_dictation.lock() = Some(LiveDictationSession {
@@ -3735,6 +4276,97 @@ pub(crate) fn set_dictation_card_countdown_metadata(
         armed_only,
     });
     set_card_auto_send_countdown_metadata(state, card_id, meta);
+}
+
+/// Returns `true` when real human keyboard/mouse input occurred after our own synthetic
+/// `CGEventPost(kCGHIDEventTap, ...)` injection settled.
+///
+/// WindowServer updates `HIDSystemState` asynchronously 80–220ms after `replace_tail_in_focused_app`
+/// returns under GPU/UI load, so we require `elapsed > 0.30s` and `idle + 0.25s < elapsed`.
+pub(crate) fn user_interacted_after_injection(
+    elapsed_since_inject_secs: f64,
+    idle_secs: Option<f64>,
+) -> bool {
+    if elapsed_since_inject_secs <= 0.30 {
+        return false;
+    }
+    idle_secs.is_some_and(|idle| idle + 0.25 < elapsed_since_inject_secs)
+}
+
+/// Returns `true` only while the user is *actively* typing/clicking during or right around the
+/// just-completed Whisper pass. Once the user pauses (>= 400ms idle and before this pass started),
+/// live streaming locks the pre-edit prefix and resumes 0-backspace appending instead of freezing.
+pub(crate) fn is_active_user_input_during_pass(
+    user_interacted: bool,
+    idle_secs: Option<f64>,
+    pass_elapsed_secs: f64,
+) -> bool {
+    user_interacted
+        && idle_secs.is_some_and(|idle| idle < 0.40 || idle < pass_elapsed_secs + 0.05)
+}
+
+/// Returns `true` when a live Voice Lock rejection on a short (`< 2.0s`) still-speaking window
+/// should be deferred without touching Whisper or resetting `window_start_sample`.
+///
+/// Hard-rejects immediately once `>= 2.0s` of audio has accumulated, `>= 300ms` of post-speech
+/// silence has elapsed, or an active YouTube/call rival matches (`>= 0.42`).
+pub(crate) fn should_defer_live_voice_lock_reject(
+    pcm_window_len: usize,
+    sample_count: usize,
+    last_speech_sample: usize,
+    rival_similarity: Option<f32>,
+) -> bool {
+    let strong_rival = rival_similarity.is_some_and(|r| r >= 0.42);
+    let speech_ended = sample_count >= last_speech_sample.saturating_add(4_800);
+    !strong_rival && !speech_ended && pcm_window_len < 16_000 * 2
+}
+
+/// Chooses the sample start for capturing an utterance's repro / flight-recorder / voice-dataset
+/// WAV. Uses `episode_start_sample` (clamped to the last `max_samples`) rather than the rolling
+/// `engine_window_start_sample`, so a mid-utterance rollover right before auto-submit never
+/// truncates the saved WAV down to 1–2s of trailing post-rollover silence.
+pub(crate) fn repro_window_start_sample(
+    episode_start_sample: usize,
+    engine_window_start_sample: usize,
+    sample_count: usize,
+    max_samples: usize,
+) -> usize {
+    let start = episode_start_sample.min(engine_window_start_sample);
+    start.max(sample_count.saturating_sub(max_samples))
+}
+
+async fn snapshot_episode_repro_pcm(
+    audio: &perception::AudioRecorderHandle,
+    base_sample: usize,
+    pcm_slice: &[f32],
+    episode_start_sample: usize,
+    engine_window_start_sample: usize,
+    sample_count: usize,
+) -> Vec<f32> {
+    let target_start = repro_window_start_sample(
+        episode_start_sample,
+        engine_window_start_sample,
+        sample_count,
+        dictation_trace::MAX_REPRO_PCM_SAMPLES,
+    );
+    if !pcm_slice.is_empty() && target_start >= base_sample {
+        return slice_live_utterance_pcm(base_sample, pcm_slice, target_start);
+    }
+    let audio_clone = audio.clone();
+    let fetched = tokio::task::spawn_blocking(move || {
+        audio_clone
+            .snapshot_pcm_16khz_window_if_ready(target_start, 1, 0, 0, usize::MAX)
+            .ok()
+            .and_then(|(sc, opt)| opt.map(|p| (sc, p)))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some((sc, full_slice)) = fetched {
+        let full_base = sc.saturating_sub(full_slice.len());
+        return slice_live_utterance_pcm(full_base, &full_slice, target_start);
+    }
+    slice_live_utterance_pcm(base_sample, pcm_slice, engine_window_start_sample)
 }
 
 pub(crate) fn slice_live_utterance_pcm(
@@ -4503,9 +5135,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
         );
         // Scan up to Whisper's 30s single-window cap so the user sees their full live spoken
         // question in real time while still detecting trailing send keywords cleanly.
-        const PREVIEW_WINDOW_SAMPLES: usize = 16_000 * 30;
         const MIN_TOTAL_SAMPLES: usize = 6_400; // 0.4s
-        const MIN_POLL_DELTA_SAMPLES: usize = 2_400; // 150ms
         const TAIL_QUIET_SAMPLES: usize = 4_000; // 250ms post-keyword pause guard
 
         let text_pipeline = dictation_core::DictationTextPipeline::new(
@@ -4554,7 +5184,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                     req_start,
                     MIN_TOTAL_SAMPLES,
                     prev_samples,
-                    MIN_POLL_DELTA_SAMPLES,
+                    PREVIEW_MIN_POLL_DELTA_SAMPLES,
                     max_snap_samples,
                 )
             })
@@ -4837,28 +5467,17 @@ pub(crate) fn maybe_start_ask_keyword_listener(
             let pcm_window = active_slice[whisper_start..].to_vec();
             last_whisper_speech_samples = last_speech_samples;
 
-            let progress_tx = st.events_tx.clone();
-            let _prio = st.enter_dictation_priority(true);
-            // `detect_recent_dictation_speech` already verified speech above; skip redundant
-            // eager full-window Silero VAD rescans while keeping lazy per-segment fallback.
-            let stt_res = transcribe_embedded_whisper_pcm_configured(
+            let stt_res = run_dictation_whisper_pass(
+                &st,
                 &stt_cfg,
                 pcm_window,
                 None,
-                WhisperTranscribeOptions {
-                    use_streaming_model: true,
-                    streaming_mode: true,
-                    beam_size_override: None,
-                    skip_eager_vad: true,
+                DictationWhisperPassKind::StreamingPreview {
+                    speech_preverified: true,
                 },
                 Some(stop_clone.clone()),
-                move |p| {
-                    emit_whisper_download_progress(&progress_tx, p, true);
-                },
             )
-            .await
-            .map(|r| (r.text, r.inference_ms, r.model_id));
-            drop(_prio);
+            .await;
 
             if stop_clone.load(Ordering::Relaxed)
                 || st.voice_session_gen.load(Ordering::SeqCst) != session_gen
@@ -4867,7 +5486,8 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                 break;
             }
 
-            if let Ok((transcript, _infer_ms, _model_used)) = stt_res {
+            if let Ok(stt) = stt_res {
+                let transcript = stt.text;
                 let cleaned = text_pipeline.apply(transcript.trim());
                 if !is_ptt_noise(&cleaned) {
                     last_clean_transcript = cleaned.clone();
@@ -5011,27 +5631,25 @@ pub(crate) fn start_anchor_pill_dictation(
         let last_preview_clone = last_preview.clone();
         let st = state.clone();
         let app_bg = app.clone();
-        // Match `start_live_dictation`: never pass glossary `initial_prompt` to quantized
-        // streaming models (`small.en-q5_1`, greedy beam=1) where it doubles latency; the final
-        // stop pass still uses the full context prompt on the primary model.
-        let streaming_prompt = if is_dual_model_active(&stt_cfg) {
-            None
-        } else {
+        let streaming_prompt = if dictation_whisper_pass_policy(
+            DictationWhisperPassKind::StreamingPreview {
+                speech_preverified: true,
+            },
+            &stt_cfg,
+        )
+        .use_initial_prompt
+        {
             build_active_whisper_prompt(state, &stt_cfg).0
+        } else {
+            None
         };
 
         Some(tauri::async_runtime::spawn(async move {
-            const PREVIEW_WINDOW_SAMPLES: usize = 16_000 * 30;
-            const MIN_NEW_SAMPLES: usize = 4_800; // 0.3s
-            const MIN_POLL_DELTA_SAMPLES: usize = 2_400; // 150ms
-
             let text_pipeline = dictation_core::DictationTextPipeline::new(
                 stt_cfg.remove_filler_words,
                 &stt_cfg.custom_vocabulary,
             );
-            let mut last_seen_samples: usize = start_sample_offset;
-            let mut last_speech_samples: usize = start_sample_offset;
-            let mut last_whisper_speech_samples: usize = start_sample_offset;
+            let mut poller = StreamingPreviewPoller::new(start_sample_offset);
             let mut last_emitted = String::new();
 
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -5040,67 +5658,26 @@ pub(crate) fn start_anchor_pill_dictation(
                 && st.voice_session_gen.load(Ordering::SeqCst) == session_gen
                 && st.audio.is_recording()
             {
-                let audio = st.audio.clone();
-                let req_start = last_seen_samples
-                    .saturating_sub(PREVIEW_WINDOW_SAMPLES)
-                    .max(start_sample_offset);
-                let req_last = last_seen_samples;
-                let max_snap_samples = PREVIEW_WINDOW_SAMPLES + 16_000 * 4;
-                let snap = tokio::task::spawn_blocking(move || {
-                    audio.snapshot_pcm_16khz_window_if_ready(
-                        req_start,
-                        start_sample_offset.saturating_add(MIN_NEW_SAMPLES),
-                        req_last,
-                        MIN_POLL_DELTA_SAMPLES,
-                        max_snap_samples,
-                    )
-                })
-                .await
-                .ok()
-                .and_then(|r| r.ok());
-
-                let Some((sample_count, Some(pcm_slice))) = snap else {
+                let Some(pcm_window) = poller
+                    .poll_window(st.audio.clone(), stt_cfg.vad_threshold, false)
+                    .await
+                    .and_then(|p| p.whisper_pcm)
+                else {
                     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                     continue;
                 };
 
-                let delta_samples = sample_count.saturating_sub(last_seen_samples);
-                last_seen_samples = sample_count;
-
-                let recent_len = delta_samples.clamp(1_600, pcm_slice.len().max(1));
-                if detect_recent_dictation_speech(&pcm_slice, recent_len, stt_cfg.vad_threshold) {
-                    last_speech_samples = sample_count;
-                }
-
-                if last_speech_samples <= last_whisper_speech_samples {
-                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                    continue;
-                }
-
-                let whisper_start = pcm_slice.len().saturating_sub(PREVIEW_WINDOW_SAMPLES);
-                let pcm_window = pcm_slice[whisper_start..].to_vec();
-                last_whisper_speech_samples = last_speech_samples;
-
-                let progress_tx = st.events_tx.clone();
-                let _prio = st.enter_dictation_priority(true);
-                let stt_res = transcribe_embedded_whisper_pcm_configured(
+                let stt_res = run_dictation_whisper_pass(
+                    &st,
                     &stt_cfg,
                     pcm_window,
                     streaming_prompt.as_deref(),
-                    WhisperTranscribeOptions {
-                        use_streaming_model: true,
-                        streaming_mode: true,
-                        beam_size_override: None,
-                        skip_eager_vad: true,
+                    DictationWhisperPassKind::StreamingPreview {
+                        speech_preverified: true,
                     },
                     Some(stop_clone.clone()),
-                    move |p| {
-                        emit_whisper_download_progress(&progress_tx, p, true);
-                    },
                 )
-                .await
-                .map(|r| (r.text, r.inference_ms, r.model_id));
-                drop(_prio);
+                .await;
 
                 if stop_clone.load(Ordering::Relaxed)
                     || st.voice_session_gen.load(Ordering::SeqCst) != session_gen
@@ -5109,8 +5686,8 @@ pub(crate) fn start_anchor_pill_dictation(
                     break;
                 }
 
-                if let Ok((transcript, _infer_ms, _model_used)) = stt_res {
-                    let cleaned = text_pipeline.apply(transcript.trim());
+                if let Ok(stt) = stt_res {
+                    let cleaned = text_pipeline.apply(stt.text.trim());
                     if !is_ptt_noise(&cleaned) && cleaned != last_emitted {
                         last_emitted = cleaned.clone();
                         *last_preview_clone.lock() = cleaned.clone();
@@ -5235,7 +5812,7 @@ where
     if pcm_slice.is_empty() || recent_len == 0 {
         return false;
     }
-    let speech_gate = (vad_threshold * 0.6).clamp(0.008, 0.04);
+    let speech_gate = dictation_speech_gate(vad_threshold);
     let tail_len = recent_len.min(pcm_slice.len());
     let tail = &pcm_slice[pcm_slice.len() - tail_len..];
     let raw_peak = peak_frame_rms(tail, 1_600);
@@ -5347,18 +5924,20 @@ pub(crate) fn start_prompt_bar_dictation(
         let last_preview_clone = last_preview.clone();
         let auto_submit_clone = auto_submit_on_finish.clone();
         let st = state.clone();
-        // Match `start_live_dictation`: reserve `initial_prompt` for single-model streaming and
-        // the final primary-model stop pass so quantized streaming previews stay fast.
-        let streaming_prompt = if is_dual_model_active(&stt_cfg) {
-            None
-        } else {
+        let streaming_prompt = if dictation_whisper_pass_policy(
+            DictationWhisperPassKind::StreamingPreview {
+                speech_preverified: true,
+            },
+            &stt_cfg,
+        )
+        .use_initial_prompt
+        {
             build_active_whisper_prompt(state, &stt_cfg).0
+        } else {
+            None
         };
 
         Some(tauri::async_runtime::spawn(async move {
-            const PREVIEW_WINDOW_SAMPLES: usize = 16_000 * 30;
-            const MIN_NEW_SAMPLES: usize = 4_800; // 0.3s
-            const MIN_POLL_DELTA_SAMPLES: usize = 2_400; // 150ms
             const AUTO_ARMED_PAUSE_MS: u64 = 1_550;
             const AUTO_ARMED_EMPTY_TIMEOUT_MS: u64 = 4_000;
 
@@ -5367,9 +5946,7 @@ pub(crate) fn start_prompt_bar_dictation(
                 &stt_cfg.custom_vocabulary,
             );
             let started_at = std::time::Instant::now();
-            let mut last_seen_samples: usize = start_sample_offset;
-            let mut last_speech_samples: usize = start_sample_offset;
-            let mut last_whisper_speech_samples: usize = start_sample_offset;
+            let mut poller = StreamingPreviewPoller::new(start_sample_offset);
             let mut last_speech_at = std::time::Instant::now();
             let mut last_emitted = String::new();
             let mut seed_transcribe_pending = auto_armed;
@@ -5381,70 +5958,34 @@ pub(crate) fn start_prompt_bar_dictation(
                 && st.voice_session_gen.load(Ordering::SeqCst) == session_gen
                 && st.audio.is_recording()
             {
-                let audio = st.audio.clone();
-                let req_start = last_seen_samples
-                    .saturating_sub(PREVIEW_WINDOW_SAMPLES)
-                    .max(start_sample_offset);
-                let req_last = last_seen_samples;
-                let max_snap_samples = PREVIEW_WINDOW_SAMPLES + 16_000 * 4;
-                let snap = tokio::task::spawn_blocking(move || {
-                    audio.snapshot_pcm_16khz_window_if_ready(
-                        req_start,
-                        start_sample_offset.saturating_add(MIN_NEW_SAMPLES),
-                        req_last,
-                        MIN_POLL_DELTA_SAMPLES,
-                        max_snap_samples,
-                    )
-                })
-                .await
-                .ok()
-                .and_then(|r| r.ok());
-
-                if let Some((sample_count, Some(pcm_slice))) = snap {
-                    let delta_samples = sample_count.saturating_sub(last_seen_samples);
-                    last_seen_samples = sample_count;
-
-                    let recent_len = delta_samples.clamp(1_600, pcm_slice.len().max(1));
-                    if detect_recent_dictation_speech(&pcm_slice, recent_len, stt_cfg.vad_threshold)
-                    {
-                        last_speech_samples = sample_count;
+                // Always transcribe the initial VAD-promoted seed buffer once for auto-armed
+                // sessions (already verified by Silero VAD + wake gate + Owner Voiceprint) so
+                // soft or short utterances are never dropped before the first Whisper pass.
+                let force_seed_pass = seed_transcribe_pending;
+                if let Some(poll) = poller
+                    .poll_window(st.audio.clone(), stt_cfg.vad_threshold, force_seed_pass)
+                    .await
+                {
+                    if poll.saw_speech {
                         last_speech_at = std::time::Instant::now();
                     }
-
-                    // Always transcribe the initial VAD-promoted seed buffer once for auto-armed
-                    // sessions (already verified by Silero VAD + wake gate + Owner Voiceprint) so
-                    // soft or short utterances are never dropped before the first Whisper pass.
-                    let force_seed_pass = seed_transcribe_pending && sample_count > start_sample_offset;
                     if force_seed_pass {
                         seed_transcribe_pending = false;
-                        last_speech_samples = last_speech_samples.max(sample_count);
                     }
 
-                    if last_speech_samples > last_whisper_speech_samples {
-                        let whisper_start = pcm_slice.len().saturating_sub(PREVIEW_WINDOW_SAMPLES);
-                        let pcm_window = pcm_slice[whisper_start..].to_vec();
-                        last_whisper_speech_samples = last_speech_samples;
+                    if let Some(pcm_window) = poll.whisper_pcm {
 
-                        let progress_tx = st.events_tx.clone();
-                        let _prio = st.enter_dictation_priority(true);
-                        let stt_res = transcribe_embedded_whisper_pcm_configured(
+                        let stt_res = run_dictation_whisper_pass(
+                            &st,
                             &stt_cfg,
                             pcm_window,
                             streaming_prompt.as_deref(),
-                            WhisperTranscribeOptions {
-                                use_streaming_model: true,
-                                streaming_mode: true,
-                                beam_size_override: None,
-                                skip_eager_vad: true,
+                            DictationWhisperPassKind::StreamingPreview {
+                                speech_preverified: true,
                             },
                             Some(stop_clone.clone()),
-                            move |p| {
-                                emit_whisper_download_progress(&progress_tx, p, true);
-                            },
                         )
-                        .await
-                        .map(|r| (r.text, r.inference_ms, r.model_id));
-                        drop(_prio);
+                        .await;
 
                         if stop_clone.load(Ordering::Relaxed)
                             || st.voice_session_gen.load(Ordering::SeqCst) != session_gen
@@ -5453,8 +5994,8 @@ pub(crate) fn start_prompt_bar_dictation(
                             break;
                         }
 
-                        if let Ok((transcript, _infer_ms, _model_used)) = stt_res {
-                            let cleaned = text_pipeline.apply(transcript.trim());
+                        if let Ok(stt) = stt_res {
+                            let cleaned = text_pipeline.apply(stt.text.trim());
                             if !is_ptt_noise(&cleaned) {
                                 // Check explicit spoken send keyword (e.g., "... send it" / "... submit").
                                 if let AskKeywordStripOutcome::Stripped { prompt, .. } =
@@ -6356,7 +6897,6 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
             || finished_live.is_some()
             || dev_rec_enabled;
 
-        let progress_tx = state.events_tx.clone();
         struct FinalSttOutcome {
             text: String,
             ms: Option<f64>,
@@ -6366,8 +6906,36 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
             avg_prob: Option<f32>,
             min_prob: Option<f32>,
         }
+        impl FinalSttOutcome {
+            fn empty() -> Self {
+                Self {
+                    text: String::new(),
+                    ms: None,
+                    timings: None,
+                    audio_samples: 0,
+                    model: None,
+                    avg_prob: None,
+                    min_prob: None,
+                }
+            }
+
+            fn from_whisper(
+                text: String,
+                audio_samples: usize,
+                res: perception::WhisperTranscriptionResult,
+            ) -> Self {
+                Self {
+                    text,
+                    ms: Some(res.inference_ms),
+                    timings: Some(res.timings),
+                    audio_samples,
+                    model: Some(res.model_id),
+                    avg_prob: res.avg_token_prob,
+                    min_prob: res.min_token_prob,
+                }
+            }
+        }
         let stt_result: Result<FinalSttOutcome> = if is_local_whisper {
-            let _prio = state.enter_dictation_priority(false);
             let (pcm_base, pcm_16k) = pcm_opt.unwrap_or((0, Vec::new()));
             if let Some((_, _, _, _, _, _, ref engine_state, _, last_ms, ref last_model, _)) =
                 finished_live
@@ -6387,11 +6955,8 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         Ok(FinalSttOutcome {
                             text,
                             ms: last_ms,
-                            timings: None,
-                            audio_samples: 0,
                             model: last_model.clone(),
-                            avg_prob: None,
-                            min_prob: None,
+                            ..FinalSttOutcome::empty()
                         })
                     }
                     FinalAudioPlan::RunWhisper { prefix, pcm_slice } => {
@@ -6400,24 +6965,15 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         if should_capture_pcm {
                             recorded_pcm = final_pcm.clone();
                         }
-                        // Final stop pass always runs with `streaming_mode = false` (full multi-segment
-                        // beam-search decoding, no token cap) using the primary model. `plan_final_audio_from`
-                        // already trimmed silence and verified speech via Silero VAD, so skip redundant
-                        // eager full-window VAD while keeping lazy per-segment fallback.
-                        transcribe_embedded_whisper_pcm_configured(
+                        run_dictation_whisper_pass(
+                            &state,
                             &stt_cfg,
                             final_pcm,
                             active_initial_prompt.as_deref(),
-                            WhisperTranscribeOptions {
-                                use_streaming_model: false,
-                                streaming_mode: false,
-                                beam_size_override: None,
-                                skip_eager_vad: true,
+                            DictationWhisperPassKind::FinalStop {
+                                speech_preverified: true,
                             },
                             None,
-                            move |p| {
-                                emit_whisper_download_progress(&progress_tx, p, true);
-                            },
                         )
                         .await
                         .map(|res| {
@@ -6426,17 +6982,9 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                                     engine_state.merge_prefix_with_window(p, res.text.trim())
                                 }
                                 Some(ref p) => p.clone(),
-                                None => res.text,
+                                None => res.text.clone(),
                             };
-                            FinalSttOutcome {
-                                text: merged,
-                                ms: Some(res.inference_ms),
-                                timings: Some(res.timings),
-                                audio_samples: final_pcm_len,
-                                model: Some(res.model_id),
-                                avg_prob: res.avg_token_prob,
-                                min_prob: res.min_token_prob,
-                            }
+                            FinalSttOutcome::from_whisper(merged, final_pcm_len, res)
                         })
                     }
                 }
@@ -6455,37 +7003,23 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         recorded_pcm =
                             crate::live_dictation::trim_outer_silence_slice(&anchor_pcm).to_vec();
                     }
-                    transcribe_embedded_whisper_pcm_detailed(
+                    run_dictation_whisper_pass(
+                        &state,
                         &stt_cfg,
                         anchor_pcm,
                         active_initial_prompt.as_deref(),
-                        false,
-                        false,
-                        None,
-                        move |p| {
-                            emit_whisper_download_progress(&progress_tx, p, true);
+                        DictationWhisperPassKind::FinalStop {
+                            speech_preverified: false,
                         },
+                        None,
                     )
                     .await
-                    .map(|res| FinalSttOutcome {
-                        text: res.text,
-                        ms: Some(res.inference_ms),
-                        timings: Some(res.timings),
-                        audio_samples: anchor_pcm_len,
-                        model: Some(res.model_id),
-                        avg_prob: res.avg_token_prob,
-                        min_prob: res.min_token_prob,
+                    .map(|res| {
+                        let text = res.text.clone();
+                        FinalSttOutcome::from_whisper(text, anchor_pcm_len, res)
                     })
                 } else {
-                    Ok(FinalSttOutcome {
-                        text: String::new(),
-                        ms: None,
-                        timings: None,
-                        audio_samples: 0,
-                        model: None,
-                        avg_prob: None,
-                        min_prob: None,
-                    })
+                    Ok(FinalSttOutcome::empty())
                 }
             } else if pcm_16k.len() >= 4_000 {
                 let pcm_len = pcm_16k.len();
@@ -6493,39 +7027,26 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                     recorded_pcm =
                         crate::live_dictation::trim_outer_silence_slice(&pcm_16k).to_vec();
                 }
-                transcribe_embedded_whisper_pcm_detailed(
+                run_dictation_whisper_pass(
+                    &state,
                     &stt_cfg,
                     pcm_16k,
                     active_initial_prompt.as_deref(),
-                    false,
-                    false,
-                    None,
-                    move |p| {
-                        emit_whisper_download_progress(&progress_tx, p, true);
+                    DictationWhisperPassKind::FinalStop {
+                        speech_preverified: false,
                     },
+                    None,
                 )
                 .await
-                .map(|res| FinalSttOutcome {
-                    text: res.text,
-                    ms: Some(res.inference_ms),
-                    timings: Some(res.timings),
-                    audio_samples: pcm_len,
-                    model: Some(res.model_id),
-                    avg_prob: res.avg_token_prob,
-                    min_prob: res.min_token_prob,
+                .map(|res| {
+                    let text = res.text.clone();
+                    FinalSttOutcome::from_whisper(text, pcm_len, res)
                 })
             } else {
-                Ok(FinalSttOutcome {
-                    text: String::new(),
-                    ms: None,
-                    timings: None,
-                    audio_samples: 0,
-                    model: None,
-                    avg_prob: None,
-                    min_prob: None,
-                })
+                Ok(FinalSttOutcome::empty())
             }
         } else {
+            let progress_tx = state.events_tx.clone();
             let wav_bytes = wav_opt.unwrap_or_default();
             transcribe_wav_with_progress(
                 &stt_cfg,
@@ -6538,12 +7059,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
             .await
             .map(|text| FinalSttOutcome {
                 text,
-                ms: None,
-                timings: None,
-                audio_samples: 0,
-                model: None,
-                avg_prob: None,
-                min_prob: None,
+                ..FinalSttOutcome::empty()
             })
         };
 
@@ -6958,21 +7474,13 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
 
                     let superseded = state.voice_session_gen.load(Ordering::SeqCst) != session_gen;
                     let hud_focused_now = state.hud_focused.load(Ordering::Relaxed);
-                    let context_still_matches = {
-                        let latest = state.focused_window.read().clone();
-                        latest.as_ref().is_none_or(|w| {
-                            let key_ok = w.context_key.is_none()
-                                || target_context_key.is_none()
-                                || w.context_key == target_context_key;
-                            let pid_ok =
-                                w.pid.is_none() || target_pid.is_none() || w.pid == target_pid;
-                            key_ok && pid_ok
-                        })
-                    };
-                    let stop_elapsed = stop_triggered_at.elapsed().as_secs_f64();
-                    let user_interacted_during_stop = stop_elapsed > 0.30
-                        && seconds_since_last_user_input()
-                            .is_some_and(|idle| idle + 0.25 < stop_elapsed);
+                    let context_still_matches = window_matches_live_context(
+                        state.focused_window.read().as_ref(),
+                        target_context_key.as_deref(),
+                        target_pid,
+                    );
+                    let user_interacted_during_stop =
+                        has_user_interacted_since(Some(stop_triggered_at));
                     let safe_to_inject = !superseded
                         && !hud_focused_now
                         && context_still_matches
@@ -7132,8 +7640,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                             build_pass_stage_timings(
                                 "final",
                                 0.0,
-                                0.0,
-                                0.0,
+                                TickStageTimings::default(),
                                 final_timings,
                                 0.0,
                                 final_timings.total_ms,
@@ -7442,27 +7949,451 @@ mod speech_gate_tests {
     #[test]
     fn live_streaming_pass_pacing_caps_fast_mid_utterance_bursts_without_delaying_onset_or_rollover()
     {
-        use super::{should_pace_live_streaming_pass, MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES};
+        use super::{
+            adaptive_live_streaming_pass_delta_samples, should_pace_live_streaming_pass,
+            MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES,
+        };
 
-        // Speech onset (never transcribed yet): fire immediately with 0ms pacing delay.
-        assert!(!should_pace_live_streaming_pass(false, 0, 0, 8_000));
+        // Speech onset (never transcribed yet): fire immediately with 0ms pacing delay,
+        // even if a previous window had zero-diff passes.
+        assert!(!should_pace_live_streaming_pass(false, 0, 0, 8_000, 3));
         // Fresh pause-boundary rollover (last_transcribed <= new window_start): fire immediately.
-        assert!(!should_pace_live_streaming_pass(false, 24_000, 20_000, 28_000));
+        assert!(!should_pace_live_streaming_pass(false, 24_000, 20_000, 28_000, 2));
         // Continuous rollover on this tick: fire immediately.
-        assert!(!should_pace_live_streaming_pass(true, 160_000, 256_000, 256_640));
-        // Fast ~65ms pass mid-utterance (< 120ms new audio): pace to avoid 15 Hz Metal saturation.
+        assert!(!should_pace_live_streaming_pass(true, 160_000, 256_000, 256_640, 4));
+        // Short window (< 3s) with active changes: 120ms base delta.
+        assert_eq!(
+            adaptive_live_streaming_pass_delta_samples(32_000, 0),
+            MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES
+        );
         assert!(should_pace_live_streaming_pass(
             false,
             0,
             32_000,
-            32_000 + MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES - 1
+            32_000 + MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES - 1,
+            0,
         ));
-        // Once >= 120ms of new audio has arrived: fire immediately.
         assert!(!should_pace_live_streaming_pass(
             false,
             0,
             32_000,
-            32_000 + MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES
+            32_000 + MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES,
+            0,
         ));
+        // After a zero-diff pass on a short window: +80ms (200ms total = 3_200 samples).
+        assert_eq!(adaptive_live_streaming_pass_delta_samples(32_000, 1), 3_200);
+        assert!(should_pace_live_streaming_pass(false, 0, 32_000, 32_000 + 3_199, 1));
+        assert!(!should_pace_live_streaming_pass(false, 0, 32_000, 32_000 + 3_200, 1));
+        // Long window (>= 3s -> 180ms = 2_880; >= 8s -> 240ms = 3_840; zero-diff capped at 280ms = 4_480).
+        assert_eq!(adaptive_live_streaming_pass_delta_samples(64_000, 0), 2_880);
+        assert_eq!(adaptive_live_streaming_pass_delta_samples(64_000, 1), 4_160);
+        assert_eq!(adaptive_live_streaming_pass_delta_samples(144_000, 0), 3_840);
+        assert_eq!(adaptive_live_streaming_pass_delta_samples(144_000, 2), 4_480);
+    }
+
+    #[test]
+    fn live_snapshot_poll_delta_skips_wasted_paced_ticks_while_keeping_40ms_wakeup_for_idle_and_timers()
+    {
+        use super::{
+            live_snapshot_poll_delta_samples, trim_pcm_vec_in_place,
+            BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES,
+        };
+
+        // Idle, HUD-focused, fresh window, or active countdown/keyword/turn-eval timers:
+        // always keep fast 40ms (`640`-sample) polling.
+        assert_eq!(
+            live_snapshot_poll_delta_samples(false, false, false, 0, 64_000, 64_000, 0),
+            BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES
+        );
+        assert_eq!(
+            live_snapshot_poll_delta_samples(true, true, false, 0, 64_000, 64_000, 0),
+            BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES
+        );
+        assert_eq!(
+            live_snapshot_poll_delta_samples(false, true, true, 0, 64_000, 64_000, 0),
+            BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES
+        );
+        assert_eq!(
+            live_snapshot_poll_delta_samples(false, true, false, 64_000, 64_000, 64_000, 0),
+            BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES
+        );
+
+        // Actively mid-utterance on a 4s window right after a pass (`last_sample_count == last_transcribed`):
+        // skip intermediate 40ms snapshots until the full 180ms (`2_880`) pacing delta arrives.
+        assert_eq!(
+            live_snapshot_poll_delta_samples(false, true, false, 0, 64_000, 64_000, 0),
+            2_880
+        );
+        // After a zero-diff pass on a 4s window: wait full 260ms (`4_160`) before snapshotting.
+        assert_eq!(
+            live_snapshot_poll_delta_samples(false, true, false, 0, 64_000, 64_000, 1),
+            4_160
+        );
+        // If `last_sample_count` already advanced past the pacing target, floor back to 40ms (`640`).
+        assert_eq!(
+            live_snapshot_poll_delta_samples(false, true, false, 0, 64_000, 67_000, 0),
+            BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES
+        );
+
+        // In-place PCM trimming matches exact subslice without reallocating.
+        let src: Vec<f32> = (0..10).map(|i| i as f32).collect();
+        let ptr_before = src.as_ptr();
+        let full = trim_pcm_vec_in_place(src, 0, 10);
+        assert_eq!(full.as_ptr(), ptr_before);
+        assert_eq!(full, (0..10).map(|i| i as f32).collect::<Vec<_>>());
+
+        let trimmed = trim_pcm_vec_in_place((0..10).map(|i| i as f32).collect(), 3, 7);
+        assert_eq!(trimmed, vec![3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn user_input_guard_absorbs_hid_settle_lag_and_never_deadlocks_streaming() {
+        use super::{is_active_user_input_during_pass, user_interacted_after_injection};
+
+        // Repro #2 (mid-sentence freeze): WindowServer HID updates for our own synthetic
+        // CGEventPost keystrokes can lag 80–220ms under GPU/UI load -> must NOT look like
+        // human input inside the 0.30s settle window or within the 0.25s settle margin.
+        assert!(!user_interacted_after_injection(0.18, Some(0.05)));
+        assert!(!user_interacted_after_injection(0.30, Some(0.02)));
+        assert!(!user_interacted_after_injection(0.50, Some(0.30)));
+
+        // Real user keypress/click after injection settled -> detected as user interaction AND
+        // active input while the user is still typing/clicking.
+        assert!(user_interacted_after_injection(1.20, Some(0.10)));
+        assert!(is_active_user_input_during_pass(true, Some(0.10), 0.15));
+        // Input that arrived *during* a 0.60s Whisper pass (idle=0.50s < 0.65s) also defers that pass.
+        assert!(is_active_user_input_during_pass(true, Some(0.50), 0.60));
+
+        // Once the user pauses (>= 0.40s idle AND before the current pass started), `user_interacted`
+        // remains true (locking the pre-edit prefix against backspaces) while `active_user_input`
+        // clears so live streaming resumes instead of permanently deadlocking!
+        assert!(user_interacted_after_injection(2.00, Some(0.90)));
+        assert!(!is_active_user_input_during_pass(true, Some(0.90), 0.15));
+    }
+
+    #[test]
+    fn live_voice_lock_defers_short_opening_window_without_chopping_sentence_and_rejects_rivals() {
+        use super::should_defer_live_voice_lock_reject;
+
+        // Repro #3 ("So, they need to have each"): short (< 2.0s) still-speaking opening window
+        // contaminated by a soft start or inhale/breath, with no strong YouTube/call rival ->
+        // must defer WITHOUT calling `reset_for_context_switch` and slicing off the opening words.
+        assert!(should_defer_live_voice_lock_reject(17_728, 27_114, 26_000, None));
+        assert!(should_defer_live_voice_lock_reject(
+            24_000,
+            40_000,
+            36_000,
+            Some(0.28)
+        ));
+
+        // Once >= 2.0s (32,000 samples) of audio has accumulated -> hard-reject non-owner.
+        assert!(!should_defer_live_voice_lock_reject(
+            32_000,
+            40_000,
+            39_000,
+            None
+        ));
+
+        // Once >= 300ms (4,800 samples) of post-speech silence elapsed -> hard-reject non-owner.
+        assert!(!should_defer_live_voice_lock_reject(
+            16_000,
+            30_800,
+            26_000,
+            None
+        ));
+
+        // Active YouTube/call rival (>= 0.42) rejects immediately even on a short opening window.
+        assert!(!should_defer_live_voice_lock_reject(
+            12_000,
+            20_000,
+            19_500,
+            Some(0.42)
+        ));
+    }
+
+    #[test]
+    fn repro_window_start_preserves_pre_rollover_speech_and_caps_to_max_samples() {
+        use super::{repro_window_start_sample, slice_live_utterance_pcm};
+
+        let max_30s = 480_000;
+        // Repro #4 (post-rollover silent repro/recorder WAV): a 23.3s utterance rolled over at
+        // 22.0s (`engine_window_start_sample = 352_000`) right before Smart Auto-Submit fired at
+        // 23.3s (`sample_count = 372_800`, 1.3s of trailing silence). Repro capture must start at
+        // `episode_start_sample = 0` so the full 23.3s of speech is preserved.
+        assert_eq!(repro_window_start_sample(0, 352_000, 372_800, max_30s), 0);
+
+        // Multi-episode session (second utterance started at 400_000, rolled over at 640_000,
+        // sealed at 660_000): starts at episode 2 (`400_000`), not episode 1 (`0`) or rollover tail.
+        assert_eq!(
+            repro_window_start_sample(400_000, 640_000, 660_000, max_30s),
+            400_000
+        );
+
+        // Very long monologue (45s = 720_000 samples since episode start): caps cleanly to the
+        // last 30s (`720_000 - 480_000 = 240_000`).
+        assert_eq!(
+            repro_window_start_sample(0, 680_000, 720_000, max_30s),
+            240_000
+        );
+
+        // Confirm `slice_live_utterance_pcm` returns the full pre-rollover slice when given the
+        // episode target start instead of the post-rollover tail.
+        let full_pcm: Vec<f32> = (0..372_800).map(|i| i as f32).collect();
+        let target = repro_window_start_sample(0, 352_000, 372_800, max_30s);
+        let captured = slice_live_utterance_pcm(0, &full_pcm, target);
+        assert_eq!(captured.len(), 372_800);
+        assert_eq!(captured[0], 0.0);
+    }
+
+    #[test]
+    fn whisper_pass_policy_unifies_dual_and_single_model_streaming_polish_and_final_rules() {
+        use super::{
+            dictation_whisper_pass_policy, DictationWhisperPassKind, SttConfig,
+            WhisperTranscribeOptions,
+        };
+
+        let dual = SttConfig {
+            model: "large-v3-turbo-q8_0".to_string(),
+            streaming_model: Some("small.en-q5_1".to_string()),
+            ..SttConfig::default()
+        };
+
+        // Dual-model streaming omits `initial_prompt` (prevents 2x latency on small.en-q5_1)
+        // and honors `speech_preverified` for eager VAD skipping.
+        let stream_pre = dictation_whisper_pass_policy(
+            DictationWhisperPassKind::StreamingPreview {
+                speech_preverified: true,
+            },
+            &dual,
+        );
+        assert_eq!(
+            stream_pre.options,
+            WhisperTranscribeOptions {
+                use_streaming_model: true,
+                streaming_mode: true,
+                beam_size_override: None,
+                skip_eager_vad: true,
+            }
+        );
+        assert!(!stream_pre.use_initial_prompt);
+        assert!(stream_pre.extend_priority_grace);
+
+        let stream_unverified = dictation_whisper_pass_policy(
+            DictationWhisperPassKind::StreamingPreview {
+                speech_preverified: false,
+            },
+            &dual,
+        );
+        assert!(!stream_unverified.options.skip_eager_vad);
+        assert!(!stream_unverified.use_initial_prompt);
+
+        // Pause-polish runs primary model with greedy beam=1, skip_eager_vad=true, and full prompt.
+        let polish = dictation_whisper_pass_policy(DictationWhisperPassKind::PausePolish, &dual);
+        assert_eq!(
+            polish.options,
+            WhisperTranscribeOptions {
+                use_streaming_model: false,
+                streaming_mode: false,
+                beam_size_override: Some(1),
+                skip_eager_vad: true,
+            }
+        );
+        assert!(polish.use_initial_prompt);
+        assert!(polish.extend_priority_grace);
+
+        // Final stop runs full primary-model beam search + prompt without extending priority grace.
+        let final_pre = dictation_whisper_pass_policy(
+            DictationWhisperPassKind::FinalStop {
+                speech_preverified: true,
+            },
+            &dual,
+        );
+        assert_eq!(
+            final_pre.options,
+            WhisperTranscribeOptions {
+                use_streaming_model: false,
+                streaming_mode: false,
+                beam_size_override: None,
+                skip_eager_vad: true,
+            }
+        );
+        assert!(final_pre.use_initial_prompt);
+        assert!(!final_pre.extend_priority_grace);
+
+        let final_unverified = dictation_whisper_pass_policy(
+            DictationWhisperPassKind::FinalStop {
+                speech_preverified: false,
+            },
+            &dual,
+        );
+        assert!(!final_unverified.options.skip_eager_vad);
+
+        // Single-model streaming (`"same"` or matching model ID) retains `initial_prompt`
+        // because the primary model handles streaming directly.
+        let mut single = dual.clone();
+        single.streaming_model = Some("same".to_string());
+        let single_stream = dictation_whisper_pass_policy(
+            DictationWhisperPassKind::StreamingPreview {
+                speech_preverified: true,
+            },
+            &single,
+        );
+        assert!(single_stream.use_initial_prompt);
+
+        let mut same_model = dual.clone();
+        same_model.streaming_model = Some(dual.model.clone());
+        let same_stream = dictation_whisper_pass_policy(
+            DictationWhisperPassKind::StreamingPreview {
+                speech_preverified: true,
+            },
+            &same_model,
+        );
+        assert!(same_stream.use_initial_prompt);
+
+        // `streaming_model = None` auto-enables dual-model for large-v3-turbo, so it suppresses
+        // `initial_prompt` on streaming previews just like explicit `small.en-q5_1`.
+        let mut auto_dual = dual.clone();
+        auto_dual.streaming_model = None;
+        let auto_stream = dictation_whisper_pass_policy(
+            DictationWhisperPassKind::StreamingPreview {
+                speech_preverified: true,
+            },
+            &auto_dual,
+        );
+        assert!(!auto_stream.use_initial_prompt);
+    }
+
+    #[test]
+    fn window_matches_live_context_handles_exact_mismatch_and_missing_metadata() {
+        use super::window_matches_live_context;
+        use shared_types::ActiveWindowInfo;
+
+        let win = ActiveWindowInfo {
+            app_name: "Orca".to_string(),
+            pid: Some(42),
+            context_key: Some("orca:pane:1".to_string()),
+            ..Default::default()
+        };
+
+        assert!(window_matches_live_context(
+            Some(&win),
+            Some("orca:pane:1"),
+            Some(42)
+        ));
+        assert!(!window_matches_live_context(
+            Some(&win),
+            Some("orca:pane:2"),
+            Some(42)
+        ));
+        assert!(!window_matches_live_context(
+            Some(&win),
+            Some("orca:pane:1"),
+            Some(99)
+        ));
+        // Missing window, target key, or PID acts as a wildcard so transient OS metadata gaps
+        // never drop valid dictation edits.
+        assert!(window_matches_live_context(None, Some("orca:pane:1"), Some(42)));
+        assert!(window_matches_live_context(Some(&win), None, Some(42)));
+        assert!(window_matches_live_context(
+            Some(&win),
+            Some("orca:pane:1"),
+            None
+        ));
+    }
+
+    #[test]
+    fn streaming_preview_poller_gates_silence_handles_seed_force_and_caps_window() {
+        use super::{StreamingPreviewPoller, PREVIEW_WINDOW_SAMPLES};
+
+        let mut poller = StreamingPreviewPoller::new(10_000);
+        let short_pcm = vec![0.01f32; 4_800];
+
+        // 1. Quiet snapshot without force_pass does not trigger Whisper.
+        let p1 = poller.process_snapshot_with(14_800, &short_pcm, false, |_, _| false);
+        assert!(!p1.saw_speech);
+        assert!(p1.whisper_pcm.is_none());
+
+        // 2. Auto-armed seed force_pass triggers Whisper once even if recent tail is quiet.
+        let p2 = poller.process_snapshot_with(17_200, &short_pcm, true, |_, _| false);
+        assert!(!p2.saw_speech);
+        assert_eq!(p2.whisper_pcm.as_ref().map(|v| v.len()), Some(4_800));
+
+        // 3. Subsequent quiet snapshot does not re-trigger Whisper.
+        let p3 = poller.process_snapshot_with(19_600, &short_pcm, false, |_, _| false);
+        assert!(!p3.saw_speech);
+        assert!(p3.whisper_pcm.is_none());
+
+        // 4. Oversized speech window (> 30s) caps cleanly to the trailing `PREVIEW_WINDOW_SAMPLES`.
+        let oversized_len = PREVIEW_WINDOW_SAMPLES + 1_234;
+        let oversized: Vec<f32> = (0..oversized_len).map(|i| i as f32).collect();
+        let p4 = poller.process_snapshot_with(
+            10_000 + oversized_len,
+            &oversized,
+            false,
+            |_, recent_len| {
+                assert!(recent_len >= 1_600);
+                true
+            },
+        );
+        assert!(p4.saw_speech);
+        let sliced = p4.whisper_pcm.expect("speech should schedule Whisper pass");
+        assert_eq!(sliced.len(), PREVIEW_WINDOW_SAMPLES);
+        assert_eq!(sliced[0], 1_234.0);
+        assert_eq!(*sliced.last().unwrap(), (oversized_len - 1) as f32);
+    }
+
+    #[test]
+    fn recent_speech_classifier_consults_silero_for_loud_transients_and_scopes_tail_offset() {
+        use super::{classify_recent_speech_fast_path, RecentSpeechFastPath};
+
+        fn mock_avail() -> bool {
+            true
+        }
+        fn mock_bounds(
+            _s: &[f32],
+            _m: usize,
+            _f: usize,
+        ) -> Option<Option<(usize, usize)>> {
+            Some(None)
+        }
+        fn mock_speech(_s: &[f32], _f: usize) -> Option<bool> {
+            Some(false)
+        }
+
+        let engine_silero = dictation_core::LiveDictationEngine::new(true)
+            .with_silero_vad(true)
+            .with_vad_backend(dictation_core::VadBackend {
+                is_available: mock_avail,
+                speech_sample_bounds_from: mock_bounds,
+                has_human_speech: mock_speech,
+            });
+
+        // 600 ms buffer ending in a loud 40 ms non-speech exhale/bump (rms = 0.05 >> speech_gate).
+        let mut pcm = vec![0.0f32; 8_960];
+        pcm.extend(std::iter::repeat_n(0.05f32, 640));
+
+        // With Silero enabled, loud transient MUST route to `NeedsSilero` (never raw-RMS `Speech`)
+        // with a >= 96 ms (1536-sample) target tail and 256 ms (4096-sample) leading warmup.
+        assert_eq!(
+            classify_recent_speech_fast_path(&engine_silero, &pcm, 640, 0.015),
+            RecentSpeechFastPath::NeedsSilero {
+                scan_len: 1_536 + 4_096,
+                target_offset: 4_096,
+            }
+        );
+
+        // Dead silence stays on the 0 ms inline fast path.
+        let silent = vec![0.0001f32; 8_000];
+        assert_eq!(
+            classify_recent_speech_fast_path(&engine_silero, &silent, 640, 0.015),
+            RecentSpeechFastPath::Silence
+        );
+
+        // Energy-only fallback (no Silero) still classifies loud speech inline.
+        let engine_energy = dictation_core::LiveDictationEngine::new(true).with_silero_vad(false);
+        assert_eq!(
+            classify_recent_speech_fast_path(&engine_energy, &pcm, 640, 0.015),
+            RecentSpeechFastPath::Speech
+        );
     }
 }

@@ -10,7 +10,6 @@ use shared_types::{
 pub enum HudScenario {
     Coding,
     Meeting,
-    Interview,
     General,
 }
 
@@ -96,7 +95,7 @@ const MEETING_URL_KEYWORDS: &[&str] = &[
     "huddle",
 ];
 
-const CODING_INTERVIEW_URL_KEYWORDS: &[&str] = &[
+const WEB_CODING_URL_KEYWORDS: &[&str] = &[
     "coderpad",
     "leetcode",
     "codesignal",
@@ -351,7 +350,7 @@ pub fn is_coding_or_text_window(win: &ActiveWindowInfo) -> bool {
     let title = win.window_title.to_ascii_lowercase();
     let url = win.url.as_deref().unwrap_or("").to_ascii_lowercase();
 
-    if CODING_INTERVIEW_URL_KEYWORDS
+    if WEB_CODING_URL_KEYWORDS
         .iter()
         .any(|k| url.contains(k) || title.contains(k))
     {
@@ -409,20 +408,20 @@ pub fn evaluate_active_tools(
 
     let (scenario, mut dictate_ready, mut transcript_recommended, mut meeting_mic_recommended, brief_ready, mut reason) =
         if meeting_signal && is_coding_or_text && !focused_is_meeting {
-            let interview_dictate = !explicit_ask
+            let allow_dictate = !explicit_ask
                 && (app_allows_dictate
                     || (signals.voice_app_routing.mode != VoiceRoutingMode::SelectedAppsOnly
                         && is_coding_or_text));
             (
-                HudScenario::Interview,
-                interview_dictate,
+                HudScenario::Coding,
+                allow_dictate,
                 true,
                 true,
                 is_coding_agent,
                 format!(
                     "Active call audio while working in {} — Transcript & {} ready",
                     non_empty_app(&signals.focused_window),
-                    if interview_dictate { "Dictate" } else { "Ask HUD" }
+                    if allow_dictate { "Dictate" } else { "Ask HUD" }
                 ),
             )
         } else if focused_is_meeting && !explicit_type && !explicit_ask {
@@ -594,20 +593,20 @@ mod tests {
     }
 
     #[test]
-    fn mixed_interview_zoom_audio_plus_coderpad_keeps_both_transcript_and_dictate_ready() {
+    fn mixed_call_audio_plus_web_editor_keeps_both_transcript_and_dictate_ready() {
         let state = evaluate_active_tools(
             &ContextSignals {
                 focused_window: win(
                     "Google Chrome",
-                    "CoderPad — Live Interview",
-                    Some("https://app.coderpad.io/sandbox"),
+                    "CodeSandbox — Pair Session",
+                    Some("https://codesandbox.io/s/demo"),
                 ),
                 recent_system_speech: true,
                 ..Default::default()
             },
             &ToolOverrides::default(),
         );
-        assert_eq!(state.scenario, HudScenario::Interview);
+        assert_eq!(state.scenario, HudScenario::Coding);
         assert!(state.transcript_recommended);
         assert!(state.dictate_ready);
         assert_eq!(state.voice_hotkey_action, VoiceHotkeyAction::DictateApp);

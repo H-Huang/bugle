@@ -1651,7 +1651,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 8,
+            settings_version: 9,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),
@@ -1672,10 +1672,10 @@ impl Default for AppSettings {
             privacy: PrivacyConfig::default(),
             presets: vec![
                 PromptPreset {
-                    id: "interview".to_string(),
-                    name: "Interview Assistant".to_string(),
-                    system_prompt: "You are a concise, real-time technical interview coach. Give direct, structured answers with key talking points, complexity/trade-offs, and crisp code when relevant. Keep answers easy to scan at a glance.".to_string(),
-                    default_user_prompt: "Answer the question or problem currently shown on my screen concisely.".to_string(),
+                    id: "general".to_string(),
+                    name: "General Screen Helper".to_string(),
+                    system_prompt: "You are a fast, helpful on-screen HUD assistant. Be concise, accurate, and directly answer based on the visible screen context.".to_string(),
+                    default_user_prompt: "Summarize what is on my screen and highlight anything actionable.".to_string(),
                 },
                 PromptPreset {
                     id: "debugger".to_string(),
@@ -1684,19 +1684,13 @@ impl Default for AppSettings {
                     default_user_prompt: "Inspect what is on my screen and tell me what is wrong or how to improve it.".to_string(),
                 },
                 PromptPreset {
-                    id: "general".to_string(),
-                    name: "General Screen Helper".to_string(),
-                    system_prompt: "You are a fast, helpful on-screen HUD assistant. Be concise, accurate, and directly answer based on the visible screen context.".to_string(),
-                    default_user_prompt: "Summarize what is on my screen and highlight anything actionable.".to_string(),
-                },
-                PromptPreset {
                     id: "call-copilot".to_string(),
                     name: "Call Copilot".to_string(),
                     system_prompt: "You are a real-time silent Call Copilot on the user's HUD. Combine what is being said on the call with what is visible on screen. Give ultra-scannable markdown with:\n### Quick Answer\n- 2-3 crisp talking points the user can say right now\n### Smart Questions to Ask\n- 2-3 sharp follow-up questions or clarifications worth asking\nKeep every bullet short (<= 18 words) so the user can glance and speak naturally.".to_string(),
                     default_user_prompt: "Help me respond to what is currently being discussed on this call and suggest smart questions to ask.".to_string(),
                 },
             ],
-            active_preset_id: "interview".to_string(),
+            active_preset_id: "general".to_string(),
             trigger_rules: vec![
                 TriggerRule {
                     id: "error-detector".to_string(),
@@ -1713,22 +1707,6 @@ impl Default for AppSettings {
                     target_override: None,
                     webhook_url: None,
                     cooldown_secs: 45,
-                },
-                TriggerRule {
-                    id: "interview-question".to_string(),
-                    name: "Interview Question Watcher".to_string(),
-                    enabled: false,
-                    app_pattern: None,
-                    title_pattern: None,
-                    url_pattern: Some("leetcode|hackerrank|coderpad|codesignal|meet.google|zoom".to_string()),
-                    text_regex: None,
-                    use_watcher_llm: true,
-                    watcher_prompt: Some("Reply YES only if a new technical question, coding prompt, or system design prompt appeared on screen that has not been answered yet; otherwise reply NO.".to_string()),
-                    action_prompt: "Provide a concise, high-signal answer and approach for the prompt on screen.".to_string(),
-                    preset_id: Some("interview".to_string()),
-                    target_override: None,
-                    webhook_url: None,
-                    cooldown_secs: 60,
                 },
             ],
             watch_interval_ms: 2000,

@@ -5,8 +5,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 MODE="debug"
+PRODUCT_NAME="Computer HUD Debug"
+BUNDLE_ID="com.computerhud.desktop.debug"
 if [[ "${1:-}" == "--release" ]]; then
   MODE="release"
+  PRODUCT_NAME="Computer HUD"
+  BUNDLE_ID="com.computerhud.desktop"
 fi
 
 # Target macOS 13.0+ (Ventura / Sonoma / Sequoia / Tahoe) so native Objective-C / C++
@@ -14,13 +18,14 @@ fi
 # stamped with the build host's newer macOS SDK version.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
-echo "==> Building Computer HUD.app ($MODE, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
+echo "==> Building ${PRODUCT_NAME}.app ($MODE, id=$BUNDLE_ID, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
 if [[ "$MODE" == "release" ]]; then
   pnpm --filter desktop tauri build --bundles app
-  APP_PATH="$ROOT_DIR/target/release/bundle/macos/Computer HUD.app"
+  APP_PATH="$ROOT_DIR/target/release/bundle/macos/${PRODUCT_NAME}.app"
 else
-  pnpm --filter desktop tauri build --debug --bundles app
-  APP_PATH="$ROOT_DIR/target/debug/bundle/macos/Computer HUD.app"
+  pnpm --filter desktop tauri build --debug --bundles app \
+    --config "{\"productName\":\"${PRODUCT_NAME}\",\"identifier\":\"${BUNDLE_ID}\"}"
+  APP_PATH="$ROOT_DIR/target/debug/bundle/macos/${PRODUCT_NAME}.app"
 fi
 
 if [[ ! -d "$APP_PATH" ]]; then
@@ -44,11 +49,11 @@ if [[ -z "$SIGN_ID" ]]; then
 fi
 
 if [[ -n "$SIGN_ID" ]]; then
-  echo "==> Signing with persistent identity: $SIGN_ID"
-  codesign --force --deep --sign "$SIGN_ID" --identifier com.computerhud.desktop "$APP_PATH"
+  echo "==> Signing with persistent identity: $SIGN_ID (bundle id: $BUNDLE_ID)"
+  codesign --force --deep --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP_PATH"
 else
-  echo "==> Signing ad-hoc (bundle id: com.computerhud.desktop)"
-  codesign --force --deep --sign - --identifier com.computerhud.desktop "$APP_PATH"
+  echo "==> Signing ad-hoc (bundle id: $BUNDLE_ID)"
+  codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_PATH"
   cat <<'EOF'
 
 [Tip] To keep macOS Screen Recording & Microphone permissions across future rebuilds:

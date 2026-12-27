@@ -12,7 +12,7 @@ t-fast = "test -p computer-hud-desktop --features dev-dylib --lib"
 chk-fast = "check -p computer-hud-desktop --features dev-dylib --lib --tests"
 cl-fast = "clippy -p computer-hud-desktop --features dev-dylib --lib -- -D warnings"
 # Full suite including slow OS/ML integration tests (Apple Vision OCR, full Whisper GPU E2E, etc.).
-t-all = "test --workspace --exclude hud-dev-dylib --lib --tests -- --include-ignored"
+t-all = "test --workspace --exclude hud-dev-dylib --features perception/e2e-diarization --lib --tests -- --include-ignored"
 # Fast typecheck & Clippy loops (avoids RUSTFLAGS="-D warnings" which busts the whisper-rs-sys C++ dep cache,
 # and excludes dev-only `hud-dev-dylib` so clippy doesn't force `--emit=link` on all dylib deps).
 chk = "check --workspace --exclude hud-dev-dylib --lib --tests"

@@ -1018,7 +1018,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
   });
 
   it("preserves external voiceAppRouting/anchorPill updates even while an unrelated save is in flight and serializes rapid local toggles", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const pendingSave: { resolve: (() => void) | null } = { resolve: null };
     const savedPayloads: AppSettings[] = [];
     const onSaveSettings = vi.fn().mockImplementation((payload: AppSettings) => {
@@ -1118,7 +1118,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
   });
 
   it("does not revert a locally toggled excludeFromCapture when a queued unrelated save drains before React re-renders", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const pendingSave: { resolve: (() => void) | null } = { resolve: null };
     const savedPayloads: AppSettings[] = [];
     // Simulate App.tsx NOT re-rendering SettingsDrawer synchronously before onSaveSettings resolves.
@@ -1198,7 +1198,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
   });
 
   it("persists and immediately applies the selected HUD Window Size preset", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const onSaveSettings = vi.fn().mockResolvedValue(undefined);
 
     render(
@@ -1243,6 +1243,47 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     });
     const lastSaved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
     expect(lastSaved.hudWindowSize).toBe("large");
+  });
+
+  it("deep-links to and highlights the target setting when initialSettingId is passed", async () => {
+    const { container } = render(
+      <SettingsDrawer
+        settings={createSettings()}
+        initialTab="voice"
+        initialSettingId="voice-dictation-auto-submit"
+        initialSettingNonce={1}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="CoreAudio"
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      const target = container.querySelector(
+        '[data-setting-id="voice-dictation-auto-submit"]'
+      );
+      expect(target).not.toBeNull();
+      expect(target?.className).toContain("ring-sky-400");
+    });
   });
 });
 

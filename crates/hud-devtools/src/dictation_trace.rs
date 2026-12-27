@@ -63,8 +63,17 @@ pub struct PassStageTimings {
     /// Active inter-pass gap since the previous pass finished while speech remained continuous
     /// (`0.0` on the first pass of an utterance or immediately after idle silence).
     pub active_gap_ms: f64,
-    /// Audio ring snapshot + DSP (`snapshot_pcm_16khz_window_if_ready` + `slice_window_from`).
+    /// Audio ring snapshot + DSP (`snapshot_pcm_16khz_window_if_ready`).
     pub snapshot_dsp_ms: f64,
+    /// Dictation loop Silero VAD + window framing (`detect_live_engine_recent_speech` + `slice_window_from`).
+    #[serde(default)]
+    pub slice_vad_ms: f64,
+    /// Smart Turn ONNX evaluation wall time when run synchronously (`0.0` when off-path or skipped).
+    #[serde(default)]
+    pub turn_eval_ms: f64,
+    /// Post-polish resumed-speech verification duration (`0.0` on non-polish passes).
+    #[serde(default)]
+    pub post_polish_check_ms: f64,
     /// Owner Voice Lock ANE verification duration (`0.0` when skipped/cached).
     pub voice_lock_ms: f64,
     /// Tokio `spawn_blocking` queue wait before the Whisper worker began executing.
@@ -104,6 +113,9 @@ impl PassStageTimings {
             return "inter_pass_gap";
         }
         let accounted = self.snapshot_dsp_ms
+            + self.slice_vad_ms
+            + self.turn_eval_ms
+            + self.post_polish_check_ms
             + self.voice_lock_ms
             + self.queue_ms
             + self.model_load_ms
@@ -118,6 +130,9 @@ impl PassStageTimings {
             ("whisper_lock_wait", self.lock_wait_ms),
             ("spawn_blocking_queue", self.queue_ms),
             ("silero_vad", self.vad_ms),
+            ("slice_silero_vad", self.slice_vad_ms),
+            ("smart_turn_eval", self.turn_eval_ms),
+            ("post_polish_check", self.post_polish_check_ms),
             ("audio_snapshot_dsp", self.snapshot_dsp_ms),
             ("voice_lock_ane", self.voice_lock_ms),
             ("os_keystroke_inject", self.inject_ms),
@@ -134,6 +149,9 @@ impl PassStageTimings {
     pub fn finalized(mut self) -> Self {
         self.active_gap_ms = round_ms_1(self.active_gap_ms);
         self.snapshot_dsp_ms = round_ms_1(self.snapshot_dsp_ms);
+        self.slice_vad_ms = round_ms_1(self.slice_vad_ms);
+        self.turn_eval_ms = round_ms_1(self.turn_eval_ms);
+        self.post_polish_check_ms = round_ms_1(self.post_polish_check_ms);
         self.voice_lock_ms = round_ms_1(self.voice_lock_ms);
         self.queue_ms = round_ms_1(self.queue_ms);
         self.model_load_ms = round_ms_1(self.model_load_ms);
@@ -161,6 +179,9 @@ pub struct DictationLatencySummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slow_bottleneck: Option<String>,
     pub max_decode_ms: f64,
+    pub max_snapshot_dsp_ms: f64,
+    pub max_slice_vad_ms: f64,
+    pub max_vad_ms: f64,
     pub max_model_load_ms: f64,
     pub max_lock_wait_ms: f64,
     pub max_queue_ms: f64,
@@ -299,6 +320,7 @@ pub struct DictationTraceRecorder {
     worst_slow_bottleneck: Option<String>,
     flushed_rollovers: usize,
     flushed_anchor_fallbacks: usize,
+    trace_path_override: Option<PathBuf>,
 }
 
 impl DictationTraceRecorder {
@@ -319,7 +341,14 @@ impl DictationTraceRecorder {
             worst_slow_bottleneck: None,
             flushed_rollovers: 0,
             flushed_anchor_fallbacks: 0,
+            trace_path_override: None,
         }
+    }
+
+    /// Overrides the JSONL trace file destination (primarily for isolated tests/benchmarks).
+    pub fn with_trace_path(mut self, path: PathBuf) -> Self {
+        self.trace_path_override = Some(path);
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -778,7 +807,13 @@ impl DictationTraceRecorder {
                 "live dictation trace anomaly detected"
             );
         }
-        let path = dictation_trace_path();
+        if cfg!(test) && self.trace_path_override.is_none() {
+            return Some(record);
+        }
+        let path = self
+            .trace_path_override
+            .clone()
+            .unwrap_or_else(dictation_trace_path);
         let _ = append_trace_record(&path, &record, MAX_DICTATION_TRACE_BYTES);
         Some(record)
     }
@@ -839,6 +874,9 @@ pub fn compute_latency_summary(passes: &[DictationPassTrace]) -> Option<Dictatio
     let mut worst_slow_ms = 0.0f64;
     let mut slow_bottleneck: Option<String> = None;
     let mut max_decode_ms = 0.0f64;
+    let mut max_snapshot_dsp_ms = 0.0f64;
+    let mut max_slice_vad_ms = 0.0f64;
+    let mut max_vad_ms = 0.0f64;
     let mut max_model_load_ms = 0.0f64;
     let mut max_lock_wait_ms = 0.0f64;
     let mut max_queue_ms = 0.0f64;
@@ -855,6 +893,9 @@ pub fn compute_latency_summary(passes: &[DictationPassTrace]) -> Option<Dictatio
         delays.push(delay);
         if let Some(st) = pass.stages.as_ref() {
             max_decode_ms = max_decode_ms.max(st.decode_ms);
+            max_snapshot_dsp_ms = max_snapshot_dsp_ms.max(st.snapshot_dsp_ms);
+            max_slice_vad_ms = max_slice_vad_ms.max(st.slice_vad_ms);
+            max_vad_ms = max_vad_ms.max(st.vad_ms);
             max_model_load_ms = max_model_load_ms.max(st.model_load_ms);
             max_lock_wait_ms = max_lock_wait_ms.max(st.lock_wait_ms);
             max_queue_ms = max_queue_ms.max(st.queue_ms);
@@ -893,6 +934,9 @@ pub fn compute_latency_summary(passes: &[DictationPassTrace]) -> Option<Dictatio
         slow_pass_count,
         slow_bottleneck,
         max_decode_ms: round_ms_1(max_decode_ms),
+        max_snapshot_dsp_ms: round_ms_1(max_snapshot_dsp_ms),
+        max_slice_vad_ms: round_ms_1(max_slice_vad_ms),
+        max_vad_ms: round_ms_1(max_vad_ms),
         max_model_load_ms: round_ms_1(max_model_load_ms),
         max_lock_wait_ms: round_ms_1(max_lock_wait_ms),
         max_queue_ms: round_ms_1(max_queue_ms),
@@ -959,6 +1003,9 @@ pub fn emit_and_persist_slow_pass_event(event: &SlowDictationPassEvent) {
         active_gap_ms = st.active_gap_ms,
         bottleneck = st.bottleneck.as_deref().unwrap_or("unknown"),
         snapshot_dsp_ms = st.snapshot_dsp_ms,
+        slice_vad_ms = st.slice_vad_ms,
+        turn_eval_ms = st.turn_eval_ms,
+        post_polish_check_ms = st.post_polish_check_ms,
         voice_lock_ms = st.voice_lock_ms,
         queue_ms = st.queue_ms,
         model_load_ms = st.model_load_ms,
@@ -1745,6 +1792,43 @@ mod tests {
         .finalized();
         assert!(gap_slow.is_slow());
         assert_eq!(gap_slow.bottleneck.as_deref(), Some("inter_pass_gap"));
+
+        let slice_vad_slow = PassStageTimings {
+            kind: "streaming".into(),
+            snapshot_dsp_ms: 12.0,
+            slice_vad_ms: 720.0,
+            decode_ms: 350.0,
+            total_pass_ms: 1090.0,
+            ..Default::default()
+        }
+        .finalized();
+        assert_eq!(
+            slice_vad_slow.bottleneck.as_deref(),
+            Some("slice_silero_vad")
+        );
+
+        let post_polish_slow = PassStageTimings {
+            kind: "pause_polish".into(),
+            decode_ms: 420.0,
+            post_polish_check_ms: 820.0,
+            total_pass_ms: 1250.0,
+            ..Default::default()
+        }
+        .finalized();
+        assert_eq!(
+            post_polish_slow.bottleneck.as_deref(),
+            Some("post_polish_check")
+        );
+
+        let turn_slow = PassStageTimings {
+            kind: "streaming".into(),
+            turn_eval_ms: 680.0,
+            decode_ms: 350.0,
+            total_pass_ms: 1050.0,
+            ..Default::default()
+        }
+        .finalized();
+        assert_eq!(turn_slow.bottleneck.as_deref(), Some("smart_turn_eval"));
     }
 
     #[test]
@@ -1793,11 +1877,13 @@ mod tests {
                 13,
                 Some(PassStageTimings {
                     kind: "streaming".into(),
-                    snapshot_dsp_ms: 6.0,
+                    snapshot_dsp_ms: 18.0,
+                    slice_vad_ms: 45.0,
+                    vad_ms: 32.0,
                     lock_wait_ms: 1120.0,
                     decode_ms: 260.0,
                     inject_ms: 10.0,
-                    total_pass_ms: 1400.0,
+                    total_pass_ms: 1485.0,
                     ..Default::default()
                 }),
             )
@@ -1859,6 +1945,22 @@ mod tests {
         assert_eq!(summary.slow_bottleneck.as_deref(), Some("model_load"));
         assert_eq!(summary.max_lock_wait_ms, 1120.0);
         assert_eq!(summary.max_model_load_ms, 1200.0);
+        assert_eq!(summary.max_snapshot_dsp_ms, 18.0);
+        assert_eq!(summary.max_slice_vad_ms, 45.0);
+        assert_eq!(summary.max_vad_ms, 32.0);
+
+        // Explicit trace_path_override flushes cleanly to an isolated temp path.
+        let iso_path = std::env::temp_dir().join(format!(
+            "hud-trace-iso-test-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&iso_path);
+        let mut iso_rec =
+            DictationTraceRecorder::new("iso-1", "Orca", true).with_trace_path(iso_path.clone());
+        iso_rec.record_pass(16_000, 0, "small.en-q5_1", 110.0, "hello", &plan, true, 5);
+        assert!(iso_rec.flush_to_disk("stop", &engine, None, None).is_some());
+        assert!(iso_path.exists());
+        let _ = std::fs::remove_file(&iso_path);
 
         // Slow pass JSONL helper writes valid JSON.
         let path = std::env::temp_dir().join(format!(

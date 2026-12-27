@@ -46,6 +46,31 @@ describe("HudCardItem Ask HUD visibility", () => {
     ).toBeInTheDocument();
   });
 
+  it("suppresses the redundant Ask HUD talkingTo line when the card title already starts with Ask HUD", () => {
+    render(
+      <HudCardItem
+        card={makeCard({
+          title: "Ask HUD · gpt-4o",
+          subtitle: "What is on my screen?",
+          markdown: "You are viewing Docs.",
+          metadata: {
+            appName: "Google Chrome",
+            contextLabel: "Docs",
+            contextKey: "chrome:docs",
+            targetMode: "directVlm",
+            talkingTo: "Ask HUD (gpt-4o)",
+          },
+        })}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("Ask HUD · gpt-4o")).toBeInTheDocument();
+    expect(screen.queryByText("Ask HUD (gpt-4o)")).not.toBeInTheDocument();
+  });
+
   it("hides generic status subtitles from the user prompt callout", () => {
     render(
       <HudCardItem

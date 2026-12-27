@@ -546,8 +546,8 @@ fn explicit_paste_context_routes_post_dictation_and_falls_back_cleanly() {
 
 #[test]
 fn option_space_toggles_mute_in_always_on_mode_and_dictates_when_off() {
-    // When Always-On Voice is enabled, ⌥Space acts as the fast 2-key Mute/Unmute toggle
-    // both in standby and during an active auto-armed turn.
+    // When Always-On Voice is enabled (and not paused for a meeting), ⌥Space acts as the fast
+    // 2-key Mute/Unmute toggle both in standby and during an active auto-armed turn.
     assert_eq!(
         resolve_ptt_press_action(
             false,
@@ -555,6 +555,7 @@ fn option_space_toggles_mute_in_always_on_mode_and_dictates_when_off() {
             false,
             false,
             true,
+            false,
             VoiceHotkeyAction::DictateApp
         ),
         PttPressAction::ToggleAlwaysOnMute
@@ -566,9 +567,49 @@ fn option_space_toggles_mute_in_always_on_mode_and_dictates_when_off() {
             false,
             false,
             true,
+            false,
             VoiceHotkeyAction::DictateApp
         ),
         PttPressAction::ToggleAlwaysOnMute
+    );
+    // When Always-On Voice is paused for an active background meeting/call (e.g. screen-sharing
+    // an IDE on Zoom/Meet), ⌥Space falls back to Push-to-Talk so the user can dictate on demand
+    // without leaving the call unprotected.
+    assert_eq!(
+        resolve_ptt_press_action(
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            VoiceHotkeyAction::DictateApp
+        ),
+        PttPressAction::StartDictation
+    );
+    assert_eq!(
+        resolve_ptt_press_action(
+            true,
+            false,
+            true,
+            false,
+            true,
+            true,
+            VoiceHotkeyAction::DictateApp
+        ),
+        PttPressAction::StopActiveDictation
+    );
+    assert_eq!(
+        resolve_ptt_press_action(
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            VoiceHotkeyAction::DictateApp
+        ),
+        PttPressAction::IgnoreWhileHeld
     );
     // Anchor Pill focused still dictates into the Anchor Pill (even when Always-On is enabled).
     assert_eq!(
@@ -578,17 +619,19 @@ fn option_space_toggles_mute_in_always_on_mode_and_dictates_when_off() {
             false,
             true,
             true,
+            false,
             VoiceHotkeyAction::ToggleMeetingMic
         ),
         PttPressAction::StartDictation
     );
-    // Meeting window without Anchor Pill focus still toggles meeting mic.
+    // Meeting window without Anchor Pill focus still toggles meeting mic (even when paused for meeting).
     assert_eq!(
         resolve_ptt_press_action(
             false,
             false,
             false,
             false,
+            true,
             true,
             VoiceHotkeyAction::ToggleMeetingMic
         ),
@@ -602,12 +645,14 @@ fn option_space_toggles_mute_in_always_on_mode_and_dictates_when_off() {
             false,
             false,
             false,
+            false,
             VoiceHotkeyAction::DictateApp
         ),
         PttPressAction::StartDictation
     );
     assert_eq!(
         resolve_ptt_press_action(
+            false,
             false,
             false,
             false,
@@ -624,6 +669,7 @@ fn option_space_toggles_mute_in_always_on_mode_and_dictates_when_off() {
             true,
             false,
             false,
+            false,
             VoiceHotkeyAction::DictateApp
         ),
         PttPressAction::StopActiveDictation
@@ -632,6 +678,7 @@ fn option_space_toggles_mute_in_always_on_mode_and_dictates_when_off() {
     assert_eq!(
         resolve_ptt_press_action(
             true,
+            false,
             false,
             false,
             false,

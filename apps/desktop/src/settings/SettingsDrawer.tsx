@@ -79,6 +79,7 @@ import {
   ToggleSwitch,
 } from "./controls";
 import {
+  SETTINGS_SEARCH_INDEX,
   searchSettingsIndex,
   type SettingsSearchEntry,
   type SettingsTabKey,
@@ -264,6 +265,8 @@ const API_KEY_PROVIDERS = [
 interface Props {
   settings: AppSettings;
   initialTab?: SettingsTabKey;
+  initialSettingId?: string | null;
+  initialSettingNonce?: number;
   dashcamStatus?: DashcamStatus | null;
   alwaysOnVoice?: AlwaysOnVoiceStatus | null;
   permissions: PermissionStatus | null;
@@ -287,6 +290,8 @@ interface Props {
 export const SettingsDrawer = memo(function SettingsDrawer({
   settings,
   initialTab = "dashcam",
+  initialSettingId = null,
+  initialSettingNonce = 0,
   dashcamStatus,
   alwaysOnVoice,
   permissions,
@@ -1194,6 +1199,14 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     });
   }, []);
 
+  useEffect(() => {
+    if (!initialSettingId) return;
+    const entry = SETTINGS_SEARCH_INDEX.find((e) => e.id === initialSettingId);
+    if (entry) {
+      jumpToSearchResult(entry);
+    }
+  }, [initialSettingId, initialSettingNonce, jumpToSearchResult]);
+
   // Shortcut duplicate conflict map
   const shortcutConflicts = useMemo(() => {
     const seen = new Map<string, string[]>();
@@ -1612,11 +1625,11 @@ export const SettingsDrawer = memo(function SettingsDrawer({
             <button
               type="button"
               onClick={onReplayWelcome}
-              title="Replay the interactive conversational welcome tour"
+              title="Open the first-run setup checklist (permissions & local models)"
               className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-1 text-[10px] font-medium text-sky-200 transition hover:bg-sky-500/20 hover:text-white"
             >
               <Sparkles className="h-3 w-3 text-sky-300" />
-              <span>Welcome Tour</span>
+              <span>Setup Checklist</span>
             </button>
           )}
           <button
@@ -3291,7 +3304,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   title="My Voiceprint (Voice Lock)"
                   description={
                     <span>
-                      Recognize only your voice using Apple Neural Engine (&lt;2 ms, 0% GPU) so YouTube, podcasts, or nearby speakers never wake Always-On dictation or type into your apps.
+                      Create a unique on-device voiceprint for your voice so Always-On dictation recognizes only you and filters out background voices.
                     </span>
                   }
                   vertical
@@ -3723,7 +3736,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                               Match strictness
                             </div>
                             <div className="text-[9.5px] text-slate-400">
-                              Balanced (38%) blocks YouTube/other voices while still recognizing you quietly
+                              Balanced (38%) filters out background voices while still recognizing you clearly
                             </div>
                           </div>
                           <div className="flex items-center gap-1">
@@ -4604,7 +4617,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       }
                     >
                       <option value="directVlm">
-                        HUD Assistant (Screen Q&amp;A / Interviews)
+                        HUD Assistant (Screen Q&amp;A)
                       </option>
                       <option value="focusedAppPaste">
                         Focused Input — Live Dictation (
