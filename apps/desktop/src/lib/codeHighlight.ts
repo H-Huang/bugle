@@ -270,27 +270,100 @@ const SLASH_COMMENT_LANGS = new Set([
   "json",
 ]);
 
-function isIdentStart(ch: string): boolean {
-  const code = ch.charCodeAt(0);
+function isIdentStartCode(code: number): boolean {
   return (
     (code >= 65 && code <= 90) ||
     (code >= 97 && code <= 122) ||
-    code === 95 ||
-    code === 36
+    code === 95 || // _
+    code === 36 // $
   );
 }
 
-function isIdentPart(ch: string): boolean {
-  const code = ch.charCodeAt(0);
-  return (
-    isIdentStart(ch) ||
-    (code >= 48 && code <= 57)
-  );
+function isIdentPartCode(code: number): boolean {
+  return isIdentStartCode(code) || (code >= 48 && code <= 57);
 }
 
-function isDigit(ch: string): boolean {
-  const code = ch.charCodeAt(0);
+function isDigitCode(code: number): boolean {
   return code >= 48 && code <= 57;
+}
+
+function isHexOrUnderscoreCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 70) ||
+    (code >= 97 && code <= 102) ||
+    code === 95
+  );
+}
+
+function isAlnumPercentCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 37 // %
+  );
+}
+
+function isHtmlTagCharCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 58 || // :
+    code === 95 || // _
+    code === 45 // -
+  );
+}
+
+function isHtmlAttrStartCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 || // _
+    code === 58 || // :
+    code === 64 || // @
+    code === 45 // -
+  );
+}
+
+function isHtmlAttrPartCode(code: number): boolean {
+  return (
+    isHtmlAttrStartCode(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 46 // .
+  );
+}
+
+function hasLowerAscii(word: string): boolean {
+  for (let k = 0; k < word.length; k++) {
+    const c = word.charCodeAt(k);
+    if (c >= 97 && c <= 122) return true;
+  }
+  return false;
+}
+
+function isOperatorCode(code: number): boolean {
+  switch (code) {
+    case 61: // =
+    case 43: // +
+    case 45: // -
+    case 42: // *
+    case 47: // /
+    case 37: // %
+    case 60: // <
+    case 62: // >
+    case 33: // !
+    case 38: // &
+    case 124: // |
+    case 94: // ^
+    case 126: // ~
+    case 63: // ?
+    case 58: // :
+      return true;
+    default:
+      return false;
+  }
 }
 
 function pushToken(tokens: CodeToken[], kind: CodeTokenKind, text: string) {
@@ -328,9 +401,26 @@ function tokenizeHtml(code: string): CodeToken[] {
   const tokens: CodeToken[] = [];
   let i = 0;
   const n = code.length;
+  let plainStart = -1;
+
+  const flushPlain = (end: number) => {
+    if (plainStart !== -1 && end > plainStart) {
+      pushToken(tokens, "plain", code.slice(plainStart, end));
+    }
+    plainStart = -1;
+  };
 
   while (i < n) {
+    const c = code.charCodeAt(i);
+    if (c !== 60 /* < */) {
+      if (plainStart === -1) plainStart = i;
+      const nextLt = code.indexOf("<", i + 1);
+      i = nextLt === -1 ? n : nextLt;
+      continue;
+    }
+
     if (code.startsWith("<!--", i)) {
+      flushPlain(i);
       const end = code.indexOf("-->", i + 4);
       const stop = end === -1 ? n : end + 3;
       pushToken(tokens, "comment", code.slice(i, stop));
@@ -338,53 +428,64 @@ function tokenizeHtml(code: string): CodeToken[] {
       continue;
     }
 
-    if (code[i] === "<") {
-      let j = i + 1;
-      if (j < n && (code[j] === "/" || code[j] === "!")) {
-        j += 1;
-      }
-      const tagStart = j;
-      while (j < n && /[A-Za-z0-9:_-]/.test(code[j])) {
-        j += 1;
-      }
-      if (j > tagStart) {
-        pushToken(tokens, "operator", code.slice(i, tagStart));
-        pushToken(tokens, "keyword", code.slice(tagStart, j));
-        i = j;
-        // Scan attributes until '>'
-        while (i < n && code[i] !== ">") {
-          if (code[i] === '"' || code[i] === "'") {
-            const quote = code[i];
-            let k = i + 1;
-            while (k < n && code[k] !== quote) k += 1;
-            const stop = k < n ? k + 1 : n;
-            pushToken(tokens, "string", code.slice(i, stop));
-            i = stop;
-          } else if (/[A-Za-z_:@-]/.test(code[i])) {
-            let k = i + 1;
-            while (k < n && /[A-Za-z0-9_.:@-]/.test(code[k])) k += 1;
-            pushToken(tokens, "property", code.slice(i, k));
-            i = k;
-          } else if (code[i] === "=" || code[i] === "/") {
-            pushToken(tokens, "operator", code[i]);
-            i += 1;
-          } else {
-            pushToken(tokens, "plain", code[i]);
-            i += 1;
-          }
+    let j = i + 1;
+    if (j < n && (code.charCodeAt(j) === 47 /* / */ || code.charCodeAt(j) === 33 /* ! */)) {
+      j += 1;
+    }
+    const tagStart = j;
+    while (j < n && isHtmlTagCharCode(code.charCodeAt(j))) {
+      j += 1;
+    }
+    if (j > tagStart) {
+      flushPlain(i);
+      pushToken(tokens, "operator", code.slice(i, tagStart));
+      pushToken(tokens, "keyword", code.slice(tagStart, j));
+      i = j;
+      // Scan attributes until '>'
+      let attrPlainStart = -1;
+      const flushAttrPlain = (end: number) => {
+        if (attrPlainStart !== -1 && end > attrPlainStart) {
+          pushToken(tokens, "plain", code.slice(attrPlainStart, end));
         }
-        if (i < n && code[i] === ">") {
-          pushToken(tokens, "operator", ">");
+        attrPlainStart = -1;
+      };
+      while (i < n) {
+        const ac = code.charCodeAt(i);
+        if (ac === 62 /* > */) break;
+        if (ac === 34 /* " */ || ac === 39 /* ' */) {
+          flushAttrPlain(i);
+          const endQ = code.indexOf(ac === 34 ? '"' : "'", i + 1);
+          const stop = endQ === -1 ? n : endQ + 1;
+          pushToken(tokens, "string", code.slice(i, stop));
+          i = stop;
+        } else if (isHtmlAttrStartCode(ac)) {
+          flushAttrPlain(i);
+          let k = i + 1;
+          while (k < n && isHtmlAttrPartCode(code.charCodeAt(k))) k += 1;
+          pushToken(tokens, "property", code.slice(i, k));
+          i = k;
+        } else if (ac === 61 /* = */ || ac === 47 /* / */) {
+          flushAttrPlain(i);
+          pushToken(tokens, "operator", ac === 61 ? "=" : "/");
+          i += 1;
+        } else {
+          if (attrPlainStart === -1) attrPlainStart = i;
           i += 1;
         }
-        continue;
       }
+      flushAttrPlain(i);
+      if (i < n && code.charCodeAt(i) === 62 /* > */) {
+        pushToken(tokens, "operator", ">");
+        i += 1;
+      }
+      continue;
     }
 
-    pushToken(tokens, "plain", code[i]);
+    if (plainStart === -1) plainStart = i;
     i += 1;
   }
 
+  flushPlain(n);
   return tokens;
 }
 
@@ -420,101 +521,126 @@ export function tokenizeCode(
   const isYaml = lang === "yaml";
   const isRust = lang === "rust";
   const isPython = lang === "python";
+  const isCss = lang === "css";
+  const isBash = lang === "bash";
   const isCPreprocessor = lang === "c" || lang === "cpp";
+  const supportsDecorators =
+    isPython || lang === "typescript" || lang === "java" || isCss;
+  const supportsBackticks =
+    lang === "typescript" || lang === "javascript" || lang === "go" || isBash;
+  const supportsNumericSuffix = isRust || isCss || lang === "cpp";
 
   const tokens: CodeToken[] = [];
   const n = code.length;
   let i = 0;
+  let plainStart = -1;
+
+  const flushPlain = (end: number) => {
+    if (plainStart !== -1 && end > plainStart) {
+      pushToken(tokens, "plain", code.slice(plainStart, end));
+    }
+    plainStart = -1;
+  };
 
   while (i < n) {
-    const ch = code[i];
-    const next = i + 1 < n ? code[i + 1] : "";
+    const c = code.charCodeAt(i);
+    const next = i + 1 < n ? code.charCodeAt(i + 1) : 0;
 
     // 1. Line & block comments
-    if (supportsSlashComments && ch === "/" && next === "/") {
-      const end = code.indexOf("\n", i + 2);
-      const stop = end === -1 ? n : end;
-      pushToken(tokens, "comment", code.slice(i, stop));
-      i = stop;
-      continue;
-    }
-    if ((supportsSlashComments || supportsSqlComments) && ch === "/" && next === "*") {
-      const end = code.indexOf("*/", i + 2);
-      const stop = end === -1 ? n : end + 2;
-      pushToken(tokens, "comment", code.slice(i, stop));
-      i = stop;
-      continue;
-    }
-    if (supportsHashComments && ch === "#") {
-      const end = code.indexOf("\n", i + 1);
-      const stop = end === -1 ? n : end;
-      pushToken(tokens, "comment", code.slice(i, stop));
-      i = stop;
-      continue;
-    }
-    if (supportsSqlComments && ch === "-" && next === "-") {
-      const end = code.indexOf("\n", i + 2);
-      const stop = end === -1 ? n : end;
-      pushToken(tokens, "comment", code.slice(i, stop));
-      i = stop;
-      continue;
-    }
-
-    // 2. C/C++ preprocessor directives (#include, #define, etc.)
-    if (isCPreprocessor && ch === "#") {
-      let j = i + 1;
-      while (j < n && (code[j] === " " || code[j] === "\t")) j += 1;
-      while (j < n && isIdentPart(code[j])) j += 1;
-      pushToken(tokens, "decorator", code.slice(i, j));
-      i = j;
-      continue;
-    }
-
-    // 3. Rust attributes (#[...], #![...])
-    if (isRust && ch === "#" && (next === "[" || (next === "!" && code[i + 2] === "["))) {
-      let j = i + (next === "!" ? 3 : 2);
-      let depth = 1;
-      while (j < n && depth > 0) {
-        const c = code[j];
-        if (c === '"') {
-          j += 1;
-          while (j < n) {
-            if (code[j] === "\\") {
-              j += 2;
-              continue;
-            }
-            if (code[j] === '"') {
-              j += 1;
-              break;
-            }
-            j += 1;
-          }
-          continue;
-        }
-        if (c === "'" && j + 2 < n && (code[j + 1] === "\\" || code[j + 2] === "'")) {
-          j += code[j + 1] === "\\" ? 3 : 2;
-          while (j < n && code[j] !== "'" && code[j] !== "\n") j += 1;
-          if (j < n && code[j] === "'") j += 1;
-          continue;
-        }
-        if (c === "[") depth += 1;
-        else if (c === "]") depth -= 1;
-        j += 1;
+    if (c === 47 /* / */) {
+      if (supportsSlashComments && next === 47 /* / */) {
+        flushPlain(i);
+        const end = code.indexOf("\n", i + 2);
+        const stop = end === -1 ? n : end;
+        pushToken(tokens, "comment", code.slice(i, stop));
+        i = stop;
+        continue;
       }
-      pushToken(tokens, "decorator", code.slice(i, Math.min(j, n)));
-      i = Math.min(j, n);
+      if ((supportsSlashComments || supportsSqlComments) && next === 42 /* * */) {
+        flushPlain(i);
+        const end = code.indexOf("*/", i + 2);
+        const stop = end === -1 ? n : end + 2;
+        pushToken(tokens, "comment", code.slice(i, stop));
+        i = stop;
+        continue;
+      }
+    }
+    if (c === 35 /* # */) {
+      if (supportsHashComments) {
+        flushPlain(i);
+        const end = code.indexOf("\n", i + 1);
+        const stop = end === -1 ? n : end;
+        pushToken(tokens, "comment", code.slice(i, stop));
+        i = stop;
+        continue;
+      }
+      // 2. C/C++ preprocessor directives (#include, #define, etc.)
+      if (isCPreprocessor) {
+        flushPlain(i);
+        let j = i + 1;
+        while (j < n && (code.charCodeAt(j) === 32 || code.charCodeAt(j) === 9)) j += 1;
+        while (j < n && isIdentPartCode(code.charCodeAt(j))) j += 1;
+        pushToken(tokens, "decorator", code.slice(i, j));
+        i = j;
+        continue;
+      }
+      // 3. Rust attributes (#[...], #![...])
+      if (isRust && (next === 91 /* [ */ || (next === 33 /* ! */ && i + 2 < n && code.charCodeAt(i + 2) === 91))) {
+        flushPlain(i);
+        let j = i + (next === 33 ? 3 : 2);
+        let depth = 1;
+        while (j < n && depth > 0) {
+          const rc = code.charCodeAt(j);
+          if (rc === 34 /* " */) {
+            j += 1;
+            while (j < n) {
+              const sc = code.charCodeAt(j);
+              if (sc === 92 /* \ */) {
+                j += 2;
+                continue;
+              }
+              if (sc === 34) {
+                j += 1;
+                break;
+              }
+              j += 1;
+            }
+            continue;
+          }
+          if (
+            rc === 39 /* ' */ &&
+            j + 2 < n &&
+            (code.charCodeAt(j + 1) === 92 || code.charCodeAt(j + 2) === 39)
+          ) {
+            j += code.charCodeAt(j + 1) === 92 ? 3 : 2;
+            while (j < n && code.charCodeAt(j) !== 39 && code.charCodeAt(j) !== 10) j += 1;
+            if (j < n && code.charCodeAt(j) === 39) j += 1;
+            continue;
+          }
+          if (rc === 91 /* [ */) depth += 1;
+          else if (rc === 93 /* ] */) depth -= 1;
+          j += 1;
+        }
+        const stop = j < n ? j : n;
+        pushToken(tokens, "decorator", code.slice(i, stop));
+        i = stop;
+        continue;
+      }
+    }
+    if (supportsSqlComments && c === 45 /* - */ && next === 45 /* - */) {
+      flushPlain(i);
+      const end = code.indexOf("\n", i + 2);
+      const stop = end === -1 ? n : end;
+      pushToken(tokens, "comment", code.slice(i, stop));
+      i = stop;
       continue;
     }
 
     // 4. Decorators (@foo in Python / TS / Java) & CSS @rules
-    if (
-      ch === "@" &&
-      (isPython || lang === "typescript" || lang === "java" || lang === "css") &&
-      next &&
-      isIdentStart(next)
-    ) {
+    if (c === 64 /* @ */ && supportsDecorators && next !== 0 && isIdentStartCode(next)) {
+      flushPlain(i);
       let j = i + 1;
-      while (j < n && (isIdentPart(code[j]) || code[j] === ".")) j += 1;
+      while (j < n && (isIdentPartCode(code.charCodeAt(j)) || code.charCodeAt(j) === 46 /* . */)) j += 1;
       pushToken(tokens, "decorator", code.slice(i, j));
       i = j;
       continue;
@@ -523,14 +649,16 @@ export function tokenizeCode(
     // 5. Python triple-quoted strings ("""...""" or '''...''')
     if (
       isPython &&
-      (ch === '"' || ch === "'") &&
-      code[i + 1] === ch &&
-      code[i + 2] === ch
+      (c === 34 || c === 39) &&
+      next === c &&
+      i + 2 < n &&
+      code.charCodeAt(i + 2) === c
     ) {
-      const triple = ch + ch + ch;
+      flushPlain(i);
+      const triple = c === 34 ? '"""' : "'''";
       let j = i + 3;
       while (j < n) {
-        if (code[j] === "\\") {
+        if (code.charCodeAt(j) === 92 /* \ */) {
           j += 2;
           continue;
         }
@@ -540,17 +668,19 @@ export function tokenizeCode(
         }
         j += 1;
       }
-      pushToken(tokens, "string", code.slice(i, Math.min(j, n)));
-      i = Math.min(j, n);
+      const stop = j < n ? j : n;
+      pushToken(tokens, "string", code.slice(i, stop));
+      i = stop;
       continue;
     }
 
     // 6. Rust lifetimes ('a, 'static) vs char literals ('x')
-    if (isRust && ch === "'" && next && isIdentStart(next)) {
+    if (isRust && c === 39 /* ' */ && next !== 0 && isIdentStartCode(next)) {
       let j = i + 1;
-      while (j < n && isIdentPart(code[j])) j += 1;
+      while (j < n && isIdentPartCode(code.charCodeAt(j))) j += 1;
       // If not closed by a matching single quote right after 1 char, treat as lifetime
-      if (code[j] !== "'") {
+      if (j >= n || code.charCodeAt(j) !== 39) {
+        flushPlain(i);
         pushToken(tokens, "type", code.slice(i, j));
         i = j;
         continue;
@@ -558,31 +688,33 @@ export function tokenizeCode(
     }
 
     // 7. Strings ("...", '...', `...`)
-    if (ch === '"' || ch === "'" || (ch === "`" && (lang === "typescript" || lang === "javascript" || lang === "go" || lang === "bash"))) {
+    if (c === 34 || c === 39 || (c === 96 /* ` */ && supportsBackticks)) {
+      flushPlain(i);
       let j = i + 1;
-      const allowBackslashEscape = !(ch === "`" && lang === "go");
+      const allowBackslashEscape = !(c === 96 && lang === "go");
       while (j < n) {
-        if (allowBackslashEscape && code[j] === "\\") {
+        const sc = code.charCodeAt(j);
+        if (allowBackslashEscape && sc === 92 /* \ */) {
           j += 2;
           continue;
         }
-        if (code[j] === ch) {
+        if (sc === c) {
           j += 1;
           break;
         }
         // Single/double quotes don't span newlines except template literals
-        if (code[j] === "\n" && ch !== "`") {
+        if (sc === 10 /* \n */ && c !== 96) {
           break;
         }
         j += 1;
       }
-      const stop = Math.min(j, n);
+      const stop = j < n ? j : n;
       const rawStr = code.slice(i, stop);
       // In JSON, quoted keys followed by ':' render as property tokens
-      if (isJson && ch === '"') {
+      if (isJson && c === 34) {
         let look = stop;
-        while (look < n && (code[look] === " " || code[look] === "\t")) look += 1;
-        if (code[look] === ":") {
+        while (look < n && (code.charCodeAt(look) === 32 || code.charCodeAt(look) === 9)) look += 1;
+        if (look < n && code.charCodeAt(look) === 58 /* : */) {
           pushToken(tokens, "property", rawStr);
           i = stop;
           continue;
@@ -594,15 +726,16 @@ export function tokenizeCode(
     }
 
     // 8. Bash variables ($VAR, ${VAR})
-    if (lang === "bash" && ch === "$") {
+    if (isBash && c === 36 /* $ */) {
       let j = i + 1;
-      if (code[j] === "{") {
+      if (j < n && code.charCodeAt(j) === 123 /* { */) {
         const close = code.indexOf("}", j + 1);
         j = close === -1 ? n : close + 1;
       } else {
-        while (j < n && isIdentPart(code[j])) j += 1;
+        while (j < n && isIdentPartCode(code.charCodeAt(j))) j += 1;
       }
       if (j > i + 1) {
+        flushPlain(i);
         pushToken(tokens, "property", code.slice(i, j));
         i = j;
         continue;
@@ -610,29 +743,33 @@ export function tokenizeCode(
     }
 
     // 9. Numbers (hex, binary, floats, underscores)
-    if (isDigit(ch) || (ch === "." && next && isDigit(next))) {
+    if (isDigitCode(c) || (c === 46 /* . */ && next !== 0 && isDigitCode(next))) {
+      flushPlain(i);
       let j = i;
-      if (ch === "0" && (next === "x" || next === "X" || next === "b" || next === "B" || next === "o" || next === "O")) {
+      if (
+        c === 48 /* 0 */ &&
+        (next === 120 || next === 88 || next === 98 || next === 66 || next === 111 || next === 79)
+      ) {
         j += 2;
-        while (j < n && /[0-9a-fA-F_]/.test(code[j])) j += 1;
+        while (j < n && isHexOrUnderscoreCode(code.charCodeAt(j))) j += 1;
       } else {
-        while (j < n && (isDigit(code[j]) || code[j] === "_")) j += 1;
-        if (j < n && code[j] === "." && j + 1 < n && isDigit(code[j + 1])) {
+        while (j < n && (isDigitCode(code.charCodeAt(j)) || code.charCodeAt(j) === 95)) j += 1;
+        if (j < n && code.charCodeAt(j) === 46 && j + 1 < n && isDigitCode(code.charCodeAt(j + 1))) {
           j += 1;
-          while (j < n && (isDigit(code[j]) || code[j] === "_")) j += 1;
+          while (j < n && (isDigitCode(code.charCodeAt(j)) || code.charCodeAt(j) === 95)) j += 1;
         }
-        if (j < n && (code[j] === "e" || code[j] === "E")) {
+        if (j < n && (code.charCodeAt(j) === 101 /* e */ || code.charCodeAt(j) === 69 /* E */)) {
           let exp = j + 1;
-          if (exp < n && (code[exp] === "+" || code[exp] === "-")) exp += 1;
-          if (exp < n && isDigit(code[exp])) {
+          if (exp < n && (code.charCodeAt(exp) === 43 || code.charCodeAt(exp) === 45)) exp += 1;
+          if (exp < n && isDigitCode(code.charCodeAt(exp))) {
             j = exp + 1;
-            while (j < n && (isDigit(code[j]) || code[j] === "_")) j += 1;
+            while (j < n && (isDigitCode(code.charCodeAt(j)) || code.charCodeAt(j) === 95)) j += 1;
           }
         }
       }
       // Optional numeric suffix like 42usize, 100ms, 10px
-      if (lang === "rust" || lang === "css" || lang === "cpp") {
-        while (j < n && /[A-Za-z0-9%]/.test(code[j])) j += 1;
+      if (supportsNumericSuffix) {
+        while (j < n && isAlnumPercentCode(code.charCodeAt(j))) j += 1;
       }
       pushToken(tokens, "number", code.slice(i, j));
       i = j;
@@ -640,62 +777,75 @@ export function tokenizeCode(
     }
 
     // 10. Identifiers: keywords, types, YAML/CSS keys, function calls
-    if (isIdentStart(ch)) {
+    if (isIdentStartCode(c)) {
       let j = i + 1;
-      while (j < n && (isIdentPart(code[j]) || ((isYaml || lang === "css") && code[j] === "-"))) {
-        j += 1;
+      const allowDash = isYaml || isCss;
+      while (j < n) {
+        const ic = code.charCodeAt(j);
+        if (isIdentPartCode(ic) || (allowDash && ic === 45 /* - */)) {
+          j += 1;
+        } else {
+          break;
+        }
       }
       const word = code.slice(i, j);
       const lookup = isSql ? word.toLowerCase() : word;
 
       // Peek next non-space char to detect function calls or YAML/CSS keys
       let look = j;
-      while (look < n && (code[look] === " " || code[look] === "\t")) look += 1;
+      while (look < n && (code.charCodeAt(look) === 32 || code.charCodeAt(look) === 9)) look += 1;
+      const lookCode = look < n ? code.charCodeAt(look) : 0;
 
-      if (isYaml && code[look] === ":") {
-        pushToken(tokens, "property", word);
-      } else if (lang === "css" && code[look] === ":") {
+      if ((isYaml || isCss) && lookCode === 58 /* : */) {
+        flushPlain(i);
         pushToken(tokens, "property", word);
       } else if (keywords?.has(lookup)) {
+        flushPlain(i);
         pushToken(tokens, "keyword", word);
       } else if (types?.has(lookup)) {
+        flushPlain(i);
         pushToken(tokens, "type", word);
-      } else if (isRust && code[j] === "!") {
+      } else if (isRust && j < n && code.charCodeAt(j) === 33 /* ! */) {
         // Rust macro invocation (println!, vec!, format!)
+        flushPlain(i);
         pushToken(tokens, "function", word + "!");
         i = j + 1;
         continue;
-      } else if (code[look] === "(") {
+      } else if (lookCode === 40 /* ( */) {
+        flushPlain(i);
         pushToken(tokens, "function", word);
       } else if (
         !isSql &&
         !isYaml &&
         !isJson &&
-        word.length >= 2 &&
-        word[0] >= "A" &&
-        word[0] <= "Z" &&
-        /[a-z]/.test(word)
+        j - i >= 2 &&
+        c >= 65 &&
+        c <= 90 &&
+        hasLowerAscii(word)
       ) {
         // PascalCase type/class name (e.g. TreeNode, HttpClient, UserProfile)
+        flushPlain(i);
         pushToken(tokens, "type", word);
       } else {
-        pushToken(tokens, "plain", word);
+        if (plainStart === -1) plainStart = i;
       }
       i = j;
       continue;
     }
 
     // 11. Operators
-    if ("=+-*/%<>!&|^~?:".includes(ch)) {
-      pushToken(tokens, "operator", ch);
+    if (isOperatorCode(c)) {
+      flushPlain(i);
+      pushToken(tokens, "operator", code[i]);
       i += 1;
       continue;
     }
 
-    // 12. Everything else (whitespace, punctuation, brackets)
-    pushToken(tokens, "plain", ch);
+    // 12. Everything else (whitespace, punctuation, brackets) — batched into one slice
+    if (plainStart === -1) plainStart = i;
     i += 1;
   }
 
+  flushPlain(n);
   return tokens;
 }
