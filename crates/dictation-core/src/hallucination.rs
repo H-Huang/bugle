@@ -301,6 +301,21 @@ pub fn is_repetition_hallucination(text: &str) -> bool {
 ///   - 2..=3 words repeated 3+ times in a row -> single copy.
 ///   - 4..=24 words repeated 2+ times in a row -> single copy (catches long competing-speaker loops).
 pub fn dedup_whisper_repetitions(text: &str) -> String {
+    dedup_whisper_repetitions_for_confidence(text, false)
+}
+
+/// Confidence-aware variant of [`dedup_whisper_repetitions`]:
+/// - When `high_confidence_speech` is `false` (default), enforces the strict anti-hallucination
+///   policy (12+ standalone identical words -> `""`, 8+ consecutive identical words -> 1 copy).
+/// - When `high_confidence_speech` is `true` (active VAD speech with high Whisper token confidence
+///   and normal speaking rate, e.g. a user deliberately testing dictation with "hello, hello...
+///   no, no, no..."), still strips gibberish syllable loops and non-speech vocalizations
+///   unconditionally, but caps 8+ consecutive real words to 6 clean copies (trimming any dangling
+///   comma) instead of crushing them to 1 copy or dropping the segment completely.
+pub fn dedup_whisper_repetitions_for_confidence(
+    text: &str,
+    high_confidence_speech: bool,
+) -> String {
     let raw_tokens: Vec<&str> = text
         .split_whitespace()
         .filter(|tok| !is_gibberish_syllable_token(tok))
@@ -309,17 +324,23 @@ pub fn dedup_whisper_repetitions(text: &str) -> String {
         return String::new();
     }
 
-    // If the entire transcript is an extreme runaway single repeated word (12+ times), drop as pure hallucination.
+    // If the entire transcript is an extreme runaway single repeated word (12+ times) without
+    // high-confidence speech confirmation, drop as pure hallucination.
     let all_norm: Vec<String> = raw_tokens
         .iter()
         .map(|w| normalize_rep_word(w))
         .filter(|w| !w.is_empty())
         .collect();
-    if all_norm.len() >= 12 && all_norm.iter().all(|w| w == &all_norm[0]) {
+    if !high_confidence_speech && all_norm.len() >= 12 && all_norm.iter().all(|w| w == &all_norm[0])
+    {
         return String::new();
     }
 
-    // Pass 1: Collapse consecutive identical words repeated >= 8 times (keep first token's punctuation/casing).
+    // Pass 1: Handle consecutive identical words repeated >= 8 times.
+    // - Strict mode: keep only the first occurrence (preserves e.g. "HUD?" in an 8+ word burst).
+    // - High-confidence speech mode: cap cleanly to 6 copies (< 8 so downstream blank check passes)
+    //   so deliberate user tests ("hello, hello... no, no, no...") surface clearly without ever
+    //   allowing an unbounded runaway loop to flood the editor.
     let mut tokens: Vec<&str> = Vec::with_capacity(raw_tokens.len());
     let mut i = 0usize;
     while i < raw_tokens.len() {
@@ -338,8 +359,19 @@ pub fn dedup_whisper_repetitions(text: &str) -> String {
             // Strip repeated non-speech vocalization bursts completely (e.g. "BLEH BLEH BLEH"),
             // preserving any valid spoken prefix in the same segment.
         } else if run_len >= 8 {
-            // Keep only the first occurrence (preserves e.g. "HUD?" in an 8+ word runaway burst).
-            tokens.push(raw_tokens[i]);
+            let keep = if high_confidence_speech { 6 } else { 1 };
+            let capped_end = (i + keep).min(run_end);
+            tokens.extend_from_slice(&raw_tokens[i..capped_end]);
+            // If we truncated the tail of a comma-separated run at the end of the segment
+            // (e.g. "no, no, no, ..."), strip the dangling trailing comma from the last kept copy.
+            if run_end == raw_tokens.len() {
+                if let Some(last_tok) = tokens.last_mut() {
+                    let trimmed_comma = last_tok.trim_end_matches(',');
+                    if !trimmed_comma.is_empty() {
+                        *last_tok = trimmed_comma;
+                    }
+                }
+            }
         } else {
             tokens.extend_from_slice(&raw_tokens[i..run_end]);
         }
@@ -650,21 +682,29 @@ pub fn should_drop_decode_loop_segment(
     seg_avg_prob: Option<f32>,
 ) -> bool {
     let trimmed = text.trim();
+    let tokens_per_sec = if seg_dur_ms >= 500 {
+        seg_token_count as f32 / (seg_dur_ms as f32 / 1000.0)
+    } else {
+        0.0
+    };
+    let high_conf_clean_speech =
+        no_speech_prob < 0.15 && seg_avg_prob.is_some_and(|p| p >= 0.85) && tokens_per_sec < 16.0;
     if trimmed.len() >= 24 {
         let ratio = text_compression_ratio(trimmed);
-        if ratio >= 2.4 {
+        let hard_ratio_threshold = if high_conf_clean_speech { 5.5 } else { 2.4 };
+        if ratio >= hard_ratio_threshold {
             return true;
         }
         if ratio >= 2.1 && (no_speech_prob >= 0.35 || seg_avg_prob.unwrap_or(1.0) < 0.55) {
             return true;
         }
     }
-    if seg_token_count >= 20 && seg_dur_ms >= 500 {
-        let dur_secs = seg_dur_ms as f32 / 1000.0;
-        let tokens_per_sec = seg_token_count as f32 / dur_secs;
-        if tokens_per_sec >= 28.0 && seg_avg_prob.unwrap_or(0.0) < 0.72 {
-            return true;
-        }
+    if seg_token_count >= 20
+        && seg_dur_ms >= 500
+        && tokens_per_sec >= 28.0
+        && seg_avg_prob.unwrap_or(0.0) < 0.72
+    {
+        return true;
     }
     false
 }
@@ -687,6 +727,22 @@ pub fn sanitize_timed_segments_for_repetitions<T>(
     deduped: &str,
     text_mut: impl Fn(&mut T) -> &mut String,
 ) -> Vec<T> {
+    sanitize_timed_segments_for_repetitions_with_confidence(
+        segments,
+        joined,
+        deduped,
+        false,
+        text_mut,
+    )
+}
+
+pub fn sanitize_timed_segments_for_repetitions_with_confidence<T>(
+    segments: Vec<T>,
+    joined: &str,
+    deduped: &str,
+    high_confidence_speech: bool,
+    text_mut: impl Fn(&mut T) -> &mut String,
+) -> Vec<T> {
     if deduped.is_empty() {
         return Vec::new();
     }
@@ -694,7 +750,7 @@ pub fn sanitize_timed_segments_for_repetitions<T>(
     let mut prev_norm = String::new();
     for mut seg in segments {
         let text = text_mut(&mut seg);
-        *text = dedup_whisper_repetitions(text);
+        *text = dedup_whisper_repetitions_for_confidence(text, high_confidence_speech);
         if text.trim().is_empty() {
             continue;
         }
@@ -792,6 +848,60 @@ mod tests {
             0.05,
             Some(0.90)
         ));
+    }
+
+    #[test]
+    fn confidence_aware_repetition_surfaces_deliberate_tests_while_blocking_hallucinations() {
+        let hello_no = "I notice if I repeat a lot of words like hello, hello, hello, hello, hello, hello, hello, no, no, no, no, no, no, no, no, no";
+        // Strict / low-confidence mode still collapses 8+ consecutive words to 1 copy.
+        assert_eq!(
+            dedup_whisper_repetitions_for_confidence(hello_no, false),
+            "I notice if I repeat a lot of words like hello, hello, hello, hello, hello, hello, hello, no"
+        );
+        // High-confidence clean speech caps cleanly at 6 copies (no dangling comma) instead of hiding "no".
+        assert_eq!(
+            dedup_whisper_repetitions_for_confidence(hello_no, true),
+            "I notice if I repeat a lot of words like hello, hello, hello, hello, hello, hello, hello, no, no, no, no, no, no"
+        );
+
+        // Standalone 12x user mic test ("test, test, ...") drops in strict mode but caps to 6 in high-conf mode.
+        let twelve_tests = "test, test, test, test, test, test, test, test, test, test, test, test";
+        assert_eq!(dedup_whisper_repetitions_for_confidence(twelve_tests, false), "");
+        assert_eq!(
+            dedup_whisper_repetitions_for_confidence(twelve_tests, true),
+            "test, test, test, test, test, test"
+        );
+
+        // High-confidence capped speech passes decode-loop guard; moderate/low-conf loop still drops.
+        let capped = dedup_whisper_repetitions_for_confidence(hello_no, true);
+        let capped_standalone = dedup_whisper_repetitions_for_confidence(twelve_tests, true);
+        assert!(!should_drop_decode_loop_segment(
+            &capped,
+            24,
+            7_500,
+            0.02,
+            Some(0.93)
+        ));
+        assert!(!should_drop_decode_loop_segment(
+            &capped_standalone,
+            12,
+            3_500,
+            0.02,
+            Some(0.93)
+        ));
+        assert!(should_drop_decode_loop_segment(
+            &capped_standalone,
+            12,
+            3_500,
+            0.30,
+            Some(0.75)
+        ));
+
+        // Gibberish syllable loops and non-speech vocalizations remain stripped even at high confidence.
+        assert_eq!(
+            dedup_whisper_repetitions_for_confidence("Check this BLEH BLEH BLEH Tustustustustustustu", true),
+            "Check this"
+        );
     }
 
     #[test]

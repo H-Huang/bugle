@@ -20,14 +20,15 @@ pub use dsp::{
 };
 pub use engine::*;
 pub use hallucination::{
-    active_speech_frame_stats, dedup_whisper_repetitions, extract_prompt_term_set,
-    is_gibberish_syllable_token, is_hallucinated_blank, is_known_silence_outro_hallucination,
+    active_speech_frame_stats, dedup_whisper_repetitions,
+    dedup_whisper_repetitions_for_confidence, extract_prompt_term_set, is_hallucinated_blank,
+    is_gibberish_syllable_token, is_known_silence_outro_hallucination,
     is_non_speech_vocalization_token, is_prompt_echo_hallucination, is_repetition_hallucination,
     is_short_noise_filler_hallucination, is_stt_noise_with_profile,
     is_unambiguous_youtube_outro_hallucination, sanitize_timed_segments_for_repetitions,
-    should_drop_decode_loop_segment, should_drop_low_confidence_hallucination,
-    should_drop_standalone_outro_segment, strip_trailing_hallucinated_outro,
-    text_compression_ratio, SttNoiseProfile,
+    sanitize_timed_segments_for_repetitions_with_confidence, should_drop_decode_loop_segment,
+    should_drop_low_confidence_hallucination, should_drop_standalone_outro_segment,
+    strip_trailing_hallucinated_outro, text_compression_ratio, SttNoiseProfile,
 };
 pub use session::{
     AskAmendWindow, AskAutoSendCountdown, AutoSubmitStateMachine, ClearedCountdowns,
@@ -45,7 +46,7 @@ pub use turn_detector::{
     compute_adaptive_turn_score, external_dictation_countdown_ms, external_dictation_remaining_ms,
     extract_smart_turn_mel_features, has_mid_sentence_restart, is_filler_or_empty,
     next_hold_retry_silence_ms, slice_smart_turn_audio_window, syntactic_closure_score,
-    TurnContextSignals, TurnDecision, TurnEvaluation, AUTO_ARMED_MIN_TOKEN_PROB,
+    transcript_with_streaming_terminal_punct, TurnContextSignals, TurnDecision, TurnEvaluation, AUTO_ARMED_MIN_TOKEN_PROB,
     BREATHING_ROOM_WAIT_MS, EXTERNAL_BREATHING_ROOM_WAIT_MS, EXTERNAL_FAST_SEND_WAIT_MS,
     EXTERNAL_MIN_COUNTDOWN_MS, FALLBACK_BREATHING_ROOM_WAIT_MS, FALLBACK_FAST_SEND_WAIT_MS,
     FAST_SEND_WAIT_MS, SMART_TURN_N_FRAMES, SMART_TURN_N_MELS, SMART_TURN_SAMPLE_RATE,

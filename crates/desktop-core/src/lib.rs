@@ -4,6 +4,7 @@
 //! lightweight crate lets unit tests build and run in ~1-2s in `target-core` without Tauri,
 //! WebKit, Whisper, Candle, or Metal dependencies.
 
+pub mod dictation_policy;
 pub mod my_data;
 pub mod personal_lora;
 pub mod settings_migration;

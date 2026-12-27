@@ -91,6 +91,11 @@ pub fn build_owner_voiceprint_status(state: &AppState) -> OwnerVoiceprintStatus 
     }
 }
 
+/// Maximum trailing 16 kHz audio fed into Voice Lock (`verify_owner_pcm`) per check (3 s).
+/// CAM++ speaker embeddings saturate well within 2–3 s, so capping bounds both the PCM clone
+/// and Silero speech extraction cost when an utterance enters with a longer window.
+pub const OWNER_VERIFY_MAX_PROBE_SAMPLES: usize = 16_000 * 3;
+
 /// Runs a sub-2ms ANE speaker check against the in-RAM cached owner voiceprint.
 ///
 /// Returns:
@@ -107,6 +112,11 @@ pub fn verify_owner_pcm(
     if pcm_16k.len() < OWNER_VERIFY_MIN_SAMPLES {
         return None;
     }
+    let probe_pcm = if pcm_16k.len() > OWNER_VERIFY_MAX_PROBE_SAMPLES {
+        &pcm_16k[pcm_16k.len() - OWNER_VERIFY_MAX_PROBE_SAMPLES..]
+    } else {
+        pcm_16k
+    };
     let active_backend = state.call_embedder.backend_id();
     let owner_vp = state.owner_voiceprint.read().clone()?;
     if owner_vp.backend_id != active_backend || owner_vp.embedding.is_empty() {
@@ -117,13 +127,13 @@ pub fn verify_owner_pcm(
     // before computing the speaker embedding so a pre-speech breath can never drag an owner's
     // cosine similarity below threshold and chop the opening of their sentence.
     let speech_only_owned = perception::silero_vad::extract_human_speech_pcm(
-        pcm_16k,
+        probe_pcm,
         perception::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
     );
     let embed_pcm: &[f32] = match speech_only_owned.as_deref() {
         Some(voiced) if voiced.len() < OWNER_VERIFY_MIN_SAMPLES => return None,
         Some(voiced) => voiced,
-        None => pcm_16k,
+        None => probe_pcm,
     };
 
     let candidate_emb = state.call_embedder.embed(embed_pcm)?;

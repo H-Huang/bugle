@@ -690,25 +690,6 @@ fn option_space_toggles_mute_in_always_on_mode_and_dictates_when_off() {
 }
 
 #[test]
-fn slice_live_utterance_pcm_trims_prefix_and_caps_to_30s_tail() {
-    let pcm: Vec<f32> = (0..10).map(|i| i as f32).collect();
-    // Normal window offset after base_sample.
-    assert_eq!(slice_live_utterance_pcm(100, &pcm, 104), vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
-    // Window start earlier than base_sample clamps cleanly to 0.
-    assert_eq!(slice_live_utterance_pcm(100, &pcm, 80), pcm);
-    // Window start past slice end returns empty rather than panicking.
-    assert!(slice_live_utterance_pcm(100, &pcm, 200).is_empty());
-
-    // Utterances longer than MAX_REPRO_PCM_SAMPLES keep the most recent 30s tail.
-    let long_len = dictation_trace::MAX_REPRO_PCM_SAMPLES + 123;
-    let long_pcm: Vec<f32> = (0..long_len).map(|i| i as f32).collect();
-    let trimmed = slice_live_utterance_pcm(0, &long_pcm, 0);
-    assert_eq!(trimmed.len(), dictation_trace::MAX_REPRO_PCM_SAMPLES);
-    assert_eq!(trimmed[0], 123.0);
-    assert_eq!(*trimmed.last().unwrap(), (long_len - 1) as f32);
-}
-
-#[test]
 fn youtube_transcript_voice_routing_and_auto_send_helpers() {
     let self_pid = 4242;
     let youtube_win = shared_types::ActiveWindowInfo {
@@ -922,18 +903,4 @@ fn reveal_local_path_roots_reject_outside_paths_and_allow_configured_files() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn peak_frame_rms_preserves_short_speech_after_vad_preroll_silence() {
-    // 0.7 s silent VAD pre-roll (11,200 samples) + 0.3 s quiet speech (4,800 samples at 0.020 RMS).
-    let mut pcm = vec![0.0f32; 11_200];
-    pcm.extend(std::iter::repeat_n(0.020f32, 4_800));
-    let speech_gate = (0.025f32 * 0.6).clamp(0.008, 0.04); // 0.015
-
-    // Whole-slice RMS is diluted below `speech_gate` by the leading silent pre-roll.
-    assert!(dictation_core::compute_rms(&pcm) < speech_gate);
-    // Peak 100 ms frame RMS cleanly detects the speech burst.
-    assert!(peak_frame_rms(&pcm, 1_600) >= speech_gate);
-    assert_eq!(peak_frame_rms(&[], 1_600), 0.0);
 }

@@ -98,3 +98,20 @@ jobs:
         run: cargo cl-all
       - name: Workspace Unit, E2E & Linux X11/D-Bus Runtime Tests
         run: xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- cargo t
+
+  rust-windows:
+    name: Rust Workspace — Windows (Clippy + Unit & Contract Tests)
+    runs-on: windows-latest
+    env:
+      # Disable incremental compilation in CI: faster non-incremental codegen & smaller rust-cache.
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Workspace Clippy (-D warnings)
+        run: cargo cl-all
+      - name: Workspace Unit, E2E & IPC Contract Tests
+        run: cargo t
