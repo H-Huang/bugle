@@ -229,6 +229,8 @@ export function useAmbientMorphingHud({
       hasPrimaryQuestion
   );
 
+  const askReqSeqRef = useRef(0);
+
   const handleOpenAmbientSuggestion = useCallback(async () => {
     if (!ambientSuggestion || ambientSuggestion.mode !== "ambient") return;
     const question =
@@ -243,6 +245,7 @@ export function useAmbientMorphingHud({
         ? { ...prev, expanded: true, activeQuestion: question }
         : prev
     );
+    const askReq = ++askReqSeqRef.current;
     const reqEpoch = ++stateEpochRef.current;
     try {
       const updated = await api.anchorPillAsk({ question, lens: "ambient" });
@@ -252,9 +255,15 @@ export function useAmbientMorphingHud({
         } else {
           setAmbientSuggestion(null);
         }
+      } else if (askReqSeqRef.current === askReq && !updated) {
+        setAmbientSuggestion((prev) =>
+          prev && prev.mode === "ambient" && prev.streaming
+            ? { ...prev, streaming: false }
+            : prev
+        );
       }
     } catch (err) {
-      if (stateEpochRef.current === reqEpoch) {
+      if (askReqSeqRef.current === askReq) {
         setAmbientSuggestion((prev) =>
           prev && prev.mode === "ambient"
             ? { ...prev, streaming: false, error: String(err) }
@@ -269,6 +278,7 @@ export function useAmbientMorphingHud({
     async (question: string, lens: AmbientAskLens = "custom") => {
       const trimmed = question.trim();
       if (!trimmed) return;
+      const askReq = ++askReqSeqRef.current;
       const reqEpoch = ++stateEpochRef.current;
       setAmbientSuggestion((prev) =>
         prev && prev.mode === "ambient"
@@ -289,9 +299,15 @@ export function useAmbientMorphingHud({
           } else {
             setAmbientSuggestion(null);
           }
+        } else if (askReqSeqRef.current === askReq && !updated) {
+          setAmbientSuggestion((prev) =>
+            prev && prev.mode === "ambient" && prev.streaming
+              ? { ...prev, streaming: false }
+              : prev
+          );
         }
       } catch (err) {
-        if (stateEpochRef.current === reqEpoch) {
+        if (askReqSeqRef.current === askReq) {
           setAmbientSuggestion((prev) =>
             prev && prev.mode === "ambient"
               ? { ...prev, streaming: false, error: String(err) }
@@ -305,6 +321,7 @@ export function useAmbientMorphingHud({
   );
 
   const handleCollapseAmbientInsight = useCallback(async () => {
+    askReqSeqRef.current += 1;
     stateEpochRef.current += 1;
     setAmbientSuggestion((prev) =>
       prev && prev.mode === "ambient" ? { ...prev, expanded: false } : prev
@@ -318,6 +335,7 @@ export function useAmbientMorphingHud({
   }, [setCompact, setShowSettings]);
 
   const handleDismissAmbientInsight = useCallback(() => {
+    askReqSeqRef.current += 1;
     stateEpochRef.current += 1;
     setAmbientSuggestion(null);
     void api.anchorPillDismiss().catch(() => {});

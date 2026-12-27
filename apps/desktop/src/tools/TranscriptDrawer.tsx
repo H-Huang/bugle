@@ -1236,6 +1236,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const capturedContextsRef = useRef<SaveTranscriptContextInput[]>([]);
   capturedContextsRef.current = capturedContexts;
   const finishingTimerRef = useRef(false);
+  const inFlightSaveRef = useRef<Promise<SavedTranscriptSummary | null> | null>(
+    null
+  );
   const recordingStartedAtRef = useRef<number>(Date.now());
   const [selection, setSelection] = useState<HighlightedSelection | null>(null);
   const [viewFilter, setViewFilter] = useState<"all" | "flagged">("all");
@@ -1742,56 +1745,66 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       overrideContexts?: SaveTranscriptContextInput[];
     }) => {
       const contexts = opts?.overrideContexts ?? capturedContextsRef.current;
-      if (
-        (sections.length === 0 && contexts.length === 0) ||
-        savingTranscript
-      ) {
+      if (sections.length === 0 && contexts.length === 0) {
         return null;
+      }
+      if (inFlightSaveRef.current) {
+        if (!opts?.stopAfterSave) {
+          return null;
+        }
+        // Wait for an in-flight manual save to finish so the final timed-recording save
+        // never returns `null` and pretends the session was empty.
+        await inFlightSaveRef.current.catch(() => null);
       }
       setSavingTranscript(true);
       setSaveTranscriptError(null);
-      try {
-        const elapsedSecs =
-          opts?.overrideDurationSecs ??
-          Math.max(
-            1,
-            Math.round((Date.now() - recordingStartedAtRef.current) / 1000)
-          );
-        const summary = await api.saveCallTranscript({
-          title: recordingContext ?? null,
-          context: recordingContext ?? null,
-          sections: sections.map((sec) => ({
-            speakerLabel: segmentSpeakerLabel(sec.mergedSegment),
-            timestamp: sec.timestamp,
-            text: sec.text,
-          })),
-          flaggedExcerpts: flaggedExcerpts.map((item) => ({
-            speakerLabel:
-              item.speakerLabel?.trim() ||
-              (item.speaker === "system" ? "Them" : "You"),
-            text: item.text,
-            isPhrase: Boolean(item.isPhrase),
-          })),
-          pageContexts: includePageContext ? contexts : null,
-          includePageContext,
-          durationSecs: elapsedSecs,
-          existingFileName: savedTranscript?.fileName ?? null,
-        });
-        if (!activeRef.current) return summary;
-        setSavedTranscript(summary);
-        setSavedNoticeVisible(true);
-        triggerSavedFlash();
-        if (opts?.stopAfterSave) {
-          onTimedRecordingSaved?.(summary);
+      const savePromise = (async () => {
+        try {
+          const elapsedSecs =
+            opts?.overrideDurationSecs ??
+            Math.max(
+              1,
+              Math.round((Date.now() - recordingStartedAtRef.current) / 1000)
+            );
+          const summary = await api.saveCallTranscript({
+            title: recordingContext ?? null,
+            context: recordingContext ?? null,
+            sections: sections.map((sec) => ({
+              speakerLabel: segmentSpeakerLabel(sec.mergedSegment),
+              timestamp: sec.timestamp,
+              text: sec.text,
+            })),
+            flaggedExcerpts: flaggedExcerpts.map((item) => ({
+              speakerLabel:
+                item.speakerLabel?.trim() ||
+                (item.speaker === "system" ? "Them" : "You"),
+              text: item.text,
+              isPhrase: Boolean(item.isPhrase),
+            })),
+            pageContexts: includePageContext ? contexts : null,
+            includePageContext,
+            durationSecs: elapsedSecs,
+            existingFileName: savedTranscript?.fileName ?? null,
+          });
+          if (!activeRef.current) return summary;
+          setSavedTranscript(summary);
+          setSavedNoticeVisible(true);
+          triggerSavedFlash();
+          if (opts?.stopAfterSave) {
+            onTimedRecordingSaved?.(summary);
+          }
+          return summary;
+        } catch (err) {
+          if (!activeRef.current) return null;
+          setSaveTranscriptError(`Save failed: ${String(err)}`);
+          return null;
+        } finally {
+          inFlightSaveRef.current = null;
+          setSavingTranscript(false);
         }
-        return summary;
-      } catch (err) {
-        if (!activeRef.current) return null;
-        setSaveTranscriptError(`Save failed: ${String(err)}`);
-        return null;
-      } finally {
-        setSavingTranscript(false);
-      }
+      })();
+      inFlightSaveRef.current = savePromise;
+      return savePromise;
     },
     [
       flaggedExcerpts,
@@ -1799,7 +1812,6 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       onTimedRecordingSaved,
       recordingContext,
       savedTranscript?.fileName,
-      savingTranscript,
       sections,
       triggerSavedFlash,
     ]
@@ -2075,7 +2087,12 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
 
   // Dismiss inline action tray or phrase selection on Escape (capture phase so App.tsx doesn't also dismiss another surface)
   useEffect(() => {
-    if (!active || activeInspectSegmentId || (!expandedRowKey && !selection)) {
+    if (
+      !active ||
+      activeInspectSegmentId ||
+      reportingMishear ||
+      (!expandedRowKey && !selection)
+    ) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2090,7 +2107,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [active, activeInspectSegmentId, expandedRowKey, selection]);
+  }, [active, activeInspectSegmentId, reportingMishear, expandedRowKey, selection]);
 
   // Clear phrase highlight & stale speaker editor when transcripts are cleared or speaker disappears
   useEffect(() => {

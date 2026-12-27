@@ -212,4 +212,56 @@ describe("PromptBar focus-aware voice dictation", () => {
     });
     expect(setPromptBarFocusedMock).toHaveBeenCalledWith(false);
   });
+
+  it("preserves dictated text when autoSubmit fires while a prior submission is still in flight", async () => {
+    let resolveFirst!: () => void;
+    const onSubmitPrompt = vi.fn().mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveFirst = resolve;
+        })
+    );
+
+    render(
+      <PromptBar
+        voiceState="idle"
+        callActive={false}
+        isStreaming={false}
+        pttHotkeyLabel="⌥Space"
+        captureAskHotkeyLabel="⌘⇧A"
+        codePresets={[]}
+        onToggleVoice={vi.fn()}
+        onSubmitPrompt={onSubmitPrompt}
+        onCancelStream={vi.fn()}
+        onSelectPreset={vi.fn()}
+      />
+    );
+
+    const input = screen.getByLabelText("Prompt input") as HTMLInputElement;
+    const form = input.closest("form")!;
+
+    fireEvent.change(input, { target: { value: "First question" } });
+    fireEvent.submit(form);
+    expect(onSubmitPrompt).toHaveBeenCalledWith("First question");
+    expect(input.value).toBe("");
+
+    // While the first submit promise is still pending, an autoSubmit voice event arrives.
+    act(() => {
+      emitVoice({
+        sessionGen: 42,
+        state: "idle",
+        finalText: "Follow-up dictated prompt",
+        autoSubmit: true,
+      });
+    });
+
+    // Must NOT drop the dictated text into thin air while submittingRef is busy.
+    expect(onSubmitPrompt).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe("Follow-up dictated prompt");
+
+    await act(async () => {
+      resolveFirst();
+    });
+    expect(input.value).toBe("Follow-up dictated prompt");
+  });
 });

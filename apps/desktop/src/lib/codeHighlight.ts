@@ -475,12 +475,34 @@ export function tokenizeCode(
       let j = i + (next === "!" ? 3 : 2);
       let depth = 1;
       while (j < n && depth > 0) {
-        if (code[j] === "[") depth += 1;
-        else if (code[j] === "]") depth -= 1;
+        const c = code[j];
+        if (c === '"') {
+          j += 1;
+          while (j < n) {
+            if (code[j] === "\\") {
+              j += 2;
+              continue;
+            }
+            if (code[j] === '"') {
+              j += 1;
+              break;
+            }
+            j += 1;
+          }
+          continue;
+        }
+        if (c === "'" && j + 2 < n && (code[j + 1] === "\\" || code[j + 2] === "'")) {
+          j += code[j + 1] === "\\" ? 3 : 2;
+          while (j < n && code[j] !== "'" && code[j] !== "\n") j += 1;
+          if (j < n && code[j] === "'") j += 1;
+          continue;
+        }
+        if (c === "[") depth += 1;
+        else if (c === "]") depth -= 1;
         j += 1;
       }
-      pushToken(tokens, "decorator", code.slice(i, j));
-      i = j;
+      pushToken(tokens, "decorator", code.slice(i, Math.min(j, n)));
+      i = Math.min(j, n);
       continue;
     }
 
@@ -538,8 +560,9 @@ export function tokenizeCode(
     // 7. Strings ("...", '...', `...`)
     if (ch === '"' || ch === "'" || (ch === "`" && (lang === "typescript" || lang === "javascript" || lang === "go" || lang === "bash"))) {
       let j = i + 1;
+      const allowBackslashEscape = !(ch === "`" && lang === "go");
       while (j < n) {
-        if (code[j] === "\\" && ch !== "`") {
+        if (allowBackslashEscape && code[j] === "\\") {
           j += 2;
           continue;
         }
