@@ -4,8 +4,9 @@ pub use call_core::record::{
     EchoDeduplicator, RecordAudioChunker, RecoveryAction, SegmentDisposition, StreamRecoveryPolicy,
 };
 pub use dictation_core::dsp::{
-    compute_rms, dedup_overlap_prefix, process_mic_pcm, process_mic_pcm_with_tracker,
-    sanitize_pcm_in_place, sanitize_sample, HighPass16k, MicLevelTracker,
+    compute_rms, dedup_overlap_prefix, finish_process_mic_pcm_from_hpf, process_mic_pcm,
+    process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample, HighPass16k,
+    MicLevelTracker, StreamingHpfWindowCache,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
@@ -132,6 +133,138 @@ fn next_epoch(epoch: u64) -> u64 {
     if next == 0 { 1 } else { next }
 }
 
+enum DeferredPcmDsp {
+    /// Already processed inline (on 1 Hz `mic_level_tracker` update ticks).
+    Ready,
+    /// Full stateless DSP fallback (used for tiny `< 1s` watcher tail scans so they never evict
+    /// the main live dictation window's incremental HPF cache).
+    Full {
+        tracker: MicLevelTracker,
+        vad_threshold: f32,
+    },
+    /// Fast incremental path: HPF + per-20ms frame RMS/peak were already computed in O(delta) on
+    /// the capture actor; the caller's `spawn_blocking` thread runs only the single fused
+    /// noise-gate + speech-AGC pass off the capture thread.
+    FromHpf {
+        frame_rms: Vec<f32>,
+        frame_peak: Vec<f32>,
+        tracker: MicLevelTracker,
+        vad_threshold: f32,
+    },
+}
+
+struct DeferredPcmSnapshot {
+    pcm: Vec<f32>,
+    deferred_dsp: DeferredPcmDsp,
+}
+
+impl DeferredPcmSnapshot {
+    fn finalize(mut self) -> Vec<f32> {
+        match self.deferred_dsp {
+            DeferredPcmDsp::Ready => {}
+            DeferredPcmDsp::Full {
+                mut tracker,
+                vad_threshold,
+            } => {
+                process_mic_pcm_with_tracker(&mut self.pcm, vad_threshold, Some(&mut tracker));
+            }
+            DeferredPcmDsp::FromHpf {
+                frame_rms,
+                frame_peak,
+                mut tracker,
+                vad_threshold,
+            } => {
+                finish_process_mic_pcm_from_hpf(
+                    &mut self.pcm,
+                    &frame_rms,
+                    &frame_peak,
+                    vad_threshold,
+                    Some(&mut tracker),
+                );
+            }
+        }
+        self.pcm
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_live_pcm_snapshot(
+    ptt_pcm_16k: &[f32],
+    ptt_pcm_base_sample: usize,
+    window_start: usize,
+    min_samples: usize,
+    base_vad_threshold: f32,
+    ptt_hpf_cache: &mut StreamingHpfWindowCache,
+    mic_level_tracker: &mut MicLevelTracker,
+    last_tracker_update_sample: &mut usize,
+) -> DeferredPcmSnapshot {
+    let total_len = ptt_pcm_base_sample.saturating_add(ptt_pcm_16k.len());
+    let rel_start = window_start
+        .saturating_sub(ptt_pcm_base_sample)
+        .min(ptt_pcm_16k.len());
+    let raw_slice = &ptt_pcm_16k[rel_start..];
+    let effective_window_start = ptt_pcm_base_sample.saturating_add(rel_start);
+    // Keep the incremental HPF + frame-stats cache bound to the main live dictation
+    // window (`min_samples >= 4_000` or `>= 1s` slice) so short tail probes from the
+    // 30ms pause-polish watcher never evict the main window's cached prefix.
+    let use_hpf_cache = ptt_hpf_cache.window_start() == Some(effective_window_start)
+        || ptt_hpf_cache.is_empty()
+        || min_samples >= 4_000
+        || raw_slice.len() >= TARGET_SAMPLE_RATE as usize;
+    // Rate-limit live EMA updates to `mic_level_tracker` to at most once per 1s of
+    // genuinely new audio (or first initialization) so 20-40ms overlapping snapshots
+    // never bias the tracker with 25x repeated historical frames. On all other ticks,
+    // defer gate+AGC DSP to the caller's `spawn_blocking` thread so the capture actor
+    // stays immediately free to drain ring buffers and service control commands.
+    let should_update_tracker = mic_level_tracker.noise_floor_rms().is_none()
+        || total_len >= last_tracker_update_sample.saturating_add(TARGET_SAMPLE_RATE as usize);
+    if use_hpf_cache {
+        let mut cached = ptt_hpf_cache.prepare_snapshot(effective_window_start, raw_slice);
+        if should_update_tracker {
+            *last_tracker_update_sample = total_len;
+            finish_process_mic_pcm_from_hpf(
+                &mut cached.hpf_pcm,
+                &cached.frame_rms,
+                &cached.frame_peak,
+                base_vad_threshold,
+                Some(mic_level_tracker),
+            );
+            DeferredPcmSnapshot {
+                pcm: cached.hpf_pcm,
+                deferred_dsp: DeferredPcmDsp::Ready,
+            }
+        } else {
+            DeferredPcmSnapshot {
+                pcm: cached.hpf_pcm,
+                deferred_dsp: DeferredPcmDsp::FromHpf {
+                    frame_rms: cached.frame_rms,
+                    frame_peak: cached.frame_peak,
+                    tracker: mic_level_tracker.clone(),
+                    vad_threshold: base_vad_threshold,
+                },
+            }
+        }
+    } else {
+        let mut boosted = raw_slice.to_vec();
+        if should_update_tracker {
+            *last_tracker_update_sample = total_len;
+            process_mic_pcm_with_tracker(&mut boosted, base_vad_threshold, Some(mic_level_tracker));
+            DeferredPcmSnapshot {
+                pcm: boosted,
+                deferred_dsp: DeferredPcmDsp::Ready,
+            }
+        } else {
+            DeferredPcmSnapshot {
+                pcm: boosted,
+                deferred_dsp: DeferredPcmDsp::Full {
+                    tracker: mic_level_tracker.clone(),
+                    vad_threshold: base_vad_threshold,
+                },
+            }
+        }
+    }
+}
+
 enum AudioCmd {
     Start(mpsc::Sender<Result<()>>),
     /// Promote an in-progress VAD speech capture (including its 0.5s pre-roll buffer) directly
@@ -150,7 +283,7 @@ enum AudioCmd {
         prev_samples: usize,
         min_delta: usize,
         max_samples: usize,
-        reply_tx: mpsc::Sender<Result<(usize, Option<Vec<f32>>)>>,
+        reply_tx: mpsc::Sender<Result<(usize, Option<DeferredPcmSnapshot>)>>,
     },
     SnapshotVadPcm(mpsc::Sender<Result<(u64, Vec<f32>)>>),
     SnapshotVadWake(mpsc::Sender<Result<VadWakeSnapshot>>),
@@ -495,9 +628,11 @@ impl AudioRecorderHandle {
                 reply_tx,
             })
             .map_err(|_| anyhow!("audio capture thread stopped"))?;
-        reply_rx
+        let (total_len, snap_opt) = reply_rx
             .recv_timeout(std::time::Duration::from_secs(2))
-            .map_err(|_| anyhow!("timed out snapshotting live PCM"))?
+            .map_err(|_| anyhow!("timed out snapshotting live PCM"))??;
+        let pcm_opt = snap_opt.map(DeferredPcmSnapshot::finalize);
+        Ok((total_len, pcm_opt))
     }
 
     /// Non-destructive live snapshot of in-progress VAD mic speech as `(epoch, pcm_16k_mono)`.
@@ -816,6 +951,7 @@ fn audio_thread_loop(
     let mut vad_epoch: u64 = 1;
     let mut ptt_pcm_16k: Vec<f32> = Vec::new();
     let mut ptt_pcm_base_sample: usize = 0;
+    let mut ptt_hpf_cache = StreamingHpfWindowCache::new();
     let mut vad_chunk_16k: Vec<f32> = Vec::with_capacity(2048);
     let mut vad_hpf_scratch: Vec<f32> = Vec::with_capacity(2048);
     let mut mic_recovery = StreamRecoveryPolicy::default();
@@ -914,6 +1050,7 @@ fn audio_thread_loop(
                 vad_epoch = next_epoch(vad_epoch);
                 ptt_pcm_16k.clear();
                 ptt_pcm_base_sample = 0;
+                ptt_hpf_cache.reset();
                 last_tracker_update_sample = 0;
                 buffer.lock().clear();
                 mic_recovery.reset();
@@ -978,6 +1115,7 @@ fn audio_thread_loop(
                 vad_epoch = next_epoch(vad_epoch);
                 ptt_pcm_16k = seed;
                 ptt_pcm_base_sample = 0;
+                ptt_hpf_cache.reset();
                 last_tracker_update_sample = 0;
                 mic_recovery.reset();
                 mic_retry_at = None;
@@ -1002,6 +1140,7 @@ fn audio_thread_loop(
                             tracing::error!(%err, "failed to open microphone stream during VAD handoff");
                             manual_ptt_active = false;
                             ptt_pcm_16k.clear();
+                            ptt_hpf_cache.reset();
                             recording.store(false, Ordering::Relaxed);
                             let _ = reply_tx.send(Err(err));
                         }
@@ -1165,31 +1304,17 @@ fn audio_thread_loop(
                     let _ = reply_tx.send(Ok((total_len, None)));
                     continue;
                 }
-                let rel_start = window_start
-                    .saturating_sub(ptt_pcm_base_sample)
-                    .min(ptt_pcm_16k.len());
-                let mut boosted = ptt_pcm_16k[rel_start..].to_vec();
-                // Rate-limit live EMA updates to `mic_level_tracker` to at most once per 1s of
-                // genuinely new audio (or first initialization) so 20-40ms overlapping snapshots
-                // never bias the tracker with 25x repeated historical frames.
-                let should_update_tracker = mic_level_tracker.noise_floor_rms().is_none()
-                    || total_len >= last_tracker_update_sample.saturating_add(TARGET_SAMPLE_RATE as usize);
-                if should_update_tracker {
-                    last_tracker_update_sample = total_len;
-                    process_mic_pcm_with_tracker(
-                        &mut boosted,
-                        base_vad_threshold,
-                        Some(&mut mic_level_tracker),
-                    );
-                } else {
-                    let mut tracker_probe = mic_level_tracker.clone();
-                    process_mic_pcm_with_tracker(
-                        &mut boosted,
-                        base_vad_threshold,
-                        Some(&mut tracker_probe),
-                    );
-                }
-                let _ = reply_tx.send(Ok((total_len, Some(boosted))));
+                let snapshot = prepare_live_pcm_snapshot(
+                    &ptt_pcm_16k,
+                    ptt_pcm_base_sample,
+                    window_start,
+                    min_samples,
+                    base_vad_threshold,
+                    &mut ptt_hpf_cache,
+                    &mut mic_level_tracker,
+                    &mut last_tracker_update_sample,
+                );
+                let _ = reply_tx.send(Ok((total_len, Some(snapshot))));
             }
             Ok(AudioCmd::SnapshotVadPcm(reply_tx)) => {
                 if !vad_enabled || manual_ptt_active || !vad_chunker.is_capturing() {
@@ -1277,6 +1402,7 @@ fn audio_thread_loop(
                 );
                 let mut pcm = std::mem::take(&mut ptt_pcm_16k);
                 ptt_pcm_base_sample = 0;
+                ptt_hpf_cache.reset();
                 if !vad_enabled && !dev_ring_active {
                     active_stream = None;
                     rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -1315,6 +1441,7 @@ fn audio_thread_loop(
                 );
                 let mut pcm = std::mem::take(&mut ptt_pcm_16k);
                 ptt_pcm_base_sample = 0;
+                ptt_hpf_cache.reset();
                 if !vad_enabled && !dev_ring_active {
                     active_stream = None;
                     rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -1354,6 +1481,7 @@ fn audio_thread_loop(
                 let base_sample = ptt_pcm_base_sample;
                 ptt_pcm_base_sample = 0;
                 let mut pcm = std::mem::take(&mut ptt_pcm_16k);
+                ptt_hpf_cache.reset();
                 if !vad_enabled && !dev_ring_active {
                     active_stream = None;
                     rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -1587,6 +1715,7 @@ fn audio_thread_loop(
                         ptt_pcm_base_sample =
                             ptt_pcm_base_sample.saturating_add(ptt_pcm_16k.len());
                         ptt_pcm_16k.clear();
+                        ptt_hpf_cache.reset();
                         buffer.lock().clear();
                         mic_recovery.reset();
                         mic_retry_at = None;
@@ -3990,10 +4119,10 @@ mod tests {
             active_rms: active_rms.clone(),
         };
 
-        // Fast backoff for deterministic <0.6s test; disable Silero gate since we inject pure sine tone.
+        // Fast backoff for deterministic <0.2s test; disable Silero gate since we inject pure sine tone.
         let handle = SystemAudioHandle::spawn_with_backend(
             Box::new(backend),
-            StreamRecoveryPolicy::new(3, 60, 150, 5_000),
+            StreamRecoveryPolicy::new(3, 15, 40, 5_000),
             false,
             10,
         );
@@ -4001,18 +4130,19 @@ mod tests {
         handle.start().expect("initial start succeeds");
         assert!(handle.is_active());
 
-        // Inject ~600ms of voiced 16kHz mono speech in 2 chunks so VAD enters capturing state.
+        // Inject voiced 16kHz mono speech across chunks so the chunker's multi-tick VAD enters capturing state.
         let tone: Vec<f32> = (0..4_800)
             .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin())
             .collect();
-        for _ in 0..3 {
+        let capture_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < capture_deadline && handle.speech_progress().1 < 5_600 {
             let buf = active_buffer.lock().clone().expect("buffer attached");
             let rms = active_rms.lock().clone().expect("rms attached");
             push_system_audio_samples(&buf, &rms, &tone, 16_000, 1);
-            std::thread::sleep(std::time::Duration::from_millis(45));
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         assert!(
-            handle.speech_progress().1 > 0,
+            handle.speech_progress().1 >= 5_600,
             "chunker must be capturing before simulated drop"
         );
 
@@ -4031,7 +4161,7 @@ mod tests {
                     got = Some(seg);
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             got
         };
@@ -4044,7 +4174,7 @@ mod tests {
             if handle.is_active() && start_calls.load(Ordering::SeqCst) >= 3 {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let st = handle.status();
         assert!(st.active, "expected stream to auto-reconnect, got {st:?}");
@@ -4075,7 +4205,7 @@ mod tests {
 
         let handle = SystemAudioHandle::spawn_with_backend(
             Box::new(backend),
-            StreamRecoveryPolicy::new(2, 50, 80, 5_000),
+            StreamRecoveryPolicy::new(2, 15, 30, 5_000),
             false,
             10,
         );
@@ -4092,7 +4222,7 @@ mod tests {
             if !st.active && st.reconnecting.is_none() && st.last_error.is_some() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
         let st = handle.status();
@@ -4190,11 +4320,16 @@ mod tests {
             10,
         );
         handle.start().expect("start backend");
-        std::thread::sleep(std::time::Duration::from_millis(90));
-
-        let full = handle
-            .snapshot_recent_pcm_16khz(16_000 * 60)
-            .expect("snapshot recent pcm");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let full = loop {
+            let snap = handle
+                .snapshot_recent_pcm_16khz(16_000 * 60)
+                .expect("snapshot recent pcm");
+            if snap.len() == 8_000 || std::time::Instant::now() >= deadline {
+                break snap;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        };
         assert_eq!(full.len(), 8_000, "expected 0.5s of captured system PCM");
 
         let clamped = handle
@@ -4316,5 +4451,154 @@ mod tests {
             Some("MacBook Pro Microphone"),
             false
         ));
+    }
+
+    #[test]
+    fn live_pcm_snapshot_hpf_cache_survives_watcher_probes_compaction_and_rollover() {
+        // Synthesize 3.5s of 16 kHz mic audio (room hum + speech + pause + speech).
+        let make_samples = |start: usize, len: usize| -> Vec<f32> {
+            (start..start + len)
+                .map(|i| {
+                    let t = i as f32 / 16_000.0;
+                    let hum = (2.0 * std::f32::consts::PI * 60.0 * t).sin() * 0.002 + 0.001;
+                    let voice = if (0.5..1.8).contains(&t) || (2.3..3.5).contains(&t) {
+                        (2.0 * std::f32::consts::PI * 340.0 * t).sin() * 0.035
+                    } else {
+                        0.0
+                    };
+                    (hum + voice).clamp(-1.0, 1.0)
+                })
+                .collect()
+        };
+
+        let full_raw = make_samples(0, 56_000);
+        let mut ptt_pcm = full_raw[..24_000].to_vec(); // 1.5s
+        let mut base_sample = 0usize;
+        let mut cache = StreamingHpfWindowCache::new();
+        let mut tracker = MicLevelTracker::new();
+        tracker.observe_standby_frame(0.0012);
+        let mut last_tracker_update = 0usize;
+
+        // 1. First main-window snapshot (`min_samples = 4_000`): populates cache and updates
+        //    tracker inline (`Ready`) because `total_len (24_000) >= 0 + 16_000`.
+        let tracker_before_1 = tracker.clone();
+        let snap1 = prepare_live_pcm_snapshot(
+            &ptt_pcm,
+            base_sample,
+            0,
+            4_000,
+            0.025,
+            &mut cache,
+            &mut tracker,
+            &mut last_tracker_update,
+        );
+        assert!(matches!(snap1.deferred_dsp, DeferredPcmDsp::Ready));
+        assert_eq!(cache.window_start(), Some(0));
+        assert_eq!(cache.len(), 24_000);
+        assert_eq!(last_tracker_update, 24_000);
+        let out1 = snap1.finalize();
+        let mut ref1 = ptt_pcm.clone();
+        let mut ref_t1 = tracker_before_1;
+        process_mic_pcm_with_tracker(&mut ref1, 0.025, Some(&mut ref_t1));
+        assert!(out1
+            .iter()
+            .zip(ref1.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-5));
+
+        // 2. Append 200ms (`3_200` samples): hits cache incrementally and defers gate+AGC off the
+        //    capture actor (`FromHpf`) because `< 1s` elapsed since `last_tracker_update`.
+        ptt_pcm.extend_from_slice(&full_raw[24_000..27_200]);
+        let tracker_before_2 = tracker.clone();
+        let snap2 = prepare_live_pcm_snapshot(
+            &ptt_pcm,
+            base_sample,
+            0,
+            4_000,
+            0.025,
+            &mut cache,
+            &mut tracker,
+            &mut last_tracker_update,
+        );
+        assert!(matches!(snap2.deferred_dsp, DeferredPcmDsp::FromHpf { .. }));
+        assert_eq!(cache.window_start(), Some(0));
+        assert_eq!(cache.len(), 27_200);
+        let out2 = snap2.finalize();
+        let mut ref2 = ptt_pcm.clone();
+        let mut ref_t2 = tracker_before_2;
+        process_mic_pcm_with_tracker(&mut ref2, 0.025, Some(&mut ref_t2));
+        assert!(out2
+            .iter()
+            .zip(ref2.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-5));
+
+        // 3. Interleaved 30ms pause-polish watcher probe (`min_samples = 480`, 300ms tail slice
+        //    at moving `scan_from`): must take stateless `Full` path and NEVER evict the main
+        //    window's cached HPF prefix at `window_start = 0`!
+        let watcher_start = 22_400usize; // 300ms tail (< 1s)
+        let watcher_snap = prepare_live_pcm_snapshot(
+            &ptt_pcm,
+            base_sample,
+            watcher_start,
+            480,
+            0.025,
+            &mut cache,
+            &mut tracker,
+            &mut last_tracker_update,
+        );
+        assert!(matches!(watcher_snap.deferred_dsp, DeferredPcmDsp::Full { .. }));
+        assert_eq!(cache.window_start(), Some(0));
+        assert_eq!(cache.len(), 27_200);
+        let watcher_out = watcher_snap.finalize();
+        let mut watcher_ref = ptt_pcm[watcher_start..].to_vec();
+        let mut watcher_t = tracker.clone();
+        process_mic_pcm_with_tracker(&mut watcher_ref, 0.025, Some(&mut watcher_t));
+        assert!(watcher_out
+            .iter()
+            .zip(watcher_ref.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-5));
+
+        // 4. Window rollover to `window_start = 16_000` (`min_samples = 4_000`), followed by
+        //    rolling buffer compaction (`drain(0..8_000)`, `base_sample = 8_000`) and more audio:
+        //    monotonic `effective_window_start` stays `16_000` so the cache survives compaction!
+        ptt_pcm.extend_from_slice(&full_raw[27_200..36_000]);
+        let roll_snap = prepare_live_pcm_snapshot(
+            &ptt_pcm,
+            base_sample,
+            16_000,
+            4_000,
+            0.025,
+            &mut cache,
+            &mut tracker,
+            &mut last_tracker_update,
+        );
+        assert_eq!(cache.window_start(), Some(16_000));
+        assert_eq!(cache.len(), 20_000);
+        let _ = roll_snap.finalize();
+
+        // Simulate rolling compaction draining the oldest 0.5s before `window_start`.
+        ptt_pcm.drain(0..8_000);
+        base_sample = 8_000;
+        ptt_pcm.extend_from_slice(&full_raw[36_000..44_000]);
+        let tracker_before_compact = tracker.clone();
+        let compact_snap = prepare_live_pcm_snapshot(
+            &ptt_pcm,
+            base_sample,
+            16_000,
+            4_000,
+            0.025,
+            &mut cache,
+            &mut tracker,
+            &mut last_tracker_update,
+        );
+        assert_eq!(cache.window_start(), Some(16_000));
+        assert_eq!(cache.len(), 28_000);
+        let compact_out = compact_snap.finalize();
+        let mut compact_ref = full_raw[16_000..44_000].to_vec();
+        let mut compact_t = tracker_before_compact;
+        process_mic_pcm_with_tracker(&mut compact_ref, 0.025, Some(&mut compact_t));
+        assert!(compact_out
+            .iter()
+            .zip(compact_ref.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-5));
     }
 }

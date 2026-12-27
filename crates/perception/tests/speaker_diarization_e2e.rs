@@ -4,10 +4,10 @@
 //! -> `HybridSpeakerEmbedder` (`CamPlusPlus.mlmodelc` CoreML, ALWAYS live) -> `SpeakerClusterer`.
 //!
 //! Fast cached-Whisper + 100% live CoreML CAM++ run (~1.5s):
-//! `cargo test -p perception --test speaker_diarization_e2e -- --ignored --nocapture`
+//! `cargo test -p perception --features e2e-diarization --test speaker_diarization_e2e -- --ignored --nocapture`
 //!
 //! Full live Whisper GPU + live CoreML CAM++ run (~5-6s):
-//! `HUD_E2E_LIVE=1 cargo test -p perception --test speaker_diarization_e2e -- --ignored --nocapture`
+//! `HUD_E2E_LIVE=1 cargo test -p perception --features e2e-diarization --test speaker_diarization_e2e -- --ignored --nocapture`
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};

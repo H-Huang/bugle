@@ -231,7 +231,7 @@ describe("MyDataTab", () => {
   });
 
   it("toggles local speech training collection and auto-learn vocabulary via commitDraft", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     let current = makeSettings();
     const commitDraft = vi.fn((updater: (prev: AppSettings) => AppSettings) => {
       current = updater(current);
@@ -265,7 +265,7 @@ describe("MyDataTab", () => {
   });
 
   it("requires two-click confirmation before clearing a store and refreshes overview", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <MyDataTab
         draft={makeSettings()}
@@ -297,7 +297,7 @@ describe("MyDataTab", () => {
   });
 
   it("filters timeline and opens local folders via IPC", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <MyDataTab
         draft={makeSettings()}
@@ -330,7 +330,7 @@ describe("MyDataTab", () => {
   });
 
   it("ignores stale out-of-order timeline responses when switching filters quickly", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     let resolveFirst!: (items: typeof SAMPLE_TIMELINE) => void;
     let resolveSecond!: (items: typeof SAMPLE_TIMELINE) => void;
 

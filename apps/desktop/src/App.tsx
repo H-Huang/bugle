@@ -9,6 +9,14 @@ import {
 } from "react";
 import { BRAND } from "./lib/brand";
 import {
+  buildHudHelpCardActions,
+  buildHudHelpCardMarkdown,
+  getHudQuickToggleSpec,
+  matchHudFeatureHelp,
+  parseHudHelpActionPayload,
+} from "./lib/hudFeatureHelp";
+import { SETTINGS_SEARCH_INDEX } from "./settings/settingsIndex";
+import {
   AlertTriangle,
   AppWindow,
   Bookmark,
@@ -38,7 +46,7 @@ import {
   AmbientSuggestionStrip,
 } from "./components/AmbientInsightCard";
 import { AutoSendRing } from "./components/AutoSendRing";
-import { WelcomeFlow, type WelcomeFlowHandle } from "./components/WelcomeFlow";
+import { WelcomeFlow } from "./components/WelcomeFlow";
 import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
 import { setAudioLevel } from "./lib/audioLevelStore";
 import { getContextPalette } from "./lib/contextColor";
@@ -205,6 +213,10 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTabKey>("dashcam");
+  const [settingsInitialSettingId, setSettingsInitialSettingId] = useState<
+    string | null
+  >(null);
+  const [settingsJumpNonce, setSettingsJumpNonce] = useState(0);
   const [showPreview, setShowPreview] = useState(false);
   const [showShortcutHints, setShowShortcutHints] = useState(false);
   const [saveMenuOpen, setSaveMenuOpen] = useState(false);
@@ -631,21 +643,24 @@ export default function App() {
     return () => window.removeEventListener("focus", onFocus);
   }, [refreshPermissions]);
 
-  // Gently poll permissions while Screen Recording is missing on macOS
-  const needsMacScreenRecording = Boolean(
+  // Gently poll permissions while any required macOS permission is missing so toggles in
+  // System Settings update the banner (and resume deferred mic streams) automatically.
+  const needsMacPermissions = Boolean(
     permissions &&
       permissions.platform === "macos" &&
-      !permissions.screenRecording
+      (!permissions.screenRecording ||
+        !permissions.microphone ||
+        !permissions.accessibility)
   );
   useEffect(() => {
-    if (!needsMacScreenRecording) {
+    if (!needsMacPermissions) {
       return;
     }
     const id = window.setInterval(() => {
       void refreshPermissions();
     }, 2500);
     return () => window.clearInterval(id);
-  }, [needsMacScreenRecording, refreshPermissions]);
+  }, [needsMacPermissions, refreshPermissions]);
 
   // Attach HUD event listener BEFORE fetching bootstrap state so zero startup events are lost.
   useEffect(() => {
@@ -1757,14 +1772,8 @@ export default function App() {
     setShowSettings(true);
   }, []);
 
-  const welcomeFlowRef = useRef<WelcomeFlowHandle | null>(null);
   const onboardingActive = Boolean(
     settings && settings.onboardingCompleted === false && !showSettings
-  );
-
-  const detectedMcpClientNames = useMemo(
-    () => mcpClients.filter((c) => c.detected && !c.configured).map((c) => c.name),
-    [mcpClients]
   );
 
   const handleCompleteOnboarding = useCallback(() => {
@@ -1839,8 +1848,19 @@ export default function App() {
   );
 
   const handleSubmitPrompt = useCallback(
-    async (text?: string, contextOverride?: ContextOverride | null) => {
+    async (
+      text?: string,
+      contextOverride?: ContextOverride | null,
+      opts?: { bypassHudHelp?: boolean }
+    ) => {
       try {
+        if (!opts?.bypassHudHelp && !contextOverride && text?.trim()) {
+          const help = matchHudFeatureHelp(text, settings, focusedWindow?.appName);
+          if (help) {
+            setCards((prev) => [help.card, ...prev].slice(0, 40));
+            return;
+          }
+        }
         const flagged =
           flaggedExcerptsRef.current.length > 0 || callActiveRef.current
             ? formatFlaggedContext()
@@ -1855,18 +1875,7 @@ export default function App() {
         throw err;
       }
     },
-    [formatFlaggedContext, notify]
-  );
-
-  const handlePromptBarSubmit = useCallback(
-    async (text?: string, contextOverride?: ContextOverride | null) => {
-      if (onboardingActive && text?.trim() && welcomeFlowRef.current) {
-        welcomeFlowRef.current.handleUserMessage(text);
-        return;
-      }
-      await handleSubmitPrompt(text, contextOverride);
-    },
-    [handleSubmitPrompt, onboardingActive]
+    [focusedWindow?.appName, formatFlaggedContext, notify, settings]
   );
 
   const handleCopyAgentBrief = useCallback(
@@ -1916,6 +1925,10 @@ export default function App() {
 
   const handleDismissCard = useCallback(
     (id: string) => {
+      if (id.startsWith("hud-help-")) {
+        setCards((prev) => prev.filter((c) => c.id !== id));
+        return;
+      }
       void api.dismissCard(id).catch((err) => {
         notify(`Failed to remove entry: ${String(err)}`);
       });
@@ -2336,6 +2349,76 @@ export default function App() {
 
   const handleCardAction = useCallback(
     async (card: HudCard, action: HudCardAction) => {
+      const helpAction = parseHudHelpActionPayload(action.payload);
+      if (helpAction) {
+        if (helpAction.kind === "open") {
+          setSettingsInitialTab(helpAction.tab);
+          setSettingsInitialSettingId(helpAction.settingId);
+          setSettingsJumpNonce((n) => n + 1);
+          setShowSettings(true);
+          return;
+        }
+        if (helpAction.kind === "toggle") {
+          if (!settings) return;
+          const spec = getHudQuickToggleSpec(helpAction.settingId);
+          if (!spec) return;
+          const updated = spec.apply(settings, helpAction.nextValue);
+          setSettings(updated);
+          try {
+            const saved = await api.updateSettings(updated);
+            setSettings(saved);
+            const matchIds = Array.isArray(card.metadata?.hudHelpMatchIds)
+              ? (card.metadata?.hudHelpMatchIds as string[])
+              : [helpAction.settingId];
+            const rebuiltMatches = matchIds
+              .map((id) => SETTINGS_SEARCH_INDEX.find((e) => e.id === id))
+              .filter((e): e is (typeof SETTINGS_SEARCH_INDEX)[number] => Boolean(e))
+              .map((entry) => ({
+                entry,
+                score: 10,
+                currentValueLabel: null,
+                toggleSpec: getHudQuickToggleSpec(entry.id),
+              }));
+            const origPrompt =
+              typeof card.metadata?.hudHelpPrompt === "string"
+                ? card.metadata.hudHelpPrompt
+                : "";
+            if (rebuiltMatches.length > 0) {
+              setCards((prev) =>
+                prev.map((c) =>
+                  c.id === card.id
+                    ? {
+                        ...c,
+                        markdown: buildHudHelpCardMarkdown(rebuiltMatches, saved),
+                        actions: buildHudHelpCardActions(
+                          rebuiltMatches[0],
+                          null,
+                          origPrompt,
+                          saved
+                        ),
+                        updatedAt: new Date().toISOString(),
+                      }
+                    : c
+                )
+              );
+            }
+            notify(
+              `${spec.label} turned ${helpAction.nextValue ? "on" : "off"}`
+            );
+          } catch (err) {
+            setSettings(settings);
+            notify(`Failed to update ${spec.label}: ${String(err)}`);
+          }
+          return;
+        }
+        if (helpAction.kind === "askScreen") {
+          setCards((prev) => prev.filter((c) => c.id !== card.id));
+          await handleSubmitPrompt(helpAction.prompt, null, {
+            bypassHudHelp: true,
+          });
+          return;
+        }
+      }
       if (action.kind === "copy") {
         // Clipboard write already ran in HudCardItem; notify backend/MCP listeners silently.
         void api.triggerCardAction(card.id, action.id).catch(() => {});
@@ -2355,7 +2438,7 @@ export default function App() {
         notify(String(err));
       }
     },
-    [handleToggleVoice, notify]
+    [handleSubmitPrompt, handleToggleVoice, notify, settings]
   );
 
   const handleSpeakCard = useCallback(
@@ -2800,6 +2883,9 @@ export default function App() {
       return modeCards;
     }
     return modeCards.filter((card) => {
+      if (card.source === "hud-help") {
+        return true;
+      }
       if (
         card.status === "streaming" &&
         (card.source === "ask-listening" || card.source === "live-dictation")
@@ -3352,11 +3438,9 @@ export default function App() {
                   data-testid="scenario-badge"
                   title={toolRoute.reason}
                   className={`shrink-0 rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium capitalize ${
-                    toolRoute.scenario === "interview"
-                      ? "border-purple-400/35 bg-purple-500/15 text-purple-200"
-                      : toolRoute.scenario === "meeting"
-                        ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
-                        : "border-amber-400/35 bg-amber-500/15 text-amber-200"
+                    toolRoute.scenario === "meeting"
+                      ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                      : "border-amber-400/35 bg-amber-500/15 text-amber-200"
                   }`}
                 >
                   {toolRoute.scenario}
@@ -4117,6 +4201,8 @@ export default function App() {
                 <LazySettingsDrawer
                   settings={settings}
                   initialTab={settingsInitialTab}
+                  initialSettingId={settingsInitialSettingId}
+                  initialSettingNonce={settingsJumpNonce}
                   dashcamStatus={dashcamStatus}
                   alwaysOnVoice={alwaysOnVoice}
                   permissions={permissions}
@@ -4154,7 +4240,7 @@ export default function App() {
                   </Suspense>
                 )}
 
-                {/* Live Transcript Drawer (composable tool, toggled via Tool Dock or auto-opened in Meeting/Interview) */}
+                {/* Live Transcript Drawer (composable tool, toggled via Tool Dock or auto-opened in Meeting/Call) */}
                 <TranscriptDrawer
                   active={transcriptOpen}
                   expandToFill={
@@ -4210,26 +4296,14 @@ export default function App() {
                   <div className="hud-scroll min-h-0 min-w-0 flex-1 space-y-2.5 overflow-x-hidden overflow-y-auto px-3 py-3 select-text">
                   {onboardingActive ? (
                     <WelcomeFlow
-                      ref={welcomeFlowRef}
                       permissions={permissions}
-                      voiceState={voiceState}
                       primaryNeedsApiKey={primaryNeedsApiKey}
-                      pttHotkeyLabel={hotkeyLabels.ptt}
-                      captureAskHotkeyLabel={hotkeyLabels.captureAsk}
-                      orcaSessionLabel={orcaSessions[0]?.label ?? null}
-                      detectedMcpClientNames={detectedMcpClientNames}
+                      sttModelId={settings?.stt.model}
+                      sttStreamingModelId={settings?.stt.streamingModel}
+                      embeddedLlmModelId={settings?.anchorPill?.localModel?.model}
                       onRequestPermission={handleRequestPermission}
                       onRestartApp={handleRestartApp}
-                      onTryVoice={() => void handleToggleDictateVoice()}
-                      onTryScreenAsk={(prompt) => handleQuickPrompt(prompt)}
-                      onTryCalls={handleToggleTranscriptTool}
-                      onUseOrcaSession={
-                        orcaSessions[0]
-                          ? () => handleSelectTarget("orcaTerminal", orcaSessions[0])
-                          : undefined
-                      }
                       onOpenModelSettings={handleOpenModelSettings}
-                      onOpenAgentsSettings={handleOpenAgentsSettings}
                       onComplete={handleCompleteOnboarding}
                     />
                   ) : (
@@ -4562,41 +4636,38 @@ export default function App() {
                 </div>
                 )}
 
-                {/* Universal Bottom Prompt Bar — always available across all composable tools */}
-                <PromptBar
-                  voiceState={voiceState}
-                  callActive={transcriptOpen}
-                  flaggedCount={flaggedExcerpts.length}
-                  activeTargetKind={settings?.activeTarget.kind}
-                  isStreaming={isStreaming}
-                  pttHotkeyLabel={hotkeyLabels.ptt}
-                  sendAskHotkeyLabel={
-                    activeAskListeningCard || !dictateArmed
-                      ? hotkeyLabels.sendAsk
-                      : undefined
-                  }
-                  captureAskHotkeyLabel={hotkeyLabels.captureAsk}
-                  copyBriefHotkeyLabel={hotkeyLabels.copyBrief}
-                  shortcutBadgesVisible={shortcutBadgesVisible}
-                  askSendKeyword={
-                    activeAskListeningCard || !dictateArmed
-                      ? activeSendKeywords.join(", ") || null
-                      : null
-                  }
-                  codePresets={codePresets}
-                  activePresetId={settings?.activePresetId}
-                  placeholderOverride={
-                    onboardingActive
-                      ? `Reply or ask what ${BRAND.name} can do...`
-                      : undefined
-                  }
-                  onToggleVoice={handleToggleVoice}
-                  onSubmitPrompt={handlePromptBarSubmit}
-                  onCopyAgentBrief={handleCopyAgentBrief}
-                  onCancelStream={handleCancelStream}
-                  onSelectPreset={handleSelectPreset}
-                  onClearFlags={handleClearFlags}
-                />
+                {/* Universal Bottom Prompt Bar — hidden during Setup Checklist onboarding */}
+                {!onboardingActive && (
+                  <PromptBar
+                    voiceState={voiceState}
+                    callActive={transcriptOpen}
+                    flaggedCount={flaggedExcerpts.length}
+                    activeTargetKind={settings?.activeTarget.kind}
+                    isStreaming={isStreaming}
+                    pttHotkeyLabel={hotkeyLabels.ptt}
+                    sendAskHotkeyLabel={
+                      activeAskListeningCard || !dictateArmed
+                        ? hotkeyLabels.sendAsk
+                        : undefined
+                    }
+                    captureAskHotkeyLabel={hotkeyLabels.captureAsk}
+                    copyBriefHotkeyLabel={hotkeyLabels.copyBrief}
+                    shortcutBadgesVisible={shortcutBadgesVisible}
+                    askSendKeyword={
+                      activeAskListeningCard || !dictateArmed
+                        ? activeSendKeywords.join(", ") || null
+                        : null
+                    }
+                    codePresets={codePresets}
+                    activePresetId={settings?.activePresetId}
+                    onToggleVoice={handleToggleVoice}
+                    onSubmitPrompt={handleSubmitPrompt}
+                    onCopyAgentBrief={handleCopyAgentBrief}
+                    onCancelStream={handleCancelStream}
+                    onSelectPreset={handleSelectPreset}
+                    onClearFlags={handleClearFlags}
+                  />
+                )}
 
                 {/* Dedicated Deep-Dive Reader Pop-Up Section for Clicked Transcript Parts */}
                 {activeInspect && (

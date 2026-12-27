@@ -221,6 +221,7 @@ struct WhisperPassOutput {
     segments: Vec<WhisperTimedSegment>,
     avg_prob: Option<f32>,
     min_prob: Option<f32>,
+    lazy_vad_ms: f64,
 }
 
 struct WhisperInferenceOutput {
@@ -669,7 +670,7 @@ pub fn streaming_max_tokens_for_samples(sample_count: usize) -> i32 {
 }
 
 /// Fine-grained execution options for `transcribe_embedded_whisper_pcm_configured`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WhisperTranscribeOptions {
     /// Use the fast live-streaming model (Dual-Model mode) instead of the primary model.
     pub use_streaming_model: bool,
@@ -1215,6 +1216,7 @@ fn run_whisper_pass_locked(
                 segments: Vec::new(),
                 avg_prob: None,
                 min_prob: None,
+                lazy_vad_ms: 0.0,
             });
         }
         return Err(anyhow!("Whisper transcription failed: {err}"));
@@ -1226,6 +1228,7 @@ fn run_whisper_pass_locked(
             segments: Vec::new(),
             avg_prob: None,
             min_prob: None,
+            lazy_vad_ms: 0.0,
         });
     }
 
@@ -1255,6 +1258,7 @@ fn run_whisper_pass_locked(
     let mut token_prob_sum = 0.0f64;
     let mut token_prob_count = 0usize;
     let mut min_token_prob = f32::INFINITY;
+    let mut lazy_vad_ms = 0.0f64;
     for segment in state.as_iter() {
         let no_speech_prob = segment.no_speech_probability();
         if no_speech_prob >= 0.72 {
@@ -1329,11 +1333,13 @@ fn run_whisper_pass_locked(
                         // Lazy Silero fallback ONLY when energy frames fail (e.g. ultra-quiet USB
                         // mics) so fast streaming passes skip 20-65ms full-clip CPU VAD while
                         // still preserving quiet speech and dropping silent hallucinations.
+                        let lazy_vad_t0 = Instant::now();
                         let lazy_silero_speech = crate::silero_vad::has_human_speech(
                             seg_slice,
                             crate::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
                             2,
                         );
+                        lazy_vad_ms += lazy_vad_t0.elapsed().as_secs_f64() * 1000.0;
                         if lazy_silero_speech != Some(true) {
                             continue;
                         }
@@ -1526,6 +1532,7 @@ fn run_whisper_pass_locked(
         segments: timed_segments,
         avg_prob,
         min_prob,
+        lazy_vad_ms,
     })
 }
 
@@ -1656,7 +1663,9 @@ fn run_whisper_inference_inner(
         abort_flag,
         vad_analysis.as_ref(),
     )?;
-    let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+    let pass_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+    let total_vad_ms = vad_ms + final_pass.lazy_vad_ms;
+    let decode_ms = (pass_ms - final_pass.lazy_vad_ms).max(0.0);
     engine.touch();
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1664,7 +1673,7 @@ fn run_whisper_inference_inner(
         text: final_pass.text,
         segments: final_pass.segments,
         elapsed_ms,
-        vad_ms,
+        vad_ms: total_vad_ms,
         lock_wait_ms,
         decode_ms,
         avg_prob: final_pass.avg_prob,

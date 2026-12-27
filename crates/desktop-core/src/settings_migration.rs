@@ -1,8 +1,8 @@
-//! Idempotent schema migrations (v1 -> v8) and startup safety resets for `AppSettings`.
+//! Idempotent schema migrations (v1 -> v9) and startup safety resets for `AppSettings`.
 
 use shared_types::{AppSettings, PromptPreset, SttProviderKind};
 
-/// Applies idempotent schema migrations (v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7 -> v8) and startup
+/// Applies idempotent schema migrations (v1 -> v2 -> ... -> v9) and startup
 /// safety resets to a loaded `AppSettings` instance. Returns `true` if any field was modified.
 pub fn migrate_settings_in_place_with_model(
     settings: &mut AppSettings,
@@ -110,6 +110,41 @@ pub fn migrate_settings_in_place_with_model(
         dirty = true;
     }
 
+    // One-time migration for v9: retire the built-in "Interview Assistant" preset and
+    // "Interview Question Watcher" trigger rule so Ask HUD defaults to general screen Q&A.
+    if settings.settings_version < 9 {
+        settings.presets.retain(|p| p.id != "interview");
+        if !settings.presets.iter().any(|p| p.id == "general") {
+            settings.presets.insert(
+                0,
+                PromptPreset {
+                    id: "general".to_string(),
+                    name: "General Screen Helper".to_string(),
+                    system_prompt: "You are a fast, helpful on-screen HUD assistant. Be concise, accurate, and directly answer based on the visible screen context.".to_string(),
+                    default_user_prompt: "Summarize what is on my screen and highlight anything actionable.".to_string(),
+                },
+            );
+        }
+        if settings.active_preset_id == "interview"
+            || !settings
+                .presets
+                .iter()
+                .any(|p| p.id == settings.active_preset_id)
+        {
+            settings.active_preset_id = "general".to_string();
+        }
+        settings
+            .trigger_rules
+            .retain(|r| r.id != "interview-question");
+        for rule in &mut settings.trigger_rules {
+            if rule.preset_id.as_deref() == Some("interview") {
+                rule.preset_id = Some("general".to_string());
+            }
+        }
+        settings.settings_version = 9;
+        dirty = true;
+    }
+
     if !settings.presets.iter().any(|p| p.id == "call-copilot") {
         settings.presets.push(PromptPreset {
             id: "call-copilot".to_string(),
@@ -133,13 +168,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrates_v1_through_v8_and_is_idempotent_afterward() {
+    fn migrates_v1_through_v9_and_is_idempotent_afterward() {
         let mut s = AppSettings {
             settings_version: 1,
             click_through: true,
             speak_agent_replies: true,
+            active_preset_id: "interview".to_string(),
             ..Default::default()
         };
+        s.presets.insert(
+            0,
+            PromptPreset {
+                id: "interview".to_string(),
+                name: "Interview Assistant".to_string(),
+                system_prompt: "coach".to_string(),
+                default_user_prompt: "answer".to_string(),
+            },
+        );
         s.stt.provider = SttProviderKind::AppleSpeech;
         s.hotkeys.toggle_hud = "CommandOrControl+Shift+Space".to_string();
         s.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
@@ -151,9 +196,12 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(s.settings_version, 8);
+        assert_eq!(s.settings_version, 9);
         assert!(!s.click_through);
         assert!(!s.speak_agent_replies);
+        assert_eq!(s.active_preset_id, "general");
+        assert!(!s.presets.iter().any(|p| p.id == "interview"));
+        assert!(!s.trigger_rules.iter().any(|r| r.id == "interview-question"));
         assert_eq!(s.stt.provider, SttProviderKind::LocalWhisper);
         assert_eq!(s.stt.model, "large-v3-turbo-q8_0");
         assert_eq!(s.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
@@ -161,7 +209,7 @@ mod tests {
         assert!(s.hotkeys.paste_screenshot.is_empty());
         assert_eq!(s.stt.ask_send_keyword, "submit, send, send it");
 
-        // Second pass is a strict no-op, even after explicit user opt-in at v8.
+        // Second pass is a strict no-op, even after explicit user opt-in at v9.
         s.speak_agent_replies = true;
         assert!(!migrate_settings_in_place_with_model(
             &mut s,

@@ -90,6 +90,11 @@ pub const MIN_SPEECH_AFTER_RESUME_SAMPLES: usize = 4_000;
 /// dictation runs a single primary-model (`large-v3-turbo`, beam=3) pause-polish pass while the
 /// streaming model is parked asleep.
 pub const PAUSE_POLISH_SILENCE_SAMPLES: usize = 12_800;
+/// Maximum silence after `last_speech_sample` (1.8 s at 16 kHz) during which Smart Turn defers
+/// starting a timed auto-submit countdown while waiting for an eligible dual-model `pause_polish`
+/// pass to finish. Bounds deferral so a noisy room that prevents streaming from parking can never
+/// stall auto-submit indefinitely.
+pub const PAUSE_POLISH_DEFER_MAX_SILENCE_SAMPLES: usize = PAUSE_POLISH_SILENCE_SAMPLES + 16_000;
 
 /// Computes `(peak, rms)` amplitude of a 16kHz mono PCM slice.
 pub fn pcm_peak_and_rms(pcm: &[f32]) -> (f32, f32) {
@@ -1698,13 +1703,15 @@ impl LiveDictationEngine {
     }
 
     fn has_speech(&self, pcm: &[f32]) -> bool {
-        if self.scan_speech_bounds(pcm, 0).is_some() {
-            return true;
+        if self.use_silero_vad {
+            if !self.silero_prefloor_met(pcm) {
+                return false;
+            }
+            if let Some(is_speech) = self.silero_has_human_speech(pcm, 2) {
+                return is_speech;
+            }
         }
-        if self.use_silero_vad && self.silero_prefloor_met(pcm) {
-            return self.silero_has_human_speech(pcm, 2) == Some(true);
-        }
-        false
+        self.scan_speech_bounds(pcm, 0).is_some()
     }
 
     fn is_idle_silence(&self, pcm: &[f32]) -> bool {
@@ -2285,6 +2292,26 @@ impl LiveDictationEngine {
         Some(window)
     }
 
+    /// Same as [`Self::slice_window_from`], returning relative `(start, end)` bounds into
+    /// `pcm_slice` so callers can trim an owned `Vec<f32>` in place without cloning the full
+    /// audio window before Whisper inference.
+    pub fn slice_window_bounds_from(
+        &mut self,
+        base_sample: usize,
+        pcm_slice: &[f32],
+    ) -> Option<(usize, usize)> {
+        let win = self.slice_window_from(base_sample, pcm_slice)?;
+        let sample_count = base_sample.saturating_add(pcm_slice.len());
+        let rel_start = self
+            .window_start_sample
+            .max(base_sample)
+            .min(sample_count)
+            - base_sample;
+        let rel_end = rel_start.saturating_add(win.len()).min(pcm_slice.len());
+        debug_assert_eq!(win.len(), rel_end - rel_start);
+        Some((rel_start, rel_end))
+    }
+
     /// Convenience wrapper over `slice_window_from(0, pcm_16k)` when the full recording slice is available.
     pub fn slice_window<'a>(&mut self, pcm_16k: &'a [f32]) -> Option<&'a [f32]> {
         self.slice_window_from(0, pcm_16k)
@@ -2293,6 +2320,62 @@ impl LiveDictationEngine {
     /// Returns true if `pcm` contains sustained human speech frames above this engine's noise gate.
     pub fn has_speech_in_slice(&self, pcm: &[f32]) -> bool {
         self.has_speech(pcm)
+    }
+
+    /// Returns `true` when Silero VAD is enabled on this engine and a VAD backend is registered.
+    pub fn uses_silero_vad(&self) -> bool {
+        self.use_silero_vad && self.vad_backend.or_else(default_vad_backend).is_some()
+    }
+
+    /// Returns `true` if `pcm_with_context[target_offset..]` contains sustained human speech,
+    /// using `pcm_with_context[..target_offset]` strictly as Silero LSTM warmup context so
+    /// speech from earlier in the buffer never leaks into a quiet recent poll tick.
+    pub fn has_speech_in_tail(&self, pcm_with_context: &[f32], target_offset: usize) -> bool {
+        let target = target_offset.min(pcm_with_context.len());
+        let tail = &pcm_with_context[target..];
+        if tail.is_empty() {
+            return false;
+        }
+        if self.use_silero_vad {
+            if !self.silero_prefloor_met(tail) {
+                return false;
+            }
+            if let Some(bounds) = self.silero_speech_bounds_in_range(pcm_with_context, 0, target) {
+                return bounds.is_some();
+            }
+        }
+        self.scan_speech_bounds(tail, 0).is_some()
+    }
+
+    /// Returns `true` when this engine still has an unattempted dual-model `pause_polish` pass
+    /// pending for the current utterance (within the 24s polish window cap and bounded deferral
+    /// ceiling). Callers use this to defer timed Smart Turn countdowns until after polish runs
+    /// so the visible countdown ring never stalls at `0.0` while Whisper decodes synchronously.
+    pub fn has_pending_pause_polish(&self, sample_count: usize) -> bool {
+        if !self.dual_model
+            || !self.speech_onset_detected
+            || self.pending_resume_onset.is_some()
+        {
+            return false;
+        }
+        let typed = self.typed_text.trim();
+        if typed.is_empty() {
+            return false;
+        }
+        let prefix = self.committed_window_prefix.trim();
+        if !prefix.is_empty() && typed == prefix {
+            return false;
+        }
+        if self.last_speech_sample == 0
+            || self.last_speech_sample <= self.last_pause_polish_attempted_speech_sample
+        {
+            return false;
+        }
+        if sample_count.saturating_sub(self.window_start_sample) > 16_000 * 24 {
+            return false;
+        }
+        sample_count.saturating_sub(self.last_speech_sample)
+            < PAUSE_POLISH_DEFER_MAX_SILENCE_SAMPLES
     }
 
     /// Cheap O(N) energy pre-filter checking whether `pcm` rises above the dead-silence floor
@@ -2402,11 +2485,32 @@ impl LiveDictationEngine {
             return None;
         }
 
-        // Guard against primary-model truncation dropping multiple already-typed words.
+        // Guard against primary-model truncation dropping substantial already-typed speech while
+        // still allowing valid split-word repairs (e.g. small.en "How did this come in for me"
+        // [7 words, 27 chars] -> large-v3-turbo "Run this command for me." [5 words, 24 chars]).
         let typed_words = self.typed_text.split_whitespace().count();
         let curr_words = curr.split_whitespace().count();
         if typed_words >= 3 && curr_words + 1 < typed_words {
-            return None;
+            let prefix = self.committed_window_prefix.trim();
+            let active_typed = if !prefix.is_empty() {
+                self.typed_text
+                    .trim()
+                    .strip_prefix(prefix)
+                    .unwrap_or(self.typed_text.trim())
+                    .trim()
+            } else {
+                self.typed_text.trim()
+            };
+            let active_typed_words = active_typed.split_whitespace().count();
+            let active_curr_words = raw_window.split_whitespace().count();
+            let active_typed_chars = active_typed.chars().count();
+            let active_curr_chars = raw_window.chars().count();
+            let collapsed_to_single_word = active_typed_words >= 3 && active_curr_words < 2;
+            let dropped_too_many_words = active_curr_words * 10 < active_typed_words * 6;
+            let dropped_too_many_chars = active_curr_chars * 10 < active_typed_chars * 6;
+            if collapsed_to_single_word || dropped_too_many_words || dropped_too_many_chars {
+                return None;
+            }
         }
 
         let detailed =
@@ -2982,29 +3086,47 @@ mod tests {
     fn slice_window_from_matches_full_slice_window_across_rollover() {
         let mut full_engine = LiveDictationEngine::new(false);
         let mut suffix_engine = LiveDictationEngine::new(false);
+        let mut bounds_engine = LiveDictationEngine::new(false);
 
-        // Build 26 seconds of synthetic active speech.
+        // Build 26 seconds of synthetic active speech with leading + trailing silence.
         let total = 16_000 * 26;
         let pcm: Vec<f32> = (0..total)
-            .map(|i| ((i as f32) * 0.1).sin() * 0.25)
+            .map(|i| {
+                if i < 12_000 || i > total - 16_000 {
+                    0.0
+                } else {
+                    ((i as f32) * 0.1).sin() * 0.25
+                }
+            })
             .collect();
 
         for step in (8_000..=total).step_by(32_000) {
             let w_full = full_engine.slice_window(&pcm[..step]).map(|s| s.to_vec());
             let base = suffix_engine.window_start_sample.min(step);
+            let slice = &pcm[base..step];
             let w_suffix = suffix_engine
-                .slice_window_from(base, &pcm[base..step])
+                .slice_window_from(base, slice)
                 .map(|s| s.to_vec());
+            let w_bounds = bounds_engine
+                .slice_window_bounds_from(base, slice)
+                .map(|(s, e)| slice[s..e].to_vec());
             assert_eq!(w_full, w_suffix, "mismatch at step {step}");
+            assert_eq!(w_full, w_bounds, "bounds mismatch at step {step}");
             assert_eq!(
                 full_engine.window_start_sample,
                 suffix_engine.window_start_sample
             );
+            assert_eq!(
+                full_engine.window_start_sample,
+                bounds_engine.window_start_sample
+            );
             if w_full.is_some() {
                 full_engine.typed_text = format!("spoken at {step}");
                 suffix_engine.typed_text = format!("spoken at {step}");
+                bounds_engine.typed_text = format!("spoken at {step}");
                 full_engine.last_transcribed_samples = step;
                 suffix_engine.last_transcribed_samples = step;
+                bounds_engine.last_transcribed_samples = step;
             }
         }
     }
@@ -3622,6 +3744,208 @@ mod tests {
         assert!(engine.plan_pause_polish_diff("Updated.").is_none());
         // Blank/noise hallucination is rejected.
         assert!(engine.plan_pause_polish_diff("[BLANK_AUDIO]").is_none());
+    }
+
+    #[test]
+    fn pause_polish_allows_split_word_merges_while_blocking_truncations() {
+        let mut engine = LiveDictationEngine::new(true);
+        engine.speech_onset_detected = true;
+        engine.typed_text = "How did this come in for me".to_string();
+        engine.last_transcript = engine.typed_text.clone();
+        engine.prev_transcript = engine.typed_text.clone();
+        engine.stable_same_passes = 1;
+        engine.last_speech_sample = 24_000;
+        engine.last_transcribed_samples = 30_699;
+
+        // Repro #5: small.en split "Run" -> "How did" and "command" -> "come in" (7 words ->
+        // 5 words, 27 -> 24 chars = 89% char retention). Primary-model polish MUST apply!
+        let plan = engine
+            .plan_pause_polish_diff("Run this command for me.")
+            .expect("split-word repair by primary model must not be rejected as truncation");
+        let (bs, insert) = plan.delta.expect("expected in-place repair delta");
+        assert_eq!(
+            apply_tail_edit(&engine.typed_text, bs, &insert),
+            "Run this command for me."
+        );
+
+        // Multi-word semantic split repair ("park tree" -> "worktree", "clip it" -> "clippy")
+        // drops 2 words while retaining >85% of characters -> accepted cleanly.
+        engine.typed_text = "check the park tree and run cargo clip it".to_string();
+        let repair_plan = engine
+            .plan_pause_polish_diff("check the worktree and run cargo clippy")
+            .expect("semantic split-word repair should be accepted");
+        let (bs, insert) = repair_plan.delta.expect("expected split-word repair delta");
+        assert_eq!(
+            apply_tail_edit(&engine.typed_text, bs, &insert),
+            "check the worktree and run cargo clippy"
+        );
+
+        // Genuine truncation (>40% of active words/chars dropped) is still rejected!
+        engine.typed_text = "I want to check the whole repo and run all tests".to_string();
+        assert!(engine.plan_pause_polish_diff("I want to check").is_none());
+    }
+
+    #[test]
+    fn has_speech_in_slice_trusts_silero_over_loud_non_speech_breaths_and_clicks() {
+        // Repro #6: post-sentence sigh/exhale/desk-bump (`peak=0.450, rms=0.080, vad=0.091`)
+        // exceeded raw energy thresholds and falsely triggered `polish_watch_handle` to abort
+        // `large-v3-turbo` pause-polish mid-encode (`whisper_full_with_state: failed to encode`).
+        fn mock_available() -> bool {
+            true
+        }
+        fn mock_no_bounds(
+            _slice: &[f32],
+            _min_rel: usize,
+            _min_frames: usize,
+        ) -> Option<Option<(usize, usize)>> {
+            Some(None)
+        }
+        fn mock_full_bounds(
+            slice: &[f32],
+            min_rel: usize,
+            _min_frames: usize,
+        ) -> Option<Option<(usize, usize)>> {
+            Some(Some((min_rel, slice.len())))
+        }
+        fn mock_silero_rejects_breath(_slice: &[f32], _min_frames: usize) -> Option<bool> {
+            Some(false)
+        }
+        fn mock_silero_accepts_speech(_slice: &[f32], _min_frames: usize) -> Option<bool> {
+            Some(true)
+        }
+
+        let loud_sigh = vec![0.12f32; 4_096];
+        let quiet_speech = vec![0.004f32; 4_096];
+        let dead_silence = vec![0.0001f32; 4_096];
+
+        // With Silero VAD enabled, loud non-speech breath/sigh/bump must NOT report speech!
+        let engine_non_speech = LiveDictationEngine::new(true)
+            .with_silero_vad(true)
+            .with_vad_backend(VadBackend {
+                is_available: mock_available,
+                speech_sample_bounds_from: mock_no_bounds,
+                has_human_speech: mock_silero_rejects_breath,
+            });
+        assert!(
+            !engine_non_speech.has_speech_in_slice(&loud_sigh),
+            "Silero non-speech decision must override raw energy so breaths never abort pause-polish"
+        );
+
+        // Real speech (even quiet USB-mic speech below raw energy threshold) still triggers immediately.
+        let engine_speech = LiveDictationEngine::new(true)
+            .with_silero_vad(true)
+            .with_vad_backend(VadBackend {
+                is_available: mock_available,
+                speech_sample_bounds_from: mock_full_bounds,
+                has_human_speech: mock_silero_accepts_speech,
+            });
+        assert!(engine_speech.has_speech_in_slice(&quiet_speech));
+        // Dead silence short-circuits before Silero.
+        assert!(!engine_speech.has_speech_in_slice(&dead_silence));
+
+        // Without Silero VAD, energy fallback still detects loud speech cleanly.
+        let engine_energy_only = LiveDictationEngine::new(true).with_silero_vad(false);
+        assert!(engine_energy_only.has_speech_in_slice(&loud_sigh));
+    }
+
+    #[test]
+    fn has_speech_in_tail_scopes_silero_to_target_tail_and_rejects_breaths() {
+        fn mock_available() -> bool {
+            true
+        }
+        fn mock_speech_only_in_warmup(
+            slice: &[f32],
+            min_rel: usize,
+            _min_frames: usize,
+        ) -> Option<Option<(usize, usize)>> {
+            // Simulate speech in `[0..4096]` (warmup) and non-speech room tone in `[4096..]`.
+            let speech_end = 4_096.min(slice.len());
+            if min_rel < speech_end {
+                Some(Some((min_rel, speech_end)))
+            } else {
+                Some(None)
+            }
+        }
+        fn mock_speech_in_tail(
+            slice: &[f32],
+            min_rel: usize,
+            _min_frames: usize,
+        ) -> Option<Option<(usize, usize)>> {
+            if slice.len().saturating_sub(min_rel) >= 1_024 {
+                Some(Some((min_rel, slice.len())))
+            } else {
+                Some(None)
+            }
+        }
+        fn mock_silero_true(_slice: &[f32], _min_frames: usize) -> Option<bool> {
+            Some(true)
+        }
+
+        // Buffer: 256 ms prior speech warmup + 96 ms loud non-speech exhale/room-tone tail.
+        let mut buf = vec![0.10f32; 4_096];
+        buf.extend(std::iter::repeat_n(0.03f32, 1_536));
+
+        let engine_warmup_only = LiveDictationEngine::new(true)
+            .with_silero_vad(true)
+            .with_vad_backend(VadBackend {
+                is_available: mock_available,
+                speech_sample_bounds_from: mock_speech_only_in_warmup,
+                has_human_speech: mock_silero_true,
+            });
+        assert!(engine_warmup_only.uses_silero_vad());
+        assert!(
+            !engine_warmup_only.has_speech_in_tail(&buf, 4_096),
+            "speech inside leading warmup context must not trigger on a non-speech recent tail"
+        );
+
+        let engine_real_tail = LiveDictationEngine::new(true)
+            .with_silero_vad(true)
+            .with_vad_backend(VadBackend {
+                is_available: mock_available,
+                speech_sample_bounds_from: mock_speech_in_tail,
+                has_human_speech: mock_silero_true,
+            });
+        assert!(engine_real_tail.has_speech_in_tail(&buf, 4_096));
+
+        // Dead silence tail short-circuits without calling Silero.
+        let mut silent_tail = vec![0.10f32; 4_096];
+        silent_tail.extend(std::iter::repeat_n(0.0001f32, 1_536));
+        assert!(!engine_real_tail.has_speech_in_tail(&silent_tail, 4_096));
+    }
+
+    #[test]
+    fn has_pending_pause_polish_defers_smart_turn_until_polish_attempted_and_respects_cap() {
+        let mut engine = LiveDictationEngine::new(true).with_silero_vad(false);
+        let mut pcm = vec![0.10f32; 24_000];
+        pcm.extend(std::iter::repeat_n(0.0f32, 6_400)); // 400 ms silence
+        assert!(engine.slice_window(&pcm).is_some());
+        let p1 = engine.plan_pass(pcm.len(), "Run this command for me").unwrap();
+        engine.commit_pass(&p1, p1.delta.is_some());
+        let p2 = engine.plan_pass(pcm.len(), "Run this command for me").unwrap();
+        engine.commit_pass(&p2, p2.delta.is_some());
+
+        // At 400 ms silence before pause-polish has run, dual-model polish is pending.
+        assert!(engine.has_pending_pause_polish(pcm.len()));
+
+        // Bounded deferral safety cap: past `PAUSE_POLISH_DEFER_MAX_SILENCE_SAMPLES`, never stall.
+        assert!(
+            !engine.has_pending_pause_polish(
+                engine.last_speech_sample + PAUSE_POLISH_DEFER_MAX_SILENCE_SAMPLES
+            )
+        );
+
+        // Once pause-polish runs at >= 800 ms silence, deferral clears immediately.
+        pcm.extend(std::iter::repeat_n(0.0f32, 9_600)); // total 1000 ms silence
+        assert!(engine.slice_window(&pcm).is_none());
+        assert!(engine.plan_pause_polish_from(0, &pcm).is_some());
+        assert!(!engine.has_pending_pause_polish(pcm.len()));
+
+        // Single-model engines never defer for pause-polish.
+        let mut single = LiveDictationEngine::new(false).with_silero_vad(false);
+        single.speech_onset_detected = true;
+        single.typed_text = "Run this command for me".to_string();
+        single.last_speech_sample = 24_000;
+        assert!(!single.has_pending_pause_polish(30_400));
     }
 
     #[test]

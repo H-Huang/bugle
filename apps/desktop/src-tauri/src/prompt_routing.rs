@@ -689,11 +689,18 @@ pub(crate) fn spawn_route_prompt_with_capture(
         };
         let prompt_text = explicit_prompt.clone().unwrap_or(default_prompt);
 
+        let resolved_preset_id = effective_preset.unwrap_or(&settings.active_preset_id);
         let card_title = card_title_override.unwrap_or_else(|| match target_cfg.kind {
             AgentTargetKind::DirectVlm if is_record_qa => {
                 format!("Record · Q&A ({})", settings.primary_model.model)
             }
-            AgentTargetKind::DirectVlm => format!("{preset_name} · {}", settings.primary_model.model),
+            AgentTargetKind::DirectVlm => {
+                if resolved_preset_id == "general" || preset_name == "HUD Assistant" {
+                    format!("Ask HUD · {}", settings.primary_model.model)
+                } else {
+                    format!("{preset_name} · {}", settings.primary_model.model)
+                }
+            }
             AgentTargetKind::FocusedAppPaste => "Dictated to App".to_string(),
             AgentTargetKind::FocusedAppAiDraft => {
                 format!("AI Draft → Input · {}", settings.primary_model.model)
@@ -1062,6 +1069,14 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     effective_system_prompt.push_str(
                         "\n\nSpoken-reply mode is active: the user is listening aloud so they can understand without reading.\n- Jump straight into the real answer, explanation, or concrete example in 2-4 crisp, natural spoken sentences.\n- NEVER narrate browser chrome or state the obvious ('You're looking at a webpage in Google Chrome...', 'There is a sidebar...', 'If you need help, feel free to ask!').\n- NEVER just reword/parrot a highlighted quote or read back a tab title — actually explain how/why it works or what matters.\n- Avoid raw URLs or code syntax in the opening summary; put any code snippets or deep reference bullets below.",
                     );
+                }
+                if let Some(hud_guide) = hud_self_help_context_for_prompt(
+                    &prompt_text,
+                    &settings,
+                    &snapshot.window.app_name,
+                ) {
+                    effective_system_prompt.push_str("\n\n");
+                    effective_system_prompt.push_str(&hud_guide);
                 }
                 let msg = VisionMessage {
                     system_prompt: effective_system_prompt,
@@ -1976,6 +1991,100 @@ async fn ensure_embedded_local_model_ready(
     }
 }
 
+/// Returns a compact, disambiguating Computer HUD context block (including live settings state)
+/// when the user's question touches a HUD-adjacent topic — while explicitly instructing the model
+/// NOT to assume the question is about Computer HUD instead of the focused app on screen.
+pub(crate) fn hud_self_help_context_for_prompt(
+    prompt: &str,
+    settings: &AppSettings,
+    active_app_name: &str,
+) -> Option<String> {
+    let low = prompt.to_ascii_lowercase();
+    const HUD_SELF_HELP_TERMS: &[&str] = &[
+        "computer hud",
+        "hud",
+        "auto-submi",
+        "auto submi",
+        "autosubmi",
+        "auto-send",
+        "auto send",
+        "autosend",
+        "switch-to-submi",
+        "switch to submi",
+        "smart turn",
+        "always-on",
+        "always on",
+        "voice type",
+        "voice typing",
+        "dictation",
+        "voice lock",
+        "voiceprint",
+        "stealth mode",
+        "anchor pill",
+        "dashcam",
+        "privacy guard",
+        "personal dictionary",
+        "noise gate",
+        "push-to-talk",
+        "push to talk",
+        "active meeting",
+        "spoken replies",
+        "read aloud",
+    ];
+    if !HUD_SELF_HELP_TERMS.iter().any(|term| low.contains(term)) {
+        return None;
+    }
+
+    let focused_app = active_app_name.trim();
+    let app_display = if focused_app.is_empty() {
+        "the currently focused app"
+    } else {
+        focused_app
+    };
+
+    let auto_submit_state = if settings.stt.dictation_auto_submit_enabled {
+        let mode = match settings.stt.dictation_auto_submit_mode {
+            shared_types::DictationAutoSubmitMode::SwitchOnly => "Switch / keyword only",
+            shared_types::DictationAutoSubmitMode::Timed => "Timed countdown + switch",
+        };
+        format!("On ({mode})")
+    } else {
+        "Off".to_string()
+    };
+    let on_off = |b: bool| if b { "On" } else { "Off" };
+
+    Some(format!(
+        "[Optional Disambiguation Context: Computer HUD (the floating overlay running on top of \"{app_display}\")]\n\
+IMPORTANT — Be conservative and do NOT assume the user is asking about Computer HUD:\n\
+1. First determine whether the user is asking about \"{app_display}\", a webpage, form, or code visible on their screen. If so, answer about the screen normally and ignore this block.\n\
+2. Only attribute a behavior to Computer HUD if it matches an active Computer HUD feature below (e.g., voice dictation auto-submitting text inputs while Smart Auto-Submit is On), and NEVER tell the user to open \"{app_display}\"'s settings for a Computer HUD feature.\n\
+3. If the question is genuinely ambiguous (could be \"{app_display}\" / the page on screen OR Computer HUD), clearly address the most likely cause first and add a brief 1-sentence note distinguishing the other.\n\
+\n\
+Live Computer HUD state (active on top of \"{app_display}\"):\n\
+- Always-On Voice Type: {} (automatically pauses during active meetings as \"Paused · Active meeting\", where ⌥Space falls back to Push-to-Talk)\n\
+- Smart Auto-Submit (voice dictation pressing Enter in AI/coding apps like Orca, Antigravity, Claude, ChatGPT, Cursor): {}\n\
+- Smart Auto-Send (Ask Mode): {}\n\
+- Voice Lock (My Voiceprint): {}\n\
+- Stealth Mode (hidden from screen share): {}\n\
+- Speak Ask HUD Replies Aloud: {}\n\
+- Dashcam History: {} · On-page Anchor Pill: {}\n\
+\n\
+Computer HUD Settings paths (cite ONLY if relevant to Computer HUD):\n\
+- Computer HUD → Settings → Voice: Always-On Voice Type, Smart Auto-Submit & Switch-to-Submit, Smart Auto-Send, Voice Lock, Microphone, Noise gate, Personal dictionary, Speak replies aloud.\n\
+- Computer HUD → Settings → Dashcam: Screen & context history, Auto-capture system audio, Ignored audio apps, HUD Window Size, Anchor Pill.\n\
+- Computer HUD → Settings → Privacy: Stealth Mode, Blocked apps (Privacy Guard), Permissions.\n\
+- Computer HUD → Settings → Models & Keys / Shortcuts / Agents & MCP / My Data.",
+        on_off(settings.stt.always_on_voice_type),
+        auto_submit_state,
+        on_off(settings.stt.ask_auto_send_enabled),
+        on_off(settings.stt.owner_voice_lock_enabled),
+        on_off(settings.exclude_from_capture),
+        on_off(settings.speak_agent_replies),
+        on_off(settings.dashcam.enabled),
+        on_off(settings.anchor_pill.enabled),
+    ))
+}
+
 #[cfg(test)]
 mod local_fallback_tests {
     use super::*;
@@ -2016,5 +2125,56 @@ mod local_fallback_tests {
         let (_, truncated) = build_embedded_local_prompt("Be helpful.", &long_input, 80);
         assert!(truncated.ends_with("…[truncated for local model context]"));
         assert!(truncated.chars().count() < 130);
+    }
+
+    #[test]
+    fn injects_hud_self_help_guide_only_for_hud_feature_questions() {
+        let mut settings = AppSettings::default();
+        settings.stt.dictation_auto_submit_enabled = true;
+        settings.stt.always_on_voice_type = true;
+
+        let auto_submission = hud_self_help_context_for_prompt(
+            "Why is there auto submission for my text inputs?",
+            &settings,
+            "Orca",
+        );
+        let text = auto_submission.expect("should inject disambiguation guide for auto submission");
+        assert!(text.contains("do NOT assume the user is asking about Computer HUD"));
+        assert!(text.contains("Orca"));
+        assert!(text.contains("Smart Auto-Submit"));
+        assert!(text.contains("Computer HUD → Settings → Voice"));
+
+        let meeting = hud_self_help_context_for_prompt(
+            "Why did voice pause during my active meeting?",
+            &settings,
+            "Zoom",
+        );
+        assert!(meeting.is_some());
+
+        // Unrelated or generic app-settings/shortcut prompts get zero extra prompt tokens
+        assert!(hud_self_help_context_for_prompt(
+            "Explain this Rust borrow checker error",
+            &settings,
+            "Orca"
+        )
+        .is_none());
+        assert!(hud_self_help_context_for_prompt(
+            "Summarize this pull request",
+            &settings,
+            "Google Chrome"
+        )
+        .is_none());
+        assert!(hud_self_help_context_for_prompt(
+            "Where are settings in Figma?",
+            &settings,
+            "Figma"
+        )
+        .is_none());
+        assert!(hud_self_help_context_for_prompt(
+            "What is the keyboard shortcut to format in VS Code?",
+            &settings,
+            "Code"
+        )
+        .is_none());
     }
 }

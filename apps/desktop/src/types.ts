@@ -50,7 +50,8 @@ export type HudActionKind =
   | "sendToAgent"
   | "runWebhook"
   | "replyByVoice"
-  | "dismiss";
+  | "dismiss"
+  | "custom";
 
 export type VoiceState = "idle" | "listening" | "transcribing" | "error";
 
@@ -400,7 +401,7 @@ export interface SavedDashcamClip {
   frameCount: number;
 }
 
-export type HudScenario = "general" | "coding" | "meeting" | "interview";
+export type HudScenario = "general" | "coding" | "meeting";
 
 export type VoiceHotkeyAction =
   | "dictateApp"
@@ -547,6 +548,10 @@ export interface HudCardContextMetadata {
   autoSendArmedOnly?: boolean | null;
   autoSendStatus?: string | null;
   fastAction?: FastActionCardMetadata | null;
+  hudHelpSettingId?: string | null;
+  hudHelpTab?: string | null;
+  hudHelpPrompt?: string | null;
+  hudHelpMatchIds?: string[] | null;
 }
 
 export interface DictationReproSummary {

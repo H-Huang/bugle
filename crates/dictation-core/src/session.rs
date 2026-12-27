@@ -21,6 +21,15 @@ pub const ASK_AUTO_SEND_AMEND_WINDOW_MS: u64 = 1_800;
 /// Required quiet tail duration (250 ms at 16 kHz) before confirming a spoken trailing send keyword.
 pub const KEYWORD_QUIET_TAIL_SAMPLES: usize = 4_000;
 
+/// Consecutive speech-positive poll ticks required to cancel an already-ticking timed auto-submit
+/// countdown (~80–120 ms at the 40 ms poll cadence), preventing isolated single-tick noise or
+/// breath transients from wiping a live ring and restarting Smart Turn.
+pub const COUNTDOWN_CANCEL_SPEECH_TICKS: u8 = 2;
+
+/// A single poll delta containing at least this many samples (150 ms at 16 kHz) of confirmed
+/// speech cancels a timed countdown immediately without waiting for a second tick.
+pub const COUNTDOWN_CANCEL_IMMEDIATE_SAMPLES: usize = 2_400;
+
 /// Active Smart Auto-Send countdown state for Ask HUD prompts.
 #[derive(Debug, Clone)]
 pub struct AskAutoSendCountdown {
@@ -98,6 +107,7 @@ pub struct AutoSubmitStateMachine<Target, AmendMeta> {
     pub ask_last_eval_text: String,
     pub ask_hold_retry_at_ms: Option<u64>,
     pub ask_countdown: Option<AskAutoSendCountdown>,
+    pub ask_countdown_speech_streak: u8,
     pub ask_amend_prefix: Option<String>,
     pub last_auto_sent_ask: Option<AskAmendWindow<AmendMeta>>,
 
@@ -111,6 +121,7 @@ pub struct AutoSubmitStateMachine<Target, AmendMeta> {
     pub external_last_eval_text: String,
     pub external_hold_retry_at_ms: Option<u64>,
     pub external_countdown: Option<ExternalAutoSubmitCountdown<Target>>,
+    pub external_countdown_speech_streak: u8,
     pub recently_interrupted_external: Option<(ExternalAutoSubmitCountdown<Target>, Instant)>,
     pub last_avg_token_prob: Option<f32>,
 
@@ -132,6 +143,7 @@ impl<Target, AmendMeta> Default for AutoSubmitStateMachine<Target, AmendMeta> {
             ask_last_eval_text: String::new(),
             ask_hold_retry_at_ms: None,
             ask_countdown: None,
+            ask_countdown_speech_streak: 0,
             ask_amend_prefix: None,
             last_auto_sent_ask: None,
             pending_external_keyword: None,
@@ -143,6 +155,7 @@ impl<Target, AmendMeta> Default for AutoSubmitStateMachine<Target, AmendMeta> {
             external_last_eval_text: String::new(),
             external_hold_retry_at_ms: None,
             external_countdown: None,
+            external_countdown_speech_streak: 0,
             recently_interrupted_external: None,
             last_avg_token_prob: None,
             first_user_interaction_at: None,
@@ -169,6 +182,8 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
         self.recently_interrupted_external = None;
         self.ask_hold_retry_at_ms = None;
         self.external_hold_retry_at_ms = None;
+        self.ask_countdown_speech_streak = 0;
+        self.external_countdown_speech_streak = 0;
         if cleared.any() {
             self.suppressed_until_speech = true;
             self.explicit_cancel = true;
@@ -196,6 +211,7 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
         self.ask_last_eval_samples = 0;
         self.ask_last_eval_text.clear();
         self.ask_hold_retry_at_ms = None;
+        self.ask_countdown_speech_streak = 0;
         self.ask_amend_prefix = None;
         self.suppressed_until_speech = false;
         self.ask_countdown.take().is_some()
@@ -216,6 +232,7 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
         self.external_last_eval_text.clear();
         self.last_avg_token_prob = None;
         self.external_hold_retry_at_ms = None;
+        self.external_countdown_speech_streak = 0;
         self.suppressed_until_speech = false;
         self.external_countdown.take().is_some()
     }
@@ -234,12 +251,38 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
         self.ask_last_speech_samples = sample_count;
         self.ask_last_speech_at = Some(now);
         self.ask_hold_retry_at_ms = None;
+        self.ask_countdown_speech_streak = 0;
         let cleared_cd = self.ask_countdown.take().is_some();
         let amend = self.last_auto_sent_ask.take().filter(|prev| {
             now.saturating_duration_since(prev.sent_at).as_millis()
                 < ASK_AUTO_SEND_AMEND_WINDOW_MS as u128
         });
         (cleared_cd, amend)
+    }
+
+    /// Processes a speech-positive Ask HUD poll tick with brief hysteresis when a timed countdown
+    /// is actively ticking. Returns `(confirmed_speech, cleared_countdown, amend_window)`.
+    pub fn on_ask_speech_tick(
+        &mut self,
+        sample_count: usize,
+        recent_samples: usize,
+        now: Instant,
+    ) -> (bool, bool, Option<AskAmendWindow<AmendMeta>>) {
+        if self.ask_countdown.is_some() {
+            self.ask_countdown_speech_streak = self.ask_countdown_speech_streak.saturating_add(1);
+            if self.ask_countdown_speech_streak < COUNTDOWN_CANCEL_SPEECH_TICKS
+                && recent_samples < COUNTDOWN_CANCEL_IMMEDIATE_SAMPLES
+            {
+                return (false, false, None);
+            }
+        }
+        let (cleared_cd, amend) = self.on_ask_speech(sample_count, now);
+        (true, cleared_cd, amend)
+    }
+
+    /// Resets Ask countdown speech-cancel hysteresis on a quiet poll tick.
+    pub fn on_ask_quiet_tick(&mut self) {
+        self.ask_countdown_speech_streak = 0;
     }
 
     /// Clears `last_auto_sent_ask` once the Continue-to-Amend grace window has elapsed silently.
@@ -267,7 +310,38 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
         self.external_last_speech_samples = sample_count;
         self.external_last_speech_at = Some(now);
         self.external_hold_retry_at_ms = None;
+        self.external_countdown_speech_streak = 0;
         self.external_countdown.take().is_some()
+    }
+
+    /// Processes a speech-positive external dictation poll tick with brief hysteresis when a timed
+    /// (`!armed_only`) countdown is actively ticking. Returns `(confirmed_speech, cleared_countdown)`.
+    pub fn on_external_speech_tick(
+        &mut self,
+        sample_count: usize,
+        recent_samples: usize,
+        now: Instant,
+    ) -> (bool, bool) {
+        let timed_countdown_active = self
+            .external_countdown
+            .as_ref()
+            .is_some_and(|cd| !cd.armed_only);
+        if timed_countdown_active {
+            self.external_countdown_speech_streak =
+                self.external_countdown_speech_streak.saturating_add(1);
+            if self.external_countdown_speech_streak < COUNTDOWN_CANCEL_SPEECH_TICKS
+                && recent_samples < COUNTDOWN_CANCEL_IMMEDIATE_SAMPLES
+            {
+                return (false, false);
+            }
+        }
+        let cleared = self.on_external_speech(sample_count, now);
+        (true, cleared)
+    }
+
+    /// Resets external countdown speech-cancel hysteresis on a quiet poll tick.
+    pub fn on_external_quiet_tick(&mut self) {
+        self.external_countdown_speech_streak = 0;
     }
 
     /// Records manual keyboard/mouse interaction during external dictation. Stashes any active
@@ -276,6 +350,7 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
     pub fn on_external_user_interaction(&mut self, now: Instant) -> bool {
         self.first_user_interaction_at.get_or_insert(now);
         self.pending_external_keyword = None;
+        self.external_countdown_speech_streak = 0;
         if let Some(cd) = self.external_countdown.take() {
             self.recently_interrupted_external = Some((cd, now));
             self.suppressed_until_speech = true;
@@ -355,10 +430,15 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
     }
 
     /// Fires and returns an expired non-`armed_only` external auto-submit countdown.
+    /// Defers firing by one tick while `external_countdown_speech_streak > 0` so a user who
+    /// begins speaking on the final poll of the ring still cancels cleanly on the next tick.
     pub fn poll_expired_external_countdown(
         &mut self,
         now: Instant,
     ) -> Option<ExternalAutoSubmitCountdown<Target>> {
+        if self.external_countdown_speech_streak > 0 {
+            return None;
+        }
         let expired = self.external_countdown.as_ref().is_some_and(|cd| {
             !cd.armed_only
                 && now.saturating_duration_since(cd.started_at).as_millis() >= cd.total_ms as u128
@@ -371,7 +451,12 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
     }
 
     /// Fires and returns an expired Ask auto-send countdown.
+    /// Defers firing by one tick while `ask_countdown_speech_streak > 0` so speech onset right
+    /// at timer expiry cancels cleanly instead of firing.
     pub fn poll_expired_ask_countdown(&mut self, now: Instant) -> Option<AskAutoSendCountdown> {
+        if self.ask_countdown_speech_streak > 0 {
+            return None;
+        }
         let expired = self.ask_countdown.as_ref().is_some_and(|cd| {
             now.saturating_duration_since(cd.started_at).as_millis() >= cd.total_ms as u128
         });
@@ -503,5 +588,104 @@ mod tests {
             .expect("should confirm after 250ms quiet tail");
         assert_eq!(confirmed.cleaned_text, "ship it");
         assert!(fsm.pending_external_keyword.is_none());
+    }
+
+    #[test]
+    fn timed_external_countdown_ignores_single_tick_blip_and_cancels_on_sustained_speech() {
+        let mut fsm: AutoSubmitStateMachine<u32, ()> = AutoSubmitStateMachine::new();
+        let t0 = Instant::now();
+        fsm.on_external_speech(16_000, t0);
+        fsm.external_countdown = Some(sample_external_cd(t0, 1_000, false));
+
+        // Single 40 ms blip (640 samples) must NOT cancel the live ring or reset silence.
+        let (confirmed1, cleared1) =
+            fsm.on_external_speech_tick(16_640, 640, t0 + Duration::from_millis(400));
+        assert!(!confirmed1);
+        assert!(!cleared1);
+        assert!(fsm.external_countdown.is_some());
+        assert_eq!(fsm.external_last_speech_at, Some(t0));
+
+        // Next tick is quiet -> streak resets cleanly and ring continues undisturbed.
+        fsm.on_external_quiet_tick();
+        assert_eq!(fsm.external_countdown_speech_streak, 0);
+
+        // Two consecutive speech ticks confirm genuine resumed speech and cancel immediately.
+        let (c_a, cl_a) =
+            fsm.on_external_speech_tick(17_920, 640, t0 + Duration::from_millis(500));
+        assert!(!c_a && !cl_a);
+        let (c_b, cl_b) =
+            fsm.on_external_speech_tick(18_560, 640, t0 + Duration::from_millis(540));
+        assert!(c_b && cl_b);
+        assert!(fsm.external_countdown.is_none());
+        assert_eq!(fsm.external_last_speech_at, Some(t0 + Duration::from_millis(540)));
+
+        // A large speech chunk (>= 150 ms) cancels on the first tick without extra latency.
+        fsm.external_countdown = Some(sample_external_cd(t0, 1_000, false));
+        let (c_big, cl_big) = fsm.on_external_speech_tick(
+            21_000,
+            COUNTDOWN_CANCEL_IMMEDIATE_SAMPLES,
+            t0 + Duration::from_millis(700),
+        );
+        assert!(c_big && cl_big);
+        assert!(fsm.external_countdown.is_none());
+    }
+
+    #[test]
+    fn timed_countdown_defers_expiry_on_final_tick_speech_onset_then_cancels() {
+        let mut fsm: AutoSubmitStateMachine<u32, ()> = AutoSubmitStateMachine::new();
+        let t0 = Instant::now();
+        fsm.external_countdown = Some(sample_external_cd(t0, 1_000, false));
+
+        // User starts speaking right at timer expiry (t = 1000 ms): tick 1 holds expiry.
+        let (confirmed1, cleared1) =
+            fsm.on_external_speech_tick(16_640, 640, t0 + Duration::from_millis(1_000));
+        assert!(!confirmed1 && !cleared1);
+        assert!(
+            fsm.poll_expired_external_countdown(t0 + Duration::from_millis(1_000))
+                .is_none(),
+            "must not fire on the exact tick a speech streak begins"
+        );
+
+        // Tick 2 confirms speech -> cancels cleanly instead of sending prematurely.
+        let (confirmed2, cleared2) =
+            fsm.on_external_speech_tick(17_280, 640, t0 + Duration::from_millis(1_040));
+        assert!(confirmed2 && cleared2);
+        assert!(fsm.external_countdown.is_none());
+    }
+
+    #[test]
+    fn ask_timed_countdown_hysteresis_ignores_single_blip_and_cancels_on_second_tick() {
+        let mut fsm: AutoSubmitStateMachine<u32, ()> = AutoSubmitStateMachine::new();
+        let t0 = Instant::now();
+        fsm.ask_countdown = Some(AskAutoSendCountdown {
+            started_at: t0,
+            total_ms: 1_000,
+            prompt: "What does this error mean?".to_string(),
+            score: 0.90,
+            used_smart_turn: true,
+        });
+
+        let (c1, cl1, _) = fsm.on_ask_speech_tick(16_640, 640, t0 + Duration::from_millis(400));
+        assert!(!c1 && !cl1);
+        assert!(fsm.ask_countdown.is_some());
+
+        fsm.on_ask_quiet_tick();
+        assert!(fsm
+            .poll_expired_ask_countdown(t0 + Duration::from_millis(1_000))
+            .is_some());
+
+        // Sustained speech cancels Ask countdown on tick 2.
+        fsm.ask_countdown = Some(AskAutoSendCountdown {
+            started_at: t0,
+            total_ms: 1_000,
+            prompt: "Check the logs".to_string(),
+            score: 0.90,
+            used_smart_turn: true,
+        });
+        let (c_a, cl_a, _) = fsm.on_ask_speech_tick(17_280, 640, t0 + Duration::from_millis(500));
+        assert!(!c_a && !cl_a);
+        let (c_b, cl_b, _) = fsm.on_ask_speech_tick(17_920, 640, t0 + Duration::from_millis(540));
+        assert!(c_b && cl_b);
+        assert!(fsm.ask_countdown.is_none());
     }
 }

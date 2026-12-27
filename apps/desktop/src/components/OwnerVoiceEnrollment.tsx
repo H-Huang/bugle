@@ -284,8 +284,8 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
 
       <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
         {completedRecommended
-          ? "HUD will ignore YouTube, TV, and nearby voices (<2 ms on Apple Neural Engine)."
-          : "Read 3 short sentences so HUD only wakes on your voice."}
+          ? "Your unique voiceprint is saved on-device to recognize only your voice and filter out background voices."
+          : "Read 3 short sentences to create your personal voiceprint and filter out background voices."}
       </p>
 
       {!completedRecommended && (

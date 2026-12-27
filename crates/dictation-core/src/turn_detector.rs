@@ -35,7 +35,8 @@ pub const EXTERNAL_FAST_SEND_WAIT_MS: u64 = 1_500;
 pub const EXTERNAL_BREATHING_ROOM_WAIT_MS: u64 = 2_400;
 /// Minimum visible cancellable countdown window (ms) for external app submits even when
 /// substantial speech silence has already elapsed (e.g. during pause-polish or hold-retry).
-pub const EXTERNAL_MIN_COUNTDOWN_MS: u64 = 650;
+/// Kept near 1.0s so the countdown ring never flashes a jarring sub-second spinner.
+pub const EXTERNAL_MIN_COUNTDOWN_MS: u64 = 950;
 
 /// Minimum sustained unbroken silence (ms) before a high-confidence syntactically complete
 /// question/imperative (`syntactic >= 0.82`) may overcome a hesitant acoustic `p_eou` Hold.
@@ -2174,9 +2175,17 @@ mod tests {
             external_dictation_remaining_ms(
                 TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS),
                 0.65,
+                1_200
+            ),
+            Some(EXTERNAL_BREATHING_ROOM_WAIT_MS - 1_200)
+        );
+        assert_eq!(
+            external_dictation_remaining_ms(
+                TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS),
+                0.65,
                 1_650
             ),
-            Some(EXTERNAL_BREATHING_ROOM_WAIT_MS - 1_650)
+            Some(EXTERNAL_MIN_COUNTDOWN_MS)
         );
         assert_eq!(
             external_dictation_remaining_ms(TurnDecision::Hold, 0.3, 1_000),

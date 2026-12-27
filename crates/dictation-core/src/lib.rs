@@ -14,8 +14,9 @@ pub use auto_submit::{
     VoiceFlagPhraseMatch,
 };
 pub use dsp::{
-    compute_rms, dedup_overlap_prefix, process_mic_pcm, process_mic_pcm_with_tracker,
-    sanitize_pcm_in_place, sanitize_sample, HighPass16k, MicLevelTracker,
+    compute_rms, dedup_overlap_prefix, finish_process_mic_pcm_from_hpf, process_mic_pcm,
+    process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample, CachedHpfSnapshot,
+    HighPass16k, MicLevelTracker, StreamingHpfWindowCache,
 };
 pub use engine::*;
 pub use hallucination::{
@@ -31,7 +32,8 @@ pub use hallucination::{
 pub use session::{
     AskAmendWindow, AskAutoSendCountdown, AutoSubmitStateMachine, ClearedCountdowns,
     ExternalAutoSubmitCountdown, PendingAskKeywordConfirm, PendingExternalKeywordConfirm,
-    ASK_AUTO_SEND_AMEND_WINDOW_MS, KEYWORD_QUIET_TAIL_SAMPLES, SWITCH_GESTURE_GRACE_MS,
+    ASK_AUTO_SEND_AMEND_WINDOW_MS, COUNTDOWN_CANCEL_IMMEDIATE_SAMPLES,
+    COUNTDOWN_CANCEL_SPEECH_TICKS, KEYWORD_QUIET_TAIL_SAMPLES, SWITCH_GESTURE_GRACE_MS,
 };
 pub use text_pipeline::{
     extract_canonical_terms, format_send_keyword_options, is_common_english_word,

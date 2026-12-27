@@ -88,3 +88,19 @@ Use these canonical names when referencing or modifying hands-free submission fe
 | **Switch-to-Submit** *(Accelerate on context switch / "Fire & Walk Away")* | `stt.autoSubmitAccelerateOnSwitch` | Transition handler (`LiveContextTransition::SwitchContext` + `SWITCH_GESTURE_GRACE_MS`): `apps/desktop/src-tauri/src/dictation.rs`<br>Orca targeted pane submit (`send_enter_to_orca_pane`, `recent_handles` cache, `--worktree` fallback): `crates/adapters/src/orca.rs`, `crates/adapters/src/lib.rs`<br>Cross-app background submit (`CGEventPostToPid`): `crates/perception/src/platform_window.rs`, `crates/perception/native/macos_native.m`<br>Click/focus polling & cache invalidation: `apps/desktop/src-tauri/src/background.rs` |
 | **Smart Auto-Send** *(Ask HUD)* | `stt.askAutoSendEnabled`, `stt.autoSubmitAccelerateOnSwitch` | `apps/desktop/src-tauri/src/dictation.rs` (Ask countdown + switch acceleration) |
 | **Focus-Armed Always-On Voice Type** | `stt.alwaysOnVoiceType`, `stt.alwaysOnVoiceScope`, `stt.alwaysOnIdleStandbySecs` | `apps/desktop/src-tauri/src/always_on_voice.rs` |
+
+## Cold First-Run Onboarding Testing (macOS Debug Sandbox)
+
+Debug macOS bundles built via `./scripts/build-macos.sh` use a separate app name and bundle ID (**`Computer HUD Debug.app`** / `com.computerhud.desktop.debug`) so their macOS TCC permissions and tray menu stay completely separate from release builds (`Computer HUD.app` / `com.computerhud.desktop`) and `pnpm dev`.
+
+Use `./scripts/test-cold-onboarding.sh` to run or reset a true cold first-run test (ungranted Microphone / Accessibility / Screen Recording permissions, no `settings.json`, no downloaded Whisper/LLM/VAD models, no enrolled voiceprint, and an empty `secrets.json` that skips Keychain migration) without touching your real `~/Library/Application Support/computer-hud` or `~/Library/Caches/computer-hud`:
+
+- **Launch a fresh cold first-run** (builds `Computer HUD Debug.app` automatically if missing):
+  - `pnpm onboarding:cold` (or `./scripts/test-cold-onboarding.sh`)
+- **Rebuild the debug bundle, wipe sandbox + TCC, and relaunch:**
+  - `./scripts/test-cold-onboarding.sh --rebuild`
+- **Reset settings, voiceprint, and TCC while keeping models already downloaded in the sandbox:**
+  - `./scripts/test-cold-onboarding.sh --keep-models`
+- **Clear everything when done** (stops `Computer HUD Debug.app`, deletes `/tmp/computer-hud-cold-first-run` and its restart marker `/tmp/computer-hud-debug-sandbox-home`, and resets TCC for `com.computerhud.desktop.debug`):
+  - `pnpm onboarding:cold:clean` (or `./scripts/test-cold-onboarding.sh --clean`)
+- Note: The active sandbox marker keeps `Computer HUD Debug.app` attached to `/tmp/computer-hud-cold-first-run` across macOS System Settings **"Quit & Reopen"** (after granting Screen Recording) and **Restart HUD**, so the Setup Checklist stays visible until completed or cleared with `--clean`.

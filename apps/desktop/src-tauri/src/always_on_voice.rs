@@ -196,7 +196,12 @@ pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>
         return (false, "Paused · Transcript mic active".to_string());
     }
     if input.active_meeting_context {
-        return (false, "Paused · Active meeting".to_string());
+        let hint = if cfg!(target_os = "macos") {
+            "Paused · Active meeting (⌥Space to talk)"
+        } else {
+            "Paused · Active meeting (Alt+Space to talk)"
+        };
+        return (false, hint.to_string());
     }
     if input.anchor_pill_dictating {
         return (false, "Anchor Pill dictating".to_string());
@@ -248,6 +253,42 @@ pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>
     } else {
         (true, format!("Armed · {app_label}"))
     }
+}
+
+/// Returns `true` when computer-wide hardware/window activity indicates a live call or meeting
+/// in the background (external mic in use, camera active with a meeting/browser app, or visible
+/// meeting window playing audio / recent meeting window with active system speech).
+pub fn is_background_meeting_live(state: &AppState) -> bool {
+    let computer_meeting_app =
+        context_engine::detect_active_meeting_from_activity(&state.computer_activity.read());
+    let recent_system_speech = state
+        .last_system_speech_at
+        .lock()
+        .is_some_and(|ts| (Utc::now() - ts).num_seconds() <= 45);
+    computer_meeting_app.is_some()
+        || (state.sys_audio.is_active()
+            && recent_system_speech
+            && state
+                .recent_windows
+                .lock()
+                .list()
+                .iter()
+                .take(3)
+                .any(|entry| {
+                    context_engine::is_meeting_window(&entry.window)
+                        || state.adapter_registry.resolve(&entry.window).category
+                            == hud_sdk::AdapterCategory::Meeting
+                }))
+}
+
+/// Returns `true` when Always-On Voice Type is currently paused due to an active meeting or call
+/// (either the focused window is a meeting app or a background call/recording is active).
+pub fn is_active_meeting_for_current_focus(state: &AppState) -> bool {
+    let focused_is_meeting = state.focused_window.read().as_ref().is_some_and(|w| {
+        context_engine::is_meeting_window(w)
+            || state.adapter_registry.resolve(w).category == hud_sdk::AdapterCategory::Meeting
+    });
+    focused_is_meeting || is_background_meeting_live(state)
 }
 
 pub fn compute_always_on_voice_status(
@@ -358,28 +399,7 @@ pub fn compute_always_on_voice_status(
     // 1. Computer-wide hardware + multi-monitor activity cache (0 ms read: external mic in use,
     //    camera active with meeting/browser, or visible meeting window on another monitor playing audio).
     // 2. Fallback: a meeting window in the last 3 windows while system audio is actively speaking.
-    let computer_meeting_app =
-        context_engine::detect_active_meeting_from_activity(&state.computer_activity.read());
-    let recent_system_speech = state
-        .last_system_speech_at
-        .lock()
-        .is_some_and(|ts| (Utc::now() - ts).num_seconds() <= 45);
-    let background_meeting_live = !focused_is_meeting
-        && (computer_meeting_app.is_some()
-            || (state.sys_audio.is_active()
-                && recent_system_speech
-                && state
-                    .recent_windows
-                    .lock()
-                    .list()
-                    .iter()
-                    .take(3)
-                    .any(|entry| {
-                        context_engine::is_meeting_window(&entry.window)
-                            || state.adapter_registry.resolve(&entry.window).category
-                                == hud_sdk::AdapterCategory::Meeting
-                    })));
-    let active_meeting_context = focused_is_meeting || background_meeting_live;
+    let active_meeting_context = focused_is_meeting || is_background_meeting_live(state);
 
     let user_idle_secs = if active {
         None
@@ -825,8 +845,8 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             if check_owner_vp {
                 if let Some(outcome) = owner_outcome {
                     if !outcome.is_accepted() {
-                        let strong_rival = outcome.rival_similarity().is_some_and(|r| r >= 0.42);
-                        if !strong_rival && snap_len < 24_000 {
+                        if should_defer_wake_voice_lock_reject(snap_len, outcome.rival_similarity())
+                        {
                             // Short opening (< 1.5s) may be dominated by a soft start or breath:
                             // wait for more speech in the VAD ring before blacklisting this epoch.
                             continue;
@@ -949,6 +969,16 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             }
         }
     });
+}
+
+/// Defers short (< 1.5s) non-rival Voice Lock rejections during always-on wake so a leading
+/// breath/inhale or soft opening syllable doesn't permanently blacklist the current speech epoch.
+pub(crate) fn should_defer_wake_voice_lock_reject(
+    snap_len: usize,
+    rival_similarity: Option<f32>,
+) -> bool {
+    let strong_rival = rival_similarity.is_some_and(|r| r >= 0.42);
+    !strong_rival && snap_len < 24_000
 }
 
 #[cfg(test)]
@@ -1156,5 +1186,16 @@ mod tests {
         // Returning user (onboarding completed) -> never defer
         assert!(!should_defer_mic_during_onboarding(true, false));
         assert!(!should_defer_mic_during_onboarding(true, true));
+    }
+
+    #[test]
+    fn wake_voice_lock_defers_short_non_rival_rejects_without_blacklisting_epoch() {
+        // Short (< 1.5s = 24,000 samples) opening without a strong rival -> defer.
+        assert!(should_defer_wake_voice_lock_reject(17_728, None));
+        assert!(should_defer_wake_voice_lock_reject(23_999, Some(0.30)));
+        // Once >= 1.5s accumulated -> reject & blacklist non-owner epoch.
+        assert!(!should_defer_wake_voice_lock_reject(24_000, None));
+        // Strong rival (>= 0.42) rejects immediately even on a short wake slice.
+        assert!(!should_defer_wake_voice_lock_reject(12_000, Some(0.42)));
     }
 }
