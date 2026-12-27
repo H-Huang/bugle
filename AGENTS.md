@@ -125,3 +125,19 @@ This repository is open source. Agents MUST follow these rules automatically whe
   - **Mandatory attribution:** Every committed audio file must be listed in `apps/desktop/src-tauri/tests/fixtures/README.md` with its exact source URL, license, and attribution; new third-party models/datasets must also be recorded in `THIRD_PARTY_NOTICES.md`.
 - **Permissions & TCC hygiene:**
   - Never modify `apps/desktop/src-tauri/Entitlements.plist`, `tauri.conf.json` capabilities/permissions, or reset real-app TCC grants (`com.computerhud.desktop`) without explicit user approval. Limit TCC resets strictly to the debug sandbox bundle (`com.computerhud.desktop.debug` via `./scripts/test-cold-onboarding.sh`).
+
+## Release Candidates & Last-Known-Good (LKG) Health
+
+When the user asks **"is main healthy?"**, **"what's a good release candidate?"**, or **"roll back to the last known good commit"**, use the two-tier LKG + local telemetry workflow:
+
+- **Automatic CI-green tags (`.github/workflows/ci.yml` → `mark-lkg`):**
+  - Every `push` to `main` that passes all CI jobs (`frontend`, `docs`, `python-lora`, `rust-macos`, `rust-linux`, `rust-windows`, `security`) automatically stamps an immutable **`lkg/YYYY-MM-DD-<shortsha>`** tag and advances the rolling **`lkg-main`** tag strictly forward (never rewinding on delayed older runs, and never triggering `v*` release builds in `.github/workflows/release.yml`).
+  - Quick rollback to the last CI-green commit: `git fetch --tags origin && git checkout lkg-main`.
+- **Evaluate Release Candidates (`pnpm rc:check` / `scripts/check-rc.mjs`):**
+  - Run `pnpm rc:check --fetch` (supports `--limit N`, `--min-utterances N`, `--baseline-days N`, `--json`) to score recent `main` commits by combining:
+    1. **CI LKG tag** (`lkg/*` / `lkg-main`)
+    2. **Local dogfooding soak** (`dev_utterances` logged on that `git_head` in `memory.db`)
+    3. **Baseline-relative friction regression** (compares passive `auto_heavy_backspace` + `auto_missed_submit` rates against the user's own 30-day rolling baseline — flags `FRICTION_SPIKE` only at `>= max(10%, 2x baseline)` with `>= 15` utterances)
+    4. **Manual flag veto** (blocks `RC_READY` if `dev_flags` has an explicit flag on that commit)
+- **Promote a chosen RC to a signed release build (`.github/workflows/release.yml`):**
+  - `pnpm release:bump <X.Y.Z-rc.1> && git commit -am "release: v<X.Y.Z-rc.1>" && git tag v<X.Y.Z-rc.1> && git push origin main --tags`
