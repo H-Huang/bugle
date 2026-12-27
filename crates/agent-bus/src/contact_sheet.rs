@@ -95,18 +95,85 @@ fn draw_slot_badge(canvas: &mut RgbImage, tile_x: u32, tile_y: u32, slot: usize)
     }
 }
 
+fn blit_rgb_image(canvas: &mut RgbImage, src: &RgbImage, off_x: u32, off_y: u32) {
+    let canvas_w = canvas.width() as usize;
+    let canvas_h = canvas.height() as usize;
+    let ox = off_x as usize;
+    let oy = off_y as usize;
+    if ox >= canvas_w || oy >= canvas_h {
+        return;
+    }
+    let copy_w = (src.width() as usize).min(canvas_w - ox);
+    let copy_h = (src.height() as usize).min(canvas_h - oy);
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let src_stride = (src.width() as usize) * 3;
+    let dst_stride = canvas_w * 3;
+    let row_bytes = copy_w * 3;
+    let src_raw = src.as_raw();
+    let dst_raw = canvas.as_mut();
+    for y in 0..copy_h {
+        let s0 = y * src_stride;
+        let d0 = (oy + y) * dst_stride + ox * 3;
+        dst_raw[d0..d0 + row_bytes].copy_from_slice(&src_raw[s0..s0 + row_bytes]);
+    }
+}
+
 /// Builds a compact grid JPEG contact sheet from up to 9 `(slot_number, encoded_image_bytes)` pairs.
 /// Returns `(jpeg_bytes, width, height)`.
 pub fn build_contact_sheet_jpeg(frames: &[(usize, &[u8])]) -> Result<(Vec<u8>, u32, u32)> {
-    let mut decoded: Vec<(usize, RgbImage)> = Vec::new();
-    for (slot, raw) in frames.iter().take(MAX_CONTACT_SHEET_TILES) {
-        if raw.is_empty() {
-            continue;
-        }
-        if let Ok(img) = image::load_from_memory(raw) {
-            decoded.push((*slot, img.to_rgb8()));
-        }
+    let candidates: Vec<(usize, &[u8])> = frames
+        .iter()
+        .take(MAX_CONTACT_SHEET_TILES)
+        .copied()
+        .filter(|(_, raw)| !raw.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return Err(anyhow!("no decodable frames available for contact sheet"));
     }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 4);
+
+    // Decode up to 9 frames across bounded worker threads (and move zero-copy via `into_rgb8()`).
+    let decoded: Vec<(usize, RgbImage)> = if candidates.len() <= 1 || worker_count <= 1 {
+        candidates
+            .iter()
+            .filter_map(|&(slot, raw)| {
+                image::load_from_memory(raw)
+                    .ok()
+                    .map(|img| (slot, img.into_rgb8()))
+            })
+            .collect()
+    } else {
+        let chunk_size = candidates.len().div_ceil(worker_count);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = candidates
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut part = Vec::with_capacity(chunk.len());
+                        for &(slot, raw) in chunk {
+                            if let Ok(img) = image::load_from_memory(raw) {
+                                part.push((slot, img.into_rgb8()));
+                            }
+                        }
+                        part
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(candidates.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    all.extend(part);
+                }
+            }
+            all
+        })
+    };
     if decoded.is_empty() {
         return Err(anyhow!("no decodable frames available for contact sheet"));
     }
@@ -124,23 +191,49 @@ pub fn build_contact_sheet_jpeg(frames: &[(usize, &[u8])]) -> Result<(Vec<u8>, u
 
     let canvas_w = cols * tile_w + (cols + 1) * TILE_GAP_PX;
     let canvas_h = rows * tile_h + (rows + 1) * TILE_GAP_PX;
-    let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
 
-    for (idx, (slot, img)) in decoded.iter().enumerate() {
-        let col = (idx as u32) % cols;
-        let row = (idx as u32) / cols;
-        let tile_x = TILE_GAP_PX + col * (tile_w + TILE_GAP_PX);
-        let tile_y = TILE_GAP_PX + row * (tile_h + TILE_GAP_PX);
-
+    let resize_tile = |(slot, img): &(usize, RgbImage)| -> (usize, RgbImage) {
         let scale = (tile_w as f32 / img.width().max(1) as f32)
             .min(tile_h as f32 / img.height().max(1) as f32);
         let dst_w = ((img.width() as f32) * scale).round().max(1.0) as u32;
         let dst_h = ((img.height() as f32) * scale).round().max(1.0) as u32;
         let resized = image::imageops::resize(img, dst_w, dst_h, FilterType::Triangle);
+        (*slot, resized)
+    };
 
-        let off_x = tile_x + (tile_w.saturating_sub(dst_w)) / 2;
-        let off_y = tile_y + (tile_h.saturating_sub(dst_h)) / 2;
-        image::imageops::overlay(&mut canvas, &resized, i64::from(off_x), i64::from(off_y));
+    // Resize all tiles across bounded worker threads, then blit onto the canvas with scanline copies.
+    let resized_tiles: Vec<(usize, RgbImage)> = if decoded.len() <= 1 || worker_count <= 1 {
+        decoded.iter().map(resize_tile).collect()
+    } else {
+        let chunk_size = decoded.len().div_ceil(worker_count);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = decoded
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || chunk.iter().map(resize_tile).collect::<Vec<_>>())
+                })
+                .collect();
+            let mut all = Vec::with_capacity(decoded.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    all.extend(part);
+                }
+            }
+            all
+        })
+    };
+
+    let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
+
+    for (idx, (slot, resized)) in resized_tiles.iter().enumerate() {
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let tile_x = TILE_GAP_PX + col * (tile_w + TILE_GAP_PX);
+        let tile_y = TILE_GAP_PX + row * (tile_h + TILE_GAP_PX);
+
+        let off_x = tile_x + (tile_w.saturating_sub(resized.width())) / 2;
+        let off_y = tile_y + (tile_h.saturating_sub(resized.height())) / 2;
+        blit_rgb_image(&mut canvas, resized, off_x, off_y);
         draw_slot_badge(&mut canvas, tile_x, tile_y, *slot);
     }
 

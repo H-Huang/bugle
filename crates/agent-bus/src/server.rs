@@ -783,6 +783,13 @@ pub(crate) fn strip_snapshot_thumb(mut snap: ContextSnapshot) -> ContextSnapshot
     snap
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 fn lean_snapshot_text(snap: &ContextSnapshot, max_chars: usize) -> (String, bool) {
     if snap.redacted || max_chars == 0 {
         return (String::new(), false);
@@ -797,26 +804,89 @@ fn lean_snapshot_text(snap: &ContextSnapshot, max_chars: usize) -> (String, bool
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_default()
     };
-    let mut cleaned_lines: Vec<&str> = Vec::new();
-    for line in source.lines() {
+
+    // Single-pass streaming filter + char-capped copy: avoids per-line `to_ascii_lowercase()`,
+    // `Vec<&str>`, `join("\n")`, and second `format!` allocation, and exits early once
+    // `max_chars` is exceeded by any non-whitespace character.
+    let mut out = String::with_capacity(max_chars.min(source.len()).saturating_add(4));
+    let mut started = false;
+    let mut char_count = 0usize;
+    let mut truncated = false;
+
+    'lines: for line in source.lines() {
         let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("active app:")
-            || lower.starts_with("window:")
-            || lower.starts_with("url:")
+        if starts_with_ignore_ascii_case(trimmed, "active app:")
+            || starts_with_ignore_ascii_case(trimmed, "window:")
+            || starts_with_ignore_ascii_case(trimmed, "url:")
         {
             continue;
         }
-        cleaned_lines.push(line);
+
+        let segment = if !started {
+            let s = line.trim_start();
+            if s.is_empty() {
+                continue;
+            }
+            started = true;
+            s
+        } else {
+            if char_count < max_chars {
+                out.push('\n');
+                char_count += 1;
+            }
+            line
+        };
+
+        if char_count < max_chars {
+            let remaining = max_chars - char_count;
+            if segment.is_ascii() {
+                if segment.len() <= remaining {
+                    out.push_str(segment);
+                    char_count += segment.len();
+                } else {
+                    out.push_str(&segment[..remaining]);
+                    char_count = max_chars;
+                    if !segment[remaining..].trim().is_empty() {
+                        truncated = true;
+                        break 'lines;
+                    }
+                }
+            } else if segment.len() <= remaining {
+                // UTF-8 byte length is an upper bound on char count, so the whole line fits.
+                out.push_str(segment);
+                char_count += segment.chars().count();
+            } else {
+                let mut iter = segment.char_indices();
+                let mut end_byte = segment.len();
+                let mut filled = false;
+                for _ in 0..remaining {
+                    if let Some((idx, ch)) = iter.next() {
+                        end_byte = idx + ch.len_utf8();
+                        char_count += 1;
+                    } else {
+                        filled = true;
+                        break;
+                    }
+                }
+                out.push_str(&segment[..end_byte]);
+                if !filled && !segment[end_byte..].trim().is_empty() {
+                    truncated = true;
+                    break 'lines;
+                }
+            }
+        } else if !trimmed.is_empty() {
+            truncated = true;
+            break 'lines;
+        }
     }
-    let cleaned = cleaned_lines.join("\n");
-    let trimmed = cleaned.trim();
-    let mut chars = trimmed.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        (format!("{}…", taken.trim_end()), true)
+
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    if truncated {
+        out.push('…');
+        (out, true)
     } else {
-        (taken, false)
+        (out, false)
     }
 }
 
@@ -3843,5 +3913,49 @@ mod tests {
             "BENCH mcp_handler serialize (512KB image payload): old_median={:.1}us (p95={:.1}us) new_median={:.1}us (p95={:.1}us) speedup={:.2}x",
             old_us[7], old_us[14], new_us[7], new_us[14], old_us[7] / new_us[7].max(1e-6)
         );
+    }
+
+    #[test]
+    fn lean_snapshot_text_streaming_matches_reference_edge_cases() {
+        let cases = [
+            ("Active App: Foo\nWindow: Bar\nURL: https://x\n  hello   \n   ", 5usize),
+            ("  hello\n   \nworld", 5),
+            ("  hello\n   \nworld", 7),
+            ("hello  \nworld", 10),
+            ("hello  \n   ", 7),
+            ("hello \na", 7),
+            ("hello \na", 8),
+            ("résumé — café\nline two", 8),
+            ("Active App: X\n\n   \n", 10),
+        ];
+        for (raw, limit) in cases {
+            let mut snap = ContextSnapshot::redacted(shared_types::ActiveWindowInfo::default(), "");
+            snap.redacted = false;
+            snap.combined_text = raw.to_string();
+
+            // Reference implementation:
+            let cleaned = raw
+                .lines()
+                .filter(|line| {
+                    let l = line.trim().to_ascii_lowercase();
+                    !(l.starts_with("active app:") || l.starts_with("window:") || l.starts_with("url:"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let trimmed = cleaned.trim();
+            let mut chars = trimmed.chars();
+            let taken: String = chars.by_ref().take(limit).collect();
+            let expected = if chars.next().is_some() {
+                (format!("{}…", taken.trim_end()), true)
+            } else {
+                (taken, false)
+            };
+
+            assert_eq!(
+                lean_snapshot_text(&snap, limit),
+                expected,
+                "mismatch for raw={raw:?} limit={limit}"
+            );
+        }
     }
 }
