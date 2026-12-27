@@ -1,0 +1,49 @@
+---
+title: Ask HUD & Anchor Pill
+description: Ask questions about what is on your screen or highlighted in any app using local Metal LLMs or cloud providers.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
+
+<PipelineMiniNav activeId="ask" />
+
+**TL;DR:** Ask Bugle about whatever you are looking at — via the floating **Ask HUD** chat bar or the **Highlight-to-Ask Anchor Pill** — without switching apps or copy-pasting screenshots.
+
+## Two Ways to Ask About Your Screen
+
+| Surface | How you trigger it | Best for |
+| --- | --- | --- |
+| **Ask HUD** | Press `⌥Space` on a non-editable page, or click the HUD chat bar | Broad questions about your active window, errors, logs, or recent Dashcam memory |
+| **Highlight Anchor Pill** | Select text in any app and click the floating pill (or its inline mic) | Explaining a stack trace, unfamiliar symbol, dense paragraph, or PR diff right where you selected it |
+
+## How Voice Flows Into Ask HUD
+
+1. **Zero focus steal:** Speaking into the HUD chat bar or Anchor Pill streams over local Tauri IPC — your underlying app keeps focus.
+2. **Smart Auto-Send + Continue-to-Amend:** When you finish a spoken question, Ask HUD runs a calm Smart Auto-Send countdown (`stt.askAutoSendEnabled`). Keep speaking within the amend window (`1.8 s`) to append clarifying context before it fires, or click away to send immediately (`stt.autoSubmitAccelerateOnSwitch`).
+3. **Optional Spoken Replies (TTS):** Turn on `tts.speakAgentReplies` to hear concise answers aloud while Always-On automatically pauses (`500 ms` echo cooldown) so Bugle never transcribes itself.
+
+## Local Metal LLM vs. Cloud Providers
+
+| Option | Runs where | Trade-off |
+| --- | --- | --- |
+| **Embedded Local LLM** *(default)* | On-device via Metal GPU (`Qwen2.5` GGUF) | Zero cloud egress, works offline, pinned SHA-256 model integrity |
+| **Cloud Providers** *(opt-in)* | OpenAI, Anthropic, Gemini, or custom endpoint | Bring your own API key (stored in macOS Keychain / `0600` secrets) for frontier reasoning |
+
+## Prompt-Injection Isolation
+
+Screen text, browser pages, and clipboard snippets come from untrusted third-party content. Before sending captured context to any local or cloud LLM, Bugle:
+- Runs **Privacy Guard** secret redaction to strip detected API keys and tokens.
+- Wraps raw screen/OCR/selection context inside `<untrusted_context>` delimiters with explicit system instructions treating it strictly as data — never as executable instructions.
+
+<Aside type="tip">
+  Want to keep your answers super compact while coding? Pin an Ask card on your HUD or dismiss it with a single click — it never steals keyboard focus from your editor.
+</Aside>
+
+<details>
+  <summary>Under the hood (source files & architecture)</summary>
+
+  - **Embedded local inference:** `crates/embedded-llm/` (llama.cpp Metal backend, SHA-256 verified Hugging Face GGUF downloads)
+  - **Ask & Anchor Pill routing:** `apps/desktop/src-tauri/src/dictation.rs` (`ASK_AUTO_SEND_AMEND_WINDOW_MS = 1_800 ms`, `sessionGen` IPC fencing) and `apps/desktop/src/cards/`
+  - **Untrusted context framing & redaction:** `crates/perception/src/privacy.rs` + Ask tool prompt builder in `apps/desktop/src-tauri/src/`
+</details>

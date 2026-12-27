@@ -1,5 +1,7 @@
 //! Tauri IPC command handlers.
 
+use std::time::{Duration, Instant};
+
 use crate::*;
 
 #[tauri::command]
@@ -765,6 +767,20 @@ pub(crate) async fn update_settings(
     Ok(fresh_settings)
 }
 
+type ProviderModelsCacheKey = (String, String, bool);
+type ProviderModelsCacheEntry = (Instant, Vec<String>);
+
+fn provider_models_cache(
+) -> &'static parking_lot::Mutex<std::collections::HashMap<ProviderModelsCacheKey, ProviderModelsCacheEntry>>
+{
+    static CACHE: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashMap<ProviderModelsCacheKey, ProviderModelsCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+const PROVIDER_MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
+
 #[tauri::command]
 pub(crate) async fn set_secret_key(
     state: State<'_, AppState>,
@@ -772,13 +788,66 @@ pub(crate) async fn set_secret_key(
     key: String,
 ) -> Result<SecretKeyStatus, String> {
     let secrets = state.secrets.clone();
-    tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
         secrets.set_key(&provider, &key)?;
         Ok::<_, anyhow::Error>(secrets.status())
     })
     .await
     .map_err(|e| format!("secret worker error: {e}"))?
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    provider_models_cache().lock().clear();
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn list_provider_models(
+    state: State<'_, AppState>,
+    provider: shared_types::ProviderKind,
+    base_url: Option<String>,
+    force_refresh: Option<bool>,
+) -> Result<Vec<String>, String> {
+    let normalized_base = base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string());
+    let api_key = state.secrets.get_for_provider(&provider);
+    let has_key = api_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|k| !k.is_empty());
+    let cache_key = (
+        format!("{provider:?}"),
+        normalized_base.clone().unwrap_or_default(),
+        has_key,
+    );
+
+    if !force_refresh.unwrap_or(false) {
+        let cache = provider_models_cache().lock();
+        if let Some((ts, models)) = cache.get(&cache_key) {
+            if ts.elapsed() < PROVIDER_MODELS_CACHE_TTL {
+                return Ok(models.clone());
+            }
+        }
+    }
+
+    let models = agent_bus::list_provider_models(
+        &provider,
+        normalized_base.as_deref(),
+        api_key.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    {
+        let mut cache = provider_models_cache().lock();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(cache_key, (Instant::now(), models.clone()));
+    }
+
+    Ok(models)
 }
 
 fn maybe_resume_deferred_mic_streams(state: &AppState, perms: &PermissionStatus) {

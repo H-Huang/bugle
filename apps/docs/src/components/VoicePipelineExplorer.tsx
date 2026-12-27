@@ -32,7 +32,11 @@ interface StageMeta {
   question: string;
   color: string;
   source: string;
+  docHref: string;
+  docLabel: string;
 }
+
+const DOCS_BASE = "/computer-hud/guide";
 
 const STAGE_META: StageMeta[] = [
   {
@@ -41,6 +45,8 @@ const STAGE_META: StageMeta[] = [
     question: "Grab audio cleanly",
     color: "#38bdf8",
     source: "crates/perception/src/audio.rs",
+    docHref: `${DOCS_BASE}/architecture/capture-and-dsp/`,
+    docLabel: "1. Mic & Audio Cleanup",
   },
   {
     num: "2",
@@ -48,6 +54,8 @@ const STAGE_META: StageMeta[] = [
     question: "Clean & balance volume",
     color: "#22d3ee",
     source: "crates/dictation-core/src/dsp.rs",
+    docHref: `${DOCS_BASE}/architecture/capture-and-dsp/`,
+    docLabel: "1. Mic & Audio Cleanup",
   },
   {
     num: "3",
@@ -55,6 +63,8 @@ const STAGE_META: StageMeta[] = [
     question: "Should we wake up?",
     color: "#a78bfa",
     source: "apps/desktop/src-tauri/src/always_on_voice.rs",
+    docHref: `${DOCS_BASE}/architecture/wake-gates-and-voice-lock/`,
+    docLabel: "2. Wake, Privacy & Safety",
   },
   {
     num: "4",
@@ -62,6 +72,8 @@ const STAGE_META: StageMeta[] = [
     question: "Where should text go?",
     color: "#60a5fa",
     source: "apps/desktop/src-tauri/src/dictation.rs",
+    docHref: `${DOCS_BASE}/guides/voice-typing/`,
+    docLabel: "3. Context & Target Routing",
   },
   {
     num: "5",
@@ -69,6 +81,8 @@ const STAGE_META: StageMeta[] = [
     question: "Turn speech into words",
     color: "#34d399",
     source: "crates/dictation-core/src/engine.rs",
+    docHref: `${DOCS_BASE}/architecture/streaming-stt-and-text/`,
+    docLabel: "4. Speech, Diff & Polish",
   },
   {
     num: "6",
@@ -76,6 +90,8 @@ const STAGE_META: StageMeta[] = [
     question: "Remove 'um' & fix terms",
     color: "#fbbf24",
     source: "crates/dictation-core/src/text_pipeline.rs",
+    docHref: `${DOCS_BASE}/architecture/streaming-stt-and-text/`,
+    docLabel: "4. Speech, Diff & Polish",
   },
   {
     num: "7",
@@ -83,6 +99,8 @@ const STAGE_META: StageMeta[] = [
     question: "Press Enter or wait?",
     color: "#fb7185",
     source: "crates/dictation-core/src/turn_detector.rs",
+    docHref: `${DOCS_BASE}/guides/auto-submit-and-keywords/`,
+    docLabel: "5. Turn Detection & Auto-Submit",
   },
 ];
 
@@ -772,6 +790,12 @@ export default function VoicePipelineExplorer() {
               <span>{trace.settingTip.hint}</span>
             </div>
           )}
+
+          <div className="hud-trace-actions">
+            <a href={stageMeta.docHref} className="hud-trace-doc-link">
+              Read deep dive: {stageMeta.docLabel} →
+            </a>
+          </div>
         </div>
 
         <div className="hud-trace-visual-panel">

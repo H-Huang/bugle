@@ -64,42 +64,67 @@ export default defineConfig({
       ],
       sidebar: [
         {
-          label: "User Guide",
+          label: "Start Here",
           items: [
-            { label: "Overview", link: "/" },
+            { label: "Overview & Pipeline Map", link: "/" },
             { label: "Quick Start", slug: "guides/quick-start" },
-            { label: "Voice Typing & Always-On", slug: "guides/voice-typing" },
+          ],
+        },
+        {
+          label: "Speaking → Action Pipeline",
+          items: [
             {
-              label: "Auto-Submit & Keywords",
-              slug: "guides/auto-submit-and-keywords",
+              label: "1. Mic & Audio Cleanup",
+              slug: "architecture/capture-and-dsp",
             },
             {
-              label: "Environments & Mic Recipes",
-              slug: "guides/environments-and-mics",
+              label: "2. Wake, Privacy & Safety",
+              slug: "architecture/wake-gates-and-voice-lock",
+            },
+            {
+              label: "3. Context & Target Routing",
+              slug: "guides/voice-typing",
+            },
+            {
+              label: "4. Speech, Diff & Polish",
+              slug: "architecture/streaming-stt-and-text",
+            },
+            {
+              label: "5. Turn Detection & Auto-Submit",
+              slug: "guides/auto-submit-and-keywords",
             },
           ],
         },
         {
-          label: "How Voice Works",
+          label: "Action Surfaces & Integrations",
           items: [
             {
-              label: "Visual Pipeline Explorer",
+              label: "Ask HUD & Anchor Pill",
+              slug: "surfaces/ask-hud-and-anchor-pill",
+            },
+            {
+              label: "Record, Diarization & Dashcam",
+              slug: "surfaces/record-and-dashcam",
+            },
+            {
+              label: "Coding Agent MCP & Extensibility",
+              slug: "surfaces/mcp-and-extensibility",
+            },
+          ],
+        },
+        {
+          label: "Recipes & Reference",
+          items: [
+            {
+              label: "Environments & Mic Recipes",
+              slug: "guides/environments-and-mics",
+            },
+            {
+              label: "Interactive Scenario Simulator",
               slug: "architecture/voice-pipeline",
             },
             {
-              label: "1–2. Mic & Audio Cleanup",
-              slug: "architecture/capture-and-dsp",
-            },
-            {
-              label: "3. Wake Guards & Voice Lock",
-              slug: "architecture/wake-gates-and-voice-lock",
-            },
-            {
-              label: "4–6. Transcription & Polish",
-              slug: "architecture/streaming-stt-and-text",
-            },
-            {
-              label: "7. Settings Reference",
+              label: "Settings & Security Reference",
               slug: "architecture/end-of-turn-and-settings",
             },
           ],

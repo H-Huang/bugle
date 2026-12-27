@@ -15,8 +15,10 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 context-engine = { path = "../context-engine" }
 dirs = { workspace = true }
+embedded-llm = { path = "../embedded-llm" }
 futures-util = { workspace = true }
 hud-sdk = { path = "../hud-sdk" }
+image = { workspace = true }
 keyring = { workspace = true }
 parking_lot = { workspace = true }
 perception = { path = "../perception" }

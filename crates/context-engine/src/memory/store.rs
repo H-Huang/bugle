@@ -89,6 +89,8 @@ pub struct ContextStore {
     /// Timestamp of the last actual Vision OCR execution for `(app_name, window_title, url)`
     /// so repeated passive snapshots reusing OCR text never infinitely reset the cooldown timer.
     last_ocr_run: Mutex<Option<LastOcrRun>>,
+    /// Tier-1 in-RAM hot UI moment ring (last ~3 minutes of click/switch/visual-change keyframes).
+    hot_moments: RwLock<super::moments::HotMomentRing>,
 }
 
 impl Default for ContextStore {
@@ -125,6 +127,7 @@ impl ContextStore {
             dir_ready: AtomicBool::new(false),
             active_session: RwLock::new(None),
             last_ocr_run: Mutex::new(None),
+            hot_moments: RwLock::new(super::moments::HotMomentRing::default()),
         }
     }
 
@@ -206,6 +209,7 @@ impl ContextStore {
             dir_ready: AtomicBool::new(false),
             active_session: RwLock::new(None),
             last_ocr_run: Mutex::new(None),
+            hot_moments: RwLock::new(super::moments::HotMomentRing::default()),
         })
     }
 
@@ -241,6 +245,35 @@ impl ContextStore {
             url: url.map(str::to_string),
             timestamp: ts,
         });
+    }
+
+    pub fn push_hot_moment(&self, moment: super::moments::HotUiMoment) {
+        self.hot_moments.write().push(moment);
+    }
+
+    pub fn query_hot_moments(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        app_name: Option<&str>,
+        only_with_changes: bool,
+        limit: usize,
+    ) -> Vec<super::moments::HotUiMoment> {
+        let mut ring = self.hot_moments.write();
+        ring.evict_expired(Utc::now());
+        ring.query(start_ms, end_ms, app_name, only_with_changes, limit)
+    }
+
+    pub fn get_hot_moment_by_id(&self, id: &str) -> Option<super::moments::HotUiMoment> {
+        let mut ring = self.hot_moments.write();
+        ring.evict_expired(Utc::now());
+        ring.get_by_id(id)
+    }
+
+    pub fn hot_moment_stats(&self) -> (usize, u64) {
+        let mut ring = self.hot_moments.write();
+        ring.evict_expired(Utc::now());
+        ring.stats()
     }
 
     pub fn frames_dir(&self) -> &Path {
@@ -638,6 +671,7 @@ impl ContextStore {
                         trs.retain(|t| pinned_tr_ids.contains(&t.id.to_string()));
                     }
                 }
+                self.hot_moments.write().clear();
             }
             let seq = self.latest_json_seq.fetch_add(1, Ordering::SeqCst) + 1;
             (tx_ok, seq)
@@ -803,22 +837,46 @@ impl ContextStore {
         app_name: Option<&str>,
         limit: usize,
     ) -> Vec<MemorySearchHit> {
+        self.search_memory_filtered(query, kind, since_minutes, None, None, app_name, None, limit)
+    }
+
+    /// Full-text search with optional absolute time window (`start_ms` / `end_ms`) and URL `domain` filter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_memory_filtered(
+        &self,
+        query: &str,
+        kind: Option<&str>,
+        since_minutes: Option<u64>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        app_name: Option<&str>,
+        domain: Option<&str>,
+        limit: usize,
+    ) -> Vec<MemorySearchHit> {
         let limit = limit.clamp(1, 50);
         let Some(fts_query) = sanitize_fts_query(query) else {
             return Vec::new();
         };
-        let min_ts_ms = since_minutes
-            .map(|m| {
-                let delta_ms = i64::try_from(m)
-                    .unwrap_or(i64::MAX)
-                    .saturating_mul(60_000);
-                Utc::now().timestamp_millis().saturating_sub(delta_ms)
-            })
-            .unwrap_or(0);
+        let now_ms = Utc::now().timestamp_millis();
+        let min_ts_ms = start_ms.unwrap_or_else(|| {
+            since_minutes
+                .map(|m| {
+                    let delta_ms = i64::try_from(m)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(60_000);
+                    now_ms.saturating_sub(delta_ms)
+                })
+                .unwrap_or(0)
+        });
+        let max_ts_ms = end_ms.unwrap_or_else(|| now_ms.saturating_add(60_000));
         let kind_filter = kind
             .map(str::trim)
             .filter(|k| matches!(*k, "screen" | "transcript"));
         let app_filter = app_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let domain_filter = domain
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
@@ -841,18 +899,28 @@ impl ContextStore {
             LEFT JOIN snapshots s ON f.kind = 'screen' AND s.id = f.item_id
             WHERE memory_fts MATCH ?1
               AND f.ts_ms >= ?2
-              AND (?3 IS NULL OR f.kind = ?3)
-              AND (?4 IS NULL OR instr(lower(f.app_name), ?4) > 0)
+              AND f.ts_ms <= ?3
+              AND (?4 IS NULL OR f.kind = ?4)
+              AND (?5 IS NULL OR instr(lower(f.app_name), ?5) > 0)
+              AND (?6 IS NULL OR (f.kind = 'screen' AND instr(lower(COALESCE(s.url, '')), ?6) > 0))
               AND (f.kind != 'screen' OR COALESCE(s.redacted, 0) = 0)
             ORDER BY rank ASC, f.ts_ms DESC
-            LIMIT ?5
+            LIMIT ?7
         ";
 
         let Ok(mut stmt) = conn.prepare(sql) else {
             return Vec::new();
         };
         let Ok(rows) = stmt.query_map(
-            params![fts_query, min_ts_ms, kind_filter, app_filter, limit as i64],
+            params![
+                fts_query,
+                min_ts_ms,
+                max_ts_ms,
+                kind_filter,
+                app_filter,
+                domain_filter,
+                limit as i64
+            ],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -907,6 +975,19 @@ impl ContextStore {
         end_ms: Option<i64>,
         limit: usize,
     ) -> Vec<TimelineItem> {
+        self.get_timeline_filtered(since_minutes, start_ms, end_ms, None, None, limit)
+    }
+
+    /// Chronological interleaved timeline with optional `app_name` and URL `domain` filtering.
+    pub fn get_timeline_filtered(
+        &self,
+        since_minutes: Option<u64>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        app_name: Option<&str>,
+        domain: Option<&str>,
+        limit: usize,
+    ) -> Vec<TimelineItem> {
         let limit = limit.clamp(1, 500);
         let now_ms = Utc::now().timestamp_millis();
         let lo = start_ms.unwrap_or_else(|| {
@@ -920,12 +1001,42 @@ impl ContextStore {
                 .unwrap_or(0)
         });
         let hi = end_ms.unwrap_or_else(|| now_ms.saturating_add(60_000));
+        let app_filter = app_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let domain_filter = domain
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let fetch_limit = if app_filter.is_some() || domain_filter.is_some() {
+            (limit.saturating_mul(4)).min(1000)
+        } else {
+            limit
+        };
 
-        let snaps = self.get_snapshots_in_range(lo, hi, limit);
+        let snaps = self.get_snapshots_in_range(lo, hi, fetch_limit);
         let transcripts = self.get_transcript_window(None, Some(lo), Some(hi), None, limit);
 
         let mut items: Vec<(i64, TimelineItem)> = Vec::with_capacity(snaps.len() + transcripts.len());
         for s in snaps {
+            if let Some(ref af) = app_filter {
+                if !s.window.app_name.to_ascii_lowercase().contains(af)
+                    && !s.window.window_title.to_ascii_lowercase().contains(af)
+                {
+                    continue;
+                }
+            }
+            if let Some(ref df) = domain_filter {
+                let url_ok = s
+                    .window
+                    .url
+                    .as_deref()
+                    .is_some_and(|u| u.to_ascii_lowercase().contains(df));
+                if !url_ok {
+                    continue;
+                }
+            }
             let ts_ms = s.timestamp.timestamp_millis();
             let excerpt: String = if s.redacted {
                 "[Redacted by PrivacyGuard]".to_string()
@@ -1157,6 +1268,39 @@ impl ContextStore {
         let cutoff_ms = Utc::now()
             .timestamp_millis()
             .saturating_sub((retention_hours.max(1) as i64).saturating_mul(3_600_000));
+        self.prune_with_cutoffs(cutoff_ms, cutoff_ms, max_disk_mb)
+    }
+
+    /// Tiered retention pruner:
+    /// - Tier 2 (bulky JPEG keyframes on disk): expires unpinned frames older than `frame_retention_hours`
+    ///   (and enforces `max_disk_mb`), keeping lightweight SQLite text/OCR metadata intact.
+    /// - Tier 3 (text, OCR, transcripts, FTS5 index): expires unpinned rows older than `text_retention_days`.
+    ///
+    /// Pinned sessions are never evicted.
+    pub fn prune_tiered(
+        &self,
+        frame_retention_hours: u32,
+        text_retention_days: u32,
+        max_disk_mb: u32,
+    ) -> PruneReport {
+        let now_ms = Utc::now().timestamp_millis();
+        let frame_cutoff_ms =
+            now_ms.saturating_sub((frame_retention_hours.max(1) as i64).saturating_mul(3_600_000));
+        let text_days = i64::from(text_retention_days.clamp(1, 365));
+        let text_cutoff_ms = now_ms
+            .saturating_sub(text_days.saturating_mul(86_400_000))
+            .min(frame_cutoff_ms);
+        self.hot_moments.write().evict_expired(Utc::now());
+        self.prune_with_cutoffs(frame_cutoff_ms, text_cutoff_ms, max_disk_mb)
+    }
+
+    fn prune_with_cutoffs(
+        &self,
+        frame_cutoff_ms: i64,
+        text_cutoff_ms: i64,
+        max_disk_mb: u32,
+    ) -> PruneReport {
+        let cutoff_ms = text_cutoff_ms;
         let max_bytes = (max_disk_mb.max(10) as u64).saturating_mul(1024 * 1024);
         let mut report = PruneReport::default();
 
@@ -1273,6 +1417,43 @@ impl ContextStore {
                         "DELETE FROM transcripts WHERE pinned_session_id IS NULL AND ts_ms < ?1",
                         params![cutoff_ms],
                     )?;
+                }
+
+                // 2b. Tiered frame-only expiration: drop bulky JPEG files older than `frame_cutoff_ms`
+                // while keeping lightweight text/OCR/FTS rows searchable until `text_cutoff_ms`.
+                if frame_cutoff_ms > cutoff_ms {
+                    let mut aged_frames: Vec<(String, String, u64)> = Vec::new();
+                    if let Ok(mut stmt) = tx.prepare(
+                        "SELECT id, frame_path, frame_bytes FROM snapshots
+                         WHERE pinned_session_id IS NULL
+                           AND frame_path IS NOT NULL
+                           AND ts_ms >= ?1
+                           AND ts_ms < ?2",
+                    ) {
+                        if let Ok(rows) = stmt.query_map(params![cutoff_ms, frame_cutoff_ms], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?.max(0) as u64,
+                            ))
+                        }) {
+                            aged_frames.extend(rows.flatten());
+                        }
+                    }
+                    if !aged_frames.is_empty() {
+                        let mut update_stmt = tx.prepare(
+                            "UPDATE snapshots
+                             SET frame_path = NULL,
+                                 frame_bytes = 0,
+                                 payload_json = json_set(payload_json, '$.screenshotPath', NULL)
+                             WHERE id = ?1",
+                        )?;
+                        for (id, frame_path, b) in aged_frames {
+                            frames_to_delete.push((frame_path, b));
+                            frame_cleared_snap_ids.insert(id.clone());
+                            update_stmt.execute(params![id])?;
+                        }
+                    }
                 }
 
                 // 3. Disk-budget eviction of oldest unpinned frame files (keeps text metadata, drops bulky images)
@@ -1500,6 +1681,33 @@ impl ContextStore {
         rows.flatten().collect()
     }
 
+    pub fn get_saved_clip_by_id(&self, clip_id: &str) -> Option<SavedDashcamClip> {
+        let conn = self.db.lock();
+        conn.query_row(
+            "SELECT id, title, kind, started_at_ms, ended_at_ms, folder_path, markdown_path,
+                    snapshot_count, transcript_count, frame_count
+             FROM clips WHERE id = ?1",
+            params![clip_id],
+            |r| {
+                Ok(SavedDashcamClip {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    kind: r.get(2)?,
+                    started_at: millis_to_utc(r.get(3)?),
+                    ended_at: millis_to_utc(r.get(4)?),
+                    folder_path: r.get(5)?,
+                    markdown_path: r.get(6)?,
+                    snapshot_count: r.get::<_, i64>(7)?.max(0) as usize,
+                    transcript_count: r.get::<_, i64>(8)?.max(0) as usize,
+                    frame_count: r.get::<_, i64>(9)?.max(0) as usize,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     pub fn dashcam_status(
         &self,
         settings: &DashcamSettings,
@@ -1533,6 +1741,8 @@ impl ContextStore {
             (a, b) => a.or(b),
         };
 
+        let (hot_moment_count, hot_moment_bytes) = self.hot_moment_stats();
+
         DashcamStatus {
             enabled: settings.enabled,
             paused: settings.paused,
@@ -1547,7 +1757,10 @@ impl ContextStore {
             newest_ts: newest_ms.map(millis_to_utc),
             disk_bytes: disk_bytes.max(0) as u64,
             retention_hours: settings.retention_hours,
+            text_retention_days: settings.text_retention_days,
             max_disk_mb: settings.max_disk_mb,
+            hot_moment_count,
+            hot_moment_bytes,
         }
     }
 
@@ -3366,6 +3579,79 @@ mod tests {
             "BENCH prune disk-budget eviction (3000 snaps, evict 50): old_median={:.2}ms (p95={:.2}ms) new_median={:.2}ms (p95={:.2}ms) speedup={:.1}x",
             old_prune_ms[3], old_prune_ms[6], new_prune_ms[3], new_prune_ms[6], old_prune_ms[3] / new_prune_ms[3].max(1e-6)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_tiered_expires_old_frames_while_keeping_searchable_text_and_supports_domain_filter() {
+        let dir = std::env::temp_dir().join(format!("hud-tiered-prune-{}", Uuid::new_v4()));
+        let frames_dir = dir.join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        let store = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            frames_dir.clone(),
+            dir.join("latest.json"),
+        )
+        .unwrap();
+
+        let aged_frame = frames_dir.join("aged-10h.jpg");
+        std::fs::write(&aged_frame, vec![7u8; 4096]).unwrap();
+
+        let mut aged = sample_snap(
+            "Chrome",
+            "GitHub PR #42",
+            "Deployment failed with ECONNRESET",
+            Utc::now() - chrono::Duration::hours(10),
+        );
+        aged.window.url = Some("https://github.com/H-Huang/computer-hud/pull/42".to_string());
+        aged.screenshot_path = Some(aged_frame.to_string_lossy().to_string());
+        store.push_snapshot(aged.clone());
+
+        let very_old = sample_snap(
+            "Chrome",
+            "Ancient Tab",
+            "Ancient expired text token",
+            Utc::now() - chrono::Duration::days(20),
+        );
+        store.push_snapshot(very_old);
+
+        // Keep frames 4h, keep text 14d: the 10h-old frame file must be deleted,
+        // its text must stay FTS-searchable, and the 20d-old row must be completely evicted.
+        let rep = store.prune_tiered(4, 14, 500);
+        assert_eq!(rep.deleted_snapshots, 1);
+        assert_eq!(rep.deleted_frame_files, 1);
+        assert!(!aged_frame.exists(), "aged JPEG frame should be evicted after 4h");
+
+        let surviving = store
+            .get_snapshot_by_id(&aged.id.to_string())
+            .expect("10h-old snapshot text must survive within 14d text retention");
+        assert_eq!(surviving.screenshot_path, None);
+
+        let domain_hits = store.search_memory_filtered(
+            "ECONNRESET",
+            Some("screen"),
+            None,
+            None,
+            None,
+            Some("chrome"),
+            Some("github.com"),
+            10,
+        );
+        assert_eq!(domain_hits.len(), 1);
+        assert_eq!(domain_hits[0].id, aged.id.to_string());
+
+        let wrong_domain = store.search_memory_filtered(
+            "ECONNRESET",
+            Some("screen"),
+            None,
+            None,
+            None,
+            None,
+            Some("gitlab.com"),
+            10,
+        );
+        assert!(wrong_domain.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

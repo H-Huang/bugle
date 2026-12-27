@@ -1,0 +1,94 @@
+name: Nightly Real-ML E2E & Packaging Smoke
+
+on:
+  schedule:
+    # 09:00 UTC daily
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-ml-macos:
+    name: Nightly Real-ML & Vision E2E (macOS)
+    runs-on: macos-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Cache local Whisper, Smart Turn & Silero models
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/computer-hud
+          key: nightly-models-macos-v1-${{ hashFiles('crates/perception/src/whisper.rs', 'crates/perception/src/smart_turn.rs', 'crates/perception/src/silero_vad.rs') }}
+          restore-keys: |
+            nightly-models-macos-v1-
+      - name: Smart Turn ONNX Live Inference
+        run: cargo test -p perception --lib smart_turn_downloads_and_infers_finite_probability -- --ignored --nocapture
+      - name: Apple Vision OCR & Synthetic Zoom Speaker E2E
+        run: |
+          cargo test -p perception --lib ocr_engine_handles_blank_image_without_error -- --ignored --nocapture
+          cargo test -p perception --lib synthetic_zoom_gallery_reads_active_speaker_with_real_vision_ocr -- --ignored --nocapture
+      - name: Multi-Voice Real-Audio Voice-Submit E2E (Live Whisper + Smart Turn)
+        run: cargo test -p hud-devtools --test voice_submit_real_audio_e2e multi_voice_real_audio_submit_live_models -- --ignored --nocapture
+      - name: Record Mode Live Whisper & Silero E2E
+        run: cargo test -p computer-hud-desktop --lib record_e2e_live_whisper_full_suite -- --ignored --nocapture
+
+  nightly-packaging:
+    name: Nightly Tauri Packaging Smoke (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            label: macOS
+          - platform: ubuntu-22.04
+            label: Linux (Ubuntu 22.04)
+          - platform: windows-latest
+            label: Windows
+    runs-on: ${{ matrix.platform }}
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Enable lld-link fast linker on Windows (when LLVM is available)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+      - name: Install Linux Tauri & capture deps (Ubuntu 22.04 release parity)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libclang-dev pkg-config libssl-dev libasound2-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+            libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
+            libxcb-xfixes0-dev libxrandr-dev libxdo-dev patchelf
+      - run: pnpm install --filter desktop --frozen-lockfile
+      - name: Build release Tauri binary (--no-bundle smoke)
+        run: pnpm --filter desktop tauri build --no-bundle

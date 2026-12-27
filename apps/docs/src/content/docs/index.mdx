@@ -1,80 +1,61 @@
 ---
-title: Documentation
-description: Guides for local-first voice typing, Smart Auto-Submit, mic presets, and how Bugle's voice pipeline works.
+title: Overview & Pipeline Map
+description: Visual interactive map of Bugle's local-first Speaking → Action pipeline, quick start, and drill-down docs.
 ---
 
-**TL;DR:** Bugle runs local-first voice typing, Smart Auto-Submit, and desktop context on your machine with zero cloud setup. Pick a guide below or jump straight into the sidebar.
+import SpeakingToActionMap from "../../components/SpeakingToActionMap";
 
-<div class="hud-card-grid not-content" style="margin: 1.5rem 0 2rem;">
-  <a class="hud-doc-card" href="/computer-hud/guide/guides/quick-start/">
-    <div class="hud-doc-card-top">
-      <span class="hud-doc-icon">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg>
-      </span>
-      <span class="hud-doc-tag">2 min</span>
+Bugle turns your voice and screen context into action **100% locally**. Pick a flow or click any node on the map below to jump straight into its docs.
+
+<div class="hud-qs-ribbon not-content">
+  <div class="hud-qs-ribbon-left">
+    <a class="hud-qs-link" href="/computer-hud/guide/guides/quick-start/">2-Min Quick Start →</a>
+    <div class="hud-qs-ribbon-keys">
+      <span class="hud-qs-chip"><kbd>⌥ Space</kbd> Mute / Talk</span>
+      <span class="hud-qs-chip"><kbd>⌥ ↩</kbd> Send now</span>
+      <span class="hud-qs-chip"><kbd>Esc</kbd> Cancel ring</span>
     </div>
-    <h3>Quick Start</h3>
-    <p>Install, grant Microphone &amp; Accessibility permissions, and learn the 3 core shortcuts.</p>
-    <span class="hud-doc-card-foot">Get started →</span>
-  </a>
+  </div>
+</div>
 
-  <a class="hud-doc-card" href="/computer-hud/guide/guides/voice-typing/">
-    <div class="hud-doc-card-top">
-      <span class="hud-doc-icon" data-tone="emerald">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
-      </span>
-      <span class="hud-doc-tag">Always-On</span>
-    </div>
-    <h3>Voice Typing &amp; Always-On</h3>
-    <p>When Always-On wakes up, when it stays silent, and where your words go.</p>
-    <span class="hud-doc-card-foot">Read guide →</span>
-  </a>
+<SpeakingToActionMap client:load />
 
-  <a class="hud-doc-card" href="/computer-hud/guide/guides/auto-submit-and-keywords/">
-    <div class="hud-doc-card-top">
-      <span class="hud-doc-icon" data-tone="rose">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
-      </span>
-      <span class="hud-doc-tag">Hands-Free</span>
-    </div>
-    <h3>Auto-Submit &amp; Keywords</h3>
-    <p>Smart Turn rings, Switch-to-Submit, and spoken keywords guarded against false triggers.</p>
-    <span class="hud-doc-card-foot">See how it sends →</span>
-  </a>
+## Recipes, Simulator & Reference
 
+<div class="hud-card-grid-3 not-content" style="margin: 1rem 0 2rem;">
   <a class="hud-doc-card" href="/computer-hud/guide/guides/environments-and-mics/">
     <div class="hud-doc-card-top">
       <span class="hud-doc-icon" data-tone="amber">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
       </span>
       <span class="hud-doc-tag">Presets</span>
     </div>
     <h3>Environments &amp; Mic Recipes</h3>
-    <p>Copy-paste setups for quiet desks, open offices, AirPods, and slower speakers.</p>
+    <p>Copy-paste presets for quiet desks, open offices, AirPods, and USB mics.</p>
     <span class="hud-doc-card-foot">Pick your setup →</span>
   </a>
 
   <a class="hud-doc-card" href="/computer-hud/guide/architecture/voice-pipeline/">
     <div class="hud-doc-card-top">
       <span class="hud-doc-icon" data-tone="purple">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
       </span>
-      <span class="hud-doc-tag">Interactive</span>
+      <span class="hud-doc-tag">Simulator</span>
     </div>
-    <h3>Visual Voice Pipeline</h3>
-    <p>Walk through real speech examples step by step and inspect how all 7 stages react.</p>
-    <span class="hud-doc-card-foot">Open explorer →</span>
+    <h3>Interactive Scenario Simulator</h3>
+    <p>Step through quiet mics, coworkers, and quoted keywords across all stages.</p>
+    <span class="hud-doc-card-foot">Run scenarios →</span>
   </a>
 
   <a class="hud-doc-card" href="/computer-hud/guide/architecture/end-of-turn-and-settings/">
     <div class="hud-doc-card-top">
       <span class="hud-doc-icon">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="21" y2="21"/><line x1="4" x2="20" y1="14" y2="14"/><line x1="4" x2="20" y1="7" y2="7"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="14" r="2"/><circle cx="11" cy="21" r="2"/></svg>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="21" y2="21"/><line x1="4" x2="20" y1="14" y2="14"/><line x1="4" x2="20" y1="7" y2="7"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="14" r="2"/><circle cx="11" cy="21" r="2"/></svg>
       </span>
       <span class="hud-doc-tag">Reference</span>
     </div>
-    <h3>Settings Reference</h3>
-    <p>Every voice setting in plain English, plus opt-in modules like Owner Voice Lock.</p>
-    <span class="hud-doc-card-foot">Browse settings →</span>
+    <h3>Settings &amp; Security Reference</h3>
+    <p>Every voice knob in plain English, plus local-first security guarantees.</p>
+    <span class="hud-doc-card-foot">Browse reference →</span>
   </a>
 </div>

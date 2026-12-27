@@ -228,6 +228,60 @@ export const mockApi = {
   onUpdateProgress: vi.fn(),
   onUpdateAvailable: vi.fn(),
   onOpenUpdatesSettings: vi.fn(),
+  getOwnerVoiceprintStatus: vi.fn(),
+  startOwnerVoiceCapture: vi.fn(),
+  cancelOwnerVoiceCapture: vi.fn(),
+  finishOwnerVoiceSample: vi.fn(),
+  testOwnerVoiceMatch: vi.fn(),
+  getOwnerVoiceEnrollmentClipWav: vi.fn(),
+  clearOwnerVoiceprint: vi.fn(),
+  getPersonalLoraStatus: vi.fn(),
+  startPersonalLoraTraining: vi.fn(),
+  cancelPersonalLoraTraining: vi.fn(),
+  setPersonalLoraSchedule: vi.fn(),
+  onPersonalLoraStatus: vi.fn(),
+  getMyDataOverview: vi.fn(),
+  queryMyDataTimeline: vi.fn(),
+  clearMyDataStore: vi.fn(),
+  openMyDataPath: vi.fn(),
+  getMyDataFrictionAnalytics: vi.fn(),
+  queryMyDataDbTable: vi.fn(),
+  setFrictionSignalStatus: vi.fn(),
+  listMyDataWorkEpisodes: vi.fn(),
+  getMyDataWorkEpisode: vi.fn(),
+  setWorkEpisodeShareState: vi.fn(),
+  connectTraceAccount: vi.fn(),
+  disconnectTraceAccount: vi.fn(),
+  setTraceSharingConfig: vi.fn(),
+  previewMyDataTraceExport: vi.fn(),
+  exportMyDataWorkTraces: vi.fn(),
+  setVoiceAppAction: vi.fn(),
+  listInstalledAdapters: vi.fn(),
+  resolveActiveAdapter: vi.fn(),
+  reloadInstalledAdapters: vi.fn(),
+  setAdapterEnabled: vi.fn(),
+  openAdaptersFolder: vi.fn(),
+  createStarterAdapter: vi.fn(),
+  setPromptBarFocused: vi.fn(),
+  cancelPromptBarDictation: vi.fn(),
+  sendActiveAskVoice: vi.fn(),
+  cancelActiveAutoSend: vi.fn(),
+  getSmartTurnStatus: vi.fn(),
+  stopTtsSpeech: vi.fn(),
+  speakCardReply: vi.fn(),
+  initWindowPositionPersistence: vi.fn(),
+  applyHudWindowSizePreset: vi.fn(),
+  probeAnchorLocalModel: vi.fn(),
+  listEmbeddedLlmModels: vi.fn(),
+  listProviderModels: vi.fn(),
+  downloadEmbeddedLlmModel: vi.fn(),
+  deleteEmbeddedLlmModel: vi.fn(),
+  anchorPillSetInputFocused: vi.fn(),
+  anchorPillToggleDictation: vi.fn(),
+  anchorPillCancelDictation: vi.fn(),
+  onAnchorPillVoice: vi.fn(),
+  onPromptBarVoice: vi.fn(),
+  onOwnerVoiceLevel: vi.fn(),
   onHudEvent: vi.fn(),
 };
 
@@ -577,4 +631,77 @@ export function resetHudAppMocks() {
   mockApi.onUpdateProgress.mockResolvedValue(() => {});
   mockApi.onUpdateAvailable.mockResolvedValue(() => {});
   mockApi.onOpenUpdatesSettings.mockResolvedValue(() => {});
+  mockApi.getOwnerVoiceprintStatus.mockResolvedValue({
+    enrolled: false,
+    sampleCount: 0,
+    backendId: "acoustic",
+    activeBackendId: "acoustic",
+    needsReEnroll: false,
+    neuralAneReady: false,
+    threshold: 0.62,
+    enabled: false,
+    strictManual: false,
+    enrollmentClipsSaved: 0,
+    datasetDir: "/tmp/voice-dataset",
+    enrollmentClips: [],
+  });
+  mockApi.startOwnerVoiceCapture.mockResolvedValue(undefined);
+  mockApi.cancelOwnerVoiceCapture.mockResolvedValue(undefined);
+  mockApi.finishOwnerVoiceSample.mockResolvedValue(undefined);
+  mockApi.testOwnerVoiceMatch.mockResolvedValue(undefined);
+  mockApi.getOwnerVoiceEnrollmentClipWav.mockResolvedValue("");
+  mockApi.clearOwnerVoiceprint.mockResolvedValue(undefined);
+  mockApi.getPersonalLoraStatus.mockResolvedValue(null);
+  mockApi.startPersonalLoraTraining.mockResolvedValue(null);
+  mockApi.cancelPersonalLoraTraining.mockResolvedValue(null);
+  mockApi.setPersonalLoraSchedule.mockResolvedValue(null);
+  mockApi.onPersonalLoraStatus.mockResolvedValue(() => {});
+  mockApi.getMyDataOverview.mockResolvedValue(null);
+  mockApi.queryMyDataTimeline.mockResolvedValue([]);
+  mockApi.clearMyDataStore.mockResolvedValue(null);
+  mockApi.openMyDataPath.mockResolvedValue(undefined);
+  mockApi.getMyDataFrictionAnalytics.mockResolvedValue(null);
+  mockApi.queryMyDataDbTable.mockResolvedValue(null);
+  mockApi.setFrictionSignalStatus.mockResolvedValue(undefined);
+  mockApi.listMyDataWorkEpisodes.mockResolvedValue([]);
+  mockApi.getMyDataWorkEpisode.mockResolvedValue(null);
+  mockApi.setWorkEpisodeShareState.mockResolvedValue(null);
+  mockApi.connectTraceAccount.mockResolvedValue(null);
+  mockApi.disconnectTraceAccount.mockResolvedValue(null);
+  mockApi.setTraceSharingConfig.mockResolvedValue(null);
+  mockApi.previewMyDataTraceExport.mockResolvedValue(null);
+  mockApi.exportMyDataWorkTraces.mockResolvedValue(null);
+  mockApi.setVoiceAppAction.mockResolvedValue(undefined);
+  mockApi.listInstalledAdapters.mockResolvedValue([]);
+  mockApi.resolveActiveAdapter.mockResolvedValue(null);
+  mockApi.reloadInstalledAdapters.mockResolvedValue([]);
+  mockApi.setAdapterEnabled.mockResolvedValue([]);
+  mockApi.openAdaptersFolder.mockResolvedValue(undefined);
+  mockApi.createStarterAdapter.mockResolvedValue(undefined);
+  mockApi.setPromptBarFocused.mockResolvedValue(undefined);
+  mockApi.cancelPromptBarDictation.mockResolvedValue(undefined);
+  mockApi.sendActiveAskVoice.mockResolvedValue(undefined);
+  mockApi.cancelActiveAutoSend.mockResolvedValue(undefined);
+  mockApi.getSmartTurnStatus.mockResolvedValue({
+    available: false,
+    downloading: false,
+    loaded: false,
+    modelPath: "",
+    error: null,
+  });
+  mockApi.stopTtsSpeech.mockResolvedValue(undefined);
+  mockApi.speakCardReply.mockResolvedValue(undefined);
+  mockApi.initWindowPositionPersistence.mockReturnValue(() => {});
+  mockApi.applyHudWindowSizePreset.mockResolvedValue(undefined);
+  mockApi.probeAnchorLocalModel.mockResolvedValue(null);
+  mockApi.listEmbeddedLlmModels.mockResolvedValue([]);
+  mockApi.listProviderModels.mockResolvedValue([]);
+  mockApi.downloadEmbeddedLlmModel.mockResolvedValue(undefined);
+  mockApi.deleteEmbeddedLlmModel.mockResolvedValue(undefined);
+  mockApi.anchorPillSetInputFocused.mockResolvedValue(undefined);
+  mockApi.anchorPillToggleDictation.mockResolvedValue(undefined);
+  mockApi.anchorPillCancelDictation.mockResolvedValue(undefined);
+  mockApi.onAnchorPillVoice.mockResolvedValue(() => {});
+  mockApi.onPromptBarVoice.mockResolvedValue(() => {});
+  mockApi.onOwnerVoiceLevel.mockResolvedValue(() => {});
 }

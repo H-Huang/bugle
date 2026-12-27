@@ -42,13 +42,13 @@ const BASE_WHISPER_MODELS: WhisperModelInfo[] = [
 
 const BASE_EMBEDDED_MODELS: EmbeddedLlmModelInfo[] = [
   {
-    id: "qwen2.5-1.5b-q4",
-    label: "Qwen2.5 1.5B",
-    filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-    sizeMb: 1120,
+    id: "qwen3.5-4b-q4",
+    label: "Qwen3.5 4B",
+    filename: "Qwen3.5-4B-Q4_K_M.gguf",
+    sizeMb: 2614,
     recommended: true,
     downloaded: false,
-    path: "/tmp/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+    path: "/tmp/Qwen3.5-4B-Q4_K_M.gguf",
   },
 ];
 
@@ -58,7 +58,7 @@ function makeProps(overrides: Partial<Parameters<typeof WelcomeFlow>[0]> = {}) {
     primaryNeedsApiKey: true,
     sttModelId: "large-v3-turbo-q8_0",
     sttStreamingModelId: "small.en-q5_1",
-    embeddedLlmModelId: "qwen2.5-1.5b-q4",
+    embeddedLlmModelId: "qwen3.5-4b-q4",
     onRequestPermission: vi.fn(),
     onRestartApp: vi.fn(),
     onOpenModelSettings: vi.fn(),
@@ -101,7 +101,7 @@ describe("WelcomeFlow Setup Checklist", () => {
     expect(screen.getByTestId("setup-perm-screenRecording")).toBeInTheDocument();
     expect(screen.getByTestId("setup-model-small.en-q5_1")).toBeInTheDocument();
     expect(screen.getByTestId("setup-model-large-v3-turbo-q8_0")).toBeInTheDocument();
-    expect(screen.getByTestId("setup-model-qwen2.5-1.5b-q4")).toBeInTheDocument();
+    expect(screen.getByTestId("setup-model-qwen3.5-4b-q4")).toBeInTheDocument();
 
     const continueBtn = screen.getByTestId("welcome-continue-btn");
     expect(continueBtn).toBeDisabled();
@@ -172,9 +172,9 @@ describe("WelcomeFlow Setup Checklist", () => {
       listener?.({
         type: "embeddedLlmDownloadProgress",
         data: {
-          modelId: "qwen2.5-1.5b-q4",
-          downloadedBytes: 280 * 1024 * 1024,
-          totalBytes: 1120 * 1024 * 1024,
+          modelId: "qwen3.5-4b-q4",
+          downloadedBytes: 653 * 1024 * 1024,
+          totalBytes: 2612 * 1024 * 1024,
           done: false,
           error: null,
         },
@@ -182,7 +182,7 @@ describe("WelcomeFlow Setup Checklist", () => {
     });
 
     expect(screen.getByTestId("setup-model-small.en-q5_1")).toHaveTextContent("50%");
-    expect(screen.getByTestId("setup-model-qwen2.5-1.5b-q4")).toHaveTextContent("25%");
+    expect(screen.getByTestId("setup-model-qwen3.5-4b-q4")).toHaveTextContent("25%");
     expect(screen.getByTestId("welcome-continue-btn")).toBeDisabled();
 
     // Mark all 3 models downloaded
@@ -217,9 +217,9 @@ describe("WelcomeFlow Setup Checklist", () => {
       listener?.({
         type: "embeddedLlmDownloadProgress",
         data: {
-          modelId: "qwen2.5-1.5b-q4",
-          downloadedBytes: 1120 * 1024 * 1024,
-          totalBytes: 1120 * 1024 * 1024,
+          modelId: "qwen3.5-4b-q4",
+          downloadedBytes: 2614 * 1024 * 1024,
+          totalBytes: 2614 * 1024 * 1024,
           done: true,
           error: null,
         },
@@ -251,7 +251,7 @@ describe("WelcomeFlow Setup Checklist", () => {
     await waitFor(() => {
       expect(screen.getByTestId("setup-progress-pill")).toHaveTextContent("0 / 5 ready");
     });
-    expect(screen.getByTestId("setup-model-qwen2.5-1.5b-q4")).toHaveTextContent("Optional");
+    expect(screen.getByTestId("setup-model-qwen3.5-4b-q4")).toHaveTextContent("Optional");
 
     fireEvent.click(screen.getByTestId("setup-download-all"));
 

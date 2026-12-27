@@ -1,5 +1,6 @@
 pub mod clips;
 pub mod dev_telemetry;
+pub mod moments;
 pub mod retriever;
 pub mod store;
 pub mod trace_export;
@@ -12,8 +13,13 @@ pub use dev_telemetry::{
     DevFlagRow, DevFrictionAnalyticsSummary, DevFrictionBucketStats, DevFrictionSignalRow,
     DevUtteranceRow, MemoryDbTableCounts, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
 };
+pub use moments::{
+    CaptureTrigger, HotUiMoment, HotUiMomentSummary, MAX_HOT_MOMENTS, MAX_HOT_MOMENT_AGE_SECS,
+    MAX_HOT_MOMENT_BYTES,
+};
 pub use retriever::{
-    parse_memory_query, retrieve_dashcam_context, ParsedMemoryQuery, RetrievedMemoryContext,
+    parse_memory_query, retrieve_dashcam_context, MemoryQueryIntent, ParsedMemoryQuery,
+    RetrievedMemoryContext,
 };
 pub use store::{clean_screen_excerpt, sanitize_fts_query, ContextStore, PruneReport};
 pub use trace_export::{

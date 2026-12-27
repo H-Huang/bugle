@@ -8,9 +8,9 @@ Computer HUD downloads and executes optional on-device machine-learning models o
 | **Silero VAD (GGML)** | `https://github.com/snakers4/silero-vad` / `https://huggingface.co/ggml-org/whisper-vad` | MIT | Silero Team & ggml-org contributors |
 | **CAM++ Speaker Embedding** | `https://github.com/modelscope/3D-Speaker` / `https://huggingface.co/aufklarer/CamPlusPlus-Speaker-CoreML` | Apache-2.0 | Alibaba DAMO Academy 3D-Speaker team & CoreML conversion contributors |
 | **Pipecat Smart Turn v3** | `https://github.com/pipecat-ai/smart-turn` / `https://huggingface.co/pipecat-ai/smart-turn-v3` | BSD-2-Clause | Daily / Pipecat AI contributors |
-| **Qwen2.5 Instruct (GGUF)** (built-in on-device Anchor Pill LLM) | `https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF` / `https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF` | Apache-2.0 | Qwen Team, Alibaba Cloud |
+| **Qwen3.5 (GGUF)** (built-in on-device local LLM: 0.8B / 2B / 4B) | `https://huggingface.co/unsloth/Qwen3.5-4B-GGUF` / `https://huggingface.co/Qwen` | Apache-2.0 | Qwen Team, Alibaba Cloud (GGUF quantization by Unsloth) |
 | **Qwen2.5-VL 7B** (default Ollama watcher recommendation) | `https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct` | Apache-2.0 | Qwen Team, Alibaba Cloud |
-| **Hugging Face Candle** (embedded Rust ML inference runtime) | `https://github.com/huggingface/candle` | MIT / Apache-2.0 | Hugging Face & Candle contributors |
+| **llama.cpp / llama-cpp-2** (isolated local LLM inference worker) | `https://github.com/ggml-org/llama.cpp` / `https://github.com/utilityai/llama-cpp-rs` | MIT / Apache-2.0 | Georgi Gerganov, llama.cpp contributors, and utilityai/llama-cpp-rs contributors |
 | **LibriSpeech ASR Corpus** (dev/test-only audio fixtures, not shipped in app binary) | `https://www.openslr.org/12/` | CC BY 4.0 | Vassil Panayotov, Guoguo Chen, Daniel Povey, and Sanjeev Khudanpur |
 | **Kokoro-82M / kokoro-onnx** (dev/test-only multi-voice fixtures, not shipped in app binary) | `https://huggingface.co/hexgrad/Kokoro-82M` / `https://github.com/thewh1teagle/kokoro-onnx` | Apache-2.0 / MIT | hexgrad (Kokoro-82M weights) & thewh1teagle (kokoro-onnx wrapper) |
 

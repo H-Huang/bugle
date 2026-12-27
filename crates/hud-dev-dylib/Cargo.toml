@@ -6,7 +6,7 @@ description = "Dev-only dynamic library bundling heavy unchanging third-party de
 
 [lib]
 # Bevy-style dynamic linking container: links heavy unchanging third-party crates
-# (ort, whisper-rs, candle, tauri, tokio, reqwest, image, xcap, etc.)
+# (ort, whisper-rs, tauri, tokio, reqwest, image, xcap, etc.)
 # once into a shared dylib so incremental `pnpm dev` / `cargo t-fast` rebuilds only link workspace crates.
 # Note: `rusqlite` is intentionally omitted because its bundled static C `libsqlite3.a` symbols
 # are dead-stripped when re-exported from a dylib without direct calls.
@@ -38,7 +38,6 @@ tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-opener = "2"
-tokenizers = { version = "1.0", default-features = false, features = ["bpe", "convert", "regex", "normalizers", "unicode-scripts"] }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
@@ -47,13 +46,9 @@ uuid = { workspace = true }
 xcap = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { version = "0.11", features = ["metal", "accelerate"] }
-candle-transformers = { version = "0.11", features = ["metal", "accelerate"] }
 whisper-rs = { version = "0.16", features = ["metal", "tracing_backend"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 active-win-pos-rs = { workspace = true }
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
-candle-core = "0.11"
-candle-transformers = "0.11"
 whisper-rs = { version = "0.16", features = ["tracing_backend"] }

@@ -5,7 +5,7 @@ pub mod privacy;
 pub mod routing;
 pub mod triggers;
 
-pub use diff::{token_change_ratio, ChangeDetector};
+pub use diff::{compute_added_lines, token_change_ratio, ChangeDetector};
 pub use perf::{
     global_pipeline_perf, PipelinePerfSnapshot, PipelinePerfTracker, PipelineStageStats,
     PipelineTickSample, StageLatencySummary, SLOW_TICK_THRESHOLD_MS,
@@ -14,12 +14,13 @@ pub use memory::store;
 pub use memory::{
     clean_screen_excerpt, default_clips_dir, export_pinned_session_clip, export_retroactive_clip,
     extract_url_domain, parse_memory_query, retrieve_dashcam_context, sanitize_fts_query,
-    scrub_trace_text, ContextStore, DevFlagRow, DevFrictionAnalyticsSummary,
-    DevFrictionBucketStats, DevFrictionSignalRow, DevUtteranceRow, ExportClipOptions,
-    MemoryDbTableCounts, ParsedMemoryQuery, PruneReport, RetrievedMemoryContext,
-    TraceExportManifest, TraceExportOptions, TraceExportPreview, TraceExportResult,
-    TraceRedactionSample, WorkEpisodeDetail, WorkEpisodeExportRecord, WorkEpisodeRow,
-    WorkEventInput, WorkEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS, EPISODE_IDLE_GAP_MS,
+    scrub_trace_text, CaptureTrigger, ContextStore, DevFlagRow, DevFrictionAnalyticsSummary,
+    DevFrictionBucketStats, DevFrictionSignalRow, DevUtteranceRow, ExportClipOptions, HotUiMoment,
+    HotUiMomentSummary, MemoryDbTableCounts, MemoryQueryIntent, ParsedMemoryQuery, PruneReport,
+    RetrievedMemoryContext, TraceExportManifest, TraceExportOptions, TraceExportPreview,
+    TraceExportResult, TraceRedactionSample, WorkEpisodeDetail, WorkEpisodeExportRecord,
+    WorkEpisodeRow, WorkEventInput, WorkEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
+    EPISODE_IDLE_GAP_MS, MAX_HOT_MOMENTS, MAX_HOT_MOMENT_AGE_SECS, MAX_HOT_MOMENT_BYTES,
 };
 pub use privacy::PrivacyGuard;
 pub use routing::context_router as router;
@@ -97,16 +98,20 @@ pub fn is_browser_app_name(app_name: &str) -> bool {
 
 /// Minimum interval between repeated heavy Vision OCR passes for passive background Dashcam
 /// captures when the user stays on the exact same app, window title, and URL (e.g. watching a
-/// video or typing in an IDE). App/tab/URL changes and forced Ask captures always run OCR immediately.
+/// video or typing in an IDE). App/tab/URL changes, click bursts, forced Ask captures, and
+/// substantial visual jumps (modals/toasts/error banners) bypass this cooldown immediately.
 const BACKGROUND_OCR_COOLDOWN_SECS: i64 = 20;
+/// Visual dHash Hamming distance that indicates a new modal, toast, drawer, or scroll even when
+/// `(app_name, window_title, url)` stayed unchanged — wakes up OCR immediately.
+const VISUAL_OCR_WAKEUP_HAMMING: u32 = 8;
 
 fn should_reuse_prev_ocr(
     prev: Option<&ContextSnapshot>,
     cur: &ContextSnapshot,
     last_ocr_ts: Option<chrono::DateTime<Utc>>,
-    force_capture: bool,
+    force_ocr: bool,
 ) -> bool {
-    if force_capture {
+    if force_ocr {
         return false;
     }
     let Some(p) = prev else {
@@ -120,6 +125,13 @@ fn should_reuse_prev_ocr(
         || p.window.url != cur.window.url
     {
         return false;
+    }
+    // If pixels jumped substantially on the same URL/title (e.g. error toast, popover, modal),
+    // wake OCR immediately so transient UI becomes searchable in memory.
+    if let (Some(h1), Some(h2)) = (p.image_hash, cur.image_hash) {
+        if perception::hamming_distance(h1, h2) >= VISUAL_OCR_WAKEUP_HAMMING {
+            return false;
+        }
     }
     // Check elapsed time since Vision OCR *actually ran* for this window (not `prev.timestamp`),
     // so continuous visual changes every few seconds never infinitely reset the cooldown timer.
@@ -159,6 +171,39 @@ pub fn collect_context_snapshot(
     detector: &ChangeDetector,
     enable_ocr: bool,
     force_capture: bool,
+) -> Result<CollectionResult> {
+    let trigger = if force_capture {
+        CaptureTrigger::manual()
+    } else {
+        CaptureTrigger::poll()
+    };
+    collect_context_snapshot_with_trigger(
+        inspector,
+        capturer,
+        ocr,
+        privacy,
+        store,
+        detector,
+        enable_ocr,
+        force_capture,
+        &trigger,
+    )
+}
+
+/// Trigger-aware variant of `collect_context_snapshot` that tags Tier-1 in-RAM `HotUiMoment`
+/// entries with what caused the capture (`click`, `app_switch`, `shortcut`, `poll`, `manual`)
+/// and computes a concise line-level `added_text` diff against the previous snapshot.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_context_snapshot_with_trigger(
+    inspector: &dyn WindowInspector,
+    capturer: &dyn ScreenCapturer,
+    ocr: &dyn OcrEngine,
+    privacy: &PrivacyConfig,
+    store: &ContextStore,
+    detector: &ChangeDetector,
+    enable_ocr: bool,
+    force_capture: bool,
+    trigger: &CaptureTrigger,
 ) -> Result<CollectionResult> {
     let tick_start = std::time::Instant::now();
     let need_url_for_privacy = !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito;
@@ -408,12 +453,13 @@ pub fn collect_context_snapshot(
     let mut ocr_ms = 0.0;
     let mut ocr_ran = false;
     let mut ocr_reused = false;
+    let force_ocr = force_capture || trigger.force_ocr;
     if changed
         && enable_ocr
         && should_run_ocr(
             &snapshot.window.app_name,
             snapshot.ax_text.as_deref(),
-            force_capture,
+            force_ocr,
         )
     {
         let last_ocr_ts = store.last_ocr_run_at(
@@ -421,7 +467,7 @@ pub fn collect_context_snapshot(
             &snapshot.window.window_title,
             snapshot.window.url.as_deref(),
         );
-        if should_reuse_prev_ocr(prev.as_ref(), &snapshot, last_ocr_ts, force_capture) {
+        if should_reuse_prev_ocr(prev.as_ref(), &snapshot, last_ocr_ts, force_ocr) {
             snapshot.ocr_text = prev.as_ref().and_then(|p| p.ocr_text.clone());
             ocr_reused = true;
         } else if let Some(f) = &frame {
@@ -472,6 +518,50 @@ pub fn collect_context_snapshot(
             == Some(saved_path.as_str());
         if !is_same_as_prev {
             let _ = std::fs::remove_file(saved_path);
+        }
+    }
+
+    // Push non-redacted captured frames into the Tier-1 in-RAM Hot UI Moment ring so agents can
+    // inspect transient UI (clicks, modals, error toasts, fast switches) from the last 3 minutes
+    // with instant contact sheets and line-level `added_text` diffs.
+    let is_interaction_trigger = matches!(
+        trigger.kind.as_str(),
+        "click" | "app_switch" | "shortcut" | "manual"
+    );
+    if !snapshot.redacted && (changed || is_interaction_trigger) {
+        if let Some(ref f) = frame {
+            if !f.bytes.is_empty() {
+                let prev_text = prev
+                    .as_ref()
+                    .filter(|p| !p.redacted)
+                    .map(|p| p.combined_text.as_str())
+                    .unwrap_or("");
+                let added_text = compute_added_lines(prev_text, &snapshot.combined_text, 600);
+                let effective_trigger = if trigger.kind == "poll" && changed && !meta_or_ax_changed {
+                    "visual_change".to_string()
+                } else if trigger.kind.is_empty() {
+                    "poll".to_string()
+                } else {
+                    trigger.kind.clone()
+                };
+                store.push_hot_moment(HotUiMoment {
+                    id: snapshot.id.to_string(),
+                    timestamp: snapshot.timestamp,
+                    trigger: effective_trigger,
+                    trigger_label: trigger.label.clone(),
+                    app_name: snapshot.window.app_name.clone(),
+                    window_title: snapshot.window.window_title.clone(),
+                    url: snapshot.window.url.clone(),
+                    context_label: snapshot.window.context_label.clone(),
+                    added_text,
+                    excerpt: clean_screen_excerpt(&snapshot.combined_text, 220),
+                    image_hash: Some(f.image_hash),
+                    image_mime: f.mime_type.clone(),
+                    width: f.width,
+                    height: f.height,
+                    image_bytes: std::sync::Arc::new(f.bytes.clone()),
+                });
+            }
         }
     }
 

@@ -2276,6 +2276,9 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
                 st_for_win_cap.store.frames_dir().to_path_buf(),
             )
         });
+        let state_for_dashcam = state.clone();
+        let dashcam_status_cb: agent_bus::DashcamStatusCallback =
+            Arc::new(move || crate::dashcam::current_dashcam_status(&state_for_dashcam));
         let bus_state = BusServerState::new(
             state.mcp_token.read().clone(),
             state.store.clone(),
@@ -2287,6 +2290,7 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
         .with_active_capture_with_ocr(capture_with_ocr_cb)
         .with_window_capture_callbacks(list_windows_cb, capture_window_cb)
         .with_visible_summary_callback(visible_summary_cb)
+        .with_dashcam_status_callback(dashcam_status_cb)
         .with_clips_dir(state.mcp_clips_dir.clone())
         .with_mcp_usage(state.mcp_usage.clone())
         .with_tool_runtime(

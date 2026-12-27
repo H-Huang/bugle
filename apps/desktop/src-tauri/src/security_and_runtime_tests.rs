@@ -1,0 +1,700 @@
+//! Security, privacy, data-safety, Owner Voiceprint, Always-On Voice, and
+//! Tier-2 ToolProcessSupervisor backend tests against an isolated `AppState`.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use call_core::SpeakerClusterer;
+use chrono::Utc;
+use context_engine::{ContextStore, RecentWindowBuffer, SentContextTracker};
+use dictation_core::voiceprint::{OwnerVerifyOutcome, SpeakerEmbedder};
+use parking_lot::{Mutex, RwLock};
+use perception::{
+    AudioRecorderHandle, HybridSpeakerEmbedder, SystemAudioHandle, VoiceDatasetStore,
+    VoiceprintStore,
+};
+use shared_types::{
+    ActiveWindowInfo, AlwaysOnVoiceScope, AppSettings, ContextSnapshot, HudCard, HudCardStatus,
+    HudEvent, PrivacyConfig,
+};
+use tokio::sync::broadcast;
+
+use crate::always_on_voice::{
+    evaluate_always_on_voice_eligibility, release_auto_armed_live_dictation_for_prompt_bar,
+    should_defer_mic_during_onboarding, should_keep_mic_vad_open, AlwaysOnEligibilityInput,
+    DEFAULT_ALWAYS_ON_AFK_DISARM_SECS,
+};
+use crate::owner_voice::{
+    build_owner_voiceprint_status, refresh_owner_voiceprint_cache, verify_owner_pcm,
+};
+use crate::{
+    check_target_window_privacy_blocked, scrub_window_if_redacted, AppState, LiveDictationSession,
+    ToolOverrides,
+};
+
+struct TempTestDir(PathBuf);
+
+impl TempTestDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create isolated temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Builds a fully isolated `AppState` rooted strictly inside `tmp_dir` with zero
+/// real user home-directory I/O and zero hardware microphone/screen capture.
+fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
+    let db_path = tmp_dir.join("dashcam").join("dashcam.sqlite3");
+    let frames_dir = tmp_dir.join("dashcam").join("frames");
+    let latest_json = tmp_dir.join("dashcam").join("latest.json");
+    let store = Arc::new(
+        ContextStore::open_persistent(db_path, frames_dir, latest_json)
+            .expect("open isolated sqlite ContextStore"),
+    );
+    let voice_dataset = Arc::new(VoiceDatasetStore::new(tmp_dir.join("voice-dataset")));
+    let voiceprints = Arc::new(VoiceprintStore::new(tmp_dir));
+    let call_embedder = Arc::new(HybridSpeakerEmbedder::acoustic_only());
+    let initial_diarizer = SpeakerClusterer::new(
+        call_embedder.backend_id(),
+        call_embedder.default_threshold(),
+        8,
+    );
+    let (events_tx, _) = broadcast::channel::<HudEvent>(64);
+    let (activity_log_tx, _activity_rx) = std::sync::mpsc::channel();
+    let adapter_registry = Arc::new(hud_sdk::AdapterRegistry::new(tmp_dir.join("adapters")));
+
+    AppState {
+        settings: Arc::new(RwLock::new(AppSettings::default())),
+        store,
+        voice_dataset,
+        personal_lora: Arc::new(crate::personal_lora::PersonalLoraManager::new()),
+        cards: Arc::new(RwLock::new(Vec::new())),
+        secrets: agent_bus::SecretStore,
+        audio: AudioRecorderHandle::spawn(),
+        sys_audio: SystemAudioHandle::spawn(),
+        call_mode_active: Arc::new(AtomicBool::new(false)),
+        dashcam_sys_audio_active: Arc::new(AtomicBool::new(false)),
+        tool_sys_audio_lease_active: Arc::new(AtomicBool::new(false)),
+        call_mic_active: Arc::new(AtomicBool::new(false)),
+        call_auto_answer: Arc::new(AtomicBool::new(false)),
+        always_on_voice_muted: Arc::new(AtomicBool::new(false)),
+        mic_startup_deferred: Arc::new(AtomicBool::new(false)),
+        call_mic_draining_until_epoch: Arc::new(AtomicU64::new(0)),
+        call_session: Arc::new(Mutex::new(call_core::CallSessionTracker::new())),
+        call_echo_dedup: Arc::new(Mutex::new(call_core::EchoDeduplicator::new(6_000, 24))),
+        call_embedder,
+        call_diarizer: Arc::new(Mutex::new(initial_diarizer)),
+        call_speaker_labeler: Arc::new(Mutex::new(perception::MeetingSpeakerAutoLabeler::new())),
+        voiceprints,
+        owner_voiceprint: Arc::new(RwLock::new(None)),
+        owner_enroll_capture_active: Arc::new(AtomicBool::new(false)),
+        app_boot_instant: std::time::Instant::now(),
+        last_call_ai_at: Arc::new(Mutex::new(None)),
+        call_words_since_ai: Arc::new(AtomicUsize::new(0)),
+        call_final_inflight: Arc::new(AtomicUsize::new(0)),
+        call_interim_abort: Arc::new(AtomicBool::new(false)),
+        dictation_priority_count: Arc::new(AtomicUsize::new(0)),
+        dictation_priority_grace_until_ms: Arc::new(AtomicU64::new(0)),
+        dictation_priority_notify: Arc::new(tokio::sync::Notify::new()),
+        last_finalized_sys_epoch: Arc::new(AtomicU64::new(0)),
+        last_finalized_mic_epoch: Arc::new(AtomicU64::new(0)),
+        events_tx,
+        mcp_token: Arc::new(RwLock::new("test-master-token".to_string())),
+        mcp_token_path: tmp_dir.join("mcp-token"),
+        mcp_server_task: Arc::new(Mutex::new(None)),
+        mcp_clips_dir: Arc::new(RwLock::new(None)),
+        mcp_usage: Arc::new(RwLock::new(agent_bus::McpUsageStats::default())),
+        active_stream_task: Arc::new(Mutex::new(None)),
+        call_inspect_task: Arc::new(Mutex::new(None)),
+        focused_window: Arc::new(RwLock::new(None)),
+        focused_window_redaction: Arc::new(RwLock::new(None)),
+        active_media_scope: Arc::new(RwLock::new(None)),
+        recent_windows: Arc::new(Mutex::new(RecentWindowBuffer::new(6))),
+        computer_activity: Arc::new(RwLock::new(
+            shared_types::ComputerActivitySnapshot::default(),
+        )),
+        sent_context_tracker: Arc::new(Mutex::new(SentContextTracker::default())),
+        hud_focused: Arc::new(AtomicBool::new(false)),
+        prompt_bar_focused: Arc::new(AtomicBool::new(false)),
+        last_system_speech_at: Arc::new(Mutex::new(None)),
+        tool_overrides: Arc::new(RwLock::new(ToolOverrides::default())),
+        tool_registry: Arc::new(hud_sdk::ToolRegistry::new(tmp_dir.join("tools"))),
+        adapter_registry,
+        tool_tokens: Arc::new(hud_sdk::ToolTokenStore::new()),
+        transcription_leases: Arc::new(hud_sdk::TranscriptionLeaseManager::new()),
+        tool_supervisor: Arc::new(crate::tools::extensibility::ToolProcessSupervisor::new()),
+        live_dictation: Arc::new(Mutex::new(None)),
+        ask_keyword_listener: Arc::new(Mutex::new(None)),
+        anchor_pill_dictation: Arc::new(Mutex::new(None)),
+        prompt_bar_dictation: Arc::new(Mutex::new(None)),
+        last_prompt_bar_session_gen: Arc::new(AtomicU64::new(0)),
+        recent_dictation_repros: Arc::new(Mutex::new(Vec::new())),
+        dictation_friction: Arc::new(Mutex::new(
+            hud_devtools::friction_detector::DictationFrictionTracker::new(),
+        )),
+        recent_record_segment_audio: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        ptt_pressed_at: Arc::new(Mutex::new(None)),
+        ptt_toggle_active: Arc::new(AtomicBool::new(false)),
+        ptt_start_in_flight: Arc::new(AtomicBool::new(false)),
+        ptt_release_pending: Arc::new(AtomicBool::new(false)),
+        mode_lock: Arc::new(tokio::sync::Mutex::new(())),
+        voice_session_gen: Arc::new(AtomicU64::new(0)),
+        manual_context_session_gen: Arc::new(AtomicU64::new(0)),
+        voice_stopping: Arc::new(AtomicBool::new(false)),
+        watcher_notify: Arc::new(tokio::sync::Notify::new()),
+        whisper_preload_task: Arc::new(Mutex::new(None)),
+        activity_log_tx,
+        app_handle: Arc::new(Mutex::new(None)),
+        armed_ask_send_shortcut: Arc::new(Mutex::new(None)),
+        armed_cancel_auto_send_shortcut: Arc::new(Mutex::new(None)),
+        anchor_pill: Arc::new(Mutex::new(crate::anchor_pill::AnchorPillRuntime::default())),
+        updater: Arc::new(crate::updater::UpdaterRuntime::new()),
+        voice_flag: Arc::new(Mutex::new(None)),
+        tts_active_card_id: Arc::new(Mutex::new(None)),
+        tts_watch_gen: Arc::new(AtomicU64::new(0)),
+    }
+}
+
+fn sample_window(app: &str, title: &str, url: Option<&str>) -> ActiveWindowInfo {
+    ActiveWindowInfo {
+        app_name: app.to_string(),
+        window_title: title.to_string(),
+        url: url.map(str::to_string),
+        context_label: Some("Sensitive Context".to_string()),
+        context_key: Some("sensitive-key".to_string()),
+        focused_element_role: Some("AXTextField".to_string()),
+        focused_element_label: Some("Account Number".to_string()),
+        active_child_process: Some("vault-cli".to_string()),
+        ..Default::default()
+    }
+}
+
+/// Loads a 16-bit mono PCM WAV fixture from `apps/desktop/src-tauri/tests/fixtures/` as f32 samples.
+fn load_test_wav_pcm(rel_path: &str) -> Vec<f32> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(rel_path);
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("failed to read test WAV fixture {}: {e}", path.display()));
+    assert!(bytes.len() > 44 && &bytes[0..4] == b"RIFF", "invalid WAV header");
+    // Locate `data` chunk cleanly even if extra metadata chunks precede it.
+    let mut off = 12usize;
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        off += 8;
+        if id == b"data" {
+            let end = (off + size).min(bytes.len());
+            let (chunks, _) = bytes[off..end].as_chunks::<2>();
+            return chunks
+                .iter()
+                .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
+                .collect();
+        }
+        off = off.saturating_add(size + (size & 1));
+    }
+    panic!("WAV fixture {} has no data chunk", path.display());
+}
+
+// ---------------------------------------------------------------------------
+// 1. Privacy, Redaction, Secrets & Data-Safety Invariants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn privacy_redaction_strips_all_sensitive_fields_for_blocked_apps_urls_and_incognito() {
+    let privacy = PrivacyConfig {
+        blocked_apps: vec!["1Password".to_string()],
+        blocked_url_patterns: vec!["bank.example.com".to_string()],
+        pause_on_incognito: true,
+    };
+
+    // 1. Blocked app -> all sensitive fields scrubbed
+    let (scrubbed, reason) = scrub_window_if_redacted(
+        sample_window("1Password", "Master Vault — Personal", None),
+        &privacy,
+    );
+    assert!(reason.is_some(), "blocked app must return redaction reason");
+    assert!(scrubbed.window_title.is_empty());
+    assert!(scrubbed.url.is_none());
+    assert!(scrubbed.context_label.is_none());
+    assert!(scrubbed.context_key.is_none());
+    assert!(scrubbed.focused_element_role.is_none());
+    assert!(scrubbed.focused_element_label.is_none());
+    assert!(scrubbed.active_child_process.is_none());
+
+    // 2. Blocked URL pattern -> all sensitive fields scrubbed
+    let (scrubbed_url, reason_url) = scrub_window_if_redacted(
+        sample_window(
+            "Google Chrome",
+            "Checking Account — Example Bank",
+            Some("https://portal.bank.example.com/wire"),
+        ),
+        &privacy,
+    );
+    assert!(reason_url.is_some(), "blocked URL must be redacted");
+    assert!(scrubbed_url.window_title.is_empty());
+    assert!(scrubbed_url.url.is_none());
+
+    // 3. Incognito window -> scrubbed even when URL is absent
+    let (scrubbed_incog, reason_incog) = scrub_window_if_redacted(
+        sample_window("Google Chrome", "Medical Portal (Incognito)", None),
+        &privacy,
+    );
+    assert!(reason_incog.is_some(), "incognito window must be redacted");
+    assert!(scrubbed_incog.window_title.is_empty());
+
+    // 4. Clean developer window passes through completely intact
+    let clean_in = sample_window(
+        "Cursor",
+        "lib.rs — computer-hud",
+        Some("https://github.com/H-Huang/computer-hud"),
+    );
+    let (clean_out, clean_reason) = scrub_window_if_redacted(clean_in.clone(), &privacy);
+    assert!(clean_reason.is_none());
+    assert_eq!(clean_out.window_title, clean_in.window_title);
+    assert_eq!(clean_out.url, clean_in.url);
+    assert_eq!(clean_out.context_label, clean_in.context_label);
+}
+
+#[test]
+fn target_window_privacy_gate_stays_blocked_after_window_fields_were_scrubbed() {
+    let tmp = TempTestDir::new("hud-privacy-gate");
+    let state = make_isolated_test_app_state(tmp.path());
+
+    // Simulate poller storing a scrubbed window AND preserving `focused_window_redaction`.
+    let scrubbed = ActiveWindowInfo {
+        app_name: "Google Chrome".to_string(),
+        window_title: String::new(),
+        url: None,
+        ..Default::default()
+    };
+    *state.focused_window_redaction.write() = Some("Incognito / Private browsing".to_string());
+
+    let blocked = check_target_window_privacy_blocked(&state, Some(&scrubbed));
+    assert!(
+        blocked.is_some(),
+        "downstream privacy gate must still block even after title/URL were scrubbed"
+    );
+
+    // Clearing redaction unblocks a clean non-blocked window (unless OS Secure Event Input is active).
+    *state.focused_window_redaction.write() = None;
+    if !perception::is_secure_event_input_enabled() {
+        assert!(check_target_window_privacy_blocked(&state, Some(&scrubbed)).is_none());
+    }
+}
+
+#[test]
+fn settings_json_never_contains_secret_api_keys_and_data_stores_clear_completely() {
+    let tmp = TempTestDir::new("hud-data-safety");
+    let state = make_isolated_test_app_state(tmp.path());
+
+    // 1. Verify serialized AppSettings schema has no API key / token fields
+    let serialized = serde_json::to_string(&*state.settings.read()).expect("serialize settings");
+    for forbidden in ["apiKey", "api_key", "secretKey", "mcpToken", "OPENAI_API_KEY"] {
+        assert!(
+            !serialized.contains(forbidden),
+            "AppSettings JSON must never contain secret field {forbidden}"
+        );
+    }
+
+    // 2. Dashcam store clear wipes unpinned snapshots & transcripts completely
+    state.store.push_snapshot(ContextSnapshot {
+        id: uuid::Uuid::new_v4(),
+        timestamp: Utc::now(),
+        window: sample_window("Cursor", "main.rs", None),
+        ax_text: None,
+        ocr_text: Some("fn main() {}".to_string()),
+        combined_text: "fn main() {}".to_string(),
+        image_hash: None,
+        screenshot_path: None,
+        screenshot_thumb_base64: None,
+        screenshot_mime: None,
+        screenshot_width: None,
+        screenshot_height: None,
+        recent_transcripts: Vec::new(),
+        redacted: false,
+        redaction_reason: None,
+        watcher_summary: None,
+    });
+    assert_eq!(state.store.list_snapshots(10).len(), 1);
+    state.store.clear_all_unpinned();
+    assert_eq!(
+        state.store.list_snapshots(10).len(),
+        0,
+        "clear_all_unpinned must remove all unpinned dashcam snapshots"
+    );
+
+    // 3. Path traversal guard blocks escaping HUD roots
+    let allowed_root = tmp.path().join("allowed");
+    std::fs::create_dir_all(&allowed_root).unwrap();
+    let outside = tmp.path().join("outside.txt");
+    std::fs::write(&outside, "secret").unwrap();
+    assert!(
+        desktop_core::my_data::validate_path_inside_hud_roots(
+            &outside.to_string_lossy(),
+            std::slice::from_ref(&allowed_root),
+        )
+        .is_err(),
+        "path outside allowed HUD roots must be rejected"
+    );
+    let inside = allowed_root.join("ok.txt");
+    std::fs::write(&inside, "ok").unwrap();
+    assert!(
+        desktop_core::my_data::validate_path_inside_hud_roots(
+            &inside.to_string_lossy(),
+            &[allowed_root],
+        )
+        .is_ok()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Owner Voiceprint ("Voice Lock") Runtime Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn owner_voiceprint_status_and_verify_handle_unenrolled_legacy_and_active_profiles() {
+    let tmp = TempTestDir::new("hud-owner-vp");
+    let state = make_isolated_test_app_state(tmp.path());
+    let active_backend = state.call_embedder.backend_id().to_string();
+
+    // 1. Fresh state -> unenrolled, verify returns None (never hard-rejects)
+    let status0 = build_owner_voiceprint_status(&state);
+    assert!(!status0.enrolled);
+    assert!(!status0.needs_re_enroll);
+    assert_eq!(status0.sample_count, 0);
+    let owner_pcm = load_test_wav_pcm("voices/af_heart_complete_turn.wav");
+    assert!(verify_owner_pcm(&state, &owner_pcm, 0.55).is_none());
+
+    // 2. Legacy backend voiceprint -> flags `needs_re_enroll = true`, `enrolled = false`, returns None
+    state
+        .voiceprints
+        .upsert_owner_sample("legacy-old-backend", &[0.5, 0.5, 0.5, 0.5])
+        .expect("save legacy owner sample");
+    let status_legacy = build_owner_voiceprint_status(&state);
+    assert!(!status_legacy.enrolled);
+    assert!(status_legacy.needs_re_enroll);
+    assert!(verify_owner_pcm(&state, &owner_pcm, 0.55).is_none());
+
+    // 3. Enroll 3 samples for the active backend using speech extracted through the same path
+    state.voiceprints.clear_owner().expect("clear legacy owner");
+    let speech_for_enroll = perception::silero_vad::extract_human_speech_pcm(
+        &owner_pcm,
+        perception::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
+    )
+    .unwrap_or_else(|| owner_pcm.clone());
+    let emb = state
+        .call_embedder
+        .embed(&speech_for_enroll)
+        .expect("acoustic embedder extracts embedding for real speech WAV");
+    for _ in 0..3 {
+        state
+            .voiceprints
+            .upsert_owner_sample(&active_backend, &emb)
+            .expect("upsert owner sample");
+    }
+    refresh_owner_voiceprint_cache(&state);
+    let status_enrolled = build_owner_voiceprint_status(&state);
+    assert!(status_enrolled.enrolled);
+    assert!(!status_enrolled.needs_re_enroll);
+    assert_eq!(status_enrolled.sample_count, 3);
+    assert!(state.has_active_owner_voiceprint());
+
+    // Brief audio (< OWNER_VERIFY_MIN_SAMPLES) must return None (never reject short utterances)
+    assert!(verify_owner_pcm(&state, &vec![0.1; 1_000], 0.55).is_none());
+
+    // Identical owner voice signal must verify as Accept
+    match verify_owner_pcm(&state, &owner_pcm, 0.55) {
+        Some(OwnerVerifyOutcome::Accept { similarity, .. }) => {
+            assert!(
+                similarity > 0.9,
+                "same owner signal should match with high similarity, got {similarity}"
+            );
+        }
+        other => panic!("expected OwnerVerifyOutcome::Accept for identical owner voice, got {other:?}"),
+    }
+
+    // Clearing owner voiceprint resets status and cache
+    state.voiceprints.clear_owner().expect("clear owner");
+    refresh_owner_voiceprint_cache(&state);
+    assert!(!state.has_active_owner_voiceprint());
+    assert!(!build_owner_voiceprint_status(&state).enrolled);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Always-On Voice Eligibility & State Transition Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn always_on_voice_eligibility_and_mic_lifecycle_cover_all_guards() {
+    // Mic stream stays closed when muted (even if always_on_voice_type = true)
+    assert!(!should_keep_mic_vad_open(false, true, true, false));
+    assert!(should_keep_mic_vad_open(false, true, false, false));
+    assert!(should_keep_mic_vad_open(false, true, true, true)); // Call Mic overrides mute
+    assert!(should_defer_mic_during_onboarding(false, false));
+    assert!(!should_defer_mic_during_onboarding(true, false));
+    assert!(!should_defer_mic_during_onboarding(false, true));
+
+    let base = || AlwaysOnEligibilityInput {
+        enabled: true,
+        muted: false,
+        provider_supported: true,
+        call_mic_active: false,
+        active_meeting_context: false,
+        window_redacted: false,
+        hud_focused: false,
+        prompt_bar_focused: false,
+        anchor_pill_dictating: false,
+        prompt_bar_dictating: false,
+        dictate_ready: true,
+        focused_element_editable: Some(true),
+        scope: AlwaysOnVoiceScope::AiAndCodingAppsOnly,
+        app_name: "Cursor",
+        window_title: "lib.rs",
+        url: None,
+        auto_submit_apps: &[],
+        adapter_always_on_eligible: None,
+        user_idle_secs: Some(5.0),
+        afk_disarm_secs: DEFAULT_ALWAYS_ON_AFK_DISARM_SECS,
+    };
+
+    // Armed in editable coding editor
+    let (armed, reason) = evaluate_always_on_voice_eligibility(&base());
+    assert!(armed, "Cursor editable input must arm: {reason}");
+
+    // Every pause/disarm guard must disarm cleanly
+    let cases: Vec<(&str, AlwaysOnEligibilityInput<'_>, &str)> = vec![
+        ("disabled", { let mut i = base(); i.enabled = false; i }, "off"),
+        ("muted", { let mut i = base(); i.muted = true; i }, "Muted"),
+        ("cloud stt", { let mut i = base(); i.provider_supported = false; i }, "Whisper"),
+        ("call mic", { let mut i = base(); i.call_mic_active = true; i }, "Transcript mic"),
+        ("meeting", { let mut i = base(); i.active_meeting_context = true; i }, "meeting"),
+        ("privacy", { let mut i = base(); i.window_redacted = true; i }, "Privacy"),
+        ("afk", { let mut i = base(); i.user_idle_secs = Some(120.0); i }, "Away"),
+        ("hud focused", { let mut i = base(); i.hud_focused = true; i }, "HUD focused"),
+        ("password/button", { let mut i = base(); i.focused_element_editable = Some(false); i }, "text input"),
+        ("non-coding app in AI scope", { let mut i = base(); i.app_name = "Mail"; i.window_title = "Inbox"; i }, "AI & coding"),
+        ("adapter override false in AllEditableInputs", {
+            let mut i = base();
+            i.scope = AlwaysOnVoiceScope::AllEditableInputs;
+            i.adapter_always_on_eligible = Some(false);
+            i
+        }, "adapter"),
+    ];
+    for (label, input, expected_substr) in cases {
+        let (ok, why) = evaluate_always_on_voice_eligibility(&input);
+        assert!(!ok, "{label} must NOT arm (got reason={why:?})");
+        assert!(
+            why.contains(expected_substr),
+            "{label}: expected reason containing {expected_substr:?}, got {why:?}"
+        );
+    }
+
+    // HUD focused + PromptBar focused -> arms for Ask HUD!
+    let mut ask_input = base();
+    ask_input.hud_focused = true;
+    ask_input.prompt_bar_focused = true;
+    let (ok, why) = evaluate_always_on_voice_eligibility(&ask_input);
+    assert!(ok && why.contains("Ask HUD"), "PromptBar focus must arm Ask HUD: {why:?}");
+}
+
+#[tokio::test]
+async fn release_auto_armed_live_dictation_for_prompt_bar_respects_manual_and_auto_sessions() {
+    let tmp = TempTestDir::new("hud-release-auto");
+    let state = make_isolated_test_app_state(tmp.path());
+
+    // 1. No active session -> false
+    assert!(!release_auto_armed_live_dictation_for_prompt_bar(&state));
+
+    let make_session = |auto_armed: bool,
+                        stop_flag: Arc<AtomicBool>,
+                        card_id: &str,
+                        typed: &str| LiveDictationSession {
+        auto_armed,
+        stop_flag,
+        split_episode_requested: Arc::new(AtomicBool::new(false)),
+        ask_mode_active: Arc::new(AtomicBool::new(false)),
+        send_ask_requested: Arc::new(AtomicBool::new(false)),
+        cancel_auto_send_requested: Arc::new(AtomicBool::new(false)),
+        target_pid: Arc::new(Mutex::new(Some(1234))),
+        target_app_name: Arc::new(Mutex::new("Cursor".to_string())),
+        target_context_key: Arc::new(Mutex::new(None)),
+        user_touched_after_inject: Arc::new(AtomicBool::new(false)),
+        card_id: Arc::new(Mutex::new(card_id.to_string())),
+        typed_text: Arc::new(Mutex::new(typed.to_string())),
+        engine_snapshot: Arc::new(Mutex::new(dictation_core::LiveDictationEngine::new(false))),
+        trace_recorder: Arc::new(Mutex::new(
+            crate::dictation_trace::DictationTraceRecorder::new("sess-1", "Cursor", false),
+        )),
+        last_infer_ms: Arc::new(Mutex::new(None)),
+        last_model_id: Arc::new(Mutex::new(None)),
+        initial_prompt: Arc::new(Mutex::new(None)),
+        handle: tauri::async_runtime::spawn(async {}),
+    };
+
+    // 2. Manual (non-auto-armed) session must NOT be released by PromptBar focus
+    let manual_stop = Arc::new(AtomicBool::new(false));
+    *state.live_dictation.lock() = Some(make_session(
+        false,
+        manual_stop.clone(),
+        "manual-card",
+        "keep going",
+    ));
+    assert!(!release_auto_armed_live_dictation_for_prompt_bar(&state));
+    assert!(!manual_stop.load(Ordering::Relaxed));
+
+    // 3. Auto-armed session with typed text -> marks card Done, stops session, returns true
+    let now = Utc::now();
+    state.cards.write().push(HudCard {
+        id: "auto-card".to_string(),
+        title: "Dictating".to_string(),
+        subtitle: None,
+        markdown: "hello world".to_string(),
+        status: HudCardStatus::Streaming,
+        source: "voice".to_string(),
+        created_at: now,
+        updated_at: now,
+        actions: vec![],
+        metadata: serde_json::Value::Null,
+    });
+    let auto_stop = Arc::new(AtomicBool::new(false));
+    *state.live_dictation.lock() = Some(make_session(
+        true,
+        auto_stop.clone(),
+        "auto-card",
+        "hello world",
+    ));
+    assert!(release_auto_armed_live_dictation_for_prompt_bar(&state));
+    assert!(auto_stop.load(Ordering::Relaxed));
+    assert!(state.live_dictation.lock().is_none());
+    let card_status = state
+        .cards
+        .read()
+        .iter()
+        .find(|c| c.id == "auto-card")
+        .map(|c| c.status.clone());
+    assert_eq!(card_status, Some(HudCardStatus::Done));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Tier-2 `ToolProcessSupervisor` Real Subprocess Lifecycle & Lease Cleanup
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tool_process_supervisor_spawns_reconciles_and_revokes_tokens_and_leases_on_stop() {
+    let tmp = TempTestDir::new("hud-tool-supervisor");
+    let state = make_isolated_test_app_state(tmp.path());
+    state.settings.write().mcp_enabled = true;
+
+    let tool_dir = tmp.path().join("tools").join("echo-sleeper");
+    std::fs::create_dir_all(&tool_dir).unwrap();
+
+    #[cfg(unix)]
+    let (cmd, args_v1, args_v2) = ("/bin/sh", vec!["-c", "sleep 30"], vec!["-c", "sleep 25"]);
+    #[cfg(windows)]
+    let (cmd, args_v1, args_v2) = ("cmd", vec!["/C", "timeout /T 30 /NOBREAK"], vec!["/C", "timeout /T 25 /NOBREAK"]);
+
+    let write_manifest = |args: &[&str]| {
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "test.sleeper",
+            "name": "Test Sleeper",
+            "version": "0.1.0",
+            "description": "Integration test child tool",
+            "capabilities": ["transcript_read", "transcription_lease"],
+            "runtime": {
+                "type": "process",
+                "command": cmd,
+                "args": args,
+                "env": {}
+            }
+        });
+        std::fs::write(
+            tool_dir.join("tool.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+
+    write_manifest(&args_v1);
+    let enabled: HashSet<String> = ["test.sleeper".to_string()].into_iter().collect();
+    state
+        .tool_registry
+        .reload_from_disk(&enabled)
+        .expect("reload tool registry");
+
+    // 1. Sync spawns child, issues capability token, marks running = true
+    state.tool_supervisor.sync_with_registry(&state);
+    assert!(
+        state.tool_tokens.is_active("test.sleeper"),
+        "supervisor must issue an active capability token for spawned Tier-2 tool"
+    );
+    assert!(
+        state
+            .tool_registry
+            .get("test.sleeper")
+            .is_some_and(|t| t.running),
+        "tool must report running=true after spawn"
+    );
+
+    // Acquire a transcription lease owned by this tool so we verify cleanup on stop
+    let (_lease, _transition) = state.transcription_leases.acquire(
+        "test.sleeper",
+        hud_sdk::TranscriptionLeaseRequest {
+            sources: hud_sdk::AudioStreamKind::Microphone,
+            diarize: false,
+            vocab_hints: vec!["custom-term".to_string()],
+            ttl_secs: Some(60),
+        },
+    );
+    assert_eq!(state.transcription_leases.list_active().len(), 1);
+
+    // 2. Updating manifest args causes fingerprint mismatch -> clean restart
+    write_manifest(&args_v2);
+    state
+        .tool_registry
+        .reload_from_disk(&enabled)
+        .expect("reload updated manifest");
+    state.tool_supervisor.sync_with_registry(&state);
+    assert!(state.tool_tokens.is_active("test.sleeper"));
+    assert!(
+        state
+            .tool_registry
+            .get("test.sleeper")
+            .is_some_and(|t| t.running),
+        "tool must restart cleanly after manifest change"
+    );
+    // Lease from previous generation was automatically released on restart
+    assert_eq!(state.transcription_leases.list_active().len(), 0);
+
+    // 3. Disabling tool stops child, revokes token, and sets running = false
+    state.tool_registry.set_enabled("test.sleeper", false);
+    state.tool_supervisor.sync_with_registry(&state);
+    assert!(
+        !state.tool_tokens.is_active("test.sleeper"),
+        "disabling tool must revoke its capability token"
+    );
+    assert!(
+        state
+            .tool_registry
+            .get("test.sleeper")
+            .is_some_and(|t| !t.running),
+        "disabled tool must report running=false"
+    );
+
+    state.tool_supervisor.stop_all(&state);
+}

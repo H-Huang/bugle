@@ -2787,6 +2787,7 @@ export default function App() {
                 enabled: prev.dashcam?.enabled ?? true,
                 autoSystemAudio: prev.dashcam?.autoSystemAudio ?? true,
                 retentionHours: prev.dashcam?.retentionHours ?? 4,
+                textRetentionDays: prev.dashcam?.textRetentionDays ?? 14,
                 maxDiskMb: prev.dashcam?.maxDiskMb ?? 500,
                 ignoredAudioApps: prev.dashcam?.ignoredAudioApps ?? [],
                 clipsDir: prev.dashcam?.clipsDir ?? null,

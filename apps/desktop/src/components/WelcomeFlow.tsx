@@ -23,7 +23,7 @@ import { OwnerVoiceEnrollment } from "./OwnerVoiceEnrollment";
 
 const DEFAULT_PRIMARY_WHISPER_ID = "large-v3-turbo-q8_0";
 const DEFAULT_STREAMING_WHISPER_ID = "small.en-q5_1";
-const DEFAULT_EMBEDDED_LLM_ID = "qwen2.5-1.5b-q4";
+const DEFAULT_EMBEDDED_LLM_ID = "qwen3.5-4b-q4";
 
 interface WelcomeFlowProps {
   permissions: PermissionStatus | null;

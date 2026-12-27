@@ -1,38 +1,65 @@
 ---
-title: Voice Typing & Always-On
-description: When Always-On wakes up, when it stays quiet, and where your words go.
+title: 3. Context & Target Routing
+description: How Bugle's tiered perception, tiered memory, and App Adapters understand your active desktop and route speech without stealing focus.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
+import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
 
-**TL;DR:** Bugle listens in lightweight standby (~1% CPU, 0% GPU) and only starts typing when your cursor is in a real text box and you are actively at your desk.
+<PipelineMiniNav activeId="context" />
 
-## When Does Always-On Wake?
+**TL;DR:** Rather than burning GPU/OCR continuously on every frame, Bugle escalates lazily across **Capture Tiers (T0 → T2)**, stores history across **Memory Tiers (RAM → Keyframes → FTS5)**, and uses **App Adapters** to route speech to the exact right surface without stealing focus.
 
-All **four** must be true — if any one fails, Whisper stays asleep:
+## Tiered Context Capture (Why It Stays Fast)
 
-| Guard | What it checks | Why it matters |
+Every background context poll starts at the cheapest layer and only escalates when needed:
+
+| Tier | Mechanism | Typical Cost | When it runs |
+| --- | --- | --- | --- |
+| **Tier 0 — Metadata & dHash Diff** | Active window title/URL + perceptual frame diff | `<1 ms` | Always first — skips unchanged screens completely |
+| **Tier 1 — Native Accessibility (AX)** | Reads structured macOS Accessibility tree & editable bounds | `~20–50 ms` | Runs on window/focus change to extract text & cursor state |
+| **Tier 2 — ScreenCaptureKit + Vision OCR** | Captures non-excluded frame + Apple Vision spatial OCR | `~80–150 ms` | Only when AX text is sparse (terminals, Electron, canvas UIs) |
+
+## Tiered Memory Retention (RAM → Disk → FTS5)
+
+Captured context is also tiered by lifetime so recall stays instant (`<5 ms`) without filling your SSD:
+
+| Tier | Storage | Retention | What it powers |
+| --- | --- | --- | --- |
+| **Tier 1 — Hot UI Moments** | In-RAM rolling ring | Last `~3 min` | Immediate awareness of clicks, app switches, and transient popups |
+| **Tier 2 — Keyframes** | Local `0600` JPEGs | Hours *(configurable)* | Visual snapshots for Dashcam clips and MCP `get_snapshot_frame` |
+| **Tier 3 — Searchable Text** | Local `0600` SQLite FTS5 | Multi-day | Instant full-text search over OCR, app timelines, and transcripts |
+
+## The 5 Voice Modes & Where Words Go
+
+| You are focused on… | Mode activated | Destination surface |
 | --- | --- | --- |
-| **Real text box** | Cursor is inside an editable input | Reading a webpage or scrolling never wakes dictation |
-| **Not sensitive** | Not a password field or 1Password | Passwords and private windows are never armed |
-| **At your desk** | Mouse/keyboard moved in the last 90 s | Walking away automatically disarms the mic |
-| **Close & clear** | Voice is close to the mic, not in a call | Ignores active meetings, HUD TTS, and distant chatter |
+| **Any editable app** *(Orca, Cursor, Claude, Slack, browser)* | External Voice Type | Types directly where your cursor is ([5. Turn & Submit](/computer-hud/guide/guides/auto-submit-and-keywords/)) |
+| **HUD Chat Bar** | HUD Chat Bar | Streams straight into the HUD over local IPC *(zero focus steal)* |
+| **Highlight Anchor Pill** | Highlight Pill | Dictates a follow-up question about highlighted text ([Ask HUD & Pill](/computer-hud/guide/surfaces/ask-hud-and-anchor-pill/)) |
+| **Non-editable page** *(press `⌥Space`)* | Ask HUD Voice | Opens a voice question grounded on your visible screen ([Ask HUD & Pill](/computer-hud/guide/surfaces/ask-hud-and-anchor-pill/)) |
+| **Transcript Drawer** | Call / Record Mode | Captures mic + system audio with speaker labels ([Record & Dashcam](/computer-hud/guide/surfaces/record-and-dashcam/)) |
 
-## Where Your Words Go
+## App Adapters
 
-| You are focused on… | What happens |
-| --- | --- |
-| **Any editable app** *(Orca, Cursor, Claude, Slack, browser)* | Types directly where your cursor is |
-| **HUD Chat Bar** | Streams straight into the HUD without stealing window focus |
-| **Highlight Explain Pill** | Dictates follow-up questions about highlighted text |
-| **Non-editable page** *(press `⌥Space`)* | Opens Ask HUD so you can ask about what’s on your screen |
+- **Orca & Coding Terminals:** Tracks the active Orca worktree/terminal handle so **Switch-to-Submit** delivers Enter to the exact pane you dictated into — even after you click away.
+- **IDEs & Browsers:** Feeds visible technical terms (file names, symbols, branches) into Whisper's `initial_prompt` when `stt.useScreenContextPrompt` is enabled.
+- **Custom Adapters:** Extend routing for internal tools via `adapter.json` manifests — see [Coding Agent MCP & Extensibility](/computer-hud/guide/surfaces/mcp-and-extensibility/).
 
 ## 3 Settings Worth Knowing
 
-- **Limit which apps arm Always-On:** Set **Scope** to `aiAndCodingAppsOnly` if you only want hands-free typing in coding/AI tools.
-- **Change standby timeout:** `alwaysOnIdleStandbySecs` (default `5 s`) controls how fast the GPU goes back to sleep after you stop talking.
+- **Limit which apps arm Always-On:** Set **Scope** (`stt.alwaysOnVoiceScope`) to `aiAndCodingAppsOnly` to restrict hands-free typing to coding and AI tools.
+- **Change standby timeout:** `stt.alwaysOnIdleStandbySecs` (default `5 s`) controls how fast the GPU returns to standby after you stop talking.
 - **Full hardware mute (`⌥Space`):** Closes the OS mic stream completely — the macOS orange mic dot turns off and AirPods switch back to stereo.
 
 <Aside type="note">
-  Want to see how each guard works on real examples? Try the [Visual Pipeline Explorer](/computer-hud/guide/architecture/voice-pipeline/).
+  Want to trace how context routing interacts with quiet mics, coworkers, and quoted keywords? Try the [Interactive Scenario Simulator](/computer-hud/guide/architecture/voice-pipeline/).
 </Aside>
+
+<details>
+  <summary>Under the hood (source files & architecture)</summary>
+
+  - **Tiered capture & diff:** `crates/context-engine/src/lib.rs` (Tier-0 dHash / ChangeDetector skip + conditional OCR) and `crates/perception/src/fast_action.rs` (`FastActionTier`: `Ax` → `Ocr` → optional `Vlm`)
+  - **Tiered memory & pruning:** `crates/context-engine/src/memory/moments.rs` (Tier-1 RAM Hot UI Moments), `crates/context-engine/src/memory/store.rs` (`prune_tiered`), `crates/context-engine/src/memory/retriever.rs` (`<5 ms` FTS5 + RAM lookup)
+  - **Adapters & routing:** `crates/adapters/src/` (`orca.rs`, `terminal_app.rs`, `tmux.rs`, `enricher.rs`) and `apps/desktop/src-tauri/src/dictation.rs`
+</details>

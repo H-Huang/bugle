@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,8 +14,110 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect Changed Areas
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      docs: ${{ steps.filter.outputs.docs }}
+      python: ${{ steps.filter.outputs.python }}
+      rust: ${{ steps.filter.outputs.rust }}
+      linux_image: ${{ steps.linux_image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            frontend:
+              - 'apps/desktop/src/**'
+              - 'apps/desktop/index.html'
+              - 'apps/desktop/package.json'
+              - 'apps/desktop/tsconfig.json'
+              - 'apps/desktop/vite.config.ts'
+              - 'apps/desktop/vitest.config.ts'
+              - 'brand.config.json'
+              - 'scripts/sync-brand.mjs'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - '.github/workflows/ci.yml'
+            docs:
+              - 'apps/docs/**'
+              - 'brand.config.json'
+              - 'scripts/sync-brand.mjs'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - '.github/workflows/ci.yml'
+            python:
+              - 'tools/whisper-lora/**'
+              - '.github/workflows/ci.yml'
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - 'crates/**'
+              - 'apps/desktop/src-tauri/**'
+              - 'docker/linux-test.Dockerfile'
+              - 'brand.config.json'
+              - '.github/workflows/ci.yml'
+      - name: Check pre-baked Linux CI image in GHCR
+        id: linux_image
+        if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          REPO_IMG="ghcr.io/${OWNER}/computer-hud-ci-linux"
+          DF_HASH="$(sha256sum docker/linux-test.Dockerfile | cut -c1-12)"
+          TAGGED="${REPO_IMG}:df-${DF_HASH}"
+
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null 2>&1 || true
+
+          if docker manifest inspect "$TAGGED" >/dev/null 2>&1; then
+            echo "Hit pre-baked Linux CI image: ${TAGGED}"
+            echo "image=${TAGGED}" >> "$GITHUB_OUTPUT"
+            echo "needs_build=false" >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${GITHUB_REPOSITORY}" ]; then
+            echo "Fork PR without GHCR push access; using ${REPO_IMG}:latest"
+            echo "image=${REPO_IMG}:latest" >> "$GITHUB_OUTPUT"
+            echo "needs_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Image ${TAGGED} not found in GHCR; bootstrapping build..."
+            echo "repo_img=${REPO_IMG}" >> "$GITHUB_OUTPUT"
+            echo "image=${TAGGED}" >> "$GITHUB_OUTPUT"
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Log in to GHCR (only when bootstrapping Linux CI image)
+        if: steps.linux_image.outputs.needs_build == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx (only when bootstrapping Linux CI image)
+        if: steps.linux_image.outputs.needs_build == 'true'
+        uses: docker/setup-buildx-action@v3
+      - name: Build and push missing Linux CI image
+        if: steps.linux_image.outputs.needs_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/linux-test.Dockerfile
+          push: true
+          tags: |
+            ${{ steps.linux_image.outputs.image }}
+            ${{ steps.linux_image.outputs.repo_img }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   frontend:
     name: Frontend (Vitest + TypeScript + Vite)
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +137,8 @@ jobs:
 
   docs:
     name: Docs Site (Astro Check + Build)
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,12 +155,16 @@ jobs:
 
   python-lora:
     name: Personal LoRA Pipeline (pytest)
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: tools/whisper-lora/pyproject.toml
       - name: Install lightweight unit-test deps & run pytest
         run: |
           python -m pip install --upgrade pip
@@ -65,6 +174,8 @@ jobs:
 
   rust-macos:
     name: Rust Workspace — macOS (Clippy + Unit & Contract Tests)
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
     env:
       # Disable incremental compilation in CI: faster non-incremental codegen & smaller rust-cache.
@@ -75,6 +186,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Workspace Clippy (-D warnings)
         run: cargo cl-all
       - name: Workspace Unit, E2E & IPC Contract Tests
@@ -82,7 +195,17 @@ jobs:
 
   rust-linux:
     name: Rust Workspace — Linux (Clippy + Unit & Contract Tests)
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.changes.outputs.linux_image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     env:
       # Disable incremental compilation in CI: faster non-incremental codegen & smaller rust-cache.
       CARGO_INCREMENTAL: 0
@@ -91,65 +214,48 @@ jobs:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux Tauri, Audio, PipeWire & X11 build deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake \
-            clang \
-            lld \
-            libclang-dev \
-            pkg-config \
-            libssl-dev \
-            libasound2-dev \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libdbus-1-dev \
-            libpipewire-0.3-dev \
-            libspa-0.2-dev \
-            libgbm-dev \
-            libdrm-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcb1-dev \
-            libxcb-randr0-dev \
-            libxcb-shm0-dev \
-            libxcb-xfixes0-dev \
-            libxrandr-dev \
-            libxdo-dev \
-            patchelf \
-            xvfb \
-            dbus-x11 \
-            at-spi2-core \
-            xdotool \
-            xclip \
-            xsel \
-            x11-utils
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Workspace Clippy (-D warnings)
-        run: cargo cl-all
+        with:
+          cache-on-failure: true
+      # Match `cargo t` (`--lib --tests`) on Linux/Windows so Clippy and Test share the exact
+      # dependency/feature graph without recompiling unused bins/examples (`hud-llm-worker` llama.cpp CMake).
+      # Full `--all-targets` Clippy runs on macOS, and full release binaries build in nightly-e2e + release.
+      - name: Workspace Clippy (--lib --tests, -D warnings)
+        run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
       - name: Workspace Unit, E2E & Linux X11/D-Bus Runtime Tests
         run: xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- cargo t
 
   rust-windows:
     name: Rust Workspace — Windows (Clippy + Unit & Contract Tests)
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     env:
       # Disable incremental compilation in CI: faster non-incremental codegen & smaller rust-cache.
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
+      - name: Enable lld-link fast linker (when LLVM is available)
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Enabled lld-link from C:\Program Files\LLVM\bin"
+          } elseif (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Enabled lld-link from PATH"
+          } else {
+            Write-Host "lld-link not found; falling back to default MSVC link.exe"
+          }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Workspace Clippy (-D warnings)
-        run: cargo cl-all
+        with:
+          cache-on-failure: true
+      - name: Workspace Clippy (--lib --tests, -D warnings)
+        run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
       - name: Workspace Unit, E2E & IPC Contract Tests
         run: cargo t
 
@@ -184,6 +290,7 @@ jobs:
   mark-lkg:
     name: Tag Last-Known-Good (LKG) Commit
     needs:
+      - changes
       - frontend
       - docs
       - python-lora
@@ -191,7 +298,12 @@ jobs:
       - rust-linux
       - rust-windows
       - security
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     permissions:
       contents: write

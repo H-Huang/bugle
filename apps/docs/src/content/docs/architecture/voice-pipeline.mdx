@@ -1,27 +1,20 @@
 ---
-title: Visual Voice Pipeline
-description: Interactive step-by-step trace showing how Bugle turns speech into clean text and submitted prompts.
+title: Interactive Scenario Simulator
+description: Interactive step-by-step trace showing how Bugle turns real spoken scenarios into clean text and submitted prompts.
 ---
 
 import VoicePipelineExplorer from "../../../components/VoicePipelineExplorer";
 
-**TL;DR:** Pick a real-world situation below and click any of the **7 steps** to see what happens to your audio, your words, and whether Bugle presses Enter.
+**TL;DR:** Pick a real-world situation below and click any of the **7 steps** to see what happens to your audio, your words, and whether Bugle presses Enter — then click **Read deep dive →** on any step to jump straight to that sidebar doc.
 
 <VoicePipelineExplorer client:load />
 
-## The 5 Voice Modes at a Glance
+## Explore the Full Speaking → Action Architecture
 
-| Mode | How it starts | Where words appear |
-| --- | --- | --- |
-| **External Voice Type** | Speak in any text box (or `⌥Space`) | Typed directly into the active app |
-| **HUD Chat Bar** | Click HUD chat bar and speak | Streams straight into HUD (zero focus steal) |
-| **Highlight Pill** | Click inline mic on an Explain card | Follow-up question on highlighted text |
-| **Ask HUD Voice** | Press `⌥Space` on a non-editable page | Opens a voice question about your screen |
-| **Call / Record Mode** | Open Transcript drawer | Records mic + system audio with speaker labels |
+Want the bird's-eye map across all 5 core stages **plus** Ask HUD, Record & Dashcam, and Coding Agent MCP? Head back to the **[Overview & Interactive Pipeline Map](/computer-hud/guide/)**, or jump directly into a stage:
 
-## Short Deep-Dives
-
-1. **[1–2. Mic & Audio Cleanup](/computer-hud/guide/architecture/capture-and-dsp/)** — Why quiet USB mics work and why muting fixes AirPods stereo.
-2. **[3. Wake Guards & Voice Lock](/computer-hud/guide/architecture/wake-gates-and-voice-lock/)** — How distant voices, speakers, and passwords are blocked before waking the GPU.
-3. **[4–6. Transcription & Polish](/computer-hud/guide/architecture/streaming-stt-and-text/)** — Fast live drafts + accurate pause polish, filler removal, and custom terms.
-4. **[7. Settings Reference](/computer-hud/guide/architecture/end-of-turn-and-settings/)** — Plain-English reference for every voice knob and optional module.
+1. **[1. Mic & Audio Cleanup](/computer-hud/guide/architecture/capture-and-dsp/)** — Why quiet USB mics work and why muting fixes AirPods stereo.
+2. **[2. Wake, Privacy & Safety](/computer-hud/guide/architecture/wake-gates-and-voice-lock/)** — How distant voices, speakers, passwords, and private windows are blocked before waking the GPU.
+3. **[3. Context & Target Routing](/computer-hud/guide/guides/voice-typing/)** — How App Adapters and your focused cursor route speech across all 5 voice modes.
+4. **[4. Speech, Diff & Polish](/computer-hud/guide/architecture/streaming-stt-and-text/)** — Fast live drafts + accurate pause polish, filler removal, and custom terms.
+5. **[5. Turn Detection & Auto-Submit](/computer-hud/guide/guides/auto-submit-and-keywords/)** — Smart Turn rings, Switch-to-Submit, and guarded spoken keywords.

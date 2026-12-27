@@ -792,6 +792,8 @@ pub(crate) fn maybe_start_live_dictation(
         let mut last_sample_count: usize = 0;
         let mut hud_was_focused = false;
         let mut last_injected_at: Option<std::time::Instant> = None;
+        let mut last_voice_flag_checked_text = String::new();
+        let mut last_voice_flag_checked_phrases = String::new();
         let mut last_word_injected_at: Option<std::time::Instant> = None;
         let mut current_dictates_to_app = true;
         let mut auto_fsm: dictation_core::AutoSubmitStateMachine<
@@ -2428,21 +2430,35 @@ pub(crate) fn maybe_start_live_dictation(
                 // Turn auto-submit. In single-model mode `slice_window` sleeps after 250ms of
                 // silence so post-pass alone would miss the 400ms quiet-tail gate and allow Smart
                 // Auto-Submit to send "flag bug ..." to the target app.
-                let dev_rec_cfg = st.settings.read().dev_recorder.clone();
-                if !recent_is_speech
-                    && !engine.typed_text.is_empty()
-                    && effective_dev_recorder_enabled(&dev_rec_cfg)
-                    && !dev_rec_cfg.voice_flag_phrases.trim().is_empty()
-                    && pcm_slice.len() >= 6_400
-                {
+                // Skip redundant 25 Hz RMS + phrase tokenization when `(typed_text, phrases)`
+                // already evaluated negative during quiet silence.
+                let voice_flag_phrases_to_check: Option<String> =
+                    if !recent_is_speech && !engine.typed_text.is_empty() && pcm_slice.len() >= 6_400 {
+                        let settings_guard = st.settings.read();
+                        let cfg = &settings_guard.dev_recorder;
+                        if effective_dev_recorder_enabled(cfg)
+                            && !cfg.voice_flag_phrases.trim().is_empty()
+                            && (last_voice_flag_checked_text != engine.typed_text
+                                || last_voice_flag_checked_phrases != cfg.voice_flag_phrases)
+                        {
+                            Some(cfg.voice_flag_phrases.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                if let Some(voice_flag_phrases) = voice_flag_phrases_to_check {
                     let tail_6400_rms = dictation_core::compute_rms(
                         &pcm_slice[pcm_slice.len() - 6_400..],
                     );
                     if tail_6400_rms < speech_gate {
                         if let Some(flag_match) = dictation_core::detect_voice_flag_phrase(
                             &engine.typed_text,
-                            &dev_rec_cfg.voice_flag_phrases,
+                            &voice_flag_phrases,
                         ) {
+                            last_voice_flag_checked_text.clear();
+                            last_voice_flag_checked_phrases.clear();
                             cancel_pending_turn_eval(&mut pending_turn_eval);
                             auto_fsm.pending_external_keyword = None;
                             if auto_fsm.external_countdown.take().is_some() {
@@ -2504,6 +2520,10 @@ pub(crate) fn maybe_start_live_dictation(
                                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                                 continue;
                             }
+                        } else {
+                            last_voice_flag_checked_text.clear();
+                            last_voice_flag_checked_text.push_str(&engine.typed_text);
+                            last_voice_flag_checked_phrases = voice_flag_phrases;
                         }
                     }
                 }

@@ -1310,9 +1310,13 @@ pub struct DashcamSettings {
     /// Automatically buffer speech from system audio (gated by Silero VAD & ignored apps).
     #[serde(default = "default_dashcam_auto_system_audio")]
     pub auto_system_audio: bool,
-    /// Rolling retention window in hours for unpinned snapshots & transcripts.
+    /// Rolling retention window in hours for unpinned keyframe images (`frames/*.jpg`).
     #[serde(default = "default_dashcam_retention_hours")]
     pub retention_hours: u32,
+    /// Rolling retention window in days for lightweight text memory (OCR/AX text, transcripts,
+    /// and FTS5 index rows) after bulky JPEG keyframes age out.
+    #[serde(default = "default_dashcam_text_retention_days")]
+    pub text_retention_days: u32,
     /// Maximum disk budget (MB) for rolling keyframes & temporary audio in the ring buffer.
     #[serde(default = "default_dashcam_max_disk_mb")]
     pub max_disk_mb: u32,
@@ -1336,6 +1340,9 @@ fn default_dashcam_auto_system_audio() -> bool {
 fn default_dashcam_retention_hours() -> u32 {
     4
 }
+fn default_dashcam_text_retention_days() -> u32 {
+    14
+}
 fn default_dashcam_max_disk_mb() -> u32 {
     500
 }
@@ -1356,6 +1363,7 @@ impl Default for DashcamSettings {
             paused: false,
             auto_system_audio: default_dashcam_auto_system_audio(),
             retention_hours: default_dashcam_retention_hours(),
+            text_retention_days: default_dashcam_text_retention_days(),
             max_disk_mb: default_dashcam_max_disk_mb(),
             ignored_audio_apps: default_ignored_audio_apps(),
             save_raw_audio_in_clips: false,
@@ -1385,7 +1393,15 @@ pub struct DashcamStatus {
     pub newest_ts: Option<DateTime<Utc>>,
     pub disk_bytes: u64,
     pub retention_hours: u32,
+    #[serde(default = "default_dashcam_text_retention_days")]
+    pub text_retention_days: u32,
     pub max_disk_mb: u32,
+    /// Number of high-frequency UI moments currently buffered in the in-RAM hot ring.
+    #[serde(default)]
+    pub hot_moment_count: usize,
+    /// Total encoded JPEG bytes currently held in the in-RAM hot ring.
+    #[serde(default)]
+    pub hot_moment_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1521,9 +1537,14 @@ fn default_anchor_dwell_ms() -> u64 {
 }
 
 pub fn default_anchor_local_model() -> ModelConfig {
+    #[cfg(target_os = "macos")]
+    let default_model = "qwen3.5-4b-q4";
+    #[cfg(not(target_os = "macos"))]
+    let default_model = "qwen3.5-0.8b-q4";
+
     ModelConfig {
         provider: ProviderKind::Embedded,
-        model: "qwen2.5-1.5b-q4".to_string(),
+        model: default_model.to_string(),
         base_url: None,
         temperature: 0.2,
         max_tokens: 480,
@@ -2001,7 +2022,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 10,
+            settings_version: 11,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),
@@ -2226,13 +2247,19 @@ mod tests {
             newest_ts: Some(now),
             disk_bytes: 1_048_576,
             retention_hours: 24,
+            text_retention_days: 14,
             max_disk_mb: 500,
+            hot_moment_count: 18,
+            hot_moment_bytes: 2_097_152,
         };
         let sv = serde_json::to_value(&status).unwrap();
         assert_eq!(sv["activeSessionId"], "sess-1");
         assert_eq!(sv["activeSessionTitle"], "Standup");
         assert!(sv.get("activeSessionStartedAt").is_some());
         assert_eq!(sv["diskBytes"], 1_048_576);
+        assert_eq!(sv["textRetentionDays"], 14);
+        assert_eq!(sv["hotMomentCount"], 18);
+        assert_eq!(sv["hotMomentBytes"], 2_097_152);
         assert_eq!(sv["autoSystemAudio"], true);
 
         let clip = SavedDashcamClip {

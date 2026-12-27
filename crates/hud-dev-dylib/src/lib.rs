@@ -1,7 +1,7 @@
 //! Dev-only dynamic library container (Bevy `dynamic_linking` pattern).
 //!
 //! Force-links heavy, unchanging third-party dependencies (and all their transitive
-//! crates such as `objc2-foundation`, `wry`, `tao`, `candle-nn`, `whisper-rs-sys`,
+//! crates such as `objc2-foundation`, `wry`, `tao`, `whisper-rs-sys`,
 //! `ort-sys`, `libsqlite3-sys`, `rustls`, `hyper`, etc.) into a single shared library
 //! (`libhud_dev_dylib.dylib` / `.so` / `.dll`) that is built once and reused across
 //! incremental `pnpm dev` rebuilds.
@@ -15,8 +15,6 @@ extern crate anyhow;
 extern crate async_trait;
 extern crate axum;
 extern crate base64;
-extern crate candle_core;
-extern crate candle_transformers;
 extern crate chrono;
 extern crate cpal;
 extern crate dirs;
@@ -35,7 +33,6 @@ extern crate tauri;
 extern crate tauri_plugin_clipboard_manager;
 extern crate tauri_plugin_global_shortcut;
 extern crate tauri_plugin_opener;
-extern crate tokenizers;
 extern crate tokio;
 extern crate tower_http;
 extern crate tracing;

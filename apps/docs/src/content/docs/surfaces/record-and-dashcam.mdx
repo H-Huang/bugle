@@ -1,0 +1,46 @@
+---
+title: Record, Diarization & Dashcam
+description: Dual-stream meeting recording with on-device speaker diarization and searchable local Dashcam screen memory.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
+
+<PipelineMiniNav activeId="record" />
+
+**TL;DR:** Record meetings with automatic speaker labels (**Me** vs. remote voices) and keep a searchable, strictly local **Dashcam** timeline of your screens and audio clips.
+
+## Call & Meeting Recording (Dual-Stream + Diarization)
+
+Open the **Transcript Drawer** to record any Zoom, Meet, Slack huddle, or pairing session:
+
+| Feature | How it works | Why it matters |
+| --- | --- | --- |
+| **Dual-Stream Capture** | Records your microphone and system output audio on separate channels | Never confuses your voice with remote participants on the call |
+| **On-Device Diarization** | Runs CAM++ 192-D speaker embeddings on the Apple Neural Engine (CoreML) | Labels distinct remote speakers automatically with 0% Metal GPU impact |
+| **Always-On Coordination** | Automatically pauses hands-free voice typing during active call recording | Your meeting conversation never accidentally types into Slack or an IDE |
+
+## Local Dashcam & Searchable Memory
+
+When enabled, Bugle's **Dashcam** maintains a rolling, bounded history on your own disk:
+
+- **Timeline & OCR Index:** Periodically captures non-excluded windows, runs on-device OCR, and indexes everything into local **SQLite FTS5** so you can search *"what was that error I saw 20 minutes ago?"* in milliseconds.
+- **Retroactive Clips:** Save a timestamped clip of the last few minutes of screen and audio whenever something interesting happens — useful for bug repros, design reviews, or handoffs.
+- **Strict Local Storage:** Databases, audio clips, and snapshots are stored with `0600` owner-only permissions under your local app support directory and pruned automatically by your retention cap.
+
+## Privacy Guardrails for Passive Capture
+
+- **Passive Dashcam stays 100% local:** Even if you configure a cloud STT provider (like OpenAI or Groq) for active dictation, passive Dashcam audio transcription is blocked from cloud egress so background room/call audio never leaves your machine silently.
+- **GPU Window Exclusion:** Password managers, Private/Incognito browser windows, and apps on your Privacy Guard denylist are filtered out at the macOS ScreenCaptureKit GPU layer before frames hit disk or OCR.
+
+<Aside type="note">
+  External coding agents can query your local Dashcam timeline and transcripts safely via [Coding Agent MCP & Extensibility](/computer-hud/guide/surfaces/mcp-and-extensibility/) (`search_memory`, `get_timeline`, `get_transcript_window`, `save_clip`).
+</Aside>
+
+<details>
+  <summary>Under the hood (source files & storage)</summary>
+
+  - **Diarization & record pipeline:** `crates/dictation-core/src/diarization.rs`, `crates/dictation-core/src/record.rs` (CAM++ CoreML on Apple Neural Engine)
+  - **Dashcam & FTS5 memory:** `crates/context-engine/` (SQLite FTS5 full-text index, rolling retention pruning, retroactive clip exporter)
+  - **Privacy & capture exclusion:** `crates/perception/src/privacy.rs` + `crates/perception/src/screen.rs` (ScreenCaptureKit excluded window IDs)
+</details>

@@ -141,6 +141,9 @@ pub(crate) fn open_or_reveal_path_blocking(target: &std::path::Path, reveal_in_f
 }
 
 pub(crate) fn shutdown_cleanup(state: &AppState) {
+    if let Some(handle) = state.app_handle.lock().clone() {
+        crate::window_state::flush_main_window_bounds(&handle);
+    }
     if let Some(sid) = state.call_session.lock().begin_drain() {
         state.call_session.lock().finish_drain(sid);
     }
@@ -703,6 +706,7 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
         let mut pending_log: Option<PendingContextLog> = None;
         let mut recent_trigger: Option<(String, Option<String>, tokio::time::Instant)> = None;
         let mut followup_check_at: Option<tokio::time::Instant> = None;
+        let mut moment_burst_task: Option<tauri::async_runtime::JoinHandle<()>> = None;
         let mut run_now = true;
 
         loop {
@@ -965,7 +969,17 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                     } else {
                                         None
                                     };
-                                    recent_trigger = Some(("click".to_string(), clicked_label, ev_now));
+                                    recent_trigger =
+                                        Some(("click".to_string(), clicked_label.clone(), ev_now));
+                                    // Schedule a debounced 2-shot Hot UI Moment burst (+150ms for
+                                    // popovers/menus, +650ms for async error toasts/banners) so
+                                    // transient UI between 2s watcher ticks is captured in RAM.
+                                    spawn_ui_moment_burst(
+                                        &state,
+                                        &mut moment_burst_task,
+                                        context_engine::CaptureTrigger::click(clicked_label),
+                                        &[150, 650],
+                                    );
                                     // Give the target app ~110ms to apply the click (switch worktree/tab)
                                     // before inspecting focused context, and force-refresh any matching adapter cache.
                                     tokio::time::sleep(std::time::Duration::from_millis(110)).await;
@@ -980,6 +994,12 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                 }
                                 InteractionKind::AppSwitch => {
                                     recent_trigger = Some(("app_switch".to_string(), None, ev_now));
+                                    spawn_ui_moment_burst(
+                                        &state,
+                                        &mut moment_burst_task,
+                                        context_engine::CaptureTrigger::app_switch(),
+                                        &[150],
+                                    );
                                     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                                     if let Some(ref w) = focused_snapshot {
                                         invalidate_context_enricher_for(w);
@@ -992,6 +1012,12 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                 }
                                 InteractionKind::Shortcut | InteractionKind::ManualReturn => {
                                     recent_trigger = Some(("shortcut".to_string(), None, ev_now));
+                                    spawn_ui_moment_burst(
+                                        &state,
+                                        &mut moment_burst_task,
+                                        context_engine::CaptureTrigger::shortcut(),
+                                        &[180],
+                                    );
                                     tokio::time::sleep(std::time::Duration::from_millis(110)).await;
                                     if let Some(ref w) = focused_snapshot {
                                         invalidate_context_enricher_for(w);
@@ -1024,6 +1050,53 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
             }
         }
     });
+}
+
+/// Schedules a debounced, interaction-driven burst of Tier-1 Hot UI Moment captures.
+/// Cancels any previous pending burst so rapid clicking never queues overlapping captures,
+/// and yields immediately when Dashcam is paused or foreground dictation holds GPU priority.
+fn spawn_ui_moment_burst(
+    state: &AppState,
+    slot: &mut Option<tauri::async_runtime::JoinHandle<()>>,
+    trigger: context_engine::CaptureTrigger,
+    delays_ms: &[u64],
+) {
+    if let Some(prev) = slot.take() {
+        prev.abort();
+    }
+    let dashcam_on = {
+        let s = state.settings.read();
+        s.dashcam.enabled && !s.dashcam.paused
+    };
+    if !dashcam_on || state.is_dictation_priority_active() {
+        return;
+    }
+    let state_bg = state.clone();
+    let schedule: Vec<u64> = delays_ms.to_vec();
+    *slot = Some(tauri::async_runtime::spawn(async move {
+        let mut elapsed = 0u64;
+        for target_ms in schedule {
+            let wait = target_ms.saturating_sub(elapsed);
+            if wait > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            }
+            elapsed = target_ms;
+
+            let still_active = {
+                let s = state_bg.settings.read();
+                s.dashcam.enabled && !s.dashcam.paused
+            };
+            if !still_active || state_bg.is_dictation_priority_active() {
+                break;
+            }
+            let st = state_bg.clone();
+            let trig = trigger.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = collect_now_with_trigger(&st, false, None, 1440, 74, &trig);
+            })
+            .await;
+        }
+    }));
 }
 
 fn handle_dictation_friction_key_event(state: &AppState, ev: perception::InteractionEvent) {

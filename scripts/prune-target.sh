@@ -3,7 +3,7 @@
 #
 # Why workspace/incremental-focused hash pruning instead of `find -mtime +0 -delete`?
 #   - Naive `mtime > 24h` deletion wipes warm, still-active third-party `.rlib`s
-#     (whisper-rs-sys, candle, ort, objc2) overnight, causing full rebuilds the next day.
+#     (whisper-rs-sys, llama-cpp-sys-2, ort, objc2) overnight, causing full rebuilds the next day.
 #   - Aggressive third-party hash pruning can also evict a still-active `dev-dylib` hash
 #     whose mtime is older than recent static/clippy hashes.
 #   - By default, this script prunes:
