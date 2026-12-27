@@ -594,8 +594,17 @@ impl VoiceDatasetStore {
             sync_status: VoiceSyncStatus::LocalOnly,
         };
 
-        let line = serde_json::to_string(&record)?;
-        append_line_private(&self.manifest_path(), &line)?;
+        let line = match serde_json::to_string(&record) {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = fs::remove_file(&full_path);
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = append_line_private(&self.manifest_path(), &line) {
+            let _ = fs::remove_file(&full_path);
+            return Err(err);
+        }
 
         let max_bytes = (input.max_storage_mb.max(10) as u64) * 1024 * 1024;
         self.add_cached_bytes(written_bytes);
@@ -662,8 +671,17 @@ impl VoiceDatasetStore {
             sync_status: VoiceSyncStatus::LocalOnly,
         };
 
-        let line = serde_json::to_string(&record)?;
-        append_line_private(&self.manifest_path(), &line)?;
+        let line = match serde_json::to_string(&record) {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = fs::remove_file(&full_path);
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = append_line_private(&self.manifest_path(), &line) {
+            let _ = fs::remove_file(&full_path);
+            return Err(err);
+        }
 
         let max_bytes = (max_storage_mb.max(10) as u64) * 1024 * 1024;
         self.add_cached_bytes(written_bytes);
@@ -739,6 +757,19 @@ impl VoiceDatasetStore {
         }
     }
 
+    fn safe_clip_path(&self, rel_path: &str) -> Option<PathBuf> {
+        let p = Path::new(rel_path);
+        if p.as_os_str().is_empty() || p.is_absolute() {
+            return None;
+        }
+        for comp in p.components() {
+            if !matches!(comp, std::path::Component::Normal(_)) {
+                return None;
+            }
+        }
+        Some(self.root_dir.join(p))
+    }
+
     fn prune_to_budget_locked(&self, max_bytes: u64) -> Result<()> {
         let cached = self.cached_clip_bytes.load(Ordering::Relaxed);
         if cached != u64::MAX && cached <= max_bytes {
@@ -754,7 +785,9 @@ impl VoiceDatasetStore {
         let mut total_bytes: u64 = 0;
         let mut sizes: Vec<u64> = Vec::with_capacity(records.len());
         for rec in &records {
-            let sz = fs::metadata(self.root_dir.join(&rec.audio_path))
+            let sz = self
+                .safe_clip_path(&rec.audio_path)
+                .and_then(|p| fs::metadata(p).ok())
                 .map(|m| m.len())
                 .unwrap_or(0);
             total_bytes = total_bytes.saturating_add(sz);
@@ -790,12 +823,14 @@ impl VoiceDatasetStore {
         });
 
         let mut removed = vec![false; records.len()];
+        let mut to_delete: Vec<PathBuf> = Vec::new();
         for idx in indices {
             if total_bytes <= max_bytes {
                 break;
             }
-            let clip_path = self.root_dir.join(&records[idx].audio_path);
-            let _ = fs::remove_file(&clip_path);
+            if let Some(clip_path) = self.safe_clip_path(&records[idx].audio_path) {
+                to_delete.push(clip_path);
+            }
             total_bytes = total_bytes.saturating_sub(sizes[idx]);
             removed[idx] = true;
         }
@@ -805,9 +840,15 @@ impl VoiceDatasetStore {
             .enumerate()
             .filter_map(|(i, r)| if removed[i] { None } else { Some(r) })
             .collect();
+        // Rewrite manifest atomically BEFORE deleting evicted WAVs so a crash or I/O error
+        // never leaves dangling manifest entries pointing to deleted audio files.
+        self.write_manifest_locked(&kept)?;
+        for clip_path in to_delete {
+            let _ = fs::remove_file(&clip_path);
+        }
         self.cached_clip_bytes
             .store(total_bytes.min(u64::MAX - 1), Ordering::Relaxed);
-        self.write_manifest_locked(&kept)
+        Ok(())
     }
 
     pub fn stats(&self) -> VoiceDatasetStats {
@@ -1168,6 +1209,17 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!store.top_learned_terms(8).iter().any(|t| t == "Orca"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_clip_path_rejects_traversal_and_absolute_paths() {
+        let (dir, store) = temp_store();
+        assert!(store.safe_clip_path("clips/2026-04/abc.wav").is_some());
+        assert!(store.safe_clip_path("../outside.wav").is_none());
+        assert!(store.safe_clip_path("clips/../../outside.wav").is_none());
+        assert!(store.safe_clip_path("/etc/passwd").is_none());
+        assert!(store.safe_clip_path("").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

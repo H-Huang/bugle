@@ -87,9 +87,14 @@ pub struct SpeakerClusterer {
 
 impl SpeakerClusterer {
     pub fn new(backend_id: impl Into<String>, threshold: f32, max_speakers: usize) -> Self {
+        let safe_threshold = if threshold.is_finite() {
+            threshold
+        } else {
+            0.72
+        };
         Self {
             backend_id: backend_id.into(),
-            threshold: threshold.clamp(0.30, 0.99),
+            threshold: safe_threshold.clamp(0.30, 0.99),
             max_speakers: max_speakers.clamp(2, 16),
             next_speaker_num: 1,
             clusters: Vec::new(),
@@ -1099,5 +1104,16 @@ mod tests {
         let a_back = clusterer.assign(&[1.0, 0.0, 0.0], 2.5);
         assert_eq!(a_back.speaker_id, "spk-1");
         assert!(!a_back.is_new);
+    }
+
+    #[test]
+    fn speaker_clusterer_guards_nan_threshold() {
+        let mut clusterer = SpeakerClusterer::new("coreml-campplus-v1", f32::NAN, 4);
+        let first = clusterer.assign(&[1.0, 0.0, 0.0], 3.0);
+        let second = clusterer.assign(&[0.99, 0.05, 0.0], 3.0);
+        assert_eq!(
+            first.speaker_id, second.speaker_id,
+            "NaN threshold must fall back to finite default so same speaker clusters together"
+        );
     }
 }

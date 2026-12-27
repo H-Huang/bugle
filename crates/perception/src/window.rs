@@ -165,6 +165,65 @@ pub fn inspect_computer_activity() -> shared_types::ComputerActivitySnapshot {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn run_command_stdout_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    max_stdout_bytes: u64,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // Drain stdout concurrently on a bounded reader thread so subprocesses emitting more than
+    // the OS pipe buffer (16-64 KB) cannot deadlock waiting on `try_wait()`.
+    let reader_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(max_stdout_bytes).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let bytes = reader_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[cfg(target_os = "linux")]
 fn inspect_computer_activity_linux() -> shared_types::ComputerActivitySnapshot {
     let mut snap = shared_types::ComputerActivitySnapshot::default();
@@ -172,33 +231,30 @@ fn inspect_computer_activity_linux() -> shared_types::ComputerActivitySnapshot {
 
     // Parse PulseAudio / PipeWire active capture (source-outputs) & playback (sink-inputs)
     // via `pactl` when available; silently skipped on headless/minimal environments.
-    if let Ok(out) = std::process::Command::new("pactl")
-        .args(["list", "source-outputs"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for app in parse_pactl_stream_blocks(&text, true, self_pid) {
-                if app.is_running_input {
-                    snap.external_mic_in_use = true;
-                }
-                snap.active_audio_apps.push(app);
+    if let Some(text) = run_command_stdout_bounded(
+        "pactl",
+        &["list", "source-outputs"],
+        std::time::Duration::from_millis(1500),
+        256 * 1024,
+    ) {
+        for app in parse_pactl_stream_blocks(&text, true, self_pid) {
+            if app.is_running_input {
+                snap.external_mic_in_use = true;
             }
+            snap.active_audio_apps.push(app);
         }
     }
-    if let Ok(out) = std::process::Command::new("pactl")
-        .args(["list", "sink-inputs"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for app in parse_pactl_stream_blocks(&text, false, self_pid) {
-                if let Some(existing) = snap.active_audio_apps.iter_mut().find(|a| a.pid == app.pid)
-                {
-                    existing.is_running_output = true;
-                } else {
-                    snap.active_audio_apps.push(app);
-                }
+    if let Some(text) = run_command_stdout_bounded(
+        "pactl",
+        &["list", "sink-inputs"],
+        std::time::Duration::from_millis(1500),
+        256 * 1024,
+    ) {
+        for app in parse_pactl_stream_blocks(&text, false, self_pid) {
+            if let Some(existing) = snap.active_audio_apps.iter_mut().find(|a| a.pid == app.pid) {
+                existing.is_running_output = true;
+            } else {
+                snap.active_audio_apps.push(app);
             }
         }
     }
@@ -1213,50 +1269,17 @@ fn fetch_macos_browser_url_cached(
 
 #[cfg(target_os = "macos")]
 fn fetch_macos_browser_meta(app_name: &str) -> BrowserWindowMeta {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
     let Some(script) = macos_browser_url_script(app_name) else {
         return BrowserWindowMeta::default();
     };
-    let Ok(mut child) = std::process::Command::new("osascript")
-        .args(["-e", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    let Some(stdout_buf) = run_command_stdout_bounded(
+        "osascript",
+        &["-e", &script],
+        std::time::Duration::from_millis(1500),
+        64 * 1024,
+    ) else {
         return BrowserWindowMeta::default();
     };
-
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return BrowserWindowMeta::default();
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return BrowserWindowMeta::default();
-            }
-        }
-    };
-
-    if !status.success() {
-        return BrowserWindowMeta::default();
-    }
-    let mut stdout_buf = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout_buf);
-    }
     parse_macos_browser_meta(&stdout_buf)
 }
 
@@ -1487,5 +1510,31 @@ Source Output #13
             assert!(s.visible_windows.iter().all(|w| w.pid != Some(self_pid)));
             assert!(s.active_audio_apps.iter().all(|a| a.pid != self_pid));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_stdout_bounded_drains_large_output_without_pipe_deadlock() {
+        // Emit >64 KB (> macOS 16 KB pipe buffer) and verify concurrent reader prevents deadlock.
+        let out = run_command_stdout_bounded(
+            "sh",
+            &["-c", "yes 0123456789abcdef | head -n 4096"],
+            std::time::Duration::from_millis(1500),
+            64 * 1024,
+        )
+        .expect("large stdout should drain cleanly without timing out");
+        assert!(out.len() <= 64 * 1024);
+        assert!(out.len() >= 16 * 1024);
+
+        // Verify timeout kills hung child promptly.
+        let t0 = std::time::Instant::now();
+        let timed_out = run_command_stdout_bounded(
+            "sleep",
+            &["5"],
+            std::time::Duration::from_millis(120),
+            1024,
+        );
+        assert!(timed_out.is_none());
+        assert!(t0.elapsed() < std::time::Duration::from_millis(1000));
     }
 }

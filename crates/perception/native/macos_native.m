@@ -3497,6 +3497,40 @@ bool hud_macos_activate_pid(int32_t target_pid) {
 // keystrokes as manual user edits or manual submits.
 static const int64_t kHudSyntheticKeyEventTag = 0x43485544LL; // 'CHUD'
 
+// Activates `target_pid` (when > 0 and not self) and verifies it became frontmost so callers
+// never post destructive keystrokes (Cmd+V, Backspace, Return) to an unrelated foreground app.
+static bool hud_macos_activate_target_pid(int32_t target_pid, useconds_t settle_us) {
+    if (target_pid <= 0 || target_pid == (int32_t)getpid()) {
+        return true;
+    }
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
+    if (app == nil || app.terminated) {
+        return false;
+    }
+    if (!app.isActive) {
+        __block BOOL activated = NO;
+        dispatch_block_t activateBlock = ^{
+            activated = [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        };
+        if ([NSThread isMainThread]) {
+            activateBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), activateBlock);
+        }
+        if (!activated) {
+            return false;
+        }
+        if (settle_us > 0) {
+            usleep(settle_us);
+        }
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (!app.isActive && (front == nil || front.processIdentifier != (pid_t)target_pid)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Activates the given target app PID (if > 0) and posts Cmd+V (+ optional Enter) into its focused field.
 // Requires Accessibility permission (AXIsProcessTrusted); returns false if permission is missing.
 bool hud_macos_paste_to_pid(int32_t target_pid, bool press_enter) {
@@ -3505,19 +3539,8 @@ bool hud_macos_paste_to_pid(int32_t target_pid, bool press_enter) {
     }
 
     @autoreleasepool {
-        if (target_pid > 0 && target_pid != (int32_t)getpid()) {
-            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
-            if (app != nil && !app.isActive) {
-                dispatch_block_t activateBlock = ^{
-                    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-                };
-                if ([NSThread isMainThread]) {
-                    activateBlock();
-                } else {
-                    dispatch_sync(dispatch_get_main_queue(), activateBlock);
-                }
-                usleep(130000); // 130ms for window activation & focus handoff
-            }
+        if (!hud_macos_activate_target_pid(target_pid, 130000)) {
+            return false;
         }
 
         CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -3709,19 +3732,8 @@ bool hud_macos_press_submit_key_to_pid(int32_t target_pid, bool use_cmd_enter, b
     }
 
     @autoreleasepool {
-        if (!background_only && target_pid > 0 && target_pid != (int32_t)getpid()) {
-            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
-            if (app != nil && !app.isActive) {
-                dispatch_block_t activateBlock = ^{
-                    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-                };
-                if ([NSThread isMainThread]) {
-                    activateBlock();
-                } else {
-                    dispatch_sync(dispatch_get_main_queue(), activateBlock);
-                }
-                usleep(60000);
-            }
+        if (!background_only && !hud_macos_activate_target_pid(target_pid, 60000)) {
+            return false;
         }
 
         CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -3784,19 +3796,8 @@ bool hud_macos_replace_tail_to_pid(int32_t target_pid, uint32_t backspace_count,
             return false;
         }
 
-        if (target_pid > 0 && target_pid != (int32_t)getpid()) {
-            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid];
-            if (app != nil && !app.isActive) {
-                dispatch_block_t activateBlock = ^{
-                    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-                };
-                if ([NSThread isMainThread]) {
-                    activateBlock();
-                } else {
-                    dispatch_sync(dispatch_get_main_queue(), activateBlock);
-                }
-                usleep(120000); // 120ms for window activation & focus handoff
-            }
+        if (!hud_macos_activate_target_pid(target_pid, 120000)) {
+            return false;
         }
 
         CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
