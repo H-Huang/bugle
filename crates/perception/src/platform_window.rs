@@ -201,8 +201,22 @@ mod win32_backend {
         }
         let cb_size = std::mem::size_of::<Input>() as i32;
         for chunk in inputs.chunks(128) {
-            let sent = unsafe { SendInput(chunk.len() as u32, chunk.as_ptr(), cb_size) };
-            if sent == 0 {
+            let sent = unsafe { SendInput(chunk.len() as u32, chunk.as_ptr(), cb_size) } as usize;
+            if sent != chunk.len() {
+                // If a partial batch left VK_CONTROL pressed down without its matching KEYUP,
+                // release it best-effort so the user's keyboard does not get stuck in Ctrl mode.
+                let mut ctrl_down = false;
+                for inp in &chunk[..sent.min(chunk.len())] {
+                    if inp.r#type == INPUT_KEYBOARD && inp.ki.w_vk == VK_CONTROL {
+                        ctrl_down = (inp.ki.dw_flags & KEYEVENTF_KEYUP) == 0;
+                    }
+                }
+                if ctrl_down {
+                    let release = [key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP)];
+                    unsafe {
+                        let _ = SendInput(1, release.as_ptr(), cb_size);
+                    }
+                }
                 return false;
             }
             if inputs.len() > 128 {
@@ -295,8 +309,18 @@ mod win32_backend {
         activated
     }
 
+    fn ensure_target_pid_active(target_pid: Option<u32>) -> bool {
+        if target_pid.filter(|&p| p != 0 && p != std::process::id()).is_some() {
+            activate_pid(target_pid)
+        } else {
+            true
+        }
+    }
+
     pub fn paste(target_pid: Option<u32>, press_enter: bool) -> bool {
-        activate_pid(target_pid);
+        if !ensure_target_pid_active(target_pid) {
+            return false;
+        }
         let paste_seq = [
             key_input(VK_CONTROL, 0, 0),
             key_input(VK_V, 0, 0),
@@ -325,7 +349,9 @@ mod win32_backend {
         if background_only {
             return false;
         }
-        activate_pid(target_pid);
+        if !ensure_target_pid_active(target_pid) {
+            return false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(35));
         if use_ctrl_enter {
             let seq = [
@@ -348,7 +374,9 @@ mod win32_backend {
         if backspace_count == 0 && text.is_empty() {
             return true;
         }
-        activate_pid(target_pid);
+        if !ensure_target_pid_active(target_pid) {
+            return false;
+        }
         let actions = build_windows_key_sequence(backspace_count, text);
         let mut inputs = Vec::with_capacity(actions.len() * 2);
         for action in actions {
@@ -606,13 +634,23 @@ mod linux_backend {
             .unwrap_or(false)
     }
 
+    fn ensure_x11_target_pid_active(target_pid: Option<u32>) -> bool {
+        if target_pid.filter(|&p| p != 0 && p != std::process::id()).is_some() {
+            activate_x11_pid(target_pid)
+        } else {
+            true
+        }
+    }
+
     pub fn paste(target_pid: Option<u32>, press_enter: bool) -> bool {
         let Some(tool) = detect_input_tool() else {
             return false;
         };
         match tool {
             LinuxInputTool::Xdotool => {
-                let _ = activate_x11_pid(target_pid);
+                if !ensure_x11_target_pid_active(target_pid) {
+                    return false;
+                }
                 let ok = Command::new("xdotool")
                     .args(["key", "--clearmodifiers", "ctrl+v"])
                     .stdout(Stdio::null())
@@ -699,7 +737,9 @@ mod linux_backend {
         std::thread::sleep(std::time::Duration::from_millis(35));
         match tool {
             LinuxInputTool::Xdotool => {
-                let _ = activate_x11_pid(target_pid);
+                if !ensure_x11_target_pid_active(target_pid) {
+                    return false;
+                }
                 let combo = if use_ctrl_enter { "ctrl+Return" } else { "Return" };
                 Command::new("xdotool")
                     .args(["key", "--clearmodifiers", combo])
@@ -749,7 +789,9 @@ mod linux_backend {
         };
         match tool {
             LinuxInputTool::Xdotool => {
-                let _ = activate_x11_pid(target_pid);
+                if !ensure_x11_target_pid_active(target_pid) {
+                    return false;
+                }
                 if backspace_count > 0 {
                     let ok = Command::new("xdotool")
                         .args([
@@ -859,15 +901,35 @@ mod linux_backend {
         else {
             return false;
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            if stdin.write_all(bytes).is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
+        let owned = bytes.to_vec();
+        let writer = child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let ok = stdin.write_all(&owned).is_ok();
+                drop(stdin);
+                ok
+            })
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
             }
-            drop(stdin);
-        }
-        child.wait().map(|s| s.success()).unwrap_or(false)
+        };
+        let write_ok = writer.and_then(|h| h.join().ok()).unwrap_or(true);
+        write_ok && status.map(|s| s.success()).unwrap_or(false)
     }
 
     pub fn copy_text_cli_fallback(text: &str) -> bool {

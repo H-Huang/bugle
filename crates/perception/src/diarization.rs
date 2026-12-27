@@ -359,8 +359,11 @@ fn patch_campplus_coremldata_t500_to_t300(bytes: &[u8]) -> Option<Vec<u8>> {
     // `varint(300)` is `0xac 0x02` (identical 2-byte length, so no enclosing length prefixes change).
     const NEEDLE: [u8; 5] = [0x04, 0x01, 0xf4, 0x03, 0x50];
     const REPL: [u8; 5] = [0x04, 0x01, 0xac, 0x02, 0x50];
+    if bytes.len() < NEEDLE.len() {
+        return None;
+    }
     let mut match_pos = None;
-    for pos in 0..=bytes.len().saturating_sub(NEEDLE.len()) {
+    for pos in 0..=bytes.len() - NEEDLE.len() {
         if bytes[pos..pos + NEEDLE.len()] == NEEDLE {
             if match_pos.is_some() {
                 return None; // ambiguous
@@ -873,9 +876,16 @@ impl VoiceprintStore {
     /// case-insensitive `name`, and rejecting non-finite embeddings).
     pub fn upsert(&self, vp: SavedVoiceprint) -> anyhow::Result<()> {
         let trimmed_name = vp.name.trim();
+        let norm_sq: f64 = vp
+            .embedding
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum();
         if trimmed_name.is_empty()
             || vp.embedding.is_empty()
             || !vp.embedding.iter().all(|v| v.is_finite())
+            || !norm_sq.is_finite()
+            || norm_sq <= 1e-24
         {
             return Ok(());
         }
@@ -1423,5 +1433,33 @@ mod tests {
         let patched = patch_campplus_coremldata_t500_to_t300(&fake_cd).expect("varint patch");
         assert_eq!(patched, vec![0x0a, 0x0c, 0x04, 0x01, 0xac, 0x02, 0x50, 0x10]);
         assert!(patch_campplus_coremldata_t500_to_t300(&patched).is_none());
+
+        // Short (< 5 bytes) coremldata buffers must return None cleanly without panicking.
+        for len in 0..5 {
+            assert!(patch_campplus_coremldata_t500_to_t300(&vec![0u8; len]).is_none());
+        }
+    }
+
+    #[test]
+    fn voiceprint_store_rejects_zero_norm_embedding() {
+        let dir = std::env::temp_dir().join(format!(
+            "hud-vp-zero-norm-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = VoiceprintStore::new(&dir);
+        store
+            .upsert(SavedVoiceprint {
+                id: OWNER_VOICEPRINT_ID.to_string(),
+                name: "Me".to_string(),
+                backend_id: "coreml-campplus-v1".to_string(),
+                embedding: vec![0.0; 192],
+                sample_count: 1,
+            })
+            .unwrap();
+        assert!(
+            store.load_all().is_empty(),
+            "zero-norm voiceprint must be rejected so Voice Lock cannot break"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

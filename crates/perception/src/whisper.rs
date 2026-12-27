@@ -517,6 +517,11 @@ pub fn delete_whisper_model(model_id: &str) -> Result<Vec<WhisperModelInfo>> {
         }
         removed
     };
+    // Synchronize on each evicted engine's state mutex before dropping so any in-flight
+    // transcription holding an Arc clone finishes cleanly before we delete the file on disk.
+    for engine in &evicted {
+        let _in_flight = engine.state.lock();
+    }
     drop(evicted);
 
     if path.exists() {
@@ -1207,7 +1212,8 @@ pub fn prewarm_streaming_whisper_model(config: &SttConfig) -> Result<()> {
             true,
             1,
             None,
-            false,
+            None,
+            0.0,
         );
     }
     Ok(())
@@ -1228,7 +1234,8 @@ pub fn prewarm_primary_whisper_model(config: &SttConfig) -> Result<()> {
             true,
             1,
             None,
-            false,
+            None,
+            0.0,
         );
     }
     Ok(())
@@ -1721,25 +1728,24 @@ fn sanitize_timed_segments_for_repetitions(
     sanitize_timed_segments_generic_with_conf(segments, joined, deduped, false, |s| &mut s.text)
 }
 
-fn run_whisper_inference(
-    engine: &CachedWhisperEngine,
-    pcm: &[f32],
-    lang_cfg: &str,
-    prompt_owned: Option<&str>,
-    streaming_mode: bool,
-    beam_size: u8,
-    abort_flag: Option<&AtomicBool>,
-) -> Result<WhisperInferenceOutput> {
-    run_whisper_inference_inner(
-        engine,
-        pcm,
-        lang_cfg,
-        prompt_owned,
-        streaming_mode,
-        beam_size,
-        abort_flag,
-        true,
-    )
+/// Runs neural Silero VAD on CPU before loading or locking Whisper Metal GPU.
+/// Returns `(has_speech, vad_analysis, vad_ms)`.
+fn check_silero_vad_speech(pcm: &[f32]) -> (bool, Option<crate::silero_vad::SileroVadAnalysis>, f64) {
+    let vad_t0 = Instant::now();
+    let vad_analysis = crate::silero_vad::analyze_speech(pcm);
+    let vad_ms = vad_t0.elapsed().as_secs_f64() * 1000.0;
+    if let Some(ref vad) = vad_analysis {
+        if !vad.has_speech(crate::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD, 2) {
+            tracing::debug!(
+                max_vad_prob = vad.max_prob,
+                vad_ms = format_args!("{:.1}", vad.inference_ms),
+                samples = pcm.len(),
+                "Silero VAD skipped non-speech audio before Whisper"
+            );
+            return (false, vad_analysis, vad_ms);
+        }
+    }
+    (true, vad_analysis, vad_ms)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1751,7 +1757,8 @@ fn run_whisper_inference_inner(
     streaming_mode: bool,
     beam_size: u8,
     abort_flag: Option<&AtomicBool>,
-    use_vad: bool,
+    precomputed_vad: Option<&crate::silero_vad::SileroVadAnalysis>,
+    pre_vad_ms: f64,
 ) -> Result<WhisperInferenceOutput> {
     let t0 = Instant::now();
     let _qos = crate::qos::InteractiveQosGuard::enter();
@@ -1764,7 +1771,7 @@ fn run_whisper_inference_inner(
             text: String::new(),
             segments: Vec::new(),
             elapsed_ms: 0.0,
-            vad_ms: 0.0,
+            vad_ms: pre_vad_ms,
             lock_wait_ms: 0.0,
             decode_ms: 0.0,
             avg_prob: None,
@@ -1772,41 +1779,8 @@ fn run_whisper_inference_inner(
         });
     }
 
-    // Run neural Silero VAD on CPU BEFORE locking/invoking Whisper Metal GPU.
-    // When Silero detects zero sustained human speech (e.g. pure keyboard typing, mouse clicks,
-    // fan hum, silence), skip Whisper completely in ~1ms with zero GPU work and zero hallucinations.
-    let vad_t0 = Instant::now();
-    let vad_analysis = if use_vad {
-        crate::silero_vad::analyze_speech(pcm)
-    } else {
-        None
-    };
-    let vad_ms = if use_vad {
-        vad_t0.elapsed().as_secs_f64() * 1000.0
-    } else {
-        0.0
-    };
-    if let Some(ref vad) = vad_analysis {
-        if !vad.has_speech(crate::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD, 2) {
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            tracing::debug!(
-                max_vad_prob = vad.max_prob,
-                vad_ms = format_args!("{:.1}", vad.inference_ms),
-                samples = pcm.len(),
-                "Silero VAD skipped non-speech audio before Whisper"
-            );
-            return Ok(WhisperInferenceOutput {
-                text: String::new(),
-                segments: Vec::new(),
-                elapsed_ms,
-                vad_ms,
-                lock_wait_ms: 0.0,
-                decode_ms: 0.0,
-                avg_prob: None,
-                min_prob: None,
-            });
-        }
-    }
+    let vad_ms = pre_vad_ms;
+    let vad_analysis = precomputed_vad;
 
     let lock_t0 = Instant::now();
     let mut state = engine.state.lock();
@@ -1839,7 +1813,7 @@ fn run_whisper_inference_inner(
         streaming_mode,
         beam_size,
         abort_flag,
-        vad_analysis.as_ref(),
+        vad_analysis,
     )?;
     let pass_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
     let total_vad_ms = vad_ms + final_pass.lazy_vad_ms;
@@ -1977,6 +1951,51 @@ where
     let (out, queue_ms, model_load_ms) = tokio::task::spawn_blocking(move || {
         let _qos = crate::qos::InteractiveQosGuard::enter();
         let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
+        if SHUTTING_DOWN.load(Ordering::SeqCst)
+            || abort_flag
+                .as_deref()
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        {
+            return Ok::<_, anyhow::Error>((
+                WhisperInferenceOutput {
+                    text: String::new(),
+                    segments: Vec::new(),
+                    elapsed_ms: 0.0,
+                    vad_ms: 0.0,
+                    lock_wait_ms: 0.0,
+                    decode_ms: 0.0,
+                    avg_prob: None,
+                    min_prob: None,
+                },
+                queue_ms,
+                0.0,
+            ));
+        }
+        // Run Silero VAD BEFORE acquiring/cloning an `Arc<CachedWhisperEngine>` so non-speech
+        // skips model load & avoids holding an engine handle across CPU VAD work.
+        let (pre_vad, pre_vad_ms) = if use_eager_vad {
+            let (has_speech, vad, vad_ms) = check_silero_vad_speech(&pcm_16k);
+            if !has_speech {
+                return Ok::<_, anyhow::Error>((
+                    WhisperInferenceOutput {
+                        text: String::new(),
+                        segments: Vec::new(),
+                        elapsed_ms: vad_ms,
+                        vad_ms,
+                        lock_wait_ms: 0.0,
+                        decode_ms: 0.0,
+                        avg_prob: None,
+                        min_prob: None,
+                    },
+                    queue_ms,
+                    0.0,
+                ));
+            }
+            (vad, vad_ms)
+        } else {
+            (None, 0.0)
+        };
         let load_t0 = Instant::now();
         let engine = load_or_get_engine(&model_path)?;
         let model_load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
@@ -1988,7 +2007,8 @@ where
             streaming_mode,
             beam_size,
             abort_flag.as_deref(),
-            use_eager_vad,
+            pre_vad.as_ref(),
+            pre_vad_ms,
         )?;
         Ok::<_, anyhow::Error>((out, queue_ms, model_load_ms))
     })
@@ -2217,8 +2237,12 @@ where
         if peak < 0.012 && rms < 0.004 {
             return Ok(String::new());
         }
+        let (has_speech, pre_vad, pre_vad_ms) = check_silero_vad_speech(&pcm);
+        if !has_speech {
+            return Ok(String::new());
+        }
         let engine = load_or_get_engine(&model_path)?;
-        let out = run_whisper_inference(
+        let out = run_whisper_inference_inner(
             &engine,
             &pcm,
             &lang_cfg,
@@ -2226,6 +2250,8 @@ where
             false,
             beam_size,
             None,
+            pre_vad.as_ref(),
+            pre_vad_ms,
         )?;
         Ok(out.text)
     })

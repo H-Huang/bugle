@@ -3342,8 +3342,23 @@ impl LiveDictationEngine {
             return None;
         }
         let final_text = final_raw.replace("\r\n", "\n").trim().to_string();
-        let detailed =
+        let mut detailed =
             compute_safe_tail_diff_detailed(&self.typed_text, &final_text, MAX_FINAL_BACKSPACES);
+        // Never backspace across rolled-over committed prefixes or manual user edits.
+        if let Some(ref diff) = detailed {
+            let lock_chars = self
+                .committed_window_prefix
+                .trim()
+                .chars()
+                .count()
+                .max(self.user_edit_lock_chars);
+            if lock_chars > 0 && diff.backspaces > 0 {
+                let typed_chars = self.typed_text.chars().count();
+                if typed_chars.saturating_sub(diff.backspaces) < lock_chars {
+                    detailed = None;
+                }
+            }
+        }
         let strategy = detailed.as_ref().map(|d| d.strategy);
         let delta = detailed.map(|d| (d.backspaces, d.insert));
         Some(FinalDictationPlan {
@@ -5736,5 +5751,41 @@ mod tests {
                 "live streaming must remain bounded by MAX_LIVE_BACKSPACES: {d:?}"
             );
         }
+    }
+
+    #[test]
+    fn plan_final_diff_respects_user_edit_lock_and_committed_prefix() {
+        let mut engine = LiveDictationEngine::new(false);
+        engine.typed_text = "User edited prefix and spoken tail".to_string();
+        engine.user_edit_lock_chars = "User edited prefix".chars().count();
+
+        // Final diff that attempts to backspace into the locked prefix must suppress the delta.
+        let plan = engine
+            .plan_final_diff("User rewrote prefix and spoken tail")
+            .expect("plan should still return final_text");
+        assert!(
+            plan.delta.is_none(),
+            "plan_final_diff must never backspace across user_edit_lock_chars: {:?}",
+            plan.delta
+        );
+
+        // Tail-only refinement AFTER the lock boundary is still allowed.
+        let tail_plan = engine
+            .plan_final_diff("User edited prefix and spoken tail.")
+            .expect("plan should succeed");
+        assert_eq!(tail_plan.delta, Some((0, ".".to_string())));
+
+        // Same invariant holds for rolled-over committed_window_prefix.
+        let mut rolled = LiveDictationEngine::new(false);
+        rolled.committed_window_prefix = "First rolled sentence.".to_string();
+        rolled.typed_text = "First rolled sentence. Second bit".to_string();
+        let rolled_plan = rolled
+            .plan_final_diff("First changed sentence. Second bit")
+            .expect("plan should still return final_text");
+        assert!(
+            rolled_plan.delta.is_none(),
+            "plan_final_diff must never backspace across committed_window_prefix: {:?}",
+            rolled_plan.delta
+        );
     }
 }

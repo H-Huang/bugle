@@ -246,15 +246,16 @@ impl RecordAudioChunker {
                         self.voiced_samples = self.voiced_samples.saturating_add(chunk.len());
                     }
                     if self.speech_buf.len() >= max_speech_samples {
-                        let emitted = self.split_at_quietest_pause(
+                        let (emitted, post_split_voiced) = self.split_at_quietest_pause(
                             sr,
                             ch,
                             max_speech_samples,
                             overlap_samples,
                         );
-                        // Carry only the overlap's voiced budget (not trailing silence) so pure
-                        // post-split silence doesn't flush a duplicate empty chunk.
-                        self.voiced_samples = self.speech_buf.len().min(overlap_samples);
+                        // Count ONLY unemitted post-split voiced samples (not the already-emitted
+                        // overlap tail) so speech ending right at the split boundary cannot emit
+                        // a duplicate overlap-only chunk on `SpeechEnd`.
+                        self.voiced_samples = post_split_voiced;
                         return Some(emitted);
                     }
                 } else {
@@ -271,14 +272,14 @@ impl RecordAudioChunker {
 
     /// Splits `self.speech_buf` at the quietest 50ms micro-pause within the trailing lookback
     /// window so rolling flushes avoid cutting mid-word, while guaranteeing forward progress and
-    /// zero dropped samples.
+    /// zero dropped samples. Returns `(emitted_chunk, post_split_voiced_samples)`.
     fn split_at_quietest_pause(
         &mut self,
         sr: usize,
         ch: usize,
         max_speech_samples: usize,
         overlap_samples: usize,
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, usize) {
         let raw = std::mem::take(&mut self.speech_buf);
         let len = raw.len();
         let frame_win = ((sr * ch * 50) / 1000).max(ch); // 50ms RMS probe window
@@ -322,11 +323,24 @@ impl RecordAudioChunker {
         if carry_start < len {
             self.speech_buf.extend_from_slice(&raw[carry_start..]);
         }
-        if split_end == len {
+        // Count voiced samples strictly in the unemitted post-split tail `raw[split_end..len]`.
+        let mut post_split_voiced = 0usize;
+        if split_end < len {
+            let mut pos = split_end;
+            while pos < len {
+                let end = (pos + frame_win).min(len);
+                if compute_rms(&raw[pos..end]) >= self.vad.threshold {
+                    post_split_voiced = post_split_voiced.saturating_add(end - pos);
+                }
+                pos = end;
+            }
+        }
+        let emitted = if split_end == len {
             raw
         } else {
             raw[..split_end].to_vec()
-        }
+        };
+        (emitted, post_split_voiced)
     }
 
     /// Flushes any in-progress speech on explicit stop or unexpected stream disconnect.
@@ -361,7 +375,12 @@ pub fn normalize_record_tokens(text: &str) -> Vec<String> {
 /// remote call audio (`sys_rms`), gently raises the mic VAD onset threshold so quiet speaker
 /// bleed doesn't trigger false `You` turns while close-mic user speech still passes easily.
 pub fn effective_mic_vad_threshold(base_threshold: f32, sys_rms: f32) -> f32 {
-    let base = base_threshold.clamp(0.002, 0.25);
+    let base = if base_threshold.is_finite() {
+        base_threshold
+    } else {
+        0.025
+    }
+    .clamp(0.002, 0.25);
     let sys = if sys_rms.is_finite() && sys_rms > 0.0 {
         sys_rms
     } else {
@@ -1282,5 +1301,42 @@ mod tests {
             stab.update(11, "Fresh after reset"),
             Some("Fresh after reset".to_string())
         );
+    }
+
+    #[test]
+    fn effective_mic_vad_threshold_guards_nan_and_inf() {
+        let from_nan = effective_mic_vad_threshold(f32::NAN, 0.05);
+        assert!(from_nan.is_finite() && from_nan >= 0.002 && from_nan <= 0.25);
+        let from_inf = effective_mic_vad_threshold(f32::INFINITY, f32::NAN);
+        assert!(from_inf.is_finite() && from_inf >= 0.002 && from_inf <= 0.25);
+    }
+
+    #[test]
+    fn chunker_does_not_emit_duplicate_overlap_chunk_when_speech_stops_at_split() {
+        let mut chunker = RecordAudioChunker::new(0.01, 4);
+        let sr = 16_000u32;
+        let step = 800usize; // 50ms
+        let loud = synth_tone_or_speech(step, 0.25);
+        let loud_rms = compute_rms(&loud);
+        let silent = vec![0.0f32; step];
+
+        // Speak continuously until the first rolling split fires cleanly at end of buffer.
+        let mut split_emitted = false;
+        for _ in 0..100 {
+            if chunker.push(&loud, loud_rms, sr, 1).is_some() {
+                split_emitted = true;
+                break;
+            }
+        }
+        assert!(split_emitted, "rolling split should fire at 4s cap");
+
+        // Immediately stop speaking (feed pure silence through SpeechEnd).
+        // Because zero new post-split voiced samples arrived, NO duplicate overlap-only chunk may fire.
+        for _ in 0..30 {
+            assert!(
+                chunker.push(&silent, 0.0, sr, 1).is_none(),
+                "pure post-split silence must not emit a duplicate overlap-only chunk"
+            );
+        }
     }
 }

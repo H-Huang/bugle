@@ -1530,7 +1530,12 @@ fn audio_thread_loop(
                 reply_tx,
             }) => {
                 vad_enabled = enabled;
-                base_vad_threshold = threshold.clamp(0.005, 0.4);
+                base_vad_threshold = if threshold.is_finite() {
+                    threshold
+                } else {
+                    0.025
+                }
+                .clamp(0.005, 0.4);
                 vad_chunker = RecordAudioChunker::with_timing(
                     base_vad_threshold,
                     10,
@@ -2589,12 +2594,23 @@ fn validate_stt_endpoint(url: &str) -> Result<bool> {
 }
 
 async fn write_private_temp_wav(path: &std::path::Path, wav_bytes: &[u8]) -> Result<()> {
-    tokio::fs::write(path, wav_bytes).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    let path_owned = path.to_path_buf();
+    let bytes = wav_bytes.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path_owned)?;
+        file.write_all(&bytes)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow!("temp wav writer task panicked: {e}"))??;
     Ok(())
 }
 
@@ -4798,5 +4814,16 @@ mod tests {
         assert!(validate_stt_endpoint("https://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_stt_endpoint("https://metadata.google.internal/v1").is_err());
         assert!(validate_stt_endpoint("file:///etc/passwd").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_private_temp_wav_creates_file_with_0600_mode_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("hud-priv-wav-{}.wav", uuid::Uuid::new_v4()));
+        write_private_temp_wav(&path, b"RIFFtest").await.unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode, 0o600, "temp WAV must be created with 0o600 permissions");
     }
 }

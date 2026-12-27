@@ -178,7 +178,12 @@ pub fn dictation_whisper_pass_policy_spec(
 /// Shared raw-RMS speech gate derived from `settings.stt.vad_threshold` across Live Dictation
 /// (External + Ask), Standalone Ask Listener, Anchor Pill, and Prompt Bar speech detectors.
 pub fn dictation_speech_gate(vad_threshold: f32) -> f32 {
-    (vad_threshold * 0.6).clamp(0.008, 0.04)
+    let safe_vad = if vad_threshold.is_finite() {
+        vad_threshold
+    } else {
+        0.025
+    };
+    (safe_vad * 0.6).clamp(0.008, 0.04)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -957,5 +962,13 @@ mod tests {
             classify_recent_speech_fast_path(&engine_energy, &pcm, 640, 0.015),
             RecentSpeechFastPath::Speech
         );
+    }
+
+    #[test]
+    fn dictation_speech_gate_guards_non_finite_threshold() {
+        let from_nan = dictation_speech_gate(f32::NAN);
+        assert!(from_nan.is_finite() && (0.008..=0.04).contains(&from_nan));
+        let from_neg_inf = dictation_speech_gate(f32::NEG_INFINITY);
+        assert!(from_neg_inf.is_finite() && (0.008..=0.04).contains(&from_neg_inf));
     }
 }
