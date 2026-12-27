@@ -324,18 +324,46 @@ pub fn dedup_whisper_repetitions_for_confidence(
         return String::new();
     }
 
+    // Normalize and intern every token ONCE into a compact `u32` ID (0 = empty).
+    // This eliminates repeated `normalize_rep_word` calls and `Vec<String>` allocations
+    // across the standalone-runaway check, Pass 1, and Pass 2.
+    let mut intern: std::collections::HashMap<String, u32> =
+        std::collections::HashMap::with_capacity(raw_tokens.len().min(64));
+    let mut next_id = 1u32;
+    let mut raw_norm_ids: Vec<u32> = Vec::with_capacity(raw_tokens.len());
+    let mut non_empty_count = 0usize;
+    let mut first_non_empty_id = 0u32;
+    let mut all_same_non_empty = true;
+    for &tok in &raw_tokens {
+        let norm = normalize_rep_word(tok);
+        if norm.is_empty() {
+            raw_norm_ids.push(0);
+        } else {
+            let id = if let Some(&existing) = intern.get(&norm) {
+                existing
+            } else {
+                let assigned = next_id;
+                next_id += 1;
+                intern.insert(norm, assigned);
+                assigned
+            };
+            raw_norm_ids.push(id);
+            if non_empty_count == 0 {
+                first_non_empty_id = id;
+            } else if id != first_non_empty_id {
+                all_same_non_empty = false;
+            }
+            non_empty_count += 1;
+        }
+    }
+
     // If the entire transcript is an extreme runaway single repeated word:
     // - Strict mode: 12+ identical words -> drop as pure hallucination.
     // - High-confidence speech mode: 36+ identical words -> still drop as a runaway decoder loop
     //   (self-reinforcing greedy loops hit max_tokens with 40-200+ repeats at >= 0.95 token prob),
     //   while rapid-fire deliberate user tests ("nonononono..." ~12-35 syllables) cap cleanly to 6.
-    let all_norm: Vec<String> = raw_tokens
-        .iter()
-        .map(|w| normalize_rep_word(w))
-        .filter(|w| !w.is_empty())
-        .collect();
     let standalone_drop_min = if high_confidence_speech { 36 } else { 12 };
-    if all_norm.len() >= standalone_drop_min && all_norm.iter().all(|w| w == &all_norm[0]) {
+    if non_empty_count >= standalone_drop_min && all_same_non_empty {
         return String::new();
     }
 
@@ -346,20 +374,22 @@ pub fn dedup_whisper_repetitions_for_confidence(
     //   blank check passes) so deliberate user tests ("hello, hello... nononono...") surface
     //   clearly without ever allowing an unbounded loop to flood the editor.
     let mut tokens: Vec<&str> = Vec::with_capacity(raw_tokens.len());
+    let mut norm_ids: Vec<u32> = Vec::with_capacity(raw_tokens.len());
     let mut i = 0usize;
     while i < raw_tokens.len() {
-        let norm = normalize_rep_word(raw_tokens[i]);
-        if norm.is_empty() {
+        let id = raw_norm_ids[i];
+        if id == 0 {
             tokens.push(raw_tokens[i]);
+            norm_ids.push(0);
             i += 1;
             continue;
         }
         let mut run_end = i + 1;
-        while run_end < raw_tokens.len() && normalize_rep_word(raw_tokens[run_end]) == norm {
+        while run_end < raw_tokens.len() && raw_norm_ids[run_end] == id {
             run_end += 1;
         }
         let run_len = run_end - i;
-        if run_len >= 3 && is_non_speech_vocalization_token(&norm) {
+        if run_len >= 3 && is_non_speech_vocalization_token(&normalize_rep_word(raw_tokens[i])) {
             // Strip repeated non-speech vocalization bursts completely (e.g. "BLEH BLEH BLEH"),
             // preserving any valid spoken prefix in the same segment.
         } else if run_len >= 8 {
@@ -370,6 +400,7 @@ pub fn dedup_whisper_repetitions_for_confidence(
             };
             let capped_end = (i + keep).min(run_end);
             tokens.extend_from_slice(&raw_tokens[i..capped_end]);
+            norm_ids.extend_from_slice(&raw_norm_ids[i..capped_end]);
             // If we truncated the tail of a comma-separated run at the end of the segment
             // (e.g. "no, no, no, ..."), strip the dangling trailing comma from the last kept copy.
             if run_end == raw_tokens.len() {
@@ -382,13 +413,13 @@ pub fn dedup_whisper_repetitions_for_confidence(
             }
         } else {
             tokens.extend_from_slice(&raw_tokens[i..run_end]);
+            norm_ids.extend_from_slice(&raw_norm_ids[i..run_end]);
         }
         i = run_end;
     }
 
     // Pass 2: Collapse consecutive repeated multi-word clauses (longest-first, iterating until stable).
     loop {
-        let norms: Vec<String> = tokens.iter().map(|t| normalize_rep_word(t)).collect();
         let n = tokens.len();
         let mut removed_range: Option<(usize, usize)> = None;
 
@@ -398,13 +429,14 @@ pub fn dedup_whisper_repetitions_for_confidence(
                 continue;
             }
             for start in 0..=n - gram * min_repeats {
-                let pat = &norms[start..start + gram];
-                if pat.iter().all(|w| w.is_empty()) || pat.iter().all(|w| w == &pat[0]) {
+                let pat = &norm_ids[start..start + gram];
+                let first = pat[0];
+                if pat.iter().all(|&id| id == 0) || pat.iter().all(|&id| id == first) {
                     continue;
                 }
                 let mut repeats = 1usize;
                 let mut pos = start + gram;
-                while pos + gram <= n && &norms[pos..pos + gram] == pat {
+                while pos + gram <= n && &norm_ids[pos..pos + gram] == pat {
                     repeats += 1;
                     pos += gram;
                 }
@@ -418,6 +450,7 @@ pub fn dedup_whisper_repetitions_for_confidence(
 
         if let Some((drop_start, drop_end)) = removed_range {
             tokens.drain(drop_start..drop_end);
+            norm_ids.drain(drop_start..drop_end);
         } else {
             break;
         }
@@ -649,32 +682,71 @@ pub fn should_drop_low_confidence_hallucination(
 /// Normal English prose scores ~1.0–1.6; runaway character/syllable/phrase loops score >= 2.4.
 pub fn text_compression_ratio(text: &str) -> f32 {
     let bytes = text.trim().as_bytes();
-    if bytes.is_empty() {
+    let n = bytes.len();
+    if n == 0 {
         return 1.0;
     }
+    const HASH_BITS: usize = 9;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    const HASH_MASK: usize = HASH_SIZE - 1;
+    const NONE: u32 = u32::MAX;
+
+    #[inline]
+    fn hash3(b: &[u8], pos: usize) -> usize {
+        (((b[pos] as usize) * 257) ^ ((b[pos + 1] as usize) * 131) ^ ((b[pos + 2] as usize) * 17))
+            & HASH_MASK
+    }
+
+    let mut head = [NONE; HASH_SIZE];
+    let mut prev = [NONE; 256];
     let mut compressed_len = 0usize;
     let mut i = 0usize;
-    while i < bytes.len() {
-        let win_start = i.saturating_sub(255);
+    while i < n {
         let mut best_len = 0usize;
-        for cand in win_start..i {
-            let mut len = 0usize;
-            while i + len < bytes.len() && len < 64 && bytes[cand + len] == bytes[i + len] {
-                len += 1;
-            }
-            if len > best_len {
-                best_len = len;
+        if i + 3 <= n {
+            let win_start = i.saturating_sub(255);
+            let h = hash3(bytes, i);
+            let b0 = bytes[i];
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            let max_len = (n - i).min(64);
+            let mut cand = head[h];
+            while cand != NONE {
+                let c = cand as usize;
+                if c < win_start {
+                    break;
+                }
+                if bytes[c] == b0 && bytes[c + 1] == b1 && bytes[c + 2] == b2 {
+                    let mut len = 3usize;
+                    while len < max_len && bytes[c + len] == bytes[i + len] {
+                        len += 1;
+                    }
+                    if len > best_len {
+                        best_len = len;
+                        if best_len == max_len {
+                            break;
+                        }
+                    }
+                }
+                cand = prev[c & 255];
             }
         }
-        if best_len >= 3 {
+        let step = if best_len >= 3 {
             compressed_len += 2;
-            i += best_len;
+            best_len
         } else {
             compressed_len += 1;
-            i += 1;
+            1
+        };
+        let insert_end = (i + step).min(n.saturating_sub(2));
+        for pos in i..insert_end {
+            let h = hash3(bytes, pos);
+            prev[pos & 255] = head[h];
+            head[h] = pos as u32;
         }
+        i += step;
     }
-    bytes.len() as f32 / compressed_len.max(1) as f32
+    n as f32 / compressed_len.max(1) as f32
 }
 
 /// Collapses consecutive identical alphanumeric real words to 1 copy and returns
@@ -1055,5 +1127,58 @@ mod tests {
             "yes",
             SttNoiseProfile::CallRecord
         ));
+    }
+
+    #[test]
+    fn hashed_text_compression_ratio_matches_brute_force_reference() {
+        fn brute_force_ratio(text: &str) -> f32 {
+            let bytes = text.trim().as_bytes();
+            if bytes.is_empty() {
+                return 1.0;
+            }
+            let mut compressed_len = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let win_start = i.saturating_sub(255);
+                let mut best_len = 0usize;
+                for cand in win_start..i {
+                    let mut len = 0usize;
+                    while i + len < bytes.len() && len < 64 && bytes[cand + len] == bytes[i + len] {
+                        len += 1;
+                    }
+                    if len > best_len {
+                        best_len = len;
+                    }
+                }
+                if best_len >= 3 {
+                    compressed_len += 2;
+                    i += best_len;
+                } else {
+                    compressed_len += 1;
+                    i += 1;
+                }
+            }
+            bytes.len() as f32 / compressed_len.max(1) as f32
+        }
+
+        let cases = [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "abababababababababababababababab",
+            "Normal English sentence with varied vocabulary and punctuation.",
+            &"hello world check the build status ".repeat(20),
+            &format!("{}{}", "x".repeat(300), "y".repeat(300)),
+        ];
+        for case in cases {
+            assert_eq!(
+                text_compression_ratio(case).to_bits(),
+                brute_force_ratio(case).to_bits(),
+                "compression ratio mismatch for case len={}",
+                case.len()
+            );
+        }
     }
 }
