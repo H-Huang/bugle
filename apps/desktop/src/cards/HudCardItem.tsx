@@ -49,7 +49,7 @@ interface Props {
   activeTargetKind?: AgentTargetKind;
   hideContextBadge?: boolean;
   onDismiss: (cardId: string) => void;
-  onCopy: (text: string) => void;
+  onCopy: (text: string) => void | boolean | Promise<void | boolean>;
   onAction: (card: HudCard, action: HudCardAction) => void;
   onFlagDrop?: (args: {
     cardId: string;
@@ -256,11 +256,16 @@ export const HudCardItem = memo(function HudCardItem({
     }
   };
 
-  const handleCopy = (text: string, action?: HudCardAction) => {
-    onCopy(text);
-    triggerCopied();
-    if (action) {
-      onAction(card, action);
+  const handleCopy = async (text: string, action?: HudCardAction) => {
+    try {
+      const result = await onCopy(text);
+      if (result === false) return;
+      triggerCopied();
+      if (action) {
+        onAction(card, action);
+      }
+    } catch {
+      // Caller notifies on error; avoid flashing a false-positive copied checkmark.
     }
   };
 

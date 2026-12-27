@@ -248,7 +248,7 @@ export function WorkTracesViewer({
         events: [],
       };
       try {
-        await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+        await api.copyToClipboard(JSON.stringify(payload, null, 2));
         setCopiedId(episode.id);
         window.setTimeout(() => {
           setCopiedId((prev) => (prev === episode.id ? null : prev));

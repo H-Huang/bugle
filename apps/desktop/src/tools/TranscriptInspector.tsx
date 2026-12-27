@@ -59,7 +59,7 @@ interface Props {
   onRegenerate: () => void;
   onAskCustom: (question: string) => void;
   onCancelStream: () => void;
-  onCopy: (text: string) => void;
+  onCopy: (text: string) => void | boolean | Promise<void | boolean>;
   onClose: () => void;
 }
 
@@ -130,10 +130,15 @@ export const TranscriptInspector = memo(function TranscriptInspector({
     setFollowUp("");
   }, [inspect.segmentId]);
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (!card?.markdown) return;
-    onCopy(card.markdown);
-    triggerCopied();
+    try {
+      const result = await onCopy(card.markdown);
+      if (result === false) return;
+      triggerCopied();
+    } catch {
+      // Caller notifies on error; avoid flashing a false-positive copied checkmark.
+    }
   };
 
   const handleSubmitFollowUp = (e: React.FormEvent) => {

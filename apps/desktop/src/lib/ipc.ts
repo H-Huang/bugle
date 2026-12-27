@@ -656,6 +656,12 @@ export const api = {
     listen<void>("open-updates-settings", () => cb()),
   copyToClipboard: async (text: string) => {
     try {
+      await invoke<void>("copy_to_clipboard", { text });
+      return;
+    } catch {
+      // Fall back to plugin/Web Clipboard API (e.g. browser preview or mocked environments).
+    }
+    try {
       await writeText(text);
     } catch {
       await navigator.clipboard.writeText(text);

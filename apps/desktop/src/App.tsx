@@ -2175,10 +2175,14 @@ export default function App() {
   }, [notify]);
 
   const handleCopyText = useCallback(
-    (txt: string) => {
-      void api.copyToClipboard(txt).catch((err) => {
+    async (txt: string): Promise<boolean> => {
+      try {
+        await api.copyToClipboard(txt);
+        return true;
+      } catch (err) {
         notify(`Copy failed: ${String(err)}`);
-      });
+        return false;
+      }
     },
     [notify]
   );

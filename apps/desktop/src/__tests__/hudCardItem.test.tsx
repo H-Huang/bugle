@@ -699,4 +699,47 @@ describe("HudCardItem Ask HUD visibility", () => {
       screen.getByText(/Reported · Slow submit, Wrong words · 3\.2s/)
     ).toBeInTheDocument();
   });
+
+  it("awaits onCopy and does not show a false-positive copied checkmark when clipboard write fails", async () => {
+    const onCopy = vi.fn().mockResolvedValue(false);
+    const onAction = vi.fn();
+    const askCard: HudCard = {
+      id: "ask-copy-fail-1",
+      title: "Ask HUD · qwen3.5-4b-q4",
+      subtitle: "Built-in Local AI · qwen3.5-4b-q4",
+      markdown: "You are working on **Orca**.",
+      source: "ask-hud",
+      status: "done",
+      createdAt: "2026-12-27T11:15:00.000Z",
+      updatedAt: "2026-12-27T11:15:01.000Z",
+      actions: [
+        {
+          id: "copy",
+          label: "Copy",
+          style: "secondary",
+          kind: "copy",
+          payload: null,
+        },
+      ],
+      metadata: null,
+    };
+
+    render(
+      <HudCardItem
+        card={askCard}
+        onDismiss={vi.fn()}
+        onCopy={onCopy}
+        onAction={onAction}
+      />
+    );
+
+    const copyBtn = screen.getByRole("button", { name: "Copy entry" });
+    fireEvent.click(copyBtn);
+
+    await waitFor(() => {
+      expect(onCopy).toHaveBeenCalledWith("You are working on **Orca**.");
+    });
+    expect(onAction).not.toHaveBeenCalled();
+    expect(copyBtn.querySelector(".text-emerald-400")).toBeNull();
+  });
 });
