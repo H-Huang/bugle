@@ -1196,6 +1196,7 @@ pub fn run() {
             commands::dismiss_card,
             commands::clear_cards,
             commands::trigger_card_action,
+            commands::copy_to_clipboard,
             commands::get_mcp_config_snippet,
             commands::rotate_mcp_token,
             commands::get_mcp_clients_status,

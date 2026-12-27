@@ -111,4 +111,16 @@ describe("Frontend IPC bridge (`src/lib/ipc.ts`) & `mockHudApp` parity", () => {
     expect(setPositionMock).not.toHaveBeenCalled();
     dispose();
   });
+
+  it("writes clipboard text via native Rust `copy_to_clipboard` command first and falls back cleanly", async () => {
+    await api.copyToClipboard("hello from Ask HUD");
+    expect(invokeMock).toHaveBeenCalledWith("copy_to_clipboard", {
+      text: "hello from Ask HUD",
+    });
+    expect(writeTextMock).not.toHaveBeenCalled();
+
+    invokeMock.mockRejectedValueOnce(new Error("non-tauri env"));
+    await api.copyToClipboard("fallback text");
+    expect(writeTextMock).toHaveBeenCalledWith("fallback text");
+  });
 });

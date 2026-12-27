@@ -239,7 +239,7 @@ export function MemoryDbInspector({
 
   const handleCopyJson = useCallback(async (row: MyDataTableRow) => {
     try {
-      await navigator.clipboard.writeText(
+      await api.copyToClipboard(
         JSON.stringify(row.rawJson ?? row, null, 2)
       );
       setCopiedRowId(row.id);

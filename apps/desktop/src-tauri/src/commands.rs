@@ -2958,6 +2958,13 @@ pub(crate) async fn trigger_card_action(
 }
 
 #[tauri::command]
+pub(crate) async fn copy_to_clipboard(text: String) -> Result<(), String> {
+    copy_text_to_clipboard(&text)
+        .await
+        .map_err(|e| format!("Failed to copy to clipboard: {e}"))
+}
+
+#[tauri::command]
 pub(crate) fn rotate_mcp_token(state: State<'_, AppState>) -> Result<String, String> {
     let (new_token, path) =
         agent_bus::rotate_mcp_token().map_err(|e| format!("Failed to rotate MCP token: {e}"))?;
