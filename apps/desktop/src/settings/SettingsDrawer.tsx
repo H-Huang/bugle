@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { BRAND, isSelfAppName } from "../lib/brand";
 import {
   Check,
@@ -86,8 +95,12 @@ import {
   type SettingsSearchEntry,
   type SettingsTabKey,
 } from "./settingsIndex";
-import { MyDataTab } from "./MyDataTab";
-import { UpdatesPanel } from "./UpdatesPanel";
+const LazyMyDataTab = lazy(() =>
+  import("./MyDataTab").then((m) => ({ default: m.MyDataTab }))
+);
+const LazyUpdatesPanel = lazy(() =>
+  import("./UpdatesPanel").then((m) => ({ default: m.UpdatesPanel }))
+);
 import { OWNER_VOICE_PROMPTS } from "../components/OwnerVoiceEnrollment";
 
 const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
@@ -5324,11 +5337,13 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
           {/* ===================== PRIVACY & RULES ===================== */}
           {tab === "data" && (
-            <MyDataTab
-              draft={draft}
-              commitDraft={commitDraft}
-              highlightedSettingId={highlightedSettingId}
-            />
+            <Suspense fallback={null}>
+              <LazyMyDataTab
+                draft={draft}
+                commitDraft={commitDraft}
+                highlightedSettingId={highlightedSettingId}
+              />
+            </Suspense>
           )}
 
           {tab === "privacy" && (
@@ -6981,22 +6996,24 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           )}
 
           {tab === "updates" && (
-            <UpdatesPanel
-              settings={draft}
-              onUpdateSettings={(patch) =>
-                commitDraft((prev) => ({
-                  ...prev,
-                  updater: {
-                    channel: prev.updater?.channel ?? "stable",
-                    autoCheck: prev.updater?.autoCheck ?? true,
-                    autoDownload: prev.updater?.autoDownload ?? false,
-                    checkIntervalHours: prev.updater?.checkIntervalHours ?? 6,
-                    customEndpoint: prev.updater?.customEndpoint ?? null,
-                    ...patch,
-                  },
-                }))
-              }
-            />
+            <Suspense fallback={null}>
+              <LazyUpdatesPanel
+                settings={draft}
+                onUpdateSettings={(patch) =>
+                  commitDraft((prev) => ({
+                    ...prev,
+                    updater: {
+                      channel: prev.updater?.channel ?? "stable",
+                      autoCheck: prev.updater?.autoCheck ?? true,
+                      autoDownload: prev.updater?.autoDownload ?? false,
+                      checkIntervalHours: prev.updater?.checkIntervalHours ?? 6,
+                      customEndpoint: prev.updater?.customEndpoint ?? null,
+                      ...patch,
+                    },
+                  }))
+                }
+              />
+            </Suspense>
           )}
         </div>
       </div>

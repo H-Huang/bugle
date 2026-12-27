@@ -46,7 +46,6 @@ import {
   AmbientSuggestionStrip,
 } from "./components/AmbientInsightCard";
 import { AutoSendRing } from "./components/AutoSendRing";
-import { WelcomeFlow } from "./components/WelcomeFlow";
 import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
 import { setAudioLevel } from "./lib/audioLevelStore";
 import { getContextPalette } from "./lib/contextColor";
@@ -74,7 +73,6 @@ import { PermissionsBanner } from "./settings/PermissionsBanner";
 import { AudioLevelBars } from "./tools/AudioLevelBars";
 import { PromptBar } from "./tools/PromptBar";
 import { Keycap } from "./components/Keycap";
-import { TranscriptDrawer } from "./tools/TranscriptDrawer";
 import type { ActiveTranscriptInspect } from "./tools/TranscriptInspector";
 import type {
   ActiveWindowInfo,
@@ -104,12 +102,39 @@ import type {
 } from "./types";
 
 const LazySettingsDrawer = lazy(() => import("./settings/SettingsDrawer"));
+const LazyTranscriptDrawer = lazy(() =>
+  import("./tools/TranscriptDrawer").then((m) => ({
+    default: m.TranscriptDrawer,
+  }))
+);
+const LazyWelcomeFlow = lazy(() =>
+  import("./components/WelcomeFlow").then((m) => ({
+    default: m.WelcomeFlow,
+  }))
+);
 const LazyTranscriptInspector = lazy(
   () => import("./tools/TranscriptInspector")
 );
 const LazyScreenPreviewPanel = lazy(
   () => import("./dashcam/ScreenPreviewPanel")
 );
+
+function isSameToolRoute(
+  a: ToolRouteState | null,
+  b: ToolRouteState | null
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.scenario === b.scenario &&
+    a.dictateReady === b.dictateReady &&
+    a.transcriptRecommended === b.transcriptRecommended &&
+    a.meetingMicRecommended === b.meetingMicRecommended &&
+    a.briefReady === b.briefReady &&
+    a.voiceHotkeyAction === b.voiceHotkeyAction &&
+    a.reason === b.reason
+  );
+}
 
 const PAGE_LOOKING_AT_PROMPT = "What am I looking at on this page?";
 const QUICK_PROMPTS = ["Explain screen", "Spot bugs", "Summarize"] as const;
@@ -413,16 +438,20 @@ export default function App() {
     }, durationMs);
   }, []);
 
+  const updateToolRoute = useCallback((route: ToolRouteState | null) => {
+    setToolRoute((prev) => (isSameToolRoute(prev, route) ? prev : route));
+  }, []);
+
   const refreshToolRoute = useCallback(async () => {
     try {
       const route = await api.getToolRouteState();
       if (route) {
-        setToolRoute(route);
+        updateToolRoute(route);
       }
     } catch {
       // Ignore outside Tauri runtime or when mocked tests omit getToolRouteState
     }
-  }, []);
+  }, [updateToolRoute]);
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -1344,7 +1373,7 @@ export default function App() {
           setDashcamStatus(boot.dashcamStatus);
         }
         if (boot.toolRoute) {
-          setToolRoute(boot.toolRoute);
+          updateToolRoute(boot.toolRoute);
         }
         if (boot.alwaysOnVoice) {
           setAlwaysOnVoice(boot.alwaysOnVoice);
@@ -1626,7 +1655,7 @@ export default function App() {
       void api
         .setToolOverrides(nextOverrides)
         .then((route) => {
-          if (route) setToolRoute(route);
+          if (route) updateToolRoute(route);
         })
         .catch(() => {});
       void api.setCallMode(false).catch(() => {});
@@ -2690,7 +2719,7 @@ export default function App() {
       setToolOverrides(nextOverrides);
       try {
         const route = await api.setToolOverrides(nextOverrides);
-        if (route) setToolRoute(route);
+        if (route) updateToolRoute(route);
       } catch {
         // best-effort; backend start_voice_recording also clears dictate pause
       }
@@ -2710,7 +2739,7 @@ export default function App() {
     try {
       const route = await api.setVoiceAppAction(appName, nextAction);
       if (route) {
-        setToolRoute(route);
+        updateToolRoute(route);
       }
       notify(
         nextAction === "type"
@@ -2733,7 +2762,7 @@ export default function App() {
     void api
       .setToolOverrides(nextOverrides)
       .then((route) => {
-        if (route) setToolRoute(route);
+        if (route) updateToolRoute(route);
       })
       .catch(() => {});
     const current = settingsRef.current;
@@ -2775,7 +2804,7 @@ export default function App() {
     void api
       .setToolOverrides(nextOverrides)
       .then((route) => {
-        if (reqId === callToggleReqIdRef.current && route) setToolRoute(route);
+        if (reqId === callToggleReqIdRef.current && route) updateToolRoute(route);
       })
       .catch(() => {});
     if (next) {
@@ -4336,49 +4365,53 @@ export default function App() {
                 )}
 
                 {/* Live Transcript Drawer (composable tool, toggled via Tool Dock or auto-opened in Meeting/Call) */}
-                <TranscriptDrawer
-                  active={transcriptOpen}
-                  expandToFill={
-                    transcriptOpen &&
-                    !onboardingActive &&
-                    modeCards.length === 0 &&
-                    !primaryNeedsApiKey &&
-                    !showExpandedAmbientInsight
-                  }
-                  micActive={callMicActive}
-                  autoAnswer={callAutoAnswer}
-                  message={callMessage}
-                  recordingContext={
-                    focusedWindow && !focusedWindowRedacted
-                      ? [focusedWindow.appName, focusedWindow.windowTitle]
-                          .map((part) => part?.trim())
-                          .filter(Boolean)
-                          .join(" — ") || null
-                      : null
-                  }
-                  transcripts={transcripts}
-                  interimSystem={callInterim.system}
-                  interimSystemAt={callInterim.systemAt}
-                  interimUser={callInterim.user}
-                  interimUserAt={callInterim.userAt}
-                  latencyMs={callLatencyMs}
-                  isStreaming={isStreaming}
-                  activeInspectSegmentId={activeInspect?.segmentId ?? null}
-                  exploredSegmentIds={exploredSegmentIds}
-                  cachedLensesBySegment={cachedLensesBySegment}
-                  flaggedExcerpts={flaggedExcerpts}
-                  onToggleMic={handleToggleCallMic}
-                  onToggleAutoAnswer={handleToggleCallAutoAnswer}
-                  onAsk={handleAskCallCopilot}
-                  onInspectSegment={handleInspectSegment}
-                  onInspectPhrase={handleInspectPhrase}
-                  onToggleFlagSegment={handleToggleFlagSegment}
-                  onFlagPhrase={handleFlagPhrase}
-                  onRemoveFlag={handleRemoveFlag}
-                  onClearFlags={handleClearFlags}
-                  onClearTranscripts={handleClearTranscripts}
-                  onTimedRecordingSaved={handleTimedRecordingSaved}
-                />
+                {transcriptOpen && (
+                  <Suspense fallback={null}>
+                    <LazyTranscriptDrawer
+                      active={transcriptOpen}
+                      expandToFill={
+                        transcriptOpen &&
+                        !onboardingActive &&
+                        modeCards.length === 0 &&
+                        !primaryNeedsApiKey &&
+                        !showExpandedAmbientInsight
+                      }
+                      micActive={callMicActive}
+                      autoAnswer={callAutoAnswer}
+                      message={callMessage}
+                      recordingContext={
+                        focusedWindow && !focusedWindowRedacted
+                          ? [focusedWindow.appName, focusedWindow.windowTitle]
+                              .map((part) => part?.trim())
+                              .filter(Boolean)
+                              .join(" — ") || null
+                          : null
+                      }
+                      transcripts={transcripts}
+                      interimSystem={callInterim.system}
+                      interimSystemAt={callInterim.systemAt}
+                      interimUser={callInterim.user}
+                      interimUserAt={callInterim.userAt}
+                      latencyMs={callLatencyMs}
+                      isStreaming={isStreaming}
+                      activeInspectSegmentId={activeInspect?.segmentId ?? null}
+                      exploredSegmentIds={exploredSegmentIds}
+                      cachedLensesBySegment={cachedLensesBySegment}
+                      flaggedExcerpts={flaggedExcerpts}
+                      onToggleMic={handleToggleCallMic}
+                      onToggleAutoAnswer={handleToggleCallAutoAnswer}
+                      onAsk={handleAskCallCopilot}
+                      onInspectSegment={handleInspectSegment}
+                      onInspectPhrase={handleInspectPhrase}
+                      onToggleFlagSegment={handleToggleFlagSegment}
+                      onFlagPhrase={handleFlagPhrase}
+                      onRemoveFlag={handleRemoveFlag}
+                      onClearFlags={handleClearFlags}
+                      onClearTranscripts={handleClearTranscripts}
+                      onTimedRecordingSaved={handleTimedRecordingSaved}
+                    />
+                  </Suspense>
+                )}
 
                 {/* Main Activity Log / Answer Feed (collapsed when Transcript expands to fill empty feed) */}
                 {!(
@@ -4390,17 +4423,19 @@ export default function App() {
                 ) && (
                   <div className="hud-scroll min-h-0 min-w-0 flex-1 space-y-2.5 overflow-x-hidden overflow-y-auto px-3 py-3 select-text">
                   {onboardingActive ? (
-                    <WelcomeFlow
-                      permissions={permissions}
-                      primaryNeedsApiKey={primaryNeedsApiKey}
-                      sttModelId={settings?.stt.model}
-                      sttStreamingModelId={settings?.stt.streamingModel}
-                      embeddedLlmModelId={settings?.anchorPill?.localModel?.model}
-                      onRequestPermission={handleRequestPermission}
-                      onRestartApp={handleRestartApp}
-                      onOpenModelSettings={handleOpenModelSettings}
-                      onComplete={handleCompleteOnboarding}
-                    />
+                    <Suspense fallback={null}>
+                      <LazyWelcomeFlow
+                        permissions={permissions}
+                        primaryNeedsApiKey={primaryNeedsApiKey}
+                        sttModelId={settings?.stt.model}
+                        sttStreamingModelId={settings?.stt.streamingModel}
+                        embeddedLlmModelId={settings?.anchorPill?.localModel?.model}
+                        onRequestPermission={handleRequestPermission}
+                        onRestartApp={handleRestartApp}
+                        onOpenModelSettings={handleOpenModelSettings}
+                        onComplete={handleCompleteOnboarding}
+                      />
+                    </Suspense>
                   ) : (
                     <>
                   {showExpandedAmbientInsight && ambientSuggestion && (
