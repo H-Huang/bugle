@@ -61,7 +61,8 @@
     ],
     "macOS": {
       "minimumSystemVersion": "13.0",
-      "entitlements": "Entitlements.plist"
+      "entitlements": "Entitlements.plist",
+      "bundleName": "Bugle"
     }
   },
   "plugins": {

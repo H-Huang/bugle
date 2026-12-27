@@ -42,6 +42,9 @@ function buildTauriConf(currentRaw) {
   const parsed = JSON.parse(currentRaw);
   parsed.productName = brand.productName || brand.name;
   parsed.identifier = brand.identifier;
+  if (parsed.bundle?.macOS) {
+    parsed.bundle.macOS.bundleName = brand.name;
+  }
   if (Array.isArray(parsed.app?.windows)) {
     for (const win of parsed.app.windows) {
       if (win.label === "main") {
@@ -61,6 +64,8 @@ function buildInfoPlist() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleDisplayName</key>
+  <string>${app}</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>${app} uses your microphone for Push-to-Talk and Hands-Free voice prompts.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
