@@ -8,6 +8,7 @@ pub mod macos_ffi;
 pub mod ocr;
 pub mod platform_window;
 pub mod process_tree;
+pub mod qos;
 pub mod silero_vad;
 pub mod smart_turn;
 pub mod tts;
@@ -30,10 +31,26 @@ pub use audio::{
     VadWakeSnapshot, DEV_RING_CAPACITY_SAMPLES,
 };
 pub use capture::{
-    capture_fast_preview, capture_screen_png, compute_dhash, compute_dhash_pixels,
-    downsample_pixels_to_rgb, hamming_distance, list_visible_windows, select_best_window_index,
-    CaptureProbe, CapturedFrame, DefaultScreenCapturer, ScreenCapturer, WindowCaptureOutcome,
+    capture_fast_preview, capture_fast_preview_excluding, capture_screen_png,
+    capture_screen_png_excluding, compute_dhash, compute_dhash_pixels, downsample_pixels_to_rgb,
+    hamming_distance, list_visible_windows, mask_excluded_window_rects, select_best_window_index,
+    CaptureProbe, CapturedFrame, DefaultScreenCapturer, ExcludedWindow, ScreenCapturer,
+    WindowCaptureOutcome,
 };
+
+/// Returns `true` when the OS currently has Secure Event Input enabled (macOS password fields,
+/// `SecurityAgent` prompts, 1Password unlock, `sudo` with Secure Keyboard Entry).
+/// Cheap (<1 µs) in-process Carbon check on macOS; `false` on other platforms.
+pub fn is_secure_event_input_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::macos_is_secure_input_enabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
 pub use diarization::{
     ensure_coreml_speaker_model, find_cached_coreml_speaker_model, HybridSpeakerEmbedder,
     VoiceprintStore,
@@ -55,7 +72,8 @@ pub use process_tree::{
 };
 pub use platform_window::{
     activate_app_by_pid, check_permissions, configure_anchor_window, configure_hud_window,
-    copy_png_to_clipboard, copy_text_to_clipboard_native, paste_into_focused_app,
+    copy_png_to_clipboard, copy_text_to_clipboard_native,
+    copy_text_to_clipboard_transient_native, paste_into_focused_app,
     press_submit_key_in_app, register_hud_dock_icon_png, replace_tail_in_focused_app,
     request_permission, seconds_since_last_user_input, show_anchor_window_without_focus,
     type_text_into_focused_app, verify_hud_stealth,

@@ -112,7 +112,7 @@ async fn dispatch_macos_terminal(
     {
         let text = payload.to_string();
         let ok = tokio::task::spawn_blocking(move || {
-            if !perception::copy_text_to_clipboard_native(&text) {
+            if !perception::copy_text_to_clipboard_transient_native(&text) {
                 return false;
             }
             perception::paste_into_focused_app(None, auto_submit)

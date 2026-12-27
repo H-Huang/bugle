@@ -6,14 +6,31 @@ pub(crate) fn collect_now(
     state: &AppState,
     force_capture: bool,
 ) -> Result<(ContextSnapshot, Option<CapturedFrame>, bool)> {
-    let (privacy, enable_ocr) = {
+    collect_now_with_options(
+        state,
+        force_capture,
+        None,
+        if force_capture { 2048 } else { 1440 },
+        if force_capture { 90 } else { 76 },
+    )
+}
+
+pub(crate) fn collect_now_with_options(
+    state: &AppState,
+    force_capture: bool,
+    enable_ocr_override: Option<bool>,
+    max_dimension: u32,
+    jpeg_quality: u8,
+) -> Result<(ContextSnapshot, Option<CapturedFrame>, bool)> {
+    let (privacy, settings_enable_ocr) = {
         let s = state.settings.read();
         (s.privacy.clone(), s.enable_ocr)
     };
+    let enable_ocr = enable_ocr_override.unwrap_or(settings_enable_ocr) && settings_enable_ocr;
     let inspector = DefaultWindowInspector;
     let capturer = DefaultScreenCapturer {
-        max_dimension: if force_capture { 2048 } else { 1440 },
-        jpeg_quality: if force_capture { 90 } else { 76 },
+        max_dimension,
+        jpeg_quality,
         snapshot_dir: state.store.frames_dir().to_path_buf(),
         // Bounded disk eviction is managed by ContextStore::prune() so pinned sessions survive.
         max_saved_files: usize::MAX,
@@ -30,6 +47,21 @@ pub(crate) fn collect_now(
         enable_ocr,
         force_capture,
     )?;
+    if res.perf_tick.total_ms >= context_engine::SLOW_TICK_THRESHOLD_MS {
+        tracing::warn!(
+            force_capture,
+            outcome = %res.perf_tick.outcome,
+            app = %res.perf_tick.app_name,
+            total_ms = res.perf_tick.total_ms,
+            inspect_ms = res.perf_tick.inspect_ms,
+            exclude_windows_ms = res.perf_tick.exclude_windows_ms,
+            capture_ms = res.perf_tick.capture_ms,
+            ocr_ms = res.perf_tick.ocr_ms,
+            redact_ms = res.perf_tick.redact_ms,
+            store_ms = res.perf_tick.store_ms,
+            "Slow context capture tick"
+        );
+    }
     if res.changed {
         let _ = state
             .events_tx
@@ -52,10 +84,18 @@ pub(crate) fn collect_now(
 }
 
 pub(crate) async fn copy_text_to_clipboard(text: &str) -> Result<()> {
+    copy_text_to_clipboard_inner(text, false).await
+}
+
+async fn copy_text_to_clipboard_inner(text: &str, transient: bool) -> Result<()> {
     {
         let owned = text.to_string();
         let copied_native = tokio::task::spawn_blocking(move || {
-            perception::copy_text_to_clipboard_native(&owned)
+            if transient {
+                perception::copy_text_to_clipboard_transient_native(&owned)
+            } else {
+                perception::copy_text_to_clipboard_native(&owned)
+            }
         })
         .await
         .unwrap_or(false);
@@ -120,7 +160,7 @@ pub(crate) async fn copy_and_paste_into_focused_app(
     target_pid: Option<u32>,
     press_enter: bool,
 ) -> Result<bool> {
-    copy_text_to_clipboard(text).await?;
+    copy_text_to_clipboard_inner(text, true).await?;
     let pasted = tokio::task::spawn_blocking(move || {
         paste_into_focused_app(target_pid, press_enter)
     })
@@ -695,7 +735,10 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 format!("Record · Q&A ({})", settings.primary_model.model)
             }
             AgentTargetKind::DirectVlm => {
-                if resolved_preset_id == "general" || preset_name == "HUD Assistant" {
+                if resolved_preset_id == "general"
+                    || (preset_override.is_none() && resolved_preset_id == "debugger")
+                    || preset_name == "HUD Assistant"
+                {
                     format!("Ask HUD · {}", settings.primary_model.model)
                 } else {
                     format!("{preset_name} · {}", settings.primary_model.model)
@@ -1000,19 +1043,28 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 let mut combined_user = prompt_text.clone();
                 if !snapshot.combined_text.trim().is_empty() {
                     combined_user.push_str("\n\n[Observed Screen Context]\n");
-                    combined_user.push_str(&snapshot.combined_text);
+                    combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                        "observed_screen",
+                        &snapshot.combined_text,
+                    ));
                 }
                 if in_call {
                     if let Some(flagged_block) = format_flagged_excerpts(&flagged_excerpts) {
                         combined_user.push_str("\n\n[Flagged Moments / Phrases by User]\n");
-                        combined_user.push_str(&flagged_block);
+                        combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                            "flagged_moments",
+                            &flagged_block,
+                        ));
                     }
                     let mut call_transcripts = state.store.recent_transcripts(120);
                     call_transcripts.reverse(); // chronological: oldest -> newest
                     let formatted = format_transcript_for_prompt(&call_transcripts, 16_000);
                     if !formatted.is_empty() {
                         combined_user.push_str("\n\n[Recording Transcript (oldest → newest)]\n");
-                        combined_user.push_str(&formatted);
+                        combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                            "recording_transcript",
+                            &formatted,
+                        ));
                     }
                 } else if !snapshot.recent_transcripts.is_empty() {
                     let transcript_lines: Vec<String> = snapshot
@@ -1023,7 +1075,10 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         .map(|t| format!("- {:?}: {}", t.speaker, t.text))
                         .collect();
                     combined_user.push_str("\n\n[Recent Voice Context (oldest → newest)]\n");
-                    combined_user.push_str(&transcript_lines.join("\n"));
+                    combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                        "recent_voice",
+                        &transcript_lines.join("\n"),
+                    ));
                 }
                 // Run local FTS5 Dashcam memory retrieval and screenshot base64 encoding
                 // concurrently on blocking threads so Tokio async workers stay unblocked.
@@ -1045,7 +1100,10 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 if let Ok(retrieved) = fts_res {
                     if let Some(mem_block) = retrieved.formatted_block {
                         combined_user.push_str("\n\n");
-                        combined_user.push_str(&mem_block);
+                        combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                            "dashcam_memory",
+                            &mem_block,
+                        ));
                     }
                 }
                 let in_active_meeting =
@@ -1060,10 +1118,14 @@ pub(crate) fn spawn_route_prompt_with_capture(
 
                 let mut effective_system_prompt = if image_base64.is_some() {
                     format!(
-                        "{system_prompt}\n\nA live screenshot of the user's currently focused screen is attached directly to this message along with extracted screen text (OCR/AX/URL). Use the attached screenshot and screen text directly to answer what is visible on screen — never claim you cannot see the screen or current page."
+                        "{system_prompt}\n\n{}\n\nA live screenshot of the user's currently focused screen is attached directly to this message along with extracted screen text (OCR/AX/URL). Use the attached screenshot and screen text directly to answer what is visible on screen — never claim you cannot see the screen or current page.",
+                        shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
                     )
                 } else {
-                    system_prompt
+                    format!(
+                        "{system_prompt}\n\n{}",
+                        shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+                    )
                 };
                 if should_speak {
                     effective_system_prompt.push_str(
@@ -1235,10 +1297,16 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 let mut combined_user = prompt_text.clone();
                 if !snapshot.combined_text.trim().is_empty() {
                     combined_user.push_str("\n\n[Observed Screen Context]\n");
-                    combined_user.push_str(&snapshot.combined_text);
+                    combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                        "observed_screen",
+                        &snapshot.combined_text,
+                    ));
                 }
 
-                let draft_system = "You are a coding and writing copilot drafting text to be pasted directly into the user's currently focused input field (IDE, PR review, chat, or browser). Return ONLY the exact text, code, or reply to paste — no preamble, no meta-commentary, and no wrapper explanations unless the user asked for them.".to_string();
+                let draft_system = format!(
+                    "You are a coding and writing copilot drafting text to be pasted directly into the user's currently focused input field (IDE, PR review, chat, or browser). Return ONLY the exact text, code, or reply to paste — no preamble, no meta-commentary, and no wrapper explanations unless the user asked for them.\n\n{}",
+                    shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+                );
                 let (image_base64, image_mime) = if let Some(f) = frame {
                     tokio::task::spawn_blocking(move || (Some(f.to_base64()), f.mime_type))
                         .await
@@ -1346,10 +1414,24 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         let footer = if final_draft.is_empty() {
                             String::new()
                         } else {
+                            // Only auto-press Enter for AI drafts when the focused app is an
+                            // allowlisted AI prompt surface; in shells, mail, Slack, or editors,
+                            // paste safely without auto-submitting untrusted/drafted text.
+                            let safe_auto_submit = target_cfg.auto_submit
+                                && dictation_core::resolve_dictation_submit_policy(
+                                    &snapshot.window.app_name,
+                                    &snapshot.window.window_title,
+                                    snapshot.window.url.as_deref(),
+                                    &settings.stt.dictation_auto_submit_apps,
+                                    true,
+                                    false,
+                                )
+                                .policy
+                                    == dictation_core::DictationSubmitPolicy::AutoSubmit;
                             match copy_and_paste_into_focused_app(
                                 &final_draft,
                                 snapshot.window.pid,
-                                target_cfg.auto_submit,
+                                safe_auto_submit,
                             )
                             .await
                             {
@@ -1596,7 +1678,13 @@ pub(crate) fn spawn_paste_context(
             let cap_res = tokio::task::spawn_blocking(move || {
                 // Re-check PrivacyGuard immediately before full-display PNG capture in case the
                 // user switched to a blocked app/URL while `resolve_local_context_decision` ran.
-                let need_url = !privacy_recheck.blocked_url_patterns.is_empty();
+                if perception::is_secure_event_input_enabled() {
+                    return Ok::<_, anyhow::Error>(Err(
+                        "Secure Event Input active (password or protected input)".to_string(),
+                    ));
+                }
+                let need_url = !privacy_recheck.blocked_url_patterns.is_empty()
+                    || privacy_recheck.pause_on_incognito;
                 let live_win = inspect_focused_window_for_privacy(need_url);
                 if live_win.pid != Some(own_pid) {
                     if let Some(reason) =
@@ -1607,8 +1695,16 @@ pub(crate) fn spawn_paste_context(
                 } else if let Some(reason) = cached_redaction_recheck {
                     return Ok(Err(reason));
                 }
+                let excluded = context_engine::find_excluded_visible_windows(
+                    Some(&target_win_for_cap),
+                    &privacy_recheck,
+                );
                 let (png_bytes, width, height, saved_path) =
-                    capture_screen_png(Some(&target_win_for_cap), 1920)?;
+                    perception::capture_screen_png_excluding(
+                        Some(&target_win_for_cap),
+                        1920,
+                        &excluded,
+                    )?;
                 if !copy_png_to_clipboard(&png_bytes) {
                     return Err(anyhow::anyhow!(
                         "failed to copy screenshot PNG to OS clipboard"
@@ -1790,8 +1886,15 @@ pub(crate) fn spawn_paste_screenshot(state: AppState, source_label: String) {
         let own_pid = std::process::id();
 
         let cap_res = tokio::task::spawn_blocking(move || {
-            let need_url = !privacy.blocked_url_patterns.is_empty();
+            let need_url =
+                !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito;
             let live_win = inspect_focused_window_for_privacy(need_url);
+            if perception::is_secure_event_input_enabled() {
+                return Ok::<_, anyhow::Error>(Err((
+                    live_win,
+                    "Secure Event Input active (password or protected input)".to_string(),
+                )));
+            }
             if live_win.pid != Some(own_pid) {
                 if let Some(reason) = context_engine::PrivacyGuard::check(&live_win, &privacy) {
                     return Ok::<_, anyhow::Error>(Err((live_win, reason)));
@@ -1814,8 +1917,10 @@ pub(crate) fn spawn_paste_screenshot(state: AppState, source_label: String) {
             if let Some(reason) = context_engine::PrivacyGuard::check(&target_win, &privacy) {
                 return Ok::<_, anyhow::Error>(Err((target_win, reason)));
             }
+            let excluded =
+                context_engine::find_excluded_visible_windows(Some(&target_win), &privacy);
             let (png_bytes, width, height, saved_path) =
-                capture_screen_png(Some(&target_win), 1920)?;
+                perception::capture_screen_png_excluding(Some(&target_win), 1920, &excluded)?;
             let copied = copy_png_to_clipboard(&png_bytes);
             if !copied {
                 return Err(anyhow::anyhow!(
@@ -2053,14 +2158,16 @@ pub(crate) fn hud_self_help_context_for_prompt(
     };
     let on_off = |b: bool| if b { "On" } else { "Off" };
 
+    let brand_name = shared_types::brand::APP_NAME;
+
     Some(format!(
-        "[Optional Disambiguation Context: Computer HUD (the floating overlay running on top of \"{app_display}\")]\n\
-IMPORTANT — Be conservative and do NOT assume the user is asking about Computer HUD:\n\
+        "[Optional Disambiguation Context: {brand_name} (the floating overlay running on top of \"{app_display}\")]\n\
+IMPORTANT — Be conservative and do NOT assume the user is asking about {brand_name}:\n\
 1. First determine whether the user is asking about \"{app_display}\", a webpage, form, or code visible on their screen. If so, answer about the screen normally and ignore this block.\n\
-2. Only attribute a behavior to Computer HUD if it matches an active Computer HUD feature below (e.g., voice dictation auto-submitting text inputs while Smart Auto-Submit is On), and NEVER tell the user to open \"{app_display}\"'s settings for a Computer HUD feature.\n\
-3. If the question is genuinely ambiguous (could be \"{app_display}\" / the page on screen OR Computer HUD), clearly address the most likely cause first and add a brief 1-sentence note distinguishing the other.\n\
+2. Only attribute a behavior to {brand_name} if it matches an active {brand_name} feature below (e.g., voice dictation auto-submitting text inputs while Smart Auto-Submit is On), and NEVER tell the user to open \"{app_display}\"'s settings for a {brand_name} feature.\n\
+3. If the question is genuinely ambiguous (could be \"{app_display}\" / the page on screen OR {brand_name}), clearly address the most likely cause first and add a brief 1-sentence note distinguishing the other.\n\
 \n\
-Live Computer HUD state (active on top of \"{app_display}\"):\n\
+Live {brand_name} state (active on top of \"{app_display}\"):\n\
 - Always-On Voice Type: {} (automatically pauses during active meetings as \"Paused · Active meeting\", where ⌥Space falls back to Push-to-Talk)\n\
 - Smart Auto-Submit (voice dictation pressing Enter in AI/coding apps like Orca, Antigravity, Claude, ChatGPT, Cursor): {}\n\
 - Smart Auto-Send (Ask Mode): {}\n\
@@ -2069,11 +2176,11 @@ Live Computer HUD state (active on top of \"{app_display}\"):\n\
 - Speak Ask HUD Replies Aloud: {}\n\
 - Dashcam History: {} · On-page Anchor Pill: {}\n\
 \n\
-Computer HUD Settings paths (cite ONLY if relevant to Computer HUD):\n\
-- Computer HUD → Settings → Voice: Always-On Voice Type, Smart Auto-Submit & Switch-to-Submit, Smart Auto-Send, Voice Lock, Microphone, Noise gate, Personal dictionary, Speak replies aloud.\n\
-- Computer HUD → Settings → Dashcam: Screen & context history, Auto-capture system audio, Ignored audio apps, HUD Window Size, Anchor Pill.\n\
-- Computer HUD → Settings → Privacy: Stealth Mode, Blocked apps (Privacy Guard), Permissions.\n\
-- Computer HUD → Settings → Models & Keys / Shortcuts / Agents & MCP / My Data.",
+{brand_name} Settings paths (cite ONLY if relevant to {brand_name}):\n\
+- {brand_name} → Settings → Voice: Always-On Voice Type, Smart Auto-Submit & Switch-to-Submit, Smart Auto-Send, Voice Lock, Microphone, Noise gate, Personal dictionary, Speak replies aloud.\n\
+- {brand_name} → Settings → Dashcam: Screen & context history, Auto-capture system audio, Ignored audio apps, HUD Window Size, Anchor Pill.\n\
+- {brand_name} → Settings → Privacy: Stealth Mode, Blocked apps (Privacy Guard), Permissions.\n\
+- {brand_name} → Settings → Models & Keys / Shortcuts / Agents & MCP / My Data.",
         on_off(settings.stt.always_on_voice_type),
         auto_submit_state,
         on_off(settings.stt.ask_auto_send_enabled),
@@ -2139,10 +2246,16 @@ mod local_fallback_tests {
             "Orca",
         );
         let text = auto_submission.expect("should inject disambiguation guide for auto submission");
-        assert!(text.contains("do NOT assume the user is asking about Computer HUD"));
+        assert!(text.contains(&format!(
+            "do NOT assume the user is asking about {}",
+            shared_types::brand::APP_NAME
+        )));
         assert!(text.contains("Orca"));
         assert!(text.contains("Smart Auto-Submit"));
-        assert!(text.contains("Computer HUD → Settings → Voice"));
+        assert!(text.contains(&format!(
+            "{} → Settings → Voice",
+            shared_types::brand::APP_NAME
+        )));
 
         let meeting = hud_self_help_context_for_prompt(
             "Why did voice pause during my active meeting?",

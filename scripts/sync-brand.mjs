@@ -40,7 +40,7 @@ function escapeXml(str) {
 
 function buildTauriConf(currentRaw) {
   const parsed = JSON.parse(currentRaw);
-  parsed.productName = brand.name;
+  parsed.productName = brand.productName || brand.name;
   parsed.identifier = brand.identifier;
   if (Array.isArray(parsed.app?.windows)) {
     for (const win of parsed.app.windows) {

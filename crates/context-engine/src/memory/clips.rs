@@ -102,6 +102,11 @@ fn write_clip_bundle(
     base_dir: &Path,
 ) -> Result<SavedDashcamClip> {
     std::fs::create_dir_all(base_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(base_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let local_stamp = ended_at.with_timezone(&Local).format("%Y-%m-%d_%H-%M-%S");
     let slug = sanitize_slug(title);
     let base_name = format!("{local_stamp}_{slug}");
@@ -112,6 +117,12 @@ fn write_clip_bundle(
     }
     let frames_out = folder_path.join("frames");
     std::fs::create_dir_all(&frames_out)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&folder_path, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&frames_out, std::fs::Permissions::from_mode(0o700));
+    }
 
     // Copy non-redacted keyframes into `frames/` so saved clips survive ring-buffer pruning.
     let mut frame_rel_by_snap_id: std::collections::HashMap<Uuid, String> =
@@ -133,6 +144,12 @@ fn write_clip_bundle(
                 let rel = format!("frames/{:03}.{}", frame_count, ext);
                 let dst = folder_path.join(&rel);
                 if std::fs::copy(src, &dst).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+                    }
                     frame_rel_by_snap_id.insert(snap.id, rel);
                 } else {
                     frame_count -= 1;
@@ -157,7 +174,8 @@ fn write_clip_bundle(
     if !flagged_excerpts.is_empty() {
         md.push_str("## Flagged Highlights\n\n");
         for item in flagged_excerpts {
-            md.push_str(&format!("- {}\n", item.trim()));
+            let clean = shared_types::redact::redact_secrets_and_pii(item.trim());
+            md.push_str(&format!("- {clean}\n"));
         }
         md.push('\n');
     }
@@ -197,12 +215,15 @@ fn write_clip_bundle(
                         };
                         md.push_str(&format!("### [{ts}] {}{title_part}\n", s.window.app_name));
                         if let Some(url) = s.window.url.as_deref().filter(|u| !u.is_empty()) {
-                            md.push_str(&format!("- **URL:** {url}\n"));
+                            let clean_url = shared_types::redact::redact_url(url);
+                            md.push_str(&format!("- **URL:** {clean_url}\n"));
                         }
                         if let Some(rel) = frame_rel_by_snap_id.get(&s.id) {
                             md.push_str(&format!("\n![{}]({rel})\n", s.window.app_name));
                         }
-                        let snippet: String = s.combined_text.trim().chars().take(400).collect();
+                        let clean_combined =
+                            shared_types::redact::redact_secrets_and_pii(s.combined_text.trim());
+                        let snippet: String = clean_combined.chars().take(400).collect();
                         if !snippet.is_empty() {
                             md.push_str(&format!("\n> {}\n", snippet.replace('\n', "\n> ")));
                         }
@@ -211,10 +232,10 @@ fn write_clip_bundle(
                 }
                 EventRef::Turn(t) => {
                     let ts = t.timestamp.with_timezone(&Local).format("%H:%M:%S");
+                    let clean_turn = shared_types::redact::redact_secrets_and_pii(t.text.trim());
                     md.push_str(&format!(
-                        "- **[{ts}] {}:** {}\n",
+                        "- **[{ts}] {}:** {clean_turn}\n",
                         t.display_speaker(),
-                        t.text.trim()
                     ));
                 }
             }
@@ -223,6 +244,11 @@ fn write_clip_bundle(
 
     let markdown_path = folder_path.join("timeline.md");
     std::fs::write(&markdown_path, &md)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&markdown_path, std::fs::Permissions::from_mode(0o600));
+    }
 
     let clip = SavedDashcamClip {
         id: format!("clip-{}", Uuid::new_v4()),
@@ -242,6 +268,11 @@ fn write_clip_bundle(
         &manifest_path,
         serde_json::to_string_pretty(&clip).unwrap_or_default(),
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600));
+    }
     store.record_saved_clip(&clip);
     Ok(clip)
 }

@@ -73,6 +73,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         count_non_empty_lines(&traces_path) + count_non_empty_lines(&traces_rotated_path);
     let dev_rec_bytes = dir_size_bytes(&dev_rec_dir);
     let dev_rec_clips = count_dir_entries(&dev_rec_dir.join("clips"));
+    let dev_rec_signals = count_dir_entries(&dev_rec_dir.join("signals"));
     let dev_rec_flags = count_dir_entries(&dev_rec_dir.join("flags"));
 
     let stores = vec![
@@ -132,14 +133,14 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         DataStoreSummary {
             id: "devRecorder".to_string(),
             label: "Dev Flight Recorder".to_string(),
-            description: "Rolling raw & cleaned audio clips and issue flag bundles for debugging recognition drops.".to_string(),
-            item_count: dev_rec_clips + dev_rec_flags,
+            description: "3-tier local audio & log bundles: rolling clips, rolling friction signals, and permanent manual flags.".to_string(),
+            item_count: dev_rec_clips + dev_rec_signals + dev_rec_flags,
             size_bytes: dev_rec_bytes,
             path: dev_rec_dir.to_string_lossy().to_string(),
             used_for_local_training: false,
             retention_note: format!(
-                "Rolling {}m / {} MB cap",
-                dev_rec_cfg.clip_retention_mins, dev_rec_cfg.max_clip_storage_mb
+                "Clips {}m · Signals 7d · Flags permanent",
+                dev_rec_cfg.clip_retention_mins
             ),
         },
     ];
@@ -369,4 +370,746 @@ pub async fn open_my_data_path(path: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("open my-data path worker error: {e}"))?
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyDataTelemetryAnalytics {
+    pub db_path: String,
+    pub table_counts: context_engine::MemoryDbTableCounts,
+    pub analytics: context_engine::DevFrictionAnalyticsSummary,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyDataTableRow {
+    pub id: String,
+    pub ts_ms: i64,
+    pub primary_label: String,
+    pub badge: String,
+    pub status: Option<String>,
+    pub summary: String,
+    pub meta: Vec<String>,
+    pub artifact_path: Option<String>,
+    pub raw_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyDataTablePage {
+    pub table: String,
+    pub total_count: usize,
+    pub rows: Vec<MyDataTableRow>,
+}
+
+fn memory_db_path_for(state: &AppState) -> std::path::PathBuf {
+    state
+        .store
+        .frames_dir()
+        .parent()
+        .map(|p| p.join("memory.db"))
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .or_else(dirs::config_dir)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(shared_types::brand::APP_SLUG)
+                .join("dashcam")
+                .join("memory.db")
+        })
+}
+
+fn resolve_dev_recorder_artifact_path(rel_or_abs: Option<&str>) -> Option<String> {
+    let raw = rel_or_abs.map(str::trim).filter(|s| !s.is_empty())?;
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        Some(raw.to_string())
+    } else {
+        Some(
+            crate::dashcam::dev_recorder::dev_recorder_dir()
+                .join(p)
+                .to_string_lossy()
+                .to_string(),
+        )
+    }
+}
+
+fn text_matches_query(haystack: &[&str], query: Option<&str>) -> bool {
+    let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let needle = q.to_ascii_lowercase();
+    haystack
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains(&needle))
+}
+
+#[tauri::command]
+pub async fn get_my_data_friction_analytics(
+    state: State<'_, AppState>,
+    since_days: Option<u32>,
+    recent_limit: Option<usize>,
+) -> Result<MyDataTelemetryAnalytics, String> {
+    let st = state.inner().clone();
+    let days = since_days.unwrap_or(30).clamp(1, 365);
+    let recent = recent_limit.unwrap_or(20).clamp(0, 100);
+    tokio::task::spawn_blocking(move || -> Result<MyDataTelemetryAnalytics, String> {
+        let table_counts = st.store.memory_db_table_counts();
+        let analytics = st
+            .store
+            .query_dev_friction_analytics(days, recent)
+            .map_err(|e| format!("failed to query friction analytics: {e}"))?;
+        Ok(MyDataTelemetryAnalytics {
+            db_path: memory_db_path_for(&st).to_string_lossy().to_string(),
+            table_counts,
+            analytics,
+        })
+    })
+    .await
+    .map_err(|e| format!("friction analytics worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn query_my_data_db_table(
+    state: State<'_, AppState>,
+    table: String,
+    query: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+) -> Result<MyDataTablePage, String> {
+    let st = state.inner().clone();
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    tokio::task::spawn_blocking(move || -> Result<MyDataTablePage, String> {
+        let counts = st.store.memory_db_table_counts();
+        let q = query.as_deref();
+        let status_opt = status.as_deref();
+
+        let (total_count, rows): (usize, Vec<MyDataTableRow>) = match table.as_str() {
+            "dev_friction_signals" => {
+                let items = st
+                    .store
+                    .list_dev_friction_signals(status_opt, q, limit)
+                    .map_err(|e| format!("failed to query dev_friction_signals: {e}"))?;
+                let rows = items
+                    .into_iter()
+                    .map(|row| {
+                        let mut meta = Vec::new();
+                        meta.push(format!("{:.1}s delay", row.delay_ms as f64 / 1000.0));
+                        if row.backspaces > 0 {
+                            meta.push(format!("{} bs", row.backspaces));
+                        }
+                        if row.word_deletes > 0 {
+                            meta.push(format!("{} word-del", row.word_deletes));
+                        }
+                        if row.undos > 0 {
+                            meta.push(format!("{} undo", row.undos));
+                        }
+                        if let Some(rms) = row.raw_rms {
+                            meta.push(format!("rms {rms:.3}"));
+                        }
+                        if let Some(ref gh) = row.git_head {
+                            meta.push(format!("@{gh}"));
+                        }
+                        let artifact_path =
+                            resolve_dev_recorder_artifact_path(row.signal_dir.as_deref());
+                        let raw_json = serde_json::to_value(&row).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: row.id,
+                            ts_ms: row.ts_ms,
+                            primary_label: row.app_name,
+                            badge: row.trigger,
+                            status: Some(row.status),
+                            summary: row.typed_text,
+                            meta,
+                            artifact_path,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.dev_friction_signals, rows)
+            }
+            "dev_utterances" => {
+                let items = st
+                    .store
+                    .list_dev_utterances(q, limit)
+                    .map_err(|e| format!("failed to query dev_utterances: {e}"))?;
+                let rows = items
+                    .into_iter()
+                    .map(|row| {
+                        let mut meta = vec![row.model.clone(), format!("{:.1}s", row.audio_secs)];
+                        if let Some(rms) = row.raw_rms {
+                            meta.push(format!("rms {rms:.3}"));
+                        }
+                        if !row.dropped_words.is_empty() {
+                            meta.push(format!("{} dropped", row.dropped_words.len()));
+                        }
+                        if let Some(ref gh) = row.git_head {
+                            meta.push(format!("@{gh}"));
+                        }
+                        let artifact_path =
+                            resolve_dev_recorder_artifact_path(row.clip_dir.as_deref());
+                        let summary = row
+                            .typed_text
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&row.final_text)
+                            .to_string();
+                        let raw_json = serde_json::to_value(&row).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: row.id,
+                            ts_ms: row.ts_ms,
+                            primary_label: row.app_name,
+                            badge: row.source,
+                            status: None,
+                            summary,
+                            meta,
+                            artifact_path,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.dev_utterances, rows)
+            }
+            "dev_flags" => {
+                let items = st
+                    .store
+                    .list_dev_flags(q, limit)
+                    .map_err(|e| format!("failed to query dev_flags: {e}"))?;
+                let rows = items
+                    .into_iter()
+                    .map(|row| {
+                        let mut meta = vec![row.stt_model.clone(), format!("{:.1}s", row.audio_secs)];
+                        if let Some(ref gh) = row.git_head {
+                            meta.push(format!("@{gh}"));
+                        }
+                        let artifact_path = resolve_dev_recorder_artifact_path(Some(&row.flag_dir));
+                        let summary = row
+                            .note
+                            .clone()
+                            .or_else(|| row.typed_text.clone())
+                            .unwrap_or_else(|| "(no note)".to_string());
+                        let primary_label = row
+                            .app_name
+                            .clone()
+                            .unwrap_or_else(|| "Unknown App".to_string());
+                        let raw_json = serde_json::to_value(&row).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: row.id,
+                            ts_ms: row.ts_ms,
+                            primary_label,
+                            badge: row.trigger,
+                            status: Some(row.status),
+                            summary,
+                            meta,
+                            artifact_path,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.dev_flags, rows)
+            }
+            "snapshots" => {
+                let items = st.store.list_snapshots(limit.max(80));
+                let rows = items
+                    .into_iter()
+                    .filter(|s| !s.redacted)
+                    .filter(|s| {
+                        text_matches_query(
+                            &[
+                                &s.window.app_name,
+                                &s.window.window_title,
+                                s.window.context_label.as_deref().unwrap_or(""),
+                                &s.combined_text,
+                            ],
+                            q,
+                        )
+                    })
+                    .take(limit)
+                    .map(|snap| {
+                        let snippet: String = snap
+                            .combined_text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let summary = if snippet.chars().count() > 180 {
+                            format!("{}…", snippet.chars().take(180).collect::<String>())
+                        } else if snippet.is_empty() {
+                            snap.window.window_title.clone()
+                        } else {
+                            snippet
+                        };
+                        let mut meta = Vec::new();
+                        if !snap.window.window_title.trim().is_empty() {
+                            meta.push(snap.window.window_title.clone());
+                        }
+                        if let Some(ref ctx) = snap.window.context_label {
+                            meta.push(ctx.clone());
+                        }
+                        let artifact_path = snap.screenshot_path.clone();
+                        let raw_json = serde_json::json!({
+                            "id": snap.id,
+                            "timestamp": snap.timestamp.to_rfc3339(),
+                            "appName": snap.window.app_name,
+                            "windowTitle": snap.window.window_title,
+                            "url": snap.window.url,
+                            "contextLabel": snap.window.context_label,
+                            "screenshotPath": snap.screenshot_path,
+                            "combinedTextChars": snap.combined_text.chars().count(),
+                            "combinedTextPreview": summary,
+                        });
+                        MyDataTableRow {
+                            id: snap.id.to_string(),
+                            ts_ms: snap.timestamp.timestamp_millis(),
+                            primary_label: snap.window.app_name,
+                            badge: "snapshot".to_string(),
+                            status: None,
+                            summary,
+                            meta,
+                            artifact_path,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.snapshots, rows)
+            }
+            "transcripts" => {
+                let items = st.store.recent_transcripts(limit.max(80));
+                let rows = items
+                    .into_iter()
+                    .filter(|t| {
+                        text_matches_query(
+                            &[t.speaker_label.as_deref().unwrap_or(""), &t.text],
+                            q,
+                        )
+                    })
+                    .take(limit)
+                    .map(|tr| {
+                        let speaker = tr
+                            .speaker_label
+                            .clone()
+                            .unwrap_or_else(|| format!("{:?}", tr.speaker));
+                        let source = format!("{:?}", tr.source);
+                        let raw_json = serde_json::to_value(&tr).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: tr.id.to_string(),
+                            ts_ms: tr.timestamp.timestamp_millis(),
+                            primary_label: speaker,
+                            badge: source,
+                            status: None,
+                            summary: tr.text.trim().to_string(),
+                            meta: Vec::new(),
+                            artifact_path: None,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.transcripts, rows)
+            }
+            "clips" => {
+                let items = st.store.list_saved_clips(limit.max(80));
+                let rows = items
+                    .into_iter()
+                    .filter(|c| text_matches_query(&[&c.title, &c.kind, &c.folder_path], q))
+                    .take(limit)
+                    .map(|clip| {
+                        let meta = vec![
+                            format!("{} snaps", clip.snapshot_count),
+                            format!("{} transcripts", clip.transcript_count),
+                        ];
+                        let artifact_path = Some(clip.folder_path.clone());
+                        let raw_json = serde_json::to_value(&clip).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: clip.id,
+                            ts_ms: clip.ended_at.timestamp_millis(),
+                            primary_label: clip.title.clone(),
+                            badge: clip.kind,
+                            status: None,
+                            summary: clip.folder_path,
+                            meta,
+                            artifact_path,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.clips, rows)
+            }
+            "work_episodes" => {
+                let share_filter = status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "all");
+                let q_opt = q.map(str::trim).filter(|s| !s.is_empty());
+                let items = st
+                    .store
+                    .list_work_episodes(share_filter, q_opt, limit)
+                    .map_err(|e| format!("failed to query work_episodes: {e}"))?;
+                let rows = items
+                    .into_iter()
+                    .map(|ep| {
+                        let duration_secs =
+                            ((ep.ended_at_ms - ep.started_at_ms).max(0) / 1_000) as u64;
+                        let mut meta = Vec::new();
+                        if let Some(ref proj) = ep.workspace_project {
+                            meta.push(proj.clone());
+                        }
+                        meta.push(format!("{} events", ep.event_count));
+                        if ep.dictation_count > 0 {
+                            meta.push(format!("{} dict", ep.dictation_count));
+                        }
+                        if ep.ask_count > 0 {
+                            meta.push(format!("{} ask", ep.ask_count));
+                        }
+                        if ep.friction_count > 0 {
+                            meta.push(format!("{} friction", ep.friction_count));
+                        }
+                        if ep.flag_count > 0 {
+                            meta.push(format!("{} flag", ep.flag_count));
+                        }
+                        if duration_secs >= 60 {
+                            meta.push(format!("{}m {}s", duration_secs / 60, duration_secs % 60));
+                        } else if duration_secs > 0 {
+                            meta.push(format!("{duration_secs}s"));
+                        }
+                        let raw_json = serde_json::to_value(&ep).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: ep.id,
+                            ts_ms: ep.ended_at_ms,
+                            primary_label: ep.primary_app,
+                            badge: ep.apps.join(" → "),
+                            status: Some(ep.share_state),
+                            summary: ep.title,
+                            meta,
+                            artifact_path: None,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.work_episodes, rows)
+            }
+            "work_events" => {
+                let q_opt = q.map(str::trim).filter(|s| !s.is_empty());
+                let items = st
+                    .store
+                    .list_work_events(q_opt, limit)
+                    .map_err(|e| format!("failed to query work_events: {e}"))?;
+                let rows = items
+                    .into_iter()
+                    .map(|ev| {
+                        let mut meta = vec![format!("#{}", ev.seq)];
+                        if let Some(ref ctx) = ev.context_label {
+                            meta.push(ctx.clone());
+                        }
+                        if let Some(ref dom) = ev.url_domain {
+                            meta.push(dom.clone());
+                        }
+                        if let Some(ref act) = ev.trigger_action {
+                            meta.push(act.clone());
+                        }
+                        let raw_json = serde_json::to_value(&ev).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: ev.id,
+                            ts_ms: ev.ts_ms,
+                            primary_label: ev.app_name,
+                            badge: ev.kind,
+                            status: None,
+                            summary: ev.summary,
+                            meta,
+                            artifact_path: None,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.work_events, rows)
+            }
+            other => {
+                return Err(format!("unknown memory.db table: {other}"));
+            }
+        };
+
+        Ok(MyDataTablePage {
+            table,
+            total_count,
+            rows,
+        })
+    })
+    .await
+    .map_err(|e| format!("db table query worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_friction_signal_status(
+    state: State<'_, AppState>,
+    id: String,
+    status: String,
+) -> Result<bool, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        st.store
+            .update_dev_friction_signal_status(&id, &status)
+            .map_err(|e| format!("failed to update friction signal status: {e}"))
+    })
+    .await
+    .map_err(|e| format!("friction signal status worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_my_data_work_episodes(
+    state: State<'_, AppState>,
+    share_state: Option<String>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<context_engine::WorkEpisodeRow>, String> {
+    let st = state.inner().clone();
+    let limit = limit.unwrap_or(40).clamp(1, 200);
+    tokio::task::spawn_blocking(move || {
+        let share_filter = share_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let q = query.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        st.store
+            .list_work_episodes(share_filter, q, limit)
+            .map_err(|e| format!("failed to list work episodes: {e}"))
+    })
+    .await
+    .map_err(|e| format!("work episodes worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_my_data_work_episode(
+    state: State<'_, AppState>,
+    episode_id: String,
+) -> Result<Option<context_engine::WorkEpisodeDetail>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        st.store
+            .get_work_episode_detail(&episode_id)
+            .map_err(|e| format!("failed to load work episode detail: {e}"))
+    })
+    .await
+    .map_err(|e| format!("work episode detail worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_work_episode_share_state(
+    state: State<'_, AppState>,
+    episode_id: String,
+    share_state: String,
+) -> Result<bool, String> {
+    let st = state.inner().clone();
+    let user_id = st.settings.read().connected_user_id().map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        st.store
+            .update_work_episode_share_state(&episode_id, &share_state, user_id.as_deref())
+            .map_err(|e| format!("failed to update work episode share_state: {e}"))
+    })
+    .await
+    .map_err(|e| format!("work episode share_state worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn connect_trace_account(
+    state: State<'_, AppState>,
+    provider: Option<String>,
+    email: Option<String>,
+    display_name: Option<String>,
+    user_id: Option<String>,
+) -> Result<shared_types::AppSettings, String> {
+    let auth_provider = match provider
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("google")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "google" => shared_types::AccountAuthProvider::Google,
+        "github" => shared_types::AccountAuthProvider::Github,
+        "custom" => shared_types::AccountAuthProvider::Custom,
+        other => return Err(format!("unsupported account auth provider: {other}")),
+    };
+
+    let clean_email = email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref em) = clean_email {
+        if !em.contains('@') || em.len() < 5 {
+            return Err("Please enter a valid account email address.".to_string());
+        }
+    }
+
+    let explicit_uid = user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let resolved_uid = match (explicit_uid, clean_email.as_deref()) {
+        (Some(uid), _) => uid,
+        (None, Some(em)) => shared_types::derive_opaque_user_id(&auth_provider, em),
+        (None, None) => {
+            return Err("Provide an account email or userId to connect your account.".to_string());
+        }
+    };
+
+    let clean_display_name = display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let profile = shared_types::AccountProfile {
+        user_id: resolved_uid,
+        provider: auth_provider,
+        email: clean_email,
+        display_name: clean_display_name,
+        connected_at_ms: chrono::Utc::now().timestamp_millis(),
+    };
+
+    let st = state.inner().clone();
+    let updated = {
+        let mut guard = st.settings.write();
+        guard.account = Some(profile);
+        guard.clone()
+    };
+    let settings_lock = st.settings.clone();
+    tokio::task::spawn_blocking(move || crate::settings_io::save_latest_settings(&settings_lock))
+        .await
+        .map_err(|e| format!("save account worker error: {e}"))?
+        .map_err(|e| format!("failed to persist connected account: {e}"))?;
+
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn disconnect_trace_account(
+    state: State<'_, AppState>,
+) -> Result<shared_types::AppSettings, String> {
+    let st = state.inner().clone();
+    let updated = {
+        let mut guard = st.settings.write();
+        guard.account = None;
+        // Opt-in trace sharing is strictly tied to a connected account userId.
+        guard.trace_sharing.opt_in_enabled = false;
+        guard.clone()
+    };
+    let settings_lock = st.settings.clone();
+    tokio::task::spawn_blocking(move || crate::settings_io::save_latest_settings(&settings_lock))
+        .await
+        .map_err(|e| format!("disconnect account worker error: {e}"))?
+        .map_err(|e| format!("failed to persist account sign-out: {e}"))?;
+
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn set_trace_sharing_config(
+    state: State<'_, AppState>,
+    config: shared_types::TraceSharingConfig,
+) -> Result<shared_types::AppSettings, String> {
+    let st = state.inner().clone();
+    let updated = {
+        let mut guard = st.settings.write();
+        if config.opt_in_enabled && guard.connected_user_id().is_none() {
+            return Err(
+                "Connect an account (userId) before opting in to work trace sharing.".to_string(),
+            );
+        }
+        let prev_last_export = guard.trace_sharing.last_exported_at_ms;
+        guard.trace_sharing = shared_types::TraceSharingConfig {
+            opt_in_enabled: config.opt_in_enabled,
+            include_dictation_text: config.include_dictation_text,
+            scrub_pii_and_paths: config.scrub_pii_and_paths,
+            last_exported_at_ms: config.last_exported_at_ms.or(prev_last_export),
+        };
+        guard.clone()
+    };
+    let settings_lock = st.settings.clone();
+    tokio::task::spawn_blocking(move || crate::settings_io::save_latest_settings(&settings_lock))
+        .await
+        .map_err(|e| format!("trace sharing config worker error: {e}"))?
+        .map_err(|e| format!("failed to persist trace sharing config: {e}"))?;
+
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn preview_my_data_trace_export(
+    state: State<'_, AppState>,
+) -> Result<context_engine::TraceExportPreview, String> {
+    let st = state.inner().clone();
+    let (user_id, opt_in_enabled, opts) = {
+        let guard = st.settings.read();
+        (
+            guard.connected_user_id().map(str::to_string),
+            guard.trace_sharing_effectively_enabled(),
+            context_engine::TraceExportOptions {
+                include_dictation_text: guard.trace_sharing.include_dictation_text,
+                scrub_pii_and_paths: guard.trace_sharing.scrub_pii_and_paths,
+            },
+        )
+    };
+    tokio::task::spawn_blocking(move || {
+        st.store
+            .preview_approved_trace_export(user_id.as_deref(), opt_in_enabled, &opts)
+            .map_err(|e| format!("failed to build trace export preview: {e}"))
+    })
+    .await
+    .map_err(|e| format!("trace export preview worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_my_data_work_traces(
+    state: State<'_, AppState>,
+) -> Result<context_engine::TraceExportResult, String> {
+    let st = state.inner().clone();
+    let (user_id, auth_provider, opts) = {
+        let guard = st.settings.read();
+        let Some(acct) = guard.account.as_ref() else {
+            return Err("Connect an account before exporting opt-in work traces.".to_string());
+        };
+        let uid = acct.user_id.trim();
+        if uid.is_empty() {
+            return Err("Connected account is missing a valid userId.".to_string());
+        }
+        if !guard.trace_sharing.opt_in_enabled {
+            return Err(
+                "Enable Opt-In Trace Sharing before exporting your approved work traces."
+                    .to_string(),
+            );
+        }
+        (
+            uid.to_string(),
+            acct.provider.as_str().to_string(),
+            context_engine::TraceExportOptions {
+                include_dictation_text: guard.trace_sharing.include_dictation_text,
+                scrub_pii_and_paths: guard.trace_sharing.scrub_pii_and_paths,
+            },
+        )
+    };
+
+    let exports_root = hud_data_root_dir().join("trace-exports");
+    let store = st.store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        store
+            .export_approved_work_traces(&exports_root, &user_id, &auth_provider, &opts)
+            .map_err(|e| format!("{e}"))
+    })
+    .await
+    .map_err(|e| format!("trace export worker error: {e}"))??;
+
+    {
+        let mut guard = st.settings.write();
+        guard.trace_sharing.last_exported_at_ms = Some(result.manifest.exported_at_ms);
+    }
+    let settings_lock = st.settings.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::settings_io::save_latest_settings(&settings_lock)
+    })
+    .await;
+
+    Ok(result)
 }

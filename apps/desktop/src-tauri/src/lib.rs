@@ -22,6 +22,7 @@ mod record_mode_e2e_tests;
 #[cfg(test)]
 mod tests;
 pub mod tools;
+pub mod updater;
 pub mod voice_flag;
 
 pub use dashcam::dev_recorder;
@@ -55,9 +56,10 @@ pub(crate) use prompt_routing::*;
 pub(crate) use settings_io::*;
 
 pub(crate) use crate::dashcam::dev_recorder::{
-    clear_fifo_clips, compute_dev_recorder_stats, dev_recorder_dir,
-    effective_dev_recorder_enabled, record_dev_utterance, save_dev_flag_bundle, DevFlagInput,
-    DevUtteranceInput, LogRingLayer, DEFAULT_FLAG_AUDIO_SECONDS, MAX_FLAG_AUDIO_SECONDS,
+    clear_fifo_clips, compute_dev_recorder_stats, current_git_head_cached, dev_recorder_dir,
+    effective_dev_recorder_enabled, generate_dev_utterance_id, record_dev_utterance,
+    save_dev_flag_bundle, save_dev_signal_bundle, DevFlagInput, DevSignalInput, DevUtteranceInput,
+    LogRingLayer, DEFAULT_FLAG_AUDIO_SECONDS, DEFAULT_SIGNAL_AUDIO_SECONDS, MAX_FLAG_AUDIO_SECONDS,
 };
 
 pub(crate) use crate::tools::dictation_trace::{
@@ -83,9 +85,10 @@ pub(crate) use context_engine::{
     collect_context_snapshot, is_coding_agent_input_window, refine_decision_with_ollama,
     resolve_workspace_subject, retrieve_dashcam_context, route_context_local, window_context_key,
     window_display_label, ChangeDetector, ContextDecision, ContextOverride, ContextRouteInput,
-    ContextStore, ContextWindowChoice, RecentWindowBuffer, RecentWindowEntry, SentContextRecord,
-    SentContextTracker, ToolOverrides, ToolRouteState, TranscriptAttachment, TriggerEngine,
-    VoiceHotkeyAction,
+    ContextStore, ContextWindowChoice, DevFlagRow, DevFrictionSignalRow, DevUtteranceRow,
+    RecentWindowBuffer, RecentWindowEntry, SentContextRecord, SentContextTracker, ToolOverrides,
+    ToolRouteState, TranscriptAttachment, TriggerEngine, VoiceHotkeyAction,
+    DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
 };
 pub use call_core::{diarize_timed_turns, DiarizedTurn};
 pub(crate) use call_core::SpeakerClusterer;
@@ -96,8 +99,7 @@ pub(crate) use perception::configure_hud_window;
 #[cfg(target_os = "macos")]
 pub(crate) use perception::ensure_coreml_speaker_model;
 pub(crate) use perception::{
-    activate_app_by_pid, build_whisper_initial_prompt, capture_fast_preview, capture_screen_png,
-    check_permissions,
+    activate_app_by_pid, build_whisper_initial_prompt, check_permissions,
     classify_app_category, clear_whisper_cache, copy_png_to_clipboard,
     dedup_overlap_prefix, delete_whisper_model as perception_delete_whisper_model,
     download_whisper_model as perception_download_whisper_model, encode_pcm_16khz_to_wav,
@@ -191,10 +193,11 @@ pub struct AppState {
     last_finalized_sys_epoch: Arc<AtomicU64>,
     last_finalized_mic_epoch: Arc<AtomicU64>,
     pub events_tx: broadcast::Sender<HudEvent>,
-    pub mcp_token: String,
+    pub mcp_token: Arc<RwLock<String>>,
     pub mcp_token_path: PathBuf,
     mcp_server_task: Arc<Mutex<Option<RunningMcpServer>>>,
     mcp_clips_dir: Arc<RwLock<Option<String>>>,
+    pub mcp_usage: Arc<RwLock<agent_bus::McpUsageStats>>,
     pub active_stream_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub call_inspect_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub focused_window: Arc<RwLock<Option<shared_types::ActiveWindowInfo>>>,
@@ -225,6 +228,8 @@ pub struct AppState {
     prompt_bar_dictation: Arc<Mutex<Option<PromptBarDictationSession>>>,
     last_prompt_bar_session_gen: Arc<AtomicU64>,
     recent_dictation_repros: Arc<Mutex<Vec<RecentDictationRepro>>>,
+    pub(crate) dictation_friction:
+        Arc<Mutex<hud_devtools::friction_detector::DictationFrictionTracker>>,
     recent_record_segment_audio: Arc<Mutex<std::collections::VecDeque<RecentRecordSegmentAudio>>>,
     ptt_pressed_at: Arc<Mutex<Option<std::time::Instant>>>,
     ptt_toggle_active: Arc<AtomicBool>,
@@ -241,6 +246,7 @@ pub struct AppState {
     armed_ask_send_shortcut: Arc<Mutex<Option<Shortcut>>>,
     armed_cancel_auto_send_shortcut: Arc<Mutex<Option<Shortcut>>>,
     pub anchor_pill: Arc<Mutex<crate::anchor_pill::AnchorPillRuntime>>,
+    pub updater: Arc<crate::updater::UpdaterRuntime>,
     pub voice_flag: Arc<Mutex<Option<crate::voice_flag::ActiveVoiceFlagSession>>>,
     tts_active_card_id: Arc<Mutex<Option<String>>>,
     tts_watch_gen: Arc<AtomicU64>,
@@ -843,15 +849,15 @@ pub fn run() {
     initial_diarizer.load_saved_voiceprints(voiceprints.load_remote_only());
     let initial_owner_voiceprint = voiceprints.load_owner(call_embedder.backend_id());
 
-    let persistent_store = ContextStore::open_persistent_default().unwrap_or_else(|err| {
+    let persistent_store = Arc::new(ContextStore::open_persistent_default().unwrap_or_else(|err| {
         tracing::warn!(%err, "failed to open persistent SQLite Dashcam store; falling back to in-memory");
         ContextStore::default()
-    });
+    }));
 
     let initial_clips_dir = settings.dashcam.clips_dir.clone();
     let app_state = AppState {
         settings: Arc::new(RwLock::new(settings)),
-        store: Arc::new(persistent_store),
+        store: persistent_store.clone(),
         voice_dataset: Arc::new(VoiceDatasetStore::default()),
         personal_lora: Arc::new(personal_lora::PersonalLoraManager::new()),
         cards: Arc::new(RwLock::new(Vec::new())),
@@ -885,10 +891,11 @@ pub fn run() {
         last_finalized_sys_epoch: Arc::new(AtomicU64::new(0)),
         last_finalized_mic_epoch: Arc::new(AtomicU64::new(0)),
         events_tx,
-        mcp_token,
+        mcp_token: Arc::new(RwLock::new(mcp_token)),
         mcp_token_path,
         mcp_server_task: Arc::new(Mutex::new(None)),
         mcp_clips_dir: Arc::new(RwLock::new(initial_clips_dir)),
+        mcp_usage: Arc::new(RwLock::new(agent_bus::McpUsageStats::default())),
         active_stream_task: Arc::new(Mutex::new(None)),
         call_inspect_task: Arc::new(Mutex::new(None)),
         focused_window: Arc::new(RwLock::new(None)),
@@ -914,6 +921,9 @@ pub fn run() {
         prompt_bar_dictation: Arc::new(Mutex::new(None)),
         last_prompt_bar_session_gen: Arc::new(AtomicU64::new(0)),
         recent_dictation_repros: Arc::new(Mutex::new(Vec::new())),
+        dictation_friction: Arc::new(Mutex::new(
+            hud_devtools::friction_detector::DictationFrictionTracker::new(),
+        )),
         recent_record_segment_audio: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         ptt_pressed_at: Arc::new(Mutex::new(None)),
         ptt_toggle_active: Arc::new(AtomicBool::new(false)),
@@ -925,11 +935,12 @@ pub fn run() {
         voice_stopping: Arc::new(AtomicBool::new(false)),
         watcher_notify: Arc::new(tokio::sync::Notify::new()),
         whisper_preload_task: Arc::new(Mutex::new(None)),
-        activity_log_tx: spawn_activity_log_writer(),
+        activity_log_tx: spawn_activity_log_writer(persistent_store),
         app_handle: Arc::new(Mutex::new(None)),
         armed_ask_send_shortcut: Arc::new(Mutex::new(None)),
         armed_cancel_auto_send_shortcut: Arc::new(Mutex::new(None)),
         anchor_pill: Arc::new(Mutex::new(crate::anchor_pill::AnchorPillRuntime::default())),
+        updater: Arc::new(crate::updater::UpdaterRuntime::new()),
         voice_flag: Arc::new(Mutex::new(None)),
         tts_active_card_id: Arc::new(Mutex::new(None)),
         tts_watch_gen: Arc::new(AtomicU64::new(0)),
@@ -942,6 +953,7 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1016,6 +1028,7 @@ pub fn run() {
             crate::anchor_pill::spawn_embedded_llm_preload(setup_state.clone(), true);
             spawn_speaker_model_ensure(setup_state.clone());
             setup_tray_and_hotkeys(&handle, setup_state.clone());
+            crate::updater::spawn_background_update_checker(handle.clone(), setup_state.clone());
 
             // Always apply saved `vad_threshold` to the audio worker so the mic noise gate
             // uses the user's sensitivity setting even when Hands-Free VAD is disabled,
@@ -1173,7 +1186,11 @@ pub fn run() {
             commands::clear_cards,
             commands::trigger_card_action,
             commands::get_mcp_config_snippet,
+            commands::rotate_mcp_token,
             commands::get_mcp_clients_status,
+            commands::get_mcp_usage_stats,
+            commands::get_pipeline_perf_stats,
+            commands::reset_pipeline_perf_stats,
             commands::install_mcp_client,
             commands::uninstall_mcp_client,
             commands::set_mcp_rule_enabled,
@@ -1217,7 +1234,22 @@ pub fn run() {
             my_data::query_my_data_timeline,
             my_data::clear_my_data_store,
             my_data::open_my_data_path,
+            my_data::get_my_data_friction_analytics,
+            my_data::query_my_data_db_table,
+            my_data::set_friction_signal_status,
+            my_data::list_my_data_work_episodes,
+            my_data::get_my_data_work_episode,
+            my_data::set_work_episode_share_state,
+            my_data::connect_trace_account,
+            my_data::disconnect_trace_account,
+            my_data::set_trace_sharing_config,
+            my_data::preview_my_data_trace_export,
+            my_data::export_my_data_work_traces,
             fast_action::execute_fast_action_click,
+            updater::get_updater_status,
+            updater::check_for_updates,
+            updater::list_available_releases,
+            updater::install_update,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| panic!("error while building {}: {e}", shared_types::brand::APP_NAME))

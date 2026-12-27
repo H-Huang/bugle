@@ -61,6 +61,12 @@ pub enum InteractionKind {
     Shortcut,
     MouseUp,
     RightClick,
+    /// User pressed Backspace/Delete (`x == 0.0`), Option/Cmd+Backspace (`x == 2.0`), or Cmd+Z Undo (`x == 1.0`).
+    /// Never captures typed characters; synthetic HUD keystrokes are filtered out natively.
+    BackspaceOrUndo,
+    /// User manually pressed Return / Keypad Enter without Shift (`x == 1.0` when Cmd+Return).
+    /// Synthetic HUD submit keystrokes are filtered out natively.
+    ManualReturn,
 }
 
 impl InteractionKind {
@@ -71,6 +77,8 @@ impl InteractionKind {
             InteractionKind::Shortcut => "shortcut",
             InteractionKind::MouseUp => "mouse_up",
             InteractionKind::RightClick => "right_click",
+            InteractionKind::BackspaceOrUndo => "backspace_or_undo",
+            InteractionKind::ManualReturn => "manual_return",
         }
     }
 }
@@ -362,6 +370,8 @@ extern "C" fn on_macos_interaction(kind: u32, x: f64, y: f64) {
         3 => InteractionKind::Shortcut,
         4 => InteractionKind::MouseUp,
         5 => InteractionKind::RightClick,
+        6 => InteractionKind::BackspaceOrUndo,
+        7 => InteractionKind::ManualReturn,
         _ => return,
     };
     if let Some(tx) = INTERACTION_TX.get() {
@@ -377,7 +387,7 @@ extern "C" fn on_macos_interaction(kind: u32, x: f64, y: f64) {
 /// prompt-free navigation shortcuts when Input Monitoring is already enabled) and returns a
 /// bounded receiver that wakes the context tracker immediately on user interaction.
 pub fn start_interaction_monitor() -> tokio::sync::mpsc::Receiver<InteractionEvent> {
-    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let (tx, rx) = tokio::sync::mpsc::channel(128);
     #[cfg(target_os = "macos")]
     {
         if INTERACTION_TX.set(tx).is_ok() {
@@ -596,7 +606,12 @@ pub fn inspect_focused_window_for_privacy(need_url: bool) -> ActiveWindowInfo {
     let mut info = inspect_focused_window_basic();
     #[cfg(target_os = "macos")]
     if need_url && info.url.is_none() && info.pid != Some(std::process::id()) {
-        info.url = fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+        let meta =
+            fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+        if info.url.is_none() {
+            info.url = meta.url;
+        }
+        info.is_private |= meta.is_private;
     }
     #[cfg(not(target_os = "macos"))]
     let _ = need_url;
@@ -915,7 +930,12 @@ pub fn enrich_granular_context(info: &mut ActiveWindowInfo) {
 
     #[cfg(target_os = "macos")]
     if info.url.is_none() && info.pid != Some(std::process::id()) {
-        info.url = fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+        let meta =
+            fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+        if info.url.is_none() {
+            info.url = meta.url;
+        }
+        info.is_private |= meta.is_private;
     }
 
     let term_proc = info
@@ -967,9 +987,13 @@ fn enrich_window_with_ax_and_url(mut info: ActiveWindowInfo) -> WindowContext {
             }
         }
 
-        if info.url.is_none() && info.pid != Some(self_pid) {
-            info.url =
+        if info.pid != Some(self_pid) && (info.url.is_none() || !info.is_private) {
+            let meta =
                 fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+            if info.url.is_none() {
+                info.url = meta.url;
+            }
+            info.is_private |= meta.is_private;
         }
     }
 
@@ -1016,10 +1040,18 @@ impl WindowInspector for DefaultWindowInspector {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BrowserWindowMeta {
+    url: Option<String>,
+    is_private: bool,
+}
+
+#[cfg(target_os = "macos")]
 fn macos_browser_url_script(app_name: &str) -> Option<String> {
     // Two generic browser family AppleScript templates instead of bespoke per-app logic:
-    // - Chromium-family browsers expose `URL of active tab of front window`
+    // - Chromium-family browsers expose `mode of front window` ("incognito") and `URL of active tab`
     // - WebKit-family browsers expose `URL of front document` (Safari) or `current tab` (Orion)
+    // Output format: "<0|1>\t<url>" so both URL and private/incognito state come back in ONE spawn.
     let chromium_app = match app_name.trim().to_lowercase().as_str() {
         "google chrome" => Some("Google Chrome"),
         "google chrome canary" => Some("Google Chrome Canary"),
@@ -1035,21 +1067,61 @@ fn macos_browser_url_script(app_name: &str) -> Option<String> {
     };
     if let Some(app) = chromium_app {
         return Some(format!(
-            "tell application \"{app}\" to if (count of windows) > 0 then get URL of active tab of front window"
+            "tell application \"{app}\"
+if (count of windows) > 0 then
+    set m to \"normal\"
+    try
+        set m to (mode of front window) as text
+    end try
+    set u to \"\"
+    try
+        set u to (URL of active tab of front window) as text
+    end try
+    if m is \"incognito\" then
+        return \"1\" & tab & u
+    else
+        return \"0\" & tab & u
+    end if
+end if
+end tell"
         ));
     }
 
     match app_name.trim().to_lowercase().as_str() {
         "safari" => Some(
-            "tell application \"Safari\" to if (count of windows) > 0 then get URL of front document"
+            "tell application \"Safari\"
+if (count of windows) > 0 then
+    set u to \"\"
+    try
+        set u to (URL of front document) as text
+    end try
+    return \"0\" & tab & u
+end if
+end tell"
                 .to_string(),
         ),
         "safari technology preview" => Some(
-            "tell application \"Safari Technology Preview\" to if (count of windows) > 0 then get URL of front document"
+            "tell application \"Safari Technology Preview\"
+if (count of windows) > 0 then
+    set u to \"\"
+    try
+        set u to (URL of front document) as text
+    end try
+    return \"0\" & tab & u
+end if
+end tell"
                 .to_string(),
         ),
         "orion" => Some(
-            "tell application \"Orion\" to if (count of windows) > 0 then get URL of current tab of front window"
+            "tell application \"Orion\"
+if (count of windows) > 0 then
+    set u to \"\"
+    try
+        set u to (URL of current tab of front window) as text
+    end try
+    return \"0\" & tab & u
+end if
+end tell"
                 .to_string(),
         ),
         _ => None,
@@ -1057,11 +1129,30 @@ fn macos_browser_url_script(app_name: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn parse_macos_browser_meta(stdout: &str) -> BrowserWindowMeta {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return BrowserWindowMeta::default();
+    }
+    let (is_private, raw_url) = if let Some((flag, rest)) = trimmed.split_once('\t') {
+        (flag.trim() == "1", rest.trim())
+    } else {
+        (false, trimmed)
+    };
+    let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        Some(raw_url.to_string())
+    } else {
+        None
+    };
+    BrowserWindowMeta { url, is_private }
+}
+
+#[cfg(target_os = "macos")]
 struct CachedBrowserUrl {
     pid: Option<u32>,
     app_name: String,
     window_title: String,
-    url: Option<String>,
+    meta: BrowserWindowMeta,
     fetched_at: std::time::Instant,
 }
 
@@ -1070,45 +1161,42 @@ fn fetch_macos_browser_url_cached(
     pid: Option<u32>,
     app_name: &str,
     window_title: &str,
-) -> Option<String> {
+) -> BrowserWindowMeta {
     use parking_lot::Mutex;
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
     const MAX_CACHE_ENTRIES: usize = 16;
     const POSITIVE_TTL: Duration = Duration::from_secs(12);
-    const NEGATIVE_TTL: Duration = Duration::from_secs(60);
+    const NEGATIVE_TTL: Duration = Duration::from_secs(10);
 
-    macos_browser_url_script(app_name)?;
+    if macos_browser_url_script(app_name).is_none() {
+        return BrowserWindowMeta::default();
+    }
 
     static CACHE: OnceLock<Mutex<Vec<CachedBrowserUrl>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_CACHE_ENTRIES)));
     {
         let mut guard = cache.lock();
         if let Some(pos) = guard.iter().position(|entry| {
-            let ttl = if entry.url.is_some() {
-                POSITIVE_TTL
-            } else {
-                NEGATIVE_TTL
-            };
+            let has_data = entry.meta.url.is_some() || entry.meta.is_private;
+            let ttl = if has_data { POSITIVE_TTL } else { NEGATIVE_TTL };
             entry.pid == pid
                 && entry.app_name == app_name
-                && (entry.url.is_none() || entry.window_title == window_title)
+                && entry.window_title == window_title
                 && entry.fetched_at.elapsed() < ttl
         }) {
             let hit = guard.remove(pos);
-            let url = hit.url.clone();
+            let meta = hit.meta.clone();
             guard.push(hit);
-            return url;
+            return meta;
         }
     }
 
-    let url = fetch_macos_browser_url(app_name);
+    let meta = fetch_macos_browser_meta(app_name);
     let mut guard = cache.lock();
     guard.retain(|entry| {
-        !(entry.pid == pid
-            && entry.app_name == app_name
-            && (url.is_none() || entry.url.is_none() || entry.window_title == window_title))
+        !(entry.pid == pid && entry.app_name == app_name && entry.window_title == window_title)
     });
     if guard.len() >= MAX_CACHE_ENTRIES {
         guard.remove(0);
@@ -1117,26 +1205,30 @@ fn fetch_macos_browser_url_cached(
         pid,
         app_name: app_name.to_string(),
         window_title: window_title.to_string(),
-        url: url.clone(),
+        meta: meta.clone(),
         fetched_at: Instant::now(),
     });
-    url
+    meta
 }
 
 #[cfg(target_os = "macos")]
-fn fetch_macos_browser_url(app_name: &str) -> Option<String> {
+fn fetch_macos_browser_meta(app_name: &str) -> BrowserWindowMeta {
     use std::io::Read;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let script = macos_browser_url_script(app_name)?;
-    let mut child = std::process::Command::new("osascript")
+    let Some(script) = macos_browser_url_script(app_name) else {
+        return BrowserWindowMeta::default();
+    };
+    let Ok(mut child) = std::process::Command::new("osascript")
         .args(["-e", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    else {
+        return BrowserWindowMeta::default();
+    };
 
     let deadline = Instant::now() + Duration::from_millis(1500);
     let status = loop {
@@ -1146,31 +1238,26 @@ fn fetch_macos_browser_url(app_name: &str) -> Option<String> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return BrowserWindowMeta::default();
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return BrowserWindowMeta::default();
             }
         }
     };
 
     if !status.success() {
-        return None;
+        return BrowserWindowMeta::default();
     }
     let mut stdout_buf = String::new();
     if let Some(mut out) = child.stdout.take() {
         let _ = out.read_to_string(&mut stdout_buf);
     }
-    let url = stdout_buf.trim().to_string();
-    if url.starts_with("http://") || url.starts_with("https://") {
-        Some(url)
-    } else {
-        None
-    }
+    parse_macos_browser_meta(&stdout_buf)
 }
 
 #[cfg(test)]
@@ -1191,6 +1278,22 @@ mod tests {
         assert!(macos_browser_url_script("Comet").is_some());
         assert!(macos_browser_url_script("Opera").is_some());
         assert!(macos_browser_url_script("Orion").is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parse_macos_browser_meta_parses_incognito_and_normal_urls() {
+        let priv_meta = parse_macos_browser_meta("1\thttps://example.com/login\n");
+        assert!(priv_meta.is_private);
+        assert_eq!(priv_meta.url.as_deref(), Some("https://example.com/login"));
+
+        let priv_newtab = parse_macos_browser_meta("1\tchrome://newtab\n");
+        assert!(priv_newtab.is_private);
+        assert!(priv_newtab.url.is_none());
+
+        let norm = parse_macos_browser_meta("0\thttps://docs.rs/tokio\n");
+        assert!(!norm.is_private);
+        assert_eq!(norm.url.as_deref(), Some("https://docs.rs/tokio"));
     }
 
     #[test]

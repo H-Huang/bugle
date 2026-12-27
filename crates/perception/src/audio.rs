@@ -401,6 +401,7 @@ impl AudioRecorderHandle {
         std::thread::Builder::new()
             .name("hud-audio-capture".to_string())
             .spawn(move || {
+                crate::qos::promote_current_thread_interactive();
                 audio_thread_loop(
                     rx,
                     rec_flag,
@@ -617,6 +618,7 @@ impl AudioRecorderHandle {
         min_delta: usize,
         max_samples: usize,
     ) -> Result<(usize, Option<Vec<f32>>)> {
+        let _qos = crate::qos::InteractiveQosGuard::enter();
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(AudioCmd::SnapshotPcmIfReady {
@@ -1691,7 +1693,10 @@ fn audio_thread_loop(
                     );
                 }
 
-                let raw = if dev_ring.is_enabled() && dev_ring.len() > 0 {
+                let privacy_paused = dev_ring_privacy_paused.load(Ordering::Relaxed);
+                let raw = if privacy_paused {
+                    Vec::new()
+                } else if dev_ring.is_enabled() && dev_ring.len() > 0 {
                     dev_ring.snapshot_tail_f32(max_samples)
                 } else if manual_ptt_active && !ptt_pcm_16k.is_empty() {
                     let start = ptt_pcm_16k.len().saturating_sub(max_samples);
@@ -2425,16 +2430,86 @@ fn stt_http_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
             .timeout(std::time::Duration::from_secs(60))
+            // Prevent cross-host API key leakage and SSRF redirect chains on STT uploads.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+fn is_forbidden_stt_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            if v6.is_unspecified() || is_link_local || is_ula {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_forbidden_stt_ip(std::net::IpAddr::V4(v4));
+            }
+            false
+        }
+    }
+}
+
+/// Validates an outbound STT endpoint URL and returns `Ok(is_local)`.
+/// Enforces `https://` for remote hosts and blocks unspecified/link-local/metadata IPs.
+fn validate_stt_endpoint(url: &str) -> Result<bool> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|e| anyhow!("invalid STT endpoint URL: {e}"))?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return Err(anyhow!(
+            "STT endpoint must use http:// (localhost only) or https://"
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("STT endpoint URL missing host"))?;
+    let host_unwrapped = host.trim_start_matches('[').trim_end_matches(']');
+    let host_lower = host_unwrapped.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        host_lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata"
+    ) {
+        return Err(anyhow!("STT endpoint host {host} is not allowed"));
+    }
+    if let Ok(ip) = host_unwrapped.parse::<std::net::IpAddr>() {
+        if is_forbidden_stt_ip(ip) {
+            return Err(anyhow!("STT endpoint IP {ip} is not allowed"));
+        }
+    }
+    let is_local = matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "::1");
+    if scheme == "http" && !is_local {
+        return Err(anyhow!(
+            "remote STT endpoint must use https:// to protect voice audio and API keys"
+        ));
+    }
+    Ok(is_local)
+}
+
+async fn write_private_temp_wav(path: &std::path::Path, wav_bytes: &[u8]) -> Result<()> {
+    tokio::fs::write(path, wav_bytes).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 async fn transcribe_apple_speech(config: &SttConfig, wav_bytes: &[u8]) -> Result<String> {
     #[cfg(target_os = "macos")]
     {
         let tmp_wav = std::env::temp_dir().join(format!("hud-speech-{}.wav", uuid::Uuid::new_v4()));
-        tokio::fs::write(&tmp_wav, wav_bytes).await?;
+        write_private_temp_wav(&tmp_wav, wav_bytes).await?;
         let path_str = tmp_wav.to_string_lossy().into_owned();
         let locale = config.language.clone();
 
@@ -2480,7 +2555,7 @@ async fn transcribe_local_whisper_cli(config: &SttConfig, wav_bytes: &[u8]) -> R
         })?;
 
     let tmp_wav = std::env::temp_dir().join(format!("hud-voice-{}.wav", uuid::Uuid::new_v4()));
-    tokio::fs::write(&tmp_wav, wav_bytes).await?;
+    write_private_temp_wav(&tmp_wav, wav_bytes).await?;
     let _cleanup = TempFileGuard(tmp_wav.clone());
 
     let lang = if config.language.trim().is_empty() {
@@ -2490,6 +2565,21 @@ async fn transcribe_local_whisper_cli(config: &SttConfig, wav_bytes: &[u8]) -> R
     };
 
     let mut cmd = tokio::process::Command::new(&bin);
+    // Strip sensitive host API keys before spawning a user-configured external binary.
+    for key in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "DEEPGRAM_API_KEY",
+        "GROQ_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd.args([
         "-m",
         &model_path,
@@ -2533,11 +2623,7 @@ async fn transcribe_openai_compatible(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
     let url = format!("{}/audio/transcriptions", base.trim_end_matches('/'));
-
-    let is_local = reqwest::Url::parse(&url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]")))
-        .unwrap_or(false);
+    let is_local = validate_stt_endpoint(&url)?;
     if !is_local && api_key.map(str::trim).unwrap_or("").is_empty() {
         return Err(anyhow!(
             "missing API key for STT endpoint (add OpenAI/STT API key in Settings or switch to Local Whisper)"
@@ -4601,5 +4687,23 @@ mod tests {
             .iter()
             .zip(compact_ref.iter())
             .all(|(a, b)| (a - b).abs() < 1e-5));
+    }
+
+    #[test]
+    fn validate_stt_endpoint_requires_https_for_remote_and_blocks_metadata() {
+        assert!(
+            !validate_stt_endpoint("https://api.openai.com/v1/audio/transcriptions").unwrap()
+        );
+        assert!(
+            validate_stt_endpoint("http://127.0.0.1:8080/v1/audio/transcriptions").unwrap()
+        );
+        assert!(
+            validate_stt_endpoint("http://localhost:8080/v1/audio/transcriptions").unwrap()
+        );
+        assert!(validate_stt_endpoint("http://api.openai.com/v1/audio/transcriptions").is_err());
+        assert!(validate_stt_endpoint("http://0.0.0.0:8080/v1/audio/transcriptions").is_err());
+        assert!(validate_stt_endpoint("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_stt_endpoint("https://metadata.google.internal/v1").is_err());
+        assert!(validate_stt_endpoint("file:///etc/passwd").is_err());
     }
 }

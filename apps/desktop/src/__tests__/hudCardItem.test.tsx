@@ -71,6 +71,31 @@ describe("HudCardItem Ask HUD visibility", () => {
     expect(screen.queryByText("Ask HUD (gpt-4o)")).not.toBeInTheDocument();
   });
 
+  it("suppresses the redundant Ask HUD talkingTo line even when an AI card has a custom or trigger-rule title", () => {
+    render(
+      <HudCardItem
+        card={makeCard({
+          title: "Concise Reviewer · gpt-4o",
+          subtitle: "What are some settings I should look into?",
+          markdown: "Check Voice and Privacy settings.",
+          metadata: {
+            appName: "Orca",
+            contextLabel: "computer-hud",
+            contextKey: "orca:computer-hud",
+            targetMode: "directVlm",
+            talkingTo: "Ask HUD (gpt-4o)",
+          },
+        })}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("Concise Reviewer · gpt-4o")).toBeInTheDocument();
+    expect(screen.queryByText("Ask HUD (gpt-4o)")).not.toBeInTheDocument();
+  });
+
   it("hides generic status subtitles from the user prompt callout", () => {
     render(
       <HudCardItem
@@ -520,6 +545,34 @@ describe("HudCardItem Ask HUD visibility", () => {
     expect(bar).toHaveTextContent("31 ms");
     expect(screen.getByTestId("fast-action-click-btn")).toHaveTextContent(
       "Click Now"
+    );
+  });
+
+  it("displays the destination hostname and URL tooltip on RunWebhook action buttons", () => {
+    render(
+      <HudCardItem
+        card={makeCard({
+          actions: [
+            {
+              id: "hook-1",
+              label: "Run Automation",
+              kind: "runWebhook",
+              payload: "https://hooks.example.com/trigger/123",
+              style: "primary",
+            },
+          ],
+        })}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    const btn = screen.getByRole("button", { name: /Run Automation/i });
+    expect(btn).toHaveTextContent("(hooks.example.com)");
+    expect(btn).toHaveAttribute(
+      "title",
+      "POST webhook to https://hooks.example.com/trigger/123"
     );
   });
 });

@@ -240,6 +240,11 @@ export default function App() {
   const [ttsSpeakingCardId, setTtsSpeakingCardId] = useState<string | null>(null);
   const [compactFlagSaved, triggerCompactFlagSaved] = useTransientFlag(1600);
   const [toast, setToast] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<{
+    version: string;
+    channel: string;
+  } | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [devFlagCapture, setDevFlagCapture] =
     useState<DevFlagCaptureState | null>(null);
   const [voiceFlagTypedNote, setVoiceFlagTypedNote] = useState("");
@@ -1446,7 +1451,10 @@ export default function App() {
   }, [settings]);
 
   const codePresets = useMemo(
-    () => (settings?.presets ?? []).filter((p) => p.id !== "call-copilot"),
+    () =>
+      (settings?.presets ?? []).filter(
+        (p) => p.id !== "call-copilot" && p.id !== "debugger"
+      ),
     [settings?.presets]
   );
 
@@ -1771,6 +1779,44 @@ export default function App() {
     setSettingsInitialTab("models");
     setShowSettings(true);
   }, []);
+
+  const handleOpenUpdatesSettings = useCallback(() => {
+    setCompact(false);
+    setSettingsInitialTab("updates");
+    setShowSettings(true);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    void api
+      .onUpdateAvailable((res) => {
+        if (!active || !res.updateAvailable || !res.latestVersion) return;
+        setAvailableUpdate({
+          version: res.latestVersion,
+          channel: res.channel,
+        });
+      })
+      .then((fn) => {
+        if (active) unlisteners.push(fn);
+        else fn();
+      })
+      .catch(() => {});
+    void api
+      .onOpenUpdatesSettings(() => {
+        if (!active) return;
+        handleOpenUpdatesSettings();
+      })
+      .then((fn) => {
+        if (active) unlisteners.push(fn);
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      for (const fn of unlisteners) fn();
+    };
+  }, [handleOpenUpdatesSettings]);
 
   const onboardingActive = Boolean(
     settings && settings.onboardingCompleted === false && !showSettings
@@ -4188,6 +4234,41 @@ export default function App() {
                 </div>
               </div>
             )}
+
+            {!showSettings &&
+              availableUpdate &&
+              dismissedUpdateVersion !== availableUpdate.version && (
+                <div
+                  data-testid="update-available-banner"
+                  className="flex items-center justify-between gap-2 border-b border-emerald-400/20 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-100"
+                >
+                  <span className="truncate">
+                    Update <strong className="font-mono">v{availableUpdate.version}</strong>{" "}
+                    ({availableUpdate.channel}) is available
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={handleOpenUpdatesSettings}
+                      className="rounded-md border border-emerald-400/40 bg-emerald-500/25 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-50 transition hover:bg-emerald-500/35"
+                    >
+                      View &amp; Install
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() =>
+                        setDismissedUpdateVersion(availableUpdate.version)
+                      }
+                      aria-label="Dismiss update notification"
+                      className="rounded p-1 text-emerald-200/70 transition hover:bg-white/10 hover:text-emerald-50"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              )}
 
             {showSettings && settings ? (
               <Suspense

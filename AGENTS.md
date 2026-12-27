@@ -104,3 +104,24 @@ Use `./scripts/test-cold-onboarding.sh` to run or reset a true cold first-run te
 - **Clear everything when done** (stops `Computer HUD Debug.app`, deletes `/tmp/computer-hud-cold-first-run` and its restart marker `/tmp/computer-hud-debug-sandbox-home`, and resets TCC for `com.computerhud.desktop.debug`):
   - `pnpm onboarding:cold:clean` (or `./scripts/test-cold-onboarding.sh --clean`)
 - Note: The active sandbox marker keeps `Computer HUD Debug.app` attached to `/tmp/computer-hud-cold-first-run` across macOS System Settings **"Quit & Reopen"** (after granting Screen Recording) and **Restart HUD**, so the Setup Checklist stays visible until completed or cleared with `--clean`.
+
+## Test Audio Fixtures, OSS Licensing & Release Binary Isolation
+
+This repository is open source. Agents MUST follow these rules automatically whenever adding test audio, datasets, models, or OS permissions:
+
+- **Dev/test only — NEVER ship test fixtures in the app binary or installer:**
+  - Test audio fixtures live strictly in test-only directories (`apps/desktop/src-tauri/tests/fixtures/` or `crates/*/tests/fixtures/`) and are loaded only inside `#[cfg(test)]` modules or integration tests (`tests/*.rs`).
+  - **NEVER** add test fixtures to `apps/desktop/src-tauri/tauri.conf.json` (`bundle.resources`), **NEVER** embed them with `include_bytes!` / `include_str!` in production targets, and **NEVER** add test-only TTS/audio crates to `[dependencies]` (use `[dev-dependencies]` only).
+- **Strict OSS audio & dataset provenance (NEVER commit restricted media):**
+  - **NEVER commit to git:**
+    - YouTube, podcast, broadcast, or music clips (third-party copyright).
+    - Pre-rendered macOS `say` / Apple, Windows, or cloud-TTS recordings (OS/API EULAs do not grant redistribution rights for standalone voice recordings). Local on-the-fly `say` output must stay exclusively in the unversioned local cache (`~/Library/Caches/computer-hud/test-fixtures/synth/`).
+    - Non-commercial (`CC BY-NC`), share-alike (`CC BY-SA`), or research-only datasets/TTS voices.
+    - Personal user recordings from Dev Flight Recorder (`dev-recorder/clips/`, `flags/`) without explicit owner approval and CC0 release.
+  - **Allowed in git (test fixtures only):**
+    - **CC0 1.0** (public domain — e.g., Mozilla Common Voice, VoxPopuli, maintainer-donated CC0 clips).
+    - **CC BY 4.0** (e.g., LibriSpeech, CSTR VCTK).
+    - **Apache-2.0 / MIT / BSD** (e.g., Kokoro-82M Apache-2.0 speech, Piper TTS voices individually verified as CC0/MIT/CC-BY, and deterministic Rust DSP perturbations).
+  - **Mandatory attribution:** Every committed audio file must be listed in `apps/desktop/src-tauri/tests/fixtures/README.md` with its exact source URL, license, and attribution; new third-party models/datasets must also be recorded in `THIRD_PARTY_NOTICES.md`.
+- **Permissions & TCC hygiene:**
+  - Never modify `apps/desktop/src-tauri/Entitlements.plist`, `tauri.conf.json` capabilities/permissions, or reset real-app TCC grants (`com.computerhud.desktop`) without explicit user approval. Limit TCC resets strictly to the debug sandbox bundle (`com.computerhud.desktop.debug` via `./scripts/test-cold-onboarding.sh`).

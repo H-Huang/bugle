@@ -2,6 +2,7 @@ import brandJson from "../../../../brand.json";
 
 export interface BrandConfig {
   readonly name: string;
+  readonly productName?: string;
   readonly slug: string;
   readonly identifier: string;
   readonly anchorWindowTitle: string;

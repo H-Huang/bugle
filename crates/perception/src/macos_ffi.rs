@@ -44,6 +44,8 @@ pub struct HudMacosStealthReport {
 extern "C" {
     fn hud_free_string(ptr: *mut c_char);
     fn hud_free_bytes(ptr: *mut u8);
+    fn hud_macos_is_secure_input_enabled() -> bool;
+    fn hud_macos_pid_bundle_id(pid: i32) -> *mut c_char;
     fn hud_configure_macos_window(
         ns_window_ptr: *mut c_void,
         exclude_from_capture: bool,
@@ -82,14 +84,17 @@ extern "C" {
     ) -> bool;
     fn hud_macos_focused_window(self_pid: i32) -> *mut c_char;
     fn hud_macos_computer_activity(self_pid: i32) -> *mut c_char;
-    fn hud_macos_capture_display_bgra(
+    fn hud_macos_capture_display_bgra_excluding(
         has_point: bool,
         cx: f64,
         cy: f64,
         max_dim: u32,
+        excluded_window_ids: *const u32,
+        excluded_count: usize,
         out_frame: *mut HudMacosRawFrame,
     ) -> bool;
     fn hud_macos_list_app_windows(owner_substring: *const c_char) -> *mut c_char;
+    fn hud_macos_list_visible_windows(self_pid: i32) -> *mut c_char;
     fn hud_macos_capture_window_bgra(
         window_id: u32,
         max_dim: u32,
@@ -143,6 +148,7 @@ extern "C" {
     ) -> bool;
     fn hud_macos_seconds_since_last_user_input() -> f64;
     fn hud_macos_copy_text_to_clipboard(utf8_bytes: *const u8, len: usize) -> bool;
+    fn hud_macos_copy_text_to_clipboard_transient(utf8_bytes: *const u8, len: usize) -> bool;
     fn hud_macos_copy_png_to_clipboard(bytes: *const u8, len: usize) -> bool;
     fn hud_macos_system_audio_start(cb: MacosAudioPcmCb, ctx: *mut c_void) -> *mut c_char;
     fn hud_macos_system_audio_stop();
@@ -364,9 +370,43 @@ impl Drop for MacosRawDisplayFrame {
 }
 
 #[cfg(target_os = "macos")]
+pub fn macos_is_secure_input_enabled() -> bool {
+    unsafe { hud_macos_is_secure_input_enabled() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_pid_bundle_id(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let ptr = hud_macos_pid_bundle_id(pid as i32);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        if result.is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn macos_capture_display_bgra(
     center: Option<(f64, f64)>,
     max_dim: u32,
+) -> Option<MacosRawDisplayFrame> {
+    macos_capture_display_bgra_excluding(center, max_dim, &[])
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_capture_display_bgra_excluding(
+    center: Option<(f64, f64)>,
+    max_dim: u32,
+    excluded_window_ids: &[u32],
 ) -> Option<MacosRawDisplayFrame> {
     let (has_point, cx, cy) = match center {
         Some((x, y)) => (true, x, y),
@@ -383,7 +423,16 @@ pub fn macos_capture_display_bgra(
         is_bgra: false,
         cf_data: std::ptr::null(),
     };
-    let ok = unsafe { hud_macos_capture_display_bgra(has_point, cx, cy, max_dim, &mut raw) };
+    let (excl_ptr, excl_len) = if excluded_window_ids.is_empty() {
+        (std::ptr::null(), 0)
+    } else {
+        (excluded_window_ids.as_ptr(), excluded_window_ids.len())
+    };
+    let ok = unsafe {
+        hud_macos_capture_display_bgra_excluding(
+            has_point, cx, cy, max_dim, excl_ptr, excl_len, &mut raw,
+        )
+    };
     if ok && !raw.data.is_null() && !raw.cf_data.is_null() && raw.width > 0 && raw.height > 0 {
         Some(MacosRawDisplayFrame { raw })
     } else {
@@ -392,6 +441,40 @@ pub fn macos_capture_display_bgra(
         }
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMacosVisibleWindow {
+    pub window_id: u32,
+    pub pid: u32,
+    pub app_name: String,
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    #[serde(default)]
+    pub window_title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub is_frontmost_app: bool,
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_list_visible_windows() -> Option<Vec<NativeMacosVisibleWindow>> {
+    let self_pid = std::process::id() as i32;
+    let json_str = unsafe {
+        let ptr = hud_macos_list_visible_windows(self_pid);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        result
+    };
+    serde_json::from_str::<Vec<NativeMacosVisibleWindow>>(&json_str).ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -691,6 +774,12 @@ pub fn macos_seconds_since_last_user_input() -> Option<f64> {
 pub fn macos_copy_text_to_clipboard(text: &str) -> bool {
     let bytes = text.as_bytes();
     unsafe { hud_macos_copy_text_to_clipboard(bytes.as_ptr(), bytes.len()) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_copy_text_to_clipboard_transient(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    unsafe { hud_macos_copy_text_to_clipboard_transient(bytes.as_ptr(), bytes.len()) }
 }
 
 #[cfg(target_os = "macos")]

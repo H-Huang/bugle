@@ -198,7 +198,11 @@ export const mockApi = {
   clearCards: vi.fn(),
   triggerCardAction: vi.fn(),
   getMcpConfigSnippet: vi.fn(),
+  rotateMcpToken: vi.fn(),
   getMcpClientsStatus: vi.fn(),
+  getMcpUsageStats: vi.fn(),
+  getPipelinePerfStats: vi.fn(),
+  resetPipelinePerfStats: vi.fn(),
   installMcpClient: vi.fn(),
   uninstallMcpClient: vi.fn(),
   setMcpRuleEnabled: vi.fn(),
@@ -217,6 +221,13 @@ export const mockApi = {
   anchorPillSendToHud: vi.fn(),
   onAnchorPillState: vi.fn(),
   onAnchorPillDelta: vi.fn(),
+  getUpdaterStatus: vi.fn(),
+  checkForUpdates: vi.fn(),
+  listAvailableReleases: vi.fn(),
+  installUpdate: vi.fn(),
+  onUpdateProgress: vi.fn(),
+  onUpdateAvailable: vi.fn(),
+  onOpenUpdatesSettings: vi.fn(),
   onHudEvent: vi.fn(),
 };
 
@@ -373,6 +384,51 @@ export function resetHudAppMocks() {
   });
   mockApi.pasteContextToApp.mockResolvedValue(undefined);
   mockApi.getMcpClientsStatus.mockResolvedValue([]);
+  mockApi.getMcpUsageStats.mockResolvedValue({
+    totalCalls: 0,
+    lastCalledAt: null,
+    lastTool: null,
+    toolCounts: {},
+    connectedClients: [],
+    slowCalls: 0,
+    toolLatencies: {},
+    recentSlowCalls: [],
+  });
+  mockApi.getPipelinePerfStats.mockResolvedValue({
+    contextPipeline: {
+      totalTicks: 0,
+      unchangedSkips: 0,
+      changedSnapshots: 0,
+      redactedTicks: 0,
+      ocrRuns: 0,
+      ocrReused: 0,
+      slowTicks: 0,
+      dictationYields: 0,
+      windowSize: 0,
+      stages: {
+        total: { avgMs: 0, p95Ms: 0, maxMs: 0, lastMs: 0, samples: 0 },
+        inspect: { avgMs: 0, p95Ms: 0, maxMs: 0, lastMs: 0, samples: 0 },
+        excludeWindows: { avgMs: 0, p95Ms: 0, maxMs: 0, lastMs: 0, samples: 0 },
+        capture: { avgMs: 0, p95Ms: 0, maxMs: 0, lastMs: 0, samples: 0 },
+        ocr: { avgMs: 0, p95Ms: 0, maxMs: 0, lastMs: 0, samples: 0 },
+        redact: { avgMs: 0, p95Ms: 0, maxMs: 0, lastMs: 0, samples: 0 },
+        store: { avgMs: 0, p95Ms: 0, maxMs: 0, lastMs: 0, samples: 0 },
+      },
+      lastTick: null,
+      recentSlowTicks: [],
+    },
+    mcp: {
+      totalCalls: 0,
+      lastCalledAt: null,
+      lastTool: null,
+      toolCounts: {},
+      connectedClients: [],
+      slowCalls: 0,
+      toolLatencies: {},
+      recentSlowCalls: [],
+    },
+  });
+  mockApi.resetPipelinePerfStats.mockResolvedValue(undefined);
   mockApi.installMcpClient.mockResolvedValue({
     client: {
       id: "antigravity",
@@ -381,8 +437,9 @@ export function resetHudAppMocks() {
       detected: true,
       configured: true,
       needsUpdate: false,
-      rulePath: "/Users/test/.gemini/config/rules/computer-hud.md",
+      rulePath: "/Users/test/.gemini/config/skills/computer-hud/SKILL.md",
       ruleInstalled: true,
+      ruleNeedsUpdate: false,
       binaryPath: "/usr/local/bin/computer-hud-mcp",
       binaryAvailable: true,
       restartHint: "Start a new chat or reload MCP servers in Antigravity to activate.",
@@ -391,6 +448,7 @@ export function resetHudAppMocks() {
       "Enabled Computer HUD MCP + auto-context rule for Antigravity. Start a new chat or reload MCP servers in Antigravity to activate.",
   });
   mockApi.getMcpConfigSnippet.mockResolvedValue('{"mcpServers":{}}');
+  mockApi.rotateMcpToken.mockResolvedValue("/tmp/token");
   mockApi.uninstallMcpClient.mockResolvedValue({
     client: {
       id: "antigravity",
@@ -474,4 +532,49 @@ export function resetHudAppMocks() {
       listeners.delete(cb);
     };
   });
+  mockApi.getUpdaterStatus.mockResolvedValue({
+    currentVersion: "0.1.0",
+    channel: "stable",
+    configured: true,
+    autoCheck: true,
+    manifestUrl:
+      "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json",
+    repoUrl: "https://github.com/H-Huang/computer-hud",
+    installing: false,
+    restartRequired: false,
+    pendingVersion: null,
+    lastCheck: null,
+  });
+  mockApi.checkForUpdates.mockResolvedValue({
+    currentVersion: "0.1.0",
+    channel: "stable",
+    configured: true,
+    updateAvailable: false,
+    latestVersion: null,
+    releaseNotes: null,
+    publishedAt: null,
+    targetTag: null,
+    manifestUrl:
+      "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json",
+    isDowngrade: false,
+    checkedAt: isoAt(0),
+    statusMessage: "You are on the latest version for this channel.",
+  });
+  mockApi.listAvailableReleases.mockResolvedValue([]);
+  mockApi.installUpdate.mockResolvedValue({
+    currentVersion: "0.1.0",
+    channel: "stable",
+    configured: true,
+    autoCheck: true,
+    manifestUrl:
+      "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json",
+    repoUrl: "https://github.com/H-Huang/computer-hud",
+    installing: false,
+    restartRequired: true,
+    pendingVersion: "0.2.0",
+    lastCheck: null,
+  });
+  mockApi.onUpdateProgress.mockResolvedValue(() => {});
+  mockApi.onUpdateAvailable.mockResolvedValue(() => {});
+  mockApi.onOpenUpdatesSettings.mockResolvedValue(() => {});
 }

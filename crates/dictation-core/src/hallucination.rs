@@ -324,23 +324,27 @@ pub fn dedup_whisper_repetitions_for_confidence(
         return String::new();
     }
 
-    // If the entire transcript is an extreme runaway single repeated word (12+ times) without
-    // high-confidence speech confirmation, drop as pure hallucination.
+    // If the entire transcript is an extreme runaway single repeated word:
+    // - Strict mode: 12+ identical words -> drop as pure hallucination.
+    // - High-confidence speech mode: 36+ identical words -> still drop as a runaway decoder loop
+    //   (self-reinforcing greedy loops hit max_tokens with 40-200+ repeats at >= 0.95 token prob),
+    //   while rapid-fire deliberate user tests ("nonononono..." ~12-35 syllables) cap cleanly to 6.
     let all_norm: Vec<String> = raw_tokens
         .iter()
         .map(|w| normalize_rep_word(w))
         .filter(|w| !w.is_empty())
         .collect();
-    if !high_confidence_speech && all_norm.len() >= 12 && all_norm.iter().all(|w| w == &all_norm[0])
-    {
+    let standalone_drop_min = if high_confidence_speech { 36 } else { 12 };
+    if all_norm.len() >= standalone_drop_min && all_norm.iter().all(|w| w == &all_norm[0]) {
         return String::new();
     }
 
     // Pass 1: Handle consecutive identical words repeated >= 8 times.
-    // - Strict mode: keep only the first occurrence (preserves e.g. "HUD?" in an 8+ word burst).
-    // - High-confidence speech mode: cap cleanly to 6 copies (< 8 so downstream blank check passes)
-    //   so deliberate user tests ("hello, hello... no, no, no...") surface clearly without ever
-    //   allowing an unbounded runaway loop to flood the editor.
+    // - Strict mode or runaway 36+ token loop: keep only 1 copy (greedy loops can self-reinforce
+    //   past 0.95 token prob, so >= 36 consecutive repeats are always treated as decoder crashes).
+    // - High-confidence speech mode (8..=35 copies): cap cleanly to 6 copies (< 8 so downstream
+    //   blank check passes) so deliberate user tests ("hello, hello... nononono...") surface
+    //   clearly without ever allowing an unbounded loop to flood the editor.
     let mut tokens: Vec<&str> = Vec::with_capacity(raw_tokens.len());
     let mut i = 0usize;
     while i < raw_tokens.len() {
@@ -359,7 +363,11 @@ pub fn dedup_whisper_repetitions_for_confidence(
             // Strip repeated non-speech vocalization bursts completely (e.g. "BLEH BLEH BLEH"),
             // preserving any valid spoken prefix in the same segment.
         } else if run_len >= 8 {
-            let keep = if high_confidence_speech { 6 } else { 1 };
+            let keep = if high_confidence_speech && run_len < 36 {
+                6
+            } else {
+                1
+            };
             let capped_end = (i + keep).min(run_end);
             tokens.extend_from_slice(&raw_tokens[i..capped_end]);
             // If we truncated the tail of a comma-separated run at the end of the segment
@@ -669,6 +677,34 @@ pub fn text_compression_ratio(text: &str) -> f32 {
     bytes.len() as f32 / compressed_len.max(1) as f32
 }
 
+/// Collapses consecutive identical alphanumeric real words to 1 copy and returns
+/// `(collapsed_text, max_single_word_run)`. Used to verify whether a high compression ratio
+/// in an acoustically confirmed high-confidence segment is strictly due to a bounded real-word
+/// repeat (e.g. `"hello, hello, hello, hello, hello, hello"`) rather than an alternating,
+/// punctuation, or multi-token decode loop.
+fn collapse_single_word_runs_for_ratio(text: &str) -> (String, usize) {
+    let raw_tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(raw_tokens.len());
+    let mut max_run = 0usize;
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        let norm = normalize_rep_word(raw_tokens[i]);
+        if norm.is_empty() {
+            out.push(raw_tokens[i]);
+            i += 1;
+            continue;
+        }
+        let mut run_end = i + 1;
+        while run_end < raw_tokens.len() && normalize_rep_word(raw_tokens[run_end]) == norm {
+            run_end += 1;
+        }
+        max_run = max_run.max(run_end - i);
+        out.push(raw_tokens[i]);
+        i = run_end;
+    }
+    (out.join(" "), max_run)
+}
+
 /// Information-theoretic Whisper hallucination / decode-loop guard:
 /// Because deterministic streaming uses `temperature_inc = 0.0`, whisper.cpp skips its built-in
 /// `entropy_thold` (`compression_ratio > 2.4`) fallback. Checking byte compression ratio and
@@ -681,19 +717,53 @@ pub fn should_drop_decode_loop_segment(
     no_speech_prob: f32,
     seg_avg_prob: Option<f32>,
 ) -> bool {
+    should_drop_decode_loop_segment_with_speech_confirmation(
+        text,
+        seg_token_count,
+        seg_dur_ms,
+        no_speech_prob,
+        seg_avg_prob,
+        true,
+    )
+}
+
+/// Acoustic-aware variant of [`should_drop_decode_loop_segment`].
+/// Keeps the strict `2.4` compression-ratio drop for all silence, low/medium confidence,
+/// unconfirmed PCM windows, punctuation loops, and alternating/multi-token loops. Only exempts
+/// bounded real-word single-word runs (`<= 7` consecutive copies, total ratio `< 5.5`) when
+/// Whisper confidence is high AND the segment's PCM window has confirmed sustained speech.
+pub fn should_drop_decode_loop_segment_with_speech_confirmation(
+    text: &str,
+    seg_token_count: usize,
+    seg_dur_ms: u32,
+    no_speech_prob: f32,
+    seg_avg_prob: Option<f32>,
+    acoustic_speech_confirmed: bool,
+) -> bool {
     let trimmed = text.trim();
     let tokens_per_sec = if seg_dur_ms >= 500 {
         seg_token_count as f32 / (seg_dur_ms as f32 / 1000.0)
     } else {
         0.0
     };
-    let high_conf_clean_speech =
-        no_speech_prob < 0.15 && seg_avg_prob.is_some_and(|p| p >= 0.85) && tokens_per_sec < 16.0;
+    let high_conf_clean_speech = acoustic_speech_confirmed
+        && no_speech_prob < 0.15
+        && seg_avg_prob.is_some_and(|p| p >= 0.85)
+        && tokens_per_sec < 16.0;
     if trimmed.len() >= 24 {
         let ratio = text_compression_ratio(trimmed);
-        let hard_ratio_threshold = if high_conf_clean_speech { 5.5 } else { 2.4 };
-        if ratio >= hard_ratio_threshold {
-            return true;
+        if ratio >= 2.4 {
+            let allow_bounded_real_word_repeat = if high_conf_clean_speech && ratio < 5.5 {
+                let (collapsed, max_run) = collapse_single_word_runs_for_ratio(trimmed);
+                let collapsed_is_loop =
+                    collapsed.len() >= 24 && text_compression_ratio(&collapsed) >= 2.4;
+                (2..=7).contains(&max_run) && !collapsed_is_loop
+            } else {
+                false
+            };
+            if !allow_bounded_real_word_repeat {
+                return true;
+            }
         }
         if ratio >= 2.1 && (no_speech_prob >= 0.35 || seg_avg_prob.unwrap_or(1.0) < 0.55) {
             return true;
@@ -902,6 +972,57 @@ mod tests {
             dedup_whisper_repetitions_for_confidence("Check this BLEH BLEH BLEH Tustustustustustustu", true),
             "Check this"
         );
+
+        // Extreme runaway single-word loops (>= 36 copies) still drop/collapse even at high confidence
+        // so self-reinforcing greedy Whisper attractors cannot leak 6 copies.
+        let runaway_standalone = vec!["the,"; 36].join(" ");
+        assert_eq!(
+            dedup_whisper_repetitions_for_confidence(&runaway_standalone, true),
+            ""
+        );
+        let runaway_mid = format!("Start {}", vec!["you"; 40].join(" "));
+        assert_eq!(
+            dedup_whisper_repetitions_for_confidence(&runaway_mid, true),
+            "Start you"
+        );
+
+        // Six-word human mic tests pass with acoustic speech confirmation, but drop without it.
+        let six_hellos = "hello, hello, hello, hello, hello, hello";
+        assert!(!should_drop_decode_loop_segment_with_speech_confirmation(
+            six_hellos,
+            12,
+            3_500,
+            0.02,
+            Some(0.93),
+            true,
+        ));
+        assert!(should_drop_decode_loop_segment_with_speech_confirmation(
+            six_hellos,
+            12,
+            3_500,
+            0.02,
+            Some(0.93),
+            false,
+        ));
+
+        // Alternating / punctuation decode loops remain blocked at the strict 2.4 ratio even at
+        // 0.98 confidence with acoustic speech confirmation.
+        assert!(should_drop_decode_loop_segment_with_speech_confirmation(
+            "a b a b a b a b a b a b a b a b",
+            16,
+            4_000,
+            0.01,
+            Some(0.98),
+            true,
+        ));
+        assert!(should_drop_decode_loop_segment_with_speech_confirmation(
+            "- - - - - - - - - - - - - - - -",
+            16,
+            4_000,
+            0.01,
+            Some(0.98),
+            true,
+        ));
     }
 
     #[test]

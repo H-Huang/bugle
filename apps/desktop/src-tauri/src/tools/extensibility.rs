@@ -202,6 +202,14 @@ impl ToolProcessSupervisor {
             }
             cmd.args(args);
             for (k, v) in env {
+                if hud_sdk::is_blocked_subprocess_env_key(k) {
+                    tracing::warn!(
+                        tool_id = %id,
+                        env_key = %k,
+                        "blocked unsafe environment variable in process tool manifest"
+                    );
+                    continue;
+                }
                 cmd.env(k, v);
             }
             // Apply host-injected bus variables *after* manifest env so a manifest cannot clobber them.
@@ -212,6 +220,10 @@ impl ToolProcessSupervisor {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true);
+            #[cfg(unix)]
+            {
+                cmd.process_group(0);
+            }
             if let Some(dir) = &tool.source_dir {
                 cmd.current_dir(dir);
             }

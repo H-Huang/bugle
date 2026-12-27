@@ -54,6 +54,79 @@ pub enum WindowCaptureOutcome {
     },
 }
 
+/// Screen-space geometry and OS window ID of a sensitive window to exclude from a full-display
+/// capture (via ScreenCaptureKit `excludingWindows` on macOS and pixel-rect masking elsewhere).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExcludedWindow {
+    pub window_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ExcludedWindow {
+    pub fn from_visible(win: &VisibleWindowInfo) -> Self {
+        Self {
+            window_id: win.window_id,
+            x: win.x,
+            y: win.y,
+            width: win.width,
+            height: win.height,
+        }
+    }
+}
+
+/// Masks sensitive windows in-place on an RGBA/BGRA display buffer by painting a dark solid
+/// rectangle over each excluded window's bounds (handling HiDPI scaling and multi-monitor offsets).
+#[allow(clippy::too_many_arguments)]
+pub fn mask_excluded_window_rects(
+    pixels: &mut [u8],
+    frame_w: u32,
+    frame_h: u32,
+    stride: usize,
+    display_x: i32,
+    display_y: i32,
+    display_w: u32,
+    display_h: u32,
+    excluded: &[ExcludedWindow],
+) {
+    if excluded.is_empty() || frame_w == 0 || frame_h == 0 || display_w == 0 || display_h == 0 {
+        return;
+    }
+    let scale_x = frame_w as f64 / display_w as f64;
+    let scale_y = frame_h as f64 / display_h as f64;
+    let fill: [u8; 4] = [18, 18, 22, 255];
+
+    for win in excluded {
+        if win.width == 0 || win.height == 0 {
+            continue;
+        }
+        let rel_x0 = (win.x - display_x) as f64 * scale_x;
+        let rel_y0 = (win.y - display_y) as f64 * scale_y;
+        let rel_x1 = (win.x - display_x + win.width as i32) as f64 * scale_x;
+        let rel_y1 = (win.y - display_y + win.height as i32) as f64 * scale_y;
+
+        let x0 = rel_x0.floor().clamp(0.0, frame_w as f64) as usize;
+        let y0 = rel_y0.floor().clamp(0.0, frame_h as f64) as usize;
+        let x1 = rel_x1.ceil().clamp(0.0, frame_w as f64) as usize;
+        let y1 = rel_y1.ceil().clamp(0.0, frame_h as f64) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        for row in y0..y1 {
+            let row_start = row.saturating_mul(stride);
+            let start = row_start.saturating_add(x0 * 4);
+            let end = row_start.saturating_add(x1 * 4);
+            if end <= pixels.len() {
+                for px in pixels[start..end].as_chunks_mut::<4>().0 {
+                    *px = fill;
+                }
+            }
+        }
+    }
+}
+
 fn is_system_chrome_or_self(app_name: &str, pid: u32) -> bool {
     if pid == std::process::id() {
         return true;
@@ -80,8 +153,35 @@ fn is_system_chrome_or_self(app_name: &str, pid: u32) -> bool {
     )
 }
 
+struct MonitorRectSnapshot {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    name: Option<String>,
+    is_primary: bool,
+}
+
+fn snapshot_monitors(monitors: &[xcap::Monitor]) -> Vec<MonitorRectSnapshot> {
+    monitors
+        .iter()
+        .map(|m| MonitorRectSnapshot {
+            x: m.x().unwrap_or(0),
+            y: m.y().unwrap_or(0),
+            width: m.width().unwrap_or(0) as i32,
+            height: m.height().unwrap_or(0) as i32,
+            name: m
+                .name()
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            is_primary: m.is_primary().unwrap_or(false),
+        })
+        .collect()
+}
+
 fn monitor_for_rect(
-    monitors: &[xcap::Monitor],
+    monitors: &[MonitorRectSnapshot],
     x: i32,
     y: i32,
     w: u32,
@@ -94,27 +194,15 @@ fn monitor_for_rect(
     let cy = y + (h as i32 / 2);
     let matched = monitors
         .iter()
-        .find(|m| {
-            let mx = m.x().unwrap_or(0);
-            let my = m.y().unwrap_or(0);
-            let mw = m.width().unwrap_or(0) as i32;
-            let mh = m.height().unwrap_or(0) as i32;
-            cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
-        })
-        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
+        .find(|m| cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height)
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
         .unwrap_or(&monitors[0]);
-    let name = matched
-        .name()
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let is_primary = matched.is_primary().unwrap_or(false);
-    (name, is_primary)
+    (matched.name.clone(), matched.is_primary)
 }
 
 fn visible_window_from_xcap(
     win: &xcap::Window,
-    monitors: &[xcap::Monitor],
+    monitors: &[MonitorRectSnapshot],
     active_window: Option<&ActiveWindowInfo>,
 ) -> Option<VisibleWindowInfo> {
     if win.is_minimized().unwrap_or(false) {
@@ -135,21 +223,36 @@ fn visible_window_from_xcap(
     let y = win.y().unwrap_or(0);
     let window_id = win.id().unwrap_or(0);
     let (display_name, is_primary_display) = monitor_for_rect(monitors, x, y, width, height);
-    let is_focused = if let Some(aw) = active_window {
+    let (is_focused, bundle_id, url, is_private) = if let Some(aw) = active_window {
         let pid_matches = aw.pid.is_some_and(|p| p == pid);
         let app_matches = !aw.app_name.is_empty() && aw.app_name.eq_ignore_ascii_case(&app_name);
         let title_matches = aw.window_title.is_empty()
             || window_title.eq_ignore_ascii_case(&aw.window_title);
-        (pid_matches || app_matches) && title_matches
+        let focused = (pid_matches || app_matches) && title_matches;
+        let bundle_id = if pid_matches || app_matches {
+            aw.bundle_id.clone()
+        } else {
+            None
+        };
+        let (url, is_private) = if focused {
+            (aw.url.clone(), aw.is_private)
+        } else {
+            (None, false)
+        };
+        (focused, bundle_id, url, is_private)
     } else {
-        win.is_focused().unwrap_or(false)
+        (win.is_focused().unwrap_or(false), None, None, false)
     };
+    #[cfg(target_os = "macos")]
+    let bundle_id = bundle_id.or_else(|| crate::macos_ffi::macos_pid_bundle_id(pid));
 
     Some(VisibleWindowInfo {
         window_id,
         pid,
         app_name,
+        bundle_id,
         window_title,
+        url,
         x,
         y,
         width,
@@ -157,7 +260,75 @@ fn visible_window_from_xcap(
         display_name,
         is_primary_display,
         is_focused,
+        is_private,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn list_visible_windows_macos(
+    active_window: Option<&ActiveWindowInfo>,
+) -> Option<Vec<VisibleWindowInfo>> {
+    let raw_windows = crate::macos_ffi::macos_list_visible_windows()?;
+    let raw_monitors = xcap::Monitor::all().unwrap_or_default();
+    let monitors = snapshot_monitors(&raw_monitors);
+    let mut out = Vec::with_capacity(raw_windows.len());
+    let mut marked_focused = false;
+    for win in raw_windows {
+        if win.width < 120 || win.height < 80 {
+            continue;
+        }
+        let app_name = win.app_name.trim().to_string();
+        if is_system_chrome_or_self(&app_name, win.pid) {
+            continue;
+        }
+        let window_title = win.window_title.trim().to_string();
+        let (display_name, is_primary_display) =
+            monitor_for_rect(&monitors, win.x, win.y, win.width, win.height);
+        let (mut is_focused, bundle_id, url, is_private) = if let Some(aw) = active_window {
+            let pid_matches = aw.pid.is_some_and(|p| p == win.pid);
+            let app_matches = !aw.app_name.is_empty() && aw.app_name.eq_ignore_ascii_case(&app_name);
+            let title_matches = aw.window_title.is_empty()
+                || window_title.eq_ignore_ascii_case(&aw.window_title);
+            let focused = (pid_matches || app_matches) && title_matches;
+            let bundle_id = if pid_matches || app_matches {
+                aw.bundle_id.clone().or(win.bundle_id)
+            } else {
+                win.bundle_id
+            };
+            let (url, is_private) = if focused {
+                (aw.url.clone(), aw.is_private)
+            } else {
+                (None, false)
+            };
+            (focused, bundle_id, url, is_private)
+        } else {
+            (win.is_frontmost_app, win.bundle_id, None, false)
+        };
+        if is_focused {
+            if marked_focused {
+                is_focused = false;
+            } else {
+                marked_focused = true;
+            }
+        }
+        out.push(VisibleWindowInfo {
+            window_id: win.window_id,
+            pid: win.pid,
+            app_name,
+            bundle_id,
+            window_title,
+            url,
+            x: win.x,
+            y: win.y,
+            width: win.width,
+            height: win.height,
+            display_name,
+            is_primary_display,
+            is_focused,
+            is_private,
+        });
+    }
+    Some(out)
 }
 
 /// Lists non-minimized, non-self visible application windows across all connected displays
@@ -166,8 +337,14 @@ fn visible_window_from_xcap(
 pub fn list_visible_windows(
     active_window: Option<&ActiveWindowInfo>,
 ) -> Result<Vec<VisibleWindowInfo>> {
+    #[cfg(target_os = "macos")]
+    if let Some(windows) = list_visible_windows_macos(active_window) {
+        return Ok(windows);
+    }
+
     let windows = xcap::Window::all().context("failed to enumerate windows via xcap")?;
-    let monitors = xcap::Monitor::all().unwrap_or_default();
+    let raw_monitors = xcap::Monitor::all().unwrap_or_default();
+    let monitors = snapshot_monitors(&raw_monitors);
     let mut out = Vec::new();
     let mut marked_focused = false;
     for win in &windows {
@@ -258,6 +435,16 @@ pub fn select_best_window_index(
 pub trait ScreenCapturer: Send + Sync {
     fn capture_active(&self, active_window: Option<&ActiveWindowInfo>) -> Result<CapturedFrame>;
 
+    /// Full-display capture that excludes any listed sensitive windows (via ScreenCaptureKit
+    /// `excludingWindows` on macOS and pixel-rect masking on other platforms).
+    fn capture_active_with_exclusions(
+        &self,
+        active_window: Option<&ActiveWindowInfo>,
+        _excluded: &[ExcludedWindow],
+    ) -> Result<CapturedFrame> {
+        self.capture_active(active_window)
+    }
+
     /// Fast Tier-0 probe: if `prev_hash` is `Some(h)` and the new frame's dHash is within
     /// `hash_threshold` bits, skips resizing, JPEG encoding, thumbnail generation, and disk I/O.
     fn capture_if_changed(
@@ -267,6 +454,17 @@ pub trait ScreenCapturer: Send + Sync {
         _hash_threshold: u32,
     ) -> Result<CaptureProbe> {
         Ok(CaptureProbe::Captured(self.capture_active(active_window)?))
+    }
+
+    /// Fast Tier-0 probe with sensitive-window exclusion.
+    fn capture_if_changed_with_exclusions(
+        &self,
+        active_window: Option<&ActiveWindowInfo>,
+        prev_hash: Option<u64>,
+        hash_threshold: u32,
+        _excluded: &[ExcludedWindow],
+    ) -> Result<CaptureProbe> {
+        self.capture_if_changed(active_window, prev_hash, hash_threshold)
     }
 }
 
@@ -318,6 +516,35 @@ fn select_monitor<'a>(
     }
 }
 
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 impl DefaultScreenCapturer {
     pub fn new(snapshot_dir: PathBuf) -> Self {
         Self {
@@ -327,13 +554,13 @@ impl DefaultScreenCapturer {
     }
 
     fn save_snapshot(&self, bytes: &[u8]) -> Option<String> {
-        if let Err(err) = std::fs::create_dir_all(&self.snapshot_dir) {
+        if let Err(err) = create_private_dir_all(&self.snapshot_dir) {
             tracing::warn!(%err, "failed to create snapshot directory");
             return None;
         }
         let filename = format!("snap-{}.jpg", chrono::Utc::now().timestamp_millis());
         let path = self.snapshot_dir.join(filename);
-        if let Err(err) = std::fs::write(&path, bytes) {
+        if let Err(err) = write_private_bytes(&path, bytes) {
             tracing::warn!(%err, "failed to persist screenshot");
             return None;
         }
@@ -344,7 +571,7 @@ impl DefaultScreenCapturer {
             .snapshot_dir
             .join(format!(".latest-{}.jpg.tmp", uuid::Uuid::new_v4()));
         let linked = std::fs::hard_link(&path, &latest_tmp)
-            .or_else(|_| std::fs::write(&latest_tmp, bytes));
+            .or_else(|_| write_private_bytes(&latest_tmp, bytes));
         if linked.is_ok() && std::fs::rename(&latest_tmp, &latest).is_err() {
             let _ = std::fs::remove_file(&latest_tmp);
         }
@@ -466,6 +693,60 @@ impl DefaultScreenCapturer {
         Some(path.to_string_lossy().into_owned())
     }
 
+    #[cfg(target_os = "macos")]
+    fn find_target_window_macos(
+        target_pid: Option<u32>,
+        app_name_hint: Option<&str>,
+        title_hint: Option<&str>,
+    ) -> Option<crate::macos_ffi::NativeMacosVisibleWindow> {
+        let windows = crate::macos_ffi::macos_list_visible_windows()?;
+        let app_hint_lower = app_name_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let title_hint_lower = title_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let mut best: Option<(i64, crate::macos_ffi::NativeMacosVisibleWindow)> = None;
+        for win in windows {
+            if win.width < 80 || win.height < 80 {
+                continue;
+            }
+            let pid_match = target_pid.is_some_and(|p| win.pid == p);
+            let win_app = win.app_name.to_lowercase();
+            let win_title = win.window_title.to_lowercase();
+            let app_match = app_hint_lower
+                .as_deref()
+                .is_some_and(|h| !win_app.is_empty() && (win_app == h || win_app.contains(h)));
+
+            if !pid_match && !app_match {
+                continue;
+            }
+
+            let mut score: i64 = 0;
+            if pid_match {
+                score += 1_000_000;
+            }
+            if app_match {
+                score += 500_000;
+            }
+            if let Some(th) = title_hint_lower.as_deref() {
+                if !win_title.is_empty() && (win_title == th || win_title.contains(th)) {
+                    score += 250_000;
+                }
+            }
+            let area = (win.width as i64).saturating_mul(win.height as i64).min(200_000);
+            score += area;
+
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, win));
+            }
+        }
+        best.map(|(_, chosen)| chosen)
+    }
+
     /// Captures a specific visible window across any connected display using `selector`
     /// (`windowId`, `appName`, and/or `title`), evaluating `privacy_check(&window_info)`
     /// **before** reading a single pixel. Does not steal keyboard focus or overwrite `latest.jpg`.
@@ -478,8 +759,110 @@ impl DefaultScreenCapturer {
     where
         F: FnOnce(&VisibleWindowInfo) -> Option<String>,
     {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(infos) = list_visible_windows_macos(active_window) {
+                let Some(best_idx) = select_best_window_index(&infos, selector) else {
+                    return Err(anyhow!(
+                        "no visible window matched selector (windowId={:?}, appName={:?}, title={:?})",
+                        selector.window_id,
+                        selector.app_name,
+                        selector.title
+                    ));
+                };
+                let window_info = infos[best_idx].clone();
+                if let Some(reason) = privacy_check(&window_info) {
+                    return Ok(WindowCaptureOutcome::Blocked {
+                        window: window_info,
+                        reason,
+                    });
+                }
+                if let Some(frame) =
+                    crate::macos_ffi::macos_capture_window_bgra(window_info.window_id, self.max_dimension)
+                {
+                    let raw = frame.as_bytes();
+                    let w = frame.width();
+                    let h = frame.height();
+                    let stride = frame.bytes_per_row();
+                    let is_bgra = frame.is_bgra();
+                    let image_hash = compute_dhash_strided_pixels(raw, w, h, 4, stride, is_bgra);
+                    let (rgb, width, height) = downsample_strided_pixels_to_rgb(
+                        raw,
+                        w,
+                        h,
+                        4,
+                        stride,
+                        is_bgra,
+                        self.max_dimension,
+                    );
+                    let thumb_base64 = encode_thumbnail_base64_from_rgb(&rgb, width, height, 380, 68);
+                    let bytes = encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality)?;
+                    let saved_path = self.save_window_snapshot(&bytes);
+
+                    return Ok(WindowCaptureOutcome::Captured {
+                        window: window_info,
+                        frame: CapturedFrame {
+                            width,
+                            height,
+                            mime_type: "image/jpeg".to_string(),
+                            bytes,
+                            thumb_base64,
+                            image_hash,
+                            saved_path,
+                        },
+                    });
+                }
+                // Native ScreenCaptureKit single-window capture failed; fall back to xcap by exact ID.
+                let raw_windows =
+                    xcap::Window::all().context("failed to enumerate windows via xcap")?;
+                let chosen = raw_windows
+                    .into_iter()
+                    .find(|w| w.id().ok() == Some(window_info.window_id))
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "selected windowId {} disappeared before capture",
+                            window_info.window_id
+                        )
+                    })?;
+                let rgba = chosen
+                    .capture_image()
+                    .context("failed to capture selected window image")?;
+                let (orig_w, orig_h) = rgba.dimensions();
+                let raw = rgba.as_raw();
+                let stride = orig_w as usize * 4;
+                let image_hash =
+                    compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
+                let (rgb, width, height) = downsample_strided_pixels_to_rgb(
+                    raw,
+                    orig_w,
+                    orig_h,
+                    4,
+                    stride,
+                    false,
+                    self.max_dimension,
+                );
+                let thumb_base64 = encode_thumbnail_base64_from_rgb(&rgb, width, height, 380, 68);
+                let bytes = encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality)?;
+                let saved_path = self.save_window_snapshot(&bytes);
+
+                return Ok(WindowCaptureOutcome::Captured {
+                    window: window_info,
+                    frame: CapturedFrame {
+                        width,
+                        height,
+                        mime_type: "image/jpeg".to_string(),
+                        bytes,
+                        thumb_base64,
+                        image_hash,
+                        saved_path,
+                    },
+                });
+            }
+        }
+
         let raw_windows = xcap::Window::all().context("failed to enumerate windows via xcap")?;
-        let monitors = xcap::Monitor::all().unwrap_or_default();
+        let raw_monitors = xcap::Monitor::all().unwrap_or_default();
+        let monitors = snapshot_monitors(&raw_monitors);
         let mut candidates: Vec<(VisibleWindowInfo, xcap::Window)> = Vec::new();
         for win in raw_windows {
             if let Some(info) = visible_window_from_xcap(&win, &monitors, active_window) {
@@ -552,7 +935,7 @@ impl DefaultScreenCapturer {
     }
 
     /// Like `capture_target_window`, but evaluates `allow(live_app_name, live_title)` on the
-    /// matched `xcap::Window` *before* capturing pixels. Returns `Ok(None)` when `allow` returns
+    /// matched window *before* capturing pixels. Returns `Ok(None)` when `allow` returns
     /// `false` (e.g. PrivacyGuard rejected a background window that navigated to a sensitive page).
     pub fn capture_target_window_guarded<F>(
         &self,
@@ -564,6 +947,42 @@ impl DefaultScreenCapturer {
     where
         F: FnOnce(&str, &str) -> bool,
     {
+        #[cfg(target_os = "macos")]
+        if let Some(win) = Self::find_target_window_macos(target_pid, app_name_hint, title_hint) {
+            if !allow(&win.app_name, &win.window_title) {
+                return Ok(None);
+            }
+            if let Some(frame) =
+                crate::macos_ffi::macos_capture_window_bgra(win.window_id, self.max_dimension)
+            {
+                let raw = frame.as_bytes();
+                let w = frame.width();
+                let h = frame.height();
+                let stride = frame.bytes_per_row();
+                let is_bgra = frame.is_bgra();
+                let image_hash = compute_dhash_strided_pixels(raw, w, h, 4, stride, is_bgra);
+                return self
+                    .encode_captured_pixels(raw, w, h, stride, is_bgra, image_hash)
+                    .map(Some);
+            }
+            let raw_windows =
+                xcap::Window::all().context("failed to enumerate windows via xcap")?;
+            let chosen = raw_windows
+                .into_iter()
+                .find(|w| w.id().ok() == Some(win.window_id))
+                .ok_or_else(|| anyhow!("target window not found for capture"))?;
+            let rgba = chosen
+                .capture_image()
+                .context("failed to capture target window image")?;
+            let (orig_w, orig_h) = rgba.dimensions();
+            let raw = rgba.as_raw();
+            let stride = orig_w as usize * 4;
+            let image_hash = compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
+            return self
+                .encode_captured_pixels(raw, orig_w, orig_h, stride, false, image_hash)
+                .map(Some);
+        }
+
         let chosen = Self::find_target_window(target_pid, app_name_hint, title_hint)?;
         let live_app = chosen.app_name().unwrap_or_default();
         let live_title = chosen.title().unwrap_or_default();
@@ -582,7 +1001,7 @@ impl DefaultScreenCapturer {
     }
 
     /// Privacy-guarded pure-in-memory target window capture for on-demand OCR.
-    /// Evaluates `allow(live_app, live_title)` on the matched `xcap::Window` before reading pixels
+    /// Evaluates `allow(live_app, live_title)` on the matched window before reading pixels
     /// and NEVER falls back to capturing the full display if window capture fails or is blocked.
     pub fn capture_target_window_jpeg_in_memory_guarded<F>(
         &self,
@@ -594,6 +1013,32 @@ impl DefaultScreenCapturer {
     where
         F: FnMut(&str, &str) -> bool,
     {
+        #[cfg(target_os = "macos")]
+        if let Some(win) = Self::find_target_window_macos(target_pid, app_name_hint, title_hint) {
+            if !allow(&win.app_name, &win.window_title) {
+                return Ok(None);
+            }
+            if let Some(frame) =
+                crate::macos_ffi::macos_capture_window_bgra(win.window_id, self.max_dimension)
+            {
+                let raw = frame.as_bytes();
+                let w = frame.width();
+                let h = frame.height();
+                let stride = frame.bytes_per_row();
+                let is_bgra = frame.is_bgra();
+                let (rgb, width, height) = downsample_strided_pixels_to_rgb(
+                    raw,
+                    w,
+                    h,
+                    4,
+                    stride,
+                    is_bgra,
+                    self.max_dimension,
+                );
+                return encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality).map(Some);
+            }
+        }
+
         let chosen = Self::find_target_window(target_pid, app_name_hint, title_hint)?;
         let live_app = chosen.app_name().unwrap_or_default();
         let live_title = chosen.title().unwrap_or_default();
@@ -697,19 +1142,36 @@ fn active_window_center(active_window: Option<&ActiveWindowInfo>) -> Option<(f64
 
 impl ScreenCapturer for DefaultScreenCapturer {
     fn capture_active(&self, active_window: Option<&ActiveWindowInfo>) -> Result<CapturedFrame> {
+        self.capture_active_with_exclusions(active_window, &[])
+    }
+
+    fn capture_active_with_exclusions(
+        &self,
+        active_window: Option<&ActiveWindowInfo>,
+        excluded: &[ExcludedWindow],
+    ) -> Result<CapturedFrame> {
         #[cfg(target_os = "macos")]
-        if let Some(frame) = crate::macos_ffi::macos_capture_display_bgra(
-            active_window_center(active_window),
-            self.max_dimension,
-        ) {
-            let raw = frame.as_bytes();
-            let orig_w = frame.width();
-            let orig_h = frame.height();
-            let stride = frame.bytes_per_row();
-            let is_bgra = frame.is_bgra();
-            let image_hash =
-                compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, is_bgra);
-            return self.encode_captured_pixels(raw, orig_w, orig_h, stride, is_bgra, image_hash);
+        {
+            let excluded_ids: Vec<u32> = excluded
+                .iter()
+                .map(|w| w.window_id)
+                .filter(|&id| id != 0)
+                .collect();
+            if let Some(frame) = crate::macos_ffi::macos_capture_display_bgra_excluding(
+                active_window_center(active_window),
+                self.max_dimension,
+                &excluded_ids,
+            ) {
+                let raw = frame.as_bytes();
+                let orig_w = frame.width();
+                let orig_h = frame.height();
+                let stride = frame.bytes_per_row();
+                let is_bgra = frame.is_bgra();
+                let image_hash =
+                    compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, is_bgra);
+                return self
+                    .encode_captured_pixels(raw, orig_w, orig_h, stride, is_bgra, image_hash);
+            }
         }
 
         let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;
@@ -717,12 +1179,29 @@ impl ScreenCapturer for DefaultScreenCapturer {
             return Err(anyhow!("no displays found"));
         }
         let chosen = select_monitor(&monitors, active_window);
-        let rgba = chosen
+        let mut rgba = chosen
             .capture_image()
             .context("failed to capture display image (check Screen Recording permission)")?;
         let (orig_w, orig_h) = rgba.dimensions();
-        let raw = rgba.as_raw();
         let stride = orig_w as usize * 4;
+        if !excluded.is_empty() {
+            let mx = chosen.x().unwrap_or(0);
+            let my = chosen.y().unwrap_or(0);
+            let mw = chosen.width().unwrap_or(orig_w);
+            let mh = chosen.height().unwrap_or(orig_h);
+            mask_excluded_window_rects(
+                rgba.as_mut(),
+                orig_w,
+                orig_h,
+                stride,
+                mx,
+                my,
+                mw,
+                mh,
+                excluded,
+            );
+        }
+        let raw = rgba.as_raw();
         let image_hash = compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
         self.encode_captured_pixels(raw, orig_w, orig_h, stride, false, image_hash)
     }
@@ -733,10 +1212,25 @@ impl ScreenCapturer for DefaultScreenCapturer {
         prev_hash: Option<u64>,
         hash_threshold: u32,
     ) -> Result<CaptureProbe> {
+        self.capture_if_changed_with_exclusions(active_window, prev_hash, hash_threshold, &[])
+    }
+
+    fn capture_if_changed_with_exclusions(
+        &self,
+        active_window: Option<&ActiveWindowInfo>,
+        prev_hash: Option<u64>,
+        hash_threshold: u32,
+        excluded: &[ExcludedWindow],
+    ) -> Result<CaptureProbe> {
         #[cfg(target_os = "macos")]
         {
             const TIER0_PROBE_MAX_DIM: u32 = 128;
             let center = active_window_center(active_window);
+            let excluded_ids: Vec<u32> = excluded
+                .iter()
+                .map(|w| w.window_id)
+                .filter(|&id| id != 0)
+                .collect();
 
             // Fast Tier-0 change probe: capture a tiny 128px GPU-downscaled frame (~64 KB vs
             // ~10.5 MB full-res) whenever we have a prior hash so unchanged background polls avoid
@@ -744,9 +1238,11 @@ impl ScreenCapturer for DefaultScreenCapturer {
             let mut probe_hash_override: Option<u64> = None;
             if let Some(prev) = prev_hash {
                 if self.max_dimension > TIER0_PROBE_MAX_DIM {
-                    if let Some(probe) =
-                        crate::macos_ffi::macos_capture_display_bgra(center, TIER0_PROBE_MAX_DIM)
-                    {
+                    if let Some(probe) = crate::macos_ffi::macos_capture_display_bgra_excluding(
+                        center,
+                        TIER0_PROBE_MAX_DIM,
+                        &excluded_ids,
+                    ) {
                         let p_hash = compute_dhash_strided_pixels(
                             probe.as_bytes(),
                             probe.width(),
@@ -769,9 +1265,11 @@ impl ScreenCapturer for DefaultScreenCapturer {
                 }
             }
 
-            if let Some(frame) =
-                crate::macos_ffi::macos_capture_display_bgra(center, self.max_dimension)
-            {
+            if let Some(frame) = crate::macos_ffi::macos_capture_display_bgra_excluding(
+                center,
+                self.max_dimension,
+                &excluded_ids,
+            ) {
                 let raw = frame.as_bytes();
                 let w = frame.width();
                 let h = frame.height();
@@ -806,12 +1304,29 @@ impl ScreenCapturer for DefaultScreenCapturer {
             return Err(anyhow!("no displays found"));
         }
         let chosen = select_monitor(&monitors, active_window);
-        let rgba = chosen
+        let mut rgba = chosen
             .capture_image()
             .context("failed to capture display image (check Screen Recording permission)")?;
         let (orig_w, orig_h) = rgba.dimensions();
-        let raw = rgba.as_raw();
         let stride = orig_w as usize * 4;
+        if !excluded.is_empty() {
+            let mx = chosen.x().unwrap_or(0);
+            let my = chosen.y().unwrap_or(0);
+            let mw = chosen.width().unwrap_or(orig_w);
+            let mh = chosen.height().unwrap_or(orig_h);
+            mask_excluded_window_rects(
+                rgba.as_mut(),
+                orig_w,
+                orig_h,
+                stride,
+                mx,
+                my,
+                mw,
+                mh,
+                excluded,
+            );
+        }
+        let raw = rgba.as_raw();
         let image_hash = compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
 
         if let Some(prev) = prev_hash {
@@ -835,22 +1350,38 @@ pub fn capture_screen_png(
     active_window: Option<&ActiveWindowInfo>,
     max_dimension: u32,
 ) -> Result<(Vec<u8>, u32, u32, Option<String>)> {
+    capture_screen_png_excluding(active_window, max_dimension, &[])
+}
+
+pub fn capture_screen_png_excluding(
+    active_window: Option<&ActiveWindowInfo>,
+    max_dimension: u32,
+    excluded: &[ExcludedWindow],
+) -> Result<(Vec<u8>, u32, u32, Option<String>)> {
     #[cfg(target_os = "macos")]
-    let macos_rgb = crate::macos_ffi::macos_capture_display_bgra(
-        active_window_center(active_window),
-        max_dimension,
-    )
-    .map(|frame| {
-        downsample_strided_pixels_to_rgb(
-            frame.as_bytes(),
-            frame.width(),
-            frame.height(),
-            4,
-            frame.bytes_per_row(),
-            frame.is_bgra(),
+    let macos_rgb = {
+        let excluded_ids: Vec<u32> = excluded
+            .iter()
+            .map(|w| w.window_id)
+            .filter(|&id| id != 0)
+            .collect();
+        crate::macos_ffi::macos_capture_display_bgra_excluding(
+            active_window_center(active_window),
             max_dimension,
+            &excluded_ids,
         )
-    });
+        .map(|frame| {
+            downsample_strided_pixels_to_rgb(
+                frame.as_bytes(),
+                frame.width(),
+                frame.height(),
+                4,
+                frame.bytes_per_row(),
+                frame.is_bgra(),
+                max_dimension,
+            )
+        })
+    };
     #[cfg(not(target_os = "macos"))]
     let macos_rgb: Option<(Vec<u8>, u32, u32)> = None;
 
@@ -862,10 +1393,27 @@ pub fn capture_screen_png(
             return Err(anyhow!("no displays found"));
         }
         let chosen = select_monitor(&monitors, active_window);
-        let rgba = chosen
+        let mut rgba = chosen
             .capture_image()
             .context("failed to capture display image (check Screen Recording permission)")?;
         let (orig_w, orig_h) = rgba.dimensions();
+        if !excluded.is_empty() {
+            let mx = chosen.x().unwrap_or(0);
+            let my = chosen.y().unwrap_or(0);
+            let mw = chosen.width().unwrap_or(orig_w);
+            let mh = chosen.height().unwrap_or(orig_h);
+            mask_excluded_window_rects(
+                rgba.as_mut(),
+                orig_w,
+                orig_h,
+                orig_w as usize * 4,
+                mx,
+                my,
+                mw,
+                mh,
+                excluded,
+            );
+        }
         downsample_pixels_to_rgb(rgba.as_raw(), orig_w, orig_h, 4, max_dimension)
     };
 
@@ -887,10 +1435,10 @@ pub fn capture_screen_png(
         .unwrap_or_else(std::env::temp_dir)
         .join(shared_types::brand::APP_SLUG)
         .join("snapshots");
-    let saved_path = if std::fs::create_dir_all(&snapshot_dir).is_ok() {
+    let saved_path = if create_private_dir_all(&snapshot_dir).is_ok() {
         let latest = snapshot_dir.join("latest.png");
         let latest_tmp = snapshot_dir.join(format!(".latest-{}.png.tmp", uuid::Uuid::new_v4()));
-        if std::fs::write(&latest_tmp, &png_bytes).is_ok()
+        if write_private_bytes(&latest_tmp, &png_bytes).is_ok()
             && std::fs::rename(&latest_tmp, &latest).is_ok()
         {
             Some(latest.to_string_lossy().into_owned())
@@ -909,24 +1457,40 @@ pub fn capture_screen_png(
 /// BGRA/RGBA->440px RGB via integer bilinear interpolation (zero intermediate full-res copies,
 /// no disk I/O, no full-res encode, no OCR).
 pub fn capture_fast_preview(active_window: Option<&ActiveWindowInfo>) -> Result<(String, u32, u32)> {
+    capture_fast_preview_excluding(active_window, &[])
+}
+
+pub fn capture_fast_preview_excluding(
+    active_window: Option<&ActiveWindowInfo>,
+    excluded: &[ExcludedWindow],
+) -> Result<(String, u32, u32)> {
     #[cfg(target_os = "macos")]
-    if let Some(frame) =
-        crate::macos_ffi::macos_capture_display_bgra(active_window_center(active_window), 440)
     {
-        let orig_w = frame.orig_width();
-        let orig_h = frame.orig_height();
-        let (thumb_rgb, tw, th) = downsample_strided_pixels_to_rgb(
-            frame.as_bytes(),
-            frame.width(),
-            frame.height(),
-            4,
-            frame.bytes_per_row(),
-            frame.is_bgra(),
+        let excluded_ids: Vec<u32> = excluded
+            .iter()
+            .map(|w| w.window_id)
+            .filter(|&id| id != 0)
+            .collect();
+        if let Some(frame) = crate::macos_ffi::macos_capture_display_bgra_excluding(
+            active_window_center(active_window),
             440,
-        );
-        let thumb_b64 = encode_rgb_jpeg_base64(&thumb_rgb, tw, th, 72)
-            .ok_or_else(|| anyhow!("failed to encode preview thumbnail"))?;
-        return Ok((thumb_b64, orig_w, orig_h));
+            &excluded_ids,
+        ) {
+            let orig_w = frame.orig_width();
+            let orig_h = frame.orig_height();
+            let (thumb_rgb, tw, th) = downsample_strided_pixels_to_rgb(
+                frame.as_bytes(),
+                frame.width(),
+                frame.height(),
+                4,
+                frame.bytes_per_row(),
+                frame.is_bgra(),
+                440,
+            );
+            let thumb_b64 = encode_rgb_jpeg_base64(&thumb_rgb, tw, th, 72)
+                .ok_or_else(|| anyhow!("failed to encode preview thumbnail"))?;
+            return Ok((thumb_b64, orig_w, orig_h));
+        }
     }
 
     let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;
@@ -935,10 +1499,27 @@ pub fn capture_fast_preview(active_window: Option<&ActiveWindowInfo>) -> Result<
     }
 
     let chosen = select_monitor(&monitors, active_window);
-    let rgba = chosen
+    let mut rgba = chosen
         .capture_image()
         .context("failed to capture display image (check Screen Recording permission)")?;
     let (orig_w, orig_h) = rgba.dimensions();
+    if !excluded.is_empty() {
+        let mx = chosen.x().unwrap_or(0);
+        let my = chosen.y().unwrap_or(0);
+        let mw = chosen.width().unwrap_or(orig_w);
+        let mh = chosen.height().unwrap_or(orig_h);
+        mask_excluded_window_rects(
+            rgba.as_mut(),
+            orig_w,
+            orig_h,
+            orig_w as usize * 4,
+            mx,
+            my,
+            mw,
+            mh,
+            excluded,
+        );
+    }
     let (thumb_rgb, tw, th) = downsample_pixels_to_rgb(rgba.as_raw(), orig_w, orig_h, 4, 440);
     let thumb_b64 = encode_rgb_jpeg_base64(&thumb_rgb, tw, th, 72)
         .ok_or_else(|| anyhow!("failed to encode preview thumbnail"))?;
@@ -1512,6 +2093,88 @@ mod tests {
         println!(
             "BENCH Downsample 5K->1280 RGB: old={old_ds_ms:.2}ms new={new_ds_ms:.2}ms speedup={:.1}x (lens={len_old}/{len_new})",
             old_ds_ms / new_ds_ms.max(1e-6)
+        );
+    }
+
+    #[test]
+    fn mask_excluded_window_rects_handles_hidpi_and_offset_display() {
+        // Simulated 2x Retina display at logical (-100, 0, 20x10) => framebuffer 40x20.
+        let (fw, fh) = (40u32, 20u32);
+        let mut pixels = vec![200u8; (fw * fh * 4) as usize];
+        let excluded = [ExcludedWindow {
+            window_id: 42,
+            x: -95, // logical offset +5 => pixel x=10
+            y: 2,   // logical offset +2 => pixel y=4
+            width: 5,  // pixel x=10..20
+            height: 4, // pixel y=4..12
+        }];
+        mask_excluded_window_rects(
+            &mut pixels,
+            fw,
+            fh,
+            fw as usize * 4,
+            -100,
+            0,
+            20,
+            10,
+            &excluded,
+        );
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * fw as usize + x) * 4;
+            [pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]]
+        };
+        assert_eq!(px_at(10, 4), [18, 18, 22, 255]);
+        assert_eq!(px_at(19, 11), [18, 18, 22, 255]);
+        assert_eq!(px_at(9, 4), [200, 200, 200, 200]);
+        assert_eq!(px_at(20, 11), [200, 200, 200, 200]);
+        assert_eq!(px_at(15, 12), [200, 200, 200, 200]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "live macOS WindowServer benchmark"]
+    fn bench_macos_list_visible_windows() {
+        use std::time::Instant;
+
+        let t_old = Instant::now();
+        let xcap_wins = xcap::Window::all().expect("xcap::Window::all");
+        let raw_monitors = xcap::Monitor::all().unwrap_or_default();
+        let monitors = snapshot_monitors(&raw_monitors);
+        let old_list: Vec<VisibleWindowInfo> = xcap_wins
+            .iter()
+            .filter_map(|w| visible_window_from_xcap(w, &monitors, None))
+            .collect();
+        let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
+
+        let t_new = Instant::now();
+        let new_list = list_visible_windows(None).expect("list_visible_windows");
+        let new_ms = t_new.elapsed().as_secs_f64() * 1000.0;
+
+        let t_raw = Instant::now();
+        let raw_native = crate::macos_ffi::macos_list_visible_windows().unwrap_or_default();
+        let raw_ms = t_raw.elapsed().as_secs_f64() * 1000.0;
+
+        let t_mon = Instant::now();
+        let raw_m = xcap::Monitor::all().unwrap_or_default();
+        let _ = snapshot_monitors(&raw_m);
+        let mon_ms = t_mon.elapsed().as_secs_f64() * 1000.0;
+
+        let t_warm = Instant::now();
+        for _ in 0..5 {
+            let _ = list_visible_windows(None).expect("warm list_visible_windows");
+        }
+        let warm_avg_ms = t_warm.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        println!(
+            "BENCH list_visible_windows: old_xcap={old_ms:.2}ms ({} wins) new_cold={new_ms:.2}ms ({} wins) warm_avg={warm_avg_ms:.2}ms (raw_native={raw_ms:.2}ms [{}], monitors={mon_ms:.2}ms) speedup={:.1}x",
+            old_list.len(),
+            new_list.len(),
+            raw_native.len(),
+            old_ms / warm_avg_ms.max(0.01)
+        );
+        assert!(
+            warm_avg_ms < old_ms,
+            "native single-pass list_visible_windows ({warm_avg_ms:.2}ms) should be faster than xcap ({old_ms:.2}ms)"
         );
     }
 }

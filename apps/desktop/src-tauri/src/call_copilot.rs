@@ -657,6 +657,24 @@ pub(crate) fn spawn_speaker_model_ensure(state: AppState) {
     });
 }
 
+fn is_remote_cloud_stt(stt_cfg: &shared_types::SttConfig) -> bool {
+    match stt_cfg.provider {
+        SttProviderKind::Deepgram => true,
+        SttProviderKind::OpenAiCompatible => {
+            let base = stt_cfg
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://api.openai.com/v1");
+            !agent_bus::is_local_endpoint(base)
+        }
+        SttProviderKind::LocalWhisper
+        | SttProviderKind::AppleSpeech
+        | SttProviderKind::LocalWhisperCli => false,
+    }
+}
+
 pub(crate) fn spawn_call_audio_consumer(state: AppState) {
     let mut seg_rx = state.sys_audio.subscribe_pcm_segments();
     tauri::async_runtime::spawn(async move {
@@ -683,6 +701,17 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                 continue;
             }
             let stt_cfg = state.settings.read().stt.clone();
+            let explicit_recording = state.call_mode_active.load(Ordering::Relaxed)
+                || state.store.active_pinned_session().is_some();
+            if !explicit_recording && is_remote_cloud_stt(&stt_cfg) {
+                // Never silently stream passive background Dashcam system audio to a remote
+                // cloud STT provider; background system-audio transcription stays local-only
+                // unless the user explicitly started Record / Call Mode or a pinned session.
+                state
+                    .last_finalized_sys_epoch
+                    .fetch_max(epoch, Ordering::SeqCst);
+                continue;
+            }
             if stt_cfg.provider == SttProviderKind::LocalWhisper {
                 // Yield Metal GPU & `large-v3-turbo` mutex to active foreground dictation so live
                 // voice typing stays fast while system audio is being transcribed in the background.
@@ -1440,7 +1469,10 @@ pub(crate) fn spawn_call_copilot_assist(state: AppState, mode: String, flagged_e
         let formatted_transcript = format_transcript_for_prompt(&transcripts, 16_000);
         if !formatted_transcript.is_empty() {
             user_text.push_str("\n\n[Recording Transcript (oldest → newest)]\n");
-            user_text.push_str(&formatted_transcript);
+            user_text.push_str(&shared_types::redact::wrap_untrusted_context(
+                "recording_transcript",
+                &formatted_transcript,
+            ));
         } else {
             user_text.push_str("\n\n[Recording Transcript]\n(No audio transcribed yet — answer based on the visible screen context.)");
         }
@@ -1448,14 +1480,23 @@ pub(crate) fn spawn_call_copilot_assist(state: AppState, mode: String, flagged_e
         if let Some(snap) = snapshot_opt.as_ref() {
             if !snap.combined_text.trim().is_empty() {
                 let truncated: String = snap.combined_text.chars().take(2400).collect();
-                user_text.push_str(&format!(
-                    "\n\n[Visible Screen ({} — {})]\n{}",
+                let screen_body = format!(
+                    "App: {} — {}\n{}",
                     snap.window.app_name, snap.window.window_title, truncated
+                );
+                user_text.push_str("\n\n[Visible Screen]\n");
+                user_text.push_str(&shared_types::redact::wrap_untrusted_context(
+                    "visible_screen",
+                    &screen_body,
                 ));
             }
         }
 
-        let (_, system_prompt, _) = resolve_preset(&settings, Some("call-copilot"));
+        let (_, base_system_prompt, _) = resolve_preset(&settings, Some("call-copilot"));
+        let system_prompt = format!(
+            "{base_system_prompt}\n\n{}",
+            shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+        );
         let (image_base64, image_mime) = if let Some(f) = frame_opt {
             tokio::task::spawn_blocking(move || (Some(f.to_base64()), f.mime_type))
                 .await
@@ -1696,20 +1737,32 @@ pub(crate) fn spawn_call_transcript_inspect(
                 })
                 .collect();
             user_text.push_str("\n\n[Surrounding Call Context (oldest → newest)]\n");
-            user_text.push_str(&lines.join("\n"));
+            user_text.push_str(&shared_types::redact::wrap_untrusted_context(
+                "surrounding_call_context",
+                &lines.join("\n"),
+            ));
         }
 
         if let Some(snap) = snapshot_opt.as_ref() {
             if !snap.combined_text.trim().is_empty() {
                 let truncated: String = snap.combined_text.chars().take(2400).collect();
-                user_text.push_str(&format!(
-                    "\n\n[Visible Screen ({} — {})]\n{}",
+                let screen_body = format!(
+                    "App: {} — {}\n{}",
                     snap.window.app_name, snap.window.window_title, truncated
+                );
+                user_text.push_str("\n\n[Visible Screen]\n");
+                user_text.push_str(&shared_types::redact::wrap_untrusted_context(
+                    "visible_screen",
+                    &screen_body,
                 ));
             }
         }
 
-        let system_prompt = spec.system_prompt.to_string();
+        let system_prompt = format!(
+            "{}\n\n{}",
+            spec.system_prompt,
+            shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+        );
 
         let (image_base64, image_mime) = if let Some(f) = frame_opt {
             tokio::task::spawn_blocking(move || (Some(f.to_base64()), f.mime_type))
@@ -2167,13 +2220,38 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
 
         let st_for_cap = state.clone();
         let capture_cb = Arc::new(move || {
-            let (snap, frame, _) = collect_now(&st_for_cap, true)?;
+            let (snap, frame, _) = collect_now_with_options(&st_for_cap, true, None, 1440, 80)?;
             Ok((snap, frame))
         });
+        let st_for_cap_ocr = state.clone();
+        let capture_with_ocr_cb: agent_bus::CaptureActiveOptionsCallback =
+            Arc::new(move |run_ocr| {
+                let (snap, frame, _) =
+                    collect_now_with_options(&st_for_cap_ocr, true, Some(run_ocr), 1440, 80)?;
+                Ok((snap, frame))
+            });
         let st_for_list = state.clone();
         let list_windows_cb = Arc::new(move || {
             let privacy = st_for_list.settings.read().privacy.clone();
             agent_bus::list_visible_windows_with_privacy(&privacy)
+        });
+        let st_for_summary = state.clone();
+        let visible_summary_cb: agent_bus::VisibleSummaryCallback = Arc::new(move || {
+            let privacy = st_for_summary.settings.read().privacy.clone();
+            let windows = st_for_summary.computer_activity.read().visible_windows.clone();
+            windows
+                .into_iter()
+                .filter(|w| {
+                    let info = shared_types::ActiveWindowInfo {
+                        app_name: w.app_name.clone(),
+                        bundle_id: w.bundle_id.clone(),
+                        window_title: w.window_title.clone(),
+                        pid: w.pid,
+                        ..Default::default()
+                    };
+                    context_engine::PrivacyGuard::check(&info, &privacy).is_none()
+                })
+                .collect()
         });
         let st_for_win_cap = state.clone();
         let capture_window_cb = Arc::new(move |selector| {
@@ -2189,14 +2267,18 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
             )
         });
         let bus_state = BusServerState::new(
-            state.mcp_token.clone(),
+            state.mcp_token.read().clone(),
             state.store.clone(),
             state.cards.clone(),
             state.events_tx.clone(),
             Some(capture_cb),
         )
+        .with_shared_token(state.mcp_token.clone())
+        .with_active_capture_with_ocr(capture_with_ocr_cb)
         .with_window_capture_callbacks(list_windows_cb, capture_window_cb)
+        .with_visible_summary_callback(visible_summary_cb)
         .with_clips_dir(state.mcp_clips_dir.clone())
+        .with_mcp_usage(state.mcp_usage.clone())
         .with_tool_runtime(
             state.tool_registry.clone(),
             state.tool_tokens.clone(),
@@ -2349,4 +2431,35 @@ pub(crate) async fn toggle_call_mic_internal(state: &AppState) -> Result<bool, S
     );
     crate::always_on_voice::emit_always_on_voice_status(state);
     Ok(next)
+}
+
+#[cfg(test)]
+mod egress_tests {
+    use super::is_remote_cloud_stt;
+    use shared_types::{SttConfig, SttProviderKind};
+
+    #[test]
+    fn classifies_local_vs_remote_cloud_stt_for_passive_dashcam_guard() {
+        let mut cfg = SttConfig {
+            provider: SttProviderKind::LocalWhisper,
+            ..Default::default()
+        };
+        assert!(!is_remote_cloud_stt(&cfg));
+
+        cfg.provider = SttProviderKind::AppleSpeech;
+        assert!(!is_remote_cloud_stt(&cfg));
+
+        cfg.provider = SttProviderKind::Deepgram;
+        assert!(is_remote_cloud_stt(&cfg));
+
+        cfg.provider = SttProviderKind::OpenAiCompatible;
+        cfg.base_url = None;
+        assert!(is_remote_cloud_stt(&cfg));
+
+        cfg.base_url = Some("http://127.0.0.1:8080/v1".to_string());
+        assert!(!is_remote_cloud_stt(&cfg));
+
+        cfg.base_url = Some("https://api.groq.com/openai/v1".to_string());
+        assert!(is_remote_cloud_stt(&cfg));
+    }
 }

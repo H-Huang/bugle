@@ -139,28 +139,37 @@ pub async fn freeze_flag_snapshot(
     let call_mode_active = state.call_mode_active.load(Ordering::Relaxed);
     let call_mic_active = state.call_mic_active.load(Ordering::Relaxed);
     let mirror_record = call_mode_active || excerpt.is_some();
+    let privacy_paused = state.audio.is_dev_ring_privacy_paused()
+        || state.focused_window_redaction.read().is_some()
+        || perception::is_secure_event_input_enabled();
 
     let audio = state.audio.clone();
     let sys_audio = state.sys_audio.clone();
-    let (raw_pcm_16k, sys_pcm_16k) = tokio::task::spawn_blocking(move || {
-        let raw = audio
-            .snapshot_dev_ring_tail(max_samples)
-            .ok()
-            .filter(|p| !p.is_empty());
-        let sys = if mirror_record {
-            sys_audio
-                .snapshot_recent_pcm_16khz(max_samples)
+    let (raw_pcm_16k, sys_pcm_16k) = if privacy_paused {
+        (None, None)
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let raw = audio
+                .snapshot_dev_ring_tail(max_samples)
                 .ok()
-                .filter(|p| !p.is_empty())
-        } else {
-            None
-        };
-        (raw, sys)
-    })
-    .await
-    .unwrap_or((None, None));
+                .filter(|p| !p.is_empty());
+            let sys = if mirror_record {
+                sys_audio
+                    .snapshot_recent_pcm_16khz(max_samples)
+                    .ok()
+                    .filter(|p| !p.is_empty())
+            } else {
+                None
+            };
+            (raw, sys)
+        })
+        .await
+        .unwrap_or((None, None))
+    };
 
-    let live_trace = {
+    let live_trace = if privacy_paused {
+        None
+    } else {
         let guard = state.live_dictation.lock();
         guard.as_ref().map(|sess| {
             let engine = sess.engine_snapshot.lock().clone();
@@ -173,7 +182,9 @@ pub async fn freeze_flag_snapshot(
         })
     };
 
-    let (card_id, trace, fallback_proc_pcm_16k) = if let Some((cid, tr)) = live_trace {
+    let (card_id, trace, fallback_proc_pcm_16k) = if privacy_paused {
+        (None, None, None)
+    } else if let Some((cid, tr)) = live_trace {
         (cid, Some(tr), None)
     } else {
         let recent = state.recent_dictation_repros.lock().last().cloned();
@@ -342,8 +353,9 @@ pub async fn persist_frozen_flag(
     let trigger = frozen.trigger;
 
     let note_for_dev = cleaned_note.clone();
+    let store_for_dev = state.store.clone();
     let summary = tokio::task::spawn_blocking(move || {
-        save_dev_flag_bundle(
+        let summary = save_dev_flag_bundle(
             &dev_recorder_dir(),
             DevFlagInput {
                 trigger,
@@ -360,7 +372,62 @@ pub async fn persist_frozen_flag(
                 corrected_text: None,
                 edit_diff: None,
             },
-        )
+        )?;
+        let flag_ts_ms = chrono::Utc::now().timestamp_millis();
+        let flag_app = frozen
+            .window
+            .as_ref()
+            .map(|w| w.app_name.clone())
+            .or_else(|| frozen.trace.as_ref().map(|t| t.app_name.clone()));
+        let flag_ctx = frozen
+            .window
+            .as_ref()
+            .and_then(|w| w.context_label.clone());
+        let flag_typed = frozen
+            .trace
+            .as_ref()
+            .map(|t| t.typed_text.clone())
+            .filter(|s| !s.trim().is_empty());
+        let _ = store_for_dev.record_dev_flag_row(&crate::DevFlagRow {
+            id: summary.id.clone(),
+            ts_ms: flag_ts_ms,
+            trigger: trigger.to_string(),
+            app_name: flag_app.clone(),
+            context_label: flag_ctx.clone(),
+            card_id: frozen.card_id.clone(),
+            typed_text: flag_typed.clone(),
+            corrected_text: None,
+            note: note_for_dev.clone(),
+            stt_model: frozen.settings.stt.model.clone(),
+            vad_threshold: frozen.settings.stt.vad_threshold,
+            raw_rms: None,
+            processed_rms: None,
+            audio_secs: summary.audio_seconds,
+            flag_dir: summary.flag_dir.clone(),
+            git_head: crate::current_git_head_cached(),
+            status: "open".to_string(),
+        });
+        let _ = store_for_dev.record_work_event(&context_engine::WorkEventInput {
+            ts_ms: flag_ts_ms,
+            kind: "flag".to_string(),
+            source: trigger.to_string(),
+            app_name: flag_app.unwrap_or_else(|| shared_types::brand::APP_NAME.to_string()),
+            window_title: frozen.window.as_ref().map(|w| w.window_title.clone()),
+            context_label: flag_ctx,
+            url: frozen.window.as_ref().and_then(|w| w.url.clone()),
+            workspace_project: frozen
+                .window
+                .as_ref()
+                .and_then(context_engine::extract_workspace_project),
+            trigger_action: Some(trigger.to_string()),
+            summary: note_for_dev
+                .or(flag_typed)
+                .unwrap_or_else(|| format!("Voice flag ({trigger})")),
+            ref_table: Some("dev_flags".to_string()),
+            ref_id: Some(summary.id.clone()),
+            metadata: serde_json::json!({ "flagDir": summary.flag_dir }),
+        });
+        Ok::<_, std::io::Error>(summary)
     })
     .await
     .map_err(|e| format!("dev flag worker error: {e}"))?

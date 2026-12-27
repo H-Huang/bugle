@@ -32,6 +32,46 @@ pub struct PruneReport {
     pub freed_bytes: u64,
 }
 
+/// Strips boilerplate metadata/section headers (`Active App:`, `URL:`, `--- OCR Text ---`, etc.)
+/// from `combined_text` and collapses whitespace into a concise, high-signal single-line excerpt.
+pub fn clean_screen_excerpt(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("active app:")
+            || lower.starts_with("window:")
+            || lower.starts_with("url:")
+            || lower == "--- accessibility text ---"
+            || lower == "--- ocr text ---"
+            || lower == "--- selected text ---"
+        {
+            continue;
+        }
+        let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            parts.push(collapsed);
+        }
+        if parts.iter().map(|p| p.len() + 3).sum::<usize>() > max_chars.saturating_mul(2) {
+            break;
+        }
+    }
+    let joined = parts.join(" · ");
+    let mut chars = joined.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", taken.trim_end())
+    } else {
+        taken
+    }
+}
+
 pub struct ContextStore {
     max_snapshots: usize,
     max_transcripts: usize,
@@ -384,7 +424,8 @@ impl ContextStore {
         json.and_then(|j| serde_json::from_str(&j).ok())
     }
 
-    pub fn push_transcript(&self, segment: TranscriptSegment) {
+    pub fn push_transcript(&self, mut segment: TranscriptSegment) {
+        segment.text = shared_types::redact::redact_secrets_and_pii(&segment.text);
         {
             let mut guard = self.transcripts.write();
             if guard.len() >= self.max_transcripts {
@@ -889,7 +930,7 @@ impl ContextStore {
             let excerpt: String = if s.redacted {
                 "[Redacted by PrivacyGuard]".to_string()
             } else {
-                s.combined_text.chars().take(240).collect()
+                clean_screen_excerpt(&s.combined_text, 220)
             };
             items.push((
                 ts_ms,
@@ -1498,6 +1539,210 @@ impl ContextStore {
             max_disk_mb: settings.max_disk_mb,
         }
     }
+
+    pub fn record_dev_utterance_row(
+        &self,
+        row: &super::dev_telemetry::DevUtteranceRow,
+    ) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::dev_telemetry::insert_dev_utterance(&conn, row)?;
+        Ok(())
+    }
+
+    pub fn record_dev_friction_signal_row(
+        &self,
+        row: &super::dev_telemetry::DevFrictionSignalRow,
+    ) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::dev_telemetry::insert_dev_friction_signal(&conn, row)?;
+        Ok(())
+    }
+
+    pub fn record_dev_flag_row(
+        &self,
+        row: &super::dev_telemetry::DevFlagRow,
+    ) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::dev_telemetry::insert_dev_flag(&conn, row)?;
+        Ok(())
+    }
+
+    /// Prunes baseline `dev_utterances`, implicit `dev_friction_signals`, and unapproved
+    /// `work_episodes`/`work_events` older than `max_age_days` while preserving explicit
+    /// `dev_flags` and `'approved'` episodes permanently.
+    pub fn prune_dev_telemetry_older_than(
+        &self,
+        max_age_days: u64,
+    ) -> anyhow::Result<(usize, usize)> {
+        let cutoff_ms = Utc::now().timestamp_millis()
+            - (max_age_days.clamp(1, 3650) as i64).saturating_mul(86_400_000);
+        let conn = self.db.lock();
+        let pruned = super::dev_telemetry::prune_dev_telemetry(&conn, cutoff_ms)?;
+        let _ = super::work_traces::prune_work_traces(&conn, cutoff_ms);
+        Ok(pruned)
+    }
+
+    pub fn record_work_event(
+        &self,
+        input: &super::work_traces::WorkEventInput,
+    ) -> anyhow::Result<String> {
+        let conn = self.db.lock();
+        let mut episode_id = String::new();
+        with_immediate_tx(&conn, |tx| {
+            episode_id = super::work_traces::record_work_event(tx, input)?;
+            Ok(())
+        })?;
+        Ok(episode_id)
+    }
+
+    pub fn list_work_episodes(
+        &self,
+        share_state: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<super::work_traces::WorkEpisodeRow>> {
+        let conn = self.db.lock();
+        Ok(super::work_traces::list_work_episodes(
+            &conn,
+            share_state,
+            query,
+            limit,
+        )?)
+    }
+
+    pub fn list_work_events(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<super::work_traces::WorkEventRow>> {
+        let conn = self.db.lock();
+        Ok(super::work_traces::list_work_events(&conn, query, limit)?)
+    }
+
+    pub fn get_work_episode_detail(
+        &self,
+        episode_id: &str,
+    ) -> anyhow::Result<Option<super::work_traces::WorkEpisodeDetail>> {
+        let conn = self.db.lock();
+        Ok(super::work_traces::get_work_episode_detail(
+            &conn, episode_id,
+        )?)
+    }
+
+    pub fn update_work_episode_share_state(
+        &self,
+        episode_id: &str,
+        share_state: &str,
+        user_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let normalized = match share_state.trim().to_ascii_lowercase().as_str() {
+            "local" => "local",
+            "approved" => "approved",
+            "excluded" => "excluded",
+            other => anyhow::bail!("invalid work episode share_state: {other}"),
+        };
+        let conn = self.db.lock();
+        Ok(super::work_traces::update_work_episode_share_state(
+            &conn, episode_id, normalized, user_id,
+        )?)
+    }
+
+    pub fn preview_approved_trace_export(
+        &self,
+        user_id: Option<&str>,
+        opt_in_enabled: bool,
+        options: &super::trace_export::TraceExportOptions,
+    ) -> anyhow::Result<super::trace_export::TraceExportPreview> {
+        let conn = self.db.lock();
+        super::trace_export::preview_approved_trace_export(&conn, user_id, opt_in_enabled, options)
+    }
+
+    pub fn export_approved_work_traces(
+        &self,
+        exports_root: &std::path::Path,
+        user_id: &str,
+        auth_provider: &str,
+        options: &super::trace_export::TraceExportOptions,
+    ) -> anyhow::Result<super::trace_export::TraceExportResult> {
+        let conn = self.db.lock();
+        super::trace_export::export_approved_work_traces(
+            &conn,
+            exports_root,
+            user_id,
+            auth_provider,
+            options,
+        )
+    }
+
+    /// Aggregates dictation friction rates by app and git commit over the last `since_days`.
+    pub fn query_dev_friction_analytics(
+        &self,
+        since_days: u32,
+        recent_limit: usize,
+    ) -> anyhow::Result<super::dev_telemetry::DevFrictionAnalyticsSummary> {
+        let clamped_days = since_days.clamp(1, 365);
+        let since_ms =
+            Utc::now().timestamp_millis() - i64::from(clamped_days).saturating_mul(86_400_000);
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::query_dev_friction_analytics(
+            &conn,
+            since_ms,
+            clamped_days,
+            recent_limit,
+        )?)
+    }
+
+    pub fn memory_db_table_counts(&self) -> super::dev_telemetry::MemoryDbTableCounts {
+        let conn = self.db.lock();
+        super::dev_telemetry::query_memory_db_table_counts(&conn)
+    }
+
+    pub fn list_dev_utterances(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<super::dev_telemetry::DevUtteranceRow>> {
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::list_dev_utterances(&conn, query, limit)?)
+    }
+
+    pub fn list_dev_friction_signals(
+        &self,
+        status: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<super::dev_telemetry::DevFrictionSignalRow>> {
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::list_dev_friction_signals(
+            &conn, status, query, limit,
+        )?)
+    }
+
+    pub fn list_dev_flags(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<super::dev_telemetry::DevFlagRow>> {
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::list_dev_flags(&conn, query, limit)?)
+    }
+
+    pub fn update_dev_friction_signal_status(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> anyhow::Result<bool> {
+        let normalized = match status.trim().to_ascii_lowercase().as_str() {
+            "open" => "open",
+            "ignored" => "ignored",
+            "promoted" => "promoted",
+            other => anyhow::bail!("invalid friction signal status: {other}"),
+        };
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::update_dev_friction_signal_status(
+            &conn, id, normalized,
+        )?)
+    }
 }
 
 fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -1575,6 +1820,8 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             created_at_ms INTEGER NOT NULL
         );",
     )?;
+    super::dev_telemetry::init_dev_telemetry_schema(conn)?;
+    super::work_traces::init_work_traces_schema(conn)?;
 
     // Migration / self-healing sync: if an older build wrote to `memory_fts` without updating
     // `fts_item_map`, rebuild `fts_item_map` atomically on open so rowid lookups are always exact.
@@ -2168,5 +2415,444 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_telemetry_tables_track_rates_and_survive_dashcam_clear() {
+        use super::super::dev_telemetry::{DevFlagRow, DevFrictionSignalRow, DevUtteranceRow};
+
+        let store = ContextStore::default();
+        let now_ms = Utc::now().timestamp_millis();
+        let old_ms = now_ms - (120 * 86_400_000);
+
+        for (id, app, git, ts) in [
+            ("u1", "Antigravity", "abc1234", now_ms - 5_000),
+            ("u2", "Antigravity", "abc1234", now_ms - 4_000),
+            ("u3", "Orca", "abc1234", now_ms - 3_000),
+            ("u4", "Orca", "def5678", now_ms - 2_000),
+            ("u_old", "Antigravity", "old0000", old_ms),
+        ] {
+            store
+                .record_dev_utterance_row(&DevUtteranceRow {
+                    id: id.into(),
+                    ts_ms: ts,
+                    source: "always_on_idle_standby".into(),
+                    app_name: app.into(),
+                    context_label: None,
+                    model: "small.en".into(),
+                    raw_transcript: "hello world".into(),
+                    typed_text: Some("hello world".into()),
+                    final_text: "hello world".into(),
+                    vad_threshold: 0.015,
+                    raw_rms: Some(0.04),
+                    processed_rms: Some(0.038),
+                    audio_secs: 2.1,
+                    dropped_words: Vec::new(),
+                    anomalies: Vec::new(),
+                    clip_dir: Some(format!("clips/{id}")),
+                    git_head: Some(git.into()),
+                })
+                .expect("insert dev utterance");
+        }
+
+        store
+            .record_dev_friction_signal_row(&DevFrictionSignalRow {
+                id: "sig1".into(),
+                ts_ms: now_ms - 4_500,
+                trigger: "auto_missed_submit".into(),
+                utterance_id: Some("u1".into()),
+                app_name: "Antigravity".into(),
+                context_label: Some("repo/main".into()),
+                source: Some("always_on_idle_standby".into()),
+                typed_text: "hello world".into(),
+                typed_chars: 11,
+                delay_ms: 2_200,
+                backspaces: 0,
+                word_deletes: 0,
+                undos: 0,
+                stt_model: "small.en".into(),
+                vad_threshold: 0.015,
+                raw_rms: Some(0.04),
+                processed_rms: Some(0.038),
+                audio_secs: 15.0,
+                signal_dir: Some("signals/sig1".into()),
+                note: Some("manual Return after standby".into()),
+                git_head: Some("abc1234".into()),
+                status: "open".into(),
+            })
+            .expect("insert recent signal");
+
+        store
+            .record_dev_friction_signal_row(&DevFrictionSignalRow {
+                id: "sig_old".into(),
+                ts_ms: old_ms,
+                trigger: "auto_heavy_backspace".into(),
+                utterance_id: Some("u_old".into()),
+                app_name: "Antigravity".into(),
+                context_label: None,
+                source: Some("live_dictation".into()),
+                typed_text: "old mishear".into(),
+                typed_chars: 11,
+                delay_ms: 1_100,
+                backspaces: 6,
+                word_deletes: 0,
+                undos: 0,
+                stt_model: "small.en".into(),
+                vad_threshold: 0.015,
+                raw_rms: None,
+                processed_rms: None,
+                audio_secs: 10.0,
+                signal_dir: Some("signals/sig_old".into()),
+                note: None,
+                git_head: Some("old0000".into()),
+                status: "open".into(),
+            })
+            .expect("insert old signal");
+
+        store
+            .record_dev_flag_row(&DevFlagRow {
+                id: "flag_old".into(),
+                ts_ms: old_ms,
+                trigger: "hotkey".into(),
+                app_name: Some("Antigravity".into()),
+                context_label: None,
+                card_id: None,
+                typed_text: Some("explicit bug".into()),
+                corrected_text: None,
+                note: Some("real manual flag".into()),
+                stt_model: "small.en".into(),
+                vad_threshold: 0.015,
+                raw_rms: Some(0.05),
+                processed_rms: Some(0.05),
+                audio_secs: 30.0,
+                flag_dir: "flags/flag_old".into(),
+                git_head: Some("old0000".into()),
+                status: "open".into(),
+            })
+            .expect("insert explicit flag");
+
+        // Dashcam clear must never delete dev telemetry tables.
+        store.clear_all_unpinned();
+
+        // 90-day pruning removes old utterances and implicit signals, never explicit dev_flags.
+        let (pruned_u, pruned_s) = store
+            .prune_dev_telemetry_older_than(90)
+            .expect("prune old dev telemetry");
+        assert_eq!(pruned_u, 1);
+        assert_eq!(pruned_s, 1);
+
+        let all_summary = store
+            .query_dev_friction_analytics(365, 10)
+            .expect("query 365-day analytics");
+        assert_eq!(all_summary.total_utterances, 4);
+        assert_eq!(all_summary.total_signals, 1);
+        assert_eq!(all_summary.total_flags, 1, "explicit dev_flags survive pruning");
+        assert!((all_summary.overall_friction_rate - 0.25).abs() < 1e-6);
+
+        let agy = all_summary
+            .by_app
+            .iter()
+            .find(|b| b.key == "Antigravity")
+            .expect("Antigravity bucket");
+        assert_eq!(agy.utterances, 2);
+        assert_eq!(agy.missed_submits, 1);
+        assert!((agy.friction_rate - 0.5).abs() < 1e-6);
+
+        let commit = all_summary
+            .by_commit
+            .iter()
+            .find(|b| b.key == "abc1234")
+            .expect("commit abc1234 bucket");
+        assert_eq!(commit.utterances, 3);
+        assert_eq!(commit.total_signals, 1);
+        assert_eq!(all_summary.recent_signals.len(), 1);
+        assert_eq!(all_summary.recent_signals[0].utterance_id.as_deref(), Some("u1"));
+
+        // Table counts, filtered listing, and status triage round-trip cleanly.
+        let counts = store.memory_db_table_counts();
+        assert_eq!(counts.dev_utterances, 4);
+        assert_eq!(counts.dev_friction_signals, 1);
+        assert_eq!(counts.dev_flags, 1);
+
+        assert_eq!(
+            store
+                .list_dev_utterances(Some("Antigravity"), 20)
+                .expect("list utterances")
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .list_dev_flags(Some("explicit"), 20)
+                .expect("list flags")
+                .len(),
+            1
+        );
+        assert!(store
+            .update_dev_friction_signal_status("sig1", "promoted")
+            .expect("promote sig1"));
+        assert!(store
+            .update_dev_friction_signal_status("sig1", "bogus")
+            .is_err());
+        let promoted = store
+            .list_dev_friction_signals(Some("promoted"), None, 20)
+            .expect("list promoted signals");
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id, "sig1");
+        assert_eq!(
+            store
+                .list_dev_friction_signals(Some("open"), None, 20)
+                .expect("list open signals")
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn work_episodes_group_helper_hops_split_on_idle_or_project_and_preserve_approved_on_prune() {
+        use super::super::work_traces::{extract_url_domain, WorkEventInput, EPISODE_IDLE_GAP_MS};
+
+        assert_eq!(
+            extract_url_domain(Some("https://user:secret@github.com:443/org/repo?token=xyz#top")),
+            Some("github.com".to_string())
+        );
+        assert_eq!(extract_url_domain(Some("not-a-url")), None);
+
+        let store = ContextStore::default();
+        let now_ms = Utc::now().timestamp_millis();
+        let base_ts = now_ms - 10_000;
+
+        // 1. Start in Antigravity on project `computer-hud`.
+        let ep1 = store
+            .record_work_event(&WorkEventInput {
+                ts_ms: base_ts,
+                kind: "app_switch".into(),
+                source: "context-switch".into(),
+                app_name: "Antigravity".into(),
+                window_title: Some("computer-hud".into()),
+                context_label: Some("computer-hud / main".into()),
+                url: None,
+                workspace_project: Some("computer-hud".into()),
+                trigger_action: Some("click".into()),
+                summary: "Switched to Antigravity · computer-hud".into(),
+                ref_table: None,
+                ref_id: None,
+                metadata: serde_json::json!({}),
+            })
+            .expect("ep1 switch");
+
+        // 2. Helper hop to Chrome docs (no workspace_project) stays inside ep1 and strips URL query!
+        let ep1_chrome = store
+            .record_work_event(&WorkEventInput {
+                ts_ms: base_ts + 5_000,
+                kind: "app_switch".into(),
+                source: "context-switch".into(),
+                app_name: "Google Chrome".into(),
+                window_title: Some("SQLite Docs".into()),
+                context_label: None,
+                url: Some("https://sqlite.org/fts5.html?secret=123".into()),
+                workspace_project: None,
+                trigger_action: Some("app_switch".into()),
+                summary: "Switched to Chrome".into(),
+                ref_table: None,
+                ref_id: None,
+                metadata: serde_json::json!({}),
+            })
+            .expect("ep1 chrome");
+        assert_eq!(ep1, ep1_chrome, "helper browser hop should stay in same episode");
+
+        // 3. Dictation + friction signal stay in ep1.
+        let ep1_dict = store
+            .record_work_event(&WorkEventInput {
+                ts_ms: base_ts + 8_000,
+                kind: "dictation".into(),
+                source: "live-dictation".into(),
+                app_name: "Antigravity".into(),
+                window_title: Some("computer-hud".into()),
+                context_label: Some("computer-hud / main".into()),
+                url: None,
+                workspace_project: Some("computer-hud".into()),
+                trigger_action: None,
+                summary: "Add work_episodes table to memory.db".into(),
+                ref_table: Some("dev_utterances".into()),
+                ref_id: Some("utt-1".into()),
+                metadata: serde_json::json!({}),
+            })
+            .expect("ep1 dictation");
+        assert_eq!(ep1, ep1_dict);
+
+        // 4. Switching cleanly to another project starts ep2.
+        let ep2 = store
+            .record_work_event(&WorkEventInput {
+                ts_ms: base_ts + 12_000,
+                kind: "dictation".into(),
+                source: "live-dictation".into(),
+                app_name: "Orca".into(),
+                window_title: Some("other-repo".into()),
+                context_label: Some("other-repo / feat".into()),
+                url: None,
+                workspace_project: Some("other-repo".into()),
+                trigger_action: None,
+                summary: "Fix billing endpoint".into(),
+                ref_table: None,
+                ref_id: None,
+                metadata: serde_json::json!({}),
+            })
+            .expect("ep2 project switch");
+        assert_ne!(ep1, ep2, "distinct workspace project must open a new episode");
+
+        // 5. Idle gap > 5m on same project opens ep3.
+        let ep3 = store
+            .record_work_event(&WorkEventInput {
+                ts_ms: base_ts + 12_000 + EPISODE_IDLE_GAP_MS + 5_000,
+                kind: "ask".into(),
+                source: "ask-hud".into(),
+                app_name: "Orca".into(),
+                window_title: Some("other-repo".into()),
+                context_label: Some("other-repo / feat".into()),
+                url: None,
+                workspace_project: Some("other-repo".into()),
+                trigger_action: None,
+                summary: "Summarize my diff".into(),
+                ref_table: None,
+                ref_id: None,
+                metadata: serde_json::json!({}),
+            })
+            .expect("ep3 idle gap");
+        assert_ne!(ep2, ep3, "idle gap > 5m must open a new episode");
+
+        let detail = store
+            .get_work_episode_detail(&ep1)
+            .expect("query ep1 detail")
+            .expect("ep1 exists");
+        assert_eq!(detail.episode.event_count, 3);
+        assert_eq!(detail.episode.dictation_count, 1);
+        assert_eq!(detail.episode.apps, vec!["Antigravity", "Google Chrome"]);
+        assert_eq!(detail.events[1].url_domain.as_deref(), Some("sqlite.org"));
+
+        // Approve ep1 for training/workflow mining and verify status filter + pruning protection.
+        assert!(store
+            .update_work_episode_share_state(&ep1, "approved", Some("usr_test1234"))
+            .expect("approve ep1"));
+        assert!(store
+            .update_work_episode_share_state(&ep1, "bad_state", None)
+            .is_err());
+        let approved = store
+            .list_work_episodes(Some("approved"), None, 20)
+            .expect("list approved");
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0].id, ep1);
+        assert_eq!(approved[0].user_id.as_deref(), Some("usr_test1234"));
+
+        let counts = store.memory_db_table_counts();
+        assert_eq!(counts.work_episodes, 3);
+        assert_eq!(counts.work_events, 5);
+    }
+
+    #[test]
+    fn approved_trace_export_scrubs_secrets_emails_paths_and_stamps_user_id() {
+        use super::super::trace_export::TraceExportOptions;
+        use super::super::work_traces::WorkEventInput;
+
+        let dir = std::env::temp_dir().join(format!("computer-hud-trace-export-{}", Uuid::new_v4()));
+        let store = ContextStore::default();
+        let now_ms = Utc::now().timestamp_millis();
+
+        let ep_id = store
+            .record_work_event(&WorkEventInput {
+                ts_ms: now_ms,
+                kind: "dictation".into(),
+                source: "live-dictation".into(),
+                app_name: "Cursor".into(),
+                window_title: Some("/Users/alice/mycode/secret-app — server.rs".into()),
+                context_label: Some("alice@example.com · main".into()),
+                url: Some("https://github.com/org/repo?token=supersecret".into()),
+                workspace_project: Some("secret-app".into()),
+                trigger_action: Some("live-dictation".into()),
+                summary: "Email bob@company.io key sk-proj-1234567890abcdefghijklmnop on 10.20.30.40 at /Users/alice/env".into(),
+                ref_table: None,
+                ref_id: None,
+                metadata: serde_json::json!({ "note": "contact carol@corp.org" }),
+            })
+            .expect("record dictation");
+
+        // Unapproved episodes are not included in export preview or bundle.
+        let opts = TraceExportOptions::default();
+        let empty_preview = store
+            .preview_approved_trace_export(Some("usr_abcdef1234567890"), true, &opts)
+            .expect("empty preview");
+        assert_eq!(empty_preview.approved_episode_count, 0);
+
+        store
+            .update_work_episode_share_state(&ep_id, "approved", Some("usr_abcdef1234567890"))
+            .expect("approve");
+
+        let preview = store
+            .preview_approved_trace_export(Some("usr_abcdef1234567890"), true, &opts)
+            .expect("preview");
+        assert_eq!(preview.approved_episode_count, 1);
+        assert_eq!(preview.total_event_count, 1);
+        assert!(preview.redaction_count >= 5);
+        assert!(!preview.redaction_samples.is_empty());
+
+        // Missing user_id is rejected even if approved episodes exist.
+        let exports_root = dir.join("trace-exports");
+        assert!(store
+            .export_approved_work_traces(&exports_root, "   ", "google", &opts)
+            .is_err());
+
+        let result = store
+            .export_approved_work_traces(&exports_root, "usr_abcdef1234567890", "google", &opts)
+            .expect("export bundle");
+        assert_eq!(result.manifest.user_id, "usr_abcdef1234567890");
+        assert_eq!(result.manifest.auth_provider, "google");
+        assert_eq!(result.manifest.episode_count, 1);
+        assert_eq!(result.manifest.event_count, 1);
+        assert_eq!(result.manifest.episodes_jsonl_sha256.len(), 64);
+
+        let jsonl = std::fs::read_to_string(&result.jsonl_path).expect("read jsonl");
+        assert!(jsonl.contains("\"userId\":\"usr_abcdef1234567890\""));
+        assert!(!jsonl.contains("alice@example.com"));
+        assert!(!jsonl.contains("bob@company.io"));
+        assert!(!jsonl.contains("carol@corp.org"));
+        assert!(!jsonl.contains("/Users/alice"));
+        assert!(!jsonl.contains("sk-proj-1234567890"));
+        assert!(!jsonl.contains("10.20.30.40"));
+        assert!(jsonl.contains("[REDACTED_EMAIL]"));
+        assert!(jsonl.contains("[REDACTED_API_KEY]"));
+        assert!(jsonl.contains("[REDACTED_IP]"));
+        assert!(jsonl.contains("~/mycode/secret-app"));
+
+        // Structure-only mode omits spoken text completely.
+        let struct_preview = store
+            .preview_approved_trace_export(
+                Some("usr_abcdef1234567890"),
+                true,
+                &TraceExportOptions {
+                    include_dictation_text: false,
+                    scrub_pii_and_paths: true,
+                },
+            )
+            .expect("structure-only preview");
+        let sample = struct_preview.sample_jsonl_line.expect("sample line");
+        assert!(sample.contains("[TEXT_OMITTED]"));
+        assert!(!sample.contains("Email"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_screen_excerpt_strips_boilerplate_headers_and_truncates_cleanly() {
+        let raw = "Active App: Orca — computer-hud\nURL: https://example.com\n\n--- Accessibility Text ---\nBuild failed in server.rs:42\n\n--- OCR Text ---\nerror[E0308]: mismatched types\n";
+        let excerpt = clean_screen_excerpt(raw, 220);
+        assert!(!excerpt.contains("Active App:"));
+        assert!(!excerpt.contains("--- OCR Text ---"));
+        assert!(!excerpt.contains("--- Accessibility Text ---"));
+        assert!(excerpt.contains("Build failed in server.rs:42"));
+        assert!(excerpt.contains("error[E0308]: mismatched types"));
+
+        let short = clean_screen_excerpt(raw, 20);
+        assert!(short.ends_with('…'));
+        assert!(short.chars().count() <= 21);
     }
 }

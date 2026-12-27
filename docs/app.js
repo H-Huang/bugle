@@ -149,7 +149,7 @@
         <div class="mock-checkout-card">
           <div class="mock-checkout-top">
             <div>
-              <div class="mock-plan-name">Computer HUD Pro Kit</div>
+              <div class="mock-plan-name">Bugle Pro Kit</div>
               <div class="mock-plan-sub">Illustrative local preview</div>
             </div>
             <div class="mock-price">$49.00</div>
@@ -264,7 +264,7 @@
             <span class="mock-pr-badge" id="wf-mock-pr-badge">Waiting for notes</span>
           </div>
           <div class="mock-pr-context" id="wf-mock-pr-context">
-            You switched back to Chrome right after speaking—Computer HUD fired your prompt into Orca in the background.
+            You switched back to Chrome right after speaking—Bugle fired your prompt into Orca in the background.
           </div>
           <div class="mock-checklist">
             <div class="mock-check-item" data-wf-check="0">
@@ -395,7 +395,7 @@
     // Reset stage to initial state
     wfHudCard.className = "wf-hud-card phase-listen";
     wfLiveDot.className = "wf-live-dot";
-    wfHudTitle.textContent = "Computer HUD · Listening";
+    wfHudTitle.textContent = "Bugle · Listening";
     wfLatencyPill.textContent = wf.latency;
     wfPassPill.textContent = "Streaming";
     wfPassPill.className = "wf-pass-pill";
@@ -427,7 +427,7 @@
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       wfHudCard.className = "wf-hud-card";
       wfLiveDot.className = "wf-live-dot sent";
-      wfHudTitle.textContent = "Computer HUD · Delivered";
+      wfHudTitle.textContent = "Bugle · Delivered";
       wfPassPill.textContent = "Finalized";
       wfPassPill.className = "wf-pass-pill refined";
       wfEq.classList.remove("active");
@@ -475,8 +475,8 @@
       wfHudCard.className = "wf-hud-card phase-turn";
       wfHudTitle.textContent =
         wf.turnMode === "switch"
-          ? "Computer HUD · Switch-to-Submit"
-          : "Computer HUD · Smart Turn";
+          ? "Bugle · Switch-to-Submit"
+          : "Bugle · Smart Turn";
       wfEq.classList.remove("active");
       wfHudCursor.style.display = "none";
       wfTurnLabel.textContent = wf.turnLabel;
@@ -500,7 +500,7 @@
       setWfStep("agent");
       wfLiveDot.className = "wf-live-dot sent";
       wfHudCard.className = "wf-hud-card";
-      wfHudTitle.textContent = "Computer HUD · Delivered";
+      wfHudTitle.textContent = "Bugle · Delivered";
       wfTurnChip.textContent = "✓ Sent ↵";
       wfTurnChip.className = "wf-turn-chip done-pill";
       wfEnterFlash.classList.add("visible");

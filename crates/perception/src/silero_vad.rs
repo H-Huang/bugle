@@ -455,6 +455,7 @@ pub fn analyze_speech(pcm_16k: &[f32]) -> Option<SileroVadAnalysis> {
     if pcm_16k.is_empty() || VAD_SHUTTING_DOWN.load(Ordering::Relaxed) {
         return None;
     }
+    let _qos = crate::qos::InteractiveQosGuard::enter();
     let t0 = Instant::now();
     let mut guard = vad_cache().lock();
     // Fast path: reuse already-loaded in-memory CPU context with zero filesystem syscalls.

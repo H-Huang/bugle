@@ -20,6 +20,12 @@ const MAX_TIMELINE_DAYS: u64 = 14;
 pub const DEFAULT_FLAG_AUDIO_SECONDS: u32 = 60;
 /// Hard ceiling for a single flag audio snapshot (5 minutes = full RAM ring).
 pub const MAX_FLAG_AUDIO_SECONDS: u32 = 300;
+/// Default rolling audio snippet length for automatic friction signal bundles (`signals/`).
+pub const DEFAULT_SIGNAL_AUDIO_SECONDS: u32 = 15;
+/// Retention window (days) for rolling automatic friction signal bundles under `signals/`.
+pub const SIGNAL_RETENTION_DAYS: u64 = 7;
+/// Disk cap (MB) for rolling automatic friction signal bundles under `signals/`.
+pub const MAX_SIGNAL_STORAGE_MB: u64 = 100;
 
 static LOG_RING: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static GIT_HEAD_CACHE: OnceLock<Option<String>> = OnceLock::new();
@@ -122,6 +128,7 @@ impl<S: Subscriber> Layer<S> for LogRingLayer {
         if !visitor.fields.is_empty() {
             let _ = write!(&mut line, " | {}", visitor.fields.join(" "));
         }
+        line = shared_types::redact::redact_secrets_and_pii(&line);
         if line.len() > 600 {
             let mut end = 600;
             while !line.is_char_boundary(end) {
@@ -287,8 +294,20 @@ fn write_raw_and_processed_wavs(
     Ok((None, None, 0.0, None, None))
 }
 
+/// Generates a unique timestamped ID for a baseline `dev_utterances` row and clip directory.
+pub fn generate_dev_utterance_id() -> String {
+    let now = Utc::now();
+    format!("{}-{}", now.format("%Y%m%d-%H%M%S-%3f"), short_id())
+}
+
+/// Returns the cached short git HEAD SHA for the workspace, if available.
+pub fn current_git_head_cached() -> Option<String> {
+    current_git_head()
+}
+
 #[derive(Debug, Clone)]
 pub struct DevUtteranceInput<'a> {
+    pub id_override: Option<&'a str>,
     pub source: &'a str,
     pub app_name: &'a str,
     pub context_label: Option<&'a str>,
@@ -301,6 +320,17 @@ pub struct DevUtteranceInput<'a> {
     pub anomalies: &'a [String],
     pub raw_pcm_16k: Option<&'a [f32]>,
     pub processed_pcm_16k: Option<&'a [f32]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DevUtteranceSummary {
+    pub id: String,
+    pub ts_ms: i64,
+    pub clip_dir: Option<String>,
+    pub audio_secs: f32,
+    pub raw_rms: Option<f32>,
+    pub processed_rms: Option<f32>,
+    pub git_head: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -341,10 +371,16 @@ pub fn record_dev_utterance(
     base_dir: &Path,
     cfg: &DevRecorderConfig,
     input: DevUtteranceInput<'_>,
-) -> std::io::Result<()> {
+) -> std::io::Result<DevUtteranceSummary> {
     std::fs::create_dir_all(base_dir)?;
     let now = Utc::now();
-    let id = format!("{}-{}", now.format("%Y%m%d-%H%M%S-%3f"), short_id());
+    let id = input
+        .id_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}-{}", now.format("%Y%m%d-%H%M%S-%3f"), short_id()));
+    let git_head = current_git_head();
 
     let clip_dir_path = base_dir.join("clips").join(&id);
     let has_audio = input.raw_pcm_16k.is_some_and(|p| !p.is_empty())
@@ -368,6 +404,12 @@ pub fn record_dev_utterance(
         None
     };
 
+    let scrubbed_raw = shared_types::redact::redact_secrets_and_pii(input.raw_transcript);
+    let scrubbed_typed = input
+        .typed_text
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_final = shared_types::redact::redact_secrets_and_pii(input.final_text);
+
     let timeline_entry = DevTimelineUtterance {
         ts: now.to_rfc3339(),
         kind: "utterance",
@@ -376,17 +418,17 @@ pub fn record_dev_utterance(
         app: input.app_name,
         context: input.context_label,
         model: input.model,
-        raw_transcript: input.raw_transcript,
-        typed_text: input.typed_text,
-        final_text: input.final_text,
+        raw_transcript: &scrubbed_raw,
+        typed_text: scrubbed_typed.as_deref(),
+        final_text: &scrubbed_final,
         dropped_words: input.dropped_words.to_vec(),
         anomalies: input.anomalies.to_vec(),
         vad_threshold: input.vad_threshold,
         raw_rms,
         processed_rms: proc_rms,
         audio_secs,
-        clip_dir: rel_clip_dir,
-        git_head: current_git_head(),
+        clip_dir: rel_clip_dir.clone(),
+        git_head: git_head.clone(),
     };
 
     let mut written_clip_bytes = 0u64;
@@ -417,6 +459,241 @@ pub fn record_dev_utterance(
     }
     if run_timelines {
         let _ = prune_old_timelines(base_dir);
+    }
+    Ok(DevUtteranceSummary {
+        id,
+        ts_ms: now.timestamp_millis(),
+        clip_dir: rel_clip_dir,
+        audio_secs,
+        raw_rms,
+        processed_rms: proc_rms,
+        git_head,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct DevSignalInput<'a> {
+    pub trigger: &'a str,
+    pub utterance_id: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub note: Option<&'a str>,
+    pub window: Option<&'a ActiveWindowInfo>,
+    pub settings: &'a AppSettings,
+    pub trace: Option<&'a DictationTraceRecord>,
+    pub raw_pcm_16k: Option<&'a [f32]>,
+    pub fallback_processed_pcm_16k: Option<&'a [f32]>,
+    pub typed_text: &'a str,
+    pub delay_ms: u64,
+    pub backspaces: u32,
+    pub word_deletes: u32,
+    pub undos: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DevSignalSummary {
+    pub id: String,
+    pub ts_ms: i64,
+    pub signal_dir: String,
+    pub rel_signal_dir: String,
+    pub manifest_path: String,
+    pub audio_seconds: f32,
+    pub raw_rms: Option<f32>,
+    pub processed_rms: Option<f32>,
+    pub git_head: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DevSignalManifest<'a> {
+    id: &'a str,
+    timestamp: String,
+    trigger: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    utterance_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_label: Option<&'a str>,
+    typed_text: &'a str,
+    delay_ms: u64,
+    backspaces: u32,
+    word_deletes: u32,
+    undos: u32,
+    vad_threshold: f32,
+    stt_model: &'a str,
+    audio_seconds: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_rms: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    processed_rms: Option<f32>,
+    files: DevFlagFiles,
+}
+
+/// Saves a Tier-2 rolling automatic friction signal bundle under
+/// `dev-recorder/signals/<timestamp>-<id>/` without touching permanent `flags/` or explicit
+/// flag timeline entries. Enforces a 7-day / 100 MB rolling FIFO cap on `signals/`.
+pub fn save_dev_signal_bundle(
+    base_dir: &Path,
+    input: DevSignalInput<'_>,
+) -> std::io::Result<DevSignalSummary> {
+    std::fs::create_dir_all(base_dir)?;
+    let now = Utc::now();
+    let id = format!("sig-{}-{}", now.format("%Y%m%d-%H%M%S-%3f"), short_id());
+    let signal_dir = base_dir.join("signals").join(&id);
+    std::fs::create_dir_all(&signal_dir)?;
+
+    let (raw_wav_path, processed_wav_path, audio_seconds, raw_rms, processed_rms) =
+        write_raw_and_processed_wavs(
+            &signal_dir,
+            input.raw_pcm_16k,
+            input.fallback_processed_pcm_16k,
+            input.settings.stt.vad_threshold,
+        )?;
+
+    let trace_json_path = if let Some(trace) = input.trace {
+        let p = signal_dir.join("trace.json");
+        let scrubbed_trace = trace.redacted();
+        let bytes = serde_json::to_vec_pretty(&scrubbed_trace)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_private_file(&p, &bytes)?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let logs_path = signal_dir.join("logs.txt");
+    let logs = shared_types::redact::redact_secrets_and_pii(&snapshot_recent_logs());
+    write_private_file(&logs_path, logs.as_bytes())?;
+
+    let git_head = current_git_head();
+    let app_name = input
+        .window
+        .map(|w| w.app_name.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| input.trace.map(|t| t.app_name.as_str()));
+    let context_label = input
+        .window
+        .and_then(|w| w.context_label.as_deref())
+        .filter(|s| !s.is_empty());
+    let cleaned_note = input
+        .note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_typed = shared_types::redact::redact_secrets_and_pii(input.typed_text.trim());
+
+    let manifest = DevSignalManifest {
+        id: &id,
+        timestamp: now.to_rfc3339(),
+        trigger: input.trigger,
+        utterance_id: input.utterance_id,
+        source: input.source,
+        note: cleaned_note.as_deref(),
+        git_head: git_head.clone(),
+        app_name,
+        context_label,
+        typed_text: &scrubbed_typed,
+        delay_ms: input.delay_ms,
+        backspaces: input.backspaces,
+        word_deletes: input.word_deletes,
+        undos: input.undos,
+        vad_threshold: input.settings.stt.vad_threshold,
+        stt_model: &input.settings.stt.model,
+        audio_seconds,
+        raw_rms,
+        processed_rms,
+        files: DevFlagFiles {
+            raw_wav: raw_wav_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            processed_wav: processed_wav_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            voice_note_wav: None,
+            trace_json: trace_json_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            logs_txt: logs_path.to_string_lossy().to_string(),
+        },
+    };
+
+    let manifest_path = signal_dir.join("manifest.json");
+    let manifest_tmp = signal_dir.join("manifest.json.tmp");
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_private_file(&manifest_tmp, &manifest_bytes)?;
+    std::fs::rename(&manifest_tmp, &manifest_path)?;
+
+    let _ = prune_fifo_signals_with_cap(
+        base_dir,
+        Duration::from_secs(SIGNAL_RETENTION_DAYS * 86_400),
+        MAX_SIGNAL_STORAGE_MB * 1024 * 1024,
+    );
+
+    Ok(DevSignalSummary {
+        rel_signal_dir: format!("signals/{id}"),
+        id,
+        ts_ms: now.timestamp_millis(),
+        signal_dir: signal_dir.to_string_lossy().to_string(),
+        manifest_path: manifest_path.to_string_lossy().to_string(),
+        audio_seconds,
+        raw_rms,
+        processed_rms,
+        git_head,
+    })
+}
+
+/// Prunes rolling automatic friction signal bundles in `dev-recorder/signals/` by age and disk
+/// cap (FIFO). Never modifies `dev-recorder/flags/` or `dev-recorder/clips/`.
+pub fn prune_fifo_signals_with_cap(
+    base_dir: &Path,
+    retention: Duration,
+    max_bytes: u64,
+) -> std::io::Result<()> {
+    let signals_dir = base_dir.join("signals");
+    if !signals_dir.exists() {
+        return Ok(());
+    }
+    let now = SystemTime::now();
+    let mut entries: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+    for entry in std::fs::read_dir(&signals_dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let size = dir_size_bytes(&path);
+        entries.push((modified, path, size));
+    }
+    entries.sort_by_key(|(mtime, _, _)| *mtime);
+
+    let mut kept: Vec<(PathBuf, u64)> = Vec::with_capacity(entries.len());
+    let mut total_bytes = 0u64;
+    for (mtime, path, size) in entries {
+        let expired = now
+            .duration_since(mtime)
+            .map(|age| age > retention)
+            .unwrap_or(false);
+        if expired {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            total_bytes = total_bytes.saturating_add(size);
+            kept.push((path, size));
+        }
+    }
+    for (path, size) in kept {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+        total_bytes = total_bytes.saturating_sub(size);
     }
     Ok(())
 }
@@ -553,7 +830,8 @@ pub fn save_dev_flag_bundle(
 
     let trace_json_path = if let Some(trace) = input.trace {
         let p = flag_dir.join("trace.json");
-        let bytes = serde_json::to_vec_pretty(trace)
+        let scrubbed_trace = trace.redacted();
+        let bytes = serde_json::to_vec_pretty(&scrubbed_trace)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         write_private_file(&p, &bytes)?;
         Some(p)
@@ -562,13 +840,19 @@ pub fn save_dev_flag_bundle(
     };
 
     let logs_path = flag_dir.join("logs.txt");
-    let logs = input
-        .logs_override
-        .map(str::to_string)
-        .unwrap_or_else(snapshot_recent_logs);
+    let logs = shared_types::redact::redact_secrets_and_pii(
+        &input
+            .logs_override
+            .map(str::to_string)
+            .unwrap_or_else(snapshot_recent_logs),
+    );
     write_private_file(&logs_path, logs.as_bytes())?;
 
-    let cleaned_note = input.note.map(str::trim).filter(|s| !s.is_empty());
+    let cleaned_note = input
+        .note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(shared_types::redact::redact_secrets_and_pii);
     let app_name = input
         .window
         .map(|w| w.app_name.as_str())
@@ -577,11 +861,27 @@ pub fn save_dev_flag_bundle(
     let window_title = input
         .window
         .map(|w| w.window_title.as_str())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(shared_types::redact::redact_secrets_and_pii);
     let context_label = input
         .window
         .and_then(|w| w.context_label.as_deref())
         .filter(|s| !s.is_empty());
+    let scrubbed_card_text = input
+        .card_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_corrected_text = input
+        .corrected_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_typed_text = input
+        .trace
+        .map(|t| t.typed_text.as_str())
+        .filter(|s| !s.is_empty())
+        .map(shared_types::redact::redact_secrets_and_pii);
 
     let settings_summary = serde_json::json!({
         "sttProvider": input.settings.stt.provider,
@@ -603,14 +903,14 @@ pub fn save_dev_flag_bundle(
         timestamp: now.to_rfc3339(),
         status: "open",
         trigger: input.trigger,
-        note: cleaned_note,
+        note: cleaned_note.as_deref(),
         git_head: current_git_head(),
         app_name,
-        window_title,
+        window_title: window_title.as_deref(),
         context_label,
         card_id: input.card_id,
-        card_text: input.card_text.map(str::trim).filter(|s| !s.is_empty()),
-        corrected_text: input.corrected_text.map(str::trim).filter(|s| !s.is_empty()),
+        card_text: scrubbed_card_text.as_deref(),
+        corrected_text: scrubbed_corrected_text.as_deref(),
         edit_diff: input.edit_diff,
         vad_threshold: input.settings.stt.vad_threshold,
         stt_model: &input.settings.stt.model,
@@ -618,10 +918,7 @@ pub fn save_dev_flag_bundle(
         audio_seconds,
         raw_rms,
         processed_rms,
-        typed_text: input
-            .trace
-            .map(|t| t.typed_text.as_str())
-            .filter(|s| !s.is_empty()),
+        typed_text: scrubbed_typed_text.as_deref(),
         dropped_words: input
             .trace
             .map(|t| t.dropped_words.clone())
@@ -658,7 +955,7 @@ pub fn save_dev_flag_bundle(
         kind: "flag",
         id: &id,
         trigger: input.trigger,
-        note: cleaned_note,
+        note: cleaned_note.as_deref(),
         app: app_name,
         context: context_label,
         typed_text: manifest.typed_text,
@@ -678,7 +975,7 @@ pub fn save_dev_flag_bundle(
         raw_wav_path: raw_wav_path.map(|p| p.to_string_lossy().to_string()),
         processed_wav_path: processed_wav_path.map(|p| p.to_string_lossy().to_string()),
         voice_note_wav_path: voice_note_wav_path.map(|p| p.to_string_lossy().to_string()),
-        note: cleaned_note.map(str::to_string),
+        note: cleaned_note,
         audio_seconds,
         timeline_path: timeline_path.to_string_lossy().to_string(),
     })
@@ -881,6 +1178,7 @@ mod tests {
             &tmp,
             &cfg,
             DevUtteranceInput {
+                id_override: None,
                 source: "live_dictation",
                 app_name: "Orca",
                 context_label: Some("computer-hud / main"),
@@ -961,6 +1259,111 @@ mod tests {
         );
         let stats_after_full = compute_dev_recorder_stats(&tmp, &cfg, true, 12.34, false);
         assert_eq!(stats_after_full.flag_count, 1, "pinned flags stay intact");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_dev_signal_bundle_uses_rolling_signals_pool_and_never_pollutes_flags() {
+        let tmp = std::env::temp_dir().join(format!("hud-dev-sig-test-{}", uuid::Uuid::new_v4()));
+        let settings = AppSettings::default();
+        let win = ActiveWindowInfo {
+            app_name: "Antigravity".to_string(),
+            window_title: "computer-hud".to_string(),
+            context_label: Some("computer-hud / main".to_string()),
+            ..Default::default()
+        };
+        let pcm = synthetic_speech(0.5);
+
+        // Save 1 explicit manual flag first so we can prove signals never touch flags/.
+        let manual_flag = save_dev_flag_bundle(
+            &tmp,
+            DevFlagInput {
+                trigger: "hotkey",
+                note: Some("explicit user bug"),
+                window: Some(&win),
+                settings: &settings,
+                trace: None,
+                raw_pcm_16k: Some(&pcm),
+                fallback_processed_pcm_16k: None,
+                voice_note_pcm_16k: None,
+                logs_override: None,
+                card_id: None,
+                card_text: None,
+                corrected_text: None,
+                edit_diff: None,
+            },
+        )
+        .expect("save manual flag");
+
+        let sig1 = save_dev_signal_bundle(
+            &tmp,
+            DevSignalInput {
+                trigger: "auto_missed_submit",
+                utterance_id: Some("utt-1"),
+                source: Some("always_on_idle_standby"),
+                note: Some("manual Return after standby"),
+                window: Some(&win),
+                settings: &settings,
+                trace: None,
+                raw_pcm_16k: Some(&pcm),
+                fallback_processed_pcm_16k: None,
+                typed_text: "what files are in this repo",
+                delay_ms: 2_400,
+                backspaces: 0,
+                word_deletes: 0,
+                undos: 0,
+            },
+        )
+        .expect("save sig1");
+        assert!(sig1.rel_signal_dir.starts_with("signals/sig-"));
+        assert!(Path::new(&sig1.manifest_path).exists());
+
+        // Ensure sig1 did NOT create a second entry in flags/.
+        let flag_entries: Vec<_> = std::fs::read_dir(tmp.join("flags"))
+            .expect("read flags dir")
+            .flatten()
+            .collect();
+        assert_eq!(flag_entries.len(), 1, "signals must never write into flags/");
+
+        // Sleep briefly so mtime ordering is distinct, then save sig2 and prune to a tiny byte cap.
+        std::thread::sleep(Duration::from_millis(20));
+        let sig2 = save_dev_signal_bundle(
+            &tmp,
+            DevSignalInput {
+                trigger: "auto_heavy_backspace",
+                utterance_id: Some("utt-2"),
+                source: Some("live_dictation"),
+                note: Some("6 backspaces"),
+                window: Some(&win),
+                settings: &settings,
+                trace: None,
+                raw_pcm_16k: Some(&pcm),
+                fallback_processed_pcm_16k: None,
+                typed_text: "wrong words here",
+                delay_ms: 1_200,
+                backspaces: 6,
+                word_deletes: 0,
+                undos: 0,
+            },
+        )
+        .expect("save sig2");
+
+        let sig2_size = dir_size_bytes(Path::new(&sig2.signal_dir));
+        prune_fifo_signals_with_cap(&tmp, Duration::from_secs(3600), sig2_size + 512)
+            .expect("prune signals fifo");
+        assert!(
+            !Path::new(&sig1.signal_dir).exists(),
+            "oldest signal should be evicted under disk cap"
+        );
+        assert!(
+            Path::new(&sig2.signal_dir).exists(),
+            "newest signal should remain within disk cap"
+        );
+        assert!(
+            Path::new(&manual_flag.flag_dir).exists(),
+            "manual flag bundle must remain untouched by signal pruning"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

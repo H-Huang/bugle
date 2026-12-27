@@ -680,6 +680,86 @@ export interface AppSettings {
   onboardingCompleted?: boolean;
   speakAgentReplies?: boolean;
   hudWindowSize?: HudWindowSizePreset;
+  account?: AccountProfile | null;
+  traceSharing?: TraceSharingConfig;
+  updater?: UpdaterSettings;
+}
+
+export type UpdateChannel = "stable" | "beta" | "nightly";
+
+export interface UpdaterSettings {
+  channel: UpdateChannel;
+  autoCheck: boolean;
+  autoDownload: boolean;
+  checkIntervalHours: number;
+  customEndpoint?: string | null;
+}
+
+export interface AppReleaseInfo {
+  tag: string;
+  version: string;
+  name: string;
+  notes: string;
+  publishedAt?: string | null;
+  prerelease: boolean;
+  isCurrent: boolean;
+  channel: UpdateChannel;
+  hasUpdaterManifest: boolean;
+  manifestUrl?: string | null;
+  htmlUrl: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  channel: UpdateChannel;
+  configured: boolean;
+  updateAvailable: boolean;
+  latestVersion?: string | null;
+  releaseNotes?: string | null;
+  publishedAt?: string | null;
+  targetTag?: string | null;
+  manifestUrl: string;
+  isDowngrade: boolean;
+  checkedAt: string;
+  statusMessage?: string | null;
+}
+
+export interface UpdaterStatus {
+  currentVersion: string;
+  channel: UpdateChannel;
+  configured: boolean;
+  autoCheck: boolean;
+  manifestUrl: string;
+  repoUrl: string;
+  installing: boolean;
+  restartRequired: boolean;
+  pendingVersion?: string | null;
+  lastCheck?: UpdateCheckResult | null;
+}
+
+export interface UpdateProgressEvent {
+  phase: "checking" | "downloading" | "verifying" | "installing" | "ready" | "error";
+  targetVersion?: string | null;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  message?: string | null;
+}
+
+export type AccountAuthProvider = "google" | "github" | "custom";
+
+export interface AccountProfile {
+  userId: string;
+  provider: AccountAuthProvider;
+  email?: string | null;
+  displayName?: string | null;
+  connectedAtMs: number;
+}
+
+export interface TraceSharingConfig {
+  optInEnabled: boolean;
+  includeDictationText: boolean;
+  scrubPiiAndPaths: boolean;
+  lastExportedAtMs?: number | null;
 }
 
 export interface SecretKeyStatus {
@@ -824,9 +904,90 @@ export interface McpClientStatus {
   needsUpdate: boolean;
   rulePath?: string | null;
   ruleInstalled: boolean;
+  ruleNeedsUpdate?: boolean;
   binaryPath: string;
   binaryAvailable: boolean;
   restartHint: string;
+}
+
+export interface McpToolLatencyStats {
+  calls: number;
+  avgMs: number;
+  p95Ms: number;
+  maxMs: number;
+  lastMs: number;
+  lastPayloadBytes: number;
+  slowCalls: number;
+}
+
+export interface McpSlowCall {
+  tsMs: number;
+  tool: string;
+  durationMs: number;
+  payloadBytes: number;
+}
+
+export interface McpUsageStats {
+  totalCalls: number;
+  lastCalledAt?: string | null;
+  lastTool?: string | null;
+  toolCounts: Record<string, number>;
+  connectedClients: string[];
+  slowCalls?: number;
+  toolLatencies?: Record<string, McpToolLatencyStats>;
+  recentSlowCalls?: McpSlowCall[];
+}
+
+export interface StageLatencySummary {
+  avgMs: number;
+  p95Ms: number;
+  maxMs: number;
+  lastMs: number;
+  samples: number;
+}
+
+export interface PipelineTickSample {
+  tsMs: number;
+  forceCapture: boolean;
+  outcome: string;
+  appName: string;
+  totalMs: number;
+  inspectMs: number;
+  excludeWindowsMs: number;
+  captureMs: number;
+  ocrMs: number;
+  redactMs: number;
+  storeMs: number;
+}
+
+export interface PipelineStageStats {
+  total: StageLatencySummary;
+  inspect: StageLatencySummary;
+  excludeWindows: StageLatencySummary;
+  capture: StageLatencySummary;
+  ocr: StageLatencySummary;
+  redact: StageLatencySummary;
+  store: StageLatencySummary;
+}
+
+export interface PipelinePerfSnapshot {
+  totalTicks: number;
+  unchangedSkips: number;
+  changedSnapshots: number;
+  redactedTicks: number;
+  ocrRuns: number;
+  ocrReused: number;
+  slowTicks: number;
+  dictationYields: number;
+  windowSize: number;
+  stages: PipelineStageStats;
+  lastTick?: PipelineTickSample | null;
+  recentSlowTicks: PipelineTickSample[];
+}
+
+export interface PipelinePerfReport {
+  contextPipeline: PipelinePerfSnapshot;
+  mcp: McpUsageStats;
 }
 
 export interface McpInstallResult {
@@ -1239,4 +1400,175 @@ export interface MyDataTimelineItem {
   text: string;
   source: string;
   trainingEligible: boolean;
+}
+
+export interface MemoryDbTableCounts {
+  snapshots: number;
+  transcripts: number;
+  clips: number;
+  devUtterances: number;
+  devFrictionSignals: number;
+  devFlags: number;
+  workEpisodes: number;
+  workEvents: number;
+}
+
+export interface DevFrictionBucketStats {
+  key: string;
+  utterances: number;
+  totalSignals: number;
+  heavyBackspaces: number;
+  missedSubmits: number;
+  frictionRate: number;
+}
+
+export interface DevFrictionSignalRow {
+  id: string;
+  tsMs: number;
+  trigger: string;
+  utteranceId?: string | null;
+  appName: string;
+  contextLabel?: string | null;
+  source?: string | null;
+  typedText: string;
+  typedChars: number;
+  delayMs: number;
+  backspaces: number;
+  wordDeletes: number;
+  undos: number;
+  sttModel: string;
+  vadThreshold: number;
+  rawRms?: number | null;
+  processedRms?: number | null;
+  audioSecs: number;
+  signalDir?: string | null;
+  note?: string | null;
+  gitHead?: string | null;
+  status: string;
+}
+
+export interface DevFrictionAnalyticsSummary {
+  sinceDays: number;
+  totalUtterances: number;
+  totalSignals: number;
+  totalFlags: number;
+  overallFrictionRate: number;
+  byApp: DevFrictionBucketStats[];
+  byCommit: DevFrictionBucketStats[];
+  recentSignals: DevFrictionSignalRow[];
+}
+
+export interface MyDataTelemetryAnalytics {
+  dbPath: string;
+  tableCounts: MemoryDbTableCounts;
+  analytics: DevFrictionAnalyticsSummary;
+}
+
+export type MyDataDbTableName =
+  | "dev_friction_signals"
+  | "dev_utterances"
+  | "dev_flags"
+  | "work_episodes"
+  | "work_events"
+  | "snapshots"
+  | "transcripts"
+  | "clips";
+
+export interface MyDataTableRow {
+  id: string;
+  tsMs: number;
+  primaryLabel: string;
+  badge: string;
+  status?: string | null;
+  summary: string;
+  meta: string[];
+  artifactPath?: string | null;
+  rawJson: Record<string, unknown> | null;
+}
+
+export interface MyDataTablePage {
+  table: MyDataDbTableName | string;
+  totalCount: number;
+  rows: MyDataTableRow[];
+}
+
+export type WorkEpisodeShareState = "local" | "approved" | "excluded";
+
+export interface WorkEpisodeRow {
+  id: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  workspaceProject?: string | null;
+  primaryApp: string;
+  apps: string[];
+  title: string;
+  eventCount: number;
+  dictationCount: number;
+  askCount: number;
+  frictionCount: number;
+  flagCount: number;
+  shareState: WorkEpisodeShareState | string;
+  userId?: string | null;
+}
+
+export interface WorkEventRow {
+  id: string;
+  episodeId: string;
+  seq: number;
+  tsMs: number;
+  kind: string;
+  source: string;
+  appName: string;
+  windowTitle?: string | null;
+  contextLabel?: string | null;
+  urlDomain?: string | null;
+  triggerAction?: string | null;
+  summary: string;
+  refTable?: string | null;
+  refId?: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface WorkEpisodeDetail {
+  schemaVersion: number;
+  episode: WorkEpisodeRow;
+  events: WorkEventRow[];
+}
+
+export interface TraceRedactionSample {
+  episodeId: string;
+  eventSeq?: number | null;
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface TraceExportPreview {
+  userId?: string | null;
+  optInEnabled: boolean;
+  approvedEpisodeCount: number;
+  totalEventCount: number;
+  redactionCount: number;
+  redactionSamples: TraceRedactionSample[];
+  sampleJsonlLine?: string | null;
+}
+
+export interface TraceExportManifest {
+  schemaVersion: number;
+  exportedAtMs: number;
+  userId: string;
+  authProvider: string;
+  episodeCount: number;
+  eventCount: number;
+  redactionCount: number;
+  includeDictationText: boolean;
+  scrubPiiAndPaths: boolean;
+  episodesJsonlSha256: string;
+}
+
+export interface TraceExportResult {
+  exportDir: string;
+  manifestPath: string;
+  jsonlPath: string;
+  manifest: TraceExportManifest;
 }

@@ -263,6 +263,7 @@ pub fn predict_smart_turn_eou(pcm_16k: &[f32]) -> Option<f32> {
     if SMART_TURN_SHUTTING_DOWN.load(Ordering::Relaxed) || pcm_16k.len() < 1600 {
         return None;
     }
+    let _qos = crate::qos::InteractiveQosGuard::enter();
 
     if !SMART_TURN_LOADED.load(Ordering::Acquire) {
         let path = find_cached_smart_turn_model()?;

@@ -1,4 +1,5 @@
 pub mod brand;
+pub mod redact;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,10 @@ pub struct ActiveWindowInfo {
     /// (e.g. `"claude"`, `"codex"`, `"aider"`, `"zsh"`, `"nvim"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_child_process: Option<String>,
+    /// True when the OS / browser reports this window is in Private / Incognito mode
+    /// (independent of localized window titles).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_private: bool,
 }
 
 /// Summary of a normal visible on-screen window across any display (used for multi-monitor
@@ -76,7 +81,11 @@ pub struct VisibleWindowInfo {
     pub window_id: u32,
     pub pid: u32,
     pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
     pub window_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -87,6 +96,8 @@ pub struct VisibleWindowInfo {
     pub is_primary_display: bool,
     #[serde(default)]
     pub is_focused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_private: bool,
 }
 
 impl VisibleWindowInfo {
@@ -94,12 +105,15 @@ impl VisibleWindowInfo {
     pub fn to_active_window_info(&self) -> ActiveWindowInfo {
         ActiveWindowInfo {
             app_name: self.app_name.clone(),
+            bundle_id: self.bundle_id.clone(),
             window_title: self.window_title.clone(),
+            url: self.url.clone(),
             pid: Some(self.pid),
             x: self.x,
             y: self.y,
             width: self.width,
             height: self.height,
+            is_private: self.is_private,
             ..Default::default()
         }
     }
@@ -826,12 +840,37 @@ impl Default for PrivacyConfig {
                 "Bitwarden".to_string(),
                 "KeePassXC".to_string(),
                 "Passwords".to_string(),
+                "Dashlane".to_string(),
+                "LastPass".to_string(),
+                "NordPass".to_string(),
+                "Keeper".to_string(),
+                "Proton Pass".to_string(),
+                "Enpass".to_string(),
+                "Strongbox".to_string(),
+                "Authy".to_string(),
+                "Yubico Authenticator".to_string(),
+                "Ente Auth".to_string(),
+                "Ledger Live".to_string(),
+                "Trezor Suite".to_string(),
+                "SecurityAgent".to_string(),
             ],
             blocked_url_patterns: vec![
                 "chase.com".to_string(),
                 "bankofamerica.com".to_string(),
                 "wellsfargo.com".to_string(),
+                "citi.com".to_string(),
+                "capitalone.com".to_string(),
+                "paypal.com".to_string(),
+                "fidelity.com".to_string(),
+                "schwab.com".to_string(),
+                "vanguard.com".to_string(),
+                "coinbase.com".to_string(),
                 "accounts.google.com/signin".to_string(),
+                "login.microsoftonline.com".to_string(),
+                "appleid.apple.com".to_string(),
+                "github.com/settings/tokens".to_string(),
+                "/login".to_string(),
+                "/signin".to_string(),
             ],
             pause_on_incognito: true,
         }
@@ -1630,9 +1669,313 @@ pub struct AppSettings {
     /// Preferred default expanded window size preset for the main HUD window.
     #[serde(default)]
     pub hud_window_size: HudWindowSizePreset,
+    /// Optional connected user account (e.g. Google OAuth) used strictly to key opt-in trace
+    /// sharing and exports by opaque `user_id`. Local-only usage never requires an account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountProfile>,
+    /// Opt-in work trace sharing & scrubbed export preferences. `opt_in_enabled` is strictly
+    /// gated on having a connected `account` with a non-empty `user_id`.
+    #[serde(default)]
+    pub trace_sharing: TraceSharingConfig,
+    /// In-app auto-updater channel, background check cadence, and optional custom endpoint.
+    #[serde(default)]
+    pub updater: UpdaterSettings,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+            Self::Nightly => "nightly",
+        }
+    }
+}
+
+fn default_update_check_interval_hours() -> u32 {
+    6
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterSettings {
+    #[serde(default)]
+    pub channel: UpdateChannel,
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub auto_download: bool,
+    #[serde(default = "default_update_check_interval_hours")]
+    pub check_interval_hours: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_endpoint: Option<String>,
+}
+
+impl Default for UpdaterSettings {
+    fn default() -> Self {
+        Self {
+            channel: UpdateChannel::Stable,
+            auto_check: true,
+            auto_download: false,
+            check_interval_hours: default_update_check_interval_hours(),
+            custom_endpoint: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppReleaseInfo {
+    pub tag: String,
+    pub version: String,
+    pub name: String,
+    pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    pub prerelease: bool,
+    pub is_current: bool,
+    pub channel: UpdateChannel,
+    pub has_updater_manifest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    pub html_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub channel: UpdateChannel,
+    pub configured: bool,
+    pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tag: Option<String>,
+    pub manifest_url: String,
+    pub is_downgrade: bool,
+    pub checked_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterStatus {
+    pub current_version: String,
+    pub channel: UpdateChannel,
+    pub configured: bool,
+    pub auto_check: bool,
+    pub manifest_url: String,
+    pub repo_url: String,
+    pub installing: bool,
+    pub restart_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check: Option<UpdateCheckResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressEvent {
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    pub downloaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountAuthProvider {
+    #[default]
+    Google,
+    Github,
+    Custom,
+}
+
+impl AccountAuthProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Github => "github",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProfile {
+    /// Canonical opaque user identifier stamped on opted-in exported work traces
+    /// (e.g. `"usr_..."` or OAuth provider subject ID). Never relies on raw email in trace rows.
+    pub user_id: String,
+    #[serde(default)]
+    pub provider: AccountAuthProvider,
+    /// Optional account email displayed in Settings; omitted from exported trace rows by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub connected_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceSharingConfig {
+    /// Opt-in gate for exporting/sharing curated work traces. Effectively `false` unless
+    /// `AppSettings.account` is connected with a non-empty `user_id`.
+    #[serde(default)]
+    pub opt_in_enabled: bool,
+    /// Include scrubbed dictation and Ask HUD summaries in exported traces (disable for
+    /// structure-only app/workflow sequences).
+    #[serde(default = "default_true")]
+    pub include_dictation_text: bool,
+    /// Scrub secrets, API tokens, emails, IPs, and local home-directory paths before export.
+    #[serde(default = "default_true")]
+    pub scrub_pii_and_paths: bool,
+    /// Timestamp (ms since epoch) of the most recent scrubbed trace bundle export, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exported_at_ms: Option<i64>,
+}
+
+impl Default for TraceSharingConfig {
+    fn default() -> Self {
+        Self {
+            opt_in_enabled: false,
+            include_dictation_text: true,
+            scrub_pii_and_paths: true,
+            last_exported_at_ms: None,
+        }
+    }
+}
+
+/// Compact pure-Rust RFC 6234 SHA-256 hex digest (zero extra crate dependencies).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (blocks, _) = padded.as_chunks::<64>();
+    for chunk in blocks {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+/// Derives a deterministic opaque `userId` (`usr_<16 hex chars>`) from an auth provider + email
+/// so exported traces are consistently keyed by `userId` without exposing the raw email address.
+pub fn derive_opaque_user_id(provider: &AccountAuthProvider, email: &str) -> String {
+    let normalized = format!("{}:{}", provider.as_str(), email.trim().to_ascii_lowercase());
+    let digest = sha256_hex(normalized.as_bytes());
+    format!("usr_{}", &digest[..16])
 }
 
 impl AppSettings {
+    /// Returns the connected account's non-empty `user_id`, if signed in.
+    pub fn connected_user_id(&self) -> Option<&str> {
+        self.account
+            .as_ref()
+            .map(|a| a.user_id.trim())
+            .filter(|id| !id.is_empty())
+    }
+
+    /// True ONLY when an account with a valid `user_id` is connected AND the user explicitly
+    /// opted in to work trace sharing.
+    pub fn trace_sharing_effectively_enabled(&self) -> bool {
+        self.trace_sharing.opt_in_enabled && self.connected_user_id().is_some()
+    }
     /// Returns the canonical top-level HUD mode ("input" | "ask" | "call") to restore.
     /// Falls back to `active_target.kind` for legacy settings files that predate `last_hud_mode`.
     pub fn effective_hud_mode(&self) -> &'static str {
@@ -1651,7 +1994,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 9,
+            settings_version: 10,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),
@@ -1674,7 +2017,7 @@ impl Default for AppSettings {
                 PromptPreset {
                     id: "general".to_string(),
                     name: "General Screen Helper".to_string(),
-                    system_prompt: "You are a fast, helpful on-screen HUD assistant. Be concise, accurate, and directly answer based on the visible screen context.".to_string(),
+                    system_prompt: "You are a fast, sharp desktop HUD assistant. Answer the user's question directly and concisely in clean, scannable markdown.\n- Skip filler preambles like \"Based on the screen context...\" or \"Sure, here are...\".\n- Adapt naturally to what the user asks: when they ask about visible code, UI, an error, or a webpage, use the attached screen context directly and give concrete answers or fixes; when they ask a general question unrelated to the active window, answer directly instead of forcing unrelated screen details into the reply.\n- Keep bullets short and easy to scan in a compact floating HUD.".to_string(),
                     default_user_prompt: "Summarize what is on my screen and highlight anything actionable.".to_string(),
                 },
                 PromptPreset {
@@ -1730,6 +2073,9 @@ impl Default for AppSettings {
             onboarding_completed: false,
             speak_agent_replies: false,
             hud_window_size: HudWindowSizePreset::Standard,
+            account: None,
+            trace_sharing: TraceSharingConfig::default(),
+            updater: UpdaterSettings::default(),
         }
     }
 }

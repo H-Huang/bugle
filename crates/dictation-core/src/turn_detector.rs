@@ -437,11 +437,14 @@ const DISCOURSE_PREFIXES: &[&str] = &[
 ];
 
 fn effective_clause_starter(words: &[String]) -> &str {
-    if words.len() >= 3 && DISCOURSE_PREFIXES.contains(&words[0].as_str()) {
-        words[1].as_str()
-    } else {
-        words.first().map(String::as_str).unwrap_or("")
+    let mut idx = 0usize;
+    while idx < 2
+        && words.len().saturating_sub(idx) >= 3
+        && DISCOURSE_PREFIXES.contains(&words[idx].as_str())
+    {
+        idx += 1;
     }
+    words.get(idx).map(String::as_str).unwrap_or("")
 }
 
 fn is_wh_word(word: &str) -> bool {
@@ -988,8 +991,38 @@ fn is_vp_ellipsis_to_ending(final_sentence: &[String]) -> bool {
     let min_sub = n.saturating_sub(6).max(3);
     let max_sub = n.saturating_sub(3);
     (min_sub..=max_sub).any(|sub_pos| {
+        let sub = final_sentence[sub_pos].as_str();
+        // Interrogative/epistemic complement "if" ("Can you check if we need to...",
+        // "Let's see if we have to...", "Figure out if we're supposed to...") is typically
+        // an incomplete infinitive awaiting its complement verb, NOT VP-ellipsis.
+        if sub == "if"
+            && sub_pos > 0
+            && matches!(
+                final_sentence[sub_pos - 1].as_str(),
+                "check"
+                    | "checking"
+                    | "see"
+                    | "seeing"
+                    | "know"
+                    | "knowing"
+                    | "ask"
+                    | "asking"
+                    | "wonder"
+                    | "wondering"
+                    | "verify"
+                    | "verifying"
+                    | "test"
+                    | "testing"
+                    | "confirm"
+                    | "confirming"
+                    | "determine"
+                    | "out"
+            )
+        {
+            return false;
+        }
         matches!(
-            final_sentence[sub_pos].as_str(),
+            sub,
             "when"
                 | "whenever"
                 | "if"
@@ -1924,11 +1957,13 @@ fn comma_clause_is_direct_question(clause: &[String]) -> bool {
     if clause.len() < 3 {
         return false;
     }
-    let start_idx = if DISCOURSE_PREFIXES.contains(&clause[0].as_str()) {
-        1
-    } else {
-        0
-    };
+    let mut start_idx = 0usize;
+    while start_idx < 2
+        && clause.len().saturating_sub(start_idx) >= 3
+        && DISCOURSE_PREFIXES.contains(&clause[start_idx].as_str())
+    {
+        start_idx += 1;
+    }
     if clause.len() - start_idx < 3 {
         return false;
     }
@@ -3539,5 +3574,44 @@ mod tests {
             apply_sustained_silence_override(restart, 3_500).decision,
             TurnDecision::Hold
         );
+
+        // 4. Stacked discourse prefixes ("then yes let's ...", "Yeah, so let's ...") still recognize
+        //    the main imperative/question clause without breaking epistemic "check if we need to" holds.
+        for stacked in [
+            "If these are low risk edge cases, then yes let's add support for these",
+            "Yeah, so let's add support for these",
+            "Okay, now check the logs for errors",
+            "If this works, then yeah can we ship it",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.65), stacked, &signals);
+            assert!(
+                eval.syntactic_score >= 0.85,
+                "stacked discourse prefix `{stacked}` should score >= 0.85, got {}",
+                eval.syntactic_score
+            );
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "stacked discourse prefix `{stacked}` should submit, got {eval:?}"
+            );
+        }
+
+        for epistemic_incomplete in [
+            "Can you check if we need to",
+            "Let's see if we have to",
+            "Can you figure out if we need to",
+            "Can you verify if we're supposed to",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), epistemic_incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "epistemic complement `{epistemic_incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{epistemic_incomplete}`, got {eval:?}"
+            );
+        }
     }
 }

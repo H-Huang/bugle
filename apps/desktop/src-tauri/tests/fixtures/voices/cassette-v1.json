@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "af_bella_fast_switch_submit__chrome_same_pid": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Check why the staging deploy timed out yesterday.",
+      "smart_turn_eou": 0.99050725,
+      "infer_ms": 708.6
+    },
+    "af_bella_fast_switch_submit__cross_pid": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Check why the staging deploy timed out yesterday.",
+      "smart_turn_eou": 0.99050725,
+      "infer_ms": 414.4
+    },
+    "af_bella_fast_switch_submit__orca_same_pid": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Check why the staging deploy timed out yesterday.",
+      "smart_turn_eou": 0.99050725,
+      "infer_ms": 602.8
+    },
+    "af_heart_complete_turn__clean": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Please run the unit tests and summarize any failures.",
+      "smart_turn_eou": 0.9901296,
+      "infer_ms": 547.7
+    },
+    "af_heart_complete_turn__noisy_60hz_room": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Please run the unit tests and summarize any failures.",
+      "smart_turn_eou": 0.9901296,
+      "infer_ms": 665.2
+    },
+    "af_heart_complete_turn__quiet_usb_mic": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Please run the unit tests and summarize any failures.",
+      "smart_turn_eou": 0.99050725,
+      "infer_ms": 505.7
+    },
+    "af_nicole_soft_voice_flag__clean": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Update the README with the new install steps. Flag this issue.",
+      "smart_turn_eou": 0.98800695,
+      "infer_ms": 1311.5
+    },
+    "am_fenrir_incomplete_hesitation__clean": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "I want you to update the Darebase schema and...",
+      "smart_turn_eou": 0.010262787,
+      "infer_ms": 1328.2
+    },
+    "am_michael_keyword_send__clean": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Fix the authentication bug in the login handler. Send.",
+      "smart_turn_eou": 0.02407068,
+      "infer_ms": 1023.8
+    },
+    "am_michael_keyword_send__noisy_60hz_room": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Fix the authentication bug in the login handler. Send.",
+      "smart_turn_eou": 0.032694817,
+      "infer_ms": 934.6
+    },
+    "bf_emma_keyword_submit__clean__slack": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Refactor the parser to handle empty inputs cleanly. Submit.",
+      "smart_turn_eou": 0.7040207,
+      "infer_ms": 895.2
+    },
+    "bf_emma_keyword_submit__quiet_usb_mic__github": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Refactor the parser to handle empty inputs cleanly. Submit.",
+      "smart_turn_eou": 0.65253365,
+      "infer_ms": 606.3
+    },
+    "bm_george_false_positive_send__clean": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Can you send me the quarterly report before Friday?",
+      "smart_turn_eou": 0.9282536,
+      "infer_ms": 732.1
+    },
+    "bm_lewis_slow_ask_hud__clean": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "What does this compiler error mean?",
+      "smart_turn_eou": 0.9557314,
+      "infer_ms": 716.5
+    },
+    "librispeech_0__click_and_breath_tail": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his gospel.",
+      "smart_turn_eou": 0.98089886,
+      "infer_ms": 581.7
+    },
+    "librispeech_3__clean__1password": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "He has grieved doubts whether Sir Frederick Layton's work is really Greek after all, and can discover in it but little of rocky Ithaca.",
+      "smart_turn_eou": 0.6957479,
+      "infer_ms": 863.7
+    },
+    "librispeech_3__clean__vscode_code": {
+      "whisper_model": "small.en-q5_1",
+      "transcript": "He has grave doubts whether Sir Frederick Layton's work is really Greek after all, and can discover in it but little of rocky Ithaca.",
+      "smart_turn_eou": 0.6957479,
+      "infer_ms": 1444.8
+    }
+  }
+}

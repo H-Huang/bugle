@@ -115,3 +115,28 @@ jobs:
         run: cargo cl-all
       - name: Workspace Unit, E2E & IPC Contract Tests
         run: cargo t
+
+  security:
+    name: Security (Secret Scan + Rust & npm Dependency Audits)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Secret Scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Rust Dependency Audit (RustSec)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Frontend Production Dependency Audit
+        run: pnpm audit --prod --audit-level=high

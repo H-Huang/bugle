@@ -1,15 +1,25 @@
 pub mod diff;
 pub mod memory;
+pub mod perf;
 pub mod privacy;
 pub mod routing;
 pub mod triggers;
 
 pub use diff::{token_change_ratio, ChangeDetector};
+pub use perf::{
+    global_pipeline_perf, PipelinePerfSnapshot, PipelinePerfTracker, PipelineStageStats,
+    PipelineTickSample, StageLatencySummary, SLOW_TICK_THRESHOLD_MS,
+};
 pub use memory::store;
 pub use memory::{
-    default_clips_dir, export_pinned_session_clip, export_retroactive_clip, parse_memory_query,
-    retrieve_dashcam_context, sanitize_fts_query, ContextStore, ExportClipOptions,
-    ParsedMemoryQuery, PruneReport, RetrievedMemoryContext,
+    clean_screen_excerpt, default_clips_dir, export_pinned_session_clip, export_retroactive_clip,
+    extract_url_domain, parse_memory_query, retrieve_dashcam_context, sanitize_fts_query,
+    scrub_trace_text, ContextStore, DevFlagRow, DevFrictionAnalyticsSummary,
+    DevFrictionBucketStats, DevFrictionSignalRow, DevUtteranceRow, ExportClipOptions,
+    MemoryDbTableCounts, ParsedMemoryQuery, PruneReport, RetrievedMemoryContext,
+    TraceExportManifest, TraceExportOptions, TraceExportPreview, TraceExportResult,
+    TraceRedactionSample, WorkEpisodeDetail, WorkEpisodeExportRecord, WorkEpisodeRow,
+    WorkEventInput, WorkEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS, EPISODE_IDLE_GAP_MS,
 };
 pub use privacy::PrivacyGuard;
 pub use routing::context_router as router;
@@ -31,14 +41,31 @@ pub use triggers::{TriggerEngine, TriggerMatch};
 
 use anyhow::Result;
 use chrono::Utc;
-use perception::{CaptureProbe, CapturedFrame, OcrEngine, ScreenCapturer, WindowInspector};
-use shared_types::{ContextSnapshot, PrivacyConfig};
+use perception::{
+    CaptureProbe, CapturedFrame, ExcludedWindow, OcrEngine, ScreenCapturer, WindowInspector,
+};
+use shared_types::{ActiveWindowInfo, ContextSnapshot, PrivacyConfig};
 use uuid::Uuid;
+
+/// Enumerates visible on-screen windows across connected displays and returns those matched by
+/// `PrivacyGuard` so callers can capture the full display while excluding sensitive windows.
+pub fn find_excluded_visible_windows(
+    active_window: Option<&ActiveWindowInfo>,
+    privacy: &PrivacyConfig,
+) -> Vec<ExcludedWindow> {
+    let windows = perception::list_visible_windows(active_window).unwrap_or_default();
+    windows
+        .iter()
+        .filter(|w| PrivacyGuard::check(&w.to_active_window_info(), privacy).is_some())
+        .map(ExcludedWindow::from_visible)
+        .collect()
+}
 
 pub struct CollectionResult {
     pub snapshot: ContextSnapshot,
     pub frame: Option<CapturedFrame>,
     pub changed: bool,
+    pub perf_tick: PipelineTickSample,
 }
 
 /// Returns true when the focused app is a web browser whose macOS Accessibility tree
@@ -133,11 +160,50 @@ pub fn collect_context_snapshot(
     enable_ocr: bool,
     force_capture: bool,
 ) -> Result<CollectionResult> {
-    let need_url_for_privacy = !privacy.blocked_url_patterns.is_empty();
+    let tick_start = std::time::Instant::now();
+    let need_url_for_privacy = !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito;
+    if perception::is_secure_event_input_enabled() {
+        let inspect_start = std::time::Instant::now();
+        let info = perception::inspect_focused_window_basic();
+        let inspect_ms = inspect_start.elapsed().as_secs_f64() * 1000.0;
+        let app_name = info.app_name.clone();
+        let mut snap = ContextSnapshot::redacted(
+            info,
+            "Secure Event Input active (password or protected input)".to_string(),
+        );
+        snap.recent_transcripts = store.recent_transcripts(8);
+        let prev = store.latest_snapshot();
+        let changed = detector.has_changed(prev.as_ref(), &snap);
+        let mut store_ms = 0.0;
+        if changed || force_capture {
+            let store_start = std::time::Instant::now();
+            store.push_snapshot(snap.clone());
+            store_ms = store_start.elapsed().as_secs_f64() * 1000.0;
+        }
+        let perf_tick = PipelineTickSample {
+            ts_ms: Utc::now().timestamp_millis(),
+            force_capture,
+            outcome: "redacted".to_string(),
+            app_name,
+            total_ms: tick_start.elapsed().as_secs_f64() * 1000.0,
+            inspect_ms,
+            store_ms,
+            ..Default::default()
+        };
+        global_pipeline_perf().record_tick(perf_tick.clone(), false, false);
+        return Ok(CollectionResult {
+            snapshot: snap,
+            frame: None,
+            changed,
+            perf_tick,
+        });
+    }
+    let inspect_start = std::time::Instant::now();
     let (mut win_ctx, pre_block_reason) = inspector.inspect_active_window_guarded(
         need_url_for_privacy,
         &|info| PrivacyGuard::check(info, privacy),
     )?;
+    let inspect_ms = inspect_start.elapsed().as_secs_f64() * 1000.0;
 
     // If the user clicked inside Computer HUD itself (e.g. clicking Snap & Ask),
     // preserve the last non-HUD window metadata so context describes what's underneath the HUD.
@@ -185,17 +251,33 @@ pub fn collect_context_snapshot(
     };
 
     if let Some(reason) = block_reason {
+        let app_name = win_ctx.info.app_name.clone();
         let mut snap = ContextSnapshot::redacted(win_ctx.info, reason);
         snap.recent_transcripts = store.recent_transcripts(8);
         let prev = store.latest_snapshot();
         let changed = detector.has_changed(prev.as_ref(), &snap);
+        let mut store_ms = 0.0;
         if changed || force_capture {
+            let store_start = std::time::Instant::now();
             store.push_snapshot(snap.clone());
+            store_ms = store_start.elapsed().as_secs_f64() * 1000.0;
         }
+        let perf_tick = PipelineTickSample {
+            ts_ms: Utc::now().timestamp_millis(),
+            force_capture,
+            outcome: "redacted".to_string(),
+            app_name,
+            total_ms: tick_start.elapsed().as_secs_f64() * 1000.0,
+            inspect_ms,
+            store_ms,
+            ..Default::default()
+        };
+        global_pipeline_perf().record_tick(perf_tick.clone(), false, false);
         return Ok(CollectionResult {
             snapshot: snap,
             frame: None,
             changed,
+            perf_tick,
         });
     }
 
@@ -218,19 +300,46 @@ pub fn collect_context_snapshot(
         }
     };
 
+    // Multi-window privacy: keep full-display capture while automatically excluding any visible
+    // sensitive windows (e.g. 1Password, Keychain, Incognito, banking tabs, SecurityAgent) via
+    // ScreenCaptureKit `excludingWindows` (macOS) or pixel-rect masking (Windows/Linux).
+    let exclude_start = std::time::Instant::now();
+    let excluded_windows = if cfg!(test) {
+        Vec::new()
+    } else {
+        find_excluded_visible_windows(Some(&win_ctx.info), privacy)
+    };
+    let exclude_windows_ms = exclude_start.elapsed().as_secs_f64() * 1000.0;
+
+    let capture_start = std::time::Instant::now();
     let frame = if !force_capture && !meta_or_ax_changed {
         let prev_hash = prev.as_ref().and_then(|p| p.image_hash);
-        match capturer.capture_if_changed(
+        match capturer.capture_if_changed_with_exclusions(
             Some(&win_ctx.info),
             prev_hash,
             detector.image_hash_threshold,
+            &excluded_windows,
         ) {
             Ok(CaptureProbe::Unchanged { .. }) => {
+                let capture_ms = capture_start.elapsed().as_secs_f64() * 1000.0;
                 if let Some(prev_snap) = prev {
+                    let perf_tick = PipelineTickSample {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        force_capture,
+                        outcome: "unchanged_probe".to_string(),
+                        app_name: prev_snap.window.app_name.clone(),
+                        total_ms: tick_start.elapsed().as_secs_f64() * 1000.0,
+                        inspect_ms,
+                        exclude_windows_ms,
+                        capture_ms,
+                        ..Default::default()
+                    };
+                    global_pipeline_perf().record_tick(perf_tick.clone(), false, false);
                     return Ok(CollectionResult {
                         snapshot: prev_snap,
                         frame: None,
                         changed: false,
+                        perf_tick,
                     });
                 }
                 None
@@ -239,8 +348,11 @@ pub fn collect_context_snapshot(
             Err(_) => None,
         }
     } else {
-        capturer.capture_active(Some(&win_ctx.info)).ok()
+        capturer
+            .capture_active_with_exclusions(Some(&win_ctx.info), &excluded_windows)
+            .ok()
     };
+    let capture_ms = capture_start.elapsed().as_secs_f64() * 1000.0;
 
     // Quick pre-OCR check to avoid running OCR on completely unchanged frames during background watching.
     // Leave `combined_text` empty until after OCR so `ChangeDetector` compares raw `ax_text` vs `prev.ax_text`.
@@ -265,6 +377,9 @@ pub fn collect_context_snapshot(
 
     let changed = force_capture || detector.has_changed(prev.as_ref(), &snapshot);
 
+    let mut ocr_ms = 0.0;
+    let mut ocr_ran = false;
+    let mut ocr_reused = false;
     if changed
         && enable_ocr
         && should_run_ocr(
@@ -280,7 +395,10 @@ pub fn collect_context_snapshot(
         );
         if should_reuse_prev_ocr(prev.as_ref(), &snapshot, last_ocr_ts, force_capture) {
             snapshot.ocr_text = prev.as_ref().and_then(|p| p.ocr_text.clone());
+            ocr_reused = true;
         } else if let Some(f) = &frame {
+            let ocr_start = std::time::Instant::now();
+            ocr_ran = true;
             if let Ok(ocr_opt) = ocr.extract_text(&f.bytes) {
                 store.record_ocr_run(
                     &snapshot.window.app_name,
@@ -292,19 +410,36 @@ pub fn collect_context_snapshot(
                     snapshot.ocr_text = Some(ocr_txt);
                 }
             }
+            ocr_ms = ocr_start.elapsed().as_secs_f64() * 1000.0;
         }
     }
 
-    snapshot.combined_text = merge_text_sources(
+    // Scrub secrets, tokens, private keys, and sensitive PII before storing or returning.
+    let redact_start = std::time::Instant::now();
+    if let Some(url) = snapshot.window.url.as_deref() {
+        snapshot.window.url = Some(shared_types::redact::redact_url(url));
+    }
+    if let Some(ax) = snapshot.ax_text.as_deref() {
+        snapshot.ax_text = Some(shared_types::redact::redact_secrets_and_pii(ax));
+    }
+    if let Some(ocr_t) = snapshot.ocr_text.as_deref() {
+        snapshot.ocr_text = Some(shared_types::redact::redact_secrets_and_pii(ocr_t));
+    }
+
+    snapshot.combined_text = shared_types::redact::redact_secrets_and_pii(&merge_text_sources(
         &snapshot.window.app_name,
         &snapshot.window.window_title,
         snapshot.window.url.as_deref(),
         snapshot.ax_text.as_deref(),
         snapshot.ocr_text.as_deref(),
-    );
+    ));
+    let redact_ms = redact_start.elapsed().as_secs_f64() * 1000.0;
 
+    let mut store_ms = 0.0;
     if changed {
+        let store_start = std::time::Instant::now();
         store.push_snapshot(snapshot.clone());
+        store_ms = store_start.elapsed().as_secs_f64() * 1000.0;
     } else if let Some(ref saved_path) = snapshot.screenshot_path {
         // Avoid leaking an unstored freshly captured JPEG in `frames_dir` when a pass
         // concludes `!changed`.
@@ -317,10 +452,30 @@ pub fn collect_context_snapshot(
         }
     }
 
+    let perf_tick = PipelineTickSample {
+        ts_ms: Utc::now().timestamp_millis(),
+        force_capture,
+        outcome: if changed {
+            "changed".to_string()
+        } else {
+            "unchanged_post_capture".to_string()
+        },
+        app_name: snapshot.window.app_name.clone(),
+        total_ms: tick_start.elapsed().as_secs_f64() * 1000.0,
+        inspect_ms,
+        exclude_windows_ms,
+        capture_ms,
+        ocr_ms,
+        redact_ms,
+        store_ms,
+    };
+    global_pipeline_perf().record_tick(perf_tick.clone(), ocr_ran, ocr_reused);
+
     Ok(CollectionResult {
         snapshot,
         frame,
         changed,
+        perf_tick,
     })
 }
 

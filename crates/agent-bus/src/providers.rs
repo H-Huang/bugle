@@ -13,6 +13,9 @@ fn shared_http_client() -> &'static reqwest::Client {
             .timeout(Duration::from_secs(120))
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_nodelay(true)
+            // Never auto-follow redirects on authenticated LLM requests (prevents
+            // cross-host credential leakage and SSRF redirect chains).
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -24,8 +27,67 @@ pub fn is_local_endpoint(url: &str) -> bool {
     };
     matches!(
         parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
-        Some("127.0.0.1" | "localhost" | "[::1]" | "::1" | "0.0.0.0")
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
     )
+}
+
+fn is_forbidden_provider_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            if v6.is_unspecified() || is_link_local || is_ula {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_forbidden_provider_ip(std::net::IpAddr::V4(v4));
+            }
+            false
+        }
+    }
+}
+
+/// Validates an outbound LLM provider URL before sending prompts or API keys:
+/// - allows `http://` only for loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`)
+/// - requires `https://` for all remote endpoints
+/// - rejects unspecified (`0.0.0.0` / `::`), link-local, ULA, CGNAT, and cloud metadata hosts
+pub fn validate_provider_endpoint(url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|e| anyhow!("invalid provider endpoint URL: {e}"))?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return Err(anyhow!(
+            "provider endpoint must use http:// (localhost only) or https://"
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("provider endpoint URL is missing a host"))?;
+    let host_unwrapped = host.trim_start_matches('[').trim_end_matches(']');
+    let host_lower = host_unwrapped.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        host_lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata"
+    ) {
+        return Err(anyhow!("provider endpoint host {host} is not allowed"));
+    }
+    if let Ok(ip) = host_unwrapped.parse::<std::net::IpAddr>() {
+        if is_forbidden_provider_ip(ip) {
+            return Err(anyhow!("provider endpoint IP {ip} is not allowed"));
+        }
+    }
+    if scheme == "http" && !is_local_endpoint(url) {
+        return Err(anyhow!(
+            "remote provider endpoint must use https:// to protect API keys and prompts (http:// is allowed only for localhost / 127.0.0.1 / [::1])"
+        ));
+    }
+    Ok(())
 }
 
 fn truncate_err_body(s: &str, max_chars: usize) -> String {
@@ -236,13 +298,29 @@ pub async fn stream_completion<F>(
 where
     F: FnMut(&str) + Send,
 {
+    // Defense-in-depth egress scrubber: redact secrets, tokens, and PII before sending any
+    // prompt payload to a non-local cloud or remote endpoint.
+    let scrubbed_owned;
+    let effective_msg = if validate_local_open_source_model(config).is_err() {
+        scrubbed_owned = VisionMessage {
+            system_prompt: msg.system_prompt.clone(),
+            user_text: shared_types::redact::redact_secrets_and_pii(&msg.user_text),
+            image_base64: msg.image_base64.clone(),
+            image_mime: msg.image_mime.clone(),
+        };
+        &scrubbed_owned
+    } else {
+        msg
+    };
     match config.provider {
         ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
-            stream_openai(config, api_key, msg, &mut on_delta).await
+            stream_openai(config, api_key, effective_msg, &mut on_delta).await
         }
-        ProviderKind::Anthropic => stream_anthropic(config, api_key, msg, &mut on_delta).await,
-        ProviderKind::Gemini => stream_gemini(config, api_key, msg, &mut on_delta).await,
-        ProviderKind::Ollama => stream_ollama(config, msg, &mut on_delta).await,
+        ProviderKind::Anthropic => {
+            stream_anthropic(config, api_key, effective_msg, &mut on_delta).await
+        }
+        ProviderKind::Gemini => stream_gemini(config, api_key, effective_msg, &mut on_delta).await,
+        ProviderKind::Ollama => stream_ollama(config, effective_msg, &mut on_delta).await,
         ProviderKind::Embedded => Err(anyhow!(
             "ProviderKind::Embedded runs in-process via the bundled embedded-llm engine"
         )),
@@ -522,6 +600,7 @@ where
         .filter(|s| !s.is_empty())
         .unwrap_or("https://api.openai.com/v1");
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+    validate_provider_endpoint(&url)?;
     let model = config.model.trim();
     let is_local = is_local_endpoint(&url);
 
@@ -613,6 +692,7 @@ where
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://api.anthropic.com".to_string());
     let url = anthropic_messages_url(&base);
+    validate_provider_endpoint(&url)?;
 
     let mut content_parts = Vec::new();
     if let Some(b64) = &msg.image_base64 {
@@ -729,6 +809,7 @@ where
     // Pass Gemini API key via `x-goog-api-key` header instead of `?key=...` query param so
     // `reqwest::Error` Display strings can never leak the secret key into HUD cards or logs.
     let url = gemini_stream_url(&base, &config.model)?;
+    validate_provider_endpoint(&url)?;
 
     let mut parts = vec![json!({ "text": msg.user_text })];
     if let Some(b64) = &msg.image_base64 {
@@ -804,6 +885,7 @@ where
         .filter(|s| !s.is_empty())
         .unwrap_or("http://127.0.0.1:11434");
     let url = format!("{}/api/chat", base.trim_end_matches('/'));
+    validate_provider_endpoint(&url)?;
 
     let mut user_msg = json!({
         "role": "user",
@@ -920,9 +1002,28 @@ mod tests {
         assert!(!is_openai_reasoning_model("gpt-4o"));
         assert!(is_local_endpoint("http://[::1]:8000/v1/chat/completions"));
         assert!(is_local_endpoint("http://127.0.0.1:11434/api/chat"));
+        assert!(!is_local_endpoint("http://0.0.0.0:11434/api/chat"));
         assert!(!is_local_endpoint("https://api.openai.com/v1/chat/completions"));
         assert!(!is_local_endpoint("https://localhost.evil.com/v1/chat/completions"));
         assert!(!is_local_endpoint("https://127.0.0.1.evil.com/v1/chat/completions"));
+    }
+
+    #[test]
+    fn validate_provider_endpoint_enforces_tls_and_blocks_metadata() {
+        assert!(validate_provider_endpoint("https://api.openai.com/v1/chat/completions").is_ok());
+        assert!(validate_provider_endpoint("http://127.0.0.1:11434/api/chat").is_ok());
+        assert!(validate_provider_endpoint("http://localhost:8080/v1/chat/completions").is_ok());
+        assert!(validate_provider_endpoint("http://[::1]:8080/v1/chat/completions").is_ok());
+        // Plaintext HTTP to non-loopback hosts is rejected
+        assert!(validate_provider_endpoint("http://api.openai.com/v1/chat/completions").is_err());
+        assert!(validate_provider_endpoint("http://192.168.1.50:11434/api/chat").is_err());
+        // Unspecified / metadata / link-local / non-HTTP schemes are rejected
+        assert!(validate_provider_endpoint("http://0.0.0.0:11434/api/chat").is_err());
+        assert!(validate_provider_endpoint("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_provider_endpoint("https://[::ffff:169.254.169.254]/v1").is_err());
+        assert!(validate_provider_endpoint("https://[fd00:ec2::254]/v1").is_err());
+        assert!(validate_provider_endpoint("https://metadata.google.internal/v1").is_err());
+        assert!(validate_provider_endpoint("file:///etc/passwd").is_err());
     }
 
     #[test]

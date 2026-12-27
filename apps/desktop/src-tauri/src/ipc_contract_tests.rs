@@ -173,6 +173,32 @@ fn tauri_windows_and_capabilities_stay_in_sync() {
         conf_labels.contains("anchor-pill"),
         "missing anchor-pill window in tauri.conf.json"
     );
+
+    // `tauri-plugin-updater` panics during app startup if `plugins.updater` is missing or malformed.
+    let updater_cfg = &conf["plugins"]["updater"];
+    assert!(
+        updater_cfg.is_object(),
+        "plugins.updater must be an object in tauri.conf.json so tauri-plugin-updater initializes cleanly"
+    );
+    assert!(
+        updater_cfg["pubkey"].is_string(),
+        "plugins.updater.pubkey must be a string in tauri.conf.json"
+    );
+    assert_eq!(
+        updater_cfg["requireSignedVersion"].as_bool(),
+        Some(true),
+        "plugins.updater.requireSignedVersion must be enabled to cryptographically bind signed versions"
+    );
+    let endpoints = updater_cfg["endpoints"]
+        .as_array()
+        .expect("plugins.updater.endpoints must be an array");
+    assert!(
+        !endpoints.is_empty()
+            && endpoints
+                .iter()
+                .all(|e| e.as_str().is_some_and(|u| u.starts_with("https://"))),
+        "plugins.updater.endpoints must contain valid https:// URLs"
+    );
     for label in &conf_labels {
         assert!(
             cap_labels.contains(label),
@@ -199,7 +225,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     let mut v1: AppSettings =
         serde_json::from_value(v1_json).expect("v1 settings JSON must deserialize cleanly");
     assert!(migrate_settings_in_place(&mut v1, false));
-    assert_eq!(v1.settings_version, 9);
+    assert_eq!(v1.settings_version, 10);
     assert!(!v1.click_through, "click_through must reset on startup");
     assert_eq!(v1.stt.provider, SttProviderKind::LocalWhisper);
     assert_eq!(v1.anchor_pill.local_model.provider, ProviderKind::Embedded);
@@ -214,7 +240,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v3_default.anchor_pill.local_model.provider = ProviderKind::Ollama;
     v3_default.anchor_pill.local_model.model = "qwen2.5:3b".to_string();
     assert!(migrate_settings_in_place(&mut v3_default, false));
-    assert_eq!(v3_default.settings_version, 9);
+    assert_eq!(v3_default.settings_version, 10);
     assert_eq!(
         v3_default.anchor_pill.local_model.provider,
         ProviderKind::Embedded
@@ -229,7 +255,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v3_custom.anchor_pill.local_model.provider = ProviderKind::Ollama;
     v3_custom.anchor_pill.local_model.model = "llama3.2:3b".to_string();
     assert!(migrate_settings_in_place(&mut v3_custom, false));
-    assert_eq!(v3_custom.settings_version, 9);
+    assert_eq!(v3_custom.settings_version, 10);
     assert_eq!(
         v3_custom.anchor_pill.local_model.provider,
         ProviderKind::Ollama
@@ -246,7 +272,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v4_default.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
     v4_default.hotkeys.paste_screenshot = "Alt+S".to_string();
     assert!(migrate_settings_in_place(&mut v4_default, false));
-    assert_eq!(v4_default.settings_version, 9);
+    assert_eq!(v4_default.settings_version, 10);
     assert_eq!(v4_default.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
     assert_eq!(v4_default.hotkeys.toggle_shortcut_hints, "Alt+S");
     assert!(v4_default.hotkeys.paste_screenshot.is_empty());
@@ -259,7 +285,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v4_custom.hotkeys.toggle_shortcut_hints = "Alt+K".to_string();
     v4_custom.hotkeys.paste_screenshot = "Alt+S".to_string();
     assert!(migrate_settings_in_place(&mut v4_custom, false));
-    assert_eq!(v4_custom.settings_version, 9);
+    assert_eq!(v4_custom.settings_version, 10);
     assert_eq!(v4_custom.hotkeys.toggle_hud, "Alt+H");
     assert_eq!(v4_custom.hotkeys.toggle_shortcut_hints, "Alt+K");
     assert!(v4_custom.hotkeys.paste_screenshot.is_empty());
@@ -275,7 +301,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v5_default.hotkeys.toggle_hud = "Alt+S".to_string();
     v5_default.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
     assert!(migrate_settings_in_place(&mut v5_default, false));
-    assert_eq!(v5_default.settings_version, 9);
+    assert_eq!(v5_default.settings_version, 10);
     assert_eq!(v5_default.stt.ask_send_keyword, "submit, send, send it");
     assert_eq!(v5_default.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
     assert_eq!(v5_default.hotkeys.toggle_shortcut_hints, "Alt+S");
@@ -286,7 +312,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     };
     v5_custom.stt.ask_send_keyword = "over".to_string();
     assert!(migrate_settings_in_place(&mut v5_custom, false));
-    assert_eq!(v5_custom.settings_version, 9);
+    assert_eq!(v5_custom.settings_version, 10);
     assert_eq!(v5_custom.stt.ask_send_keyword, "over");
 
     // 6. v7 -> v8 resets prototype auto-speech opt-in to false once, then preserves explicit opt-in.
@@ -296,7 +322,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
         ..Default::default()
     };
     assert!(migrate_settings_in_place(&mut v7_tts, false));
-    assert_eq!(v7_tts.settings_version, 9);
+    assert_eq!(v7_tts.settings_version, 10);
     assert!(!v7_tts.speak_agent_replies);
     assert_eq!(v7_tts.active_preset_id, "general");
     assert!(!v7_tts.presets.iter().any(|p| p.id == "interview"));

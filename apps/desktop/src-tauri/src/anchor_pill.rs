@@ -2012,28 +2012,36 @@ async fn generate_ambient_suggestion_llm(
     compact_cfg.max_tokens = compact_cfg.max_tokens.min(480);
     compact_cfg.temperature = 0.2;
 
-    let system_prompt = r#"You are a quiet, ultra-concise on-screen Anchor Pill assistant.
+    let system_prompt = format!(
+        r#"You are a quiet, ultra-concise on-screen Anchor Pill assistant.
 Look at the user's currently active window context and decide if ONE specific, genuinely helpful question about what they are looking at is worth offering in a tiny corner pill.
 Return ONLY valid JSON with these exact keys:
-{
+{{
   "worthShowing": true,
   "contextBadge": "Short app + topic badge (<= 38 chars)",
   "primaryQuestion": "One concrete, specific question about this exact code/article/thread (<= 68 chars)",
   "answerMarkdown": "Ultra-scannable 3-bullet markdown answer (<= 110 words total). Use bold lead-ins.",
   "secondaryQuestions": ["Follow-up question 1 (<= 60 chars)", "Follow-up question 2 (<= 60 chars)"]
-}
+}}
 Rules:
 - If the window is empty, trivial, a launcher, or only contains browser tab/navigation labels with no real body content, set "worthShowing": false.
 - Ignore browser chrome (tab names, bookmarks, URL bar, sidebar menus) and focus strictly on the main article, document, code, or thread content.
 - Be concrete: cite exact names, facts, symbols, errors, or claims from the visible text. Never give generic filler.
-- Keep answerMarkdown tight: 3 crisp bullets max, easy to glance in 3 seconds."#
-        .to_string();
+- Keep answerMarkdown tight: 3 crisp bullets max, easy to glance in 3 seconds.
 
-    let user_text = format!(
+{}"#,
+        shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+    );
+
+    let untrusted_body = format!(
         "Active app: {}\nWindow title: {}\nContext:\n{}",
         win.app_name,
         win.window_title,
         truncate_clean(context_text, 4200)
+    );
+    let user_text = shared_types::redact::wrap_untrusted_context(
+        "active_window_context",
+        &untrusted_body,
     );
 
     let msg = VisionMessage {
@@ -2371,7 +2379,10 @@ pub fn ask_question(
 
         let is_summary = is_summarization_question(&trimmed_q, &lens);
         let system_prompt = if is_summary {
-            "You are a sharp, conversational reading companion summarizing the page for a user who may be listening aloud.\nSummarize the actual substance of the page (ignore browser tabs, bookmarks, nav menus, and UI chrome). Cite concrete ideas, facts, or takeaways directly from the visible text.\nFormat: 3 crisp markdown bullets (<= 135 words total) with **bold** lead-ins covering the core idea, key detail/example, and takeaway. Start immediately with the first `- ` bullet. Never repeat the browser name or page title, never narrate UI chrome, and never output thinking tags.".to_string()
+            format!(
+                "You are a sharp, conversational reading companion summarizing the page for a user who may be listening aloud.\nSummarize the actual substance of the page (ignore browser tabs, bookmarks, nav menus, and UI chrome). Cite concrete ideas, facts, or takeaways directly from the visible text.\nFormat: 3 crisp markdown bullets (<= 135 words total) with **bold** lead-ins covering the core idea, key detail/example, and takeaway. Start immediately with the first `- ` bullet. Never repeat the browser name or page title, never narrate UI chrome, and never output thinking tags.\n\n{}",
+                shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+            )
         } else {
             let lens_hint = match lens.as_str() {
                 "explain" => "Explain the highlighted concept like a sharp colleague sitting next to the user. NEVER just reword or repeat the highlighted sentence, and NEVER copy the page title or browser name. Give: (1) **How it works:** plain-English intuition + a concrete 1-sentence real-world example, (2) **In this page:** how it connects to the surrounding concepts on screen, and (3) **Takeaway:** the practical mental model, implication, or defense.",
@@ -2379,7 +2390,8 @@ pub fn ask_question(
                 _ => "Answer the user's question directly and insightfully using the visible page content. Never narrate browser UI ('You are looking at Chrome...'), never repeat the tab title, and never end with filler like 'Feel free to ask!'.",
             };
             format!(
-                "You are a sharp, concise on-screen companion whose answers are also read aloud so the user can understand without reading closely. {lens_hint}\nFormat: 3 crisp markdown bullets (<= 130 words total) with **bold** lead-ins and natural spoken prose (avoid raw URLs). Start immediately with the first `- ` bullet. Never echo prompt labels or thinking tags, and respond in English unless the highlighted text is in another language."
+                "You are a sharp, concise on-screen companion whose answers are also read aloud so the user can understand without reading closely. {lens_hint}\nFormat: 3 crisp markdown bullets (<= 130 words total) with **bold** lead-ins and natural spoken prose (avoid raw URLs). Start immediately with the first `- ` bullet. Never echo prompt labels or thinking tags, and respond in English unless the highlighted text is in another language.\n\n{}",
+                shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
             )
         };
 
@@ -2405,7 +2417,10 @@ pub fn ask_question(
                 5200
             };
             user_text.push_str("\n\n[Surrounding Page Context]\n");
-            user_text.push_str(&truncate_clean(&effective_context, ctx_limit));
+            user_text.push_str(&shared_types::redact::wrap_untrusted_context(
+                "surrounding_page_context",
+                &truncate_clean(&effective_context, ctx_limit),
+            ));
         }
 
         let msg = VisionMessage {

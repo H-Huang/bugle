@@ -235,7 +235,7 @@ function buildScenarios(
           badge: "Low Signal",
           headline: "Quiet mic enters very soft",
           plainEnglish:
-            "Many USB & XLR mics (like Fifine or SM7B) output 10× quieter audio than a MacBook mic. Computer HUD keeps the raw feed intact for Stage 2.",
+            "Many USB & XLR mics (like Fifine or SM7B) output 10× quieter audio than a MacBook mic. Bugle keeps the raw feed intact for Stage 2.",
           beforeLabel: "Mic input",
           beforeValue: "USB Mic · ~0.005 RMS (very quiet)",
           afterLabel: "Status",
@@ -364,7 +364,7 @@ function buildScenarios(
           badge: "Measured",
           headline: "Measures raw loudness BEFORE boosting",
           plainEnglish:
-            "Crucially, Computer HUD inspects how quiet the voice was BEFORE auto-gain boosts it — so a distant coworker isn't artificially boosted to look close.",
+            "Crucially, Bugle inspects how quiet the voice was BEFORE auto-gain boosts it — so a distant coworker isn't artificially boosted to look close.",
           beforeLabel: "Raw peak",
           beforeValue: "10× quieter than your close voice",
           afterLabel: "Signal note",

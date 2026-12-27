@@ -1,8 +1,8 @@
 <div align="center">
 
-# Computer HUD
+# Bugle
 
-**A local-first floating desktop HUD for voice typing, screen memory, and coding agents.**
+**A local-first desktop companion for voice typing, screen memory, and coding agents.**
 
 Runs 100% on your machine — no API key, no meeting bots, and zero telemetry required.
 
@@ -122,7 +122,7 @@ cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --featur
 
 ## Connect Your Coding Agents (MCP)
 
-Open **Settings → Agents & MCP** inside the app and flip the switch for **Claude Code**, **Cursor**, **Codex**, or **Antigravity**. Computer HUD wires the local MCP server and auto-context rule for you automatically.
+Open **Settings → Agents & MCP** inside the app and flip the switch for **Claude Code**, **Cursor**, **Codex**, or **Antigravity**. Bugle wires the local MCP server and auto-context rule for you automatically.
 
 ---
 

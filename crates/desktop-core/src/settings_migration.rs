@@ -145,6 +145,49 @@ pub fn migrate_settings_in_place_with_model(
         dirty = true;
     }
 
+    // One-time migration for v10: retire sticky `"debugger"` (`Code & UI Debugger`) as the
+    // default Ask HUD persona so Ask HUD uses the adaptive `"general"` prompt cleanly, and
+    // upgrade the legacy 1-line `"general"` system prompt unless the user customized it.
+    if settings.settings_version < 10 {
+        const LEGACY_GENERAL_PROMPT: &str = "You are a fast, helpful on-screen HUD assistant. Be concise, accurate, and directly answer based on the visible screen context.";
+        let adaptive_general_prompt = AppSettings::default()
+            .presets
+            .into_iter()
+            .find(|p| p.id == "general")
+            .map(|p| p.system_prompt)
+            .unwrap_or_else(|| LEGACY_GENERAL_PROMPT.to_string());
+
+        if let Some(general) = settings.presets.iter_mut().find(|p| p.id == "general") {
+            if general.system_prompt.trim() == LEGACY_GENERAL_PROMPT {
+                general.system_prompt = adaptive_general_prompt;
+            }
+        } else {
+            settings.presets.insert(
+                0,
+                PromptPreset {
+                    id: "general".to_string(),
+                    name: "General Screen Helper".to_string(),
+                    system_prompt: adaptive_general_prompt,
+                    default_user_prompt:
+                        "Summarize what is on my screen and highlight anything actionable."
+                            .to_string(),
+                },
+            );
+        }
+
+        if settings.active_preset_id == "debugger"
+            || settings.active_preset_id.trim().is_empty()
+            || !settings
+                .presets
+                .iter()
+                .any(|p| p.id == settings.active_preset_id)
+        {
+            settings.active_preset_id = "general".to_string();
+        }
+        settings.settings_version = 10;
+        dirty = true;
+    }
+
     if !settings.presets.iter().any(|p| p.id == "call-copilot") {
         settings.presets.push(PromptPreset {
             id: "call-copilot".to_string(),
@@ -168,7 +211,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrates_v1_through_v9_and_is_idempotent_afterward() {
+    fn migrates_v1_through_v10_and_is_idempotent_afterward() {
         let mut s = AppSettings {
             settings_version: 1,
             click_through: true,
@@ -196,7 +239,7 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(s.settings_version, 9);
+        assert_eq!(s.settings_version, 10);
         assert!(!s.click_through);
         assert!(!s.speak_agent_replies);
         assert_eq!(s.active_preset_id, "general");
@@ -208,8 +251,16 @@ mod tests {
         assert_eq!(s.hotkeys.toggle_shortcut_hints, "Alt+S");
         assert!(s.hotkeys.paste_screenshot.is_empty());
         assert_eq!(s.stt.ask_send_keyword, "submit, send, send it");
+        let general_prompt = s
+            .presets
+            .iter()
+            .find(|p| p.id == "general")
+            .expect("general preset")
+            .system_prompt
+            .as_str();
+        assert!(general_prompt.contains("Skip filler preambles"));
 
-        // Second pass is a strict no-op, even after explicit user opt-in at v9.
+        // Second pass is a strict no-op, even after explicit user opt-in at v10.
         s.speak_agent_replies = true;
         assert!(!migrate_settings_in_place_with_model(
             &mut s,
@@ -217,5 +268,39 @@ mod tests {
             "large-v3-turbo-q8_0"
         ));
         assert!(s.speak_agent_replies);
+
+        // Stale v9 installs stuck on `"debugger"` migrate cleanly to `"general"`, while custom
+        // user presets are preserved untouched.
+        let mut stale_debugger = AppSettings {
+            settings_version: 9,
+            active_preset_id: "debugger".to_string(),
+            ..Default::default()
+        };
+        assert!(migrate_settings_in_place_with_model(
+            &mut stale_debugger,
+            false,
+            "large-v3-turbo-q8_0"
+        ));
+        assert_eq!(stale_debugger.settings_version, 10);
+        assert_eq!(stale_debugger.active_preset_id, "general");
+
+        let mut custom_preset = AppSettings {
+            settings_version: 9,
+            active_preset_id: "my-custom".to_string(),
+            ..Default::default()
+        };
+        custom_preset.presets.push(PromptPreset {
+            id: "my-custom".to_string(),
+            name: "Concise Reviewer".to_string(),
+            system_prompt: "Custom reviewer prompt.".to_string(),
+            default_user_prompt: "Review.".to_string(),
+        });
+        assert!(migrate_settings_in_place_with_model(
+            &mut custom_preset,
+            false,
+            "large-v3-turbo-q8_0"
+        ));
+        assert_eq!(custom_preset.settings_version, 10);
+        assert_eq!(custom_preset.active_preset_id, "my-custom");
     }
 }
