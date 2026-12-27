@@ -25,7 +25,7 @@ pub fn default_vad_backend() -> Option<VadBackend> {
 }
 
 pub const MAX_LIVE_RECORDING_SAMPLES: usize = 16_000 * 600; // 10 minutes
-pub const LIVE_WINDOW_ROLLOVER_SAMPLES: usize = 16_000 * 23; // 23s per Whisper window (7s headroom under 30s ctx)
+pub const LIVE_WINDOW_ROLLOVER_SAMPLES: usize = 16_000 * 16; // 16s per Whisper window (keeps autoregressive decode fast & well under 30s ctx)
 pub const LIVE_WINDOW_OVERLAP_SAMPLES: usize = 16_000 * 5; // 5s overlap so fast speech never drops uncommitted words
 pub const MAX_ROLLOVER_CARRYOVER_SAMPLES: usize = 16_000 * 10; // cap carry-over when lagged typing pulls overlap earlier
 pub const MIN_LIVE_WINDOW_SAMPLES: usize = 4_000; // 250ms minimum speech window
@@ -70,10 +70,16 @@ pub const MIN_WINDOW_SPEECH_FRAMES: usize = 4;
 /// pauses inside one continuous Whisper context (preventing random mid-sentence capitals and
 /// clipped words like "c-o-l-i | M-A | Off | So").
 pub const PAUSE_ROLLOVER_SILENCE_SAMPLES: usize = 48_000;
-/// Shorter pause rollover threshold (2.0s) once the active window is already >= 12s long,
-/// so long dictations roll cleanly at natural sentence breaks before hitting the 23s continuous limit.
+/// Shorter pause rollover threshold (2.0s) once the active window is already >= 10s long,
+/// so long dictations roll cleanly at natural sentence breaks before hitting the 16s continuous limit.
 pub const LONG_WINDOW_PAUSE_ROLLOVER_SAMPLES: usize = 32_000;
-pub const PAUSE_ROLLOVER_LONG_WINDOW_THRESHOLD: usize = 16_000 * 12;
+pub const PAUSE_ROLLOVER_LONG_WINDOW_THRESHOLD: usize = 16_000 * 10;
+/// Fast sentence-boundary pause rollover threshold (1.2s) once the active window is >= 8s long
+/// AND the committed transcript already ends on terminal punctuation (`.`, `?`, `!`). Rolling
+/// right after a completed sentence keeps the active Whisper window short (fast ~100–200ms passes)
+/// without ever splitting a mid-sentence thinking pause.
+pub const SENTENCE_PAUSE_ROLLOVER_SILENCE_SAMPLES: usize = 19_200;
+pub const SENTENCE_PAUSE_ROLLOVER_MIN_WINDOW_SAMPLES: usize = 16_000 * 8;
 /// Active mid-sentence continuation window (2.5s after last speech) during which softer spoken
 /// syllables (e.g. close-mic soft speakers at peak 0.015–0.022, RMS 0.005–0.009) keep the window
 /// awake and update `last_speech_sample` so soft words are never cut off mid-sentence.
@@ -1370,6 +1376,7 @@ pub struct LiveDictationEngine {
     pub stalled_unagreed_passes: usize,
     pub confirmed_sentence_lock_chars: usize,
     pub pause_polished_lock_chars: usize,
+    pub user_edit_lock_chars: usize,
     pub last_pause_polish_attempted_speech_sample: usize,
     pub last_pause_polished_speech_sample: usize,
     pub rollover_events: Vec<RolloverEvent>,
@@ -1408,6 +1415,7 @@ impl LiveDictationEngine {
             stalled_unagreed_passes: 0,
             confirmed_sentence_lock_chars: 0,
             pause_polished_lock_chars: 0,
+            user_edit_lock_chars: 0,
             last_pause_polish_attempted_speech_sample: 0,
             last_pause_polished_speech_sample: 0,
             rollover_events: Vec::new(),
@@ -1439,6 +1447,7 @@ impl LiveDictationEngine {
         self.stalled_unagreed_passes = 0;
         self.confirmed_sentence_lock_chars = 0;
         self.pause_polished_lock_chars = 0;
+        self.user_edit_lock_chars = 0;
         self.last_pause_polish_attempted_speech_sample = sample_count;
         self.last_pause_polished_speech_sample = sample_count;
         self.rollover_events.clear();
@@ -1990,12 +1999,25 @@ impl LiveDictationEngine {
             let rel_scan = scan_from - base_sample;
             let active_window_len =
                 self.last_speech_sample.saturating_sub(self.window_start_sample);
-            let rollover_pause_threshold =
-                if active_window_len >= PAUSE_ROLLOVER_LONG_WINDOW_THRESHOLD {
-                    LONG_WINDOW_PAUSE_ROLLOVER_SAMPLES
-                } else {
-                    PAUSE_ROLLOVER_SILENCE_SAMPLES
-                };
+            let ended_with_sentence_punct = self
+                .typed_text
+                .trim_end()
+                .ends_with(['.', '?', '!'])
+                || (self.stable_same_passes >= 1
+                    && self
+                        .last_transcript
+                        .trim_end()
+                        .ends_with(['.', '?', '!']));
+            let rollover_pause_threshold = if active_window_len
+                >= SENTENCE_PAUSE_ROLLOVER_MIN_WINDOW_SAMPLES
+                && ended_with_sentence_punct
+            {
+                SENTENCE_PAUSE_ROLLOVER_SILENCE_SAMPLES
+            } else if active_window_len >= PAUSE_ROLLOVER_LONG_WINDOW_THRESHOLD {
+                LONG_WINDOW_PAUSE_ROLLOVER_SAMPLES
+            } else {
+                PAUSE_ROLLOVER_SILENCE_SAMPLES
+            };
 
             let confirmed = if self.silero_available() {
                 if self.silero_prefloor_met(&pcm_slice[rel_scan..]) {
@@ -2194,7 +2216,7 @@ impl LiveDictationEngine {
             }
         }
 
-        // 5. Rolling 23s window rollover for long continuous dictation without pauses.
+        // 5. Rolling 16s window rollover for long continuous dictation without pauses.
         //    Keep a generous 5s overlap — and pull even earlier (up to 10s carry-over) if
         //    `typed_text` lagged behind fast speech — so uncommitted words are NEVER chopped off.
         if sample_count.saturating_sub(self.window_start_sample) >= LIVE_WINDOW_ROLLOVER_SAMPLES {
@@ -2271,6 +2293,23 @@ impl LiveDictationEngine {
     /// Returns true if `pcm` contains sustained human speech frames above this engine's noise gate.
     pub fn has_speech_in_slice(&self, pcm: &[f32]) -> bool {
         self.has_speech(pcm)
+    }
+
+    /// Cheap O(N) energy pre-filter checking whether `pcm` rises above the dead-silence floor
+    /// required before invoking Silero VAD (`peak >= 0.0018`, `rms >= 0.0007`). Callers scanning
+    /// a padded tail slice can gate on the brand-new delta chunk first to avoid redundant Silero
+    /// calls on silent ticks.
+    pub fn meets_silero_prefloor(&self, pcm: &[f32]) -> bool {
+        self.silero_prefloor_met(pcm)
+    }
+
+    /// Locks everything currently in `typed_text` against future backspaces after manual user
+    /// keyboard/mouse interaction in the same window so continued speech appends cleanly with
+    /// 0 backspaces instead of either clobbering manual edits or freezing live dictation.
+    pub fn lock_typed_prefix_for_user_input(&mut self) {
+        self.user_edit_lock_chars = self
+            .user_edit_lock_chars
+            .max(self.typed_text.chars().count());
     }
 
     /// Plans a single primary-model (`large-v3-turbo`) pause-polish pass during always-on
@@ -2373,10 +2412,15 @@ impl LiveDictationEngine {
         let detailed =
             compute_safe_tail_diff_detailed(&self.typed_text, curr, MAX_FINAL_BACKSPACES);
         if let Some(ref diff) = detailed {
-            let committed_chars = self.committed_window_prefix.trim().chars().count();
-            if committed_chars > 0 && diff.backspaces > 0 {
+            let lock_chars = self
+                .committed_window_prefix
+                .trim()
+                .chars()
+                .count()
+                .max(self.user_edit_lock_chars);
+            if lock_chars > 0 && diff.backspaces > 0 {
                 let typed_chars = self.typed_text.chars().count();
-                if typed_chars.saturating_sub(diff.backspaces) < committed_chars {
+                if typed_chars.saturating_sub(diff.backspaces) < lock_chars {
                     return None;
                 }
             }
@@ -2531,18 +2575,19 @@ impl LiveDictationEngine {
         let detailed_diff = desired.as_deref().and_then(|d| {
             compute_safe_tail_diff_detailed(&self.typed_text, d, MAX_LIVE_BACKSPACES)
         });
-        // Guard primary-model pause-polished words from ever being reverted by subsequent weaker
-        // streaming passes (e.g. `small.en-q5_1` waking up on room noise and flipping
-        // `large-v3-turbo`'s "or performance?" back to "of performance"), while still allowing
-        // 1-char trailing punctuation trim or 0-backspace suffix appends when the user speaks more.
+        // Guard primary-model pause-polished words and pre-user-interaction text from ever being
+        // backspaced by subsequent streaming passes, while still allowing 0-backspace suffix
+        // appends when the user continues speaking.
         let detailed_diff = detailed_diff.and_then(|diff| {
-            if self.dual_model
-                && self.pause_polished_lock_chars > 0
-                && diff.backspaces > 0
-            {
+            let effective_lock_chars = if self.dual_model {
+                self.pause_polished_lock_chars.max(self.user_edit_lock_chars)
+            } else {
+                self.user_edit_lock_chars
+            };
+            if effective_lock_chars > 0 && diff.backspaces > 0 {
                 let typed_chars: Vec<char> = self.typed_text.chars().collect();
                 let keep = typed_chars.len().saturating_sub(diff.backspaces);
-                if keep < self.pause_polished_lock_chars {
+                if keep < effective_lock_chars {
                     let deleted: String = typed_chars[keep..].iter().collect();
                     let deleted_words: Vec<String> = deleted
                         .split_whitespace()
@@ -2575,6 +2620,45 @@ impl LiveDictationEngine {
                                 insert: append,
                                 strategy: DiffStrategy::LockedPrefixAnchorAppend,
                             });
+                        }
+                    }
+                    // Handle partial-word tail edits (e.g. `typed_text` ends with `"or"` and the
+                    // diff deleted `"r"` to insert `"r, is this..."`): anchor on the full trailing
+                    // typed word inside `desired` and append strictly the newly spoken words.
+                    if let Some(desired_str) = desired.as_deref() {
+                        let typed_last = self
+                            .typed_text
+                            .split_whitespace()
+                            .last()
+                            .map(normalize_stream_word)
+                            .unwrap_or_default();
+                        if !typed_last.is_empty() {
+                            let desired_raw: Vec<&str> = desired_str.split_whitespace().collect();
+                            let desired_norm: Vec<String> = desired_raw
+                                .iter()
+                                .map(|w| normalize_stream_word(w))
+                                .collect();
+                            let typed_wc = self.typed_text.split_whitespace().count();
+                            let start_idx = typed_wc.saturating_sub(3).min(desired_norm.len());
+                            let end_idx = (typed_wc + 2).min(desired_norm.len());
+                            if let Some(rel) = desired_norm[start_idx..end_idx]
+                                .iter()
+                                .position(|w| w == &typed_last)
+                            {
+                                let suffix = &desired_raw[start_idx + rel + 1..];
+                                if !suffix.is_empty() {
+                                    let mut append = String::new();
+                                    if !self.typed_text.ends_with(char::is_whitespace) {
+                                        append.push(' ');
+                                    }
+                                    append.push_str(&suffix.join(" "));
+                                    return Some(TailDiff {
+                                        backspaces: 0,
+                                        insert: append,
+                                        strategy: DiffStrategy::LockedPrefixAnchorAppend,
+                                    });
+                                }
+                            }
                         }
                     }
                     return None;
@@ -4511,5 +4595,194 @@ mod tests {
         let (peak, rms) = pcm_peak_and_rms(&pcm);
         assert!(peak.is_finite() && (peak - 0.1).abs() < 1e-6);
         assert!(rms.is_finite() && rms > 0.0);
+    }
+
+    #[test]
+    fn user_edit_prefix_lock_blocks_backspaces_but_continues_appending_new_speech() {
+        let mut engine = LiveDictationEngine::new(true);
+        let p1 = engine
+            .plan_pass(
+                16_000 * 3,
+                "Are these changes that were added generalizable or",
+            )
+            .expect("initial pass");
+        engine.commit_pass(&p1, true);
+        let p2 = engine
+            .plan_pass(
+                16_000 * 4,
+                "Are these changes that were added generalizable or",
+            )
+            .expect("confirmed pass");
+        engine.commit_pass(&p2, true);
+        assert_eq!(
+            engine.typed_text,
+            "Are these changes that were added generalizable or"
+        );
+
+        // User clicks or touches a key mid-sentence -> lock the pre-click prefix.
+        engine.lock_typed_prefix_for_user_input();
+
+        // Pure rewrite inside the locked prefix must not backspace.
+        let rewrite = engine
+            .plan_pass(
+                16_000 * 5,
+                "Are these changes that were added generalizable of",
+            )
+            .expect("rewrite pass");
+        assert!(
+            rewrite.delta.is_none(),
+            "must not backspace across user-edit lock: {:?}",
+            rewrite.delta
+        );
+        engine.commit_pass(&rewrite, false);
+
+        // Continued speech (even with a comma inserted on the locked trailing word "or,")
+        // must append cleanly with 0 backspaces instead of freezing.
+        let cont1 = engine
+            .plan_pass(
+                16_000 * 6,
+                "Are these changes that were added generalizable or, is this just gonna be too geared towards my speech?",
+            )
+            .expect("continuation pass 1");
+        engine.commit_pass(&cont1, cont1.delta.is_some());
+        let cont2 = engine
+            .plan_pass(
+                16_000 * 7,
+                "Are these changes that were added generalizable or, is this just gonna be too geared towards my speech?",
+            )
+            .expect("continuation pass 2");
+        let (bs, ins) = cont2
+            .delta
+            .clone()
+            .expect("expected 0-backspace continuation append");
+        assert_eq!(bs, 0, "must never backspace across user-edit lock");
+        assert!(
+            ins.contains("is this just gonna be too geared towards my speech"),
+            "expected continued speech suffix, got {ins:?}"
+        );
+        engine.commit_pass(&cont2, true);
+        assert!(engine
+            .typed_text
+            .ends_with("is this just gonna be too geared towards my speech"));
+
+        // Pause polish must also refuse to backspace across `user_edit_lock_chars`.
+        let polish = engine.plan_pause_polish_diff(
+            "Are these changes that were added generalizable of is this just gonna be too geared towards my speech?",
+        );
+        assert!(
+            polish.as_ref().and_then(|p| p.delta.as_ref()).map(|(b, _)| *b).unwrap_or(0) == 0,
+            "pause polish must not backspace across user-edit lock: {polish:?}"
+        );
+    }
+
+    #[test]
+    fn sentence_boundary_fast_pause_rollover_rolls_completed_sentence_at_1_2s_but_holds_mid_sentence()
+    {
+        let speech_wave = |len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| {
+                    (2.0 * std::f32::consts::PI * 360.0 * (i as f32 / 16_000.0)).sin() * 0.16
+                })
+                .collect()
+        };
+
+        // Case A: >= 8s active window ending with terminal punctuation '.' rolls cleanly on a 1.3s pause.
+        let mut completed = LiveDictationEngine::new(true);
+        let mut pcm = speech_wave(16_000 * 9);
+        assert!(completed.slice_window_from(0, &pcm).is_some());
+        let p1 = completed
+            .plan_pass(pcm.len(), "This is a completed first sentence.")
+            .expect("pass 1");
+        completed.commit_pass(&p1, true);
+        let p2 = completed
+            .plan_pass(pcm.len(), "This is a completed first sentence.")
+            .expect("pass 2");
+        completed.commit_pass(&p2, true);
+        assert!(completed.last_transcript.ends_with('.'));
+        assert!(!completed.typed_text.trim().is_empty());
+
+        // 1.3s pause (> 1.2s sentence-boundary threshold, < 3.0s default threshold), then resumed speech.
+        pcm.extend(std::iter::repeat_n(0.0f32, 20_800));
+        let _ = completed.slice_window_from(0, &pcm);
+        let before_roll = completed.window_start_sample;
+        pcm.extend(speech_wave(6_400));
+        let _ = completed.slice_window_from(0, &pcm);
+        pcm.extend(speech_wave(4_800));
+        assert!(completed.slice_window_from(0, &pcm).is_some());
+        assert!(
+            completed.window_start_sample > before_roll,
+            "completed sentence >= 8s must roll cleanly after 1.3s pause"
+        );
+        assert_eq!(
+            completed.rollover_events.last().map(|r| r.kind),
+            Some(RolloverKind::PauseBoundary)
+        );
+
+        // Case B: >= 8s active window WITHOUT terminal punctuation must NOT roll on a 1.3s thinking pause.
+        let mut mid_sentence = LiveDictationEngine::new(true);
+        let mut pcm_mid = speech_wave(16_000 * 9);
+        assert!(mid_sentence.slice_window_from(0, &pcm_mid).is_some());
+        let m1 = mid_sentence
+            .plan_pass(pcm_mid.len(), "This is still mid sentence because")
+            .expect("mid pass 1");
+        mid_sentence.commit_pass(&m1, true);
+        let m2 = mid_sentence
+            .plan_pass(pcm_mid.len(), "This is still mid sentence because")
+            .expect("mid pass 2");
+        mid_sentence.commit_pass(&m2, true);
+
+        pcm_mid.extend(std::iter::repeat_n(0.0f32, 20_800));
+        let _ = mid_sentence.slice_window_from(0, &pcm_mid);
+        let before_mid = mid_sentence.window_start_sample;
+        pcm_mid.extend(speech_wave(11_200));
+        assert!(mid_sentence.slice_window_from(0, &pcm_mid).is_some());
+        assert_eq!(
+            mid_sentence.window_start_sample, before_mid,
+            "mid-sentence 1.3s thinking pause must stay inside one continuous window"
+        );
+    }
+
+    #[test]
+    fn continuous_window_rolls_at_16s_keeping_active_slice_fast() {
+        let mut engine = LiveDictationEngine::new(false);
+        let total = 16_000 * 17;
+        let pcm: Vec<f32> = (0..total)
+            .map(|i| (2.0 * std::f32::consts::PI * 340.0 * (i as f32 / 16_000.0)).sin() * 0.18)
+            .collect();
+
+        // 15.5s continuous speech stays unrolled.
+        let win_before = engine
+            .slice_window_from(0, &pcm[..16_000 * 15 + 8_000])
+            .expect("active window at 15.5s");
+        assert_eq!(engine.window_start_sample, 0);
+        assert_eq!(win_before.len(), 16_000 * 15 + 8_000);
+        engine.typed_text = "long continuous dictation".to_string();
+        engine.last_transcribed_samples = 16_000 * 15 + 8_000;
+        engine.last_typed_advance_samples = 16_000 * 15 + 8_000;
+
+        // Crossing 16s triggers continuous rollover with 5s overlap.
+        let win_after = engine
+            .slice_window_from(0, &pcm[..16_000 * 16 + 1_600])
+            .expect("rolled window after 16s");
+        assert!(
+            engine.window_start_sample > 0,
+            "continuous speech >= 16s must roll window forward"
+        );
+        assert!(
+            win_after.len() <= LIVE_WINDOW_OVERLAP_SAMPLES + 16_000 * 2,
+            "post-rollover slice should stay compact, got {} samples",
+            win_after.len()
+        );
+    }
+
+    #[test]
+    fn meets_silero_prefloor_skips_dead_silence_and_passes_soft_usb_mic_speech() {
+        let engine = LiveDictationEngine::new(true);
+        let dead_silence = vec![0.0003f32; 640];
+        assert!(!engine.meets_silero_prefloor(&dead_silence));
+        let soft_speech: Vec<f32> = (0..640)
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * (i as f32 / 16_000.0)).sin() * 0.004)
+            .collect();
+        assert!(engine.meets_silero_prefloor(&soft_speech));
     }
 }

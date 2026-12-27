@@ -3011,6 +3011,7 @@ dependencies = [
  "dirs 6.0.0",
  "serde",
  "serde_json",
+ "shared-types",
  "uuid",
 ]
 
@@ -5817,6 +5818,7 @@ name = "shared-types"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dirs 6.0.0",
  "serde",
  "serde_json",
  "uuid",

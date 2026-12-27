@@ -44,6 +44,20 @@ fn is_stopword(lower: &str) -> bool {
     STOPWORDS.binary_search(&lower).is_ok()
 }
 
+/// Returns `true` when a term should never be promoted as passive auto-learned jargon
+/// (stopwords, common English dictionary words, contractions, spelled-out letters, or hex/numeric noise).
+pub fn is_noise_learned_term(term: &str) -> bool {
+    let trimmed = term.trim();
+    if trimmed.len() < 2 || trimmed.len() > 40 {
+        return true;
+    }
+    if trimmed.contains('\'') || is_spelled_out_letters(trimmed) || looks_like_hex_or_numeric_noise(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    is_stopword(&lower) || dictation_core::is_common_english_word(&lower)
+}
+
 fn looks_like_hex_or_numeric_noise(token: &str) -> bool {
     if token.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ':' | '-' | '_' | '/')) {
         return true;
@@ -170,8 +184,9 @@ fn ingest_scored_terms(
         } else if tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             && tok.chars().skip(1).any(|c| c.is_ascii_lowercase())
             && tok.len() >= 3
+            && !dictation_core::is_common_english_word(&lower)
         {
-            // Proper noun / capitalized brand (slightly down-weighted if first word of a line)
+            // Proper noun / capitalized brand (never plain Title-Case English words from tab titles)
             if idx == 0 { 1.4 } else { 2.0 }
         } else {
             // Skip plain lowercase common words from screen dumps to keep signal crisp.
@@ -285,6 +300,7 @@ pub fn extract_rare_spoken_terms(text: &str) -> Vec<String> {
         let is_interesting = is_code_identifier(tok)
             || is_acronym(tok)
             || (!is_sentence_start
+                && !dictation_core::is_common_english_word(&lower)
                 && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
                 && tok.chars().skip(1).any(|c| c.is_ascii_lowercase()));
 
@@ -320,6 +336,32 @@ pub fn extract_correction_new_terms(raw_text: &str, corrected_text: &str) -> Vec
         }
     }
     added
+}
+
+/// Extracts words that existed in `raw_text` but were removed in `corrected_text` so misheard
+/// hallucinations (e.g. `"ParcTree"` -> `"worktree"`) can be purged from auto-learned vocabulary.
+pub fn extract_removed_misheard_terms(raw_text: &str, corrected_text: &str) -> Vec<String> {
+    let corrected_words: HashSet<String> = corrected_text
+        .split_whitespace()
+        .filter_map(clean_candidate_token)
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+
+    let mut removed = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_text.split_whitespace() {
+        let Some(tok) = clean_candidate_token(raw) else {
+            continue;
+        };
+        let lower = tok.to_ascii_lowercase();
+        if lower.len() < 2 || is_stopword(&lower) || corrected_words.contains(&lower) {
+            continue;
+        }
+        if seen.insert(lower) {
+            removed.push(tok.to_string());
+        }
+    }
+    removed
 }
 
 /// Builds a concise (<= 180-char) natural-style `initial_prompt` for Whisper combining:
@@ -568,5 +610,37 @@ mod tests {
         assert!(is_stopword("async"));
         assert!(is_stopword("yield"));
         assert!(!is_stopword("kubernetes"));
+    }
+
+    #[test]
+    fn common_title_case_english_words_are_excluded_and_misheard_terms_detected() {
+        let win = ActiveWindowInfo {
+            app_name: "Orca".to_string(),
+            window_title: "● Orca".to_string(),
+            context_label: Some("computer-hud / main · Mobile Voice Feature Audit".to_string()),
+            ..Default::default()
+        };
+        let terms = extract_window_terms(Some(&win), 8);
+        assert!(terms.iter().any(|t| t == "computer-hud"));
+        assert!(!terms.iter().any(|t| t == "Mobile"));
+        assert!(!terms.iter().any(|t| t == "Feature"));
+        assert!(!terms.iter().any(|t| t == "Audit"));
+
+        let rare = extract_rare_spoken_terms("We checked Data, Maybe, Sorry, and Kubernetes.");
+        assert!(rare.iter().any(|t| t == "Kubernetes"));
+        assert!(!rare.iter().any(|t| matches!(t.as_str(), "Data" | "Maybe" | "Sorry")));
+
+        assert!(is_noise_learned_term("data"));
+        assert!(is_noise_learned_term("works"));
+        assert!(is_noise_learned_term("c-o-l-i"));
+        assert!(is_noise_learned_term("I'm"));
+        assert!(!is_noise_learned_term("Kubernetes"));
+        assert!(!is_noise_learned_term("Orca"));
+
+        let removed = extract_removed_misheard_terms(
+            "Let's commit all of the current changes in the ParcTree.",
+            "Let's commit all of the current changes in the worktree.",
+        );
+        assert_eq!(removed, vec!["ParcTree".to_string()]);
     }
 }

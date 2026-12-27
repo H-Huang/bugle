@@ -1,17 +1,20 @@
 ---
 title: Environments & Mic Recipes
-description: Interactive configuration recipes for quiet desks, open offices, AirPods, low-gain USB mics, and slower speaking cadences.
+description: Ready-to-use setups for quiet desks, open offices, AirPods, quiet USB mics, and slower speakers.
 ---
 
 import PresetConfigurator from "../../../components/PresetConfigurator";
 
-Pick the setup that best matches your desk, microphone, and speaking style to see the recommended settings and why each knob helps.
+**TL;DR:** Pick the setup closest to your desk below and copy the snippet straight into Settings.
 
 <PresetConfigurator client:load />
 
-## Quick Troubleshooting Rules of Thumb
+## Quick Fix Cheat Sheet
 
-- **Quiet USB / XLR mic (e.g. Fifine, Shure SM7B, audio interface):** Keep `vadThreshold` at **`0.025`** (or `<= 0.035`). Adaptive floor tracking + `+20 dB` continuous AGC automatically lift low-gain mics without choking soft word endings.
-- **Plugging in a new USB mic or docking at a monitor:** If `inputDevice` is set to **System Default**, Computer HUD detects OS default input changes every 2 seconds while idle and hot-swaps automatically.
-- **Coworkers or loud YouTube speakers waking Always-On:** Enroll **Owner Voice Lock** in Settings → Voice (takes ~10 seconds, runs in ~1.7 ms on Apple Neural Engine with zero GPU impact).
-- **Accidental mid-thought submits:** Switch `dictationAutoSubmitMode` to **`switchOnly`** — you keep instant Switch-to-Submit and spoken `"submit"` / `"send"` with zero countdown timers.
+| Symptom | Fix |
+| --- | --- |
+| **Quiet USB / XLR mic** *(Fifine, SM7B)* drops soft words | Keep `vadThreshold` at **`0.025`** (`<= 0.035`). Adaptive leveling + `+20 dB` boost run automatically. |
+| **Plugged in a new mic** and nothing changed | Leave `inputDevice` on **System Default** — it auto-switches within 2 seconds while idle. |
+| **Coworkers or YouTube** wake Always-On | Turn on **Owner Voice Lock** in Settings → Voice (10 s setup, ~1.7 ms on Apple Neural Engine). |
+| **AirPods audio sounds muffled** | Pin `inputDevice` to your MacBook/USB mic while keeping macOS output on AirPods — or tap `⌥Space` to mute. |
+| **Submits while I’m still thinking** | Switch `dictationAutoSubmitMode` to **`switchOnly`** — zero timers, keep Switch-to-Submit & `"submit"`. |

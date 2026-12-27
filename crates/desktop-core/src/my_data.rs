@@ -8,7 +8,7 @@ use shared_types::MyDataTimelineItem;
 pub fn hud_data_root_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
 }
 
 pub fn dir_size_bytes(path: &Path) -> u64 {
@@ -237,7 +237,10 @@ pub fn validate_path_inside_hud_roots(
             }
         }
     }
-    Err("path is outside Computer HUD local data directories".to_string())
+    Err(format!(
+        "path is outside {} local data directories",
+        shared_types::brand::APP_NAME
+    ))
 }
 
 #[cfg(test)]

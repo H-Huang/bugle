@@ -8,6 +8,7 @@ import {
   cardMatchesFocusedContext,
   computeAutoMorphCompact,
   computeCompactHudMetrics,
+  formatContextChipParts,
   getFollowupQuestions,
   getHudWindowSizeDimensions,
   isRedundantAppSubContext,
@@ -626,5 +627,65 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
         }
       )
     ).toBe(true);
+  });
+
+  it("formats concise context descriptor chips for Orca worktrees and other apps while keeping full tooltips", () => {
+    // Orca on default branch (main/master): lead with tab title, drop "Orca ·" and "/ main"
+    expect(
+      formatContextChipParts(
+        "Orca",
+        "computer-hud / main · Improving Chrome Summarization Pill"
+      )
+    ).toEqual({
+      primary: "Improving Chrome Summarization Pill",
+      secondary: "computer-hud",
+      full: "Orca · computer-hud / main · Improving Chrome Summarization Pill",
+    });
+
+    // Orca on non-default feature branch keeps compact repo/branch secondary tag
+    expect(
+      formatContextChipParts(
+        "Orca",
+        "computer-hud / feat-ghost-cursor · Audit Loop"
+      )
+    ).toEqual({
+      primary: "Audit Loop",
+      secondary: "computer-hud/feat-ghost-cursor",
+      full: "Orca · computer-hud / feat-ghost-cursor · Audit Loop",
+    });
+
+    // Orca worktree without tab title
+    expect(formatContextChipParts("Orca", "computer-hud / main")).toEqual({
+      primary: "computer-hud",
+      secondary: "Orca",
+      full: "Orca · computer-hud / main",
+    });
+    expect(
+      formatContextChipParts("Orca", "computer-hud / main", {
+        includeApp: false,
+      })
+    ).toEqual({
+      primary: "computer-hud",
+      secondary: undefined,
+      full: "Orca · computer-hud / main",
+    });
+
+    // Non-Orca apps shorten verbose app prefixes and lead with the page/channel
+    expect(
+      formatContextChipParts("Google Chrome", "Grafana Traces")
+    ).toEqual({
+      primary: "Grafana Traces",
+      secondary: "Chrome",
+      full: "Google Chrome · Grafana Traces",
+    });
+    expect(
+      formatContextChipParts("Visual Studio Code", "engine.rs", {
+        includeApp: false,
+      })
+    ).toEqual({
+      primary: "engine.rs",
+      secondary: undefined,
+      full: "Visual Studio Code · engine.rs",
+    });
   });
 });

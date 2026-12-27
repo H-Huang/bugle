@@ -1,0 +1,17 @@
+{
+  "name": "Computer HUD",
+  "slug": "computer-hud",
+  "identifier": "com.computerhud.desktop",
+  "anchorWindowTitle": "Computer HUD Anchor",
+  "clipsFolderName": "Computer HUD",
+  "mcpServerName": "computer-hud",
+  "mcpBinaryName": "computer-hud-mcp",
+  "selfWindowKey": "computer-hud::self",
+  "userAgent": "computer-hud/0.1",
+  "repoUrl": "https://github.com/H-Huang/computer-hud",
+  "homepageUrl": "https://h-huang.github.io/computer-hud/",
+  "docsSite": "https://h-huang.github.io",
+  "docsBasePath": "/computer-hud/guide",
+  "legacyNames": ["Computer HUD"],
+  "legacySlugs": ["computer-hud"]
+}

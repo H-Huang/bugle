@@ -127,7 +127,7 @@ pub fn models_dir() -> PathBuf {
     let base = dirs::data_local_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("computer-hud").join("models").join("llm")
+    base.join(shared_types::brand::APP_SLUG).join("models").join("llm")
 }
 
 /// Resolves an arbitrary requested model identifier to a known catalog spec.
@@ -357,7 +357,7 @@ where
 
     let result = async {
         let client = reqwest::Client::builder()
-            .user_agent("computer-hud/0.1")
+            .user_agent(shared_types::brand::USER_AGENT)
             .connect_timeout(Duration::from_secs(20))
             .build()?;
 

@@ -350,6 +350,104 @@ export function resolveDistinctSubContext(
   return { label: "", isStructured: false };
 }
 
+const SHORT_APP_DISPLAY_NAMES: Record<string, string> = {
+  "google chrome": "Chrome",
+  "visual studio code": "VS Code",
+  "microsoft edge": "Edge",
+  "microsoft teams": "Teams",
+};
+
+function shortenAppDisplayName(appName?: string | null): string {
+  const trimmed = (appName ?? "").trim();
+  if (!trimmed) return "";
+  return SHORT_APP_DISPLAY_NAMES[trimmed.toLowerCase()] ?? trimmed;
+}
+
+function compactWorktreeBase(raw: string): string {
+  const slashIdx = raw.indexOf("/");
+  if (slashIdx < 0) return raw.trim();
+  const repo = raw.slice(0, slashIdx).trim();
+  const branch = raw.slice(slashIdx + 1).trim();
+  if (!repo) return branch;
+  if (!branch) return repo;
+  const branchLow = branch.toLowerCase();
+  if (branchLow === "main" || branchLow === "master") {
+    return repo;
+  }
+  return `${repo}/${branch}`;
+}
+
+export interface FormattedContextChip {
+  /** Primary scannable label (e.g. agent tab title, channel, or page title). */
+  primary: string;
+  /** Optional subtle muted suffix (e.g. repo or short app name). */
+  secondary?: string;
+  /** Complete un-abbreviated label for tooltips and exact metadata comparisons. */
+  full: string;
+}
+
+/**
+ * Formats an app + granular `contextLabel` into a concise, scannable descriptor
+ * chip. Strips repetitive boilerplate (e.g. `Orca · … / main · `) so the
+ * distinctive tab/agent title leads cleanly while keeping repo/branch or app
+ * as a subtle muted secondary tag and preserving the full path for tooltips.
+ */
+export function formatContextChipParts(
+  appName?: string | null,
+  contextLabel?: string | null,
+  options?: { includeApp?: boolean }
+): FormattedContextChip {
+  const includeApp = options?.includeApp ?? true;
+  const cleanApp = (appName ?? "").trim();
+  const shortApp = shortenAppDisplayName(cleanApp);
+  const cleanCtx = stripLeadingTitleDecoration(contextLabel);
+  const full = cleanCtx
+    ? cleanApp
+      ? `${cleanApp} · ${cleanCtx}`
+      : cleanCtx
+    : cleanApp;
+
+  if (!cleanCtx) {
+    return {
+      primary: includeApp ? shortApp : "",
+      full,
+    };
+  }
+
+  if (cleanApp.toLowerCase() === "orca") {
+    const segments = cleanCtx
+      .split(/\s*·\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (segments.length >= 2) {
+      const workspace = compactWorktreeBase(segments[0]);
+      const tabTitle = segments.slice(1).join(" · ");
+      return {
+        primary: tabTitle,
+        secondary: workspace && workspace !== tabTitle ? workspace : undefined,
+        full,
+      };
+    }
+    const workspace = compactWorktreeBase(cleanCtx);
+    return {
+      primary: workspace,
+      secondary: includeApp && shortApp ? shortApp : undefined,
+      full,
+    };
+  }
+
+  return {
+    primary: cleanCtx,
+    secondary:
+      includeApp &&
+      shortApp &&
+      shortApp.toLowerCase() !== cleanCtx.toLowerCase()
+        ? shortApp
+        : undefined,
+    full,
+  };
+}
+
 /**
  * Merges a newly received `ActiveWindowInfo` into the previously known focused
  * window without letting an un-enriched snapshot (e.g. a periodic `contextChanged`

@@ -1,36 +1,40 @@
 ---
-title: Streaming STT & Text Polish
-description: Stages 04–06 — Target routing, Dual-Model Whisper streaming, prefix-locked live diffing, unified speech detection, and deterministic + optional LLM text cleanup.
+title: 4–6. Transcription & Polish
+description: Dual-Model Whisper streaming, live self-correction, filler removal, custom vocabulary, and optional Smart Polish.
 ---
 
-## Stage 04 — Zero-Clip Target Router
+**TL;DR:** You get instant words while you talk, higher-accuracy polish when you pause, and automatic cleanup of `"um / uh"` and your custom terms in under a millisecond.
 
-**Source:** `apps/desktop/src-tauri/src/dictation.rs`
+## Dual-Model Streaming (Fast + Accurate)
 
-Once promoted via `audio.start_from_vad()` (preserving full pre-roll without reopening CoreAudio), the session routes cleanly to one of four targets:
+Instead of making you choose between speed and accuracy, Computer HUD uses **two local Whisper models** automatically:
 
-- **HUD `PromptBar`:** Streams partials over Tauri IPC (`prompt-bar-voice`) with monotonic `sessionGen` fencing so late Whisper completions can never repopulate an already-submitted chat input.
-- **Anchor Pill:** Streams follow-up partials over `anchor-pill-voice`.
-- **External Editable App:** Runs `LiveDictationEngine` and injects minimal incremental OS keystrokes into the focused window.
-- **Non-Editable Reading App:** Routes into Ask HUD voice mode (and seamlessly transitions mid-session if you switch from an editable app to a browser tab).
+| Moment | Model | What you see |
+| --- | --- | --- |
+| **While you are speaking** | Fast streaming model (`base.en` / `base`) | Live words appear immediately as you talk |
+| **When you pause or finish** | High-accuracy model (`large-v3-turbo-q8_0`) | Quietly polishes phrasing, punctuation, and jargon |
 
-## Stage 05 — Dual-Model Whisper, Live Diff & Unified Speech Detection
+Earlier confirmed words are **locked in place** so the cursor never jumps wildly backward while correcting the trailing few words.
 
-**Sources:** `crates/perception/src/whisper.rs`, `crates/perception/src/voice_prompt.rs`, `crates/dictation-core/src/engine.rs`
+## Text Cleanup Examples
 
-- **Context-Biased `initial_prompt`:** Injects high-signal terms from `customVocabulary`, the active window/screen (`useScreenContextPrompt`), and auto-learned technical vocabulary.
-- **Dual-Model Streaming (default):** Streams fast greedy passes with `base.en` / `base` for low-latency live partials, then upgrades on pause polish and finalization with `large-v3-turbo-q8_0` (`finalPassBeamSize = 3`). Set `streamingModel: "same"` for single-model mode.
-- **Prefix-Locked Live Diff (`LiveDictationEngine`):** Locks confirmed earlier words against Whisper wobble, self-corrects misheard trailing words with minimal backspaces, and performs ~25 s rolling window rollovers with overlap merge for continuous long dictations.
-- **Unified Recent-Speech Detector (`detect_recent_dictation_speech`):** Shared across Standalone Ask HUD, PromptBar, and Anchor Pill (alongside `engine.has_speech_in_slice` in External Live Dictation). Combines 100 ms peak RMS, trailing 1 s DSP leveling (so low-gain USB mics work identically across every surface), and Silero VAD confirmation (so steady noisy-room fan hum never stalls silence timers).
+Every finalized phrase passes through a `<1 ms` deterministic cleanup pipeline:
 
-## Stage 06 — Deterministic & Optional LLM Text Post-Processing
+| Raw Whisper output | Cleaned output | Rule applied |
+| --- | --- | --- |
+| `"Um, check the, uh, login flow"` | `"Check the login flow"` | Filler word removal (`removeFillerWords`) |
+| `"open orka and run claude"` | `"open Orca and run Claude"` | Custom vocabulary (`Orca = orka`) |
+| `"restart the kubernetes pod"` | `"restart the Kubernetes pod"` | Screen-context & auto-learned terms |
 
-**Source:** `crates/dictation-core/src/text_pipeline.rs`
+## Deterministic Cleanup vs. Optional Smart Polish
 
-1. **Deterministic `<1 ms` Pipeline (`DictationTextPipeline`):**
-   - **Filler removal (`removeFillerWords`):** Strips standalone `um`, `uh`, `er`, `erm`, `hmm` while preserving sentence capitalization, punctuation, and ALL-CAPS acronyms.
-   - **Personal vocabulary (`customVocabulary`):** Applies canonical casing and explicit `"Term = alias1 | alias2"` overrides with phonetic near-miss guards that never overwrite common English words.
-2. **Optional Smart Polish (`smartPolish`, default `false`):**
-   - Confidence-gated LLM cleanup that triggers *only* when Whisper token probability drops below threshold, using active screen context and prior user corrections.
-3. **Auto-Learn Vocabulary (`autoLearnVocabulary`, default `true`):**
-   - Harvests high-confidence rare/technical terms from finalized dictations to improve future prompt biasing.
+- **Deterministic Cleanup (On by default, `<1 ms`):** Strips fillers and applies your vocabulary rules reliably with zero latency and zero LLM calls.
+- **Smart Polish (Off by default, opt-in):** Runs a lightweight LLM rewrite *only* when Whisper reports low confidence on a tricky passage.
+
+<details>
+  <summary>Under the hood (source files & architecture)</summary>
+
+  - **Target routing:** `apps/desktop/src-tauri/src/dictation.rs` (`start_from_vad()` preserves pre-roll; routes PromptBar / Anchor Pill over Tauri IPC with `sessionGen` fencing; external apps via OS keystrokes; unified `detect_recent_dictation_speech` combines 100 ms peak RMS, trailing 1 s DSP leveling, and Silero confirmation)
+  - **Whisper & live diff:** `crates/perception/src/whisper.rs`, `crates/perception/src/voice_prompt.rs`, `crates/dictation-core/src/engine.rs` (`LiveDictationEngine` prefix-locked diffing, ~25 s rolling window rollover, `finalPassBeamSize = 3`, `useScreenContextPrompt`)
+  - **Text pipeline:** `crates/dictation-core/src/text_pipeline.rs` (`DictationTextPipeline`, phonetic near-miss guards, `autoLearnVocabulary`)
+</details>

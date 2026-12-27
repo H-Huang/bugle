@@ -137,7 +137,7 @@ impl SecretStore {
     fn secrets_path(&self) -> Result<PathBuf> {
         let dir = dirs::config_dir()
             .ok_or_else(|| anyhow!("unable to determine user config directory for secrets"))?;
-        Ok(dir.join("computer-hud").join("secrets.json"))
+        Ok(dir.join(shared_types::brand::APP_SLUG).join("secrets.json"))
     }
 
     /// Reads a single key from the in-memory cache without cloning the whole map.
@@ -274,7 +274,7 @@ fn write_secrets_file(path: &Path, map: &HashMap<String, String>) -> Result<()> 
 pub fn load_or_create_mcp_token() -> Result<(String, PathBuf)> {
     let dir = dirs::config_dir()
         .ok_or_else(|| anyhow!("unable to determine user config directory for mcp-token"))?
-        .join("computer-hud");
+        .join(shared_types::brand::APP_SLUG);
     std::fs::create_dir_all(&dir)?;
     let token_path = dir.join("mcp-token");
     if let Ok(existing) = std::fs::read_to_string(&token_path) {

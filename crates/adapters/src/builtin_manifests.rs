@@ -836,7 +836,7 @@ pub fn system_utility_manifest() -> AdapterManifest {
                 "Calculator",
                 "Voice Memos",
                 "Screenshot",
-                "Computer HUD",
+                shared_types::brand::APP_NAME,
                 "1Password",
                 "Keychain Access",
                 "Passwords",

@@ -1,37 +1,35 @@
 ---
-title: Capture & Pre-Processing DSP
-description: Stages 01–02 — cpal capture, Bluetooth recovery, OS default-device hot-swap, high-pass filtering, adaptive room-floor tracking, and continuous AGC.
+title: 1–2. Mic & Audio Cleanup
+description: How Computer HUD captures audio, auto-switches mics, removes room hum, and boosts quiet USB/XLR microphones.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
 
-## Stage 01 — Audio Capture, Resampling & Hot-Swap
+**TL;DR:** Before speech ever hits AI, four lightweight steps remove fan hum, learn your room's quiet floor, mute silence, and boost quiet mics up to `+20 dB`.
 
-**Source:** `crates/perception/src/audio.rs`
+## What Happens to Your Audio
 
-- Captures raw PCM via `cpal` (CoreAudio on macOS, WASAPI on Windows, ALSA/PulseAudio on Linux) and resamples 48 kHz, 44.1 kHz, 16 kHz, or 8 kHz Bluetooth HFP down to **16 kHz mono `f32`**.
-- **Pre-DSP Flight Recorder Tap:** When enabled, raw pre-DSP audio is written into a 5-minute circular RAM ring before filtering so flagged bugs can compare `raw.wav` vs `processed.wav`.
-- **Stream Recovery:** `StreamRecoveryPolicy` automatically detects and reopens dropped streams during Bluetooth HFP↔A2DP transitions (e.g. AirPods joining a call).
-- **Idle OS Default Hot-Swap:** When `stt.inputDevice` is `null` ("System Default") and the mic is strictly idle (not recording PTT or mid-speech), a 2-second probe detects OS default microphone changes, seamlessly switches the stream, and resets all DSP trackers.
-- **Zero-Footprint Mute:** Muting Always-On (when Call Mic and legacy VAD are off) drops the `cpal` stream completely so the macOS orange mic indicator turns off and Bluetooth headphones return to stereo A2DP.
+| Step | What it does | Why you feel the difference |
+| --- | --- | --- |
+| **1. Capture & Auto-Swap** | Converts any mic (48 kHz, Bluetooth, USB) to 16 kHz mono | Plugging in a new mic switches automatically within 2 s while idle |
+| **2. Hum Filter (100 Hz)** | Cuts low rumble (fans, AC, desk bumps) | Keeps human voices crisp without filtering out speech |
+| **3. Adaptive Noise Gate** | Learns your mic’s quiet room floor | Keeps soft word endings on quiet mics; silences idle room tone |
+| **4. Smooth Volume Boost** | Lifts quiet mics toward a steady target (up to `+20 dB`) | Quiet USB/XLR mics work out of the box without Whisper hallucinations |
 
-## Stage 02 — Pre-Processing DSP & Continuous AGC
+## Two Everyday Details
 
-**Source:** `crates/dictation-core/src/dsp.rs`
-
-Every audio window passes through a deterministic, zero-GPU four-step chain:
-
-1. **100 Hz High-Pass Filter (`HighPass16k`):** 1st-order filter (`alpha = 0.962`) removes DC offset, laptop fan hum, AC rumble, and desk thumps while preserving vocal fundamentals and harmonics (300–4000 Hz).
-2. **Per-Mic Noise-Floor & Speech Tracker (`MicLevelTracker`):**
-   - Continuously observes idle 40 ms frames: adapts quickly downward when the room quiets (`0.30` EMA), drifts slowly upward (`0.02` EMA) for mild ambient shifts, and ignores `>2.2×` speech spikes.
-   - Resets automatically whenever the microphone device changes or reopens.
-3. **SNR-Relative Noise Gate:**
-   - In normal/quiet sensitivity (`vadThreshold <= 0.035`), gates relative to the mic's tracked floor (`2.8×–5.0×` SNR, floor `0.0008` RMS) so quiet USB/XLR microphones never drop soft trailing syllables.
-   - In strict noisy-room mode (`vadThreshold > 0.035`), enforces a hard RMS gate for loud cafés and open offices.
-4. **Continuous Speech AGC:**
-   - Smoothly lifts close-mic speech toward **`0.065` RMS (`-24 dBFS`)** with up to **`10.0×` (`+20 dB`)** gain.
-   - Enforces a hard silence ceiling of **`0.00045` RMS (`-67 dBFS`)** so AGC never boosts background room tone into Whisper hallucinations.
+- **Muting (`⌥Space`) fully releases your mic:** When Always-On is muted (and you aren't recording a call), Computer HUD closes the OS audio stream completely — the macOS orange mic dot turns off and AirPods return to full stereo quality.
+- **Bluetooth call recovery:** If AirPods switch modes when joining a call, the capture stream automatically recovers without needing an app restart.
 
 <Aside type="note">
-  CoreAudio's `AVAudioEngine` `VoiceProcessingIO` is intentionally avoided on macOS because it converts MacBook array mics into a 9-channel aggregate and attenuates speech by ~44 dB. Users can still enable macOS native **Voice Isolation** from the menu bar mic indicator.
+  Want even stronger background cancellation on macOS? Click the orange mic icon in your macOS menu bar and turn on Apple's built-in **Voice Isolation**.
 </Aside>
+
+<details>
+  <summary>Under the hood (source files & DSP constants)</summary>
+
+  - **Capture & hot-swap:** `crates/perception/src/audio.rs` (`cpal`, `StreamRecoveryPolicy`, 2 s idle OS default-device probe, pre-DSP 5-min flight-recorder ring)
+  - **DSP chain:** `crates/dictation-core/src/dsp.rs` (`HighPass16k` `alpha = 0.962`, `MicLevelTracker` fast-down `0.30` / slow-up `0.02` EMA, `TARGET_SPEECH_RMS = 0.065`, `MAX_AGC_GAIN = 10.0×`, `MAX_SILENCE_RMS = 0.00045` / `-67 dBFS`)
+  - **Threshold modes:** `stt.vadThreshold <= 0.035` uses adaptive SNR gating (`2.8×–5.0×` over room floor); `> 0.035` enforces a strict noisy-room floor.
+  - CoreAudio `AVAudioEngine` `VoiceProcessingIO` is intentionally avoided on macOS because it forces MacBook array mics into a 9-channel aggregate that attenuates speech by ~44 dB.
+</details>

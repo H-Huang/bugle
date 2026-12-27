@@ -540,7 +540,7 @@ fn suggest_agent_session(
     if matches!(target_window, ContextWindowChoice::Hud) {
         if let Some(s) = sessions
             .iter()
-            .find(|s| s.to_lowercase().contains("computer-hud"))
+            .find(|s| shared_types::brand::contains_self_app_name(s))
         {
             return Some(s.clone());
         }
@@ -890,14 +890,14 @@ pub fn resolve_workspace_subject(
 
     let project = extract_workspace_project(focused);
 
-    // 1. Self-app dogfooding match (e.g., workspace `computer-hud` in Orca, Cursor, VS Code, Ghostty...)
+    // 1. Self-app dogfooding match (e.g., workspace matching this app's name/slug in Orca, Cursor, VS Code, Ghostty...)
     if let Some(proj) = project.as_deref() {
-        if compact_alnum_lower(proj) == "computerhud" {
+        if shared_types::brand::is_self_workspace_name(proj) {
             return Some(WorkspaceSubject {
                 window: ContextWindowChoice::Hud,
-                label: "Computer HUD".to_string(),
+                label: shared_types::brand::APP_NAME.to_string(),
                 project: Some(proj.to_string()),
-                reason: format!("Workspace '{proj}' linked to Computer HUD"),
+                reason: format!("Workspace '{proj}' linked to {}", shared_types::brand::APP_NAME),
             });
         }
     }
@@ -1029,7 +1029,8 @@ pub fn route_context_local(input: &ContextRouteInput) -> ContextDecision {
     let hud_self_hits = HUD_SELF_PHRASES
         .iter()
         .filter(|p| contains_phrase(&prompt_lower, p))
-        .count();
+        .count()
+        + usize::from(shared_types::brand::contains_self_app_name(&prompt_lower));
     let visual_hits = VISUAL_UI_PHRASES
         .iter()
         .filter(|p| contains_phrase(&prompt_lower, p))
@@ -1094,7 +1095,7 @@ pub fn route_context_local(input: &ContextRouteInput) -> ContextDecision {
         let wants_shot = visual_hits > 0 || explicit_resnap || prompt_lower.contains("ui");
         let mut decision = ContextDecision {
             window: ContextWindowChoice::Hud,
-            window_label: Some("Computer HUD".to_string()),
+            window_label: Some(shared_types::brand::APP_NAME.to_string()),
             attach_page_header: true,
             attach_screenshot: wants_shot,
             attach_context_json: false,
@@ -1108,13 +1109,18 @@ pub fn route_context_local(input: &ContextRouteInput) -> ContextDecision {
             confidence: 0.92,
             ambiguous: false,
             reason: if wants_shot {
-                "Prompt references Computer HUD UI".to_string()
+                format!("Prompt references {} UI", shared_types::brand::APP_NAME)
             } else {
-                "Prompt references Computer HUD".to_string()
+                format!("Prompt references {}", shared_types::brand::APP_NAME)
             },
             source: ContextRoutingSource::LocalRules,
         };
-        apply_delta_dedup(&mut decision, "computer-hud::self", input, explicit_resnap);
+        apply_delta_dedup(
+            &mut decision,
+            shared_types::brand::SELF_WINDOW_KEY,
+            input,
+            explicit_resnap,
+        );
         return decision;
     }
 
@@ -1194,7 +1200,9 @@ pub fn route_context_local(input: &ContextRouteInput) -> ContextDecision {
         if !names_focused_app {
             if let Some(subject) = workspace_subject.as_ref() {
                 let (dedup_key, chosen_win_ref, attach_json) = match &subject.window {
-                    ContextWindowChoice::Hud => ("computer-hud::self".to_string(), None, false),
+                    ContextWindowChoice::Hud => {
+                        (shared_types::brand::SELF_WINDOW_KEY.to_string(), None, false)
+                    }
                     ContextWindowChoice::Recent { window_id } => {
                         let found = input.recent_windows.iter().find(|e| e.id == *window_id);
                         (
@@ -1398,7 +1406,7 @@ fn apply_user_override(
     if mode == "hud" {
         return ContextDecision {
             window: ContextWindowChoice::Hud,
-            window_label: Some("Computer HUD".to_string()),
+            window_label: Some(shared_types::brand::APP_NAME.to_string()),
             attach_page_header: true,
             attach_screenshot: ov.force_screenshot.unwrap_or(true),
             attach_context_json: false,
@@ -1411,7 +1419,7 @@ fn apply_user_override(
             ),
             confidence: 1.0,
             ambiguous: false,
-            reason: "Pinned Computer HUD window".to_string(),
+            reason: format!("Pinned {} window", shared_types::brand::APP_NAME),
             source: ContextRoutingSource::UserOverride,
         };
     }
@@ -1507,7 +1515,7 @@ struct OllamaRouterResponse {
 /// Build the ultra-compact (~180 token) system + user prompt for a tiny local Ollama router
 /// model (e.g., `qwen2.5:0.5b` / `qwen2.5:1.5b`).
 pub fn build_ollama_router_prompt(input: &ContextRouteInput) -> (String, String) {
-    let system = "You are a fast local context router for a desktop coding HUD. Given the user's prompt and open windows, output ONLY valid JSON with keys: {\"window\":\"none\"|\"focused\"|\"hud\"|\"w1\"...,\"screenshot\":bool,\"transcript\":\"none\"|\"flagged\"|\"recent\"|\"full\",\"agent_session\":string|null,\"confidence\":0..1,\"reason\":string}. Pick \"hud\" if the prompt is about Computer HUD itself (its recording/UI/buttons). Pick a recent window id if the prompt refers to that app/tab. Set screenshot=true only if seeing pixels helps. Set window=\"none\" for self-contained coding questions.".to_string();
+    let system = format!("You are a fast local context router for a desktop coding HUD. Given the user's prompt and open windows, output ONLY valid JSON with keys: {{\"window\":\"none\"|\"focused\"|\"hud\"|\"w1\"...,\"screenshot\":bool,\"transcript\":\"none\"|\"flagged\"|\"recent\"|\"full\",\"agent_session\":string|null,\"confidence\":0..1,\"reason\":string}}. Pick \"hud\" if the prompt is about {} itself (its recording/UI/buttons). Pick a recent window id if the prompt refers to that app/tab. Set screenshot=true only if seeing pixels helps. Set window=\"none\" for self-contained coding questions.", shared_types::brand::APP_NAME);
 
     let recent_summary: Vec<serde_json::Value> = input
         .recent_windows
@@ -1572,8 +1580,8 @@ pub fn parse_ollama_decision(
         Some("none") => (ContextWindowChoice::None, None, None),
         Some("hud") => (
             ContextWindowChoice::Hud,
-            Some("Computer HUD".to_string()),
-            Some("computer-hud::self".to_string()),
+            Some(shared_types::brand::APP_NAME.to_string()),
+            Some(shared_types::brand::SELF_WINDOW_KEY.to_string()),
         ),
         Some("focused") => match input.focused_window.as_ref() {
             Some(w) => (

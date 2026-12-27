@@ -1,90 +1,80 @@
 ---
-title: End-of-Turn & Settings Reference
-description: Stage 07 submission mechanics plus the complete reference for all settings.stt.* degrees of freedom, optional modules, and internal tuning constants.
+title: 7. Settings Reference
+description: Plain-English reference for every voice setting and opt-in module in Computer HUD.
 ---
 
-## Stage 07 — End-of-Turn & Submission
+**TL;DR:** Most people never need to touch settings. Use the tables below whenever you want to customize a specific behavior.
 
-**Sources:** `crates/dictation-core/src/turn_detector.rs`, `crates/dictation-core/src/auto_submit.rs`, `crates/dictation-core/src/text_pipeline.rs`, `crates/adapters/src/orca.rs`
+## Everyday Voice Settings (`settings.stt.*`)
 
-- **Spoken Submit Keyword (`match_trailing_send_keyword`):** Matches comma-separated aliases (default `"submit, send, send it"`), longest multi-word alias first. Single-word keywords pass `is_grammatically_attached_single_keyword` (`GRAMMAR_CONNECTORS` blocks prepositions, auxiliaries, UI verbs like `"click send"`, speech/quoting verbs like `"say submit"`, `"word submit"`, quoted `"submit"`, and question verbs). Confirmed after a **250 ms** quiet tail, then backspaced and replaced with `Return` / `Cmd+Return`.
-- **Smart Turn Countdown:** Blends on-device Smart Turn ONNX prosody with syntactic closure and keyboard/mouse cues. Runs a calm `2.5–3.8 s` circular ring in `timed` mode, or stays armed with zero timer cutoffs in `switchOnly` mode.
-- **Switch-to-Submit ("Fire & Walk Away"):** Accelerates armed turns on context switch and injects Enter into the previous Orca pane (`send_enter_to_orca_pane`) or background app PID (`CGEventPostToPid`).
+### Trigger & Microphone
 
----
-
-## Complete Degrees of Freedom (`settings.stt.*`)
-
-### Capture, Mode & Trigger
-
-| Key | Default | Values / Notes |
+| Setting | Default | What it does |
 | --- | --- | --- |
-| `stt.provider` | `localWhisper` | `localWhisper`, `openai`, `groq`, `deepgram`, `appleSpeech`, `custom` |
-| `stt.inputDevice` | `null` | `null` (System Default + 2 s idle hot-swap) or pinned device name |
-| `stt.alwaysOnVoiceType` | `true` | Focus-Armed Always-On wake (`false` = manual `⌥Space` only) |
-| `stt.alwaysOnVoiceScope` | `allEditableInputs` | `allEditableInputs` \| `aiAndCodingAppsOnly` |
-| `stt.alwaysOnIdleStandbySecs` | `5` | Seconds of silence before returning to silent VAD standby |
-| `stt.callMicDefaultOn` | `true` | Auto-enable user's mic in Record / Call Mode |
+| `inputDevice` | `null` | `null` follows macOS System Default (auto-swaps in 2 s); set a name to pin a mic |
+| `alwaysOnVoiceType` | `true` | Turn off to use manual `⌥Space` Push-to-Talk only |
+| `alwaysOnVoiceScope` | `allEditableInputs` | Change to `aiAndCodingAppsOnly` to restrict Always-On to coding & AI apps |
+| `alwaysOnIdleStandbySecs` | `5` | Seconds of silence before GPU goes back to standby |
+| `provider` | `localWhisper` | On-device by default (`openai`, `groq`, `deepgram`, `appleSpeech`, `custom` supported) |
 
-### Acoustic & Noise Rejection
+### Noise & Voice Protection
 
-| Key | Default | Values / Notes |
+| Setting | Default | What it does |
 | --- | --- | --- |
-| `stt.vadThreshold` | `0.025` | `<= 0.035` adaptive to mic room floor; `> 0.035` strict noisy-room floor |
-| `stt.ownerVoiceLockEnabled` | `false` *(opt-in)* | Gate Always-On to enrolled owner voiceprint (~1.7 ms ANE `CamPlusPlus`) |
-| `stt.ownerVoiceLockThreshold` | `0.38` | `0.25–0.65` cosine similarity threshold |
-| `stt.ownerVoiceLockStrictManual` | `false` *(opt-in)* | Also enforce Voice Lock on manual `⌥Space` |
+| `vadThreshold` | `0.025` | `<= 0.035` adapts to your room floor (best for quiet USB mics); `> 0.035` is strict for noisy rooms |
+| `ownerVoiceLockEnabled` | `false` | **Opt-in:** Only wake Always-On for your enrolled voiceprint (~1.7 ms ANE) |
+| `ownerVoiceLockThreshold` | `0.38` | Match strictness (`0.25–0.65`) |
+| `ownerVoiceLockStrictManual` | `false` | Keep `false` so `⌥Space` always works even if your voice is hoarse |
 
-### Transcription Accuracy & Latency
+### Accuracy & Text Cleanup
 
-| Key | Default | Values / Notes |
+| Setting | Default | What it does |
 | --- | --- | --- |
-| `stt.model` | `large-v3-turbo-q8_0` | Primary Whisper GGML model for pause polish & finalization |
-| `stt.streamingModel` | `null` | `null` (Auto Dual-Model `base.en`/`base`), `"same"` (Single-Model), or explicit model ID |
-| `stt.language` | `"en"` | ISO language code or `"auto"` for multilingual detection |
-| `stt.finalPassBeamSize` | `3` | Beam size on finalization (`1` = greedy; streaming is always `1`) |
-| `stt.useScreenContextPrompt` | `true` | Bias Whisper `initial_prompt` with active window/screen terms |
-| `stt.customVocabulary` | `[]` | `"Term"` or `"Term = alias1 \| alias2"` |
-| `stt.autoLearnVocabulary` | `true` | Harvest high-confidence rare/technical terms locally |
-| `stt.removeFillerWords` | `true` | `<1 ms` removal of `um`, `uh`, `er`, `erm`, `hmm` |
-| `stt.smartPolish` | `false` *(opt-in)* | Confidence-gated LLM rewrite on low-confidence passes |
+| `model` | `large-v3-turbo-q8_0` | Main high-accuracy Whisper model |
+| `streamingModel` | `null` | `null` = Auto Dual-Model (`base.en` + `large-v3-turbo`); `"same"` = single model |
+| `language` | `"en"` | ISO code or `"auto"` for multilingual speech |
+| `removeFillerWords` | `true` | Removes `"um"`, `"uh"`, `"er"`, `"hmm"` in `<1 ms` |
+| `customVocabulary` | `[]` | List of `"Term"` or `"Term = alias1 \| alias2"` spelling rules |
+| `useScreenContextPrompt` | `true` | Hints Whisper with technical words visible on your screen |
+| `autoLearnVocabulary` | `true` | Remembers rare technical terms you dictate |
+| `smartPolish` | `false` | **Opt-in:** LLM rewrite only when Whisper confidence is low |
 
-### Submission & Hands-Free Cadence
+### Hands-Free Sending
 
-| Key | Default | Values / Notes |
+| Setting | Default | What it does |
 | --- | --- | --- |
-| `stt.dictationAutoSubmitEnabled` | `true` | Master toggle for Smart Auto-Submit in external AI/agent apps |
-| `stt.dictationAutoSubmitMode` | `timed` | `timed` (slow ring + switch) \| `switchOnly` (zero timer cutoffs) |
-| `stt.autoSubmitAccelerateOnSwitch` | `true` | Submit to previous pane/app on context switch |
-| `stt.dictationAutoSubmitApps` | 9 AI/agent apps | Allowlisted app names / browser domains |
-| `stt.askAutoSendEnabled` | `true` | Smart Auto-Send countdown for Ask HUD voice questions |
-| `stt.askSendKeywordEnabled` | `true` | Trailing spoken submit keyword detection |
-| `stt.askSendKeyword` | `"submit, send, send it"` | Comma/pipe-separated aliases (first two shown in pre-submit banner) |
+| `dictationAutoSubmitEnabled` | `true` | Enables Smart Auto-Submit in allowlisted AI/agent apps |
+| `dictationAutoSubmitMode` | `timed` | `timed` (calm ring + switch) or `switchOnly` (zero timers) |
+| `autoSubmitAccelerateOnSwitch` | `true` | Sends your prompt to the previous pane/app when you switch away |
+| `askSendKeywordEnabled` | `true` | Enables spoken trailing submit words |
+| `askSendKeyword` | `"submit, send, send it"` | Comma-separated words that strip themselves and press Enter |
+| `askAutoSendEnabled` | `true` | Smart Auto-Send countdown for Ask HUD voice questions |
 
 ---
 
-## Optional / Opt-In Modules (Off by Default)
+## Optional Modules (Off by Default)
 
-| Module | Setting Key | What It Adds |
+| Module | Setting | Why turn it on |
 | --- | --- | --- |
-| **Owner Voice Lock** | `stt.ownerVoiceLockEnabled` | Blocks coworkers & speaker bleed via ~1.7 ms ANE speaker verification |
-| **Smart Polish** | `stt.smartPolish` | Confidence-gated LLM cleanup on low-confidence Whisper passes |
-| **Spoken Agent Replies (TTS)** | `tts.speakAgentReplies` | Reads Ask HUD replies aloud (with 500 ms Always-On echo cooldown) |
-| **Local Voice Dataset / LoRA** | `stt.dataCollection.mode` | Private `0600` local WAV + user-edit dataset (500 MB cap) for Personal LoRA |
-| **Dev Flight Recorder** | `devRecorder.enabled` | 5-min RAM ring + permanent `⌘⌥⇧F` / spoken flag repro bundles |
-| **Legacy Hands-Free VAD** | `stt.enableVad` | Legacy continuous VAD (superseded by Focus-Armed Always-On) |
+| **Owner Voice Lock** | `stt.ownerVoiceLockEnabled` | Blocks coworkers & YouTube speakers in loud rooms |
+| **Smart Polish** | `stt.smartPolish` | Extra LLM grammar cleanup on low-confidence passages |
+| **Spoken Replies (TTS)** | `tts.speakAgentReplies` | Reads Ask HUD answers aloud (auto-pauses Always-On for 500 ms) |
+| **Personal Voice Dataset** | `stt.dataCollection.mode` | Saves local `0600` audio + edits (500 MB cap) for Personal LoRA |
+| **Dev Flight Recorder** | `devRecorder.enabled` | Captures `⌘⌥⇧F` repro bundles (`raw.wav` vs `processed.wav`) |
 
 ---
 
-## Internal Engineering Constants
+<details>
+  <summary>Under the hood (internal engineering constants)</summary>
 
-| Constant | Value | File |
-| --- | --- | --- |
-| `STANDBY_WAKE_MIN_SAMPLES` | `4_800` (300 ms) | `apps/desktop/src-tauri/src/always_on_voice.rs` |
-| `DEFAULT_ALWAYS_ON_AFK_DISARM_SECS` | `90.0 s` | `apps/desktop/src-tauri/src/always_on_voice.rs` |
-| Pre-AGC near-field SNR / speech ratio | `2.4×` / `0.16×` (`3.5×` / `0.28×` w/ speakers) | `crates/perception/src/audio.rs` |
-| `TARGET_SPEECH_RMS` / `MAX_AGC_GAIN` / `MAX_SILENCE_RMS` | `0.065` / `10.0×` / `0.00045` | `crates/dictation-core/src/dsp.rs` |
-| Default-device hot-swap interval | `2 s` (idle only) | `crates/perception/src/audio.rs` |
-| `TAIL_QUIET_SAMPLES` | `4_000` (250 ms) | `apps/desktop/src-tauri/src/dictation.rs` |
-| `AUTO_ARMED_PAUSE_MS` (PromptBar) | `1_550 ms` | `apps/desktop/src-tauri/src/dictation.rs` |
-| `ASK_AUTO_SEND_AMEND_WINDOW_MS` | `1_800 ms` | `apps/desktop/src-tauri/src/dictation.rs` |
+  | Constant | Value | File |
+  | --- | --- | --- |
+  | `STANDBY_WAKE_MIN_SAMPLES` | `4_800` (300 ms) | `apps/desktop/src-tauri/src/always_on_voice.rs` |
+  | `DEFAULT_ALWAYS_ON_AFK_DISARM_SECS` | `90.0 s` | `apps/desktop/src-tauri/src/always_on_voice.rs` |
+  | Pre-AGC near-field SNR / speech ratio | `2.4×` / `0.16×` (`3.5×` / `0.28×` w/ speakers) | `crates/perception/src/audio.rs` |
+  | `TARGET_SPEECH_RMS` / `MAX_AGC_GAIN` / `MAX_SILENCE_RMS` | `0.065` / `10.0×` / `0.00045` | `crates/dictation-core/src/dsp.rs` |
+  | Default-device hot-swap interval | `2 s` (idle only) | `crates/perception/src/audio.rs` |
+  | `TAIL_QUIET_SAMPLES` | `4_000` (250 ms) | `apps/desktop/src-tauri/src/dictation.rs` |
+  | `AUTO_ARMED_PAUSE_MS` (PromptBar) | `1_550 ms` | `apps/desktop/src-tauri/src/dictation.rs` |
+  | `ASK_AUTO_SEND_AMEND_WINDOW_MS` | `1_800 ms` | `apps/desktop/src-tauri/src/dictation.rs` |
+</details>

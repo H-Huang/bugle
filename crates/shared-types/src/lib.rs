@@ -1,3 +1,5 @@
+pub mod brand;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -64,6 +66,72 @@ pub struct VisibleWindowSummary {
     pub window_title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+}
+
+/// Detailed metadata for an on-screen window across any display, returned by
+/// `list_visible_windows` and targeted `capture_screen` MCP calls.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VisibleWindowInfo {
+    pub window_id: u32,
+    pub pid: u32,
+    pub app_name: String,
+    pub window_title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_primary_display: bool,
+    #[serde(default)]
+    pub is_focused: bool,
+}
+
+impl VisibleWindowInfo {
+    /// Converts into an `ActiveWindowInfo` stub suitable for `PrivacyGuard::check`.
+    pub fn to_active_window_info(&self) -> ActiveWindowInfo {
+        ActiveWindowInfo {
+            app_name: self.app_name.clone(),
+            window_title: self.window_title.clone(),
+            pid: Some(self.pid),
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            ..Default::default()
+        }
+    }
+}
+
+/// Optional target filter for capturing a specific non-focused window across any display.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowCaptureSelector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default = "default_true_selector")]
+    pub run_ocr: bool,
+}
+
+fn default_true_selector() -> bool {
+    true
+}
+
+impl WindowCaptureSelector {
+    pub fn has_target(&self) -> bool {
+        self.window_id.is_some()
+            || self
+                .app_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.title.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
 }
 
 /// Non-self process currently holding an active OS audio input (mic) or output (speaker) stream.

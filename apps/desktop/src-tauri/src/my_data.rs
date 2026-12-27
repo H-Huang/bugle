@@ -31,7 +31,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             dirs::data_local_dir()
                 .or_else(dirs::config_dir)
                 .unwrap_or_else(std::env::temp_dir)
-                .join("computer-hud")
+                .join(shared_types::brand::APP_SLUG)
                 .join("dashcam")
         });
     let activity_path = root.join("activity-log.jsonl");
@@ -350,13 +350,13 @@ pub async fn open_my_data_path(path: String) -> Result<(), String> {
         let _ = std::fs::create_dir_all(&root);
         let mut allowed = vec![root];
         if let Some(local_data) = dirs::data_local_dir() {
-            let local_hud = local_data.join("computer-hud");
+            let local_hud = local_data.join(shared_types::brand::APP_SLUG);
             if !allowed.contains(&local_hud) {
                 allowed.push(local_hud);
             }
         }
         if let Some(docs) = dirs::document_dir() {
-            allowed.push(docs.join("Computer HUD"));
+            allowed.push(docs.join(shared_types::brand::CLIPS_FOLDER_NAME));
         }
         let validated = validate_path_inside_hud_roots(&path, &allowed)?;
         if !validated.exists() {

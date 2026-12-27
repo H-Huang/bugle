@@ -264,9 +264,10 @@ pub async fn open_dashcam_clip(
             .canonicalize()
             .map_err(|e| format!("clip path not found: {e}"))?;
         if !target.starts_with(&canonical_base) {
-            return Err(
-                "refusing to open path outside Computer HUD clips directory".to_string(),
-            );
+            return Err(format!(
+                "refusing to open path outside {} clips directory",
+                shared_types::brand::APP_NAME
+            ));
         }
         crate::open_or_reveal_path_blocking(&target, reveal)
     })

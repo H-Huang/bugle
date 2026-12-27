@@ -2,6 +2,12 @@
 name = "computer-hud-desktop"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
 
 [lib]
 name = "computer_hud_desktop_lib"

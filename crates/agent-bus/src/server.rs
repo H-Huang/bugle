@@ -11,12 +11,15 @@ use chrono::Utc;
 use context_engine::ContextStore;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
-use perception::{CapturedFrame, DefaultOcrEngine, DefaultScreenCapturer, DefaultWindowInspector};
+use perception::{
+    list_visible_windows as perception_list_visible_windows, CapturedFrame, DefaultOcrEngine,
+    DefaultScreenCapturer, DefaultWindowInspector, OcrEngine, WindowCaptureOutcome,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use shared_types::{
     ContextSnapshot, HudActionKind, HudActionStyle, HudCard, HudCardAction, HudCardStatus,
-    HudEvent, PrivacyConfig, MAX_HUD_CARDS,
+    HudEvent, PrivacyConfig, VisibleWindowInfo, WindowCaptureSelector, MAX_HUD_CARDS,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -27,6 +30,110 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 pub type CaptureCallback = Arc<
     dyn Fn() -> Result<(shared_types::ContextSnapshot, Option<CapturedFrame>)> + Send + Sync,
 >;
+
+pub type ListWindowsCallback = Arc<dyn Fn() -> Result<Vec<VisibleWindowInfo>> + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetedWindowCaptureResult {
+    pub window: VisibleWindowInfo,
+    pub timestamp: chrono::DateTime<Utc>,
+    #[serde(default)]
+    pub ocr_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_height: Option<u32>,
+    #[serde(default)]
+    pub redacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction_reason: Option<String>,
+}
+
+pub type CaptureWindowCallback = Arc<
+    dyn Fn(WindowCaptureSelector) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)>
+        + Send
+        + Sync,
+>;
+
+/// Lists visible on-screen windows across all displays after filtering out any window
+/// blocked by `PrivacyGuard` so private titles never leak to external agents.
+pub fn list_visible_windows_with_privacy(
+    privacy: &PrivacyConfig,
+) -> Result<Vec<VisibleWindowInfo>> {
+    let active = perception::window::inspect_focused_window_basic();
+    let windows = perception_list_visible_windows(Some(&active))?;
+    Ok(windows
+        .into_iter()
+        .filter(|w| {
+            context_engine::PrivacyGuard::check(&w.to_active_window_info(), privacy).is_none()
+        })
+        .collect())
+}
+
+/// Captures a specific visible window across any display while enforcing `PrivacyGuard`
+/// *before* reading any pixels, plus optional on-device OCR.
+pub fn capture_window_with_privacy(
+    selector: &WindowCaptureSelector,
+    privacy: &PrivacyConfig,
+    enable_ocr: bool,
+    snapshot_dir: std::path::PathBuf,
+) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)> {
+    let active = perception::window::inspect_focused_window_basic();
+    let capturer = DefaultScreenCapturer {
+        max_dimension: 2048,
+        jpeg_quality: 90,
+        snapshot_dir,
+        max_saved_files: usize::MAX,
+    };
+    let outcome = capturer.capture_window_by_selector_guarded(selector, Some(&active), |w| {
+        context_engine::PrivacyGuard::check(&w.to_active_window_info(), privacy)
+    })?;
+
+    match outcome {
+        WindowCaptureOutcome::Blocked { window, reason } => Ok((
+            TargetedWindowCaptureResult {
+                window,
+                timestamp: Utc::now(),
+                ocr_text: String::new(),
+                screenshot_path: None,
+                screenshot_mime: None,
+                screenshot_width: None,
+                screenshot_height: None,
+                redacted: true,
+                redaction_reason: Some(reason),
+            },
+            None,
+        )),
+        WindowCaptureOutcome::Captured { window, frame } => {
+            let ocr_text = if enable_ocr && selector.run_ocr {
+                let ocr = DefaultOcrEngine;
+                ocr.extract_text(&frame.bytes)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let result = TargetedWindowCaptureResult {
+                window,
+                timestamp: Utc::now(),
+                ocr_text,
+                screenshot_path: frame.saved_path.clone(),
+                screenshot_mime: Some(frame.mime_type.clone()),
+                screenshot_width: Some(frame.width),
+                screenshot_height: Some(frame.height),
+                redacted: false,
+                redaction_reason: None,
+            };
+            Ok((result, Some(frame)))
+        }
+    }
+}
 
 const MAX_CARD_ID_CHARS: usize = 128;
 const MAX_CARD_TITLE_CHARS: usize = 512;
@@ -44,6 +151,8 @@ pub struct BusServerState {
     pub cards: Arc<RwLock<Vec<HudCard>>>,
     pub events_tx: broadcast::Sender<HudEvent>,
     pub on_capture: CaptureCallback,
+    pub on_list_windows: ListWindowsCallback,
+    pub on_capture_window: CaptureWindowCallback,
     pub clips_dir: Arc<RwLock<Option<String>>>,
     pub tool_registry: Arc<hud_sdk::ToolRegistry>,
     pub tool_tokens: Arc<hud_sdk::ToolTokenStore>,
@@ -82,9 +191,21 @@ impl BusServerState {
             })
         });
 
+        let default_list_windows_cb: ListWindowsCallback =
+            Arc::new(|| list_visible_windows_with_privacy(&PrivacyConfig::default()));
+        let store_for_win_cap = store.clone();
+        let default_capture_window_cb: CaptureWindowCallback = Arc::new(move |selector| {
+            capture_window_with_privacy(
+                &selector,
+                &PrivacyConfig::default(),
+                true,
+                store_for_win_cap.frames_dir().to_path_buf(),
+            )
+        });
+
         let default_tools_dir = dirs::config_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("computer-hud")
+            .join(shared_types::brand::APP_SLUG)
             .join("tools");
 
         Self {
@@ -93,6 +214,8 @@ impl BusServerState {
             cards,
             events_tx,
             on_capture: capture_cb,
+            on_list_windows: default_list_windows_cb,
+            on_capture_window: default_capture_window_cb,
             clips_dir: Arc::new(RwLock::new(None)),
             tool_registry: Arc::new(hud_sdk::ToolRegistry::new(default_tools_dir)),
             tool_tokens: Arc::new(hud_sdk::ToolTokenStore::new()),
@@ -105,6 +228,16 @@ impl BusServerState {
 
     pub fn with_clips_dir(mut self, clips_dir: Arc<RwLock<Option<String>>>) -> Self {
         self.clips_dir = clips_dir;
+        self
+    }
+
+    pub fn with_window_capture_callbacks(
+        mut self,
+        on_list_windows: ListWindowsCallback,
+        on_capture_window: CaptureWindowCallback,
+    ) -> Self {
+        self.on_list_windows = on_list_windows;
+        self.on_capture_window = on_capture_window;
         self
     }
 
@@ -323,7 +456,7 @@ pub async fn serve_local_server(port: u16, state: BusServerState) -> Result<()> 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let router = build_router(state);
-    tracing::info!(%bound, "started local Computer HUD MCP + WebSocket server");
+    tracing::info!(%bound, app = shared_types::brand::APP_NAME, "started local MCP + WebSocket server");
     axum::serve(listener, router).await?;
     Ok(())
 }
@@ -343,7 +476,7 @@ pub async fn start_local_server(
         }
     });
 
-    tracing::info!(%bound, "started local Computer HUD MCP + WebSocket server");
+    tracing::info!(%bound, app = shared_types::brand::APP_NAME, "started local MCP + WebSocket server");
     Ok((bound, handle))
 }
 
@@ -384,7 +517,7 @@ fn check_auth(headers: &HeaderMap, query_token: Option<&str>, expected: &str) ->
 async fn health_handler() -> impl IntoResponse {
     Json(json!({
         "ok": true,
-        "service": "computer-hud-agent-bus",
+        "service": format!("{}-agent-bus", shared_types::brand::APP_SLUG),
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -647,7 +780,12 @@ struct JsonRpcResponse {
     error: Option<Value>,
 }
 
-const MCP_SERVER_INSTRUCTIONS: &str = "Computer HUD continuously observes the user's active desktop window, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'this bug', 'look at this', 'the UI'), a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call Computer HUD MCP tools instead of asking the user to paste context manually:\n- `get_current_context`: active app, title, URL, extracted Accessibility/OCR text, recent transcripts, and screenshot path.\n- `capture_screen`: take a fresh screenshot right now when visual layout/pixels matter.\n- `get_timeline`: chronological recent app/tab switches and spoken turns.\n- `search_memory`: full-text search across past screens and transcripts.\n- `get_transcript_window`: recent diarized call/recording quotes.\n- `get_snapshot_frame`: fetch a specific historical keyframe image returned by `search_memory` or `get_timeline`.\n- `push_hud_card` / `update_hud_card`: post concise floating updates to the user's HUD overlay.";
+fn mcp_server_instructions() -> String {
+    let app = shared_types::brand::APP_NAME;
+    format!(
+        "{app} continuously observes the user's desktop windows across all displays, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'the landing page', 'this bug', 'look at this', 'the UI'), a window open side-by-side or on another monitor, a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call {app} MCP tools instead of asking the user to paste context manually:\n- `list_visible_windows`: list all non-redacted visible windows across all displays (great when the user is chatting in Orca/an IDE while looking at Chrome or another app on a second window/monitor).\n- `capture_screen`: take a fresh screenshot right now — pass optional `windowId`, `appName`, or `title` to capture a specific non-focused window (like Chrome) without switching the user's focus, or omit them to capture the active window.\n- `get_current_context`: active app, title, URL, extracted Accessibility/OCR text, recent transcripts, and screenshot path.\n- `get_timeline`: chronological recent app/tab switches and spoken turns.\n- `search_memory`: full-text search across past screens and transcripts.\n- `get_transcript_window`: recent diarized call/recording quotes.\n- `get_snapshot_frame`: fetch a specific historical keyframe image returned by `search_memory` or `get_timeline`.\n- `push_hud_card` / `update_hud_card`: post concise floating updates to the user's HUD overlay."
+    )
+}
 
 async fn mcp_handler(
     State(state): State<BusServerState>,
@@ -684,10 +822,10 @@ async fn mcp_handler(
                 "resources": {}
             },
             "serverInfo": {
-                "name": "computer-hud",
+                "name": shared_types::brand::MCP_SERVER_NAME,
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": MCP_SERVER_INSTRUCTIONS
+            "instructions": mcp_server_instructions()
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
@@ -739,14 +877,52 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "list_visible_windows",
+            "description": "Lists all visible, non-minimized, non-redacted application windows across all connected displays (ordered front-to-back). Use this when the user is chatting in an IDE/Orca while referring to another open window (e.g. Chrome, Simulator, Figma) on the same or another monitor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "appName": {
+                        "type": "string",
+                        "description": "Optional case-insensitive app name substring filter (e.g. 'Chrome', 'Safari')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter matched against app name or window title."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100
+                    }
+                }
+            }
+        },
+        {
             "name": "capture_screen",
-            "description": "Captures a fresh screenshot and active window text right now and returns both structured metadata and the JPEG image.",
+            "description": "Captures a fresh screenshot and text right now and returns both structured metadata and the JPEG image. By default captures the active window; pass optional `windowId`, `appName`, or `title` (from `list_visible_windows`) to capture any visible non-focused window across any display without stealing focus (always respecting Privacy Guard).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "includeImage": {
                         "type": "boolean",
                         "description": "Whether to return the base64 JPEG image content block (default true)."
+                    },
+                    "windowId": {
+                        "type": "integer",
+                        "description": "Optional exact windowId from `list_visible_windows` to capture a specific window."
+                    },
+                    "appName": {
+                        "type": "string",
+                        "description": "Optional case-insensitive app name filter (e.g. 'Google Chrome') to capture a non-focused window."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": format!("Optional case-insensitive window title filter (e.g. '{}') to capture a specific window.", shared_types::brand::APP_NAME)
+                    },
+                    "runOcr": {
+                        "type": "boolean",
+                        "description": "Whether to run on-device OCR on targeted window captures (default true)."
                     }
                 }
             }
@@ -763,7 +939,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "push_hud_card",
-            "description": "Displays a floating markdown card on the user's Computer HUD overlay (visible across Spaces and fullscreen apps).",
+            "description": format!("Displays a floating markdown card on the user's {} overlay (visible across Spaces and fullscreen apps).", shared_types::brand::APP_NAME),
             "inputSchema": {
                 "type": "object",
                 "required": ["title", "markdown"],
@@ -887,16 +1063,110 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
             }))
         }
+        "list_visible_windows" => {
+            let app_filter = args
+                .get("appName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
+            let query_filter = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(25)
+                .clamp(1, 100) as usize;
+            let cb = state.on_list_windows.clone();
+            let windows = tokio::task::spawn_blocking(move || cb())
+                .await
+                .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows join error: {e}") }))?
+                .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows failed: {e}") }))?;
+
+            let filtered: Vec<VisibleWindowInfo> = windows
+                .into_iter()
+                .filter(|w| {
+                    if let Some(ref af) = app_filter {
+                        if !w.app_name.to_lowercase().contains(af.as_str()) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref qf) = query_filter {
+                        if !w.app_name.to_lowercase().contains(qf.as_str())
+                            && !w.window_title.to_lowercase().contains(qf.as_str())
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .take(limit)
+                .collect();
+
+            let payload = json!({
+                "count": filtered.len(),
+                "windows": filtered,
+            });
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
+            }))
+        }
         "capture_screen" => {
             let include_image = args
                 .get("includeImage")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let selector = WindowCaptureSelector {
+                window_id: args
+                    .get("windowId")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok()),
+                app_name: args
+                    .get("appName")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                title: args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                run_ocr: args
+                    .get("runOcr")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            };
             let _capture_permit = state
                 .capture_lock
                 .acquire()
                 .await
                 .map_err(|e| json!({ "code": -32603, "message": format!("capture semaphore closed: {e}") }))?;
+
+            if selector.has_target() {
+                let cb = state.on_capture_window.clone();
+                let (result, frame) = tokio::task::spawn_blocking(move || cb(selector))
+                    .await
+                    .map_err(|e| json!({ "code": -32603, "message": format!("targeted capture join error: {e}") }))?
+                    .map_err(|e| json!({ "code": -32603, "message": format!("targeted capture failed: {e}") }))?;
+
+                let mut content = vec![json!({
+                    "type": "text",
+                    "text": serde_json::to_string(&result).unwrap_or_default()
+                })];
+                if include_image && !result.redacted {
+                    if let Some(f) = frame {
+                        content.push(json!({
+                            "type": "image",
+                            "data": f.to_base64(),
+                            "mimeType": f.mime_type
+                        }));
+                    }
+                }
+                return Ok(json!({ "content": content }));
+            }
+
             let cb = state.on_capture.clone();
             let capture_res = tokio::task::spawn_blocking(move || cb())
                 .await
@@ -1349,7 +1619,7 @@ mod tests {
         let init_json: Value = init.json().await.unwrap();
         assert_eq!(
             init_json.pointer("/result/serverInfo/name").and_then(|v| v.as_str()),
-            Some("computer-hud")
+            Some(shared_types::brand::MCP_SERVER_NAME)
         );
 
         // 3. Push card via MCP tool
@@ -1418,6 +1688,7 @@ mod tests {
         assert!(instructions.contains("get_current_context"));
         assert!(instructions.contains("search_memory"));
         assert!(instructions.contains("get_timeline"));
+        assert!(instructions.contains("list_visible_windows"));
 
         // 5. List tools & read resources
         let tools_resp: Value = client
@@ -1435,7 +1706,7 @@ mod tests {
                 .pointer("/result/tools")
                 .and_then(|v| v.as_array())
                 .map(|a| a.len()),
-            Some(11)
+            Some(12)
         );
 
         let res_read: Value = client
@@ -1662,5 +1933,112 @@ mod tests {
         assert_eq!(frame_res["content"][1]["type"], "image");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_list_visible_windows_and_targeted_capture_screen() {
+        let store = Arc::new(ContextStore::default());
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, _) = broadcast::channel(16);
+
+        let stub_windows = vec![
+            VisibleWindowInfo {
+                window_id: 11,
+                pid: 100,
+                app_name: "Orca".into(),
+                window_title: "computer-hud".into(),
+                width: 1920,
+                height: 1000,
+                display_name: Some("External".into()),
+                is_primary_display: false,
+                is_focused: true,
+                ..Default::default()
+            },
+            VisibleWindowInfo {
+                window_id: 22,
+                pid: 200,
+                app_name: "Google Chrome".into(),
+                window_title: "Computer HUD — Open-Source Landing Page".into(),
+                width: 1440,
+                height: 900,
+                display_name: Some("Built-in".into()),
+                is_primary_display: true,
+                is_focused: false,
+                ..Default::default()
+            },
+        ];
+
+        let list_cb_wins = stub_windows.clone();
+        let list_cb: ListWindowsCallback = Arc::new(move || Ok(list_cb_wins.clone()));
+        let cap_cb_wins = stub_windows.clone();
+        let cap_cb: CaptureWindowCallback = Arc::new(move |selector| {
+            let idx = perception::select_best_window_index(&cap_cb_wins, &selector)
+                .ok_or_else(|| anyhow::anyhow!("not found"))?;
+            let win = cap_cb_wins[idx].clone();
+            let frame = CapturedFrame {
+                width: 1440,
+                height: 900,
+                mime_type: "image/jpeg".into(),
+                bytes: vec![0xff, 0xd8, 0xff, 0xd9],
+                thumb_base64: None,
+                image_hash: 42,
+                saved_path: Some("/tmp/win-test.jpg".into()),
+            };
+            Ok((
+                TargetedWindowCaptureResult {
+                    window: win,
+                    timestamp: Utc::now(),
+                    ocr_text: "Open-source, local-first AI".into(),
+                    screenshot_path: frame.saved_path.clone(),
+                    screenshot_mime: Some("image/jpeg".into()),
+                    screenshot_width: Some(1440),
+                    screenshot_height: Some(900),
+                    redacted: false,
+                    redaction_reason: None,
+                },
+                Some(frame),
+            ))
+        });
+
+        let state = BusServerState::new("tok".to_string(), store, cards, tx, None)
+            .with_window_capture_callbacks(list_cb, cap_cb);
+
+        // 1. Tool list advertises list_visible_windows + targeted capture_screen params
+        let defs = mcp_tool_definitions();
+        let tools = defs.as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "list_visible_windows"));
+        let cap_def = tools.iter().find(|t| t["name"] == "capture_screen").unwrap();
+        assert!(cap_def["inputSchema"]["properties"].get("windowId").is_some());
+        assert!(cap_def["inputSchema"]["properties"].get("appName").is_some());
+        assert!(cap_def["inputSchema"]["properties"].get("title").is_some());
+
+        // 2. list_visible_windows filters by appName & query cleanly
+        let list_res = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "list_visible_windows", "arguments": { "appName": "chrome" } }),
+        )
+        .await
+        .expect("list_visible_windows ok");
+        let list_payload: Value =
+            serde_json::from_str(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list_payload["count"], 1);
+        assert_eq!(list_payload["windows"][0]["windowId"], 22);
+
+        // 3. capture_screen with appName/title captures Chrome without switching active focus
+        let cap_res = handle_mcp_tool_call(
+            &state,
+            &json!({
+                "name": "capture_screen",
+                "arguments": { "appName": "Google Chrome", "title": "Landing Page", "includeImage": true }
+            }),
+        )
+        .await
+        .expect("targeted capture_screen ok");
+        let blocks = cap_res["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["type"], "image");
+        let meta: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["window"]["windowId"], 22);
+        assert_eq!(meta["ocrText"], "Open-source, local-first AI");
     }
 }

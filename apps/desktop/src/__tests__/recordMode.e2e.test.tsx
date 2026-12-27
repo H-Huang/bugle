@@ -1727,18 +1727,12 @@ describe("Record Mode End-to-End UI Workflows", () => {
     render(<App />);
 
     await screen.findByText("Dictation submitted into the focused Orca tab.");
-    // Dictation cards ALWAYS preserve the context pill showing where they were submitted,
-    // even while that exact Orca tab is focused, whereas the matching Ask HUD card omits
-    // the duplicate badge (so exactly 1 "Orca · computer-hud / main · Antigravity" pill renders).
-    expect(
-      screen.getAllByText("Orca · computer-hud / main · Antigravity")
-    ).toHaveLength(1);
-    expect(
-      screen.getByText("Orca · computer-hud / main · Audit Loop")
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Google Chrome · Grafana Traces")
-    ).toBeInTheDocument();
+    // Dictation cards ALWAYS preserve the concise context pill showing where they were
+    // submitted, even while that exact Orca tab is focused, whereas the matching Ask HUD
+    // card omits the duplicate badge (1 in top bar + 1 on dictation card = 2 "Antigravity").
+    expect(screen.getAllByText("Antigravity")).toHaveLength(2);
+    expect(screen.getByText("Audit Loop")).toBeInTheDocument();
+    expect(screen.getByText("Grafana Traces")).toBeInTheDocument();
     // Transcript drawer no longer renders the always-on "Recording" label
     expect(screen.queryByText("Recording")).not.toBeInTheDocument();
 
@@ -1772,12 +1766,8 @@ describe("Record Mode End-to-End UI Workflows", () => {
       });
     });
 
-    expect(
-      screen.getAllByText("Orca · computer-hud / main · Antigravity")
-    ).toHaveLength(1);
-    expect(
-      screen.getByText("Orca · computer-hud / main · Audit Loop")
-    ).toBeInTheDocument();
+    expect(screen.getAllByText("Antigravity")).toHaveLength(2);
+    expect(screen.getByText("Audit Loop")).toBeInTheDocument();
   });
 
   it("merges Flag and Edit on dictation cards into a single composer that saves transcript edits, diff, and note", async () => {

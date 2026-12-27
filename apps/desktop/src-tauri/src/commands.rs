@@ -414,25 +414,25 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
 pub(crate) fn allowed_reveal_roots(settings: &AppSettings) -> Vec<PathBuf> {
     let mut allowed = vec![desktop_core::my_data::hud_data_root_dir()];
     if let Some(local_data) = dirs::data_local_dir() {
-        let local_hud = local_data.join("computer-hud");
+        let local_hud = local_data.join(shared_types::brand::APP_SLUG);
         if !allowed.contains(&local_hud) {
             allowed.push(local_hud);
         }
     }
     if let Some(cache) = dirs::cache_dir() {
-        let cache_hud = cache.join("computer-hud");
+        let cache_hud = cache.join(shared_types::brand::APP_SLUG);
         if !allowed.contains(&cache_hud) {
             allowed.push(cache_hud);
         }
     }
     if let Some(home) = dirs::home_dir() {
-        let dot_cache = home.join(".cache").join("computer-hud");
+        let dot_cache = home.join(".cache").join(shared_types::brand::APP_SLUG);
         if !allowed.contains(&dot_cache) {
             allowed.push(dot_cache);
         }
     }
     if let Some(docs) = dirs::document_dir() {
-        let docs_hud = docs.join("Computer HUD");
+        let docs_hud = docs.join(shared_types::brand::CLIPS_FOLDER_NAME);
         if !allowed.contains(&docs_hud) {
             allowed.push(docs_hud);
         }
@@ -639,9 +639,13 @@ pub(crate) async fn update_settings(
             .set_input_device(settings.stt.input_device.clone());
     }
 
+    let onboarding_just_finished = !prev.onboarding_completed && settings.onboarding_completed;
+    let resume_deferred_mic = onboarding_just_finished
+        && state.mic_startup_deferred.swap(false, Ordering::SeqCst);
     let vad_changed = prev.stt.enable_vad != settings.stt.enable_vad
         || prev.stt.always_on_voice_type != settings.stt.always_on_voice_type
-        || (prev.stt.vad_threshold - settings.stt.vad_threshold).abs() > 1e-6;
+        || (prev.stt.vad_threshold - settings.stt.vad_threshold).abs() > 1e-6
+        || resume_deferred_mic;
     if vad_changed {
         // Re-unmute automatically when the user explicitly toggles Always-On back ON in Settings.
         if !prev.stt.always_on_voice_type && settings.stt.always_on_voice_type {
@@ -671,13 +675,14 @@ pub(crate) async fn update_settings(
     if prev.stt.always_on_voice_type != settings.stt.always_on_voice_type
         || prev.stt.always_on_voice_scope != settings.stt.always_on_voice_scope
         || prev.stt.provider != settings.stt.provider
+        || resume_deferred_mic
     {
         crate::always_on_voice::emit_always_on_voice_status(state.inner());
     }
 
     let prev_dev_rec = effective_dev_recorder_enabled(&prev.dev_recorder);
     let next_dev_rec = effective_dev_recorder_enabled(&settings.dev_recorder);
-    if prev_dev_rec != next_dev_rec {
+    if prev_dev_rec != next_dev_rec || (resume_deferred_mic && next_dev_rec) {
         let _mode_guard = state.mode_lock.lock().await;
         let audio = state.audio.clone();
         match tokio::task::spawn_blocking(move || audio.configure_dev_ring(next_dev_rec)).await {
@@ -776,14 +781,55 @@ pub(crate) async fn set_secret_key(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub(crate) fn get_permissions() -> PermissionStatus {
-    check_permissions()
+fn maybe_resume_deferred_mic_streams(state: &AppState, perms: &PermissionStatus) {
+    if !perms.microphone || !state.mic_startup_deferred.load(Ordering::Relaxed) {
+        return;
+    }
+    if !state.mic_startup_deferred.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let state_bg = state.clone();
+    tauri::async_runtime::spawn(async move {
+        let _mode_guard = state_bg.mode_lock.lock().await;
+        let (enable_vad, always_on, threshold, enable_dev_ring) = {
+            let s = state_bg.settings.read();
+            (
+                s.stt.enable_vad,
+                s.stt.always_on_voice_type,
+                s.stt.vad_threshold,
+                effective_dev_recorder_enabled(&s.dev_recorder),
+            )
+        };
+        let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
+            enable_vad,
+            always_on,
+            state_bg.always_on_voice_muted.load(Ordering::Relaxed),
+            state_bg.call_mic_active.load(Ordering::Relaxed),
+        );
+        let audio = state_bg.audio.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = audio.configure_vad(effective_vad, threshold);
+            if enable_dev_ring {
+                let _ = audio.configure_dev_ring(true);
+            }
+        })
+        .await;
+        crate::always_on_voice::emit_always_on_voice_status(&state_bg);
+    });
 }
 
 #[tauri::command]
-pub(crate) fn request_os_permission(kind: String) -> PermissionStatus {
-    request_permission(&kind)
+pub(crate) fn get_permissions(state: State<'_, AppState>) -> PermissionStatus {
+    let perms = check_permissions();
+    maybe_resume_deferred_mic_streams(state.inner(), &perms);
+    perms
+}
+
+#[tauri::command]
+pub(crate) fn request_os_permission(state: State<'_, AppState>, kind: String) -> PermissionStatus {
+    let perms = request_permission(&kind);
+    maybe_resume_deferred_mic_streams(state.inner(), &perms);
+    perms
 }
 
 #[tauri::command]
@@ -1189,6 +1235,19 @@ pub(crate) async fn flag_dictation_drop(
                 &new_terms,
             ) {
                 tracing::warn!(error = %err, "failed to record flagged edit in voice dataset");
+            }
+        } else if let Some(ref note) = note_bg {
+            // Even when the user only typed a flag note (e.g. "instead of ParcTree it should be
+            // worktree"), purge any rare/CamelCase term from the flagged card that the note calls out.
+            let note_lower = note.to_ascii_lowercase();
+            let flagged_terms: Vec<String> = extract_rare_spoken_terms(&card_text_bg)
+                .into_iter()
+                .filter(|term| note_lower.contains(&term.to_ascii_lowercase()))
+                .collect();
+            if !flagged_terms.is_empty() {
+                if let Err(err) = voice_ds_bg.remove_learned_terms(&flagged_terms) {
+                    tracing::warn!(error = %err, "failed to purge flagged misheard terms from learned vocab");
+                }
             }
         }
         Ok::<_, std::io::Error>(repro)
@@ -2355,7 +2414,7 @@ pub(crate) fn get_mcp_config_snippet(state: State<'_, AppState>) -> String {
 
     serde_json::to_string_pretty(&json!({
         "mcpServers": {
-            "computer-hud": {
+            (shared_types::brand::MCP_SERVER_NAME): {
                 "command": bin_path,
                 "env": {
                     "COMPUTER_HUD_PORT": port.to_string()

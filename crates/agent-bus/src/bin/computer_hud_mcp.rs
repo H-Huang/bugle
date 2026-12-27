@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde_json::Value;
+use shared_types::brand;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn load_mcp_token() -> Option<String> {
@@ -8,7 +9,7 @@ fn load_mcp_token() -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            let p = dirs::config_dir()?.join("computer-hud").join("mcp-token");
+            let p = dirs::config_dir()?.join(brand::APP_SLUG).join("mcp-token");
             std::fs::read_to_string(p)
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -105,7 +106,7 @@ async fn main() -> Result<()> {
                         "id": req_id,
                         "error": {
                             "code": -32000,
-                            "message": format!("Computer HUD MCP HTTP {status}: {}", text.trim())
+                            "message": format!("{} MCP HTTP {status}: {}", brand::APP_NAME, text.trim())
                         }
                     });
                     write_ndjson_line(&mut stdout, &err_resp.to_string()).await?;
@@ -119,7 +120,7 @@ async fn main() -> Result<()> {
                         "id": req_id,
                         "error": {
                             "code": -32603,
-                            "message": "Computer HUD MCP returned invalid or empty JSON response"
+                            "message": format!("{} MCP returned invalid or empty JSON response", brand::APP_NAME)
                         }
                     })
                     .to_string(),
@@ -137,7 +138,7 @@ async fn main() -> Result<()> {
                     "id": req_id,
                     "error": {
                         "code": -32000,
-                        "message": format!("Computer HUD is not running on {endpoint}: {err}")
+                        "message": format!("{} is not running on {endpoint}: {err}", brand::APP_NAME)
                     }
                 });
                 write_ndjson_line(&mut stdout, &err_resp.to_string()).await?;

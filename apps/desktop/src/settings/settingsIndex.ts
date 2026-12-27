@@ -1,3 +1,5 @@
+import { BRAND } from "../lib/brand";
+
 export type SettingsTabKey =
   | "dashcam"
   | "voice"
@@ -197,7 +199,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     tab: "agents",
     tabLabel: "Agents & MCP",
     title: "Coding agent integrations (MCP + Auto-Rule)",
-    description: "Toggle Computer HUD MCP and auto-context rules for Antigravity, Claude Code, Codex, Cursor",
+    description: `Toggle ${BRAND.name} MCP and auto-context rules for Antigravity, Claude Code, Codex, Cursor`,
     keywords: ["mcp", "antigravity", "claude", "codex", "cursor", "rule", "orca", "agent", "wire"],
   },
   {

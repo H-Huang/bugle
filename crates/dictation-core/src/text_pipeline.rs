@@ -201,9 +201,10 @@ impl DictationTextPipeline {
         !self.remove_fillers && self.entries.is_empty()
     }
 
-    /// Applies filler removal followed by dictionary normalization in <1 ms.
+    /// Applies filler removal, unambiguous built-in compound joins (`work tree` -> `worktree`),
+    /// and personal dictionary normalization in <1 ms.
     pub fn apply(&self, text: &str) -> String {
-        if text.trim().is_empty() || self.is_noop() {
+        if text.trim().is_empty() {
             return text.to_string();
         }
         let step1 = if self.remove_fillers {
@@ -211,10 +212,14 @@ impl DictationTextPipeline {
         } else {
             text.to_string()
         };
-        if step1.trim().is_empty() || self.entries.is_empty() {
+        if step1.trim().is_empty() {
             return step1;
         }
-        self.apply_dictionary(&step1)
+        let step2 = normalize_builtin_compounds(&step1);
+        if self.entries.is_empty() {
+            return step2;
+        }
+        self.apply_dictionary(&step2)
     }
 
     fn apply_dictionary(&self, text: &str) -> String {
@@ -1007,9 +1012,68 @@ fn clean_prompt_before_keyword(raw_prefix: &str) -> String {
     s.trim().to_string()
 }
 
-/// Curated set of common English words that phonetic near-miss matching must NEVER rewrite.
+/// Joins a tiny set of unambiguous developer compound terms that Whisper routinely splits into
+/// two words even when heard accurately (e.g. `"work tree"` -> `"worktree"`). Preserves initial
+/// capitalization (`"Work tree"` -> `"Worktree"`).
+const BUILTIN_TWO_WORD_COMPOUNDS: &[(&str, &str, &str)] = &[
+    ("work", "tree", "worktree"),
+    ("work", "trees", "worktrees"),
+];
+
+fn normalize_builtin_compounds(text: &str) -> String {
+    // Fast-path ASCII check so ordinary sentences allocate zero extra buffers.
+    let lower_bytes = text.as_bytes();
+    let has_work = lower_bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"work"));
+    if !has_work {
+        return text.to_string();
+    }
+    let spans = scan_word_spans(text);
+    if spans.len() < 2 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut byte_cursor = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < spans.len() {
+        if i + 1 < spans.len() && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start]) {
+            if let Some(&(_, _, joined)) = BUILTIN_TWO_WORD_COMPOUNDS
+                .iter()
+                .find(|&&(a, b, _)| spans[i].lower == a && spans[i + 1].lower == b)
+            {
+                out.push_str(&text[byte_cursor..spans[i].start]);
+                let first_upper = text[spans[i].start..spans[i].end]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase());
+                if first_upper {
+                    let mut chars = joined.chars();
+                    if let Some(first) = chars.next() {
+                        out.push(first.to_ascii_uppercase());
+                        out.push_str(chars.as_str());
+                    }
+                } else {
+                    out.push_str(joined);
+                }
+                byte_cursor = spans[i + 1].end;
+                i += 2;
+                changed = true;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if !changed {
+        return text.to_string();
+    }
+    out.push_str(&text[byte_cursor..]);
+    out
+}
+
+/// Curated set of common English words that phonetic near-miss matching must NEVER rewrite,
+/// and that passive vocabulary extraction must not treat as rare jargon.
 /// Explicit `heard_as` aliases still override if the user intentionally asks for them.
-fn is_common_english_word(word: &str) -> bool {
+pub fn is_common_english_word(word: &str) -> bool {
     COMMON_ENGLISH_WORDS.binary_search(&word).is_ok()
 }
 
@@ -1530,5 +1594,26 @@ mod tests {
         let key = sound_key("Café");
         assert!(key.contains('é'), "expected preserved UTF-8 char in `{key}`");
         assert_eq!(sound_key("PHARMACY"), sound_key("pharmacy"));
+    }
+
+    #[test]
+    fn normalizes_builtin_worktree_compound_with_and_without_custom_vocab() {
+        let pipe = DictationTextPipeline::new(true, &[]);
+        assert_eq!(
+            pipe.apply("Let's commit all of the current changes in the work tree."),
+            "Let's commit all of the current changes in the worktree."
+        );
+        assert_eq!(
+            pipe.apply("Work trees are isolated per branch."),
+            "Worktrees are isolated per branch."
+        );
+        // Must not alter unrelated phrases
+        assert_eq!(
+            pipe.apply("Let's work on the tree view."),
+            "Let's work on the tree view."
+        );
+        assert!(is_common_english_word("feature"));
+        assert!(is_common_english_word("data"));
+        assert!(!is_common_english_word("kubernetes"));
     }
 }

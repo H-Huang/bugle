@@ -60,9 +60,9 @@ pub async fn dispatch_to_managed_antigravity(
         };
         let url = format!("{base}/product.v1.ConversationService/CreateConversation");
         let mut body = json!({
-            "title": "Computer HUD Task",
+            "title": format!("{} Task", shared_types::brand::APP_NAME),
             "model": "flash",
-            "tags": ["computer-hud"],
+            "tags": [shared_types::brand::APP_SLUG],
             "prompt": [{ "text": prompt }]
         });
         if let Some(proj) = config

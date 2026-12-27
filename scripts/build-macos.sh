@@ -9,7 +9,12 @@ if [[ "${1:-}" == "--release" ]]; then
   MODE="release"
 fi
 
-echo "==> Building Computer HUD.app ($MODE)..."
+# Target macOS 13.0+ (Ventura / Sonoma / Sequoia / Tahoe) so native Objective-C / C++
+# objects (whisper.cpp, macos_native.m) run cleanly on older Macs instead of being
+# stamped with the build host's newer macOS SDK version.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+
+echo "==> Building Computer HUD.app ($MODE, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
 if [[ "$MODE" == "release" ]]; then
   pnpm --filter desktop tauri build --bundles app
   APP_PATH="$ROOT_DIR/target/release/bundle/macos/Computer HUD.app"

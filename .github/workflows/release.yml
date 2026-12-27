@@ -40,7 +40,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 10
 
       - uses: actions/setup-node@v4
         with:
@@ -70,6 +70,7 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
@@ -79,10 +80,20 @@ jobs:
 
             Download the installer for your platform below, or visit the [Computer HUD website](https://h-huang.github.io/computer-hud/).
 
-            - **macOS (Apple Silicon):** `*_aarch64.dmg`
-            - **macOS (Intel):** `*_x64.dmg`
-            - **Windows:** `*_x64-setup.exe` or `*_x64_en-US.msi`
-            - **Linux:** `*_amd64.AppImage` or `*_amd64.deb`
+            ### Downloads
+            - **macOS (Apple Silicon, macOS 13+):** `*_aarch64.dmg`
+            - **macOS (Intel, macOS 13+):** `*_x64.dmg`
+            - **Windows (x64):** `*_x64-setup.exe` or `*_x64_en-US.msi`
+            - **Linux (x64):** `*_amd64.AppImage` or `*_amd64.deb`
+
+            ### First-Launch Notes
+            - **Local models:** Speech and local AI models download automatically on first launch — no API key required.
+            - **macOS (unsigned alpha build):** Drag **Computer HUD.app** into **Applications**. If macOS says the app cannot be verified or is damaged, run this once in Terminal and then open it normally:
+              ```bash
+              xattr -cr "/Applications/Computer HUD.app"
+              ```
+              *(Or open **System Settings → Privacy & Security** and click **Open Anyway**.)*
+            - **Windows (unsigned alpha build):** If SmartScreen appears, click **More info → Run anyway**.
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

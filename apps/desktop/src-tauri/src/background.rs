@@ -250,12 +250,14 @@ pub(crate) fn spawn_whisper_preload(state: AppState, delay_startup: bool) {
 }
 
 /// Periodically releases idle heavy Metal models (primary Whisper polish model & embedded Qwen
-/// LLM) after 3 minutes of inactivity so always-on RAM stays low without adding any latency during
+/// LLM) after inactivity so always-on RAM stays low without adding cold-reload latency during
 /// active dictation or Anchor Pill sessions. Compact streaming models (<= 250 MB) stay warm while
-/// voice capture is armed.
+/// voice capture is armed, and primary Whisper models get a longer 10-minute grace window while
+/// Always-On Voice is armed so short reading/coding breaks don't evict pause-polish / final stop.
 pub(crate) fn spawn_idle_model_evictor(state: AppState) {
     const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
     const IDLE_EVICT_AFTER: std::time::Duration = std::time::Duration::from_secs(180);
+    const ARMED_WHISPER_EVICT_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
 
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(CHECK_INTERVAL);
@@ -275,9 +277,14 @@ pub(crate) fn spawn_idle_model_evictor(state: AppState) {
                 || state.anchor_pill_dictation.lock().is_some()
                 || state.prompt_bar_dictation.lock().is_some()
                 || state.ask_keyword_listener.lock().is_some();
+            let whisper_evict_after = if keep_fast_streaming {
+                ARMED_WHISPER_EVICT_AFTER
+            } else {
+                IDLE_EVICT_AFTER
+            };
 
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = evict_idle_whisper_engines(IDLE_EVICT_AFTER, keep_fast_streaming);
+                let _ = evict_idle_whisper_engines(whisper_evict_after, keep_fast_streaming);
                 let _ = embedded_llm::evict_idle_embedded_llm_model(IDLE_EVICT_AFTER);
             })
             .await;
@@ -331,6 +338,12 @@ pub(crate) fn spawn_background_watcher(state: AppState) {
             };
             if !still_capturing {
                 last_privacy_paused = false;
+                continue;
+            }
+
+            // Yield Dashcam screen capture + Vision GPU/ANE OCR while foreground live dictation
+            // holds Whisper/Metal priority so background captures never contend with active speech.
+            if state.is_dictation_priority_active() {
                 continue;
             }
 
@@ -953,7 +966,8 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Men
             .build(app)?;
     let toggle_click_through =
         MenuItemBuilder::with_id("toggle_click_through", "Toggle Click-Through").build(app)?;
-    let quit = MenuItemBuilder::with_id("quit", "Quit Computer HUD").build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", format!("Quit {}", shared_types::brand::APP_NAME))
+        .build(app)?;
     MenuBuilder::new(app)
         .item(&toggle_hud)
         .item(&toggle_voice_mute)
@@ -973,7 +987,7 @@ pub(crate) fn setup_tray_and_hotkeys(app: &AppHandle, state: AppState) {
         let st_menu = state.clone();
         let mut builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
             .menu(&menu)
-            .tooltip("Computer HUD")
+            .tooltip(shared_types::brand::APP_NAME)
             .on_menu_event(move |app_handle, event| match event.id().as_ref() {
                 "toggle_hud" => toggle_window_visibility(app_handle),
                 "toggle_voice_mute" => {

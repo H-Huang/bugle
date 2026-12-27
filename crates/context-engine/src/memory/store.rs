@@ -55,7 +55,7 @@ impl Default for ContextStore {
     fn default() -> Self {
         let base = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("computer-hud")
+            .join(shared_types::brand::APP_SLUG)
             .join("snapshots");
         Self::new(40, 400, base.join("latest.json"))
     }
@@ -69,7 +69,9 @@ impl ContextStore {
         let frames_dir = latest_json_path
             .parent()
             .map(|p| p.join("frames"))
-            .unwrap_or_else(|| std::env::temp_dir().join("computer-hud-frames"));
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("{}-frames", shared_types::brand::APP_SLUG))
+            });
         Self {
             max_snapshots: max_snapshots.max(1),
             max_transcripts: max_transcripts.max(1),
@@ -91,11 +93,11 @@ impl ContextStore {
         let data_dir = dirs::data_local_dir()
             .or_else(dirs::config_dir)
             .unwrap_or_else(std::env::temp_dir)
-            .join("computer-hud")
+            .join(shared_types::brand::APP_SLUG)
             .join("dashcam");
         let cache_dir = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("computer-hud")
+            .join(shared_types::brand::APP_SLUG)
             .join("snapshots");
         Self::open_persistent(
             data_dir.join("memory.db"),

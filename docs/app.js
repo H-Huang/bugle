@@ -4,298 +4,116 @@
   const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 
   // ---------------------------------------------------------------------------
-  // 1. Interactive Live HUD Simulator (with streaming text + clickable lenses)
+  // 1. Hero Context-Flow Diagram (Voice + Screen -> Local Memory -> Your Apps)
   // ---------------------------------------------------------------------------
-  const CALL_LENS_REPLIES = {
-    explain: {
-      title: "✦ Explain · Tier-0 dHash + FTS5",
-      body: "• Perceptual 64-bit dHash skips unchanged frames in <1 ms so static windows cost zero disk.<br/>• SQLite FTS5 indexes only text diffs and spoken lines inside your MB cap.",
-    },
-    critique: {
-      title: "✦ Critique · Potential Bottleneck",
-      body: "• Watch out for rapid video playback or scrolling terminals—throttle capture intervals on high-churn windows so OCR stays under 2% CPU.",
-    },
-    reply: {
-      title: "✦ Suggested Reply",
-      body: "“Yes—Tier-0 dHash drops idle frames before OCR ever runs, and our retention pruner enforces a strict MB cap automatically.”",
-    },
-    questions: {
-      title: "✦ Smart Follow-Up Questions",
-      body: "• Should we keep retention defaults at 4 hours / 500 MB or expose a low-storage laptop preset?<br/>• Do we want automatic pause on battery below 15%?",
-    },
-  };
+  const FLOW_ORDER = ["agents", "chat", "calls", "browser"];
 
-  const SCENE_ORDER = ["voice", "explain", "call", "mcp"];
-
-  const DEMO_SCENES = {
-    voice: {
-      railMode: "listening",
-      railLabel: "Listening",
-      railSub: "LIVE",
-      transcriptActive: false,
-      focusTone: "amber",
-      focusChip: "⌨ Typing into",
-      focusApp: "Orca",
-      focusSub: "computer-hud / main · Release Polish",
-      streamTargetId: "demo-voice-stream",
-      streamText:
-        "Run the workspace clippy check and tag v0.1.0 so the macOS, Windows, and Linux installers publish automatically.",
-      bodyHtml: `
-        <div class="hud-card">
-          <div class="hud-card-head">
-            <span class="hud-card-title">🎤 Live Dictation</span>
-            <span>Just now</span>
-          </div>
-          <p><span id="demo-voice-stream"></span><span class="stream-cursor" id="demo-voice-cursor"></span></p>
-          <div class="auto-send-bar">
-            <span class="ring-wrap">
-              <svg class="turn-ring" viewBox="0 0 24 24" aria-hidden="true">
-                <circle class="track" cx="12" cy="12" r="10"></circle>
-                <circle class="fill" cx="12" cy="12" r="10"></circle>
-              </svg>
-              <span><strong>Smart Turn</strong> · Auto-submitting to Orca…</span>
-            </span>
-            <span style="color:#6ee7b7;font-weight:700;">Local</span>
-          </div>
-        </div>
-        <div class="hud-card sky">
-          <div class="hud-card-head">
-            <span class="hud-card-title">🎙 On-Device Voice Pipeline</span>
-            <span>0 ms cloud hop</span>
-          </div>
-          <p style="color:#94a3b8;font-size:11.5px;">
-            Silero VAD standby → Live Metal <code style="color:#e2e8f0">whisper.cpp</code> → My Voiceprint lock → Personal dictionary &amp; LoRA.
-          </p>
-        </div>
-      `,
+  const FLOW_SCENES = {
+    agents: {
+      voice: "“Fix the 401 login error and run the tests”",
+      screenBadge: "🖥️ Screen",
+      screen: "Chrome · 401 Unauthorized on /api/auth",
+      activeMem: ["screen", "window"],
+      memoryStatus: "Matched Chrome 401 error from 3m ago + active repo",
+      resultTag: "→ Cursor / Claude Code",
+      resultText: "Typed prompt, attached screen error, and pressed Enter",
     },
-    explain: {
-      railMode: "armed",
-      railLabel: "Mic On",
-      railSub: "ARMED",
-      transcriptActive: false,
-      focusTone: "sky",
-      focusChip: "✦ Ask about",
-      focusApp: "Google Chrome",
-      focusSub: "OWASP Security Notes",
-      streamTargetId: "demo-explain-stream",
-      streamText:
-        "XSS happens when untrusted input is rendered as executable JavaScript in a victim’s browser—letting attackers read session state or act as the user. Prevent it with contextual output encoding and a strict CSP.",
-      bodyHtml: `
-        <div class="anchor-mock-page">
-          <div>
-            • <span class="highlight-mark">Cross-Site Scripting (XSS)</span>: malicious JavaScript is injected into a page and runs in other users’ browsers.
-          </div>
-          <button type="button" class="anchor-pill-float" id="demo-replay-explain" title="Click to replay on-device Metal stream">✨ Explain</button>
-        </div>
-        <div class="hud-card purple">
-          <div class="hud-card-head">
-            <span class="hud-card-title">✨ Qwen2.5 1.5B · Metal GPU</span>
-            <span>Archived to HUD</span>
-          </div>
-          <p><span id="demo-explain-stream"></span><span class="stream-cursor" id="demo-explain-cursor"></span></p>
-        </div>
-      `,
+    chat: {
+      voice: "“Let’s ship the beta Friday and add SSO next week”",
+      screenBadge: "💬 Active Box",
+      screen: "Slack · #product-launch",
+      activeMem: ["window"],
+      memoryStatus: "Confirmed cursor is in a real text field (not a password)",
+      resultTag: "→ Slack / Mail / Notes",
+      resultText: "Typed cleanly on-device — no hotkey, no cloud upload",
     },
-    call: {
-      railMode: "armed",
-      railLabel: "Mic On",
-      railSub: "ARMED",
-      transcriptActive: true,
-      focusTone: "emerald",
-      focusChip: "🎧 Live Transcript",
-      focusApp: "Google Meet",
-      focusSub: "Architecture Review · No bot joined",
-      bodyHtml: `
-        <div class="transcript-line">
-          <span class="speaker-tag them">Alex</span>
-          <span>Can our local FTS5 ring buffer handle four hours of screen OCR plus audio transcripts without bloating disk?</span>
-        </div>
-        <div class="transcript-line">
-          <span class="speaker-tag you">You</span>
-          <span>Yes — perceptual dHash drops static frames at Tier 0 and retention auto-prunes to your MB cap.</span>
-        </div>
-        <div class="lens-bar" role="group" aria-label="Call copilot lenses">
-          <button type="button" class="lens-btn active" data-lens="explain">✦ Explain</button>
-          <button type="button" class="lens-btn" data-lens="critique">✦ Critique</button>
-          <button type="button" class="lens-btn" data-lens="reply">✦ Reply</button>
-          <button type="button" class="lens-btn" data-lens="questions">✦ What to Ask</button>
-        </div>
-        <div class="hud-card sky">
-          <div class="hud-card-head">
-            <span class="hud-card-title" id="demo-lens-title">${CALL_LENS_REPLIES.explain.title}</span>
-            <span>1.1s</span>
-          </div>
-          <p id="demo-lens-body">${CALL_LENS_REPLIES.explain.body}</p>
-        </div>
-      `,
+    calls: {
+      voice: "“Give me a quick reply on our launch timeline”",
+      screenBadge: "🎧 Live Call",
+      screen: "Google Meet · Alex asked about Friday’s beta",
+      activeMem: ["call"],
+      memoryStatus: "Read last 2 minutes of local call transcript (no bot joined)",
+      resultTag: "→ Meet / Zoom Overlay",
+      resultText: "Suggested: “Friday works — let’s lock scope today and add SSO Monday.”",
     },
-    mcp: {
-      railMode: "armed",
-      railLabel: "Mic On",
-      railSub: "ARMED",
-      transcriptActive: false,
-      focusTone: "sky",
-      focusChip: "🔌 MCP Bridge",
-      focusApp: "Claude Code · Codex · Antigravity",
-      focusSub: "127.0.0.1:38421 (0600 token)",
-      bodyHtml: `
-        <div class="mcp-log">
-          <span class="mcp-dim">// Coding agent queries your local Dashcam memory</span><br/>
-          <span class="mcp-key">→ tools/call</span> <span class="mcp-str">"search_memory"</span> { query: <span class="mcp-str">"CORS header error"</span> }<br/>
-          <span class="mcp-key">← 3 hits</span> · Chrome DevTools (11m ago), Terminal stack trace<br/>
-          <span class="mcp-key">→ tools/call</span> <span class="mcp-str">"get_transcript_window"</span> { minutes: 10 }<br/>
-          <span class="mcp-key">→ tools/call</span> <span class="mcp-str">"push_hud_card"</span> { title: <span class="mcp-str">"Root Cause Ready"</span> }
-        </div>
-        <div class="hud-card">
-          <div class="hud-card-head">
-            <span class="hud-card-title">⚡ 1-Click MCP Installer</span>
-            <span>Localhost only</span>
-          </div>
-          <p>Wire Antigravity, Claude Code, Codex, or Cursor in one click from <strong>Settings → Agents &amp; MCP</strong>. Protected by a per-install <code style="color:#e2e8f0">0600</code> bearer token.</p>
-        </div>
-      `,
+    browser: {
+      voice: "Highlight “zero-knowledge proofs”",
+      screenBadge: "🌐 Webpage",
+      screen: "Reading technical docs in browser",
+      activeMem: ["screen", "window"],
+      memoryStatus: "Captured surrounding paragraph for local explanation",
+      resultTag: "→ Instant Overlay",
+      resultText: "“Proves something is true without revealing the private data behind it.”",
     },
   };
 
-  const railHero = document.getElementById("demo-rail-hero");
-  const railLabel = document.getElementById("demo-rail-label");
-  const railSub = document.getElementById("demo-rail-sub");
-  const railTranscript = document.getElementById("demo-rail-transcript");
-  const focusBar = document.getElementById("demo-focus-bar");
-  const focusChip = document.getElementById("demo-focus-chip");
-  const focusApp = document.getElementById("demo-focus-app");
-  const focusSub = document.getElementById("demo-focus-sub");
-  const hudBody = document.getElementById("demo-hud-body");
-  const demoTabs = Array.from(document.querySelectorAll(".demo-tab"));
+  const flowVoiceText = document.getElementById("flow-voice-text");
+  const flowScreenBadge = document.getElementById("flow-screen-badge");
+  const flowScreenText = document.getElementById("flow-screen-text");
+  const flowMemoryStatus = document.getElementById("flow-memory-status");
+  const flowResultTag = document.getElementById("flow-result-tag");
+  const flowResultText = document.getElementById("flow-result-text");
+  const flowAppBtns = Array.from(document.querySelectorAll(".flow-app-btn"));
+  const flowStatePills = Array.from(document.querySelectorAll(".flow-state-pill"));
 
-  let streamTimer = null;
-  let autoCycleTimer = null;
-  let autoCycleEnabled = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let activeSceneKey = "voice";
+  let flowAutoTimer = null;
+  let flowAutoEnabled = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let activeFlowKey = "agents";
 
-  function stopStream() {
-    if (streamTimer !== null) {
-      window.clearInterval(streamTimer);
-      streamTimer = null;
+  function scheduleNextFlow() {
+    if (flowAutoTimer !== null) {
+      window.clearTimeout(flowAutoTimer);
+      flowAutoTimer = null;
     }
-  }
-
-  function runStream(targetId, fullText) {
-    stopStream();
-    const target = document.getElementById(targetId);
-    const cursor = document.getElementById(targetId.replace("-stream", "-cursor"));
-    if (!target) return;
-
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      target.textContent = fullText;
-      if (cursor) cursor.style.display = "none";
-      return;
-    }
-
-    target.textContent = "";
-    if (cursor) cursor.style.display = "inline-block";
-    const words = fullText.split(" ");
-    let idx = 0;
-    streamTimer = window.setInterval(() => {
-      idx += 1;
-      target.textContent = words.slice(0, idx).join(" ");
-      if (idx >= words.length) {
-        stopStream();
-        if (cursor) cursor.style.display = "none";
-      }
-    }, 55);
-  }
-
-  function scheduleNextAutoCycle() {
-    if (autoCycleTimer !== null) {
-      window.clearTimeout(autoCycleTimer);
-      autoCycleTimer = null;
-    }
-    if (!autoCycleEnabled) return;
-    autoCycleTimer = window.setTimeout(() => {
-      const nextIdx = (SCENE_ORDER.indexOf(activeSceneKey) + 1) % SCENE_ORDER.length;
-      activateScene(SCENE_ORDER[nextIdx], false);
-    }, 7500);
+    if (!flowAutoEnabled) return;
+    flowAutoTimer = window.setTimeout(() => {
+      const nextIdx = (FLOW_ORDER.indexOf(activeFlowKey) + 1) % FLOW_ORDER.length;
+      activateScene(FLOW_ORDER[nextIdx], false);
+    }, 5200);
   }
 
   function activateScene(key, userInitiated) {
-    const scene = DEMO_SCENES[key];
-    if (!scene || !hudBody) return;
-    activeSceneKey = key;
+    const scene = FLOW_SCENES[key];
+    if (!scene || !flowVoiceText) return;
+    activeFlowKey = key;
 
     if (userInitiated) {
-      autoCycleEnabled = false;
-      if (autoCycleTimer !== null) {
-        window.clearTimeout(autoCycleTimer);
-        autoCycleTimer = null;
+      flowAutoEnabled = false;
+      if (flowAutoTimer !== null) {
+        window.clearTimeout(flowAutoTimer);
+        flowAutoTimer = null;
       }
     }
 
-    demoTabs.forEach((btn) => {
-      const isCurrent = btn.dataset.scene === key;
+    flowVoiceText.textContent = scene.voice;
+    if (flowScreenBadge) flowScreenBadge.textContent = scene.screenBadge;
+    if (flowScreenText) flowScreenText.textContent = scene.screen;
+    if (flowMemoryStatus) flowMemoryStatus.textContent = scene.memoryStatus;
+    if (flowResultTag) flowResultTag.textContent = scene.resultTag;
+    if (flowResultText) flowResultText.textContent = scene.resultText;
+
+    flowStatePills.forEach((pill) => {
+      pill.classList.toggle("active", scene.activeMem.includes(pill.dataset.mem));
+    });
+
+    flowAppBtns.forEach((btn) => {
+      const isCurrent = btn.dataset.flow === key;
       btn.classList.toggle("active", isCurrent);
-      btn.classList.remove("auto-cycling");
       btn.setAttribute("aria-selected", isCurrent ? "true" : "false");
-      if (isCurrent && autoCycleEnabled) {
-        // Trigger reflow so CSS progress animation restarts cleanly
-        void btn.offsetWidth;
-        btn.classList.add("auto-cycling");
+    });
+
+    FLOW_ORDER.forEach((id) => {
+      const branch = document.getElementById(`flow-branch-${id}`);
+      if (branch) {
+        branch.classList.toggle("active-emerald", id === key);
       }
     });
 
-    railHero.classList.toggle("armed", scene.railMode !== "listening");
-    railLabel.textContent = scene.railLabel;
-    railSub.textContent = scene.railSub;
-    railTranscript.classList.toggle("active", scene.transcriptActive);
-
-    focusBar.className = "hud-focusbar" + (scene.focusTone !== "amber" ? " " + scene.focusTone : "");
-    focusChip.className = "focus-chip" + (scene.focusTone !== "amber" ? " " + scene.focusTone : "");
-    focusChip.textContent = scene.focusChip;
-    focusApp.textContent = scene.focusApp;
-    focusSub.textContent = scene.focusSub;
-    hudBody.innerHTML = scene.bodyHtml;
-
-    if (scene.streamTargetId && scene.streamText) {
-      runStream(scene.streamTargetId, scene.streamText);
-    } else {
-      stopStream();
-    }
-
-    // Wire interactive Explain replay button
-    const replayExplainBtn = document.getElementById("demo-replay-explain");
-    if (replayExplainBtn) {
-      replayExplainBtn.addEventListener("click", () => {
-        autoCycleEnabled = false;
-        runStream("demo-explain-stream", DEMO_SCENES.explain.streamText);
-      });
-    }
-
-    // Wire interactive Call Copilot lens buttons
-    hudBody.querySelectorAll(".lens-btn").forEach((lensBtn) => {
-      lensBtn.addEventListener("click", () => {
-        autoCycleEnabled = false;
-        if (autoCycleTimer !== null) {
-          window.clearTimeout(autoCycleTimer);
-          autoCycleTimer = null;
-        }
-        hudBody.querySelectorAll(".lens-btn").forEach((b) => b.classList.remove("active"));
-        lensBtn.classList.add("active");
-        const reply = CALL_LENS_REPLIES[lensBtn.dataset.lens];
-        if (reply) {
-          const t = document.getElementById("demo-lens-title");
-          const b = document.getElementById("demo-lens-body");
-          if (t) t.textContent = reply.title;
-          if (b) b.innerHTML = reply.body;
-        }
-      });
-    });
-
-    scheduleNextAutoCycle();
+    scheduleNextFlow();
   }
 
-  demoTabs.forEach((btn) => {
-    btn.addEventListener("click", () => activateScene(btn.dataset.scene, true));
+  flowAppBtns.forEach((btn) => {
+    btn.addEventListener("click", () => activateScene(btn.dataset.flow, true));
   });
 
   // ---------------------------------------------------------------------------
@@ -931,6 +749,6 @@
     });
   });
 
-  activateScene("voice", false);
+  activateScene("agents", false);
   void hydrateLatestRelease();
 })();

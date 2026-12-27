@@ -169,7 +169,7 @@ pub fn effective_dev_recorder_enabled(cfg: &DevRecorderConfig) -> bool {
 pub fn dev_recorder_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("dev-recorder")
 }
 

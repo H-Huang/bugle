@@ -1093,13 +1093,12 @@ pub fn resolve_visual_target_local(
     }
 
     // Tier 2: ScreenCaptureKit + Apple Vision OCR spatial boxes (~80-150 ms).
-    let mut ocr_box_count = 0usize;
-    let mut ocr_matches = Vec::new();
-    let mut display_bounds = None;
-    let mut captured_jpeg = None;
-
     #[cfg(target_os = "macos")]
-    {
+    let (ocr_box_count, ocr_matches, display_bounds, captured_jpeg) = {
+        let mut ocr_box_count = 0usize;
+        let mut ocr_matches = Vec::new();
+        let mut display_bounds = None;
+        let mut captured_jpeg = None;
         let probe_pt = window_bounds.map(ScreenRect::center);
         if let Some((dx, dy, dw, dh)) = crate::macos_ffi::display_bounds_for_point(probe_pt) {
             let drect = ScreenRect {
@@ -1129,11 +1128,13 @@ pub fn resolve_visual_target_local(
                 }
             }
         }
-    }
+        (ocr_box_count, ocr_matches, display_bounds, captured_jpeg)
+    };
     #[cfg(not(target_os = "macos"))]
-    {
+    let (ocr_box_count, ocr_matches, display_bounds, captured_jpeg) = {
         let _ = (window_bounds, capture_for_vlm_on_miss);
-    }
+        (0usize, Vec::new(), None, None)
+    };
 
     // Merge AX and OCR candidates by confidence.
     let mut combined = ax_matches;

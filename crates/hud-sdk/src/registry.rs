@@ -198,7 +198,8 @@ impl ToolRegistry {
                         tracing::warn!(
                             path = %candidate.display(),
                             %err,
-                            "skipping invalid Computer HUD tool manifest"
+                            app = shared_types::brand::APP_NAME,
+                            "skipping invalid tool manifest"
                         );
                     }
                 }

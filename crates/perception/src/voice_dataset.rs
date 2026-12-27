@@ -123,7 +123,7 @@ pub fn default_voice_dataset_dir() -> PathBuf {
     dirs::data_local_dir()
         .or_else(dirs::data_dir)
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("voice-dataset")
 }
 
@@ -323,7 +323,10 @@ impl VoiceDatasetStore {
         let mut ranked: Vec<(&LearnedVocabEntry, f64)> = profile
             .vocab
             .iter()
-            .filter(|e| e.count >= Self::MIN_PROMPT_LEARNED_COUNT)
+            .filter(|e| {
+                e.count >= Self::MIN_PROMPT_LEARNED_COUNT
+                    && !crate::voice_prompt::is_noise_learned_term(&e.term)
+            })
             .map(|e| (e, vocab_rank_score(e, now)))
             .collect();
         ranked.sort_by(|a, b| {
@@ -407,6 +410,33 @@ impl VoiceDatasetStore {
         Ok(())
     }
 
+    /// Removes misheard or user-flagged terms from `learned-vocab.json` so a Whisper hallucination
+    /// (e.g. `"ParcTree"`) cannot persist or pollute future personalization.
+    pub fn remove_learned_terms(&self, terms: &[String]) -> Result<usize> {
+        if terms.is_empty() {
+            return Ok(0);
+        }
+        let needles: Vec<String> = terms
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if needles.is_empty() {
+            return Ok(0);
+        }
+        let _io = self.io_lock.lock();
+        let mut profile = self.profile_cache.lock();
+        let before = profile.vocab.len();
+        profile
+            .vocab
+            .retain(|e| !needles.iter().any(|n| e.term.eq_ignore_ascii_case(n)));
+        let removed = before.saturating_sub(profile.vocab.len());
+        if removed > 0 {
+            self.persist_profile_locked(&profile)?;
+        }
+        Ok(removed)
+    }
+
     /// Records a user's inline Fix edit into both the few-shot correction memory and learned vocabulary,
     /// and upgrades the matching WAV clip in `manifest.jsonl` to `gold_user_edit` if present.
     pub fn record_user_correction(
@@ -440,6 +470,16 @@ impl VoiceDatasetStore {
                 if profile.corrections.len() > MAX_CORRECTION_EXAMPLES {
                     let drop_n = profile.corrections.len() - MAX_CORRECTION_EXAMPLES;
                     profile.corrections.drain(0..drop_n);
+                }
+                // Purge any misheard terms that the user replaced (e.g. "ParcTree" -> "worktree").
+                let removed_misheard =
+                    crate::voice_prompt::extract_removed_misheard_terms(heard, intended);
+                if !removed_misheard.is_empty() {
+                    profile.vocab.retain(|e| {
+                        !removed_misheard
+                            .iter()
+                            .any(|r| e.term.eq_ignore_ascii_case(r))
+                    });
                 }
             }
 
@@ -1088,6 +1128,45 @@ mod tests {
         assert_eq!(loaded.len(), 2, "must not truncate records after invalid UTF-8 line");
         assert_eq!(loaded[0].id, rec1);
         assert_eq!(loaded[1].id, rec2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_learned_terms_filters_common_noise_and_correction_purges_misheard_term() {
+        let (dir, store) = temp_store();
+        store
+            .record_learned_terms(
+                &[
+                    "data".to_string(),
+                    "works".to_string(),
+                    "c-o-l-i".to_string(),
+                    "ParcTree".to_string(),
+                    "Orca".to_string(),
+                ],
+                3,
+            )
+            .unwrap();
+        let top = store.top_learned_terms(8);
+        assert!(top.iter().any(|t| t == "Orca"));
+        assert!(top.iter().any(|t| t == "ParcTree"));
+        assert!(!top.iter().any(|t| matches!(t.as_str(), "data" | "works" | "c-o-l-i")));
+
+        store
+            .record_user_correction(
+                None,
+                "commit changes in the ParcTree",
+                "commit changes in the worktree",
+                &["worktree".to_string()],
+            )
+            .unwrap();
+        let top_after = store.top_learned_terms(8);
+        assert!(!top_after.iter().any(|t| t == "ParcTree"));
+        assert!(top_after.iter().any(|t| t == "Orca"));
+
+        let removed = store.remove_learned_terms(&["Orca".to_string()]).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!store.top_learned_terms(8).iter().any(|t| t == "Orca"));
 
         let _ = fs::remove_dir_all(&dir);
     }

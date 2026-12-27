@@ -220,13 +220,12 @@ pub fn should_skip_ambient_app(app_name: &str, window_title: &str) -> bool {
         "screenshot",
         "screensaverengine",
         "loginwindow",
-        "computer hud",
         "1password",
         "keychain access",
         "passwords",
         "bitwarden",
     ];
-    if SKIP_APPS.iter().any(|s| app == *s) {
+    if shared_types::brand::is_self_app_name(&app) || SKIP_APPS.iter().any(|s| app == *s) {
         return true;
     }
     title == "desktop" || title == "new tab" || title == "start page"
@@ -819,7 +818,8 @@ fn local_setup_markdown(cfg: &ModelConfig, status: &AnchorLocalModelStatus) -> S
             .as_deref()
             .unwrap_or("Preparing built-in local model…");
         return format!(
-            "**Built-in local model preparing (`{model}`):** {reason}\n\n- **Zero external setup:** Computer HUD runs an embedded Apple Metal GGUF model directly in-app (no Ollama or cloud API keys required).\n- First-time weights download once automatically in the background — view live progress in **Settings → Dashcam → On-Page Anchor Pill**.\n- Or click **Open in HUD** below to answer immediately with your main HUD."
+            "**Built-in local model preparing (`{model}`):** {reason}\n\n- **Zero external setup:** {} runs an embedded Apple Metal GGUF model directly in-app (no Ollama or cloud API keys required).\n- First-time weights download once automatically in the background — view live progress in **Settings → Dashcam → On-Page Anchor Pill**.\n- Or click **Open in HUD** below to answer immediately with your main HUD.",
+            shared_types::brand::APP_NAME
         );
     }
     let model = if cfg.model.trim().is_empty() {

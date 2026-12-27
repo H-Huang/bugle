@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
+import { BRAND } from "../lib/brand";
 import {
   Bookmark,
   Camera,
@@ -655,7 +656,7 @@ export const DashcamHeader = memo(function DashcamHeader({
       <div
         data-tauri-drag-region="deep"
         className="flex shrink-0 cursor-grab items-center py-0.5 active:cursor-grabbing"
-        title="Drag to move Computer HUD"
+        title={`Drag to move ${BRAND.name}`}
       >
         <GripVertical
           className={`pointer-events-none text-slate-600 ${
@@ -718,7 +719,7 @@ export const DashcamHeader = memo(function DashcamHeader({
         title={
           compact && focusedAppName
             ? `${focusedWindowRedacted ? "Private" : dictateArmed ? "Typing into" : "Focused"} · ${focusedAppName} (drag to move)`
-            : "Drag to move Computer HUD"
+            : `Drag to move ${BRAND.name}`
         }
       >
         {compact && (

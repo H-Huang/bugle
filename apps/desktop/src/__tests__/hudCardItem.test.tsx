@@ -318,8 +318,8 @@ describe("HudCardItem Ask HUD visibility", () => {
       "title",
       "Sent to Orca · computer-hud / main on switch"
     );
-    // Target context appears once (in the context pill), never repeated in the status chip.
-    expect(screen.getAllByText("Orca · computer-hud / main")).toHaveLength(1);
+    // Target context appears once (concisely in the context pill), never repeated in the status chip.
+    expect(screen.getAllByText("computer-hud")).toHaveLength(1);
 
     rerender(
       <HudCardItem
@@ -348,7 +348,7 @@ describe("HudCardItem Ask HUD visibility", () => {
       "title",
       "Submitted to Orca · computer-hud / main"
     );
-    expect(screen.getAllByText("Orca · computer-hud / main")).toHaveLength(1);
+    expect(screen.getAllByText("computer-hud")).toHaveLength(1);
   });
 
   it("omits duplicate target string from countdown banner when the context pill already shows it", () => {
@@ -378,9 +378,8 @@ describe("HudCardItem Ask HUD visibility", () => {
     );
 
     expect(screen.getByText("Auto-sending…")).toBeInTheDocument();
-    expect(
-      screen.getAllByText("Orca · computer-hud / main · Improving UI")
-    ).toHaveLength(1);
+    expect(screen.getAllByText("Improving UI")).toHaveLength(1);
+    expect(screen.getAllByText("computer-hud")).toHaveLength(1);
   });
 
   it("renders a one-click Ask HUD button on unsent ask-draft cards", () => {
@@ -420,7 +419,9 @@ describe("HudCardItem Ask HUD visibility", () => {
       />
     );
 
-    expect(await screen.findByText("Summary")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Summary", undefined, { timeout: 5000 })
+    ).toBeInTheDocument();
     expect(screen.getByText("exfil pixel")).toBeInTheDocument();
     expect(container.querySelector("img")).toBeNull();
   });

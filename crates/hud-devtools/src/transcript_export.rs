@@ -152,7 +152,7 @@ pub fn saved_transcripts_dir() -> PathBuf {
     dirs::document_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(std::env::temp_dir)
-        .join("Computer HUD")
+        .join(shared_types::brand::CLIPS_FOLDER_NAME)
         .join("Transcripts")
 }
 
