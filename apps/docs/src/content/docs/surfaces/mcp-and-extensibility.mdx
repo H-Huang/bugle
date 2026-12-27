@@ -1,0 +1,53 @@
+---
+title: Coding Agent MCP & Extensibility
+description: Connect Claude, Cursor, Antigravity, and Orca to Bugle's live desktop context over local MCP, plus custom JSON tools and adapters.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
+
+<PipelineMiniNav activeId="mcp" />
+
+**TL;DR:** Bugle exposes a local **Model Context Protocol (MCP)** server (`computer-hud-mcp`) so your coding agents can see your current screen, search Dashcam memory, read diarized transcripts, and push live cards onto your HUD — plus you can extend Bugle with custom JSON tools and app adapters.
+
+## One-Click MCP Setup for Coding Agents
+
+In **Settings → Integrations (MCP)**, connect **Claude Code**, **Cursor**, **Antigravity**, or **Orca** with one click (or copy the stdio config pointing at the bundled `computer-hud-mcp` binary).
+
+### Available MCP Tools (12 Tools)
+
+| Category | Tools | What your agent can do |
+| --- | --- | --- |
+| **Live Screen & Context** | `get_current_context`, `capture_screen`, `list_context_history` | Inspect your active app/window or take a fresh, non-focus-stealing screenshot across displays |
+| **Memory & Timeline** | `search_memory`, `get_timeline`, `get_snapshot_frame`, `save_clip` | Search past OCR & transcripts in SQLite FTS5, inspect recent app activity, or save a clip |
+| **Voice & Meetings** | `get_transcript_window` | Pull a time-bounded window of diarized call or voice transcripts |
+| **Live HUD Cards** | `push_hud_card`, `update_hud_card`, `dismiss_hud_card` | Surface build status, PR summaries, or interactive reminders directly on your floating HUD |
+
+## Scoped Token Security Model
+
+Bugle separates external agent access from local host control:
+
+- **Dedicated `mcp-token` (`0600`):** The MCP server authenticates to Bugle's localhost daemon using a dedicated scoped token (`mcp-token`) that is **distinct** from the internal host-control `/api/v1/*` token.
+- **No silent privilege escalation:** MCP agents can read context and push HUD cards, but cannot call privileged desktop control routes or tamper with settings.
+- **Live Token Rotation:** Rotate the MCP token at any time in **Settings → Security & Integrations** without restarting your whole workflow.
+
+## Custom Tools & App Adapters (`tool.json` / `adapter.json`)
+
+You can extend Bugle without recompiling Rust by dropping JSON manifests into your user config directory:
+
+| Extension Type | Manifest | What it adds |
+| --- | --- | --- |
+| **Custom Tool** | `tool.json` | Adds a new slash/HUD action or script runner callable from the HUD |
+| **Custom App Adapter** | `adapter.json` | Teaches Stage 3 ([Context & Target Routing](/computer-hud/guide/guides/voice-typing/)) how to extract context or target panes for a specific desktop app |
+
+<Aside type="caution">
+  **SHA-256 Manifest Pinning:** External `tool.json` and `adapter.json` files that execute commands are pinned by their SHA-256 digest when approved. If a manifest file is modified on disk (for example by an untrusted script), Bugle refuses to execute it until you explicitly re-approve the new hash.
+</Aside>
+
+<details>
+  <summary>Under the hood (source files & security boundaries)</summary>
+
+  - **MCP stdio bridge:** `crates/mcp-server/` (`computer-hud-mcp` binary, 12 tool handlers proxying to localhost daemon with `mcp-token`)
+  - **Local HTTP daemon & token split:** `apps/desktop/src-tauri/src/http_server.rs` (separate `mcp-token` vs host-control token, `0600` token files, live rotation endpoint)
+  - **Custom manifest pinning:** `crates/adapters/src/` and tool loader SHA-256 approval registry
+</details>

@@ -1105,3 +1105,735 @@ starlight-toc a[aria-current="true"] {
   padding-bottom: 0.55rem;
   border-bottom: 1px solid var(--hud-border);
 }
+
+/* ==========================================================================
+   Slim Quick Start Ribbon (Overview Landing Page)
+   ========================================================================== */
+
+.hud-qs-ribbon {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.25rem;
+  margin: 0.85rem 0 1.25rem;
+  padding: 0.65rem 1rem;
+  border-radius: 13px;
+  border: 1px solid var(--hud-border);
+  background: var(--hud-card-bg);
+  backdrop-filter: blur(12px);
+}
+
+.hud-qs-ribbon-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.9rem;
+  font-size: 0.8rem;
+  color: var(--sl-color-gray-2);
+}
+
+.hud-qs-ribbon-keys {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.hud-qs-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.74rem;
+  color: var(--sl-color-gray-3);
+}
+
+.hud-qs-chip kbd {
+  font-family: var(--sl-font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.14rem 0.44rem;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  background: rgba(56, 189, 248, 0.1);
+  color: #bae6fd;
+}
+
+:root[data-theme="light"] .hud-qs-chip kbd {
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.25);
+}
+
+.hud-qs-link {
+  font-size: 0.79rem;
+  font-weight: 600;
+  color: var(--hud-sky);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.hud-qs-link:hover {
+  text-decoration: underline;
+}
+
+/* ==========================================================================
+   Architectural Schematic Map (Monochrome + Single Accent, Dark & Light)
+   ========================================================================== */
+
+.hud-schem {
+  --schem-bg: #0a0d14;
+  --schem-surface: #111622;
+  --schem-surface-hover: #171e2e;
+  --schem-surface-active: #142033;
+  --schem-border: rgba(255, 255, 255, 0.09);
+  --schem-border-strong: rgba(255, 255, 255, 0.18);
+  --schem-edge: rgba(148, 163, 184, 0.34);
+  --schem-edge-dim: rgba(148, 163, 184, 0.1);
+  --schem-ink: #f1f5f9;
+  --schem-muted: #94a3b8;
+  --schem-subtle: #64748b;
+  --schem-accent: #38bdf8;
+  --schem-btn-bg: #f8fafc;
+  --schem-btn-ink: #0b101b;
+
+  margin: 1rem 0 1.75rem;
+  border-radius: 14px;
+  border: 1px solid var(--schem-border);
+  background: var(--schem-bg);
+  overflow: hidden;
+}
+
+:root[data-theme="light"] .hud-schem {
+  --schem-bg: #ffffff;
+  --schem-surface: #f8fafc;
+  --schem-surface-hover: #f1f5f9;
+  --schem-surface-active: #eff8ff;
+  --schem-border: rgba(15, 23, 42, 0.1);
+  --schem-border-strong: rgba(15, 23, 42, 0.22);
+  --schem-edge: rgba(15, 23, 42, 0.24);
+  --schem-edge-dim: rgba(15, 23, 42, 0.08);
+  --schem-ink: #0f172a;
+  --schem-muted: #475569;
+  --schem-subtle: #64748b;
+  --schem-accent: #0284c7;
+  --schem-btn-bg: #0f172a;
+  --schem-btn-ink: #ffffff;
+}
+
+.hud-schem-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+  padding: 0.7rem 1rem;
+  border-bottom: 1px solid var(--schem-border);
+}
+
+.hud-schem-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.2rem;
+  border-radius: 9px;
+  background: var(--schem-surface);
+  border: 1px solid var(--schem-border);
+}
+
+.hud-schem-tab {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--schem-muted);
+  font-family: var(--sl-font);
+  font-size: 0.75rem;
+  font-weight: 500;
+  padding: 0.3rem 0.68rem;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.hud-schem-tab:hover {
+  color: var(--schem-ink);
+}
+
+.hud-schem-tab[data-active="true"] {
+  background: var(--schem-surface-active);
+  color: var(--schem-ink);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--schem-accent) 45%, transparent);
+}
+
+.hud-schem-meta {
+  font-size: 0.72rem;
+  color: var(--schem-subtle);
+}
+
+.hud-schem-canvas {
+  padding: 0.9rem 0.75rem 0.65rem;
+}
+
+.hud-schem-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.hud-schem-zone {
+  font-family: var(--sl-font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  fill: var(--schem-subtle);
+}
+
+.hud-schem-edge {
+  stroke: var(--schem-edge);
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: stroke 180ms ease, stroke-width 180ms ease, opacity 180ms ease;
+}
+
+.hud-schem-edge[data-state="active"] {
+  stroke: var(--schem-accent);
+  stroke-width: 1.85;
+}
+
+.hud-schem-edge[data-state="dim"] {
+  stroke: var(--schem-edge-dim);
+  stroke-width: 1.2;
+}
+
+.hud-schem-node {
+  cursor: pointer;
+  outline: none;
+  transition: opacity 180ms ease;
+}
+
+.hud-schem-node[data-dim="true"] {
+  opacity: 0.3;
+}
+
+.hud-schem-box {
+  fill: var(--schem-surface);
+  stroke: var(--schem-border-strong);
+  stroke-width: 1.1;
+  transition: fill 150ms ease, stroke 150ms ease, stroke-width 150ms ease;
+}
+
+.hud-schem-node:hover .hud-schem-box {
+  fill: var(--schem-surface-hover);
+  stroke: color-mix(in srgb, var(--schem-ink) 38%, transparent);
+}
+
+.hud-schem-node[data-selected="true"] .hud-schem-box {
+  fill: var(--schem-surface-active);
+  stroke: var(--schem-accent);
+  stroke-width: 1.65;
+}
+
+.hud-schem-node:focus-visible .hud-schem-box {
+  stroke: var(--schem-accent);
+  stroke-width: 2;
+}
+
+.hud-schem-num {
+  font-family: var(--sl-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  fill: var(--schem-subtle);
+  transition: fill 150ms ease;
+}
+
+.hud-schem-node[data-selected="true"] .hud-schem-num {
+  fill: var(--schem-accent);
+}
+
+.hud-schem-icon {
+  color: var(--schem-muted);
+  transition: color 150ms ease;
+}
+
+.hud-schem-node:hover .hud-schem-icon,
+.hud-schem-node[data-selected="true"] .hud-schem-icon {
+  color: var(--schem-accent);
+}
+
+.hud-schem-label {
+  font-family: var(--sl-font);
+  font-size: 12.5px;
+  font-weight: 600;
+  fill: var(--schem-ink);
+}
+
+.hud-schem-sub {
+  font-family: var(--sl-font);
+  font-size: 10px;
+  font-weight: 500;
+  fill: var(--schem-subtle);
+}
+
+.hud-schem-arrow {
+  font-family: var(--sl-font-mono);
+  font-size: 12px;
+  fill: var(--schem-subtle);
+  transition: fill 150ms ease;
+}
+
+.hud-schem-node:hover .hud-schem-arrow,
+.hud-schem-node[data-selected="true"] .hud-schem-arrow {
+  fill: var(--schem-accent);
+}
+
+/* Tiny internal part pips on SVG blocks */
+.hud-schem-pip {
+  fill: var(--schem-edge);
+  transition: fill 150ms ease;
+}
+
+.hud-schem-node[data-selected="true"] .hud-schem-pip {
+  fill: color-mix(in srgb, var(--schem-accent) 45%, transparent);
+}
+
+.hud-schem-pip[data-active="true"] {
+  fill: var(--schem-accent) !important;
+}
+
+/* Crisp traveling pulses along orthogonal wires (no blur glow) */
+.hud-schem-pulse {
+  fill: var(--schem-accent);
+  pointer-events: none;
+}
+
+/* Subtle Mic waveform breathing */
+@keyframes hudSchemBar {
+  0%, 100% { transform: scaleY(0.55); opacity: 0.7; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+
+.hud-schem-bar {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: hudSchemBar 1.6s ease-in-out infinite;
+}
+.hud-schem-bar.b1 { animation-delay: 0s; }
+.hud-schem-bar.b2 { animation-delay: 0.25s; }
+.hud-schem-bar.b3 { animation-delay: 0.45s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .hud-schem-bar {
+    animation: none !important;
+  }
+  .hud-schem-pulse {
+    display: none;
+  }
+}
+
+/* Expandable Sub-Architecture Drawer */
+.hud-schem-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  padding: 1.05rem 1.2rem 1.2rem;
+  border-top: 1px solid var(--schem-border);
+  background: var(--schem-surface);
+}
+
+.hud-schem-drawer-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+}
+
+.hud-schem-drawer-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.hud-schem-pill {
+  font-family: var(--sl-font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.14rem 0.48rem;
+  border-radius: 6px;
+  color: var(--schem-accent);
+  background: color-mix(in srgb, var(--schem-accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--schem-accent) 28%, transparent);
+}
+
+.hud-schem-foot-title {
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--schem-ink);
+  letter-spacing: -0.015em;
+}
+
+.hud-schem-part-count {
+  font-family: var(--sl-font-mono);
+  font-size: 0.69rem;
+  color: var(--schem-subtle);
+}
+
+.hud-schem-foot-desc {
+  margin: -0.25rem 0 0;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--schem-muted);
+}
+
+/* Connected Sub-Component Mini-Pipeline Strip */
+.hud-schem-substrip {
+  display: flex;
+  align-items: stretch;
+  gap: 0.35rem;
+}
+
+@media (max-width: 720px) {
+  .hud-schem-substrip {
+    flex-direction: column;
+  }
+}
+
+.hud-schem-subitem {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.hud-schem-subbtn {
+  appearance: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.14rem;
+  padding: 0.56rem 0.72rem;
+  border-radius: 9px;
+  border: 1px solid var(--schem-border);
+  background: var(--schem-bg);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.hud-schem-subbtn:hover {
+  border-color: var(--schem-border-strong);
+  background: var(--schem-surface-hover);
+}
+
+.hud-schem-subbtn[data-active="true"] {
+  border-color: var(--schem-accent);
+  background: var(--schem-surface-active);
+}
+
+.hud-schem-subbtn-tag {
+  font-family: var(--sl-font-mono);
+  font-size: 0.64rem;
+  font-weight: 600;
+  color: var(--schem-subtle);
+}
+
+.hud-schem-subbtn[data-active="true"] .hud-schem-subbtn-tag {
+  color: var(--schem-accent);
+}
+
+.hud-schem-subbtn-title {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--schem-ink);
+  line-height: 1.25;
+}
+
+.hud-schem-subsep {
+  flex: 0 0 auto;
+  color: var(--schem-subtle);
+  display: inline-flex;
+  align-items: center;
+}
+
+@media (max-width: 720px) {
+  .hud-schem-subsep {
+    display: none;
+  }
+}
+
+/* Selected Sub-Part Breakdown Panel */
+.hud-schem-subpanel {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+  gap: 1.1rem;
+  padding-top: 0.25rem;
+}
+
+@media (max-width: 760px) {
+  .hud-schem-subpanel {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hud-schem-subcopy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.hud-schem-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.hud-schem-subblock p {
+  margin: 0;
+  font-size: 0.83rem;
+  line-height: 1.56;
+  color: var(--schem-ink);
+}
+
+.hud-schem-why {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.62rem 0.78rem;
+  border-radius: 9px;
+  border: 1px solid var(--schem-border);
+  border-inline-start: 2.5px solid var(--schem-accent);
+  background: var(--schem-bg);
+}
+
+.hud-schem-why p {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.52;
+  color: var(--schem-muted);
+}
+
+.hud-schem-subside {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.65rem;
+  min-width: 0;
+}
+
+.hud-schem-io-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+  padding: 0.72rem 0.85rem;
+  border-radius: 9px;
+  border: 1px solid var(--schem-border);
+  background: var(--schem-bg);
+}
+
+.hud-schem-io-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+
+.hud-schem-io-k {
+  font-family: var(--sl-font-mono);
+  font-size: 0.65rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--schem-subtle);
+}
+
+.hud-schem-io-v {
+  font-size: 0.79rem;
+  font-weight: 500;
+  color: var(--schem-muted);
+  line-height: 1.38;
+}
+
+.hud-schem-io-v-out {
+  color: var(--schem-ink);
+  font-weight: 600;
+}
+
+.hud-schem-io-divider {
+  font-family: var(--sl-font-mono);
+  font-size: 0.72rem;
+  color: var(--schem-accent);
+  line-height: 1;
+}
+
+.hud-schem-submeta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.hud-schem-submeta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.hud-schem-submeta code {
+  font-family: var(--sl-font-mono);
+  font-size: 0.72rem;
+  color: var(--schem-muted);
+}
+
+.hud-schem-source {
+  font-family: var(--sl-font-mono);
+  font-size: 0.68rem;
+  color: var(--schem-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-schem-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.46rem 0.88rem;
+  border-radius: 8px;
+  background: var(--schem-btn-bg);
+  color: var(--schem-btn-ink);
+  font-size: 0.79rem;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.hud-schem-btn:hover {
+  opacity: 0.9;
+  transform: translateY(-1px);
+  color: var(--schem-btn-ink);
+}
+
+.hud-trace-actions {
+  margin-top: 0.75rem;
+}
+
+.hud-trace-doc-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #7dd3fc;
+  text-decoration: none;
+}
+
+.hud-trace-doc-link:hover {
+  color: #bae6fd;
+  text-decoration: underline;
+}
+
+/* ==========================================================================
+   Slim "You Are Here" Mini-Pipeline Breadcrumb Bar
+   ========================================================================== */
+
+.hud-mininav {
+  margin: 0 0 1.35rem;
+  padding: 0.5rem 0.68rem;
+  border-radius: 12px;
+  border: 1px solid var(--hud-border);
+  background: var(--hud-card-bg);
+  backdrop-filter: blur(12px);
+}
+
+.hud-mininav-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.45rem;
+}
+
+.hud-mininav-home {
+  font-family: var(--sl-font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: var(--hud-sky);
+  text-decoration: none;
+  padding: 0.22rem 0.52rem;
+  border-radius: 7px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(56, 189, 248, 0.09);
+  margin-right: 0.2rem;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.hud-mininav-home:hover {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.hud-mininav-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.24rem;
+}
+
+.hud-mininav-sep,
+.hud-mininav-divider {
+  font-family: var(--sl-font-mono);
+  font-size: 0.68rem;
+  color: var(--sl-color-gray-4);
+  user-select: none;
+}
+
+.hud-mininav-divider {
+  margin: 0 0.15rem;
+}
+
+.hud-mininav-pill {
+  font-size: 0.73rem;
+  font-weight: 500;
+  color: var(--sl-color-gray-3);
+  text-decoration: none;
+  padding: 0.2rem 0.5rem;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
+}
+
+.hud-mininav-pill:hover {
+  color: var(--sl-color-white);
+  background: rgba(148, 163, 184, 0.1);
+}
+
+.hud-mininav-pill[data-active="true"] {
+  color: var(--sl-color-white);
+  font-weight: 600;
+  border-color: var(--pill-color, var(--hud-sky));
+  background: color-mix(in srgb, var(--pill-color, #38bdf8) 16%, transparent);
+}
+
+:root[data-theme="light"] .hud-mininav-pill[data-active="true"] {
+  color: #0f172a;
+}
+
+/* Compact 3-Column Utility Cards below Map */
+.hud-card-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+@media (max-width: 820px) {
+  .hud-card-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}

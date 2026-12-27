@@ -21,6 +21,344 @@ fn shared_http_client() -> &'static reqwest::Client {
     })
 }
 
+fn model_discovery_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(6))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            // Never auto-follow redirects on authenticated model-discovery requests.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+const MAX_MODEL_DISCOVERY_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DISCOVERED_MODELS: usize = 200;
+
+fn is_safe_model_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains("..") {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+}
+
+async fn read_bounded_json(resp: reqwest::Response, max_bytes: usize) -> Result<Value> {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(16 * 1024);
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.context("failed reading model list response body")?;
+        if buf.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(anyhow!(
+                "provider model list exceeded {} KB safety limit",
+                max_bytes / 1024
+            ));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    serde_json::from_slice(&buf).context("failed to parse provider model list JSON")
+}
+
+fn is_openai_chat_model_id(id: &str) -> bool {
+    let m = id.trim().to_ascii_lowercase();
+    let is_chat_family = m.starts_with("gpt-")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("chatgpt-");
+    if !is_chat_family {
+        return false;
+    }
+    const NON_CHAT_SUBSTRINGS: &[&str] = &[
+        "embedding",
+        "whisper",
+        "tts",
+        "dall-e",
+        "moderation",
+        "realtime",
+        "transcribe",
+        "sora",
+        "babbage",
+        "davinci",
+        "-audio",
+        "-image",
+        "image-",
+        "instruct",
+    ];
+    !NON_CHAT_SUBSTRINGS.iter().any(|bad| m.contains(bad))
+}
+
+fn parse_openai_models_json(val: &Value, strict_openai_chat_filter: bool) -> Vec<String> {
+    let mut entries: Vec<(i64, String)> = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(|v| v.as_str())?.trim();
+            if !is_safe_model_id(id) {
+                return None;
+            }
+            if strict_openai_chat_filter {
+                if !is_openai_chat_model_id(id) {
+                    return None;
+                }
+            } else {
+                let low = id.to_ascii_lowercase();
+                if low.contains("embedding")
+                    || low.contains("whisper")
+                    || low.contains("rerank")
+                    || low.contains("tts")
+                {
+                    return None;
+                }
+            }
+            let created = item.get("created").and_then(|v| v.as_i64()).unwrap_or(0);
+            Some((created, id.to_string()))
+        })
+        .collect();
+
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::with_capacity(entries.len().min(MAX_DISCOVERED_MODELS));
+    for (_, id) in entries {
+        if !out.iter().any(|existing| existing == &id) {
+            out.push(id);
+            if out.len() >= MAX_DISCOVERED_MODELS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn parse_anthropic_models_json(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim) {
+            if is_safe_model_id(id) && !out.iter().any(|e| e == id) {
+                out.push(id.to_string());
+                if out.len() >= MAX_DISCOVERED_MODELS {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_gemini_models_json(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in val
+        .get("models")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let supports_generate = item
+            .get("supportedGenerationMethods")
+            .and_then(|m| m.as_array())
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("generateContent")));
+        if !supports_generate {
+            continue;
+        }
+        let Some(raw_name) = item.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+        let low = id.to_ascii_lowercase();
+        if !is_safe_model_id(id)
+            || low.contains("embedding")
+            || low.contains("aqa")
+            || low.contains("imagen")
+            || low.contains("veo")
+            || low.contains("tts")
+        {
+            continue;
+        }
+        if !out.iter().any(|e| e == id) {
+            out.push(id.to_string());
+            if out.len() >= MAX_DISCOVERED_MODELS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn parse_ollama_models_json(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in val
+        .get("models")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(name) = item.get("name").and_then(|v| v.as_str()).map(str::trim) {
+            if is_safe_model_id(name) && !out.iter().any(|e| e == name) {
+                out.push(name.to_string());
+                if out.len() >= MAX_DISCOVERED_MODELS {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Discovers chat-capable models available from the selected provider API.
+///
+/// Security invariants:
+/// - Reuses `validate_provider_endpoint` (HTTPS required for remote hosts, blocks metadata/link-local IPs)
+/// - Uses a non-redirecting client (`redirect::Policy::none()`) so credentials can never be redirected
+/// - Sends Gemini keys in the `x-goog-api-key` header (never in query URLs)
+/// - Caps response size (2 MB) and sanitizes every returned model ID
+pub async fn list_provider_models(
+    provider: &ProviderKind,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<Vec<String>> {
+    let custom_base = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/'));
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+
+    match provider {
+        ProviderKind::Embedded => Ok(embedded_llm::list_embedded_llm_models()
+            .into_iter()
+            .map(|m| m.id)
+            .collect()),
+        ProviderKind::OpenAi => {
+            let base = custom_base.unwrap_or("https://api.openai.com/v1");
+            let url = format!("{base}/models");
+            validate_provider_endpoint(&url)?;
+            let is_local = is_local_endpoint(&url);
+            if !is_local && key.is_none() {
+                return Err(anyhow!(
+                    "Add an OpenAI API key in API Keys below to load live models"
+                ));
+            }
+            let mut req = model_discovery_http_client().get(&url);
+            if let Some(k) = key {
+                req = req.bearer_auth(k);
+            }
+            let resp = req.send().await.context("OpenAI models request failed")?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                return Err(anyhow!("OpenAI models error ({status}): {err_text}"));
+            }
+            let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
+            Ok(parse_openai_models_json(&val, true))
+        }
+        ProviderKind::OpenAiCompatible => {
+            let base = custom_base.ok_or_else(|| {
+                anyhow!("Set a Custom Base URL first to discover models from an OpenAI-compatible endpoint")
+            })?;
+            let url = if base.ends_with("/models") {
+                base.to_string()
+            } else {
+                format!("{base}/models")
+            };
+            validate_provider_endpoint(&url)?;
+            let mut req = model_discovery_http_client().get(&url);
+            if let Some(k) = key {
+                req = req.bearer_auth(k);
+            }
+            let resp = req
+                .send()
+                .await
+                .context("OpenAI-compatible models request failed")?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                return Err(anyhow!("Endpoint models error ({status}): {err_text}"));
+            }
+            let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
+            Ok(parse_openai_models_json(&val, false))
+        }
+        ProviderKind::Anthropic => {
+            let base = custom_base.unwrap_or("https://api.anthropic.com");
+            let url = if base.ends_with("/v1") {
+                format!("{base}/models?limit=100")
+            } else {
+                format!("{base}/v1/models?limit=100")
+            };
+            validate_provider_endpoint(&url)?;
+            let k = key.ok_or_else(|| {
+                anyhow!("Add an Anthropic API key in API Keys below to load live models")
+            })?;
+            let resp = model_discovery_http_client()
+                .get(&url)
+                .header("x-api-key", k)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+                .await
+                .context("Anthropic models request failed")?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                return Err(anyhow!("Anthropic models error ({status}): {err_text}"));
+            }
+            let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
+            Ok(parse_anthropic_models_json(&val))
+        }
+        ProviderKind::Gemini => {
+            let base = custom_base.unwrap_or("https://generativelanguage.googleapis.com");
+            let url = if base.ends_with("/v1beta") {
+                format!("{base}/models?pageSize=100")
+            } else {
+                format!("{base}/v1beta/models?pageSize=100")
+            };
+            validate_provider_endpoint(&url)?;
+            let k = key.ok_or_else(|| {
+                anyhow!("Add a Google Gemini API key in API Keys below to load live models")
+            })?;
+            let resp = model_discovery_http_client()
+                .get(&url)
+                .header("x-goog-api-key", k)
+                .send()
+                .await
+                .context("Gemini models request failed")?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                return Err(anyhow!("Gemini models error ({status}): {err_text}"));
+            }
+            let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
+            Ok(parse_gemini_models_json(&val))
+        }
+        ProviderKind::Ollama => {
+            let base = custom_base.unwrap_or("http://127.0.0.1:11434");
+            let url = format!("{base}/api/tags");
+            validate_provider_endpoint(&url)?;
+            let resp = model_discovery_http_client()
+                .get(&url)
+                .send()
+                .await
+                .context("Ollama /api/tags request failed (is Ollama running?)")?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                return Err(anyhow!("Ollama models error ({status}): {err_text}"));
+            }
+            let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
+            Ok(parse_ollama_models_json(&val))
+        }
+    }
+}
+
 pub fn is_local_endpoint(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
         return false;
@@ -334,15 +672,38 @@ where
             stream_gemini(config, api_key, &effective_msg, &mut on_delta).await
         }
         ProviderKind::Ollama => stream_ollama(config, &effective_msg, &mut on_delta).await,
-        ProviderKind::Embedded => Err(anyhow!(
-            "ProviderKind::Embedded runs in-process via the bundled embedded-llm engine"
-        )),
+        ProviderKind::Embedded => {
+            let model_id =
+                if let Some(ready) = embedded_llm::resolve_downloaded_model_id(&config.model) {
+                    ready
+                } else {
+                    embedded_llm::download_embedded_llm_model(&config.model, |_| {}).await?;
+                    embedded_llm::resolve_downloaded_model_id(&config.model).ok_or_else(|| {
+                        anyhow!(
+                            "Built-in local model `{}` is not ready after download",
+                            config.model
+                        )
+                    })?
+                };
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            embedded_llm::stream_embedded_completion(
+                model_id,
+                effective_msg.system_prompt,
+                effective_msg.user_text.as_ref(),
+                config.temperature,
+                config.max_tokens,
+                cancel,
+                &mut on_delta,
+            )
+            .await
+        }
     }
 }
 
-/// Ensures `cfg` points strictly to a local open-source model (the bundled in-process GGUF engine,
-/// Ollama, or a loopback OpenAI-compatible runtime like LM Studio, llama.cpp `llama-server`, or
-/// Apple MLX `mlx_lm.server`). Rejects closed-source cloud providers and non-localhost endpoints.
+/// Ensures `cfg` points strictly to a local open-source model (the bundled isolated `llama.cpp`
+/// GGUF worker, Ollama, or a loopback OpenAI-compatible runtime like LM Studio, llama.cpp
+/// `llama-server`, or Apple MLX `mlx_lm.server`). Rejects closed-source cloud providers and
+/// non-localhost endpoints.
 pub fn validate_local_open_source_model(cfg: &ModelConfig) -> std::result::Result<String, String> {
     match cfg.provider {
         ProviderKind::Embedded => Ok("embedded://metal-gguf".to_string()),
@@ -1044,7 +1405,7 @@ mod tests {
     fn validates_strictly_local_open_source_anchor_models() {
         let embedded = ModelConfig {
             provider: ProviderKind::Embedded,
-            model: "qwen2.5-1.5b-q4".to_string(),
+            model: "qwen3.5-4b-q4".to_string(),
             base_url: None,
             temperature: 0.2,
             max_tokens: 480,
@@ -1143,6 +1504,68 @@ mod tests {
             prepared.image_base64.unwrap().as_ptr(),
             msg.image_base64.as_deref().unwrap().as_ptr(),
             "image_base64 must be borrowed zero-copy"
+        );
+    }
+
+    #[test]
+    fn model_discovery_parsers_filter_chat_models_and_reject_unsafe_ids() {
+        assert!(is_safe_model_id("gpt-5.2-pro"));
+        assert!(is_safe_model_id("meta-llama/Llama-3.3-70B:latest"));
+        assert!(!is_safe_model_id("../etc/passwd"));
+        assert!(!is_safe_model_id("gpt-4o?key=evil"));
+        assert!(!is_safe_model_id("gpt-4o\nX-Injected: 1"));
+        assert!(!is_safe_model_id(""));
+
+        let openai_json = json!({
+            "data": [
+                { "id": "text-embedding-3-large", "created": 999 },
+                { "id": "whisper-1", "created": 998 },
+                { "id": "gpt-4o-realtime-preview", "created": 997 },
+                { "id": "gpt-4o", "created": 1715000000 },
+                { "id": "gpt-5", "created": 1755000000 },
+                { "id": "o4-mini", "created": 1745000000 },
+                { "id": "../bad-model", "created": 1999999999 }
+            ]
+        });
+        assert_eq!(
+            parse_openai_models_json(&openai_json, true),
+            vec!["gpt-5", "o4-mini", "gpt-4o"]
+        );
+
+        let gemini_json = json!({
+            "models": [
+                { "name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"] },
+                { "name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/imagen-3.0", "supportedGenerationMethods": ["generateContent"] }
+            ]
+        });
+        assert_eq!(
+            parse_gemini_models_json(&gemini_json),
+            vec!["gemini-2.5-pro", "gemini-2.5-flash"]
+        );
+
+        let anthropic_json = json!({
+            "data": [
+                { "id": "claude-sonnet-4-20250514" },
+                { "id": "claude-3-5-haiku-latest" },
+                { "id": "bad id with spaces" }
+            ]
+        });
+        assert_eq!(
+            parse_anthropic_models_json(&anthropic_json),
+            vec!["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"]
+        );
+
+        let ollama_json = json!({
+            "models": [
+                { "name": "qwen2.5vl:7b" },
+                { "name": "llama3.2:3b" }
+            ]
+        });
+        assert_eq!(
+            parse_ollama_models_json(&ollama_json),
+            vec!["qwen2.5vl:7b", "llama3.2:3b"]
         );
     }
 

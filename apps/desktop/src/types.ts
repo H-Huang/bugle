@@ -330,6 +330,7 @@ export interface DashcamSettings {
   paused: boolean;
   autoSystemAudio: boolean;
   retentionHours: number;
+  textRetentionDays?: number;
   maxDiskMb: number;
   ignoredAudioApps: string[];
   clipsDir?: string | null;
@@ -350,7 +351,10 @@ export interface DashcamStatus {
   newestTs?: string | null;
   diskBytes: number;
   retentionHours: number;
+  textRetentionDays?: number;
   maxDiskMb: number;
+  hotMomentCount?: number;
+  hotMomentBytes?: number;
 }
 
 export interface MemorySearchHit {

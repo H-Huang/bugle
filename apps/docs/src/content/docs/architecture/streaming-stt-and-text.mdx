@@ -1,40 +1,49 @@
 ---
-title: 4–6. Transcription & Polish
-description: Dual-Model Whisper streaming, live self-correction, filler removal, custom vocabulary, and optional Smart Polish.
+title: 4. Speech, Diff & Polish
+description: Why Bugle uses Dual-Model Whisper streaming, prefix-locked live diffing, <1 ms deterministic cleanup, and confidence-gated Smart Polish.
 ---
 
-**TL;DR:** You get instant words while you talk, higher-accuracy polish when you pause, and automatic cleanup of `"um / uh"` and your custom terms in under a millisecond.
+import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
 
-## Dual-Model Streaming (Fast + Accurate)
+<PipelineMiniNav activeId="stt" />
 
-Instead of making you choose between speed and accuracy, Bugle uses **two local Whisper models** automatically:
+**TL;DR:** You get instant words while you talk via a fast streaming model, high-accuracy polish on pause via a heavier model, prefix-locked diffing so your cursor never jumps wildly, and `<1 ms` filler & vocabulary cleanup.
 
-| Moment | Model | What you see |
-| --- | --- | --- |
-| **While you are speaking** | Fast streaming model (`base.en` / `base`) | Live words appear immediately as you talk |
-| **When you pause or finish** | High-accuracy model (`large-v3-turbo-q8_0`) | Quietly polishes phrasing, punctuation, and jargon |
+## Why Dual-Model Streaming?
 
-Earlier confirmed words are **locked in place** so the cursor never jumps wildly backward while correcting the trailing few words.
+Single-model dictation forces a bad trade-off: a heavy model lags behind fast speakers, while a tiny model mishears technical jargon. Bugle pairs **two local Whisper models** automatically (`stt.streamingModel: null`):
 
-## Text Cleanup Examples
+| Moment | Model | Decode | Why |
+| --- | --- | --- | --- |
+| **While you are speaking** | Fast streaming model (`base.en` / `base`) | Greedy (`beam = 1`) | Keeps live partial words snappy so dictation feels responsive |
+| **When you pause or finish** | Primary model (`large-v3-turbo-q8_0`) | Beam search (`beam = 3`) | Quietly upgrades phrasing, punctuation, and code/domain jargon |
 
-Every finalized phrase passes through a `<1 ms` deterministic cleanup pipeline:
+*(Prefer zero mid-sentence revisions over partial speed? Set `stt.streamingModel` to `"same"` to run your primary model for both passes.)*
+
+## Prefix-Locked Live Diff & Window Rollover
+
+As new Whisper partials arrive, **`LiveDictationEngine`** computes the minimal edit rather than re-typing the whole sentence:
+
+- **Prefix locking:** Earlier confirmed words are frozen in place so slight Whisper punctuation jitter never triggers runaway backspaces across your prompt.
+- **Rolling past 30 s:** Whisper's native audio window is 30 seconds. Around `~25 s`, Bugle rolls the window forward with overlap merging so long dictations keep streaming seamlessly.
+
+## `<1 ms` Deterministic Cleanup vs. Opt-In Smart Polish
+
+Every finalized phrase passes through **`DictationTextPipeline`** (`<1 ms`, zero LLM calls):
 
 | Raw Whisper output | Cleaned output | Rule applied |
 | --- | --- | --- |
 | `"Um, check the, uh, login flow"` | `"Check the login flow"` | Filler word removal (`removeFillerWords`) |
-| `"open orka and run claude"` | `"open Orca and run Claude"` | Custom vocabulary (`Orca = orka`) |
-| `"restart the kubernetes pod"` | `"restart the Kubernetes pod"` | Screen-context & auto-learned terms |
+| `"open orka and run claude"` | `"open Orca and run Claude"` | Custom vocabulary (`Orca = orka`) with phonetic near-miss guards |
+| `"restart the kubernetes pod"` | `"restart the Kubernetes pod"` | Screen-context `initial_prompt` hints + `autoLearnVocabulary` |
 
-## Deterministic Cleanup vs. Optional Smart Polish
-
-- **Deterministic Cleanup (On by default, `<1 ms`):** Strips fillers and applies your vocabulary rules reliably with zero latency and zero LLM calls.
-- **Smart Polish (Off by default, opt-in):** Runs a lightweight LLM rewrite *only* when Whisper reports low confidence on a tricky passage.
+- **Why deterministic by default?** Zero added latency and zero risk of an LLM hallucinating or rewriting a technical command you didn't ask to change.
+- **Optional Smart Polish (`stt.smartPolish`, off by default):** Runs a lightweight LLM rescue pass *only* when Whisper reports low token confidence on a tricky passage.
 
 <details>
   <summary>Under the hood (source files & architecture)</summary>
 
-  - **Target routing:** `apps/desktop/src-tauri/src/dictation.rs` (`start_from_vad()` preserves pre-roll; routes PromptBar / Anchor Pill over Tauri IPC with `sessionGen` fencing; external apps via OS keystrokes; unified `detect_recent_dictation_speech` combines 100 ms peak RMS, trailing 1 s DSP leveling, and Silero confirmation)
+  - **Target routing & recent-speech detector:** `apps/desktop/src-tauri/src/dictation.rs` (`start_from_vad()` preserves pre-roll; PromptBar / Anchor Pill over Tauri IPC with `sessionGen` fencing; unified `detect_recent_dictation_speech` combines 100 ms peak RMS, trailing 1 s DSP leveling, and Silero confirmation)
   - **Whisper & live diff:** `crates/perception/src/whisper.rs`, `crates/perception/src/voice_prompt.rs`, `crates/dictation-core/src/engine.rs` (`LiveDictationEngine` prefix-locked diffing, ~25 s rolling window rollover, `finalPassBeamSize = 3`, `useScreenContextPrompt`)
   - **Text pipeline:** `crates/dictation-core/src/text_pipeline.rs` (`DictationTextPipeline`, phonetic near-miss guards, `autoLearnVocabulary`)
 </details>

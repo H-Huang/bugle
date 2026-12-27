@@ -199,6 +199,8 @@ pub type CaptureActiveOptionsCallback = Arc<
 pub type VisibleSummaryCallback =
     Arc<dyn Fn() -> Vec<shared_types::VisibleWindowSummary> + Send + Sync>;
 
+pub type DashcamStatusCallback = Arc<dyn Fn() -> shared_types::DashcamStatus + Send + Sync>;
+
 pub type CaptureWindowCallback = Arc<
     dyn Fn(WindowCaptureSelector) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)>
         + Send
@@ -332,6 +334,7 @@ pub struct BusServerState {
     pub on_capture_with_ocr: Option<CaptureActiveOptionsCallback>,
     pub on_list_windows: ListWindowsCallback,
     pub on_visible_summary: Option<VisibleSummaryCallback>,
+    pub on_dashcam_status: Option<DashcamStatusCallback>,
     pub on_capture_window: CaptureWindowCallback,
     pub(crate) visible_windows_cache: VisibleWindowsCache,
     pub clips_dir: Arc<RwLock<Option<String>>>,
@@ -401,6 +404,7 @@ impl BusServerState {
             on_capture_with_ocr: None,
             on_list_windows: default_list_windows_cb,
             on_visible_summary: None,
+            on_dashcam_status: None,
             on_capture_window: default_capture_window_cb,
             visible_windows_cache: Arc::new(RwLock::new(None)),
             clips_dir: Arc::new(RwLock::new(None)),
@@ -461,6 +465,14 @@ impl BusServerState {
         on_visible_summary: VisibleSummaryCallback,
     ) -> Self {
         self.on_visible_summary = Some(on_visible_summary);
+        self
+    }
+
+    pub fn with_dashcam_status_callback(
+        mut self,
+        on_dashcam_status: DashcamStatusCallback,
+    ) -> Self {
+        self.on_dashcam_status = Some(on_dashcam_status);
         self
     }
 
@@ -1510,26 +1522,48 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "search_memory",
-            "description": "Full-text search (SQLite FTS5) across rolling Dashcam memory: past screen OCR/AX text and diarized spoken transcripts. Redacted windows are never returned.",
+            "description": "Full-text search (SQLite FTS5) across rolling Dashcam memory (up to 30 days of text/OCR/transcripts): past screen OCR/AX text and diarized spoken transcripts. Supports optional absolute startTime/endTime, appName, and URL domain filters. Redacted windows are never returned.",
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
                     "query": { "type": "string", "description": "Keywords or phrase to search for." },
                     "kind": { "type": "string", "enum": ["all", "screen", "transcript"] },
-                    "sinceMinutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+                    "sinceMinutes": { "type": "integer", "minimum": 1, "maximum": 43200 },
+                    "startTime": { "type": ["string", "integer"], "description": "Optional start of time window (RFC3339 timestamp or Unix epoch ms)." },
+                    "endTime": { "type": ["string", "integer"], "description": "Optional end of time window (RFC3339 timestamp or Unix epoch ms)." },
                     "appName": { "type": "string", "description": "Optional app name filter (e.g. Chrome, Orca)." },
+                    "domain": { "type": "string", "description": "Optional URL/domain substring filter (e.g. github.com, localhost)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
             }
         },
         {
-            "name": "get_timeline",
-            "description": "Returns a chronological interleaved timeline of recent screen/app transitions and diarized transcript turns from Dashcam memory.",
+            "name": "get_recent_moments",
+            "description": "Inspects high-frequency UI moments from the last 0–180 seconds (captured on clicks, app/tab switches, and visual changes) including newly-appeared `addedText` diffs (toasts, modals, error banners, dropdowns) and trigger labels. Pass `contactSheet: true` to receive a single slot-numbered grid JPEG (up to 9 tiles) so you can visually scan 30–180s of transient UI in one call, then call `get_snapshot_frame` with any moment's `id` for full resolution.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "sinceMinutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+                    "secondsAgoStart": { "type": "integer", "minimum": 0, "maximum": 180, "description": "Newest edge of window in seconds ago (default 0 = now)." },
+                    "secondsAgoEnd": { "type": "integer", "minimum": 1, "maximum": 180, "description": "Oldest edge of window in seconds ago (default 90)." },
+                    "appName": { "type": "string", "description": "Optional case-insensitive app or window title filter (e.g. Chrome, Terminal)." },
+                    "onlyWithChanges": { "type": "boolean", "description": "Only return moments with click/switch triggers or newly appeared text (default false)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Max moments to return (default 9 when contactSheet is true, else 12)." },
+                    "contactSheet": { "type": "boolean", "description": "Attach a single numbered grid JPEG stitching up to 9 moments from the window (default false)." }
+                }
+            }
+        },
+        {
+            "name": "get_timeline",
+            "description": "Returns a chronological interleaved timeline of recent screen/app transitions and diarized transcript turns from Dashcam memory, with optional absolute time bounds and app/domain filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sinceMinutes": { "type": "integer", "minimum": 1, "maximum": 43200 },
+                    "startTime": { "type": ["string", "integer"], "description": "Optional start of time window (RFC3339 timestamp or Unix epoch ms)." },
+                    "endTime": { "type": ["string", "integer"], "description": "Optional end of time window (RFC3339 timestamp or Unix epoch ms)." },
+                    "appName": { "type": "string", "description": "Optional case-insensitive app or window title filter." },
+                    "domain": { "type": "string", "description": "Optional URL/domain substring filter." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 }
             }
@@ -1540,7 +1574,7 @@ fn mcp_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "sinceMinutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+                    "sinceMinutes": { "type": "integer", "minimum": 1, "maximum": 43200 },
                     "speaker": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 }
@@ -1548,13 +1582,43 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "get_snapshot_frame",
-            "description": "Returns metadata and optionally the saved keyframe image for a specific non-redacted Dashcam snapshot ID returned by search_memory or get_timeline.",
+            "description": "Returns metadata and optionally the full-resolution keyframe image for a specific non-redacted Dashcam snapshot ID or hot UI moment ID returned by get_recent_moments, search_memory, or get_timeline.",
             "inputSchema": {
                 "type": "object",
-                "required": ["snapshotId"],
                 "properties": {
-                    "snapshotId": { "type": "string" },
-                    "includeImage": { "type": "boolean", "description": "Include base64 image block if the keyframe file is still on disk (default true)." }
+                    "snapshotId": { "type": "string", "description": "Snapshot or UI moment ID." },
+                    "momentId": { "type": "string", "description": "Alias for snapshotId (from get_recent_moments)." },
+                    "includeImage": { "type": "boolean", "description": "Include base64 image block if the keyframe is in RAM or on disk (default true)." }
+                }
+            }
+        },
+        {
+            "name": "get_dashcam_status",
+            "description": "Returns current Dashcam health, pause/recording state, in-RAM hot UI moment ring stats, SQLite snapshot/transcript counts, oldest/newest available memory timestamps, retention tiers, and disk usage.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "list_work_episodes",
+            "description": "Lists recent structured multi-app work episodes (grouped by project and 5-minute idle gaps) from Dashcam memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional case-insensitive filter matched against episode title, project, or apps." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            }
+        },
+        {
+            "name": "get_work_episode",
+            "description": "Returns the ordered chronological work events inside a specific work episode ID from list_work_episodes.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["episodeId"],
+                "properties": {
+                    "episodeId": { "type": "string" }
                 }
             }
         },
@@ -1566,6 +1630,28 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "title": { "type": "string" },
                     "lastMinutes": { "type": "integer", "minimum": 1, "maximum": 240 }
+                }
+            }
+        },
+        {
+            "name": "list_clips",
+            "description": "Lists permanent Dashcam clips saved via save_clip or pinned recording sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            }
+        },
+        {
+            "name": "read_clip",
+            "description": "Reads the Markdown timeline and metadata of a saved Dashcam clip by clipId (from list_clips or save_clip).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["clipId"],
+                "properties": {
+                    "clipId": { "type": "string" },
+                    "maxChars": { "type": "integer", "minimum": 500, "maximum": 50000 }
                 }
             }
         }
@@ -1969,11 +2055,17 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             let since_minutes = args
                 .get("sinceMinutes")
                 .and_then(|v| v.as_u64())
-                .map(|m| m.clamp(1, 1440));
+                .map(|m| m.clamp(1, 43_200));
+            let start_ms = args.get("startTime").and_then(parse_time_arg_ms);
+            let end_ms = args.get("endTime").and_then(parse_time_arg_ms);
             let query = query.to_string();
             let kind = kind.map(str::to_string);
             let app_name = args
                 .get("appName")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let domain = args
+                .get("domain")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let limit = args
@@ -1983,7 +2075,16 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .clamp(1, 50) as usize;
             let store = state.store.clone();
             let hits = tokio::task::spawn_blocking(move || {
-                store.search_memory(&query, kind.as_deref(), since_minutes, app_name.as_deref(), limit)
+                store.search_memory_filtered(
+                    &query,
+                    kind.as_deref(),
+                    since_minutes,
+                    start_ms,
+                    end_ms,
+                    app_name.as_deref(),
+                    domain.as_deref(),
+                    limit,
+                )
             })
             .await
             .map_err(|e| json!({ "code": -32603, "message": format!("search_memory join error: {e}") }))?;
@@ -1991,13 +2092,197 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "hits": hits })).unwrap_or_default() }]
             }))
         }
+        "get_recent_moments" => {
+            let secs_start = args
+                .get("secondsAgoStart")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(180);
+            let secs_end = args
+                .get("secondsAgoEnd")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(90)
+                .clamp(1, 180);
+            let (near_secs, far_secs) = if secs_start <= secs_end {
+                (secs_start, secs_end)
+            } else {
+                (secs_end, secs_start)
+            };
+            let app_name = args
+                .get("appName")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let only_with_changes = args
+                .get("onlyWithChanges")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let contact_sheet = args
+                .get("contactSheet")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let default_limit = if contact_sheet { 9 } else { 12 };
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(default_limit)
+                .clamp(1, if contact_sheet { 9 } else { 30 }) as usize;
+
+            let now = Utc::now();
+            let now_ms = now.timestamp_millis();
+            let start_ms = now_ms.saturating_sub((far_secs as i64).saturating_mul(1000));
+            let end_ms = now_ms.saturating_sub((near_secs as i64).saturating_mul(1000));
+
+            let store = state.store.clone();
+            let app_filter = app_name.clone();
+            let (summaries, sheet_jpeg, source_tier) = tokio::task::spawn_blocking(move || {
+                let hot = store.query_hot_moments(
+                    start_ms,
+                    end_ms,
+                    app_filter.as_deref(),
+                    only_with_changes,
+                    limit,
+                );
+                if !hot.is_empty() {
+                    let summaries: Vec<context_engine::HotUiMomentSummary> = hot
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| m.to_summary(now, if contact_sheet { Some(i + 1) } else { None }))
+                        .collect();
+                    let sheet = if contact_sheet {
+                        let pairs: Vec<(usize, &[u8])> = hot
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| (i + 1, m.image_bytes.as_slice()))
+                            .collect();
+                        crate::contact_sheet::build_contact_sheet_jpeg(&pairs).ok()
+                    } else {
+                        None
+                    };
+                    return (summaries, sheet, "hot_ram_ring");
+                }
+
+                // Graceful fallback to recent Tier-2 snapshots in SQLite when hot RAM ring has none.
+                let snaps = store.get_snapshots_in_range(start_ms, end_ms, limit.saturating_mul(2));
+                let app_lc = app_filter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase());
+                let filtered: Vec<_> = snaps
+                    .into_iter()
+                    .filter(|s| !s.redacted)
+                    .filter(|s| {
+                        app_lc.as_ref().is_none_or(|af| {
+                            s.window.app_name.to_ascii_lowercase().contains(af)
+                                || s.window.window_title.to_ascii_lowercase().contains(af)
+                        })
+                    })
+                    .take(limit)
+                    .collect();
+
+                let mut prev_text = String::new();
+                let mut summaries = Vec::with_capacity(filtered.len());
+                let mut disk_frames: Vec<(usize, Vec<u8>)> = Vec::new();
+                for (i, s) in filtered.iter().enumerate() {
+                    let added_text = if prev_text.is_empty() {
+                        String::new()
+                    } else {
+                        context_engine::compute_added_lines(&prev_text, &s.combined_text, 600)
+                    };
+                    prev_text = s.combined_text.clone();
+                    let seconds_ago = now
+                        .signed_duration_since(s.timestamp)
+                        .num_seconds()
+                        .max(0);
+                    let mut has_image = false;
+                    if contact_sheet {
+                        if let Some(ref p) = s.screenshot_path {
+                            if let Some(safe) = resolve_allowed_snapshot_frame_path(p, &store) {
+                                if let Ok(bytes) = std::fs::read(&safe) {
+                                    has_image = !bytes.is_empty();
+                                    disk_frames.push((i + 1, bytes));
+                                }
+                            }
+                        }
+                    } else {
+                        has_image = s.screenshot_path.is_some();
+                    }
+                    summaries.push(context_engine::HotUiMomentSummary {
+                        slot: if contact_sheet { Some(i + 1) } else { None },
+                        id: s.id.to_string(),
+                        timestamp: s.timestamp,
+                        seconds_ago,
+                        trigger: "snapshot".to_string(),
+                        trigger_label: None,
+                        app_name: s.window.app_name.clone(),
+                        window_title: s.window.window_title.clone(),
+                        url: s.window.url.clone(),
+                        context_label: s.window.context_label.clone(),
+                        added_text,
+                        excerpt: context_engine::clean_screen_excerpt(&s.combined_text, 220),
+                        width: s.screenshot_width.unwrap_or(0),
+                        height: s.screenshot_height.unwrap_or(0),
+                        has_image,
+                    });
+                }
+                let sheet = if contact_sheet && !disk_frames.is_empty() {
+                    let refs: Vec<(usize, &[u8])> = disk_frames
+                        .iter()
+                        .map(|(slot, b)| (*slot, b.as_slice()))
+                        .collect();
+                    crate::contact_sheet::build_contact_sheet_jpeg(&refs).ok()
+                } else {
+                    None
+                };
+                (summaries, sheet, "sqlite_snapshots")
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("get_recent_moments join error: {e}") }))?;
+
+            let payload = json!({
+                "source": source_tier,
+                "windowSecondsAgo": { "start": near_secs, "end": far_secs },
+                "contactSheetAttached": sheet_jpeg.is_some(),
+                "moments": summaries,
+            });
+            let mut content = vec![json!({
+                "type": "text",
+                "text": serde_json::to_string(&payload).unwrap_or_default()
+            })];
+            if let Some((jpeg_bytes, _, _)) = sheet_jpeg {
+                use base64::Engine;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+                content.push(json!({
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": "image/jpeg"
+                }));
+            }
+            Ok(json!({ "content": content }))
+        }
         "get_timeline" => {
-            let since_minutes = Some(
+            let start_ms = args.get("startTime").and_then(parse_time_arg_ms);
+            let end_ms = args.get("endTime").and_then(parse_time_arg_ms);
+            let since_minutes = if start_ms.is_some() {
                 args.get("sinceMinutes")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(30)
-                    .clamp(1, 1440),
-            );
+                    .map(|m| m.clamp(1, 43_200))
+            } else {
+                Some(
+                    args.get("sinceMinutes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(30)
+                        .clamp(1, 43_200),
+                )
+            };
+            let app_name = args
+                .get("appName")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let domain = args
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
@@ -2005,7 +2290,14 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .clamp(1, 200) as usize;
             let store = state.store.clone();
             let items = tokio::task::spawn_blocking(move || {
-                store.get_timeline(since_minutes, None, None, limit)
+                store.get_timeline_filtered(
+                    since_minutes,
+                    start_ms,
+                    end_ms,
+                    app_name.as_deref(),
+                    domain.as_deref(),
+                    limit,
+                )
             })
             .await
             .map_err(|e| json!({ "code": -32603, "message": format!("get_timeline join error: {e}") }))?;
@@ -2018,7 +2310,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 args.get("sinceMinutes")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(30)
-                    .clamp(1, 1440),
+                    .clamp(1, 43_200),
             );
             let speaker = args
                 .get("speaker")
@@ -2042,6 +2334,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
         "get_snapshot_frame" => {
             let snapshot_id = args
                 .get("snapshotId")
+                .or_else(|| args.get("momentId"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2051,6 +2344,28 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("includeImage")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+
+            // Check Tier-1 in-RAM Hot UI Moment ring first for zero-disk-I/O full-res lookup
+            // (including sub-2s click/toast burst frames).
+            if let Some(moment) = state.store.get_hot_moment_by_id(&snapshot_id) {
+                let summary = moment.to_summary(Utc::now(), None);
+                let mut content = vec![json!({
+                    "type": "text",
+                    "text": serde_json::to_string(&summary).unwrap_or_default()
+                })];
+                if include_image && !moment.image_bytes.is_empty() {
+                    use base64::Engine;
+                    let b64 = base64::engine::general_purpose::STANDARD
+                        .encode(moment.image_bytes.as_slice());
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": moment.image_mime
+                    }));
+                }
+                return Ok(json!({ "content": content }));
+            }
+
             let store = state.store.clone();
             let sid_lookup = snapshot_id.clone();
             let snap = tokio::task::spawn_blocking(move || store.get_snapshot_by_id(&sid_lookup))
@@ -2093,6 +2408,59 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             }
             Ok(json!({ "content": content }))
         }
+        "get_dashcam_status" => {
+            let status_cb = state.on_dashcam_status.clone();
+            let store = state.store.clone();
+            let status = tokio::task::spawn_blocking(move || match status_cb {
+                Some(cb) => cb(),
+                None => store.dashcam_status(&shared_types::DashcamSettings::default(), false),
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("get_dashcam_status join error: {e}") }))?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&status).unwrap_or_default() }]
+            }))
+        }
+        "list_work_episodes" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 100) as usize;
+            let store = state.store.clone();
+            let episodes = tokio::task::spawn_blocking(move || {
+                store.list_work_episodes(None, query.as_deref(), limit)
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("list_work_episodes join error: {e}") }))?
+            .map_err(|e| json!({ "code": -32603, "message": format!("list_work_episodes failed: {e}") }))?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "episodes": episodes })).unwrap_or_default() }]
+            }))
+        }
+        "get_work_episode" => {
+            let episode_id = args
+                .get("episodeId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| json!({ "code": -32602, "message": "missing episodeId" }))?
+                .to_string();
+            let store = state.store.clone();
+            let eid = episode_id.clone();
+            let detail = tokio::task::spawn_blocking(move || store.get_work_episode_detail(&eid))
+                .await
+                .map_err(|e| json!({ "code": -32603, "message": format!("get_work_episode join error: {e}") }))?
+                .map_err(|e| json!({ "code": -32603, "message": format!("get_work_episode failed: {e}") }))?
+                .ok_or_else(|| json!({ "code": -32602, "message": format!("work episode not found: {episode_id}") }))?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&detail).unwrap_or_default() }]
+            }))
+        }
         "save_clip" => {
             let title = args
                 .get("title")
@@ -2124,6 +2492,63 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             let _ = state.events_tx.send(HudEvent::DashcamClipSaved(clip.clone()));
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&clip).unwrap_or_default() }]
+            }))
+        }
+        "list_clips" => {
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 100) as usize;
+            let store = state.store.clone();
+            let clips = tokio::task::spawn_blocking(move || store.list_saved_clips(limit))
+                .await
+                .map_err(|e| json!({ "code": -32603, "message": format!("list_clips join error: {e}") }))?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "clips": clips })).unwrap_or_default() }]
+            }))
+        }
+        "read_clip" => {
+            let clip_id = args
+                .get("clipId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| json!({ "code": -32602, "message": "missing clipId" }))?
+                .to_string();
+            let max_chars = args
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(16_000)
+                .clamp(500, 50_000) as usize;
+            let store = state.store.clone();
+            let cid = clip_id.clone();
+            let custom_dir = state.clips_dir.read().clone();
+            let clips_root = context_engine::default_clips_dir(custom_dir.as_deref());
+            let (clip, markdown) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let clip = store
+                    .get_saved_clip_by_id(&cid)
+                    .ok_or_else(|| format!("clip not found: {cid}"))?;
+                let root_canon = std::fs::canonicalize(&clips_root)
+                    .map_err(|e| format!("clips directory unavailable: {e}"))?;
+                let md_canon = std::fs::canonicalize(&clip.markdown_path)
+                    .map_err(|e| format!("clip markdown missing: {e}"))?;
+                if !md_canon.is_file() || !md_canon.starts_with(&root_canon) {
+                    return Err("clip markdown path outside allowed clips directory".to_string());
+                }
+                let mut text = std::fs::read_to_string(&md_canon)
+                    .map_err(|e| format!("failed to read clip markdown: {e}"))?;
+                if text.chars().count() > max_chars {
+                    let truncated: String = text.chars().take(max_chars).collect();
+                    text = format!("{truncated}\n\n… [truncated to {max_chars} chars]");
+                }
+                Ok((clip, text))
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("read_clip join error: {e}") }))?
+            .map_err(|msg| json!({ "code": -32602, "message": msg }))?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "clip": clip, "markdown": markdown })).unwrap_or_default() }]
             }))
         }
         other => Err(json!({ "code": -32602, "message": format!("Unknown tool: {other}") })),
@@ -2194,6 +2619,22 @@ fn resolve_allowed_snapshot_frame_path(
     } else {
         None
     }
+}
+
+fn parse_time_arg_ms(val: &Value) -> Option<i64> {
+    if let Some(ms) = val.as_i64() {
+        return Some(ms);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            return Some(dt.timestamp_millis());
+        }
+        if let Ok(ms) = trimmed.parse::<i64>() {
+            return Some(ms);
+        }
+    }
+    None
 }
 
 fn parse_card_status(s: Option<&str>) -> HudCardStatus {
@@ -2479,7 +2920,7 @@ mod tests {
                 .pointer("/result/tools")
                 .and_then(|v| v.as_array())
                 .map(|a| a.len()),
-            Some(12)
+            Some(18)
         );
 
         let res_read: Value = client
@@ -3127,6 +3568,199 @@ mod tests {
             }
         }
         assert_eq!(dismissed, vec!["card-0".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_dashcam_v2_moments_contact_sheet_episodes_and_clips_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("hud-mcp-v2-{}", uuid::Uuid::new_v4()));
+        let clips_dir = dir.join("clips");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+        let store = Arc::new(
+            ContextStore::open_persistent(
+                dir.join("memory.db"),
+                dir.join("frames"),
+                dir.join("latest.json"),
+            )
+            .unwrap(),
+        );
+
+        // Create two tiny valid JPEGs for the Tier-1 RAM Hot UI Moment ring.
+        let make_jpeg = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let img = image::RgbImage::from_pixel(320, 200, image::Rgb([r, g, b]));
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut out), 75)
+                .encode(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)
+                .unwrap();
+            out
+        };
+
+        store.push_hot_moment(context_engine::HotUiMoment {
+            id: "moment-1".to_string(),
+            timestamp: Utc::now() - chrono::Duration::seconds(40),
+            trigger: "click".to_string(),
+            trigger_label: Some("Save Settings".to_string()),
+            app_name: "Google Chrome".to_string(),
+            window_title: "Settings".to_string(),
+            url: Some("https://app.example.com/settings".to_string()),
+            context_label: None,
+            added_text: "Error 429: Rate limit exceeded".to_string(),
+            excerpt: "Settings · Error 429: Rate limit exceeded".to_string(),
+            image_hash: Some(0x1111),
+            image_mime: "image/jpeg".to_string(),
+            width: 320,
+            height: 200,
+            image_bytes: Arc::new(make_jpeg(210, 50, 50)),
+        });
+        store.push_hot_moment(context_engine::HotUiMoment {
+            id: "moment-2".to_string(),
+            timestamp: Utc::now() - chrono::Duration::seconds(15),
+            trigger: "app_switch".to_string(),
+            trigger_label: None,
+            app_name: "Orca".to_string(),
+            window_title: "computer-hud".to_string(),
+            url: None,
+            context_label: Some("main".to_string()),
+            added_text: "Asking agent about rate limit".to_string(),
+            excerpt: "Orca · main".to_string(),
+            image_hash: Some(0xEEEE),
+            image_mime: "image/jpeg".to_string(),
+            width: 320,
+            height: 200,
+            image_bytes: Arc::new(make_jpeg(40, 120, 210)),
+        });
+
+        let ep_id = store
+            .record_work_event(&context_engine::WorkEventInput {
+                ts_ms: Utc::now().timestamp_millis(),
+                kind: "dictation".to_string(),
+                source: "live".to_string(),
+                app_name: "Orca".to_string(),
+                window_title: Some("computer-hud".to_string()),
+                context_label: Some("main".to_string()),
+                url: None,
+                workspace_project: Some("computer-hud".to_string()),
+                trigger_action: Some("voice".to_string()),
+                summary: "Fix the 429 error banner".to_string(),
+                ref_table: None,
+                ref_id: None,
+                metadata: json!({}),
+            })
+            .unwrap();
+
+        let (events_tx, _) = broadcast::channel(16);
+        let state = BusServerState::new(
+            "tok".to_string(),
+            store.clone(),
+            Arc::new(RwLock::new(Vec::new())),
+            events_tx,
+            None,
+        )
+        .with_clips_dir(Arc::new(RwLock::new(Some(
+            clips_dir.to_string_lossy().to_string(),
+        ))));
+
+        // 1. `get_recent_moments` with `contactSheet: true` returns moments + stitched JPEG.
+        let res = handle_mcp_tool_call(
+            &state,
+            &json!({
+                "name": "get_recent_moments",
+                "arguments": { "secondsAgoStart": 0, "secondsAgoEnd": 90, "contactSheet": true }
+            }),
+        )
+        .await
+        .unwrap();
+        let content = res["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "expected text metadata + contact sheet image");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/jpeg");
+        let parsed: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["source"], "hot_ram_ring");
+        assert_eq!(parsed["contactSheetAttached"], true);
+        let moments = parsed["moments"].as_array().unwrap();
+        assert_eq!(moments.len(), 2);
+        assert_eq!(moments[0]["slot"], 1);
+        assert_eq!(moments[0]["trigger"], "click");
+        assert_eq!(moments[0]["triggerLabel"], "Save Settings");
+        assert_eq!(moments[0]["addedText"], "Error 429: Rate limit exceeded");
+
+        // 2. `get_snapshot_frame` resolves RAM moment directly via `momentId`.
+        let frame_res = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "get_snapshot_frame", "arguments": { "momentId": "moment-1" } }),
+        )
+        .await
+        .unwrap();
+        let frame_content = frame_res["content"].as_array().unwrap();
+        assert_eq!(frame_content.len(), 2);
+        assert_eq!(frame_content[1]["type"], "image");
+
+        // 3. `get_dashcam_status` reports hot ring stats and text retention days.
+        let status_res = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "get_dashcam_status", "arguments": {} }),
+        )
+        .await
+        .unwrap();
+        let status_json: Value =
+            serde_json::from_str(status_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(status_json["hotMomentCount"], 2);
+        assert_eq!(status_json["textRetentionDays"], 14);
+
+        // 4. `list_work_episodes` + `get_work_episode`.
+        let eps_res = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "list_work_episodes", "arguments": { "query": "computer-hud" } }),
+        )
+        .await
+        .unwrap();
+        let eps_json: Value =
+            serde_json::from_str(eps_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(eps_json["episodes"].as_array().unwrap().len(), 1);
+        let ep_detail_res = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "get_work_episode", "arguments": { "episodeId": ep_id } }),
+        )
+        .await
+        .unwrap();
+        let ep_detail: Value =
+            serde_json::from_str(ep_detail_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ep_detail["events"].as_array().unwrap().len(), 1);
+
+        // 5. `save_clip` -> `list_clips` -> `read_clip`.
+        let clip_res = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "save_clip", "arguments": { "title": "Bug Repro", "lastMinutes": 5 } }),
+        )
+        .await
+        .unwrap();
+        let clip_json: Value =
+            serde_json::from_str(clip_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let clip_id = clip_json["id"].as_str().unwrap().to_string();
+
+        let list_clips_res = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "list_clips", "arguments": { "limit": 5 } }),
+        )
+        .await
+        .unwrap();
+        let list_clips_json: Value =
+            serde_json::from_str(list_clips_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list_clips_json["clips"].as_array().unwrap().len(), 1);
+
+        let read_clip_res = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "read_clip", "arguments": { "clipId": clip_id } }),
+        )
+        .await
+        .unwrap();
+        let read_clip_json: Value =
+            serde_json::from_str(read_clip_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(read_clip_json["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Bug Repro"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

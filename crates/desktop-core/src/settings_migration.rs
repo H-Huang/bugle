@@ -1,8 +1,8 @@
-//! Idempotent schema migrations (v1 -> v9) and startup safety resets for `AppSettings`.
+//! Idempotent schema migrations (v1 -> v11) and startup safety resets for `AppSettings`.
 
 use shared_types::{AppSettings, PromptPreset, SttProviderKind};
 
-/// Applies idempotent schema migrations (v1 -> v2 -> ... -> v9) and startup
+/// Applies idempotent schema migrations (v1 -> v2 -> ... -> v11) and startup
 /// safety resets to a loaded `AppSettings` instance. Returns `true` if any field was modified.
 pub fn migrate_settings_in_place_with_model(
     settings: &mut AppSettings,
@@ -188,6 +188,26 @@ pub fn migrate_settings_in_place_with_model(
         dirty = true;
     }
 
+    // One-time migration for v11: upgrade built-in local LLM selections from retired Qwen2.5
+    // Candle GGUFs to the Qwen3.5 llama.cpp catalog while preserving external Ollama/custom models.
+    if settings.settings_version < 11 {
+        if settings.anchor_pill.local_model.provider == shared_types::ProviderKind::Embedded {
+            let upgraded = match settings.anchor_pill.local_model.model.trim().to_ascii_lowercase().as_str() {
+                "qwen2.5-0.5b-q4" => Some("qwen3.5-0.8b-q4".to_string()),
+                "qwen2.5-1.5b-q3" => Some("qwen3.5-2b-q4".to_string()),
+                "qwen2.5-1.5b-q4" | "qwen2.5-3b-q4" | "" => {
+                    Some(shared_types::default_anchor_local_model().model)
+                }
+                _ => None,
+            };
+            if let Some(next_model) = upgraded {
+                settings.anchor_pill.local_model.model = next_model;
+            }
+        }
+        settings.settings_version = 11;
+        dirty = true;
+    }
+
     if !settings.presets.iter().any(|p| p.id == "call-copilot") {
         settings.presets.push(PromptPreset {
             id: "call-copilot".to_string(),
@@ -211,7 +231,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrates_v1_through_v10_and_is_idempotent_afterward() {
+    fn migrates_v1_through_v11_and_is_idempotent_afterward() {
         let mut s = AppSettings {
             settings_version: 1,
             click_through: true,
@@ -239,7 +259,7 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(s.settings_version, 10);
+        assert_eq!(s.settings_version, 11);
         assert!(!s.click_through);
         assert!(!s.speak_agent_replies);
         assert_eq!(s.active_preset_id, "general");
@@ -281,7 +301,7 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(stale_debugger.settings_version, 10);
+        assert_eq!(stale_debugger.settings_version, 11);
         assert_eq!(stale_debugger.active_preset_id, "general");
 
         let mut custom_preset = AppSettings {
@@ -300,7 +320,39 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(custom_preset.settings_version, 10);
+        assert_eq!(custom_preset.settings_version, 11);
         assert_eq!(custom_preset.active_preset_id, "my-custom");
+
+        // v10 installs on legacy `qwen2.5-1.5b-q4` upgrade to the Qwen3.5 default, while
+        // explicit `qwen2.5-0.5b-q4` upgrades to ultra-light `qwen3.5-0.8b-q4`.
+        let mut v10_legacy = AppSettings {
+            settings_version: 10,
+            ..Default::default()
+        };
+        v10_legacy.anchor_pill.local_model.provider = shared_types::ProviderKind::Embedded;
+        v10_legacy.anchor_pill.local_model.model = "qwen2.5-1.5b-q4".to_string();
+        assert!(migrate_settings_in_place_with_model(
+            &mut v10_legacy,
+            false,
+            "large-v3-turbo-q8_0"
+        ));
+        assert_eq!(v10_legacy.settings_version, 11);
+        assert_eq!(
+            v10_legacy.anchor_pill.local_model.model,
+            shared_types::default_anchor_local_model().model
+        );
+
+        let mut v10_ultralight = AppSettings {
+            settings_version: 10,
+            ..Default::default()
+        };
+        v10_ultralight.anchor_pill.local_model.provider = shared_types::ProviderKind::Embedded;
+        v10_ultralight.anchor_pill.local_model.model = "qwen2.5-0.5b-q4".to_string();
+        assert!(migrate_settings_in_place_with_model(
+            &mut v10_ultralight,
+            false,
+            "large-v3-turbo-q8_0"
+        ));
+        assert_eq!(v10_ultralight.anchor_pill.local_model.model, "qwen3.5-0.8b-q4");
     }
 }

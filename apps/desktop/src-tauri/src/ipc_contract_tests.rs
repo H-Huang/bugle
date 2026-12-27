@@ -225,11 +225,14 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     let mut v1: AppSettings =
         serde_json::from_value(v1_json).expect("v1 settings JSON must deserialize cleanly");
     assert!(migrate_settings_in_place(&mut v1, false));
-    assert_eq!(v1.settings_version, 10);
+    assert_eq!(v1.settings_version, 11);
     assert!(!v1.click_through, "click_through must reset on startup");
     assert_eq!(v1.stt.provider, SttProviderKind::LocalWhisper);
     assert_eq!(v1.anchor_pill.local_model.provider, ProviderKind::Embedded);
-    assert_eq!(v1.anchor_pill.local_model.model, "qwen2.5-1.5b-q4");
+    assert_eq!(
+        v1.anchor_pill.local_model.model,
+        shared_types::default_anchor_local_model().model
+    );
     assert!(v1.dashcam.enabled);
 
     // 2. Previous v3 default Ollama Anchor Pill (`qwen2.5:3b`) migrates to zero-dep Embedded.
@@ -240,14 +243,17 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v3_default.anchor_pill.local_model.provider = ProviderKind::Ollama;
     v3_default.anchor_pill.local_model.model = "qwen2.5:3b".to_string();
     assert!(migrate_settings_in_place(&mut v3_default, false));
-    assert_eq!(v3_default.settings_version, 10);
+    assert_eq!(v3_default.settings_version, 11);
     assert_eq!(
         v3_default.anchor_pill.local_model.provider,
         ProviderKind::Embedded
     );
-    assert_eq!(v3_default.anchor_pill.local_model.model, "qwen2.5-1.5b-q4");
+    assert_eq!(
+        v3_default.anchor_pill.local_model.model,
+        shared_types::default_anchor_local_model().model
+    );
 
-    // 3. Explicit user Ollama customization (`llama3.2:3b`) is preserved across v3 -> v7 migration.
+    // 3. Explicit user Ollama customization (`llama3.2:3b`) is preserved across migration.
     let mut v3_custom = AppSettings {
         settings_version: 3,
         ..Default::default()
@@ -255,7 +261,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v3_custom.anchor_pill.local_model.provider = ProviderKind::Ollama;
     v3_custom.anchor_pill.local_model.model = "llama3.2:3b".to_string();
     assert!(migrate_settings_in_place(&mut v3_custom, false));
-    assert_eq!(v3_custom.settings_version, 10);
+    assert_eq!(v3_custom.settings_version, 11);
     assert_eq!(
         v3_custom.anchor_pill.local_model.provider,
         ProviderKind::Ollama
@@ -272,7 +278,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v4_default.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
     v4_default.hotkeys.paste_screenshot = "Alt+S".to_string();
     assert!(migrate_settings_in_place(&mut v4_default, false));
-    assert_eq!(v4_default.settings_version, 10);
+    assert_eq!(v4_default.settings_version, 11);
     assert_eq!(v4_default.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
     assert_eq!(v4_default.hotkeys.toggle_shortcut_hints, "Alt+S");
     assert!(v4_default.hotkeys.paste_screenshot.is_empty());
@@ -285,7 +291,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v4_custom.hotkeys.toggle_shortcut_hints = "Alt+K".to_string();
     v4_custom.hotkeys.paste_screenshot = "Alt+S".to_string();
     assert!(migrate_settings_in_place(&mut v4_custom, false));
-    assert_eq!(v4_custom.settings_version, 10);
+    assert_eq!(v4_custom.settings_version, 11);
     assert_eq!(v4_custom.hotkeys.toggle_hud, "Alt+H");
     assert_eq!(v4_custom.hotkeys.toggle_shortcut_hints, "Alt+K");
     assert!(v4_custom.hotkeys.paste_screenshot.is_empty());
@@ -301,7 +307,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     v5_default.hotkeys.toggle_hud = "Alt+S".to_string();
     v5_default.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
     assert!(migrate_settings_in_place(&mut v5_default, false));
-    assert_eq!(v5_default.settings_version, 10);
+    assert_eq!(v5_default.settings_version, 11);
     assert_eq!(v5_default.stt.ask_send_keyword, "submit, send, send it");
     assert_eq!(v5_default.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
     assert_eq!(v5_default.hotkeys.toggle_shortcut_hints, "Alt+S");
@@ -312,7 +318,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
     };
     v5_custom.stt.ask_send_keyword = "over".to_string();
     assert!(migrate_settings_in_place(&mut v5_custom, false));
-    assert_eq!(v5_custom.settings_version, 10);
+    assert_eq!(v5_custom.settings_version, 11);
     assert_eq!(v5_custom.stt.ask_send_keyword, "over");
 
     // 6. v7 -> v8 resets prototype auto-speech opt-in to false once, then preserves explicit opt-in.
@@ -322,7 +328,7 @@ fn legacy_settings_migrate_cleanly_to_v4_without_clobbering_custom_models() {
         ..Default::default()
     };
     assert!(migrate_settings_in_place(&mut v7_tts, false));
-    assert_eq!(v7_tts.settings_version, 10);
+    assert_eq!(v7_tts.settings_version, 11);
     assert!(!v7_tts.speak_agent_replies);
     assert_eq!(v7_tts.active_preset_id, "general");
     assert!(!v7_tts.presets.iter().any(|p| p.id == "interview"));
@@ -346,20 +352,20 @@ fn embedded_llm_and_anchor_pill_ipc_json_contracts_match_typescript() {
     );
 
     let model_info = serde_json::to_value(EmbeddedLlmModelInfo {
-        id: "qwen2.5-1.5b-q4".to_string(),
-        label: "Qwen2.5 1.5B".to_string(),
-        filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf".to_string(),
-        size_mb: 1120,
+        id: "qwen3.5-4b-q4".to_string(),
+        label: "Qwen3.5 4B".to_string(),
+        filename: "Qwen3.5-4B-Q4_K_M.gguf".to_string(),
+        size_mb: 2614,
         recommended: true,
         downloaded: false,
         path: "/tmp/qwen.gguf".to_string(),
     })
     .unwrap();
-    assert_eq!(model_info["sizeMb"], 1120);
+    assert_eq!(model_info["sizeMb"], 2614);
     assert_eq!(model_info["downloaded"], false);
 
     let dl_evt = serde_json::to_value(HudEvent::EmbeddedLlmDownloadProgress {
-        model_id: "qwen2.5-1.5b-q4".to_string(),
+        model_id: "qwen3.5-4b-q4".to_string(),
         downloaded_bytes: 512,
         total_bytes: Some(1024),
         done: false,
@@ -367,21 +373,21 @@ fn embedded_llm_and_anchor_pill_ipc_json_contracts_match_typescript() {
     })
     .unwrap();
     assert_eq!(dl_evt["type"], "embeddedLlmDownloadProgress");
-    assert_eq!(dl_evt["data"]["modelId"], "qwen2.5-1.5b-q4");
+    assert_eq!(dl_evt["data"]["modelId"], "qwen3.5-4b-q4");
     assert_eq!(dl_evt["data"]["downloadedBytes"], 512);
     assert_eq!(dl_evt["data"]["totalBytes"], 1024);
 
     let status = serde_json::to_value(AnchorLocalModelStatus {
         reachable: true,
         endpoint: "embedded://metal-gguf".to_string(),
-        configured_model: "qwen2.5-1.5b-q4".to_string(),
-        resolved_model: Some("qwen2.5-1.5b-q4".to_string()),
-        available_models: vec!["qwen2.5-1.5b-q4".to_string()],
+        configured_model: "qwen3.5-4b-q4".to_string(),
+        resolved_model: Some("qwen3.5-4b-q4".to_string()),
+        available_models: vec!["qwen3.5-4b-q4".to_string()],
         error: None,
     })
     .unwrap();
-    assert_eq!(status["configuredModel"], "qwen2.5-1.5b-q4");
-    assert_eq!(status["resolvedModel"], "qwen2.5-1.5b-q4");
+    assert_eq!(status["configuredModel"], "qwen3.5-4b-q4");
+    assert_eq!(status["resolvedModel"], "qwen3.5-4b-q4");
 
     let pill = serde_json::to_value(AnchorPillPayload {
         id: "anchor-1".to_string(),

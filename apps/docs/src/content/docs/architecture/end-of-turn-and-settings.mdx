@@ -1,9 +1,9 @@
 ---
-title: 7. Settings Reference
-description: Plain-English reference for every voice setting and opt-in module in Bugle.
+title: Settings & Security Reference
+description: Plain-English reference for every voice setting, opt-in module, and local-first privacy/security guarantee in Bugle.
 ---
 
-**TL;DR:** Most people never need to touch settings. Use the tables below whenever you want to customize a specific behavior.
+**TL;DR:** Most people never need to touch settings. Use the tables below whenever you want to tune a specific knob or verify how Bugle protects your audio, screen, and credentials.
 
 ## Everyday Voice Settings (`settings.stt.*`)
 
@@ -61,6 +61,19 @@ description: Plain-English reference for every voice setting and opt-in module i
 | **Spoken Replies (TTS)** | `tts.speakAgentReplies` | Reads Ask HUD answers aloud (auto-pauses Always-On for 500 ms) |
 | **Personal Voice Dataset** | `stt.dataCollection.mode` | Saves local `0600` audio + edits (500 MB cap) for Personal LoRA |
 | **Dev Flight Recorder** | `devRecorder.enabled` | Captures `⌘⌥⇧F` repro bundles (`raw.wav` vs `processed.wav`) |
+
+---
+
+## Privacy & Security Guarantees
+
+| Layer | Guarantee | Where enforced |
+| --- | --- | --- |
+| **Screen & Password Privacy** | Excluded apps, password managers, and Private/Incognito windows are filtered out at the GPU layer; `AXSecureTextField` and macOS Secure Input block voice & keystroke injection | `crates/perception/src/privacy.rs` · `always_on_voice.rs` |
+| **Prompt-Injection Isolation** | Screen OCR and highlighted text are scrubbed for secrets and fenced inside `<untrusted_context>` tags before any LLM call | `crates/perception/src/privacy.rs` · Ask prompt builder |
+| **Passive Audio Egress Guard** | Passive Dashcam audio never uploads to cloud STT providers even if cloud STT is selected for active dictation | `crates/context-engine/` · `dictation.rs` |
+| **Owner-Only Local Storage** | SQLite databases, transcripts, secrets, voice datasets, and bearer tokens are written with `0600` permissions (atomic writes) | `apps/desktop/src-tauri/` · `crates/context-engine/` |
+| **Pinned Model Integrity** | Built-in Whisper, VAD, diarization, and embedded LLM downloads verify pinned SHA-256 digests before loading | `crates/perception/` · `crates/embedded-llm/` |
+| **Scoped MCP & Manifest Pinning** | Coding agents authenticate with a dedicated rotatable `mcp-token` isolated from host-control `/api/v1/*` routes; external `tool.json`/`adapter.json` commands require SHA-256 approval | `crates/mcp-server/` · `http_server.rs` |
 
 ---
 

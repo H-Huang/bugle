@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential \
       cmake \
       clang \
+      lld \
       libclang-dev \
       pkg-config \
       libssl-dev \
@@ -44,6 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       xclip \
       xsel \
       x11-utils \
+      zstd \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. Bake Rust stable + clippy directly into the image so test runs start in <1s.
@@ -53,9 +55,5 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y \
       --component clippy,rustfmt \
     && rustc --version \
     && cargo clippy --version
-
-# 3. Install fast, low-memory LLVM linker (`lld`) to avoid GNU `ld` OOM kills in small Docker VMs.
-RUN apt-get update && apt-get install -y --no-install-recommends lld \
-    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work

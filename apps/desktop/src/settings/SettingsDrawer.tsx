@@ -108,6 +108,7 @@ const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
   paused: false,
   autoSystemAudio: true,
   retentionHours: 4,
+  textRetentionDays: 14,
   maxDiskMb: 500,
   ignoredAudioApps: ["Spotify", "Music", "Apple Music", "Tidal"],
   clipsDir: null,
@@ -116,7 +117,7 @@ const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
 
 const DEFAULT_ANCHOR_LOCAL_MODEL = {
   provider: "embedded" as ProviderKind,
-  model: "qwen2.5-1.5b-q4",
+  model: "qwen3.5-4b-q4",
   baseUrl: null as string | null,
   temperature: 0.2,
   maxTokens: 480,
@@ -161,12 +162,12 @@ const DEFAULT_BLOCKED_APP_SUGGESTIONS = [
 ];
 
 const PRIMARY_MODEL_PRESETS: Record<ProviderKind, string[]> = {
-  openAi: ["gpt-4o", "gpt-4.1", "gpt-4o-mini"],
+  openAi: ["gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4o", "o4-mini"],
   anthropic: ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"],
   gemini: ["gemini-2.5-flash", "gemini-2.5-pro"],
   ollama: ["qwen2.5vl:7b", "llama3.2-vision:11b"],
   openAiCompatible: ["gpt-4o"],
-  embedded: ["qwen2.5-1.5b-q4", "qwen2.5-0.5b-q4", "qwen2.5-3b-q4"],
+  embedded: ["qwen3.5-4b-q4", "qwen3.5-2b-q4", "qwen3.5-0.8b-q4"],
 };
 
 const SHORTCUT_DEFINITIONS: Array<{
@@ -352,6 +353,13 @@ export const SettingsDrawer = memo(function SettingsDrawer({
       settings.dashcam?.retentionHours ?? DEFAULT_DASHCAM_SETTINGS.retentionHours
     )
   );
+  const [textRetentionDaysText, setTextRetentionDaysText] = useState(
+    String(
+      settings.dashcam?.textRetentionDays ??
+        DEFAULT_DASHCAM_SETTINGS.textRetentionDays ??
+        14
+    )
+  );
   const [maxDiskMbText, setMaxDiskMbText] = useState(
     String(settings.dashcam?.maxDiskMb ?? DEFAULT_DASHCAM_SETTINGS.maxDiskMb)
   );
@@ -392,6 +400,50 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     totalBytes?: number | null;
   } | null>(null);
   const [embeddedLlmError, setEmbeddedLlmError] = useState<string | null>(null);
+  const [liveProviderModels, setLiveProviderModels] = useState<string[]>([]);
+  const [liveModelsLoading, setLiveModelsLoading] = useState(false);
+  const [liveModelsError, setLiveModelsError] = useState<string | null>(null);
+  const [liveModelsFilter, setLiveModelsFilter] = useState("");
+  const liveModelsReqIdRef = useRef(0);
+
+  const fetchLiveProviderModels = useCallback(
+    async (
+      provider: ProviderKind,
+      baseUrl?: string | null,
+      forceRefresh = false
+    ) => {
+      if (
+        provider === "embedded" ||
+        typeof api.listProviderModels !== "function"
+      ) {
+        setLiveProviderModels([]);
+        setLiveModelsError(null);
+        setLiveModelsLoading(false);
+        return;
+      }
+      const reqId = ++liveModelsReqIdRef.current;
+      setLiveModelsLoading(true);
+      setLiveModelsError(null);
+      try {
+        const models = await api.listProviderModels(
+          provider,
+          baseUrl ?? null,
+          forceRefresh
+        );
+        if (liveModelsReqIdRef.current !== reqId) return;
+        setLiveProviderModels(Array.isArray(models) ? models : []);
+      } catch (err) {
+        if (liveModelsReqIdRef.current !== reqId) return;
+        setLiveProviderModels([]);
+        setLiveModelsError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (liveModelsReqIdRef.current === reqId) {
+          setLiveModelsLoading(false);
+        }
+      }
+    },
+    []
+  );
 
   const probeAnchorLocal = useCallback(async () => {
     setAnchorProbeLoading(true);
@@ -742,6 +794,17 @@ export const SettingsDrawer = memo(function SettingsDrawer({
               )
             )
           ),
+          textRetentionDays: Math.max(
+            1,
+            Math.min(
+              365,
+              Math.round(
+                candidate.dashcam?.textRetentionDays ||
+                  DEFAULT_DASHCAM_SETTINGS.textRetentionDays ||
+                  14
+              )
+            )
+          ),
           maxDiskMb: Math.max(
             50,
             Math.min(
@@ -960,8 +1023,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   // Lazy-fetch tab-specific backend data
   useEffect(() => {
     let disposed = false;
-    if (tab === "dashcam") {
+    if (tab === "dashcam" || tab === "models") {
       void refreshEmbeddedLlmModels();
+    }
+    if (tab === "dashcam") {
       void probeAnchorLocal();
     }
     if (tab === "agents" || tab === "developer") {
@@ -1127,6 +1192,30 @@ export const SettingsDrawer = memo(function SettingsDrawer({
       }
     };
   }, [tab, probeAnchorLocal, refreshEmbeddedLlmModels]);
+
+  const primaryBaseUrlRef = useRef<string | null>(
+    draft.primaryModel.baseUrl ?? null
+  );
+  primaryBaseUrlRef.current = draft.primaryModel.baseUrl ?? null;
+
+  useEffect(() => {
+    if (tab !== "models" || draft.primaryModel.provider === "embedded") {
+      return;
+    }
+    setLiveModelsFilter("");
+    void fetchLiveProviderModels(
+      draft.primaryModel.provider,
+      primaryBaseUrlRef.current,
+      false
+    );
+  }, [
+    tab,
+    draft.primaryModel.provider,
+    secretStatus.openai,
+    secretStatus.anthropic,
+    secretStatus.gemini,
+    fetchLiveProviderModels,
+  ]);
 
   // Whisper download progress events
   useEffect(() => {
@@ -2154,7 +2243,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                     if (nextProvider === "embedded") {
                                       updateLocalModel({
                                         provider: "embedded",
-                                        model: "qwen2.5-1.5b-q4",
+                                        model: "qwen3.5-4b-q4",
                                         baseUrl: null,
                                       });
                                     } else {
@@ -2225,35 +2314,35 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                     ? embeddedLlmModels
                                     : [
                                         {
-                                          id: "qwen2.5-0.5b-q4",
+                                          id: "qwen3.5-0.8b-q4",
                                           label:
-                                            "Qwen2.5 0.5B (Ultra-Light, ~491 MB)",
+                                            "Qwen3.5 0.8B (Ultra-Light, ~508 MB)",
                                           filename:
-                                            "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-                                          sizeMb: 491,
+                                            "Qwen3.5-0.8B-Q4_K_M.gguf",
+                                          sizeMb: 508,
                                           recommended: false,
                                           downloaded: false,
                                           path: "",
                                         },
                                         {
-                                          id: "qwen2.5-1.5b-q4",
+                                          id: "qwen3.5-2b-q4",
                                           label:
-                                            "Qwen2.5 1.5B (Recommended, ~1.1 GB)",
+                                            "Qwen3.5 2B (Compact, ~1.2 GB)",
                                           filename:
-                                            "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-                                          sizeMb: 1120,
+                                            "Qwen3.5-2B-Q4_K_M.gguf",
+                                          sizeMb: 1222,
+                                          recommended: false,
+                                          downloaded: false,
+                                          path: "",
+                                        },
+                                        {
+                                          id: "qwen3.5-4b-q4",
+                                          label:
+                                            "Qwen3.5 4B (Recommended, ~2.6 GB)",
+                                          filename:
+                                            "Qwen3.5-4B-Q4_K_M.gguf",
+                                          sizeMb: 2614,
                                           recommended: true,
-                                          downloaded: false,
-                                          path: "",
-                                        },
-                                        {
-                                          id: "qwen2.5-3b-q4",
-                                          label:
-                                            "Qwen2.5 3B (Higher Quality, ~2.1 GB)",
-                                          filename:
-                                            "qwen2.5-3b-instruct-q4_k_m.gguf",
-                                          sizeMb: 2100,
-                                          recommended: false,
                                           downloaded: false,
                                           path: "",
                                         },
@@ -2436,7 +2525,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           htmlFor="dashcam-retention-hours"
                           className="text-[10px] font-medium uppercase tracking-wider text-slate-400"
                         >
-                          Retention (hours)
+                          Frame retention (hours)
                         </label>
                         <div className="flex gap-1">
                           {[2, 4, 8, 24].map((hrs) => {
@@ -2561,6 +2650,77 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                   maxDiskMb: Math.max(
                                     50,
                                     Math.min(8192, Math.round(parsed))
+                                  ),
+                                },
+                              }),
+                              "debounced"
+                            );
+                          }
+                        }}
+                        onBlur={flushPendingSave}
+                        className={inputClass}
+                      />
+                    </div>
+
+                    <div className="col-span-2 space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="dashcam-text-retention-days"
+                          className="text-[10px] font-medium uppercase tracking-wider text-slate-400"
+                        >
+                          Text &amp; OCR retention (days)
+                        </label>
+                        <div className="flex gap-1">
+                          {[3, 7, 14, 30].map((days) => {
+                            const active =
+                              (draft.dashcam?.textRetentionDays ?? 14) === days;
+                            return (
+                              <button
+                                key={days}
+                                type="button"
+                                onClick={() => {
+                                  setTextRetentionDaysText(String(days));
+                                  commitDraft((prev) => ({
+                                    ...prev,
+                                    dashcam: {
+                                      ...DEFAULT_DASHCAM_SETTINGS,
+                                      ...(prev.dashcam ?? {}),
+                                      textRetentionDays: days,
+                                    },
+                                  }));
+                                }}
+                                className={`rounded px-1.5 py-0.5 text-[9.5px] font-medium transition ${
+                                  active
+                                    ? "bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40"
+                                    : "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200"
+                                }`}
+                              >
+                                {days}d
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <input
+                        id="dashcam-text-retention-days"
+                        type="number"
+                        min={1}
+                        max={365}
+                        value={textRetentionDaysText}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setTextRetentionDaysText(raw);
+                          const parsed = Number(raw);
+                          if (Number.isFinite(parsed) && parsed >= 1) {
+                            commitDraft(
+                              (prev) => ({
+                                ...prev,
+                                dashcam: {
+                                  ...DEFAULT_DASHCAM_SETTINGS,
+                                  ...(prev.dashcam ?? {}),
+                                  textRetentionDays: Math.max(
+                                    1,
+                                    Math.min(365, Math.round(parsed))
                                   ),
                                 },
                               }),
@@ -4968,7 +5128,13 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   vertical
                 >
                   <div className="space-y-2">
-                    <div className="grid grid-cols-2 gap-2">
+                    <div
+                      className={
+                        draft.primaryModel.provider === "embedded"
+                          ? "grid grid-cols-1 gap-2"
+                          : "grid grid-cols-2 gap-2"
+                      }
+                    >
                       <div>
                         <label className={labelClass}>Provider</label>
                         <select
@@ -4991,8 +5157,14 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 baseUrl: defaultBase,
                               },
                             }));
+                            if (provider === "embedded") {
+                              void refreshEmbeddedLlmModels();
+                            }
                           }}
                         >
+                          <option value="embedded">
+                            Built-in Local (Offline · Free)
+                          </option>
                           <option value="openAi">OpenAI</option>
                           <option value="anthropic">Anthropic</option>
                           <option value="gemini">Google Gemini</option>
@@ -5002,84 +5174,339 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           </option>
                         </select>
                       </div>
-                      <div>
-                        <label className={labelClass}>Model ID</label>
-                        <input
-                          className={inputClass}
-                          value={draft.primaryModel.model}
-                          onChange={(e) =>
-                            commitDraft(
-                              (prev) => ({
-                                ...prev,
-                                primaryModel: {
-                                  ...prev.primaryModel,
-                                  model: e.target.value,
-                                },
-                              }),
-                              "debounced"
-                            )
-                          }
-                          onBlur={flushPendingSave}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span className="text-[9.5px] text-slate-500">
-                        Presets:
-                      </span>
-                      {PRIMARY_MODEL_PRESETS[draft.primaryModel.provider].map(
-                        (preset) => {
-                          const active = draft.primaryModel.model === preset;
-                          return (
-                            <button
-                              key={preset}
-                              type="button"
-                              onClick={() =>
-                                commitDraft((prev) => ({
+                      {draft.primaryModel.provider !== "embedded" && (
+                        <div>
+                          <label className={labelClass}>Model ID</label>
+                          <input
+                            className={inputClass}
+                            value={draft.primaryModel.model}
+                            onChange={(e) =>
+                              commitDraft(
+                                (prev) => ({
                                   ...prev,
                                   primaryModel: {
                                     ...prev.primaryModel,
-                                    model: preset,
+                                    model: e.target.value,
                                   },
-                                }))
-                              }
-                              className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] transition ${
-                                active
-                                  ? "border-sky-400/45 bg-sky-500/20 text-sky-100"
-                                  : "border-white/10 bg-white/[0.03] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200"
-                              }`}
-                            >
-                              {preset}
-                            </button>
-                          );
-                        }
+                                }),
+                                "debounced"
+                              )
+                            }
+                            onBlur={flushPendingSave}
+                          />
+                        </div>
                       )}
                     </div>
 
-                    <div>
-                      <label className={labelClass}>
-                        Custom Base URL (optional)
-                      </label>
-                      <input
-                        className={inputClass}
-                        placeholder="http://127.0.0.1:11434 or https://api.openai.com/v1"
-                        value={draft.primaryModel.baseUrl || ""}
-                        onChange={(e) =>
-                          commitDraft(
-                            (prev) => ({
-                              ...prev,
-                              primaryModel: {
-                                ...prev.primaryModel,
-                                baseUrl: e.target.value || null,
-                              },
-                            }),
-                            "debounced"
-                          )
-                        }
-                        onBlur={flushPendingSave}
-                      />
-                    </div>
+                    {draft.primaryModel.provider === "embedded" ? (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className={labelClass}>
+                            Built-in Open-Weight Models (Apache-2.0 · Text-Only)
+                          </label>
+                        </div>
+                        <p className="text-[10px] leading-relaxed text-slate-400">
+                          Runs 100% locally via the bundled{" "}
+                          <code className="font-mono text-slate-300">
+                            llama.cpp
+                          </code>{" "}
+                          Metal worker (0 MB idle RAM). Uses extracted screen
+                          text (OCR/AX/URL) + Dashcam memory instead of raw
+                          screenshots.
+                        </p>
+                        {embeddedLlmError && (
+                          <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[10.5px] text-rose-200">
+                            {embeddedLlmError}
+                          </div>
+                        )}
+                        <div className="space-y-1.5">
+                          {(embeddedLlmModels.length > 0
+                            ? embeddedLlmModels
+                            : [
+                                {
+                                  id: "qwen3.5-0.8b-q4",
+                                  label: "Qwen3.5 0.8B (Ultra-Light, ~508 MB)",
+                                  filename: "Qwen3.5-0.8B-Q4_K_M.gguf",
+                                  sizeMb: 508,
+                                  recommended: false,
+                                  downloaded: false,
+                                  path: "",
+                                },
+                                {
+                                  id: "qwen3.5-2b-q4",
+                                  label: "Qwen3.5 2B (Compact, ~1.2 GB)",
+                                  filename: "Qwen3.5-2B-Q4_K_M.gguf",
+                                  sizeMb: 1222,
+                                  recommended: false,
+                                  downloaded: false,
+                                  path: "",
+                                },
+                                {
+                                  id: "qwen3.5-4b-q4",
+                                  label: "Qwen3.5 4B (Recommended, ~2.6 GB)",
+                                  filename: "Qwen3.5-4B-Q4_K_M.gguf",
+                                  sizeMb: 2614,
+                                  recommended: true,
+                                  downloaded: false,
+                                  path: "",
+                                },
+                              ]
+                          ).map((m) => {
+                            const isSelected = draft.primaryModel.model === m.id;
+                            const isDownloading =
+                              downloadingEmbeddedLlmId === m.id;
+                            const pct =
+                              isDownloading && embeddedLlmProgress?.totalBytes
+                                ? Math.min(
+                                    100,
+                                    Math.round(
+                                      (embeddedLlmProgress.downloadedBytes /
+                                        embeddedLlmProgress.totalBytes) *
+                                        100
+                                    )
+                                  )
+                                : null;
+                            return (
+                              <div
+                                key={m.id}
+                                className={`rounded-lg border px-2.5 py-2 transition ${
+                                  isSelected
+                                    ? "border-sky-400/50 bg-sky-500/10"
+                                    : "border-white/10 bg-black/25 hover:border-white/20"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      commitDraft((prev) => ({
+                                        ...prev,
+                                        primaryModel: {
+                                          ...prev.primaryModel,
+                                          provider: "embedded",
+                                          model: m.id,
+                                          baseUrl: null,
+                                        },
+                                      }))
+                                    }
+                                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                  >
+                                    <span
+                                      className={`h-2.5 w-2.5 shrink-0 rounded-full border ${
+                                        isSelected
+                                          ? "border-sky-300 bg-sky-400"
+                                          : "border-slate-500 bg-transparent"
+                                      }`}
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="truncate text-[11px] font-medium text-slate-100">
+                                        {m.label}
+                                      </div>
+                                      <div className="font-mono text-[9.5px] text-slate-400">
+                                        {m.id} · {m.sizeMb} MB
+                                      </div>
+                                    </div>
+                                  </button>
+
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    {m.downloaded ? (
+                                      <>
+                                        <span className="rounded-full border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-200">
+                                          Ready
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void handleDeleteEmbeddedLlm(m.id)
+                                          }
+                                          title="Delete downloaded weights"
+                                          className="rounded-md p-1 text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300"
+                                        >
+                                          <Trash2 className="h-3 w-3" />
+                                        </button>
+                                      </>
+                                    ) : isDownloading ? (
+                                      <span className="inline-flex items-center gap-1 text-[10px] font-medium text-sky-200">
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                        {pct !== null
+                                          ? `${pct}%`
+                                          : "Downloading…"}
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void handleDownloadEmbeddedLlm(m.id)
+                                        }
+                                        disabled={
+                                          downloadingEmbeddedLlmId !== null
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2 py-1 text-[10px] font-medium text-sky-100 transition hover:bg-sky-500/25 disabled:opacity-50"
+                                      >
+                                        <Download className="h-3 w-3" />
+                                        <span>Download</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                                {isDownloading && (
+                                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                                    <div
+                                      className="h-full rounded-full bg-sky-400 transition-all duration-200"
+                                      style={{
+                                        width: `${pct ?? 12}%`,
+                                      }}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {(() => {
+                          const hasLive = liveProviderModels.length > 0;
+                          const allChoices = hasLive
+                            ? liveProviderModels
+                            : PRIMARY_MODEL_PRESETS[
+                                draft.primaryModel.provider
+                              ];
+                          const q = liveModelsFilter.trim().toLowerCase();
+                          const visibleChoices = q
+                            ? allChoices.filter((m) =>
+                                m.toLowerCase().includes(q)
+                              )
+                            : allChoices;
+                          return (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-[9.5px] font-medium text-slate-400">
+                                    {hasLive
+                                      ? `Available from API (${liveProviderModels.length})`
+                                      : "Presets"}
+                                  </span>
+                                  {hasLive && (
+                                    <span className="rounded-full border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.2 text-[8.5px] font-medium text-emerald-200">
+                                      Live
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void fetchLiveProviderModels(
+                                      draft.primaryModel.provider,
+                                      draft.primaryModel.baseUrl,
+                                      true
+                                    )
+                                  }
+                                  disabled={liveModelsLoading}
+                                  title="Fetch available models from provider API"
+                                  className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] text-slate-300 transition hover:bg-white/[0.09] disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`h-2.5 w-2.5 ${
+                                      liveModelsLoading ? "animate-spin" : ""
+                                    }`}
+                                  />
+                                  <span>
+                                    {liveModelsLoading ? "Loading…" : "Refresh"}
+                                  </span>
+                                </button>
+                              </div>
+
+                              {liveModelsError && !hasLive && (
+                                <p className="text-[9.5px] leading-snug text-slate-400">
+                                  {liveModelsError}
+                                </p>
+                              )}
+
+                              {allChoices.length > 8 && (
+                                <input
+                                  type="text"
+                                  className={inputClass}
+                                  placeholder="Filter available models…"
+                                  value={liveModelsFilter}
+                                  onChange={(e) =>
+                                    setLiveModelsFilter(e.target.value)
+                                  }
+                                />
+                              )}
+
+                              <div className="flex max-h-36 flex-wrap items-center gap-1 overflow-y-auto pr-0.5">
+                                {visibleChoices.length > 0 ? (
+                                  visibleChoices.map((preset) => {
+                                    const active =
+                                      draft.primaryModel.model === preset;
+                                    return (
+                                      <button
+                                        key={preset}
+                                        type="button"
+                                        onClick={() =>
+                                          commitDraft((prev) => ({
+                                            ...prev,
+                                            primaryModel: {
+                                              ...prev.primaryModel,
+                                              model: preset,
+                                            },
+                                          }))
+                                        }
+                                        className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] transition ${
+                                          active
+                                            ? "border-sky-400/45 bg-sky-500/20 text-sky-100"
+                                            : "border-white/10 bg-white/[0.03] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200"
+                                        }`}
+                                      >
+                                        {preset}
+                                      </button>
+                                    );
+                                  })
+                                ) : (
+                                  <span className="text-[9.5px] text-slate-500">
+                                    No matching models — you can still enter any
+                                    Model ID above.
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
+
+                        <div>
+                          <label className={labelClass}>
+                            Custom Base URL (optional)
+                          </label>
+                          <input
+                            className={inputClass}
+                            placeholder="http://127.0.0.1:11434 or https://api.openai.com/v1"
+                            value={draft.primaryModel.baseUrl || ""}
+                            onChange={(e) =>
+                              commitDraft(
+                                (prev) => ({
+                                  ...prev,
+                                  primaryModel: {
+                                    ...prev.primaryModel,
+                                    baseUrl: e.target.value || null,
+                                  },
+                                }),
+                                "debounced"
+                              )
+                            }
+                            onBlur={() => {
+                              flushPendingSave();
+                              void fetchLiveProviderModels(
+                                draft.primaryModel.provider,
+                                draft.primaryModel.baseUrl,
+                                false
+                              );
+                            }}
+                          />
+                        </div>
+                      </>
+                    )}
                   </div>
                 </SettingRow>
               </SettingCard>

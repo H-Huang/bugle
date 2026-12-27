@@ -96,8 +96,10 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             path: dashcam_dir.to_string_lossy().to_string(),
             used_for_local_training: false,
             retention_note: format!(
-                "Rolling {}h / {} MB cap",
-                dashcam_cfg.retention_hours, dashcam_cfg.max_disk_mb
+                "{}h frames · {}d text / {} MB cap",
+                dashcam_cfg.retention_hours,
+                dashcam_cfg.text_retention_days,
+                dashcam_cfg.max_disk_mb
             ),
         },
         DataStoreSummary {

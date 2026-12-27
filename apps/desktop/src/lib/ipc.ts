@@ -67,6 +67,7 @@ import type {
   PermissionStatus,
   PersonalLoraStatus,
   PromptBarVoiceEvent,
+  ProviderKind,
   RecentWindowEntry,
   RecordAssistMode,
   RecordWordCorrectionResult,
@@ -992,6 +993,16 @@ export const api = {
     invoke<AnchorLocalModelStatus>("probe_anchor_local_model"),
   listEmbeddedLlmModels: () =>
     invoke<EmbeddedLlmModelInfo[]>("list_embedded_llm_models"),
+  listProviderModels: (
+    provider: ProviderKind,
+    baseUrl?: string | null,
+    forceRefresh = false
+  ) =>
+    invoke<string[]>("list_provider_models", {
+      provider,
+      baseUrl: baseUrl ?? null,
+      forceRefresh,
+    }),
   downloadEmbeddedLlmModel: (modelId: string) =>
     invoke<EmbeddedLlmModelInfo>("download_embedded_llm_model", { modelId }),
   deleteEmbeddedLlmModel: (modelId: string) =>

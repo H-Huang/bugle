@@ -63,7 +63,6 @@ COMMON_ARGS=(
 
 # Use `lld` inside the container (5x faster & much lower peak RAM than GNU `ld` in small Docker VMs).
 # Auto-scale Cargo build jobs to up to 4 cores (overridable via LINUX_DOCKER_JOBS) while avoiding OOM in tiny VMs.
-# Keep `+fp16` on aarch64 Linux for `candle-core -> gemm-f16`.
 DOCKER_RUSTFLAGS_SETUP='
   if [[ -n "'"${LINUX_DOCKER_JOBS:-}"'" ]]; then
     export CARGO_BUILD_JOBS="'"${LINUX_DOCKER_JOBS:-}"'"
@@ -73,7 +72,7 @@ DOCKER_RUSTFLAGS_SETUP='
   fi
   if [[ "$(uname -m)" == "aarch64" ]]; then
     export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang
-    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld -C target-feature=+fp16"
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
   else
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"

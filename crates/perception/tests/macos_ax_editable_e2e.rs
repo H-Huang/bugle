@@ -9,13 +9,22 @@ import AppKit
 import Foundation
 import WebKit
 
-final class HarnessDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+final class HarnessDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, NSTextFieldDelegate {
     var window: NSWindow!
     var textField: NSTextField!
     var secureField: NSSecureTextField!
     var button: NSButton!
     var webView: WKWebView!
     var webReady = false
+    var submitCount = 0
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            submitCount += 1
+            return true
+        }
+        return false
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let frame = NSRect(x: 80, y: 80, width: 420, height: 260)
@@ -30,6 +39,7 @@ final class HarnessDelegate: NSObject, NSApplicationDelegate, WKNavigationDelega
         let content = window.contentView!
         textField = NSTextField(frame: NSRect(x: 20, y: 210, width: 380, height: 26))
         textField.stringValue = "hello"
+        textField.delegate = self
         content.addSubview(textField)
 
         secureField = NSSecureTextField(frame: NSRect(x: 20, y: 174, width: 380, height: 26))
@@ -77,6 +87,21 @@ final class HarnessDelegate: NSObject, NSApplicationDelegate, WKNavigationDelega
                     case "focus_text":
                         self.window.makeFirstResponder(self.textField)
                         self.emit("OK focus_text")
+                    case "clear_and_focus_text":
+                        self.submitCount = 0
+                        self.textField.stringValue = ""
+                        self.window.makeFirstResponder(self.textField)
+                        if let editor = self.window.fieldEditor(true, for: self.textField) {
+                            editor.selectedRange = NSRange(location: 0, length: 0)
+                        }
+                        self.emit("OK clear_and_focus_text")
+                    case "read_text":
+                        let current = self.textField.currentEditor()?.string ?? self.textField.stringValue
+                        let encoded = (try? JSONSerialization.data(withJSONObject: [current]))
+                            .flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+                        self.emit("TEXT \(encoded)")
+                    case "read_submits":
+                        self.emit("SUBMITS \(self.submitCount)")
                     case "focus_secure":
                         self.window.makeFirstResponder(self.secureField)
                         self.emit("OK focus_secure")
@@ -188,6 +213,159 @@ fn macos_ax_editable_detects_native_password_button_and_contenteditable() {
     run_case(&mut stdin, &mut reader, "focus_secure", Some(false));
     run_case(&mut stdin, &mut reader, "focus_button", Some(false));
     run_case(&mut stdin, &mut reader, "focus_web_editable", Some(true));
+
+    let _ = writeln!(stdin, "quit");
+    let _ = stdin.flush();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&script_path);
+}
+
+fn send_harness_cmd(
+    stdin: &mut std::process::ChildStdin,
+    reader: &mut BufReader<std::process::ChildStdout>,
+    cmd: &str,
+) -> String {
+    writeln!(stdin, "{cmd}").expect("send harness cmd");
+    stdin.flush().expect("flush harness cmd");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read harness reply");
+    line.trim().to_string()
+}
+
+fn poll_harness_text(
+    stdin: &mut std::process::ChildStdin,
+    reader: &mut BufReader<std::process::ChildStdout>,
+    expected: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        let raw = send_harness_cmd(stdin, reader, "read_text");
+        if let Some(json_str) = raw.strip_prefix("TEXT ") {
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(json_str) {
+                if let Some(val) = arr.into_iter().next() {
+                    last = val;
+                    if last == expected {
+                        return last;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    last
+}
+
+fn poll_harness_submits(
+    stdin: &mut std::process::ChildStdin,
+    reader: &mut BufReader<std::process::ChildStdout>,
+    expected: usize,
+    timeout: Duration,
+) -> usize {
+    let deadline = Instant::now() + timeout;
+    let mut last = 0usize;
+    while Instant::now() < deadline {
+        let raw = send_harness_cmd(stdin, reader, "read_submits");
+        if let Some(n) = raw.strip_prefix("SUBMITS ").and_then(|s| s.parse().ok()) {
+            last = n;
+            if last >= expected {
+                return last;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    last
+}
+
+/// Real macOS `CGEvent` keystroke, Unicode tail-replace, and background `CGEventPostToPid`
+/// submit E2E test against an isolated AppKit `NSTextField` harness window.
+///
+/// Run explicitly with Accessibility permission granted to your terminal:
+/// `CARGO_TARGET_DIR=target cargo test -p perception --test macos_ax_editable_e2e macos_live_cgevent_typing_tail_replace_unicode_and_submit_e2e -- --ignored --nocapture`
+#[test]
+#[ignore = "requires macOS desktop session and Accessibility (TCC) permission"]
+fn macos_live_cgevent_typing_tail_replace_unicode_and_submit_e2e() {
+    let perms = perception::check_permissions();
+    assert!(
+        perms.accessibility,
+        "Accessibility permission must be granted to run macos_live_cgevent_typing_tail_replace_unicode_and_submit_e2e"
+    );
+
+    let script_path = std::env::temp_dir().join(format!(
+        "hud_cgevent_actuation_harness_{}.swift",
+        std::process::id()
+    ));
+    std::fs::write(&script_path, SWIFT_HARNESS).expect("write swift harness");
+
+    let mut child = Command::new("/usr/bin/swift")
+        .arg(&script_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn swift harness");
+
+    let mut stdin = child.stdin.take().expect("harness stdin");
+    let stdout = child.stdout.take().expect("harness stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .expect("read READY line from harness");
+    let pid: u32 = ready_line
+        .trim()
+        .strip_prefix("READY ")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected harness READY line: {ready_line:?}"));
+
+    let ack = send_harness_cmd(&mut stdin, &mut reader, "clear_and_focus_text");
+    assert_eq!(ack, "OK clear_and_focus_text");
+    assert_eq!(
+        poll_editable(pid, Some(true), Duration::from_secs(3)),
+        Some(true)
+    );
+
+    // 1. Live CGEvent typing into focused NSTextField
+    assert!(
+        perception::type_text_into_focused_app(Some(pid), "hello world"),
+        "type_text_into_focused_app should succeed"
+    );
+    assert_eq!(
+        poll_harness_text(&mut stdin, &mut reader, "hello world", Duration::from_secs(3)),
+        "hello world"
+    );
+
+    // 2. Live tail-replace backspacing ASCII and injecting multi-byte emoji + CJK
+    assert!(
+        perception::replace_tail_in_focused_app(Some(pid), 5, "🚀 日本語"),
+        "replace_tail_in_focused_app should succeed"
+    );
+    assert_eq!(
+        poll_harness_text(&mut stdin, &mut reader, "hello 🚀 日本語", Duration::from_secs(3)),
+        "hello 🚀 日本語"
+    );
+
+    // 3. Foreground Return submit
+    assert!(
+        perception::press_submit_key_in_app(Some(pid), false, false),
+        "foreground press_submit_key_in_app should succeed"
+    );
+    assert_eq!(
+        poll_harness_submits(&mut stdin, &mut reader, 1, Duration::from_secs(3)),
+        1
+    );
+
+    // 4. Background-only PID-targeted submit (`CGEventPostToPid`)
+    assert!(
+        perception::press_submit_key_in_app(Some(pid), false, true),
+        "background_only press_submit_key_in_app should succeed"
+    );
+    assert_eq!(
+        poll_harness_submits(&mut stdin, &mut reader, 2, Duration::from_secs(3)),
+        2
+    );
 
     let _ = writeln!(stdin, "quit");
     let _ = stdin.flush();

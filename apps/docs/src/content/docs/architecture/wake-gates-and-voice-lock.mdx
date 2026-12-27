@@ -1,18 +1,34 @@
 ---
-title: 3. Wake Guards & Voice Lock
-description: The four-layer funnel that stops background chatter, YouTube speakers, and passwords from waking Whisper.
+title: 2. Wake, Privacy & Safety
+description: The four-layer wake funnel, Owner Voice Lock, Privacy Guard window exclusion, and password-field safety rules.
 ---
 
-**TL;DR:** Always-On stays in ~1% CPU standby and checks **4 quick layers** before waking the GPU. If any layer says "no," Whisper stays completely asleep.
+import { Aside } from "@astrojs/starlight/components";
+import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
+
+<PipelineMiniNav activeId="wake" />
+
+**TL;DR:** Always-On stays in ~1% CPU standby and checks **4 quick layers** before waking the GPU — backed by OS-level **Privacy Guard** rules that block password boxes, private browser windows, and secret leaks before capture ever runs.
 
 ## The 4-Layer Wake Funnel
 
 | Layer | Question it asks | Runs on | Default |
 | --- | --- | --- | --- |
-| **1. Focus Guard** | Is your cursor in a real, non-password text box — and are you at your desk? | OS Accessibility (`<2 ms`) | Always on |
+| **1. Focus & Safety Guard** | Is your cursor in a real, non-password text box — and are you at your desk? | OS Accessibility (`<2 ms`) | Always on |
 | **2. Near-Field Guard** | Was the raw voice close to your mic *(measured **before** volume boost)*? | CPU (`<0.1 ms`) | Always on |
 | **3. Silero Speech Guard** | Is this sustained human speech *(not a click, cough, or fan)*? | CPU (`~1 ms`) | Always on |
 | **4. Owner Voice Lock** | Does the voiceprint match **your** enrolled voice? | Apple Neural Engine (`~1.7 ms`) | Opt-in |
+
+## Privacy Guard & Sensitive-App Protection
+
+Even before a screenshot, OCR pass, or dictation turn runs, Bugle enforces hard safety boundaries:
+
+| Protection | What it blocks | How it works |
+| --- | --- | --- |
+| **Password & Secure Fields** | Password inputs, 1Password, Keychain, macOS Secure Input | Checks `AXSecureTextField` and `IsSecureEventInputEnabled()` before arming voice or injecting keystrokes |
+| **GPU Window Exclusion** | Excluded apps, password managers, Incognito / Private windows | ScreenCaptureKit filters sensitive windows out at the GPU layer before pixels reach memory or disk |
+| **Secret Redaction** | API keys, bearer tokens, private keys, `.env` secrets | Scrubs high-entropy secret patterns out of screen OCR and context before LLM prompts or Dashcam indexing |
+| **AFK & TTS Cooldown** | Away-from-desk audio & Bugle's own spoken replies | Disarms Always-On after 90 s of mouse/keyboard inactivity and pauses for 500 ms after TTS playback |
 
 ## Built-In Guards vs. Owner Voice Lock
 
@@ -20,10 +36,15 @@ description: The four-layer funnel that stops background chatter, YouTube speake
 - **Open office / loud speakers:** Turn on **Owner Voice Lock** in **Settings → Voice** (10-second enrollment). It compares incoming speech against your voiceprint on the Apple Neural Engine (0% Metal GPU cost) and rejects coworkers and YouTube speakers decisively.
 - **Escape hatch:** Manual `⌥Space` still works even if your voice is hoarse (`ownerVoiceLockStrictManual: false` by default).
 
+<Aside type="tip">
+  Need to see every privacy and security guarantee in one place (file permissions, pinned model hashes, and MCP token isolation)? Check the [Settings & Security Reference](/computer-hud/guide/architecture/end-of-turn-and-settings/).
+</Aside>
+
 <details>
   <summary>Under the hood (source files & thresholds)</summary>
 
-  - **Context & eligibility:** `apps/desktop/src-tauri/src/always_on_voice.rs` (`DEFAULT_ALWAYS_ON_AFK_DISARM_SECS = 90 s`, `500 ms` TTS echo cooldown, `AXSecureTextField` exclusion, `STANDBY_WAKE_MIN_SAMPLES = 4_800` / `300 ms`)
+  - **Context & eligibility:** `apps/desktop/src-tauri/src/always_on_voice.rs` (`DEFAULT_ALWAYS_ON_AFK_DISARM_SECS = 90 s`, `500 ms` TTS echo cooldown, `AXSecureTextField` + `IsSecureEventInputEnabled` exclusion, `STANDBY_WAKE_MIN_SAMPLES = 4_800` / `300 ms`)
+  - **Privacy Guard:** `crates/perception/src/privacy.rs` (default password-manager / private-window denylist, ScreenCaptureKit window exclusion IDs, secret pattern redaction)
   - **Pre-AGC near-field gate:** `crates/perception/src/audio.rs` (`check_always_on_raw_near_field` probes on a cloned `MicLevelTracker`; requires `>= 2.4×` floor & `>= 0.16×` learned close speech, tightening to `3.5×` & `0.28×` during system audio playback)
   - **Silero continuity:** `passes_always_on_wake_gate` requires `>= 4` sustained 32 ms frames + 4 consecutive Silero frames `@ 0.45` (`6` `@ 0.55` during speaker playback)
   - **Speaker verification:** `apps/desktop/src-tauri/src/owner_voice.rs` (`CamPlusPlus` 192-D CoreML on ANE, default cosine threshold `0.38`, rival speaker centroid comparison)

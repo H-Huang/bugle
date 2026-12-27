@@ -1,0 +1,53 @@
+---
+import { DOCS_BASE, MINI_NAV_STAGES, MINI_NAV_SURFACES } from "./pipelineData";
+
+interface Props {
+  activeId: "capture" | "wake" | "context" | "stt" | "submit" | "ask" | "record" | "mcp";
+}
+
+const { activeId } = Astro.props;
+---
+
+<nav class="hud-mininav not-content" aria-label="Speaking to Action pipeline navigation">
+  <div class="hud-mininav-row">
+    <a class="hud-mininav-home" href={`${DOCS_BASE}/`}>
+      ← Map
+    </a>
+    <div class="hud-mininav-group" aria-label="Core pipeline stages">
+      {
+        MINI_NAV_STAGES.map((item, idx) => (
+          <>
+            <a
+              href={item.href}
+              class="hud-mininav-pill"
+              data-active={activeId === item.id ? "true" : "false"}
+              aria-current={activeId === item.id ? "page" : undefined}
+              style={`--pill-color: ${item.color};`}
+            >
+              {item.label}
+            </a>
+            {idx < MINI_NAV_STAGES.length - 1 && (
+              <span class="hud-mininav-sep" aria-hidden="true">→</span>
+            )}
+          </>
+        ))
+      }
+    </div>
+    <span class="hud-mininav-divider" aria-hidden="true">|</span>
+    <div class="hud-mininav-group" aria-label="Action surfaces">
+      {
+        MINI_NAV_SURFACES.map((item) => (
+          <a
+            href={item.href}
+            class="hud-mininav-pill hud-mininav-surface"
+            data-active={activeId === item.id ? "true" : "false"}
+            aria-current={activeId === item.id ? "page" : undefined}
+            style={`--pill-color: ${item.color};`}
+          >
+            {item.label}
+          </a>
+        ))
+      }
+    </div>
+  </div>
+</nav>

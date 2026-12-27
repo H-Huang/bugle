@@ -2,7 +2,7 @@
 //!
 //! Keeping non-GUI state machines, migrations, parsers, and formatting/routing helpers in this
 //! lightweight crate lets unit tests build and run in ~1-2s in `target-core` without Tauri,
-//! WebKit, Whisper, Candle, or Metal dependencies.
+//! WebKit, Whisper, llama.cpp, or Metal dependencies.
 
 pub mod dictation_policy;
 pub mod my_data;

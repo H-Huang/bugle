@@ -1,0 +1,25 @@
+[package]
+name = "hud-llm-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Isolated llama.cpp Metal/CPU inference worker binary for Computer HUD's built-in local LLM."
+
+[[bin]]
+name = "computer-hud-llm"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Disable default `openmp` feature so macOS/Linux/Windows binaries never depend on external
+# libomp/libgomp dylibs; llama.cpp uses its native C++ threadpool + Metal GPU offload instead.
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+llama-cpp-2 = { version = "0.1.161", default-features = false }

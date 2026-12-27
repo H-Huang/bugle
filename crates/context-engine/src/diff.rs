@@ -88,6 +88,71 @@ pub fn token_change_ratio(a: &str, b: &str) -> f32 {
     1.0 - (intersection as f32 / union as f32)
 }
 
+/// Extracts only the newly appeared non-boilerplate lines in `curr_text` that were not present
+/// in `prev_text`. Ideal for surfacing transient UI like error toasts, popovers, dropdowns, or
+/// newly printed console lines without repeating thousands of chars of unchanged page chrome.
+pub fn compute_added_lines(prev_text: &str, curr_text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || curr_text.trim().is_empty() {
+        return String::new();
+    }
+    let is_boilerplate = |line: &str| -> bool {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("active app:")
+            || lower.starts_with("window:")
+            || lower.starts_with("url:")
+            || lower == "--- accessibility text ---"
+            || lower == "--- ocr text ---"
+            || lower == "--- selected text ---"
+    };
+    let normalize = |line: &str| -> String {
+        line.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+
+    let prev_lines: HashSet<String> = prev_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_boilerplate(l))
+        .map(normalize)
+        .collect();
+
+    let mut seen_new = HashSet::<String>::new();
+    let mut added: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+
+    for raw in curr_text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_boilerplate(trimmed) {
+            continue;
+        }
+        let norm = normalize(trimmed);
+        if norm.is_empty() || prev_lines.contains(&norm) || !seen_new.insert(norm) {
+            continue;
+        }
+        let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        let sep_len = if added.is_empty() { 0 } else { 1 };
+        if used_chars + sep_len >= max_chars {
+            break;
+        }
+        let remaining = max_chars.saturating_sub(used_chars + sep_len);
+        let mut chars = collapsed.chars();
+        let taken: String = chars.by_ref().take(remaining).collect();
+        if chars.next().is_some() {
+            let trimmed_taken = taken.trim_end();
+            if !trimmed_taken.is_empty() {
+                added.push(format!("{trimmed_taken}…"));
+            }
+            break;
+        }
+        used_chars += sep_len + taken.chars().count();
+        added.push(taken);
+    }
+
+    added.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +230,14 @@ mod tests {
         prev.image_hash = None;
         let curr = sample_snap("Docs", "hello world", 42);
         assert!(detector.has_changed(Some(&prev), &curr));
+    }
+
+    #[test]
+    fn compute_added_lines_extracts_only_transient_new_lines() {
+        let prev = "Active App: Chrome\n--- OCR Text ---\nSettings\nSave\nProfile\n";
+        let curr = "Active App: Chrome\n--- OCR Text ---\nSettings\nSave\nProfile\nError 429: Rate limit exceeded\nRetry in 10s\n";
+        let diff = compute_added_lines(prev, curr, 400);
+        assert_eq!(diff, "Error 429: Rate limit exceeded\nRetry in 10s");
+        assert_eq!(compute_added_lines(curr, curr, 400), "");
     }
 }

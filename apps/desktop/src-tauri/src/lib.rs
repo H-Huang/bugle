@@ -20,10 +20,13 @@ mod ipc_contract_tests;
 #[cfg(test)]
 mod record_mode_e2e_tests;
 #[cfg(test)]
+mod security_and_runtime_tests;
+#[cfg(test)]
 mod tests;
 pub mod tools;
 pub mod updater;
 pub mod voice_flag;
+mod window_state;
 
 pub use dashcam::dev_recorder;
 pub use desktop_core::personal_lora;
@@ -83,7 +86,7 @@ pub(crate) use agent_bus::{
 pub(crate) use anyhow::Result;
 pub(crate) use chrono::{DateTime, Utc};
 pub(crate) use context_engine::{
-    collect_context_snapshot, is_coding_agent_input_window, refine_decision_with_ollama,
+    is_coding_agent_input_window, refine_decision_with_ollama,
     resolve_workspace_subject, retrieve_dashcam_context, route_context_local, window_context_key,
     window_display_label, ChangeDetector, ContextDecision, ContextOverride, ContextRouteInput,
     ContextStore, ContextWindowChoice, DevFlagRow, DevFrictionSignalRow, DevUtteranceRow,
@@ -969,6 +972,7 @@ pub fn run() {
             // Configure native floating HUD window behavior
             if let Some(win) = app.get_webview_window("main") {
                 let cfg = setup_state.settings.read().clone();
+                window_state::restore_main_window_position(&win);
                 apply_window_platform_flags(&handle, &win, &cfg);
             }
 
@@ -1098,6 +1102,11 @@ pub fn run() {
                     }
                 }
             }
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+                if window.label() == "main" =>
+            {
+                window_state::on_main_window_bounds_event(window);
+            }
             tauri::WindowEvent::Moved(pos)
                 if window.label() == crate::anchor_pill::ANCHOR_PILL_WINDOW_LABEL =>
             {
@@ -1223,6 +1232,7 @@ pub fn run() {
             anchor_pill::get_anchor_pill_state,
             anchor_pill::probe_anchor_local_model,
             anchor_pill::list_embedded_llm_models,
+            commands::list_provider_models,
             anchor_pill::download_embedded_llm_model,
             anchor_pill::delete_embedded_llm_model,
             anchor_pill::anchor_pill_set_expanded,
@@ -1256,9 +1266,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| panic!("error while building {}: {e}", shared_types::brand::APP_NAME))
         .run(move |app_handle, event| {
-            #[cfg(not(target_os = "macos"))]
-            let _ = &app_handle;
             match event {
+                tauri::RunEvent::ExitRequested { .. } => {
+                    window_state::flush_main_window_bounds(app_handle);
+                }
                 tauri::RunEvent::Exit => {
                     shutdown_cleanup(&exit_state);
                 }

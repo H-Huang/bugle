@@ -22,6 +22,29 @@ pub(crate) fn collect_now_with_options(
     max_dimension: u32,
     jpeg_quality: u8,
 ) -> Result<(ContextSnapshot, Option<CapturedFrame>, bool)> {
+    let trigger = if force_capture {
+        context_engine::CaptureTrigger::manual()
+    } else {
+        context_engine::CaptureTrigger::poll()
+    };
+    collect_now_with_trigger(
+        state,
+        force_capture,
+        enable_ocr_override,
+        max_dimension,
+        jpeg_quality,
+        &trigger,
+    )
+}
+
+pub(crate) fn collect_now_with_trigger(
+    state: &AppState,
+    force_capture: bool,
+    enable_ocr_override: Option<bool>,
+    max_dimension: u32,
+    jpeg_quality: u8,
+    trigger: &context_engine::CaptureTrigger,
+) -> Result<(ContextSnapshot, Option<CapturedFrame>, bool)> {
     let (privacy, settings_enable_ocr) = {
         let s = state.settings.read();
         (s.privacy.clone(), s.enable_ocr)
@@ -32,12 +55,12 @@ pub(crate) fn collect_now_with_options(
         max_dimension,
         jpeg_quality,
         snapshot_dir: state.store.frames_dir().to_path_buf(),
-        // Bounded disk eviction is managed by ContextStore::prune() so pinned sessions survive.
+        // Bounded disk eviction is managed by ContextStore::prune_tiered() so pinned sessions survive.
         max_saved_files: usize::MAX,
     };
     let ocr = DefaultOcrEngine;
     let detector = ChangeDetector::default();
-    let res = collect_context_snapshot(
+    let res = context_engine::collect_context_snapshot_with_trigger(
         &inspector,
         &capturer,
         &ocr,
@@ -46,6 +69,7 @@ pub(crate) fn collect_now_with_options(
         &detector,
         enable_ocr,
         force_capture,
+        trigger,
     )?;
     if res.perf_tick.total_ms >= context_engine::SLOW_TICK_THRESHOLD_MS {
         tracing::warn!(
@@ -1080,7 +1104,53 @@ pub(crate) fn spawn_route_prompt_with_capture(
 
         match target_cfg.kind {
             AgentTargetKind::DirectVlm => {
+                let api_key = state
+                    .secrets
+                    .get_for_provider(&settings.primary_model.provider);
+                let use_local_embedded = should_use_embedded_local_fallback(
+                    &settings.primary_model.provider,
+                    api_key.as_deref(),
+                );
+
+                // Run local Dashcam memory retrieval (work episodes, Tier-1 RAM UI moments,
+                // SQLite FTS5 & timeline) and (only for vision-capable models) screenshot
+                // base64 encoding concurrently on blocking threads so Tokio async workers
+                // stay unblocked. Text-only local embedded models skip base64 encoding
+                // entirely and omit the "screenshot attached" system prompt claim.
+                let store_for_fts = state.store.clone();
+                let prompt_for_fts = prompt_text.clone();
+                let fts_fut = tokio::task::spawn_blocking(move || {
+                    retrieve_dashcam_context(&store_for_fts, &prompt_for_fts, 2800)
+                });
+                let img_fut = async move {
+                    if !use_local_embedded {
+                        if let Some(f) = frame {
+                            return tokio::task::spawn_blocking(move || {
+                                (Some(f.to_base64()), f.mime_type)
+                            })
+                            .await
+                            .unwrap_or_else(|_| (None, "image/jpeg".to_string()));
+                        }
+                    }
+                    (None, "image/jpeg".to_string())
+                };
+                let (fts_res, (image_base64, image_mime)) = tokio::join!(fts_fut, img_fut);
+
                 let mut combined_user = prompt_text.clone();
+                let mut has_dashcam_memory = false;
+                // Place Dashcam Memory BEFORE raw current-screen OCR so compact local models
+                // (4,800-char prompt budget) never truncate work episodes or recent UI moments
+                // behind a large currently-open webpage or editor buffer.
+                if let Ok(retrieved) = fts_res {
+                    if let Some(mem_block) = retrieved.formatted_block {
+                        has_dashcam_memory = true;
+                        combined_user.push_str("\n\n");
+                        combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
+                            "dashcam_memory",
+                            &mem_block,
+                        ));
+                    }
+                }
                 if !snapshot.combined_text.trim().is_empty() {
                     combined_user.push_str("\n\n[Observed Screen Context]\n");
                     combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
@@ -1120,45 +1190,6 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         &transcript_lines.join("\n"),
                     ));
                 }
-                let api_key = state
-                    .secrets
-                    .get_for_provider(&settings.primary_model.provider);
-                let use_local_embedded = should_use_embedded_local_fallback(
-                    &settings.primary_model.provider,
-                    api_key.as_deref(),
-                );
-
-                // Run local FTS5 Dashcam memory retrieval and (only for vision-capable models)
-                // screenshot base64 encoding concurrently on blocking threads so Tokio async
-                // workers stay unblocked. Text-only local embedded models skip base64 encoding
-                // entirely and omit the "screenshot attached" system prompt claim.
-                let store_for_fts = state.store.clone();
-                let prompt_for_fts = prompt_text.clone();
-                let fts_fut = tokio::task::spawn_blocking(move || {
-                    retrieve_dashcam_context(&store_for_fts, &prompt_for_fts, 2800)
-                });
-                let img_fut = async move {
-                    if !use_local_embedded {
-                        if let Some(f) = frame {
-                            return tokio::task::spawn_blocking(move || {
-                                (Some(f.to_base64()), f.mime_type)
-                            })
-                            .await
-                            .unwrap_or_else(|_| (None, "image/jpeg".to_string()));
-                        }
-                    }
-                    (None, "image/jpeg".to_string())
-                };
-                let (fts_res, (image_base64, image_mime)) = tokio::join!(fts_fut, img_fut);
-                if let Ok(retrieved) = fts_res {
-                    if let Some(mem_block) = retrieved.formatted_block {
-                        combined_user.push_str("\n\n");
-                        combined_user.push_str(&shared_types::redact::wrap_untrusted_context(
-                            "dashcam_memory",
-                            &mem_block,
-                        ));
-                    }
-                }
                 let in_active_meeting =
                     context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
                         .is_some();
@@ -1180,6 +1211,11 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
                     )
                 };
+                if has_dashcam_memory {
+                    effective_system_prompt.push_str(
+                        "\n\nLocal Dashcam Memory (`[Relevant Dashcam Memory]` containing recent Work Episodes, fleeting UI Moments, screen timeline, and transcripts) is attached directly to this message. Use it directly when answering questions about what the user has been working on recently or what happened earlier.",
+                    );
+                }
                 if should_speak {
                     effective_system_prompt.push_str(
                         "\n\nSpoken-reply mode is active: the user is listening aloud so they can understand without reading.\n- Jump straight into the real answer, explanation, or concrete example in 2-4 crisp, natural spoken sentences.\n- NEVER narrate browser chrome or state the obvious ('You're looking at a webpage in Google Chrome...', 'There is a sidebar...', 'If you need help, feel free to ask!').\n- NEVER just reword/parrot a highlighted quote or read back a tab title — actually explain how/why it works or what matters.\n- Avoid raw URLs or code syntax in the opening summary; put any code snippets or deep reference bullets below.",
@@ -1218,12 +1254,18 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     match ensure_embedded_local_model_ready(&state, preferred_model, &card_id).await
                     {
                         Ok(local_model_id) => {
-                            state.set_card_subtitle(&card_id, "Built-in Local AI");
+                            state.set_card_subtitle(
+                                &card_id,
+                                format!("Built-in Local AI · {local_model_id}"),
+                            );
                             let (local_sys, local_user) = build_embedded_local_prompt(
                                 &msg.system_prompt,
                                 &msg.user_text,
-                                4_800,
+                                16_000,
                             );
+                            let local_temp = settings.primary_model.temperature.clamp(0.0, 1.0);
+                            let local_max_tokens =
+                                settings.primary_model.max_tokens.clamp(128, 1536);
                             let cancel_flag = Arc::new(AtomicBool::new(false));
                             let _cancel_guard = CancelFlagOnDrop(cancel_flag.clone());
                             let think_filter =
@@ -1233,8 +1275,8 @@ pub(crate) fn spawn_route_prompt_with_capture(
                                 &local_model_id,
                                 &local_sys,
                                 &local_user,
-                                0.3,
-                                640,
+                                local_temp,
+                                local_max_tokens,
                                 cancel_flag,
                                 move |delta| {
                                     let visible = filter_delta.lock().push(delta);
@@ -1393,12 +1435,18 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     match ensure_embedded_local_model_ready(&state, preferred_model, &card_id).await
                     {
                         Ok(local_model_id) => {
-                            state.set_card_subtitle(&card_id, "Built-in Local AI");
+                            state.set_card_subtitle(
+                                &card_id,
+                                format!("Built-in Local AI · {local_model_id}"),
+                            );
                             let (local_sys, local_user) = build_embedded_local_prompt(
                                 &msg.system_prompt,
                                 &msg.user_text,
-                                4_800,
+                                16_000,
                             );
+                            let local_temp = settings.primary_model.temperature.clamp(0.0, 1.0);
+                            let local_max_tokens =
+                                settings.primary_model.max_tokens.clamp(128, 1536);
                             let cancel_flag = Arc::new(AtomicBool::new(false));
                             let _cancel_guard = CancelFlagOnDrop(cancel_flag.clone());
                             let think_filter =
@@ -1408,8 +1456,8 @@ pub(crate) fn spawn_route_prompt_with_capture(
                                 &local_model_id,
                                 &local_sys,
                                 &local_user,
-                                0.3,
-                                640,
+                                local_temp,
+                                local_max_tokens,
                                 cancel_flag,
                                 move |delta| {
                                     let visible = filter_delta.lock().push(delta);
@@ -2092,15 +2140,26 @@ pub(crate) fn build_embedded_local_prompt(
     max_user_chars: usize,
 ) -> (String, String) {
     let system = format!(
-        "{base_system_prompt}\n\nNote: You are running locally on-device using extracted screen text (OCR, accessibility tree, active app, and URL) rather than raw screenshot pixels. Answer directly from the observed screen text and user question, and stay concise."
+        "{base_system_prompt}\n\nNote: You are running locally on-device using extracted screen text (OCR, accessibility tree, active app, URL) and attached local Dashcam memory (work episodes, recent UI moments, timeline, and transcripts) rather than raw screenshot pixels. Answer directly from the attached memory, observed screen text, and user question, and stay concise."
     );
     let trimmed = user_text.trim();
-    if trimmed.chars().count() <= max_user_chars {
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max_user_chars {
         return (system, trimmed.to_string());
     }
-    let mut out: String = trimmed.chars().take(max_user_chars).collect();
-    out.push_str("\n…[truncated for local model context]");
-    (system, out)
+    // Preserve both head (user question + active screen context) and tail (Dashcam memory /
+    // recent transcript excerpts) instead of blindly dropping trailing context.
+    let head_keep = (max_user_chars * 3) / 5;
+    let tail_keep = max_user_chars.saturating_sub(head_keep);
+    let head: String = trimmed.chars().take(head_keep).collect();
+    let tail: String = trimmed
+        .chars()
+        .skip(total_chars.saturating_sub(tail_keep))
+        .collect();
+    (
+        system,
+        format!("{head}\n…[middle truncated for local model context]…\n{tail}"),
+    )
 }
 
 async fn ensure_embedded_local_model_ready(
@@ -2283,10 +2342,12 @@ mod local_fallback_tests {
         assert!(sys.contains("extracted screen text"));
         assert_eq!(short_user, "What is on screen?");
 
-        let long_input = "a".repeat(250);
+        let long_input = format!("HEAD_QUERY {} TAIL_MEMORY", "a".repeat(250));
         let (_, truncated) = build_embedded_local_prompt("Be helpful.", &long_input, 80);
-        assert!(truncated.ends_with("…[truncated for local model context]"));
-        assert!(truncated.chars().count() < 130);
+        assert!(truncated.starts_with("HEAD_QUERY"));
+        assert!(truncated.ends_with("TAIL_MEMORY"));
+        assert!(truncated.contains("…[middle truncated for local model context]…"));
+        assert!(truncated.chars().count() < 140);
     }
 
     #[test]

@@ -20,9 +20,13 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 echo "==> Building ${PRODUCT_NAME}.app ($MODE, id=$BUNDLE_ID, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
 if [[ "$MODE" == "release" ]]; then
+  cargo build --release -p hud-llm-worker --bin computer-hud-llm
+  LLM_WORKER_BIN="$ROOT_DIR/target/release/computer-hud-llm"
   pnpm --filter desktop tauri build --bundles app
   APP_PATH="$ROOT_DIR/target/release/bundle/macos/${PRODUCT_NAME}.app"
 else
+  cargo build -p hud-llm-worker --bin computer-hud-llm
+  LLM_WORKER_BIN="$ROOT_DIR/target/debug/computer-hud-llm"
   pnpm --filter desktop tauri build --debug --bundles app \
     --config "{\"productName\":\"${PRODUCT_NAME}\",\"identifier\":\"${BUNDLE_ID}\"}"
   APP_PATH="$ROOT_DIR/target/debug/bundle/macos/${PRODUCT_NAME}.app"
@@ -30,6 +34,15 @@ fi
 
 if [[ ! -d "$APP_PATH" ]]; then
   echo "Error: expected app bundle not found at $APP_PATH" >&2
+  exit 1
+fi
+
+if [[ -f "$LLM_WORKER_BIN" ]]; then
+  echo "==> Bundling computer-hud-llm worker into ${APP_PATH}/Contents/MacOS/"
+  cp "$LLM_WORKER_BIN" "${APP_PATH}/Contents/MacOS/computer-hud-llm"
+  chmod +x "${APP_PATH}/Contents/MacOS/computer-hud-llm"
+else
+  echo "Error: expected LLM worker binary not found at $LLM_WORKER_BIN" >&2
   exit 1
 fi
 

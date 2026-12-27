@@ -83,13 +83,17 @@ pub fn spawn_dashcam_pruner(state: AppState) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         loop {
-            let (retention_hours, max_disk_mb) = {
+            let (retention_hours, text_retention_days, max_disk_mb) = {
                 let s = state.settings.read();
-                (s.dashcam.retention_hours, s.dashcam.max_disk_mb)
+                (
+                    s.dashcam.retention_hours,
+                    s.dashcam.text_retention_days,
+                    s.dashcam.max_disk_mb,
+                )
             };
             let store = state.store.clone();
             let report = tokio::task::spawn_blocking(move || {
-                store.prune(retention_hours, max_disk_mb)
+                store.prune_tiered(retention_hours, text_retention_days, max_disk_mb)
             })
             .await;
             if let Ok(rep) = report {
@@ -323,6 +327,7 @@ mod tests {
         assert!(!parsed.dashcam.paused);
         assert!(parsed.dashcam.auto_system_audio);
         assert_eq!(parsed.dashcam.retention_hours, 4);
+        assert_eq!(parsed.dashcam.text_retention_days, 14);
         assert_eq!(parsed.dashcam.max_disk_mb, 500);
         assert!(parsed
             .dashcam
