@@ -143,10 +143,16 @@ export function MyDataTab({
   useEffect(() => {
     if (!highlightedSettingId) return;
     const raf = window.requestAnimationFrame(() => {
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(highlightedSettingId)
+          : highlightedSettingId;
       const target = document.querySelector<HTMLElement>(
-        `[data-setting-id="${CSS.escape ? CSS.escape(highlightedSettingId) : highlightedSettingId}"]`
+        `[data-setting-id="${escaped}"]`
       );
-      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (target && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
     });
     return () => window.cancelAnimationFrame(raf);
   }, [highlightedSettingId]);
