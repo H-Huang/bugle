@@ -119,6 +119,7 @@ export function MyDataTab({
   const [clearingId, setClearingId] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [accountPreviewTick, setAccountPreviewTick] = useState(0);
   const confirmTimerRef = useRef<number | null>(null);
   const timelineReqIdRef = useRef(0);
 
@@ -655,13 +656,13 @@ export function MyDataTab({
         draft={draft}
         commitDraft={commitDraft}
         onOpenPath={(p) => void handleOpenPath(p)}
-        refreshSignal={refreshTick}
+        refreshSignal={refreshTick + accountPreviewTick}
       />
 
       {/* Structured Work Episodes & Ordered Event Traces */}
       <WorkTracesViewer
         refreshSignal={refreshTick}
-        onShareStateChanged={() => setRefreshTick((t) => t + 1)}
+        onShareStateChanged={() => setAccountPreviewTick((t) => t + 1)}
       />
 
       {/* Unified memory.db Friction Analytics & Table Explorer */}

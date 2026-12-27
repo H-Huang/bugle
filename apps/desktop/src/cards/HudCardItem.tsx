@@ -1066,6 +1066,8 @@ export const HudCardItem = memo(function HudCardItem({
                     clickCount: fastAction.clickCount ?? 1,
                     label: fastAction.label,
                   });
+                } catch {
+                  // Backend emits updated error status card on failure; avoid unhandled rejection.
                 } finally {
                   setClickingFastAction(false);
                 }

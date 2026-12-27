@@ -165,6 +165,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     }
   };
 
+  const playWav = wavPlayback.play;
   const handleFinishTest = useCallback(async () => {
     if (captureModeRef.current !== "test") return;
     captureModeRef.current = "saving";
@@ -174,7 +175,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
       const res = await api.testOwnerVoiceMatch();
       setTestResult(res);
       if (res.playbackWavBase64) {
-        wavPlayback.play(res.playbackWavBase64, "test");
+        playWav(res.playbackWavBase64, "test");
       }
     } catch (err) {
       setFeedback({
@@ -185,7 +186,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
       captureModeRef.current = "idle";
       setCaptureMode("idle");
     }
-  }, [wavPlayback]);
+  }, [playWav]);
 
   useEffect(() => {
     if (captureMode !== "test") {

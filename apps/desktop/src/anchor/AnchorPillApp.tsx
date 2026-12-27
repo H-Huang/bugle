@@ -322,22 +322,30 @@ export default function AnchorPillApp({
   const handleExpandAmbient = useCallback(async () => {
     if (!payload) return;
     const reqEpoch = ++stateEpochRef.current;
-    if (payload.answerMarkdown.trim().length > 0 && payload.cached) {
-      const next = await api.anchorPillSetExpanded(true, false);
-      if (next && stateEpochRef.current === reqEpoch) setPayload(next);
-    } else {
-      const next = await api.anchorPillAsk({
-        question: payload.primaryQuestion,
-        lens: "ambient",
-      });
-      if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+    try {
+      if (payload.answerMarkdown.trim().length > 0 && payload.cached) {
+        const next = await api.anchorPillSetExpanded(true, false);
+        if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+      } else {
+        const next = await api.anchorPillAsk({
+          question: payload.primaryQuestion,
+          lens: "ambient",
+        });
+        if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+      }
+    } catch {
+      // Ignore transient IPC error if the pill was dismissed mid-request.
     }
   }, [payload]);
 
   const handleCollapse = useCallback(async () => {
     const reqEpoch = ++stateEpochRef.current;
-    const next = await api.anchorPillSetExpanded(false, false);
-    if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+    try {
+      const next = await api.anchorPillSetExpanded(false, false);
+      if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+    } catch {
+      // Ignore transient IPC error.
+    }
   }, []);
 
   const handleExplainSelection = useCallback(async () => {
@@ -347,8 +355,12 @@ export default function AnchorPillApp({
     const question =
       payload.primaryQuestion.trim() ||
       (sel ? `Explain "${sel}"` : "Explain this");
-    const next = await api.anchorPillAsk({ question, lens: "explain" });
-    if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+    try {
+      const next = await api.anchorPillAsk({ question, lens: "explain" });
+      if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+    } catch {
+      // Ignore transient IPC error.
+    }
   }, [payload]);
 
   const handleAskQuestion = useCallback(
@@ -357,8 +369,12 @@ export default function AnchorPillApp({
       if (!trimmed) return;
       setCustomInput("");
       const reqEpoch = ++stateEpochRef.current;
-      const next = await api.anchorPillAsk({ question: trimmed, lens });
-      if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+      try {
+        const next = await api.anchorPillAsk({ question: trimmed, lens });
+        if (next && stateEpochRef.current === reqEpoch) setPayload(next);
+      } catch {
+        // Ignore transient IPC error.
+      }
     },
     []
   );

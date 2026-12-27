@@ -148,4 +148,27 @@ describe("UpdatesPanel", () => {
       });
     });
   });
+
+  it("unchecking prereleases fetches stable-only releases without overwriting with prereleases", async () => {
+    render(
+      <UpdatesPanel
+        settings={createDefaultSettings()}
+        onUpdateSettings={vi.fn()}
+      />
+    );
+
+    await screen.findByText(/Installed Version: v0\.1\.0/);
+    expect(mockApi.listAvailableReleases).toHaveBeenCalledTimes(1);
+    expect(mockApi.listAvailableReleases).toHaveBeenLastCalledWith(true);
+
+    const checkbox = screen.getByRole("checkbox", {
+      name: /Show Beta & Nightly prereleases/i,
+    });
+    fireEvent.click(checkbox);
+
+    await waitFor(() => {
+      expect(mockApi.listAvailableReleases).toHaveBeenCalledTimes(2);
+    });
+    expect(mockApi.listAvailableReleases).toHaveBeenLastCalledWith(false);
+  });
 });

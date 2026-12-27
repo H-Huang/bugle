@@ -695,6 +695,7 @@ describe("MyDataTab", () => {
     expect(steps[1]).toHaveTextContent("dictation");
 
     // Approve episode for future workflow/model training.
+    const callsBeforeApprove = mockApi.listMyDataWorkEpisodes.mock.calls.length;
     await user.click(within(detail).getByRole("button", { name: /Approve/i }));
     await waitFor(() => {
       expect(mockApi.setWorkEpisodeShareState).toHaveBeenCalledWith(
@@ -702,6 +703,15 @@ describe("MyDataTab", () => {
         "approved"
       );
     });
+    // Expanded episode detail must remain intact (not wiped to "No trace steps")
+    // and listMyDataWorkEpisodes must refresh once rather than double-fetching.
+    const stepsAfterApprove = await within(
+      screen.getByTestId("work-episode-detail")
+    ).findAllByTestId("work-event-step");
+    expect(stepsAfterApprove).toHaveLength(2);
+    expect(mockApi.listMyDataWorkEpisodes.mock.calls.length).toBe(
+      callsBeforeApprove + 1
+    );
   });
 
   it("gates trace opt-in and export behind a connected account userId", async () => {

@@ -135,6 +135,7 @@ export function MemoryDbInspector({
   const [inspectorError, setInspectorError] = useState<string | null>(null);
 
   const tableReqRef = useRef(0);
+  const analyticsReqRef = useRef(0);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -144,8 +145,11 @@ export function MemoryDbInspector({
   }, [searchText]);
 
   const loadAnalytics = useCallback(async (days: number) => {
+    const reqId = ++analyticsReqRef.current;
     if (typeof api.getMyDataFrictionAnalytics !== "function") {
-      setAnalyticsLoading(false);
+      if (reqId === analyticsReqRef.current) {
+        setAnalyticsLoading(false);
+      }
       return;
     }
     setAnalyticsLoading(true);
@@ -154,13 +158,19 @@ export function MemoryDbInspector({
         sinceDays: days,
         recentLimit: 10,
       });
-      setTelemetry(next);
+      if (reqId === analyticsReqRef.current) {
+        setTelemetry(next);
+      }
     } catch (err) {
-      setInspectorError(
-        err instanceof Error ? err.message : String(err ?? "Failed to load DB analytics")
-      );
+      if (reqId === analyticsReqRef.current) {
+        setInspectorError(
+          err instanceof Error ? err.message : String(err ?? "Failed to load DB analytics")
+        );
+      }
     } finally {
-      setAnalyticsLoading(false);
+      if (reqId === analyticsReqRef.current) {
+        setAnalyticsLoading(false);
+      }
     }
   }, []);
 
