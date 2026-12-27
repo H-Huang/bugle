@@ -194,7 +194,7 @@ pub async fn freeze_flag_snapshot(
         }
     };
 
-    let record_transcripts = if mirror_record {
+    let record_transcripts = if mirror_record && !privacy_paused {
         let mut recent = state.store.recent_transcripts(24);
         recent.reverse();
         recent
@@ -214,8 +214,16 @@ pub async fn freeze_flag_snapshot(
     };
 
     let settings = state.settings.read().clone();
-    let window = state.focused_window.read().clone();
-    let logs_snapshot = snapshot_recent_logs();
+    let window = if privacy_paused {
+        None
+    } else {
+        state.focused_window.read().clone()
+    };
+    let logs_snapshot = if privacy_paused {
+        String::new()
+    } else {
+        snapshot_recent_logs()
+    };
     let frozen_audio_seconds = raw_pcm_16k
         .as_ref()
         .or(fallback_proc_pcm_16k.as_ref())

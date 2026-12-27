@@ -2657,6 +2657,15 @@ mod tests {
             extract_url_domain(Some("https://user:secret@github.com:443/org/repo?token=xyz#top")),
             Some("github.com".to_string())
         );
+        // Query and fragment delimiters without a trailing `/` must never leak tokens into url_domain.
+        assert_eq!(
+            extract_url_domain(Some("https://app.example.com?token=secret123")),
+            Some("app.example.com".to_string())
+        );
+        assert_eq!(
+            extract_url_domain(Some("https://app.example.com#access_token=abc")),
+            Some("app.example.com".to_string())
+        );
         assert_eq!(extract_url_domain(Some("not-a-url")), None);
 
         let store = ContextStore::default();

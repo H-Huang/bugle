@@ -158,7 +158,10 @@ pub fn extract_url_domain(raw_url: Option<&str>) -> Option<String> {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(trimmed);
-    let authority = without_scheme.split('/').next().unwrap_or("");
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
     // Drop optional `user:pass@` prefix.
     let host_port = authority
         .rsplit_once('@')

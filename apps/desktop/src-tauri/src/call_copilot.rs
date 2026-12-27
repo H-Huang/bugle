@@ -1840,10 +1840,12 @@ pub(crate) async fn abort_active_mic_dictation_for_call(state: &AppState) {
         let cid = prev.card_id.lock().clone();
         let typed = prev.typed_text.lock().clone();
         let engine_snap = prev.engine_snapshot.lock().clone();
-        let _ = prev
-            .trace_recorder
-            .lock()
-            .flush_to_disk("preempted_by_call_mic", &engine_snap, None, None);
+        if !crate::dictation::is_dictation_privacy_paused(state) {
+            let _ = prev
+                .trace_recorder
+                .lock()
+                .flush_to_disk("preempted_by_call_mic", &engine_snap, None, None);
+        }
         if typed.trim().is_empty() {
             state.dismiss_card(&cid);
         } else {
@@ -2001,7 +2003,11 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
                 state_drain.call_session.lock().finish_drain(sid);
             });
         }
-        state.call_interim_abort.store(false, Ordering::SeqCst);
+        if state.dictation_priority_count.load(Ordering::SeqCst) == 0
+            && state.call_final_inflight.load(Ordering::SeqCst) == 0
+        {
+            state.call_interim_abort.store(false, Ordering::SeqCst);
+        }
         emit_call_interim(state, TranscriptSpeaker::System, String::new(), None);
         emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
         emit_call_state(state, 0.0, None);
@@ -2180,7 +2186,11 @@ pub(crate) async fn stop_dashcam_background_audio_internal(state: &AppState) {
             state_drain.call_session.lock().finish_drain(sid);
         });
     }
-    state.call_interim_abort.store(false, Ordering::SeqCst);
+    if state.dictation_priority_count.load(Ordering::SeqCst) == 0
+        && state.call_final_inflight.load(Ordering::SeqCst) == 0
+    {
+        state.call_interim_abort.store(false, Ordering::SeqCst);
+    }
     emit_call_interim(state, TranscriptSpeaker::System, String::new(), None);
     let _ = crate::dashcam::emit_dashcam_status(state);
 }

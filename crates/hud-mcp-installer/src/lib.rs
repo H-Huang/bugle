@@ -418,6 +418,97 @@ fn strip_toml_inline_comment(line: &str) -> &str {
     line.trim_end()
 }
 
+fn strip_fenced_marker_pair(raw: &str, start_marker: &str, end_marker: &str) -> String {
+    let mut cleaned = raw.to_string();
+    while let Some(start) = cleaned.find(start_marker) {
+        let search_from = start + start_marker.len();
+        let Some(rel_end) = cleaned[search_from..].find(end_marker) else {
+            break;
+        };
+        let after_end = search_from + rel_end + end_marker.len();
+        let before = cleaned[..start].trim_end_matches('\n');
+        let after = cleaned[after_end..].trim_start_matches('\n');
+        cleaned = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => format!("{after}\n"),
+            (false, true) => format!("{before}\n"),
+            (false, false) => format!("{before}\n\n{after}\n"),
+        };
+    }
+    cleaned
+}
+
+fn is_toml_table_header_line(code: &str, bracket_depth: i32) -> bool {
+    bracket_depth == 0
+        && code.starts_with('[')
+        && code.ends_with(']')
+        && !code.contains('=')
+        && !code.contains(',')
+}
+
+fn update_toml_array_depth(code: &str, depth: &mut i32) {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in code.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' => *depth += 1,
+            ']' => *depth = (*depth - 1).max(0),
+            _ => {}
+        }
+    }
+}
+
+fn parse_toml_string_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn strip_codex_computer_hud_sections(raw: &str) -> String {
     let keys = all_mcp_server_keys();
     // 1. Strip fenced block(s) for current and legacy MCP keys if present
@@ -425,28 +516,16 @@ fn strip_codex_computer_hud_sections(raw: &str) -> String {
     for key in &keys {
         let start_marker = toml_marker_start_for(key);
         let end_marker = toml_marker_end_for(key);
-        while let (Some(start), Some(end)) = (cleaned.find(&start_marker), cleaned.find(&end_marker)) {
-            if end < start {
-                break;
-            }
-            let after_end = end + end_marker.len();
-            let before = cleaned[..start].trim_end_matches('\n');
-            let after = cleaned[after_end..].trim_start_matches('\n');
-            cleaned = match (before.is_empty(), after.is_empty()) {
-                (true, true) => String::new(),
-                (true, false) => format!("{after}\n"),
-                (false, true) => format!("{before}\n"),
-                (false, false) => format!("{before}\n\n{after}\n"),
-            };
-        }
+        cleaned = strip_fenced_marker_pair(&cleaned, &start_marker, &end_marker);
     }
 
     // 2. Also strip any unfenced `[mcp_servers.<key>]` / `[mcp_servers.<key>.env]` tables
     let mut out_lines: Vec<&str> = Vec::new();
     let mut skipping = false;
+    let mut array_depth = 0i32;
     for line in cleaned.lines() {
         let code = strip_toml_inline_comment(line).trim();
-        if code.starts_with('[') && code.ends_with(']') {
+        if is_toml_table_header_line(code, array_depth) {
             let header = code.trim_matches(|c| c == '[' || c == ']').trim();
             skipping = keys.iter().any(|key| {
                 header == format!("mcp_servers.{key}")
@@ -454,6 +533,8 @@ fn strip_codex_computer_hud_sections(raw: &str) -> String {
                     || header.starts_with(&format!("mcp_servers.{key}."))
                     || header.starts_with(&format!("mcp_servers.\"{key}\"."))
             });
+        } else {
+            update_toml_array_depth(code, &mut array_depth);
         }
         if !skipping {
             out_lines.push(line);
@@ -490,13 +571,14 @@ fn inspect_existing_codex_toml_entry(
     let mut found_section = false;
     let mut cmd = String::new();
     let mut configured_port = String::new();
+    let mut array_depth = 0i32;
 
     for line in raw.lines() {
         let code = strip_toml_inline_comment(line).trim();
         if code.is_empty() {
             continue;
         }
-        if code.starts_with('[') && code.ends_with(']') {
+        if is_toml_table_header_line(code, array_depth) {
             let header = code.trim_matches(|c| c == '[' || c == ']').trim();
             in_main = header == main_bare || header == main_quoted;
             in_env = header == env_bare || header == env_quoted;
@@ -505,15 +587,18 @@ fn inspect_existing_codex_toml_entry(
             }
             continue;
         }
-        if let Some((k, v)) = code.split_once('=') {
-            let key = k.trim();
-            let val = v.trim().trim_matches('"').trim_matches('\'');
-            if in_main && key == "command" {
-                cmd = val.to_string();
-            } else if in_env && key == "COMPUTER_HUD_PORT" {
-                configured_port = val.to_string();
+        if array_depth == 0 {
+            if let Some((k, v)) = code.split_once('=') {
+                let key = k.trim();
+                let val = parse_toml_string_value(v);
+                if in_main && key == "command" {
+                    cmd = val;
+                } else if in_env && key == "COMPUTER_HUD_PORT" {
+                    configured_port = val;
+                }
             }
         }
+        update_toml_array_depth(code, &mut array_depth);
     }
 
     if !found_section || cmd.is_empty() {
@@ -763,20 +848,7 @@ fn strip_fenced_markdown_block(raw: &str) -> String {
     for key in all_mcp_server_keys() {
         let start_marker = rule_marker_start_for(key);
         let end_marker = rule_marker_end_for(key);
-        while let (Some(start), Some(end)) = (cleaned.find(&start_marker), cleaned.find(&end_marker)) {
-            if end < start {
-                break;
-            }
-            let after_end = end + end_marker.len();
-            let before = cleaned[..start].trim_end_matches('\n');
-            let after = cleaned[after_end..].trim_start_matches('\n');
-            cleaned = match (before.is_empty(), after.is_empty()) {
-                (true, true) => String::new(),
-                (true, false) => format!("{after}\n"),
-                (false, true) => format!("{before}\n"),
-                (false, false) => format!("{before}\n\n{after}\n"),
-            };
-        }
+        cleaned = strip_fenced_marker_pair(&cleaned, &start_marker, &end_marker);
     }
     cleaned
 }
@@ -1203,6 +1275,61 @@ command = "/usr/local/bin/other"
         assert!(!stripped.contains(&format!("[mcp_servers.{srv}] # live section")));
         assert!(!stripped.contains("COMPUTER_HUD_PORT"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fenced_stripping_handles_stray_earlier_end_marker_and_toml_unescapes_windows_path() {
+        let key = brand::MCP_SERVER_NAME;
+        let start = rule_marker_start_for(key);
+        let end = rule_marker_end_for(key);
+        let md = format!("stray {end}\n\nkeep before\n{start}\nmanaged body\n{end}\nkeep after\n");
+        let stripped = strip_fenced_markdown_block(&md);
+        assert!(!stripped.contains("managed body"));
+        assert!(stripped.contains("keep before"));
+        assert!(stripped.contains("keep after"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "computer-hud-codex-win-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                r#"
+[mcp_servers.{key}]
+command = "C:\\Program Files\\Bugle\\bugle-mcp.exe"
+args = [
+  "--stdio",
+  "[not-a-header]"
+]
+
+[mcp_servers.{key}.env]
+COMPUTER_HUD_PORT = "38421"
+
+[other]
+enabled = true
+"#
+            ),
+        )
+        .unwrap();
+        let (configured, needs_update) = inspect_existing_codex_toml_entry(
+            &cfg,
+            38421,
+            r"C:\Program Files\Bugle\bugle-mcp.exe",
+            true,
+        );
+        assert!(configured);
+        assert!(
+            !needs_update,
+            "escaped Windows path in TOML must match unescaped expected_binary_path"
+        );
+        let cleaned = strip_codex_computer_hud_sections(&std::fs::read_to_string(&cfg).unwrap());
+        assert!(!cleaned.contains("bugle-mcp.exe"));
+        assert!(!cleaned.contains("[not-a-header]"));
+        assert!(cleaned.contains("[other]"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

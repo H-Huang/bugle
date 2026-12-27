@@ -873,10 +873,6 @@ pub(crate) async fn start_personal_lora_training(
         .personal_lora
         .try_begin_launch()
         .ok_or_else(|| "Personal LoRA training is already running.".to_string())?;
-    let trainer = personal_lora::discover_trainer_command().ok_or_else(|| {
-        "Standalone trainer (`tools/whisper-lora` + `uv` or `whisper-lora` on PATH) was not found."
-            .to_string()
-    })?;
 
     let mut args = vec![
         "background".to_string(),
@@ -896,16 +892,28 @@ pub(crate) async fn start_personal_lora_training(
         args.push("--force".to_string());
     }
 
-    let child = trainer
-        .build_command(&args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to start personal LoRA trainer: {e}"))?;
+    let child = tokio::task::spawn_blocking(move || -> Result<std::process::Child, String> {
+        let trainer = personal_lora::discover_trainer_command().ok_or_else(|| {
+            "Standalone trainer (`tools/whisper-lora` + `uv` or `whisper-lora` on PATH) was not found."
+                .to_string()
+        })?;
+        trainer
+            .build_command(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to start personal LoRA trainer: {e}"))
+    })
+    .await
+    .map_err(|e| format!("trainer launch worker error: {e}"))??;
     let pid = child.id();
     launch_guard.commit_pid(pid);
 
-    let initial_status = current_personal_lora_status(state.inner());
+    let st_status = state.inner().clone();
+    let initial_status =
+        tokio::task::spawn_blocking(move || current_personal_lora_status(&st_status))
+            .await
+            .map_err(|e| format!("trainer status worker error: {e}"))?;
     let _ = app.emit("personal-lora-status", &initial_status);
 
     let st_bg = state.inner().clone();
@@ -938,8 +946,12 @@ pub(crate) async fn start_personal_lora_training(
                 );
             }
         }
-        let updated = current_personal_lora_status(&st_bg);
-        let _ = app_bg.emit("personal-lora-status", &updated);
+        let st_done = st_bg.clone();
+        if let Ok(updated) =
+            tokio::task::spawn_blocking(move || current_personal_lora_status(&st_done)).await
+        {
+            let _ = app_bg.emit("personal-lora-status", &updated);
+        }
     });
 
     Ok(initial_status)
@@ -950,8 +962,13 @@ pub(crate) async fn cancel_personal_lora_training(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<personal_lora::PersonalLoraStatus, String> {
-    state.personal_lora.cancel_active();
-    let updated = current_personal_lora_status(state.inner());
+    let st = state.inner().clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        st.personal_lora.cancel_active();
+        current_personal_lora_status(&st)
+    })
+    .await
+    .map_err(|e| format!("cancel trainer worker error: {e}"))?;
     let _ = app.emit("personal-lora-status", &updated);
     Ok(updated)
 }
@@ -964,10 +981,13 @@ pub(crate) async fn set_personal_lora_schedule(
     include_dev_recorder: Option<bool>,
 ) -> Result<personal_lora::PersonalLoraStatus, String> {
     let inc_dev = include_dev_recorder.unwrap_or(false);
-    tokio::task::spawn_blocking(move || personal_lora::run_schedule_command(enabled, inc_dev))
-        .await
-        .map_err(|e| format!("schedule worker error: {e}"))??;
-    let updated = current_personal_lora_status(state.inner());
+    let st = state.inner().clone();
+    let updated = tokio::task::spawn_blocking(move || -> Result<personal_lora::PersonalLoraStatus, String> {
+        personal_lora::run_schedule_command(enabled, inc_dev)?;
+        Ok(current_personal_lora_status(&st))
+    })
+    .await
+    .map_err(|e| format!("schedule worker error: {e}"))??;
     let _ = app.emit("personal-lora-status", &updated);
     Ok(updated)
 }
@@ -1065,6 +1085,7 @@ pub(crate) async fn flag_dictation_drop(
     card_id: String,
     expected_note: Option<String>,
     corrected_text: Option<String>,
+    feedback_tags: Option<Vec<String>>,
 ) -> Result<DictationReproSummary, String> {
     let (card_text, original_raw_text, clip_id) = {
         let guard = state.cards.read();
@@ -1177,6 +1198,13 @@ pub(crate) async fn flag_dictation_drop(
 
     let card_id_bg = card_id.clone();
     let note_bg = expected_note.clone();
+    let tags_bg = sanitize_feedback_tags(feedback_tags.as_deref().unwrap_or(&[]));
+    let cleaned_tags = tags_bg.clone();
+    let positive_only = is_positive_feedback(
+        &cleaned_tags,
+        effective_corrected.as_deref(),
+        expected_note.as_deref(),
+    );
     let card_text_bg = original_raw_text.clone();
     let corrected_bg = effective_corrected.clone();
     let diff_bg = edit_diff.clone();
@@ -1196,22 +1224,30 @@ pub(crate) async fn flag_dictation_drop(
             &card_text_bg,
             corrected_bg.as_deref(),
             diff_bg.as_ref(),
+            &tags_bg,
             note_bg.as_deref(),
             trace_opt.as_ref(),
             pcm_opt.as_deref(),
         )?;
         // Also mirror into `dev-recorder/flags/` + today's searchable JSONL so agents and
-        // offline personalization see audio, raw transcript, edited transcript, structured diff, and note.
+        // offline personalization see audio, raw transcript, edited transcript, structured diff, tags, and note.
+        let dev_note = format_feedback_note(&tags_bg, note_bg.as_deref());
         let raw_samples = (DEFAULT_FLAG_AUDIO_SECONDS as usize) * 16_000;
         let raw_ring_pcm = audio_for_dev
             .snapshot_dev_ring_tail(raw_samples)
             .ok()
             .filter(|p| !p.is_empty());
+        let trigger_name = if positive_only {
+            "card_feedback_good"
+        } else {
+            "card_flag"
+        };
+        let row_status = if positive_only { "positive" } else { "open" };
         if let Ok(flag_summary) = save_dev_flag_bundle(
             &dev_recorder_dir(),
             DevFlagInput {
-                trigger: "card_flag",
-                note: note_bg.as_deref(),
+                trigger: trigger_name,
+                note: dev_note.as_deref(),
                 window: window_for_dev.as_ref(),
                 settings: &settings_for_dev,
                 trace: trace_for_dev.as_ref(),
@@ -1228,7 +1264,7 @@ pub(crate) async fn flag_dictation_drop(
             let _ = store_for_dev.record_dev_flag_row(&DevFlagRow {
                 id: flag_summary.id.clone(),
                 ts_ms: Utc::now().timestamp_millis(),
-                trigger: "card_flag".to_string(),
+                trigger: trigger_name.to_string(),
                 app_name: window_for_dev.as_ref().map(|w| w.app_name.clone()),
                 context_label: window_for_dev
                     .as_ref()
@@ -1236,7 +1272,7 @@ pub(crate) async fn flag_dictation_drop(
                 card_id: Some(card_id_bg.clone()),
                 typed_text: Some(card_text_bg.clone()),
                 corrected_text: corrected_bg.clone(),
-                note: note_bg.clone(),
+                note: dev_note.clone(),
                 stt_model: settings_for_dev.stt.model.clone(),
                 vad_threshold: settings_for_dev.stt.vad_threshold,
                 raw_rms: None,
@@ -1244,12 +1280,12 @@ pub(crate) async fn flag_dictation_drop(
                 audio_secs: flag_summary.audio_seconds,
                 flag_dir: flag_summary.flag_dir,
                 git_head: current_git_head_cached(),
-                status: "open".to_string(),
+                status: row_status.to_string(),
             });
             let _ = store_for_dev.record_work_event(&context_engine::WorkEventInput {
                 ts_ms: Utc::now().timestamp_millis(),
                 kind: "flag".to_string(),
-                source: "card_flag".to_string(),
+                source: trigger_name.to_string(),
                 app_name: window_for_dev
                     .as_ref()
                     .map(|w| w.app_name.clone())
@@ -1262,11 +1298,16 @@ pub(crate) async fn flag_dictation_drop(
                 workspace_project: window_for_dev
                     .as_ref()
                     .and_then(context_engine::extract_workspace_project),
-                trigger_action: Some("card_flag".to_string()),
-                summary: note_bg.clone().unwrap_or_else(|| card_text_bg.clone()),
+                trigger_action: Some(trigger_name.to_string()),
+                summary: dev_note.clone().unwrap_or_else(|| card_text_bg.clone()),
                 ref_table: Some("dev_flags".to_string()),
                 ref_id: Some(flag_summary.id),
-                metadata: json!({ "cardId": card_id_bg, "correctedText": corrected_bg }),
+                metadata: json!({
+                    "cardId": card_id_bg,
+                    "correctedText": corrected_bg,
+                    "feedbackTags": tags_bg,
+                    "sentiment": if positive_only { "up" } else { "down" },
+                }),
             });
         }
         // When the user edited the transcript inside the unified Flag flow, also record the
@@ -1323,6 +1364,13 @@ pub(crate) async fn flag_dictation_drop(
                 if let Some(note) = cleaned_note {
                     obj.insert("dictationFlaggedNote".to_string(), json!(note));
                 }
+                if !cleaned_tags.is_empty() {
+                    obj.insert("dictationFlaggedTags".to_string(), json!(cleaned_tags));
+                }
+                obj.insert(
+                    "dictationFeedbackSentiment".to_string(),
+                    json!(if positive_only { "up" } else { "down" }),
+                );
                 if let Some(ref edited) = effective_corrected {
                     card.markdown = edited.clone();
                     obj.insert("corrected".to_string(), json!(true));
@@ -1343,8 +1391,9 @@ pub(crate) async fn flag_dictation_drop(
     }
 
     // Seal this flagged episode and immediately start a fresh live dictation episode so the user
-    // can keep dictating in a clean card and flag again without stopping the mic.
-    if was_live_card {
+    // can keep dictating in a clean card and report again without stopping the mic (positive
+    // thumbs-up does not interrupt an active episode).
+    if was_live_card && !positive_only {
         if let Some(sess) = state.live_dictation.lock().as_ref() {
             if sess.card_id.lock().as_str() == card_id.as_str() {
                 sess.split_episode_requested.store(true, Ordering::SeqCst);
@@ -1357,6 +1406,7 @@ pub(crate) async fn flag_dictation_drop(
         json_path = %summary.json_path,
         wav_path = ?summary.wav_path,
         audio_seconds = summary.audio_seconds,
+        feedback_tags = ?cleaned_tags,
         expected_note = ?cleaned_note,
         "user flagged dictation drop repro"
     );

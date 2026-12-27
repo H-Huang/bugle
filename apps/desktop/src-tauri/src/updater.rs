@@ -170,21 +170,44 @@ pub fn classify_release_channel(tag: &str, prerelease: bool) -> UpdateChannel {
     }
 }
 
-/// Compares dotted numeric version prefixes (e.g., `0.2.0` vs `0.1.9`) to detect downgrades.
+/// Compares SemVer 2.0 versions (stripping optional `v` prefix and `+build` metadata, and
+/// comparing prerelease identifiers per SemVer precedence) to detect downgrades.
 pub fn is_version_downgrade(current: &str, target: &str) -> bool {
-    let parse_core = |v: &str| -> (u64, u64, u64, bool) {
-        let norm = normalize_version(v);
-        let (core, has_pre) = match norm.split_once('-') {
-            Some((c, _)) => (c, true),
-            None => (norm.as_str(), false),
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum PreIdent<'a> {
+        Num(u64),
+        Alpha(&'a str),
+    }
+    fn parse_semver(v: &str) -> ((u64, u64, u64), bool, Vec<PreIdent<'_>>) {
+        let trimmed = v.trim();
+        let trimmed = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let without_build = trimmed.split_once('+').map(|(c, _)| c).unwrap_or(trimmed);
+        let (core, pre_str) = match without_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (without_build, None),
         };
         let mut nums = core.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
         let major = nums.next().unwrap_or(0);
         let minor = nums.next().unwrap_or(0);
         let patch = nums.next().unwrap_or(0);
-        (major, minor, patch, !has_pre)
-    };
-    parse_core(target) < parse_core(current)
+        let pre = match pre_str {
+            Some(p) if !p.is_empty() => p
+                .split('.')
+                .map(|ident| match ident.parse::<u64>() {
+                    Ok(n) => PreIdent::Num(n),
+                    Err(_) => PreIdent::Alpha(ident),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        // Per SemVer 2.0: a release without prerelease (`true`) has higher precedence than one with (`false`).
+        let is_stable = pre.is_empty();
+        ((major, minor, patch), is_stable, pre)
+    }
+    parse_semver(target) < parse_semver(current)
 }
 
 /// Reads the configured Tauri updater Ed25519 minisign public key from `tauri.conf.json`
@@ -628,7 +651,7 @@ pub(crate) async fn install_update(
         },
     );
 
-    let update = match updater.check().await {
+    let mut update = match updater.check().await {
         Ok(Some(u)) => u,
         Ok(None) => {
             return Err(match explicit_tag {
@@ -651,6 +674,9 @@ pub(crate) async fn install_update(
             return Err(msg);
         }
     };
+    // Keep the manifest check fast (30s above), but allow up to 10 minutes for large (60-150 MB)
+    // signed installer downloads on slower connections.
+    update.timeout = Some(Duration::from_secs(600));
 
     let target_version = update.version.clone();
     if let Some(tag) = &explicit_tag {
@@ -673,21 +699,33 @@ pub(crate) async fn install_update(
     let app_for_done = app.clone();
     let ver_for_done = target_version.clone();
     let mut downloaded: u64 = 0;
+    let mut last_emitted_bytes: u64 = 0;
+    let mut last_emit_at = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
 
     if let Err(err) = update
         .download_and_install(
             move |chunk_len, content_len| {
                 downloaded = downloaded.saturating_add(chunk_len as u64);
-                emit_progress(
-                    &app_for_chunk,
-                    UpdateProgressEvent {
-                        phase: "downloading".to_string(),
-                        target_version: Some(ver_for_chunk.clone()),
-                        downloaded_bytes: downloaded,
-                        total_bytes: content_len,
-                        message: None,
-                    },
-                );
+                let finished = content_len.is_some_and(|total| downloaded >= total);
+                if finished
+                    || last_emit_at.elapsed() >= Duration::from_millis(100)
+                    || downloaded.saturating_sub(last_emitted_bytes) >= 256 * 1024
+                {
+                    last_emit_at = std::time::Instant::now();
+                    last_emitted_bytes = downloaded;
+                    emit_progress(
+                        &app_for_chunk,
+                        UpdateProgressEvent {
+                            phase: "downloading".to_string(),
+                            target_version: Some(ver_for_chunk.clone()),
+                            downloaded_bytes: downloaded,
+                            total_bytes: content_len,
+                            message: None,
+                        },
+                    );
+                }
             },
             move || {
                 emit_progress(
@@ -732,6 +770,9 @@ pub(crate) async fn install_update(
         },
     );
 
+    // Release `installing` flag BEFORE capturing returned status so callers with
+    // `restart_after: Some(false)` observe `installing: false` immediately.
+    drop(_guard);
     let status = get_updater_status(app.clone(), state.clone());
     if restart_after.unwrap_or(true) {
         shutdown_cleanup(state.inner());
@@ -904,5 +945,17 @@ mod tests {
         assert_eq!(parsed[0].html_url, "");
         assert!(!parsed[0].has_updater_manifest);
         assert_eq!(parsed[0].manifest_url, None);
+    }
+
+    #[test]
+    fn is_version_downgrade_handles_semver_prerelease_and_build_metadata() {
+        assert!(is_version_downgrade("0.2.0", "0.2.0-beta.2"));
+        assert!(!is_version_downgrade("0.2.0-beta.2", "0.2.0"));
+        assert!(is_version_downgrade("0.2.0-beta.10", "0.2.0-beta.2"));
+        assert!(!is_version_downgrade("0.2.0-beta.2", "0.2.0-beta.10"));
+        assert!(is_version_downgrade("0.2.0-rc.1", "0.2.0-beta.9"));
+        assert!(!is_version_downgrade("0.2.0+build.1", "0.2.0+build.2"));
+        assert!(!is_version_downgrade("0.2.0+build.9", "0.2.0+build.1"));
+        assert!(is_version_downgrade("0.2.1+meta", "0.2.0+meta"));
     }
 }

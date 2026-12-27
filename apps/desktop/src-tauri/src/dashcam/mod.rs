@@ -24,6 +24,16 @@ pub fn emit_dashcam_status(state: &AppState) -> DashcamStatus {
     status
 }
 
+/// Async version of `emit_dashcam_status` that offloads SQLite/filesystem inspection to
+/// Tokio's blocking pool so async Tauri commands & background tasks never stall worker threads.
+pub async fn emit_dashcam_status_async(state: &AppState) -> DashcamStatus {
+    let st = state.clone();
+    match tokio::task::spawn_blocking(move || emit_dashcam_status(&st)).await {
+        Ok(status) => status,
+        Err(_) => current_dashcam_status(state),
+    }
+}
+
 pub fn should_skip_audio_for_config(
     cfg: &shared_types::DashcamSettings,
     pinned_session_active: bool,
@@ -94,7 +104,7 @@ pub fn spawn_dashcam_pruner(state: AppState) {
                         freed_kb = rep.freed_bytes / 1024,
                         "dashcam ring buffer pruned"
                     );
-                    let _ = emit_dashcam_status(&state);
+                    let _ = emit_dashcam_status_async(&state).await;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -134,7 +144,7 @@ pub async fn set_dashcam_paused(
         let _ = crate::ensure_dashcam_system_audio(state.inner()).await;
     }
 
-    Ok(emit_dashcam_status(state.inner()))
+    Ok(emit_dashcam_status_async(state.inner()).await)
 }
 
 #[tauri::command]
@@ -169,7 +179,7 @@ pub async fn save_dashcam_clip(
     let _ = state
         .events_tx
         .send(HudEvent::DashcamClipSaved(clip.clone()));
-    let _ = emit_dashcam_status(state.inner());
+    let _ = emit_dashcam_status_async(state.inner()).await;
     Ok(clip)
 }
 
@@ -196,7 +206,7 @@ pub async fn start_dashcam_session(
     }
     state.store.start_pinned_session(title);
     let _ = crate::ensure_dashcam_system_audio(state.inner()).await;
-    Ok(emit_dashcam_status(state.inner()))
+    Ok(emit_dashcam_status_async(state.inner()).await)
 }
 
 #[tauri::command]
@@ -205,7 +215,7 @@ pub async fn stop_dashcam_session(
     flagged_excerpts: Option<Vec<String>>,
 ) -> Result<Option<SavedDashcamClip>, String> {
     let Some((session_id, title, started_at)) = state.store.stop_pinned_session() else {
-        let _ = emit_dashcam_status(state.inner());
+        let _ = emit_dashcam_status_async(state.inner()).await;
         return Ok(None);
     };
     let base_dir = {
@@ -238,7 +248,7 @@ pub async fn stop_dashcam_session(
     let clip = match export_res {
         Ok(clip) => clip,
         Err(e) => {
-            let _ = emit_dashcam_status(state.inner());
+            let _ = emit_dashcam_status_async(state.inner()).await;
             return Err(format!("session export failed: {e}"));
         }
     };
@@ -246,7 +256,7 @@ pub async fn stop_dashcam_session(
     let _ = state
         .events_tx
         .send(HudEvent::DashcamClipSaved(clip.clone()));
-    let _ = emit_dashcam_status(state.inner());
+    let _ = emit_dashcam_status_async(state.inner()).await;
     Ok(Some(clip))
 }
 

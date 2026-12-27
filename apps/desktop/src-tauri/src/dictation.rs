@@ -941,6 +941,15 @@ pub(crate) fn maybe_start_live_dictation(
                         && auto_armed_last_activity_at.elapsed()
                             >= std::time::Duration::from_secs(standby_secs);
                     if prompt_bar_wants_mic || idle_timed_out {
+                        auto_fsm.external_countdown = None;
+                        set_dictation_card_countdown_metadata(
+                            &st,
+                            &current_card_id,
+                            &current_display,
+                            false,
+                            false,
+                            None,
+                        );
                         let typed = engine.typed_text.trim().to_string();
                         if typed.is_empty() {
                             st.dismiss_card(&current_card_id);
@@ -1406,7 +1415,21 @@ pub(crate) fn maybe_start_live_dictation(
                     // When a brand-new card was created for the next context, reset per-episode
                     // trace buffers (`session_id`, `passes`, `recent_passes`) cleanly so flags on
                     // the new card never carry stale passes from the previous app/worktree.
-                    let flushed_ctx = if had_prev_text {
+                    let privacy_paused = is_dictation_privacy_paused(&st);
+                    let flushed_ctx = if privacy_paused {
+                        if had_prev_text {
+                            trace_clone.lock().reset_episode_without_flush(
+                                current_card_id.clone(),
+                                next_display.clone(),
+                                &engine,
+                            );
+                        } else {
+                            let _ = trace_clone
+                                .lock()
+                                .switch_context(next_display.clone(), &engine);
+                        }
+                        None
+                    } else if had_prev_text {
                         trace_clone.lock().start_new_episode(
                             "context_switch",
                             current_card_id.clone(),
@@ -2535,7 +2558,7 @@ pub(crate) fn maybe_start_live_dictation(
                                     );
                                     tracing::info!(
                                         target = %current_display,
-                                        candidate = %pending.candidate,
+                                        candidate_len = pending.candidate.len(),
                                         decision = ?eval.decision,
                                         combined = format!("{:.2}", eval.combined_score),
                                         syntactic = format!("{:.2}", eval.syntactic_score),
@@ -2613,7 +2636,7 @@ pub(crate) fn maybe_start_live_dictation(
                         if let Some(guard_reason) = accidental_guard {
                             tracing::info!(
                                 target = %current_display,
-                                candidate = %candidate,
+                                candidate_len = candidate.len(),
                                 auto_armed,
                                 avg_token_prob = ?auto_fsm.last_avg_token_prob,
                                 reason = guard_reason,
@@ -3367,7 +3390,7 @@ pub(crate) fn maybe_start_live_dictation(
                 }
                 {
                     let mut trace = trace_clone.lock();
-                    if trace.has_new_rollover(&engine) {
+                    if trace.has_new_rollover(&engine) && !is_dictation_privacy_paused(&st) {
                         trace.flush_to_disk("rollover", &engine, None, None);
                     }
                 }
@@ -4299,6 +4322,21 @@ pub(crate) fn spawn_live_dictation_voice_dataset_recording(
     });
 }
 
+pub(crate) fn is_dictation_privacy_paused(state: &AppState) -> bool {
+    state.audio.is_dev_ring_privacy_paused()
+        || state.focused_window_redaction.read().is_some()
+        || perception::is_secure_event_input_enabled()
+}
+
+pub(crate) fn any_mic_consumer_active(state: &AppState) -> bool {
+    state.live_dictation.lock().is_some()
+        || state.anchor_pill_dictation.lock().is_some()
+        || state.prompt_bar_dictation.lock().is_some()
+        || state.ask_keyword_listener.lock().is_some()
+        || state.voice_flag.lock().is_some()
+        || state.owner_enroll_capture_active.load(Ordering::SeqCst)
+}
+
 fn cache_recent_dictation_repro(
     state: &AppState,
     card_id: &str,
@@ -4308,10 +4346,7 @@ fn cache_recent_dictation_repro(
     utterance_pcm: Option<&[f32]>,
     reason: &str,
 ) {
-    if state.audio.is_dev_ring_privacy_paused()
-        || state.focused_window_redaction.read().is_some()
-        || perception::is_secure_event_input_enabled()
-    {
+    if is_dictation_privacy_paused(state) {
         return;
     }
     let Some(pcm) = utterance_pcm.filter(|p| !p.is_empty()) else {
@@ -5169,6 +5204,25 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                         Vec::new(),
                         None,
                     );
+                    if context_switched {
+                        // User switched to another app/context to "Fire & Walk Away": stop the Ask
+                        // mic cleanly instead of entering Continue-to-Amend (where speaking in the
+                        // new app would mistakenly abort the Ask query we just sent!).
+                        let audio_stop = st.audio.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = audio_stop.stop_and_take_pcm_16khz();
+                        })
+                        .await;
+                        st.ptt_toggle_active.store(false, Ordering::Relaxed);
+                        *st.ptt_pressed_at.lock() = None;
+                        st.dismiss_card(&card_id_clone);
+                        let _ = st.events_tx.send(HudEvent::VoiceStateChanged {
+                            state: VoiceState::Idle,
+                            level: 0.0,
+                            message: None,
+                        });
+                        break;
+                    }
                     let updated = {
                         let mut guard = st.cards.write();
                         if let Some(c) = guard.iter_mut().find(|c| c.id == card_id_clone) {
@@ -5230,14 +5284,55 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                             speech_secs,
                         )
                         .await;
-                        if !stop_clone.load(Ordering::Relaxed)
+                        let cancelled_during_eval =
+                            cancel_auto_send_clone.swap(false, Ordering::SeqCst);
+                        if cancelled_during_eval {
+                            auto_send_suppressed_until_speech = true;
+                        }
+                        // Check if fresh speech arrived while Smart Turn inference was running so
+                        // we never arm a stale countdown over an active continuation.
+                        let fresh_speech_during_eval =
+                            if !cancelled_during_eval && !stop_clone.load(Ordering::Relaxed) {
+                                let audio_check = st.audio.clone();
+                                let prev_s = sample_count;
+                                let vad_t = stt_cfg.vad_threshold;
+                                tokio::task::spawn_blocking(move || {
+                                    audio_check
+                                        .snapshot_pcm_16khz_window_if_ready(
+                                            prev_s,
+                                            0,
+                                            prev_s,
+                                            1_280,
+                                            16_000 * 2,
+                                        )
+                                        .ok()
+                                        .and_then(|(_, buf)| buf)
+                                        .is_some_and(|new_pcm| {
+                                            detect_recent_dictation_speech(
+                                                &new_pcm,
+                                                new_pcm.len(),
+                                                vad_t,
+                                            )
+                                        })
+                                })
+                                .await
+                                .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                        if !cancelled_during_eval
+                            && !fresh_speech_during_eval
+                            && !stop_clone.load(Ordering::Relaxed)
                             && st.voice_session_gen.load(Ordering::SeqCst) == session_gen
                         {
                             if let dictation_core::TurnDecision::WaitMs(target_wait_ms) =
                                 eval.decision
                             {
+                                let post_eval_silence_ms = last_speech_at
+                                    .map(|t| t.elapsed().as_millis() as u64)
+                                    .unwrap_or(silence_ms);
                                 let remaining_ms =
-                                    target_wait_ms.saturating_sub(silence_ms).max(450);
+                                    target_wait_ms.saturating_sub(post_eval_silence_ms).max(450);
                                 let used_smart_turn = eval.acoustic_eou.is_some();
                                 set_ask_card_countdown_metadata(
                                     &st,
@@ -5888,10 +5983,16 @@ pub(crate) fn cancel_prompt_bar_dictation(state: &AppState, stop_audio: bool) {
     state.release_dictation_priority_grace();
     state.ptt_release_pending.store(false, Ordering::SeqCst);
     if stop_audio {
-        state.voice_session_gen.fetch_add(1, Ordering::SeqCst);
-        if state.audio.is_recording() {
-            let audio = state.audio.clone();
+        let stop_gen = state.voice_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if state.audio.is_recording() && !any_mic_consumer_active(state) {
+            let st_stop = state.clone();
             tauri::async_runtime::spawn(async move {
+                if st_stop.voice_session_gen.load(Ordering::SeqCst) != stop_gen
+                    || any_mic_consumer_active(&st_stop)
+                {
+                    return;
+                }
+                let audio = st_stop.audio.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = audio.stop_and_take_pcm_16khz();
                 })
@@ -5946,14 +6047,22 @@ pub(crate) fn cancel_anchor_pill_dictation(state: &AppState, stop_audio: bool) {
     state.release_dictation_priority_grace();
     state.ptt_release_pending.store(false, Ordering::SeqCst);
     if stop_audio && state.audio.is_recording() {
-        state.voice_session_gen.fetch_add(1, Ordering::SeqCst);
-        let audio = state.audio.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = audio.stop_and_take_pcm_16khz();
-            })
-            .await;
-        });
+        let stop_gen = state.voice_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if !any_mic_consumer_active(state) {
+            let st_stop = state.clone();
+            tauri::async_runtime::spawn(async move {
+                if st_stop.voice_session_gen.load(Ordering::SeqCst) != stop_gen
+                    || any_mic_consumer_active(&st_stop)
+                {
+                    return;
+                }
+                let audio = st_stop.audio.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = audio.stop_and_take_pcm_16khz();
+                })
+                .await;
+            });
+        }
     }
     if let Some(app) = state.app_handle.lock().clone() {
         crate::anchor_pill::emit_anchor_voice(
@@ -6129,9 +6238,7 @@ pub(crate) async fn toggle_anchor_pill_dictation(
     }
 
     if state.voice_session_gen.load(Ordering::SeqCst) != my_gen {
-        if state.voice_flag.lock().is_none()
-            && !state.owner_enroll_capture_active.load(Ordering::SeqCst)
-        {
+        if !any_mic_consumer_active(state) {
             let audio = state.audio.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = audio.stop_and_take_pcm_16khz();
@@ -7158,9 +7265,14 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                     let raw_final_text = outcome.text.trim().to_string();
                     let cleaned_final_text = text_pipeline.apply(&raw_final_text);
                     if is_ptt_noise(&cleaned_final_text) {
-                        trace_recorder
-                            .lock()
-                            .flush_to_disk("stop_noise", &engine_state, None, None);
+                        if !is_dictation_privacy_paused(&state) {
+                            trace_recorder.lock().flush_to_disk(
+                                "stop_noise",
+                                &engine_state,
+                                None,
+                                None,
+                            );
+                        }
                         if already_typed.is_empty() {
                             state.dismiss_card(&card_id);
                         } else {
@@ -7223,13 +7335,23 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         if let Some((backspaces, insert)) =
                             compute_safe_tail_diff(&already_typed, &final_text, MAX_FINAL_BACKSPACES)
                         {
-                            if user_touched_before_stop
-                                && !already_typed.is_empty()
+                            let lock_chars = engine_state
+                                .committed_window_prefix
+                                .trim()
+                                .chars()
+                                .count()
+                                .max(engine_state.user_edit_lock_chars);
+                            let crosses_lock = lock_chars > 0
                                 && backspaces > 0
+                                && already_typed.chars().count().saturating_sub(backspaces)
+                                    < lock_chars;
+                            if (user_touched_before_stop && !already_typed.is_empty() && backspaces > 0)
+                                || crosses_lock
                             {
                                 tracing::debug!(
                                     backspaces,
-                                    "skipped destructive stop-reconciliation backspaces after manual user input"
+                                    lock_chars,
+                                    "skipped destructive stop-reconciliation backspaces across manual edit or committed prefix"
                                 );
                                 display_text = already_typed.clone();
                             } else {
@@ -7383,12 +7505,17 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         spawn_log_slow_dictation_pass(slow_final);
                     }
 
-                    let flushed_stop = trace_recorder.lock().flush_to_disk(
-                        "stop",
-                        &engine_state,
-                        Some(&final_text),
-                        Some(&display_text),
-                    );
+                    let privacy_paused_stop = is_dictation_privacy_paused(&state);
+                    let flushed_stop = if privacy_paused_stop {
+                        None
+                    } else {
+                        trace_recorder.lock().flush_to_disk(
+                            "stop",
+                            &engine_state,
+                            Some(&final_text),
+                            Some(&display_text),
+                        )
+                    };
 
                     tracing::info!(
                         app = %app_name,
@@ -7513,9 +7640,11 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                     }
                 }
                 Err(err) => {
-                    trace_recorder
-                        .lock()
-                        .flush_to_disk("stop_error", &engine_state, None, None);
+                    if !is_dictation_privacy_paused(&state) {
+                        trace_recorder
+                            .lock()
+                            .flush_to_disk("stop_error", &engine_state, None, None);
+                    }
                     state.finish_card(&card_id, HudCardStatus::Error, Some(format!("{err}")));
                     if state.voice_session_gen.load(Ordering::SeqCst) == session_gen {
                         let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
