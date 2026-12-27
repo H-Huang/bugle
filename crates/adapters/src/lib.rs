@@ -756,4 +756,42 @@ mod tests {
             assert!(resolved.submit.accelerate_on_switch);
         }
     }
+
+    #[test]
+    fn privacy_blocked_apps_resolve_to_system_utility() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hud-adapters-privacy-blocked-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let reg = init_adapter_registry(tmp.clone(), &[], &[]);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let blocked_apps = shared_types::PrivacyConfig::default().blocked_apps;
+        assert!(!blocked_apps.is_empty());
+
+        for app_name in &blocked_apps {
+            let resolved = reg.resolve(&ActiveWindowInfo {
+                app_name: app_name.clone(),
+                ..Default::default()
+            });
+            assert_eq!(
+                resolved.adapter_id, "system-utility",
+                "expected system-utility for PrivacyConfig blocked app '{app_name}'"
+            );
+            assert!(resolved.context.ignore_audio_capture);
+            assert!(!resolved.hud.ambient_suggestions);
+            assert!(resolved.hud.prefer_collapsed);
+            assert_eq!(
+                resolved.voice.speech_mode,
+                hud_sdk::AdapterSpeechMode::Disabled
+            );
+            assert!(!resolved.voice.always_on_eligible);
+            assert!(!resolved.submit.auto_submit_allowed);
+            assert_eq!(
+                resolved.submit.effective_submit_mode(),
+                hud_sdk::AdapterSubmitMode::Disabled
+            );
+        }
+    }
 }
