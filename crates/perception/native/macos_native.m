@@ -2029,6 +2029,53 @@ bool hud_macos_capture_window_bgra(
     return false;
 }
 
+static uint8_t *hud_macos_encode_cgimage_jpeg(
+    CGImageRef img,
+    float quality,
+    size_t *out_len
+) {
+    CFMutableDataRef outData = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    if (outData == NULL) {
+        return NULL;
+    }
+
+    CGImageDestinationRef dest =
+        CGImageDestinationCreateWithData(outData, CFSTR("public.jpeg"), 1, NULL);
+    if (dest == NULL) {
+        CFRelease(outData);
+        return NULL;
+    }
+
+    float clampedQ = fmaxf(0.1f, fminf(1.0f, quality));
+    NSDictionary *opts = @{
+        (__bridge id)kCGImageDestinationLossyCompressionQuality : @(clampedQ)
+    };
+    CGImageDestinationAddImage(dest, img, (__bridge CFDictionaryRef)opts);
+    bool ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+
+    if (!ok) {
+        CFRelease(outData);
+        return NULL;
+    }
+
+    CFIndex len = CFDataGetLength(outData);
+    if (len <= 0) {
+        CFRelease(outData);
+        return NULL;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)len);
+    if (buf == NULL) {
+        CFRelease(outData);
+        return NULL;
+    }
+    memcpy(buf, CFDataGetBytePtr(outData), (size_t)len);
+    CFRelease(outData);
+    *out_len = (size_t)len;
+    return buf;
+}
+
 // Hardware-accelerated JPEG encoding via Apple ImageIO (CGImageDestination).
 uint8_t *hud_macos_encode_rgb_jpeg(
     const uint8_t *rgb,
@@ -2074,48 +2121,68 @@ uint8_t *hud_macos_encode_rgb_jpeg(
             return NULL;
         }
 
-        CFMutableDataRef outData = CFDataCreateMutable(kCFAllocatorDefault, 0);
-        if (outData == NULL) {
-            CGImageRelease(img);
-            return NULL;
-        }
-
-        CGImageDestinationRef dest =
-            CGImageDestinationCreateWithData(outData, CFSTR("public.jpeg"), 1, NULL);
-        if (dest == NULL) {
-            CFRelease(outData);
-            CGImageRelease(img);
-            return NULL;
-        }
-
-        float clampedQ = fmaxf(0.1f, fminf(1.0f, quality));
-        NSDictionary *opts = @{
-            (__bridge id)kCGImageDestinationLossyCompressionQuality : @(clampedQ)
-        };
-        CGImageDestinationAddImage(dest, img, (__bridge CFDictionaryRef)opts);
-        bool ok = CGImageDestinationFinalize(dest);
-        CFRelease(dest);
+        uint8_t *buf = hud_macos_encode_cgimage_jpeg(img, quality, out_len);
         CGImageRelease(img);
+        return buf;
+    }
+}
 
-        if (!ok) {
-            CFRelease(outData);
+// Zero-copy hardware-accelerated JPEG encoding directly from strided 32-bit BGRA or RGBA buffers.
+uint8_t *hud_macos_encode_strided_rgba_jpeg(
+    const uint8_t *pixels,
+    uint32_t width,
+    uint32_t height,
+    size_t bytes_per_row,
+    bool is_bgra,
+    float quality,
+    size_t *out_len
+) {
+    if (pixels == NULL || width == 0 || height == 0 || out_len == NULL) {
+        return NULL;
+    }
+    size_t minRow = (size_t)width * 4;
+    if (bytes_per_row < minRow) {
+        return NULL;
+    }
+    *out_len = 0;
+
+    @autoreleasepool {
+        size_t totalBytes = bytes_per_row * (size_t)height;
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, pixels, totalBytes, NULL);
+        if (provider == NULL) {
+            return NULL;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (cs == NULL) {
+            CGDataProviderRelease(provider);
             return NULL;
         }
 
-        CFIndex len = CFDataGetLength(outData);
-        if (len <= 0) {
-            CFRelease(outData);
+        CGBitmapInfo bitmapInfo = is_bgra
+            ? (kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst)
+            : (kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast);
+
+        CGImageRef img = CGImageCreate(
+            (size_t)width,
+            (size_t)height,
+            8,
+            32,
+            bytes_per_row,
+            cs,
+            bitmapInfo,
+            provider,
+            NULL,
+            false,
+            kCGRenderingIntentDefault
+        );
+        CGColorSpaceRelease(cs);
+        CGDataProviderRelease(provider);
+        if (img == NULL) {
             return NULL;
         }
 
-        uint8_t *buf = (uint8_t *)malloc((size_t)len);
-        if (buf == NULL) {
-            CFRelease(outData);
-            return NULL;
-        }
-        memcpy(buf, CFDataGetBytePtr(outData), (size_t)len);
-        CFRelease(outData);
-        *out_len = (size_t)len;
+        uint8_t *buf = hud_macos_encode_cgimage_jpeg(img, quality, out_len);
+        CGImageRelease(img);
         return buf;
     }
 }

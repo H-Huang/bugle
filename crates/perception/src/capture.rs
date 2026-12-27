@@ -593,6 +593,39 @@ impl DefaultScreenCapturer {
         is_bgra: bool,
         image_hash: u64,
     ) -> Result<CapturedFrame> {
+        #[cfg(target_os = "macos")]
+        if self.max_dimension == 0 || (orig_w <= self.max_dimension && orig_h <= self.max_dimension) {
+            if let Some(bytes) = crate::macos_ffi::macos_encode_strided_rgba_jpeg(
+                pixels,
+                orig_w,
+                orig_h,
+                row_stride,
+                is_bgra,
+                self.jpeg_quality,
+            ) {
+                let thumb_base64 = encode_thumbnail_base64_from_strided(
+                    pixels,
+                    orig_w,
+                    orig_h,
+                    4,
+                    row_stride,
+                    is_bgra,
+                    380,
+                    68,
+                );
+                let saved_path = self.save_snapshot(&bytes);
+                return Ok(CapturedFrame {
+                    width: orig_w,
+                    height: orig_h,
+                    mime_type: "image/jpeg".to_string(),
+                    bytes,
+                    thumb_base64,
+                    image_hash,
+                    saved_path,
+                });
+            }
+        }
+
         let (rgb, width, height) = downsample_strided_pixels_to_rgb(
             pixels,
             orig_w,
@@ -1027,6 +1060,18 @@ impl DefaultScreenCapturer {
                 let h = frame.height();
                 let stride = frame.bytes_per_row();
                 let is_bgra = frame.is_bgra();
+                if self.max_dimension == 0 || (w <= self.max_dimension && h <= self.max_dimension) {
+                    if let Some(bytes) = crate::macos_ffi::macos_encode_strided_rgba_jpeg(
+                        raw,
+                        w,
+                        h,
+                        stride,
+                        is_bgra,
+                        self.jpeg_quality,
+                    ) {
+                        return Ok(Some(bytes));
+                    }
+                }
                 let (rgb, width, height) = downsample_strided_pixels_to_rgb(
                     raw,
                     w,
@@ -1097,6 +1142,20 @@ impl DefaultScreenCapturer {
             active_window_center(active_window),
             self.max_dimension,
         ) {
+            if self.max_dimension == 0
+                || (frame.width() <= self.max_dimension && frame.height() <= self.max_dimension)
+            {
+                if let Some(bytes) = crate::macos_ffi::macos_encode_strided_rgba_jpeg(
+                    frame.as_bytes(),
+                    frame.width(),
+                    frame.height(),
+                    frame.bytes_per_row(),
+                    frame.is_bgra(),
+                    self.jpeg_quality,
+                ) {
+                    return Ok(bytes);
+                }
+            }
             let (rgb, width, height) = downsample_strided_pixels_to_rgb(
                 frame.as_bytes(),
                 frame.width(),
@@ -1549,6 +1608,33 @@ fn encode_rgb_jpeg_base64(rgb: &[u8], w: u32, h: u32, quality: u8) -> Option<Str
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn encode_thumbnail_base64_from_strided(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    bpp: usize,
+    row_stride: usize,
+    is_bgra: bool,
+    max_dim: u32,
+    quality: u8,
+) -> Option<String> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if (max_dim == 0 || (w <= max_dim && h <= max_dim)) && bpp == 4 {
+        if let Some(bytes) = crate::macos_ffi::macos_encode_strided_rgba_jpeg(
+            pixels, w, h, row_stride, is_bgra, quality,
+        ) {
+            return Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+    }
+    let (thumb_rgb, tw, th) =
+        downsample_strided_pixels_to_rgb(pixels, w, h, bpp, row_stride, is_bgra, max_dim);
+    encode_rgb_jpeg_base64(&thumb_rgb, tw, th, quality)
+}
+
 fn encode_thumbnail_base64_from_rgb(
     rgb: &[u8],
     w: u32,
@@ -1609,20 +1695,46 @@ pub fn downsample_strided_pixels_to_rgb(
         if bpp == 3 && !is_bgra && src_stride == min_row {
             return (src[..sw * sh * 3].to_vec(), src_w, src_h);
         }
-        let mut out = Vec::with_capacity(sw * sh * 3);
-        for y in 0..sh {
-            let row = &src[y * src_stride..y * src_stride + min_row];
-            if bpp == 4 {
-                for px in row.as_chunks::<4>().0 {
-                    out.push(px[r_off]);
-                    out.push(px[g_off]);
-                    out.push(px[b_off]);
+        let mut out = vec![0u8; sw * sh * 3];
+        match (bpp, is_bgra) {
+            (4, true) => {
+                for y in 0..sh {
+                    let row = &src[y * src_stride..y * src_stride + min_row];
+                    let dst_row = &mut out[y * sw * 3..(y + 1) * sw * 3];
+                    for (dst, px) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                        dst[0] = px[2];
+                        dst[1] = px[1];
+                        dst[2] = px[0];
+                    }
                 }
-            } else {
-                for px in row.as_chunks::<3>().0 {
-                    out.push(px[r_off]);
-                    out.push(px[g_off]);
-                    out.push(px[b_off]);
+            }
+            (4, false) => {
+                for y in 0..sh {
+                    let row = &src[y * src_stride..y * src_stride + min_row];
+                    let dst_row = &mut out[y * sw * 3..(y + 1) * sw * 3];
+                    for (dst, px) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                        dst[0] = px[0];
+                        dst[1] = px[1];
+                        dst[2] = px[2];
+                    }
+                }
+            }
+            (_, true) => {
+                for y in 0..sh {
+                    let row = &src[y * src_stride..y * src_stride + min_row];
+                    let dst_row = &mut out[y * sw * 3..(y + 1) * sw * 3];
+                    for (dst, px) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<3>().0) {
+                        dst[0] = px[2];
+                        dst[1] = px[1];
+                        dst[2] = px[0];
+                    }
+                }
+            }
+            (_, false) => {
+                for y in 0..sh {
+                    let row = &src[y * src_stride..y * src_stride + min_row];
+                    let dst_row = &mut out[y * sw * 3..(y + 1) * sw * 3];
+                    dst_row.copy_from_slice(row);
                 }
             }
         }
@@ -2232,5 +2344,48 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_strided_rgba_and_bgra_jpeg_preserve_channel_order() {
+        let w = 64u32;
+        let h = 48u32;
+        let stride = (w as usize * 4) + 32; // extra row padding bytes
+        // Distinct asymmetric RGB(220, 40, 15) so any R/B swap fails loudly.
+        let mut bgra = vec![0u8; stride * h as usize];
+        let mut rgba = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                bgra[off] = 15;
+                bgra[off + 1] = 40;
+                bgra[off + 2] = 220;
+                bgra[off + 3] = 255;
+
+                rgba[off] = 220;
+                rgba[off + 1] = 40;
+                rgba[off + 2] = 15;
+                rgba[off + 3] = 255;
+            }
+        }
+        for (label, buf, is_bgra) in [("bgra", &bgra, true), ("rgba", &rgba, false)] {
+            let jpeg = crate::macos_ffi::macos_encode_strided_rgba_jpeg(
+                buf, w, h, stride, is_bgra, 95,
+            )
+            .unwrap_or_else(|| panic!("{label} JPEG encode failed"));
+            let decoded = image::load_from_memory(&jpeg)
+                .unwrap_or_else(|e| panic!("{label} decode failed: {e}"))
+                .to_rgb8();
+            assert_eq!(decoded.dimensions(), (w, h));
+            let px = decoded.get_pixel(w / 2, h / 2);
+            assert!(
+                px[0] > 195 && px[1] < 65 && px[2] < 40,
+                "{label} channel order wrong: got RGB=({}, {}, {})",
+                px[0],
+                px[1],
+                px[2]
+            );
+        }
     }
 }

@@ -197,17 +197,36 @@ pub fn parse_ps_output(stdout: &str) -> Vec<ProcessEntry> {
         if trimmed.is_empty() {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        let Some(pid_end) = trimmed.find(char::is_whitespace) else {
             continue;
         };
-        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        let Ok(pid) = trimmed[..pid_end].parse::<u32>() else {
             continue;
         };
-        let args = parts.collect::<Vec<_>>().join(" ");
-        if args.is_empty() {
+        let after_pid = trimmed[pid_end..].trim_start();
+        let Some(ppid_end) = after_pid.find(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(ppid) = after_pid[..ppid_end].parse::<u32>() else {
+            continue;
+        };
+        let rest = after_pid[ppid_end..].trim_start();
+        if rest.is_empty() {
             continue;
         }
+        // Fast path: typical `ps` args contain single ASCII spaces — avoid allocating a `Vec<&str>`.
+        let args = if !rest.contains("  ") && !rest.bytes().any(|b| b == b'\t' || b == b'\r') {
+            rest.to_string()
+        } else {
+            let mut normalized = String::with_capacity(rest.len());
+            for (i, tok) in rest.split_whitespace().enumerate() {
+                if i > 0 {
+                    normalized.push(' ');
+                }
+                normalized.push_str(tok);
+            }
+            normalized
+        };
         out.push(ProcessEntry { pid, ppid, args });
     }
     out

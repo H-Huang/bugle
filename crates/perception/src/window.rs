@@ -186,10 +186,22 @@ fn run_command_stdout_bounded(
 
     // Drain stdout concurrently on a bounded reader thread so subprocesses emitting more than
     // the OS pipe buffer (16-64 KB) cannot deadlock waiting on `try_wait()`.
-    let reader_handle = child.stdout.take().map(|out| {
+    let reader_handle = child.stdout.take().map(|mut out| {
         std::thread::spawn(move || {
+            let cap = max_stdout_bytes as usize;
             let mut buf = Vec::new();
-            let _ = out.take(max_stdout_bytes).read_to_end(&mut buf);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match out.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < cap {
+                            let take = n.min(cap - buf.len());
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
             buf
         })
     });
