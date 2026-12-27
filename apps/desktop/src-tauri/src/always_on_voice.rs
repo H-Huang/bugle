@@ -698,6 +698,61 @@ pub fn spawn_computer_activity_watcher(state: AppState) {
     });
 }
 
+/// Lightweight fingerprint used by `spawn_always_on_voice_watcher` to avoid
+/// recomputing privacy scrubbing, adapter resolution, and CoreGraphics idle-time
+/// checks at 15.4 Hz when focus and voice flags are unchanged.
+#[derive(Clone, PartialEq, Eq)]
+struct AlwaysOnWatcherFingerprint {
+    enabled: bool,
+    muted: bool,
+    call_mic_active: bool,
+    hud_focused: bool,
+    prompt_bar_focused: bool,
+    dictation_active: bool,
+    redacted: bool,
+    focused_pid: Option<u32>,
+    focused_editable: Option<bool>,
+    focused_app: String,
+    focused_title: String,
+}
+
+fn capture_always_on_fingerprint(state: &AppState) -> AlwaysOnWatcherFingerprint {
+    let enabled = state.settings.read().stt.always_on_voice_type;
+    let muted = state.always_on_voice_muted.load(Ordering::Relaxed);
+    let call_mic_active = state.call_mic_active.load(Ordering::Relaxed);
+    let hud_focused = state.hud_focused.load(Ordering::Relaxed);
+    let prompt_bar_focused = hud_focused && state.prompt_bar_focused.load(Ordering::Relaxed);
+    let dictation_active = state.live_dictation.lock().is_some()
+        || state.prompt_bar_dictation.lock().is_some()
+        || state.anchor_pill_dictation.lock().is_some();
+    let redacted = state.focused_window_redaction.read().is_some();
+    let (focused_pid, focused_editable, focused_app, focused_title) = {
+        let guard = state.focused_window.read();
+        match guard.as_ref() {
+            Some(w) => (
+                w.pid,
+                w.focused_element_editable,
+                w.app_name.clone(),
+                w.window_title.clone(),
+            ),
+            None => (None, None, String::new(), String::new()),
+        }
+    };
+    AlwaysOnWatcherFingerprint {
+        enabled,
+        muted,
+        call_mic_active,
+        hud_focused,
+        prompt_bar_focused,
+        dictation_active,
+        redacted,
+        focused_pid,
+        focused_editable,
+        focused_app,
+        focused_title,
+    }
+}
+
 /// Background standby watcher:
 /// - Tracks status transitions cleanly for the HUD pill (no polling spam).
 /// - On Silero-verified speech onset while focused on an eligible editable text input,
@@ -705,6 +760,8 @@ pub fn spawn_computer_activity_watcher(state: AppState) {
 pub fn spawn_always_on_voice_watcher(state: AppState) {
     tauri::async_runtime::spawn(async move {
         let mut last_emitted: Option<AlwaysOnVoiceStatus> = None;
+        let mut last_fingerprint: Option<AlwaysOnWatcherFingerprint> = None;
+        let mut last_status_computed_at: Option<std::time::Instant> = None;
         let mut last_checked_epoch: u64 = 0;
         let mut last_checked_window_sig: (Option<u32>, Option<bool>, bool) = (None, None, false);
         let mut next_sleep_ms: u64 = 65;
@@ -712,13 +769,31 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(next_sleep_ms)).await;
 
-            let status = compute_always_on_voice_status(&state, None);
-            if last_emitted.as_ref() != Some(&status) {
-                let _ = state
-                    .events_tx
-                    .send(HudEvent::AlwaysOnVoiceStatusChanged(status.clone()));
-                last_emitted = Some(status.clone());
-            }
+            // Only re-run full status evaluation (privacy regexes, adapter resolution,
+            // recent-window walk, CoreGraphics idle query) when inputs change or every
+            // 300ms while staying responsive at 65ms for lock-free VAD speech onset.
+            let fp = capture_always_on_fingerprint(&state);
+            let now = std::time::Instant::now();
+            let status_stale = last_status_computed_at
+                .map(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(300))
+                .unwrap_or(true);
+            let status = if last_emitted.is_none()
+                || last_fingerprint.as_ref() != Some(&fp)
+                || status_stale
+            {
+                let computed = compute_always_on_voice_status(&state, None);
+                last_fingerprint = Some(fp);
+                last_status_computed_at = Some(now);
+                if last_emitted.as_ref() != Some(&computed) {
+                    let _ = state
+                        .events_tx
+                        .send(HudEvent::AlwaysOnVoiceStatusChanged(computed.clone()));
+                    last_emitted = Some(computed.clone());
+                }
+                computed
+            } else {
+                last_emitted.clone().expect("checked non-None above")
+            };
 
             if !status.enabled || status.muted {
                 next_sleep_ms = 350;
