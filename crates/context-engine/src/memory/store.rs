@@ -1049,25 +1049,24 @@ impl ContextStore {
             let Ok(mut stmt) = conn.prepare(
                 "SELECT payload_json FROM transcripts
                  WHERE ts_ms >= ?1 AND ts_ms <= ?2
-                 ORDER BY ts_ms DESC, rowid DESC",
+                   AND INSTR(LOWER(CASE
+                     WHEN speaker_label IS NOT NULL AND TRIM(speaker_label) != '' THEN TRIM(speaker_label)
+                     WHEN speaker = '\"user\"' THEN 'You'
+                     ELSE 'Them'
+                   END), ?3) > 0
+                 ORDER BY ts_ms DESC, rowid DESC
+                 LIMIT ?4",
             ) else {
                 return Vec::new();
             };
-            let Ok(rows) = stmt.query_map(params![lo, hi], |r| r.get::<_, String>(0)) else {
+            let Ok(rows) =
+                stmt.query_map(params![lo, hi, wanted, limit as i64], |r| r.get::<_, String>(0))
+            else {
                 return Vec::new();
             };
-            let mut matched = Vec::with_capacity(limit);
-            for j in rows.flatten() {
-                if let Ok(seg) = serde_json::from_str::<TranscriptSegment>(&j) {
-                    if seg.display_speaker().to_ascii_lowercase().contains(wanted) {
-                        matched.push(seg);
-                        if matched.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-            }
-            matched
+            rows.flatten()
+                .filter_map(|j| serde_json::from_str::<TranscriptSegment>(&j).ok())
+                .collect()
         };
         out.reverse();
         out
@@ -1289,54 +1288,48 @@ impl ContextStore {
                     .max(0) as u64;
 
                 if total_bytes > max_bytes {
-                    let candidates: Vec<(String, String, i64, String)> = tx
-                        .prepare(
-                            "SELECT id, frame_path, frame_bytes, payload_json FROM snapshots
-                             WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0
-                             ORDER BY ts_ms ASC, rowid ASC",
-                        )
-                        .ok()
-                        .and_then(|mut s| {
-                            s.query_map([], |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, i64>(2)?,
-                                    r.get::<_, String>(3)?,
-                                ))
-                            })
-                            .ok()
-                            .map(|it| it.flatten().collect())
-                        })
-                        .unwrap_or_default();
-
-                    for (id, frame_path, bytes, payload_json) in candidates {
-                        if total_bytes <= max_bytes {
-                            break;
+                    let mut to_evict: Vec<(String, String, u64)> = Vec::new();
+                    if let Ok(mut stmt) = tx.prepare(
+                        "SELECT id, frame_path, frame_bytes FROM snapshots
+                         WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0
+                         ORDER BY ts_ms ASC, rowid ASC",
+                    ) {
+                        if let Ok(mut rows) = stmt.query([]) {
+                            while total_bytes > max_bytes {
+                                match rows.next() {
+                                    Ok(Some(row)) => {
+                                        let id: String = match row.get(0) {
+                                            Ok(v) => v,
+                                            Err(_) => continue,
+                                        };
+                                        let frame_path: String = match row.get(1) {
+                                            Ok(v) => v,
+                                            Err(_) => continue,
+                                        };
+                                        let bytes: i64 = row.get(2).unwrap_or(0);
+                                        let b = bytes.max(0) as u64;
+                                        total_bytes = total_bytes.saturating_sub(b);
+                                        to_evict.push((id, frame_path, b));
+                                    }
+                                    _ => break,
+                                }
+                            }
                         }
-                        let b = bytes.max(0) as u64;
-                        frames_to_delete.push((frame_path, b));
-                        frame_cleared_snap_ids.insert(id.clone());
+                    }
 
-                        let updated_payload =
-                            serde_json::from_str::<ContextSnapshot>(&payload_json)
-                                .ok()
-                                .and_then(|mut snap| {
-                                    snap.screenshot_path = None;
-                                    serde_json::to_string(&snap).ok()
-                                });
-                        if let Some(new_json) = updated_payload {
-                            tx.execute(
-                                "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0, payload_json = ?2 WHERE id = ?1",
-                                params![id, new_json],
-                            )?;
-                        } else {
-                            tx.execute(
-                                "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0 WHERE id = ?1",
-                                params![id],
-                            )?;
+                    if !to_evict.is_empty() {
+                        let mut update_stmt = tx.prepare(
+                            "UPDATE snapshots
+                             SET frame_path = NULL,
+                                 frame_bytes = 0,
+                                 payload_json = json_set(payload_json, '$.screenshotPath', NULL)
+                             WHERE id = ?1",
+                        )?;
+                        for (id, frame_path, b) in to_evict {
+                            frames_to_delete.push((frame_path, b));
+                            frame_cleared_snap_ids.insert(id.clone());
+                            update_stmt.execute(params![id])?;
                         }
-                        total_bytes = total_bytes.saturating_sub(b);
                     }
                 }
                 Ok(())
@@ -1675,8 +1668,18 @@ impl ContextStore {
         opt_in_enabled: bool,
         options: &super::trace_export::TraceExportOptions,
     ) -> anyhow::Result<super::trace_export::TraceExportPreview> {
-        let conn = self.db.lock();
-        super::trace_export::preview_approved_trace_export(&conn, user_id, opt_in_enabled, options)
+        // Load all approved episodes + events in 2 batched queries and drop the DB mutex
+        // before running regex PII scrubbing and JSON serialization.
+        let details = {
+            let conn = self.db.lock();
+            super::work_traces::load_approved_episode_details(&conn)?
+        };
+        super::trace_export::preview_approved_trace_export_from_details(
+            details,
+            user_id,
+            opt_in_enabled,
+            options,
+        )
     }
 
     pub fn export_approved_work_traces(
@@ -1686,11 +1689,21 @@ impl ContextStore {
         auth_provider: &str,
         options: &super::trace_export::TraceExportOptions,
     ) -> anyhow::Result<super::trace_export::TraceExportResult> {
-        let conn = self.db.lock();
-        super::trace_export::export_approved_work_traces(
-            &conn,
+        let clean_uid = user_id.trim();
+        if clean_uid.is_empty() {
+            anyhow::bail!(
+                "A connected account userId is required before exporting opt-in work traces."
+            );
+        }
+        // Release the SQLite mutex before CPU-heavy regex scrubbing, SHA-256 hashing, and disk I/O.
+        let details = {
+            let conn = self.db.lock();
+            super::work_traces::load_approved_episode_details(&conn)?
+        };
+        super::trace_export::export_approved_work_traces_from_details(
+            details,
             exports_root,
-            user_id,
+            clean_uid,
             auth_provider,
             options,
         )
@@ -1790,7 +1803,11 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             payload_json TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_snapshots_ts ON snapshots(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_snapshots_ts_frame_bytes ON snapshots(ts_ms, frame_bytes);
         CREATE INDEX IF NOT EXISTS idx_snapshots_session ON snapshots(pinned_session_id);
+        CREATE INDEX IF NOT EXISTS idx_snapshots_unpinned_frames
+            ON snapshots(ts_ms, frame_bytes)
+            WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0;
 
         CREATE TABLE IF NOT EXISTS transcripts (
             id TEXT PRIMARY KEY,
@@ -1840,7 +1857,8 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             transcript_count INTEGER NOT NULL,
             frame_count INTEGER NOT NULL,
             created_at_ms INTEGER NOT NULL
-        );",
+        );
+        CREATE INDEX IF NOT EXISTS idx_clips_created ON clips(created_at_ms DESC);",
     )?;
     super::dev_telemetry::init_dev_telemetry_schema(conn)?;
     super::work_traces::init_work_traces_schema(conn)?;
@@ -2969,6 +2987,333 @@ mod tests {
             assert_eq!(jsonl_mode, 0o600);
             assert_eq!(manifest_mode, 0o600);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark"]
+    fn bench_sqlite_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!("hud-sql-bench-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContextStore::new(40, 400, dir.join("latest.json"));
+        let now_ms = Utc::now().timestamp_millis();
+
+        // 1. Seed 3,000 snapshots (~4 KB payload_json each), 5,000 transcripts, 150 approved episodes x 15 events.
+        {
+            let conn = store.db.lock();
+            let big_text = "Observed terminal build output and documentation snippet. ".repeat(65);
+            with_immediate_tx(&conn, |tx| {
+                let mut snap_stmt = tx.prepare(
+                    "INSERT INTO snapshots (
+                        id, ts_ms, app_name, bundle_id, window_title, url, context_label, context_key,
+                        ax_text, ocr_text, combined_text, image_hash, frame_path, frame_bytes,
+                        redacted, redaction_reason, pinned_session_id, payload_json
+                    ) VALUES (?1, ?2, 'Cursor', NULL, 'store.rs', NULL, NULL, NULL,
+                              NULL, NULL, ?3, 1, ?4, 100000, 0, NULL, NULL, ?5)",
+                )?;
+                for i in 0..3_000i64 {
+                    let id = Uuid::new_v4();
+                    let ts = now_ms - (3_000 - i) * 1_000;
+                    let fp = format!("/tmp/fake-frame-{i}.jpg");
+                    let snap = ContextSnapshot {
+                        id,
+                        timestamp: millis_to_utc(ts),
+                        window: ActiveWindowInfo {
+                            app_name: "Cursor".to_string(),
+                            window_title: "store.rs".to_string(),
+                            ..Default::default()
+                        },
+                        ax_text: None,
+                        ocr_text: None,
+                        combined_text: big_text.clone(),
+                        image_hash: Some(1),
+                        screenshot_path: Some(fp.clone()),
+                        screenshot_mime: Some("image/jpeg".to_string()),
+                        screenshot_thumb_base64: None,
+                        screenshot_width: None,
+                        screenshot_height: None,
+                        recent_transcripts: Vec::new(),
+                        redacted: false,
+                        redaction_reason: None,
+                        watcher_summary: None,
+                    };
+                    let json = serde_json::to_string(&snap).unwrap();
+                    snap_stmt.execute(params![id.to_string(), ts, &big_text, fp, json])?;
+                }
+
+                let mut tr_stmt = tx.prepare(
+                    "INSERT INTO transcripts (
+                        id, ts_ms, speaker, source, speaker_id, speaker_label, speaker_color,
+                        text, pinned_session_id, payload_json
+                    ) VALUES (?1, ?2, ?3, '\"systemAudio\"', NULL, ?4, NULL, ?5, NULL, ?6)",
+                )?;
+                for i in 0..5_000i64 {
+                    let id = Uuid::new_v4();
+                    let ts = now_ms - (5_000 - i) * 500;
+                    let is_target = i % 50 == 0;
+                    let label = if is_target {
+                        Some("Alice Chen".to_string())
+                    } else if i % 3 == 0 {
+                        Some("Bob".to_string())
+                    } else {
+                        None
+                    };
+                    let speaker = if i % 2 == 0 {
+                        TranscriptSpeaker::User
+                    } else {
+                        TranscriptSpeaker::System
+                    };
+                    let seg = TranscriptSegment {
+                        id,
+                        timestamp: millis_to_utc(ts),
+                        speaker,
+                        source: TranscriptSource::SystemAudio,
+                        text: format!("Utterance number {i} discussing architecture and benchmarks."),
+                        speaker_id: None,
+                        speaker_label: label.clone(),
+                        speaker_color: None,
+                    };
+                    let speaker_str = serde_json::to_string(&seg.speaker).unwrap();
+                    let json = serde_json::to_string(&seg).unwrap();
+                    tr_stmt.execute(params![id.to_string(), ts, speaker_str, label, &seg.text, json])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Seed 150 approved work episodes x 15 events = 2,250 events.
+        for ep_idx in 0..150i64 {
+            let base_ts = now_ms - (200 - ep_idx) * 600_000;
+            let mut ep_id = String::new();
+            for step in 0..15i64 {
+                ep_id = store
+                    .record_work_event(&crate::WorkEventInput {
+                        ts_ms: base_ts + step * 5_000,
+                        kind: "dictation".to_string(),
+                        source: "live-dictation".to_string(),
+                        app_name: "Cursor".to_string(),
+                        window_title: Some(format!("file_{step}.rs")),
+                        context_label: None,
+                        url: None,
+                        workspace_project: Some(format!("project-{ep_idx}")),
+                        trigger_action: None,
+                        summary: format!("Step {step} in episode {ep_idx}"),
+                        ref_table: None,
+                        ref_id: None,
+                        metadata: serde_json::json!({ "step": step }),
+                    })
+                    .unwrap();
+            }
+            store
+                .update_work_episode_share_state(&ep_id, "approved", Some("usr_bench"))
+                .unwrap();
+        }
+
+        // --- Benchmark A: get_transcript_window with speaker filter ---
+        let old_transcript_scan = |conn: &Connection, lo: i64, hi: i64, wanted: &str, limit: usize| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload_json FROM transcripts
+                     WHERE ts_ms >= ?1 AND ts_ms <= ?2
+                     ORDER BY ts_ms DESC, rowid DESC",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map(params![lo, hi], |r| r.get::<_, String>(0))
+                .unwrap();
+            let mut matched = Vec::with_capacity(limit);
+            for j in rows.flatten() {
+                if let Ok(seg) = serde_json::from_str::<TranscriptSegment>(&j) {
+                    if seg.display_speaker().to_ascii_lowercase().contains(wanted) {
+                        matched.push(seg);
+                        if matched.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            matched.reverse();
+            matched
+        };
+
+        let lo = now_ms - 5_000 * 1_000;
+        let hi = now_ms + 60_000;
+        let expected_tr = {
+            let conn = store.db.lock();
+            old_transcript_scan(&conn, lo, hi, "alice", 30)
+        };
+        let actual_tr = store.get_transcript_window(None, Some(lo), Some(hi), Some("Alice"), 30);
+        assert_eq!(expected_tr.len(), 30);
+        assert_eq!(
+            expected_tr.iter().map(|s| s.id).collect::<Vec<_>>(),
+            actual_tr.iter().map(|s| s.id).collect::<Vec<_>>(),
+            "speaker-filtered transcript query parity"
+        );
+
+        let mut old_tr_ms = Vec::new();
+        let mut new_tr_ms = Vec::new();
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            {
+                let conn = store.db.lock();
+                black_box(old_transcript_scan(&conn, lo, hi, "alice", 30));
+            }
+            old_tr_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            black_box(store.get_transcript_window(None, Some(lo), Some(hi), Some("Alice"), 30));
+            new_tr_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        old_tr_ms.sort_by(|a, b| a.total_cmp(b));
+        new_tr_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH get_transcript_window(speaker, 5000 rows): old_median={:.2}ms (p95={:.2}ms) new_median={:.2}ms (p95={:.2}ms) speedup={:.1}x",
+            old_tr_ms[4], old_tr_ms[8], new_tr_ms[4], new_tr_ms[8], old_tr_ms[4] / new_tr_ms[4].max(1e-6)
+        );
+
+        // --- Benchmark B: trace_export 2N+1 vs 2-query batch ---
+        let old_trace_load = |conn: &Connection| -> Vec<crate::memory::work_traces::WorkEpisodeDetail> {
+            let eps = crate::memory::work_traces::list_all_approved_work_episodes(conn).unwrap();
+            eps.into_iter()
+                .filter_map(|ep| crate::memory::work_traces::get_work_episode_detail(conn, &ep.id).unwrap())
+                .collect()
+        };
+        let (old_eps, new_eps) = {
+            let conn = store.db.lock();
+            (
+                old_trace_load(&conn),
+                crate::memory::work_traces::load_approved_episode_details(&conn).unwrap(),
+            )
+        };
+        assert_eq!(old_eps.len(), 150);
+        assert_eq!(old_eps.len(), new_eps.len());
+        for (a, b) in old_eps.iter().zip(new_eps.iter()) {
+            assert_eq!(a.episode.id, b.episode.id);
+            assert_eq!(
+                a.events.iter().map(|e| &e.id).collect::<Vec<_>>(),
+                b.events.iter().map(|e| &e.id).collect::<Vec<_>>(),
+                "trace_export batch query parity"
+            );
+        }
+
+        let mut old_ex_ms = Vec::new();
+        let mut new_ex_ms = Vec::new();
+        for _ in 0..9 {
+            let conn = store.db.lock();
+            let t0 = Instant::now();
+            black_box(old_trace_load(&conn));
+            old_ex_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            black_box(crate::memory::work_traces::load_approved_episode_details(&conn).unwrap());
+            new_ex_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        old_ex_ms.sort_by(|a, b| a.total_cmp(b));
+        new_ex_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH trace_export load (150 eps x 15 events): old_median={:.2}ms (p95={:.2}ms) new_median={:.2}ms (p95={:.2}ms) speedup={:.1}x",
+            old_ex_ms[4], old_ex_ms[8], new_ex_ms[4], new_ex_ms[8], old_ex_ms[4] / new_ex_ms[4].max(1e-6)
+        );
+
+        // --- Benchmark C: prune disk-budget eviction (select+serde vs streaming cursor+json_set) ---
+        let mut old_prune_ms = Vec::new();
+        let mut new_prune_ms = Vec::new();
+        for _ in 0..7 {
+            let conn = store.db.lock();
+            // Run inside rolled-back SAVEPOINT so each iteration measures identical 3,000-row eviction of 50 frames.
+            conn.execute_batch("SAVEPOINT bench_old;").unwrap();
+            let t0 = Instant::now();
+            let mut total = 3_000u64 * 100_000;
+            let max_b = 2_950u64 * 100_000;
+            let candidates: Vec<(String, String, i64, String)> = conn
+                .prepare(
+                    "SELECT id, frame_path, frame_bytes, payload_json FROM snapshots
+                     WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0
+                     ORDER BY ts_ms ASC, rowid ASC",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .flatten()
+                .collect();
+            for (id, _fp, bytes, payload_json) in candidates {
+                if total <= max_b {
+                    break;
+                }
+                let mut snap: ContextSnapshot = serde_json::from_str(&payload_json).unwrap();
+                snap.screenshot_path = None;
+                let new_json = serde_json::to_string(&snap).unwrap();
+                conn.execute(
+                    "UPDATE snapshots SET frame_path = NULL, frame_bytes = 0, payload_json = ?2 WHERE id = ?1",
+                    params![id, new_json],
+                )
+                .unwrap();
+                total = total.saturating_sub(bytes as u64);
+            }
+            old_prune_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            conn.execute_batch("ROLLBACK TO bench_old; RELEASE bench_old;").unwrap();
+
+            conn.execute_batch("SAVEPOINT bench_new;").unwrap();
+            let t1 = Instant::now();
+            let mut total2 = 3_000u64 * 100_000;
+            let mut to_evict = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, frame_path, frame_bytes FROM snapshots
+                         WHERE pinned_session_id IS NULL AND frame_path IS NOT NULL AND frame_bytes > 0
+                         ORDER BY ts_ms ASC, rowid ASC",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while total2 > max_b {
+                    if let Ok(Some(row)) = rows.next() {
+                        let id: String = row.get(0).unwrap();
+                        let fp: String = row.get(1).unwrap();
+                        let bytes: i64 = row.get(2).unwrap();
+                        total2 = total2.saturating_sub(bytes as u64);
+                        to_evict.push((id, fp));
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let mut upd = conn
+                .prepare(
+                    "UPDATE snapshots
+                     SET frame_path = NULL, frame_bytes = 0,
+                         payload_json = json_set(payload_json, '$.screenshotPath', NULL)
+                     WHERE id = ?1",
+                )
+                .unwrap();
+            for (id, _) in &to_evict {
+                upd.execute(params![id]).unwrap();
+            }
+            new_prune_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            // Parity verification on first evicted row
+            let check_json: String = conn
+                .query_row(
+                    "SELECT payload_json FROM snapshots WHERE id = ?1",
+                    params![&to_evict[0].0],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parsed: ContextSnapshot = serde_json::from_str(&check_json).unwrap();
+            assert_eq!(parsed.screenshot_path, None);
+            assert_eq!(to_evict.len(), 50);
+            conn.execute_batch("ROLLBACK TO bench_new; RELEASE bench_new;").unwrap();
+        }
+        old_prune_ms.sort_by(|a, b| a.total_cmp(b));
+        new_prune_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH prune disk-budget eviction (3000 snaps, evict 50): old_median={:.2}ms (p95={:.2}ms) new_median={:.2}ms (p95={:.2}ms) speedup={:.1}x",
+            old_prune_ms[3], old_prune_ms[6], new_prune_ms[3], new_prune_ms[6], old_prune_ms[3] / new_prune_ms[3].max(1e-6)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
