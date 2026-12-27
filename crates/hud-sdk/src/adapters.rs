@@ -489,8 +489,135 @@ pub struct ResolvedAdapter {
 }
 
 #[derive(Debug, Clone)]
+struct CompiledUrlPattern {
+    pat_host: String,
+    pat_rest: String,
+    rest_matches_any: bool,
+    rest_has_glob: bool,
+}
+
+impl CompiledUrlPattern {
+    fn compile(raw_pattern: &str) -> Option<Self> {
+        let pat = raw_pattern.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            return None;
+        }
+        let stripped_pat = pat
+            .strip_prefix("https://")
+            .or_else(|| pat.strip_prefix("http://"))
+            .unwrap_or(&pat);
+        let (pat_authority, pat_rest) = split_host_and_path(stripped_pat);
+        let pat_host = normalize_url_host(pat_authority);
+        if pat_host.is_empty() {
+            return None;
+        }
+        let rest_matches_any = pat_rest.is_empty() || pat_rest == "/" || pat_rest == "/*";
+        let rest_has_glob = !rest_matches_any && pat_rest.contains('*');
+        Some(Self {
+            pat_host: pat_host.to_string(),
+            pat_rest: pat_rest.to_string(),
+            rest_matches_any,
+            rest_has_glob,
+        })
+    }
+
+    #[inline]
+    fn matches(&self, url_host: &str, url_rest: &str) -> bool {
+        if !host_matches_pattern(url_host, &self.pat_host) {
+            return false;
+        }
+        if self.rest_matches_any {
+            return true;
+        }
+        let normalized_url_rest = if url_rest.is_empty() { "/" } else { url_rest };
+        if self.rest_has_glob {
+            glob_match_anchored(normalized_url_rest, &self.pat_rest)
+        } else {
+            normalized_url_rest.starts_with(&self.pat_rest)
+        }
+    }
+}
+
+struct PreparedWindow<'a> {
+    app_lower: std::borrow::Cow<'a, str>,
+    bundle_lower: std::borrow::Cow<'a, str>,
+    url_host: String,
+    url_rest: String,
+    has_url: bool,
+    title: &'a str,
+    ctx_label: &'a str,
+    child_proc: &'a str,
+    focused_label: &'a str,
+    focused_role: &'a str,
+}
+
+#[inline]
+fn ascii_lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = s.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+
+impl<'a> PreparedWindow<'a> {
+    fn from_window(win: &'a ActiveWindowInfo) -> Self {
+        let app_lower = ascii_lower_cow(&win.app_name);
+        let bundle_lower = win
+            .bundle_id
+            .as_deref()
+            .map(ascii_lower_cow)
+            .unwrap_or(std::borrow::Cow::Borrowed(""));
+        let (url_host, url_rest, has_url) = match win.url.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => {
+                let lowered = ascii_lower_cow(raw);
+                let stripped = lowered
+                    .strip_prefix("https://")
+                    .or_else(|| lowered.strip_prefix("http://"))
+                    .unwrap_or(lowered.as_ref());
+                let (authority, rest) = split_host_and_path(stripped);
+                let host = normalize_url_host(authority);
+                (host.to_string(), rest.to_string(), true)
+            }
+            _ => (String::new(), String::new(), false),
+        };
+        Self {
+            app_lower,
+            bundle_lower,
+            url_host,
+            url_rest,
+            has_url,
+            title: win.window_title.trim(),
+            ctx_label: win.context_label.as_deref().map(str::trim).unwrap_or(""),
+            child_proc: win
+                .active_child_process
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(""),
+            focused_label: win
+                .focused_element_label
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(""),
+            focused_role: win
+                .focused_element_role
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(""),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct CompiledAdapterEntry {
     installed: InstalledAdapter,
+    is_generic: bool,
+    bundle_ids_lower: Vec<String>,
+    app_names_lower: Vec<String>,
+    url_patterns: Vec<CompiledUrlPattern>,
+    has_host_filter: bool,
+    priority_clamped: i32,
     match_title_re: Option<Regex>,
     match_child_proc_re: Option<Regex>,
     match_focused_el_re: Option<Regex>,
@@ -499,23 +626,18 @@ struct CompiledAdapterEntry {
 
 impl CompiledAdapterEntry {
     fn from_installed(installed: InstalledAdapter) -> Self {
-        let match_title_re = installed
-            .manifest
-            .match_rule
+        let rule = &installed.manifest.match_rule;
+        let match_title_re = rule
             .title_regex
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .and_then(|pat| Regex::new(pat).ok());
-        let match_child_proc_re = installed
-            .manifest
-            .match_rule
+        let match_child_proc_re = rule
             .child_process_regex
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .and_then(|pat| Regex::new(pat).ok());
-        let match_focused_el_re = installed
-            .manifest
-            .match_rule
+        let match_focused_el_re = rule
             .focused_element_regex
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -527,8 +649,42 @@ impl CompiledAdapterEntry {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .and_then(|pat| Regex::new(pat).ok());
+        let is_generic = installed.manifest.id == "generic"
+            && rule.bundle_ids.is_empty()
+            && rule.app_names.is_empty()
+            && rule.url_patterns.is_empty()
+            && match_title_re.is_none()
+            && match_child_proc_re.is_none()
+            && match_focused_el_re.is_none();
+        let bundle_ids_lower: Vec<String> = rule
+            .bundle_ids
+            .iter()
+            .map(|b| b.trim().to_ascii_lowercase())
+            .filter(|b| !b.is_empty())
+            .collect();
+        let app_names_lower: Vec<String> = rule
+            .app_names
+            .iter()
+            .map(|a| a.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
+        let url_patterns: Vec<CompiledUrlPattern> = rule
+            .url_patterns
+            .iter()
+            .filter_map(|p| CompiledUrlPattern::compile(p))
+            .collect();
+        let has_host_filter = !rule.bundle_ids.is_empty()
+            || !rule.app_names.is_empty()
+            || !rule.url_patterns.is_empty();
+        let priority_clamped = rule.priority.clamp(-50, 50);
         Self {
             installed,
+            is_generic,
+            bundle_ids_lower,
+            app_names_lower,
+            url_patterns,
+            has_host_filter,
+            priority_clamped,
             match_title_re,
             match_child_proc_re,
             match_focused_el_re,
@@ -538,131 +694,93 @@ impl CompiledAdapterEntry {
 
     /// Evaluates match specificity for `win`. Returns `None` when the adapter does not match
     /// (except the `"generic"` fallback which returns `Some(0)`).
-    fn match_score(&self, win: &ActiveWindowInfo) -> Option<i32> {
-        let rule = &self.installed.manifest.match_rule;
-        let is_generic = self.installed.manifest.id == "generic"
-            && rule.bundle_ids.is_empty()
-            && rule.app_names.is_empty()
-            && rule.url_patterns.is_empty()
-            && self.match_title_re.is_none()
-            && self.match_child_proc_re.is_none()
-            && self.match_focused_el_re.is_none();
-        if is_generic {
+    fn match_score_prepared(&self, w: &PreparedWindow<'_>) -> Option<i32> {
+        if self.is_generic {
             return Some(0);
         }
 
-        let app_lower = win.app_name.trim().to_ascii_lowercase();
-        let bundle_lower = win
-            .bundle_id
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let url_lower = win
-            .url
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let title = win.window_title.trim();
+        let rule = &self.installed.manifest.match_rule;
 
-        let bundle_hit = !bundle_lower.is_empty()
-            && rule
-                .bundle_ids
+        let bundle_hit = !w.bundle_lower.is_empty()
+            && self
+                .bundle_ids_lower
                 .iter()
-                .any(|b| b.trim().eq_ignore_ascii_case(&bundle_lower));
+                .any(|b| b.as_str() == w.bundle_lower.as_ref());
 
-        let url_hit = !url_lower.is_empty()
-            && rule
+        let url_hit = w.has_url
+            && self
                 .url_patterns
                 .iter()
-                .any(|pat| url_matches_pattern(&url_lower, pat));
+                .any(|pat| pat.matches(&w.url_host, &w.url_rest));
 
         let mut exact_app_hit = false;
         let mut substr_app_hit = false;
-        if !app_lower.is_empty() {
-            for candidate in &rule.app_names {
-                let c = candidate.trim().to_ascii_lowercase();
-                if c.is_empty() {
-                    continue;
-                }
-                if app_lower == c {
+        if !w.app_lower.is_empty() && !self.app_names_lower.is_empty() {
+            let app = w.app_lower.as_ref();
+            for c in &self.app_names_lower {
+                if app == c.as_str() {
                     exact_app_hit = true;
                     break;
                 }
-                if app_lower.contains(&c) {
+                if !substr_app_hit && app.contains(c.as_str()) {
                     substr_app_hit = true;
                 }
             }
         }
 
-        let ctx_label = win.context_label.as_deref().map(str::trim).unwrap_or("");
+        let app_or_bundle_hit = bundle_hit || exact_app_hit || substr_app_hit;
+        let host_hit = app_or_bundle_hit || url_hit;
+
+        // Short-circuit before running regexes when required host filter didn't match
+        // or when no regexes exist and host didn't match.
+        if (rule.require_title_match || rule.require_focused_element_match)
+            && self.has_host_filter
+            && !host_hit
+        {
+            return None;
+        }
+        if !host_hit
+            && self.match_title_re.is_none()
+            && self.match_child_proc_re.is_none()
+            && self.match_focused_el_re.is_none()
+        {
+            return None;
+        }
+
         let title_hit = self.match_title_re.as_ref().is_some_and(|re| {
-            (!title.is_empty() && re.is_match(title))
-                || (!ctx_label.is_empty() && re.is_match(ctx_label))
+            (!w.title.is_empty() && re.is_match(w.title))
+                || (!w.ctx_label.is_empty() && re.is_match(w.ctx_label))
         });
 
-        let child_proc = win
-            .active_child_process
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("");
         let child_proc_hit = self
             .match_child_proc_re
             .as_ref()
-            .is_some_and(|re| !child_proc.is_empty() && re.is_match(child_proc));
+            .is_some_and(|re| !w.child_proc.is_empty() && re.is_match(w.child_proc));
 
-        let focused_label = win
-            .focused_element_label
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("");
-        let focused_role = win
-            .focused_element_role
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("");
         let focused_el_hit = self.match_focused_el_re.as_ref().is_some_and(|re| {
-            (!focused_label.is_empty() && re.is_match(focused_label))
-                || (!focused_role.is_empty() && re.is_match(focused_role))
+            (!w.focused_label.is_empty() && re.is_match(w.focused_label))
+                || (!w.focused_role.is_empty() && re.is_match(w.focused_role))
         });
 
-        let has_app_or_bundle_filter = !rule.bundle_ids.is_empty() || !rule.app_names.is_empty();
-        let has_host_filter = has_app_or_bundle_filter || !rule.url_patterns.is_empty();
-        let app_or_bundle_hit = bundle_hit || exact_app_hit || substr_app_hit;
         let secondary_title_or_proc_hit = if self.match_child_proc_re.is_some() {
             title_hit || child_proc_hit
         } else {
             title_hit
         };
 
-        if rule.require_title_match {
-            if !secondary_title_or_proc_hit {
-                return None;
-            }
-            if has_host_filter && !app_or_bundle_hit && !url_hit {
-                return None;
-            }
+        if rule.require_title_match && !secondary_title_or_proc_hit {
+            return None;
         }
 
-        if rule.require_focused_element_match {
-            if !focused_el_hit {
-                return None;
-            }
-            if has_host_filter && !app_or_bundle_hit && !url_hit {
-                return None;
-            }
+        if rule.require_focused_element_match && !focused_el_hit {
+            return None;
         }
 
         let base = if bundle_hit && url_hit {
             100
-        } else if rule.require_focused_element_match
-            && (app_or_bundle_hit || url_hit)
-            && focused_el_hit
-        {
+        } else if rule.require_focused_element_match && host_hit && focused_el_hit {
             98
-        } else if rule.require_title_match
-            && (app_or_bundle_hit || url_hit)
-            && secondary_title_or_proc_hit
-        {
+        } else if rule.require_title_match && host_hit && secondary_title_or_proc_hit {
             95
         } else if url_hit {
             85
@@ -678,8 +796,7 @@ impl CompiledAdapterEntry {
             return None;
         };
 
-        let bonus = rule.priority.clamp(-50, 50);
-        Some(base + bonus)
+        Some(base + self.priority_clamped)
     }
 
     fn extract_context(&self, win: &ActiveWindowInfo) -> (Option<String>, Option<String>) {
@@ -748,25 +865,28 @@ fn glob_match_anchored(text: &str, pattern: &str) -> bool {
     if !pattern.contains('*') {
         return text == pattern;
     }
-    let parts: Vec<&str> = pattern.split('*').collect();
     let mut rest = text;
-    let last_idx = parts.len() - 1;
-    for (idx, part) in parts.iter().enumerate() {
+    let mut iter = pattern.split('*').peekable();
+    let mut is_first = true;
+    while let Some(part) = iter.next() {
+        let is_last = iter.peek().is_none();
         if part.is_empty() {
+            is_first = false;
             continue;
         }
-        if idx == 0 {
+        if is_first {
             match rest.strip_prefix(part) {
                 Some(after) => rest = after,
                 None => return false,
             }
-        } else if idx == last_idx {
+        } else if is_last {
             return rest.ends_with(part);
         } else if let Some(pos) = rest.find(part) {
             rest = &rest[pos + part.len()..];
         } else {
             return false;
         }
+        is_first = false;
     }
     true
 }
@@ -1141,6 +1261,7 @@ impl AdapterRegistry {
 
     /// Resolves the highest-scoring enabled adapter for `win` in <0.1 ms (pure in-memory).
     pub fn resolve(&self, win: &ActiveWindowInfo) -> ResolvedAdapter {
+        let prepared = PreparedWindow::from_window(win);
         let entries = self.entries.read();
         let mut best: Option<(i32, &CompiledAdapterEntry)> = None;
 
@@ -1148,7 +1269,7 @@ impl AdapterRegistry {
             if !entry.installed.enabled {
                 continue;
             }
-            if let Some(score) = entry.match_score(win) {
+            if let Some(score) = entry.match_score_prepared(&prepared) {
                 let replace = match best {
                     None => true,
                     Some((best_score, best_entry)) => {
