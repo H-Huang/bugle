@@ -520,7 +520,71 @@ impl Utf8LineSplitter {
     }
 }
 
+fn de_first_openai_choice_content<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<std::borrow::Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{IgnoredAny, SeqAccess, Visitor};
+    use std::borrow::Cow;
+
+    #[derive(serde::Deserialize)]
+    struct OpenAiDelta<'a> {
+        #[serde(default, borrow)]
+        content: Option<Cow<'a, str>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OpenAiChoice<'a> {
+        #[serde(default, borrow)]
+        delta: Option<OpenAiDelta<'a>>,
+    }
+
+    struct FirstChoiceVisitor;
+
+    impl<'de> Visitor<'de> for FirstChoiceVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a sequence of OpenAI stream choices or null")
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let first = seq
+                .next_element::<OpenAiChoice<'de>>()?
+                .and_then(|c| c.delta)
+                .and_then(|d| d.content);
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(first)
+        }
+    }
+
+    deserializer.deserialize_any(FirstChoiceVisitor)
+}
+
 fn parse_openai_sse_line(line: &str) -> Result<Option<String>> {
+    use std::borrow::Cow;
+
+    #[derive(serde::Deserialize)]
+    struct OpenAiStreamChunk<'a> {
+        #[serde(default)]
+        error: Option<serde_json::Value>,
+        #[serde(default, borrow, deserialize_with = "de_first_openai_choice_content")]
+        choices: Option<Cow<'a, str>>,
+    }
+
     if !line.starts_with("data:") {
         return Ok(None);
     }
@@ -528,10 +592,10 @@ fn parse_openai_sse_line(line: &str) -> Result<Option<String>> {
     if payload == "[DONE]" || payload.is_empty() {
         return Ok(None);
     }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+    let Ok(chunk) = serde_json::from_str::<OpenAiStreamChunk<'_>>(payload) else {
         return Ok(None);
     };
-    if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+    if let Some(err_obj) = chunk.error.filter(|v| !v.is_null()) {
         let msg = err_obj
             .get("message")
             .and_then(|v| v.as_str())
@@ -539,15 +603,37 @@ fn parse_openai_sse_line(line: &str) -> Result<Option<String>> {
             .unwrap_or_else(|| err_obj.to_string());
         return Err(anyhow!("OpenAI stream error: {msg}"));
     }
-    let delta = val
-        .pointer("/choices/0/delta/content")
-        .and_then(|v| v.as_str())
+    Ok(chunk
+        .choices
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    Ok(delta)
+        .map(Cow::into_owned))
 }
 
 fn parse_anthropic_sse_line(line: &str) -> Result<Option<String>> {
+    use std::borrow::Cow;
+
+    #[derive(serde::Deserialize)]
+    struct AnthropicDelta<'a> {
+        #[serde(default, borrow)]
+        text: Option<Cow<'a, str>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct AnthropicError<'a> {
+        #[serde(default, borrow)]
+        message: Option<Cow<'a, str>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct AnthropicStreamEvent<'a> {
+        #[serde(default, rename = "type", borrow)]
+        event_type: Option<Cow<'a, str>>,
+        #[serde(default, borrow)]
+        delta: Option<AnthropicDelta<'a>>,
+        #[serde(default, borrow)]
+        error: Option<AnthropicError<'a>>,
+    }
+
     if !line.starts_with("data:") {
         return Ok(None);
     }
@@ -555,28 +641,118 @@ fn parse_anthropic_sse_line(line: &str) -> Result<Option<String>> {
     if payload.is_empty() {
         return Ok(None);
     }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+    let Ok(event) = serde_json::from_str::<AnthropicStreamEvent<'_>>(payload) else {
         return Ok(None);
     };
-    match val.get("type").and_then(|v| v.as_str()) {
+    match event.event_type.as_deref() {
         Some("error") => {
-            let msg = val
-                .pointer("/error/message")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| val.to_string());
+            let msg = event
+                .error
+                .and_then(|e| e.message)
+                .map(Cow::into_owned)
+                .unwrap_or_else(|| {
+                    serde_json::from_str::<serde_json::Value>(payload)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|_| payload.to_string())
+                });
             Err(anyhow!("Anthropic stream error: {msg}"))
         }
-        Some("content_block_delta") => Ok(val
-            .pointer("/delta/text")
-            .and_then(|v| v.as_str())
+        Some("content_block_delta") => Ok(event
+            .delta
+            .and_then(|d| d.text)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)),
+            .map(Cow::into_owned)),
         _ => Ok(None),
     }
 }
 
+#[derive(serde::Deserialize)]
+struct GeminiStreamPart<'a> {
+    #[serde(default)]
+    thought: Option<bool>,
+    #[serde(default, borrow)]
+    text: Option<std::borrow::Cow<'a, str>>,
+}
+
+fn de_first_gemini_candidate_parts<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<GeminiStreamPart<'de>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{IgnoredAny, SeqAccess, Visitor};
+
+    #[derive(serde::Deserialize)]
+    struct GeminiContent<'a> {
+        #[serde(default, borrow)]
+        parts: Vec<GeminiStreamPart<'a>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct GeminiCandidate<'a> {
+        #[serde(default, borrow)]
+        content: Option<GeminiContent<'a>>,
+    }
+
+    struct FirstCandidateVisitor;
+
+    impl<'de> Visitor<'de> for FirstCandidateVisitor {
+        type Value = Vec<GeminiStreamPart<'de>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a sequence of Gemini candidates or null")
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let first = seq
+                .next_element::<GeminiCandidate<'de>>()?
+                .and_then(|c| c.content)
+                .map(|c| c.parts)
+                .unwrap_or_default();
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(first)
+        }
+    }
+
+    deserializer.deserialize_any(FirstCandidateVisitor)
+}
+
 fn parse_gemini_sse_line(line: &str) -> Result<Vec<String>> {
+    use std::borrow::Cow;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GeminiPromptFeedback<'a> {
+        #[serde(default, borrow)]
+        block_reason: Option<Cow<'a, str>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GeminiStreamChunk<'a> {
+        #[serde(default)]
+        error: Option<serde_json::Value>,
+        #[serde(default, borrow)]
+        prompt_feedback: Option<GeminiPromptFeedback<'a>>,
+        #[serde(
+            default,
+            borrow,
+            deserialize_with = "de_first_gemini_candidate_parts"
+        )]
+        candidates: Vec<GeminiStreamPart<'a>>,
+    }
+
     if !line.starts_with("data:") {
         return Ok(Vec::new());
     }
@@ -584,10 +760,10 @@ fn parse_gemini_sse_line(line: &str) -> Result<Vec<String>> {
     if payload.is_empty() {
         return Ok(Vec::new());
     }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+    let Ok(chunk) = serde_json::from_str::<GeminiStreamChunk<'_>>(payload) else {
         return Ok(Vec::new());
     };
-    if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+    if let Some(err_obj) = chunk.error.filter(|v| !v.is_null()) {
         let msg = err_obj
             .get("message")
             .and_then(|v| v.as_str())
@@ -595,27 +771,22 @@ fn parse_gemini_sse_line(line: &str) -> Result<Vec<String>> {
             .unwrap_or_else(|| err_obj.to_string());
         return Err(anyhow!("Gemini stream error: {msg}"));
     }
-    if let Some(block_reason) = val
-        .pointer("/promptFeedback/blockReason")
-        .and_then(|v| v.as_str())
+    if let Some(block_reason) = chunk
+        .prompt_feedback
+        .and_then(|pf| pf.block_reason)
         .filter(|s| !s.is_empty())
     {
         return Err(anyhow!("Gemini blocked prompt: {block_reason}"));
     }
     let mut out = Vec::new();
-    if let Some(parts) = val
-        .pointer("/candidates/0/content/parts")
-        .and_then(|v| v.as_array())
-    {
-        for part in parts {
-            // Skip Gemini 2.5 thinking/reasoning parts so internal CoT doesn't pollute HUD answers.
-            if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
-                continue;
-            }
-            if let Some(delta) = part.get("text").and_then(|v| v.as_str()) {
-                if !delta.is_empty() {
-                    out.push(delta.to_string());
-                }
+    for part in chunk.candidates {
+        // Skip Gemini 2.5 thinking/reasoning parts so internal CoT doesn't pollute HUD answers.
+        if part.thought == Some(true) {
+            continue;
+        }
+        if let Some(delta) = part.text {
+            if !delta.is_empty() {
+                out.push(delta.into_owned());
             }
         }
     }
@@ -623,20 +794,36 @@ fn parse_gemini_sse_line(line: &str) -> Result<Vec<String>> {
 }
 
 fn parse_ollama_ndjson_line(line: &str) -> Result<Option<String>> {
+    use std::borrow::Cow;
+
+    #[derive(serde::Deserialize)]
+    struct OllamaMessage<'a> {
+        #[serde(default, borrow)]
+        content: Option<Cow<'a, str>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OllamaStreamChunk<'a> {
+        #[serde(default, borrow)]
+        error: Option<Cow<'a, str>>,
+        #[serde(default, borrow)]
+        message: Option<OllamaMessage<'a>>,
+    }
+
     if line.is_empty() {
         return Ok(None);
     }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+    let Ok(chunk) = serde_json::from_str::<OllamaStreamChunk<'_>>(line) else {
         return Ok(None);
     };
-    if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()) {
+    if let Some(err_msg) = chunk.error {
         return Err(anyhow!("Ollama stream error: {err_msg}"));
     }
-    Ok(val
-        .pointer("/message/content")
-        .and_then(|v| v.as_str())
+    Ok(chunk
+        .message
+        .and_then(|m| m.content)
         .filter(|s| !s.is_empty())
-        .map(str::to_string))
+        .map(Cow::into_owned))
 }
 
 #[derive(Debug, Clone)]
@@ -1683,5 +1870,74 @@ mod tests {
             "BENCH prepare_vision_message (1.5MB screenshot): old_median={:.1}us (p95={:.1}us) new_median={:.1}us (p95={:.1}us) speedup={:.2}x",
             old_us[7], old_us[14], new_us[7], new_us[14], old_us[7] / new_us[7].max(1e-6)
         );
+    }
+
+    #[test]
+    fn typed_sse_parsers_handle_errors_escapes_thoughts_and_empty_chunks() {
+        // OpenAI: escaped content, [DONE], error object with/without message, null choices
+        assert_eq!(
+            parse_openai_sse_line(
+                r#"data: {"choices":[{"delta":{"content":"hello \"world\"\n"}}]}"#
+            )
+            .unwrap()
+            .as_deref(),
+            Some("hello \"world\"\n")
+        );
+        assert_eq!(parse_openai_sse_line("data: [DONE]").unwrap(), None);
+        assert_eq!(
+            parse_openai_sse_line(r#"data: {"choices":null}"#).unwrap(),
+            None
+        );
+        assert!(parse_openai_sse_line(r#"data: {"error":{"message":"rate limit"}}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("rate limit"));
+
+        // Anthropic: delta text, ping, error with and without message
+        assert_eq!(
+            parse_anthropic_sse_line(
+                r#"data: {"type":"content_block_delta","delta":{"text":"hi"}}"#
+            )
+            .unwrap()
+            .as_deref(),
+            Some("hi")
+        );
+        assert_eq!(
+            parse_anthropic_sse_line(r#"data: {"type":"ping"}"#).unwrap(),
+            None
+        );
+        assert!(parse_anthropic_sse_line(
+            r#"data: {"type":"error","error":{"message":"overloaded"}}"#
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("overloaded"));
+
+        // Gemini: skips thought parts, emits answer parts, surfaces blockReason & error
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"secret"},{"text":"visible"}]}}]}"#
+            )
+            .unwrap(),
+            vec!["visible".to_string()]
+        );
+        assert!(parse_gemini_sse_line(
+            r#"data: {"promptFeedback":{"blockReason":"SAFETY"}}"#
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("SAFETY"));
+
+        // Ollama: content and error
+        assert_eq!(
+            parse_ollama_ndjson_line(r#"{"message":{"content":"tok"}}"#)
+                .unwrap()
+                .as_deref(),
+            Some("tok")
+        );
+        assert!(parse_ollama_ndjson_line(r#"{"error":"model not found"}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("model not found"));
     }
 }

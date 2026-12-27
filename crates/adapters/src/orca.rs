@@ -183,12 +183,23 @@ fn extract_orca_terminal_handles_from_json(val: &serde_json::Value) -> Vec<OrcaP
     out
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
 pub fn is_orca_app(info: &ActiveWindowInfo) -> bool {
     info.app_name.trim().eq_ignore_ascii_case("orca")
         || info
             .bundle_id
             .as_deref()
-            .map(|b| b.to_lowercase().contains("orca"))
+            .map(|b| contains_ignore_ascii_case(b, "orca"))
             .unwrap_or(false)
 }
 
@@ -813,32 +824,12 @@ fn extract_active_pane_from_layout_node(node: &serde_json::Value) -> Option<Orca
 
 /// Parses `orca terminal list --worktree active --include-visual-layouts --json` to extract
 /// the currently focused tab/leaf inside `expected_worktree_id`.
+#[cfg(test)]
 fn parse_orca_active_pane_from_visual_layouts(
     json_str: &str,
     expected_worktree_id: &str,
 ) -> Option<OrcaActivePane> {
-    let parsed: serde_json::Value = serde_json::from_str(json_str).ok()?;
-    if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        return None;
-    }
-    let layouts = parsed
-        .get("result")
-        .and_then(|r| r.get("visualLayouts"))
-        .and_then(|v| v.as_array())?;
-    let layout = if !expected_worktree_id.is_empty() {
-        layouts.iter().find(|l| {
-            l.get("worktreeId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                == Some(expected_worktree_id)
-        })?
-    } else if layouts.len() == 1 {
-        layouts.first()?
-    } else {
-        return None;
-    };
-    let root = layout.get("root")?;
-    extract_active_pane_from_layout_node(root)
+    parse_orca_layout_once(json_str, expected_worktree_id).and_then(|l| l.active_pane)
 }
 
 fn is_generic_orca_pane_title(title: &str) -> bool {
@@ -903,7 +894,420 @@ fn match_orca_agent_for_pane<'a>(
     })
 }
 
-fn fetch_orca_active_worktree() -> Option<(OrcaActiveWorktree, Vec<OrcaPaneHandle>)> {
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PsWorktree {
+    #[serde(default)]
+    worktree_id: String,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    is_active: bool,
+    #[serde(default)]
+    agents: Vec<OrcaPsAgent>,
+}
+
+/// Streams `worktrees` from `orca worktree ps --json` and keeps ONLY the first `isActive: true`
+/// entry, skipping inactive entries' heavy `agents` arrays and all entries after the active one.
+fn de_active_ps_worktree<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<PsWorktree>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct MaybeActiveWorktree(Option<PsWorktree>);
+
+    impl<'de> serde::Deserialize<'de> for MaybeActiveWorktree {
+        fn deserialize<D2>(deserializer: D2) -> std::result::Result<Self, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            struct WtVisitor;
+            impl<'de> Visitor<'de> for WtVisitor {
+                type Value = MaybeActiveWorktree;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an Orca ps worktree object")
+                }
+
+                fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+                where
+                    M: MapAccess<'de>,
+                {
+                    let mut worktree_id: Option<std::borrow::Cow<'de, str>> = None;
+                    let mut repo: Option<std::borrow::Cow<'de, str>> = None;
+                    let mut display_name: Option<std::borrow::Cow<'de, str>> = None;
+                    let mut is_active: Option<bool> = None;
+                    let mut agents: Option<Vec<OrcaPsAgent>> = None;
+
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        // Once we know `isActive == false`, skip all remaining fields (especially
+                        // `agents`) with zero heap allocation.
+                        if is_active == Some(false) {
+                            let _: IgnoredAny = map.next_value()?;
+                            continue;
+                        }
+                        match key.as_ref() {
+                            "worktreeId" => {
+                                worktree_id = map.next_value()?;
+                            }
+                            "repo" => {
+                                repo = map.next_value()?;
+                            }
+                            "displayName" => {
+                                display_name = map.next_value()?;
+                            }
+                            "isActive" => {
+                                let v: Option<bool> = map.next_value()?;
+                                is_active = Some(v.unwrap_or(false));
+                            }
+                            "agents" => {
+                                agents = map.next_value()?;
+                            }
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+
+                    if is_active == Some(true) {
+                        Ok(MaybeActiveWorktree(Some(PsWorktree {
+                            worktree_id: worktree_id
+                                .map(std::borrow::Cow::into_owned)
+                                .unwrap_or_default(),
+                            repo: repo.map(std::borrow::Cow::into_owned).unwrap_or_default(),
+                            display_name: display_name
+                                .map(std::borrow::Cow::into_owned)
+                                .unwrap_or_default(),
+                            is_active: true,
+                            agents: agents.unwrap_or_default(),
+                        })))
+                    } else {
+                        Ok(MaybeActiveWorktree(None))
+                    }
+                }
+            }
+
+            deserializer.deserialize_map(WtVisitor)
+        }
+    }
+
+    struct ActiveWorktreeSeqVisitor;
+    impl<'de> Visitor<'de> for ActiveWorktreeSeqVisitor {
+        type Value = Option<PsWorktree>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a sequence of Orca ps worktrees")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut found: Option<PsWorktree> = None;
+            while let Some(item) = seq.next_element::<MaybeActiveWorktree>()? {
+                if let Some(wt) = item.0 {
+                    found = Some(wt);
+                    break;
+                }
+            }
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(found)
+        }
+    }
+
+    deserializer.deserialize_seq(ActiveWorktreeSeqVisitor)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BorrowedOrcaTerminal<'a> {
+    #[serde(default)]
+    connected: Option<bool>,
+    #[serde(default)]
+    writable: Option<bool>,
+    #[serde(default)]
+    orphaned: Option<bool>,
+    #[serde(default, borrow)]
+    handle: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    worktree_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tab_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    leaf_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+struct ParsedOrcaLayout<'a> {
+    active_pane: Option<OrcaActivePane>,
+    terminals: Vec<BorrowedOrcaTerminal<'a>>,
+}
+
+/// Parses `orca terminal list --worktree active --include-visual-layouts --json` in a single pass:
+/// extracts the matching `visualLayouts` entry's active pane AND typed terminal entries without
+/// double-parsing the JSON or building a `serde_json::Value` DOM for terminal metadata.
+fn parse_orca_layout_once<'a>(
+    layout_json: &'a str,
+    expected_worktree_id: &str,
+) -> Option<ParsedOrcaLayout<'a>> {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct LayoutEntrySeed<'b> {
+        expected_wt: &'b str,
+    }
+
+    impl<'de> DeserializeSeed<'de> for LayoutEntrySeed<'_> {
+        type Value = (Option<String>, Option<serde_json::Value>);
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct EntryVisitor<'b> {
+                expected_wt: &'b str,
+            }
+            impl<'de> Visitor<'de> for EntryVisitor<'_> {
+                type Value = (Option<String>, Option<serde_json::Value>);
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a visualLayout object")
+                }
+
+                fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+                where
+                    M: MapAccess<'de>,
+                {
+                    let mut wt_id: Option<String> = None;
+                    let mut wt_mismatch = false;
+                    let mut root: Option<serde_json::Value> = None;
+
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if wt_mismatch {
+                            let _: IgnoredAny = map.next_value()?;
+                            continue;
+                        }
+                        match key.as_ref() {
+                            "worktreeId" => {
+                                let v: Option<std::borrow::Cow<'de, str>> = map.next_value()?;
+                                if let Some(s) = v {
+                                    let trimmed = s.trim();
+                                    if !self.expected_wt.is_empty() && trimmed != self.expected_wt {
+                                        wt_mismatch = true;
+                                        root = None;
+                                    } else {
+                                        wt_id = Some(trimmed.to_string());
+                                    }
+                                }
+                            }
+                            "root" => {
+                                root = map.next_value()?;
+                            }
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+                    if wt_mismatch {
+                        Ok((None, None))
+                    } else {
+                        Ok((wt_id, root))
+                    }
+                }
+            }
+            deserializer.deserialize_map(EntryVisitor {
+                expected_wt: self.expected_wt,
+            })
+        }
+    }
+
+    struct VisualLayoutsSeed<'b> {
+        expected_wt: &'b str,
+    }
+
+    impl<'de> DeserializeSeed<'de> for VisualLayoutsSeed<'_> {
+        type Value = Option<serde_json::Value>;
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct SeqVisitor<'b> {
+                expected_wt: &'b str,
+            }
+            impl<'de> Visitor<'de> for SeqVisitor<'_> {
+                type Value = Option<serde_json::Value>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("visualLayouts sequence")
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    let mut count = 0usize;
+                    let mut matched_root: Option<serde_json::Value> = None;
+                    let mut single_root: Option<serde_json::Value> = None;
+
+                    while let Some((wt_id, root)) = seq.next_element_seed(LayoutEntrySeed {
+                        expected_wt: self.expected_wt,
+                    })? {
+                        count += 1;
+                        if !self.expected_wt.is_empty() {
+                            if wt_id.as_deref() == Some(self.expected_wt) {
+                                matched_root = root;
+                                break;
+                            }
+                        } else if count == 1 {
+                            single_root = root;
+                        } else {
+                            single_root = None;
+                            break;
+                        }
+                    }
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    if !self.expected_wt.is_empty() {
+                        Ok(matched_root)
+                    } else if count == 1 {
+                        Ok(single_root)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+            deserializer.deserialize_seq(SeqVisitor {
+                expected_wt: self.expected_wt,
+            })
+        }
+    }
+
+    struct ResultSeed<'b> {
+        expected_wt: &'b str,
+    }
+
+    impl<'de> DeserializeSeed<'de> for ResultSeed<'_> {
+        type Value = (Option<serde_json::Value>, Vec<BorrowedOrcaTerminal<'de>>);
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct ResVisitor<'b> {
+                expected_wt: &'b str,
+            }
+            impl<'de> Visitor<'de> for ResVisitor<'_> {
+                type Value = (Option<serde_json::Value>, Vec<BorrowedOrcaTerminal<'de>>);
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("result object")
+                }
+
+                fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+                where
+                    M: MapAccess<'de>,
+                {
+                    let mut root = None;
+                    let mut terminals = Vec::new();
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        match key.as_ref() {
+                            "visualLayouts" => {
+                                root = map.next_value_seed(VisualLayoutsSeed {
+                                    expected_wt: self.expected_wt,
+                                })?;
+                            }
+                            "terminals" => {
+                                terminals = map
+                                    .next_value::<Option<Vec<BorrowedOrcaTerminal<'de>>>>()?
+                                    .unwrap_or_default();
+                            }
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+                    Ok((root, terminals))
+                }
+            }
+            deserializer.deserialize_map(ResVisitor {
+                expected_wt: self.expected_wt,
+            })
+        }
+    }
+
+    struct RespSeed<'b> {
+        expected_wt: &'b str,
+    }
+
+    impl<'de> DeserializeSeed<'de> for RespSeed<'_> {
+        type Value = Option<(Option<serde_json::Value>, Vec<BorrowedOrcaTerminal<'de>>)>;
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct RespVisitor<'b> {
+                expected_wt: &'b str,
+            }
+            impl<'de> Visitor<'de> for RespVisitor<'_> {
+                type Value = Option<(Option<serde_json::Value>, Vec<BorrowedOrcaTerminal<'de>>)>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("Orca terminal list response")
+                }
+
+                fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+                where
+                    M: MapAccess<'de>,
+                {
+                    let mut ok = false;
+                    let mut result = None;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        match key.as_ref() {
+                            "ok" => {
+                                ok = map.next_value::<Option<bool>>()?.unwrap_or(false);
+                            }
+                            "result" => {
+                                result = Some(map.next_value_seed(ResultSeed {
+                                    expected_wt: self.expected_wt,
+                                })?);
+                            }
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+                    Ok(result.map(|(root, terminals)| (if ok { root } else { None }, terminals)))
+                }
+            }
+            deserializer.deserialize_map(RespVisitor {
+                expected_wt: self.expected_wt,
+            })
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(layout_json);
+    let (root, terminals) = RespSeed {
+        expected_wt: expected_worktree_id,
+    }
+    .deserialize(&mut de)
+    .ok()??;
+    let active_pane = root
+        .as_ref()
+        .and_then(extract_active_pane_from_layout_node);
+    Some(ParsedOrcaLayout {
+        active_pane,
+        terminals,
+    })
+}
+
+fn parse_orca_worktree_and_layout(
+    ps_stdout: &str,
+    layout_stdout: Option<&str>,
+) -> Option<(OrcaActiveWorktree, Vec<OrcaPaneHandle>)> {
     #[derive(serde::Deserialize)]
     struct PsResp {
         ok: bool,
@@ -911,23 +1315,144 @@ fn fetch_orca_active_worktree() -> Option<(OrcaActiveWorktree, Vec<OrcaPaneHandl
     }
     #[derive(serde::Deserialize)]
     struct PsResult {
-        worktrees: Vec<PsWorktree>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct PsWorktree {
-        #[serde(default)]
-        worktree_id: String,
-        #[serde(default)]
-        repo: String,
-        #[serde(default)]
-        display_name: String,
-        #[serde(default)]
-        is_active: bool,
-        #[serde(default)]
-        agents: Vec<OrcaPsAgent>,
+        #[serde(default, deserialize_with = "de_active_ps_worktree")]
+        worktrees: Option<PsWorktree>,
     }
 
+    let parsed: PsResp = serde_json::from_str(ps_stdout).ok()?;
+    if !parsed.ok {
+        return None;
+    }
+    let active = parsed.result?.worktrees?;
+    if !active.is_active || (active.worktree_id.is_empty() && active.repo.is_empty()) {
+        return None;
+    }
+
+    let parsed_layout = layout_stdout
+        .and_then(|json| parse_orca_layout_once(json, &active.worktree_id));
+
+    let (active_pane_key, active_pane_title) =
+        if let Some(pane) = parsed_layout.as_ref().and_then(|l| l.active_pane.as_ref()) {
+            let pane_key = pane.pane_key();
+            let matched_agent = match_orca_agent_for_pane(&active.agents, pane, pane_key.as_deref());
+            let agent_rich_title = matched_agent.and_then(|a| {
+                [
+                    a.conversation_name.as_deref(),
+                    a.task_title.as_deref(),
+                    a.display_name.as_deref(),
+                    a.activity.as_ref().and_then(|act| act.title.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|t| !is_generic_orca_pane_title(t))
+                .map(str::to_string)
+            });
+            let best_title = agent_rich_title
+                .or_else(|| {
+                    let t = pane.tab_title.trim();
+                    if !t.is_empty() && !t.eq_ignore_ascii_case("orca") {
+                        Some(t.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    let t = pane.leaf_title.trim();
+                    if !t.is_empty() {
+                        Some(t.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    matched_agent
+                        .and_then(|a| a.agent_type.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            (pane_key, best_title)
+        } else {
+            (None, None)
+        };
+
+    // Single pass over typed terminal entries: collect all discovered handles AND resolve the
+    // active terminal handle simultaneously.
+    let mut discovered_handles = Vec::new();
+    let mut active_terminal_handle: Option<String> = None;
+    let mut fallback_pane_match: Option<String> = None;
+    let wanted_pane = active_pane_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let wanted_wt = active.worktree_id.trim();
+
+    if let Some(layout) = parsed_layout {
+        discovered_handles.reserve(layout.terminals.len());
+        for t in layout.terminals {
+            if !t.connected.unwrap_or(false)
+                || !t.writable.unwrap_or(false)
+                || t.orphaned.unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(raw_handle) = t.handle.as_deref() else {
+                continue;
+            };
+            let trimmed_handle = raw_handle.trim();
+            let t_wt = t.worktree_id.as_deref().unwrap_or("").trim();
+            let tab_id = t.tab_id.as_deref().unwrap_or("").trim();
+            let leaf_id = t.leaf_id.as_deref().unwrap_or("").trim();
+            let candidate_pane = if !tab_id.is_empty() && !leaf_id.is_empty() {
+                format!("{tab_id}:{leaf_id}")
+            } else if !leaf_id.is_empty() {
+                leaf_id.to_string()
+            } else {
+                tab_id.to_string()
+            };
+
+            if active_terminal_handle.is_none() {
+                if let Some(wp) = wanted_pane {
+                    if candidate_pane.eq_ignore_ascii_case(wp) {
+                        if wanted_wt.is_empty() || t_wt == wanted_wt {
+                            active_terminal_handle = Some(raw_handle.to_string());
+                        } else if t_wt.is_empty() && fallback_pane_match.is_none() {
+                            fallback_pane_match = Some(raw_handle.to_string());
+                        }
+                    }
+                } else if !wanted_wt.is_empty() && t_wt == wanted_wt {
+                    active_terminal_handle = Some(raw_handle.to_string());
+                }
+            }
+
+            if !trimmed_handle.is_empty() {
+                discovered_handles.push(OrcaPaneHandle {
+                    worktree_id: t_wt.to_string(),
+                    pane_key: candidate_pane,
+                    handle: trimmed_handle.to_string(),
+                });
+            }
+        }
+    }
+    if active_terminal_handle.is_none() {
+        active_terminal_handle = fallback_pane_match;
+    }
+
+    Some((
+        OrcaActiveWorktree {
+            worktree_id: active.worktree_id,
+            repo: active.repo,
+            display_name: active.display_name,
+            active_pane_key,
+            active_pane_title,
+            active_terminal_handle,
+        },
+        discovered_handles,
+    ))
+}
+
+fn fetch_orca_active_worktree() -> Option<(OrcaActiveWorktree, Vec<OrcaPaneHandle>)> {
     let cli = std::env::var("ORCA_CLI_COMMAND")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -959,90 +1484,7 @@ fn fetch_orca_active_worktree() -> Option<(OrcaActiveWorktree, Vec<OrcaPaneHandl
     let layout_stdout = layout_thread.join().ok().flatten();
 
     let stdout_buf = ps_stdout?;
-    let parsed: PsResp = serde_json::from_str(&stdout_buf).ok()?;
-    if !parsed.ok {
-        return None;
-    }
-    let active = parsed
-        .result?
-        .worktrees
-        .into_iter()
-        .find(|w| w.is_active)?;
-    if active.worktree_id.is_empty() && active.repo.is_empty() {
-        return None;
-    }
-
-    let active_pane = layout_stdout
-        .as_deref()
-        .and_then(|json| parse_orca_active_pane_from_visual_layouts(json, &active.worktree_id));
-
-    let (active_pane_key, active_pane_title) = if let Some(pane) = active_pane {
-        let pane_key = pane.pane_key();
-        let matched_agent = match_orca_agent_for_pane(&active.agents, &pane, pane_key.as_deref());
-        let agent_rich_title = matched_agent.and_then(|a| {
-            [
-                a.conversation_name.as_deref(),
-                a.task_title.as_deref(),
-                a.display_name.as_deref(),
-                a.activity.as_ref().and_then(|act| act.title.as_deref()),
-            ]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .find(|t| !is_generic_orca_pane_title(t))
-            .map(str::to_string)
-        });
-        let best_title = agent_rich_title
-            .or_else(|| {
-                let t = pane.tab_title.trim();
-                if !t.is_empty() && !t.eq_ignore_ascii_case("orca") {
-                    Some(t.to_string())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                let t = pane.leaf_title.trim();
-                if !t.is_empty() {
-                    Some(t.to_string())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                matched_agent
-                    .and_then(|a| a.agent_type.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-        (pane_key, best_title)
-    } else {
-        (None, None)
-    };
-
-    let layout_json = layout_stdout
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
-    let discovered_handles = layout_json
-        .as_ref()
-        .map(extract_orca_terminal_handles_from_json)
-        .unwrap_or_default();
-    let active_terminal_handle = layout_json.as_ref().and_then(|val| {
-        match_orca_terminal_handle_in_json(val, &active.worktree_id, active_pane_key.as_deref())
-    });
-
-    Some((
-        OrcaActiveWorktree {
-            worktree_id: active.worktree_id,
-            repo: active.repo,
-            display_name: active.display_name,
-            active_pane_key,
-            active_pane_title,
-            active_terminal_handle,
-        },
-        discovered_handles,
-    ))
+    parse_orca_worktree_and_layout(&stdout_buf, layout_stdout.as_deref())
 }
 
 fn format_orca_context(
@@ -1698,5 +2140,94 @@ mod tests {
             None,
             "cached active pane must not match a different worktree ID"
         );
+    }
+
+    #[test]
+    fn parse_orca_worktree_and_layout_single_pass_selects_active_and_handles() {
+        // Test both key orderings (`agents` before `isActive` and `isActive` before `agents`).
+        let ps_json = serde_json::json!({
+            "ok": true,
+            "result": {
+                "worktrees": [
+                    {
+                        "worktreeId": "wt-inactive-1",
+                        "repo": "other",
+                        "displayName": "old",
+                        "isActive": false,
+                        "agents": [{ "paneKey": "t0:l0", "conversationName": "Should Skip" }]
+                    },
+                    {
+                        "agents": [{ "paneKey": "tab-2:leaf-9", "conversationName": "Active Agent Task" }],
+                        "worktreeId": "wt-active",
+                        "repo": "computer-hud",
+                        "displayName": "main",
+                        "isActive": true
+                    },
+                    {
+                        "worktreeId": "wt-inactive-2",
+                        "repo": "ignored",
+                        "displayName": "tail",
+                        "isActive": false,
+                        "agents": []
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let layout_json = serde_json::json!({
+            "ok": true,
+            "result": {
+                "terminals": [
+                    {
+                        "handle": "term-other",
+                        "worktreeId": "wt-inactive-1",
+                        "tabId": "tab-2",
+                        "leafId": "leaf-9",
+                        "connected": true,
+                        "writable": true,
+                        "orphaned": false
+                    },
+                    {
+                        "handle": "term-active",
+                        "worktreeId": "wt-active",
+                        "tabId": "tab-2",
+                        "leafId": "leaf-9",
+                        "connected": true,
+                        "writable": true,
+                        "orphaned": false
+                    }
+                ],
+                "visualLayouts": [
+                    {
+                        "worktreeId": "wt-inactive-1",
+                        "root": { "type": "group", "tabs": [] }
+                    },
+                    {
+                        "worktreeId": "wt-active",
+                        "root": {
+                            "type": "group",
+                            "focused": true,
+                            "activeTabId": "tab-2",
+                            "tabs": [{
+                                "tabId": "tab-2",
+                                "title": "claude",
+                                "activeLeafId": "leaf-9",
+                                "panes": { "type": "leaf", "leafId": "leaf-9", "title": "claude", "active": true }
+                            }]
+                        }
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let (wt, handles) = parse_orca_worktree_and_layout(&ps_json, Some(&layout_json)).unwrap();
+        assert_eq!(wt.worktree_id, "wt-active");
+        assert_eq!(wt.repo, "computer-hud");
+        assert_eq!(wt.active_pane_key.as_deref(), Some("tab-2:leaf-9"));
+        assert_eq!(wt.active_pane_title.as_deref(), Some("Active Agent Task"));
+        assert_eq!(wt.active_terminal_handle.as_deref(), Some("term-active"));
+        assert_eq!(handles.len(), 2);
     }
 }
