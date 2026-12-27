@@ -32,8 +32,24 @@ function parseTimestampMs(ts?: string | null): number {
   return Date.parse(ts);
 }
 
+export interface TranscriptSectionsSnapshot {
+  transcripts: readonly TranscriptSegment[];
+  sections: TranscriptSection[];
+}
+
 function estimateSpeechDurationMs(text: string): number {
-  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    const isSpace = c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+    if (isSpace) {
+      inWord = false;
+    } else if (!inWord) {
+      inWord = true;
+      words += 1;
+    }
+  }
   if (words === 0) return 0;
   // ~2.6 words/sec (~385ms/word), bounded to the backend chunker's 0.5s..10.5s range
   return Math.min(10_500, Math.max(500, words * 385));
@@ -103,28 +119,66 @@ export function dedupInlineInterim(
   return cleanInterim;
 }
 
+function isAppendPrefix(
+  prev: readonly TranscriptSegment[],
+  next: readonly TranscriptSegment[]
+): boolean {
+  const prevLen = prev.length;
+  if (prevLen === 0 || next.length < prevLen) return false;
+  // Compare from the tail first so mutations to recent segments bail out immediately.
+  for (let i = prevLen - 1; i >= 0; i--) {
+    if (prev[i] !== next[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Groups raw finalized audio-chunk segments into seamless speaker paragraphs.
  * Starts a new section when:
  * - the speaker changes (You vs Them, or diarized remote speaker change),
  * - there is a real pause (~3s+ of estimated silence between chunks), or
  * - the paragraph exceeds a readable length (~480 chars at sentence end, or 720 chars hard cap).
+ *
+ * When `prev` is provided and `transcripts` is an append-only extension of
+ * `prev.transcripts`, only newly appended tail segments are processed and all
+ * unchanged earlier `TranscriptSection` objects preserve referential identity
+ * (`Object.is`) so memoized transcript rows skip re-rendering.
  */
 export function buildTranscriptSections(
-  transcripts: TranscriptSegment[]
+  transcripts: readonly TranscriptSegment[],
+  prev?: TranscriptSectionsSnapshot | null
 ): TranscriptSection[] {
   if (transcripts.length === 0) return [];
 
-  const sections: TranscriptSection[] = [];
+  let sections: TranscriptSection[] = [];
   let prevSeg: TranscriptSegment | null = null;
   let prevMs = Number.NaN;
+  let startIdx = 0;
+  let tailCloned = true;
 
-  for (const seg of transcripts) {
+  if (prev && isAppendPrefix(prev.transcripts, transcripts)) {
+    if (transcripts.length === prev.transcripts.length) {
+      return prev.sections;
+    }
+    sections = prev.sections.slice();
+    startIdx = prev.transcripts.length;
+    tailCloned = sections.length === 0;
+    for (let i = prev.transcripts.length - 1; i >= 0; i--) {
+      if (prev.transcripts[i].text.trim()) {
+        prevSeg = prev.transcripts[i];
+        prevMs = parseTimestampMs(prevSeg.timestamp);
+        break;
+      }
+    }
+  }
+
+  for (let idx = startIdx; idx < transcripts.length; idx++) {
+    const seg = transcripts[idx];
     const cleanText = seg.text.trim();
     if (!cleanText) continue;
 
     const segMs = parseTimestampMs(seg.timestamp);
-    const current = sections[sections.length - 1];
+    let current = sections[sections.length - 1];
 
     let shouldMerge = false;
     if (current && prevSeg && sameSpeakerIdentity(prevSeg, seg)) {
@@ -147,6 +201,14 @@ export function buildTranscriptSections(
     }
 
     if (shouldMerge && current) {
+      if (!tailCloned) {
+        current = {
+          ...current,
+          segmentIds: current.segmentIds.slice(),
+        };
+        sections[sections.length - 1] = current;
+        tailCloned = true;
+      }
       current.text = joinTranscriptText(current.text, cleanText);
       current.segmentIds.push(seg.id);
       if (Number.isFinite(segMs)) {
@@ -186,6 +248,7 @@ export function buildTranscriptSections(
           text: cleanText,
         },
       });
+      tailCloned = true;
     }
 
     prevSeg = seg;

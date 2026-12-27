@@ -48,6 +48,7 @@ import {
   sliceDialInPhrase,
   tokenizeDialInWords,
   type TranscriptSection,
+  type TranscriptSectionsSnapshot,
 } from "../lib/transcriptSections";
 import type {
   CallInspectLens,
@@ -1376,12 +1377,20 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     padPx: number;
   }>({ anchorKey: "", maxContentHeight: 0, padPx: 0 });
 
+  const prevSectionsSnapRef = useRef<TranscriptSectionsSnapshot | null>(null);
   const sections = useMemo(() => {
-    const base = buildTranscriptSections(transcripts);
+    const base = buildTranscriptSections(transcripts, prevSectionsSnapRef.current);
+    prevSectionsSnapRef.current = { transcripts, sections: base };
     if (wordReplacements.length === 0) return base;
+    const editsBySection = new Map<string, typeof wordReplacements>();
+    for (const edit of wordReplacements) {
+      const list = editsBySection.get(edit.sectionId);
+      if (list) list.push(edit);
+      else editsBySection.set(edit.sectionId, [edit]);
+    }
     return base.map((sec) => {
-      const edits = wordReplacements.filter((e) => e.sectionId === sec.id);
-      if (edits.length === 0) return sec;
+      const edits = editsBySection.get(sec.id);
+      if (!edits || edits.length === 0) return sec;
       let nextText = sec.text;
       for (const edit of edits) {
         const idx = nextText.toLowerCase().indexOf(edit.from.toLowerCase());

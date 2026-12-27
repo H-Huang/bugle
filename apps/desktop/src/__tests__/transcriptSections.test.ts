@@ -173,4 +173,67 @@ describe("transcriptSections", () => {
       phrases.some((p) => /Streamable HTTP|gRPC|OAuth/i.test(p))
     ).toBe(true);
   });
+
+  it("reuses unchanged earlier section objects incrementally without mutating previous snapshots", () => {
+    const s1 = makeSeg("s1", 0, "First speaker starts the call.");
+    const s2 = makeSeg("s2", 1_500, "Second speaker responds right away.", {
+      speaker: "user",
+      source: "vad",
+      speakerId: null,
+      speakerLabel: null,
+      speakerColor: null,
+    });
+    const s3 = makeSeg("s3", 3_000, "And continues with a follow-up sentence.", {
+      speaker: "user",
+      source: "vad",
+      speakerId: null,
+      speakerLabel: null,
+      speakerColor: null,
+    });
+    const s4 = makeSeg("s4", 5_000, "First speaker jumps back in.", {
+      speakerId: "spk-1",
+      speakerLabel: "Alice",
+    });
+
+    const list1 = [s1, s2];
+    const secs1 = buildTranscriptSections(list1);
+    const snap1 = { transcripts: list1, sections: secs1 };
+    const prevTailText = secs1[1].text;
+    const prevTailIds = [...secs1[1].segmentIds];
+
+    // Append s3 (merges into tail section secs1[1])
+    const list2 = [s1, s2, s3];
+    const secs2 = buildTranscriptSections(list2, snap1);
+    expect(secs2).toEqual(buildTranscriptSections(list2));
+    // Earlier unchanged section preserves exact Object.is identity for React.memo
+    expect(Object.is(secs2[0], secs1[0])).toBe(true);
+    // Tail section is cloned, never mutating snap1
+    expect(Object.is(secs2[1], secs1[1])).toBe(false);
+    expect(secs1[1].text).toBe(prevTailText);
+    expect(secs1[1].segmentIds).toEqual(prevTailIds);
+
+    // Append s4 (starts a new section, so both prior sections stay Object.is identical)
+    const list3 = [s1, s2, s3, s4];
+    const secs3 = buildTranscriptSections(list3, {
+      transcripts: list2,
+      sections: secs2,
+    });
+    expect(secs3).toEqual(buildTranscriptSections(list3));
+    expect(Object.is(secs3[0], secs2[0])).toBe(true);
+    expect(Object.is(secs3[1], secs2[1])).toBe(true);
+
+    // Retroactive speaker rename invalidates prefix and rebuilds cleanly
+    const renamed = [
+      { ...s1, speakerLabel: "Dr. Alice" },
+      s2,
+      s3,
+      s4,
+    ];
+    const secsRenamed = buildTranscriptSections(renamed, {
+      transcripts: list3,
+      sections: secs3,
+    });
+    expect(secsRenamed).toEqual(buildTranscriptSections(renamed));
+    expect(secsRenamed[0].speakerLabel).toBe("Dr. Alice");
+  });
 });
