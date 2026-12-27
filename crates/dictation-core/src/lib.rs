@@ -33,9 +33,10 @@ pub use hallucination::{
 };
 pub use session::{
     AskAmendWindow, AskAutoSendCountdown, AutoSubmitStateMachine, ClearedCountdowns,
-    ExternalAutoSubmitCountdown, PendingAskKeywordConfirm, PendingExternalKeywordConfirm,
-    ASK_AUTO_SEND_AMEND_WINDOW_MS, COUNTDOWN_CANCEL_IMMEDIATE_SAMPLES,
-    COUNTDOWN_CANCEL_SPEECH_TICKS, KEYWORD_QUIET_TAIL_SAMPLES, SWITCH_GESTURE_GRACE_MS,
+    ExternalAutoSubmitCountdown, HudFocusedExternalAction, PendingAskKeywordConfirm,
+    PendingExternalKeywordConfirm, ASK_AUTO_SEND_AMEND_WINDOW_MS,
+    COUNTDOWN_CANCEL_IMMEDIATE_SAMPLES, COUNTDOWN_CANCEL_SPEECH_TICKS, KEYWORD_QUIET_TAIL_SAMPLES,
+    SWITCH_GESTURE_GRACE_MS,
 };
 pub use text_pipeline::{
     extract_canonical_terms, format_send_keyword_options, is_common_english_word,

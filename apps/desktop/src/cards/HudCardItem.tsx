@@ -5,7 +5,6 @@ import {
   Check,
   ClipboardPaste,
   Copy,
-  Flag,
   FolderOpen,
   Loader2,
   Mic,
@@ -13,6 +12,8 @@ import {
   Send,
   Sparkles,
   Square,
+  ThumbsDown,
+  ThumbsUp,
   Volume2,
   Webhook,
   X,
@@ -32,6 +33,12 @@ import {
   formatSaySendKeywords,
   parseSendKeywordOptions,
 } from "../lib/sendKeywords";
+import {
+  DICTATION_FEEDBACK_OPTIONS,
+  POSITIVE_FEEDBACK_TAG,
+  formatFeedbackTagLabel,
+  type DictationFeedbackTag,
+} from "../lib/dictationFeedback";
 import { api } from "../lib/ipc";
 import type { AgentTargetKind, HudCard, HudCardAction } from "../types";
 
@@ -48,6 +55,7 @@ interface Props {
     cardId: string;
     expectedNote?: string | null;
     correctedText?: string | null;
+    feedbackTags?: string[] | null;
   }) => Promise<void>;
   onOpenReprosFolder?: () => void;
   sendAskHotkeyLabel?: string;
@@ -164,6 +172,9 @@ export const HudCardItem = memo(function HudCardItem({
   const [flagOriginalText, setFlagOriginalText] = useState("");
   const [editDraft, setEditDraft] = useState("");
   const [flagNote, setFlagNote] = useState("");
+  const [selectedFeedbackTags, setSelectedFeedbackTags] = useState<
+    DictationFeedbackTag[]
+  >([]);
   const [savingFlag, setSavingFlag] = useState(false);
   const editInputRef = useRef<HTMLTextAreaElement | null>(null);
   const flagInputRef = useRef<HTMLInputElement | null>(null);
@@ -174,6 +185,7 @@ export const HudCardItem = memo(function HudCardItem({
     setFlagOriginalText(card.markdown);
     setEditDraft(card.markdown);
     setFlagNote("");
+    setSelectedFeedbackTags([]);
     setFlagging(true);
   };
 
@@ -182,6 +194,13 @@ export const HudCardItem = memo(function HudCardItem({
     setFlagOriginalText("");
     setEditDraft("");
     setFlagNote("");
+    setSelectedFeedbackTags([]);
+  };
+
+  const toggleFeedbackTag = (tag: DictationFeedbackTag) => {
+    setSelectedFeedbackTags((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
+    );
   };
 
   useEffect(() => {
@@ -189,6 +208,7 @@ export const HudCardItem = memo(function HudCardItem({
       setFlagOriginalText(card.markdown);
       setEditDraft(card.markdown);
       setFlagNote("");
+      setSelectedFeedbackTags([]);
       setFlagging(true);
       onAutoFlagConsumed?.();
     }
@@ -214,18 +234,21 @@ export const HudCardItem = memo(function HudCardItem({
 
   const submitFlagDrop = async (opts?: {
     overrideNote?: string;
+    overrideTags?: string[];
     skipEdit?: boolean;
   }) => {
     if (!onFlagDrop || savingFlag) return;
     setSavingFlag(true);
     try {
       const note = (opts?.overrideNote ?? flagNote).trim();
+      const tags = opts?.overrideTags ?? selectedFeedbackTags;
       const edited =
         !opts?.skipEdit && hasTranscriptEdit ? editDraft.trim() : null;
       await onFlagDrop({
         cardId: card.id,
         expectedNote: note || null,
         correctedText: edited,
+        ...(tags.length > 0 ? { feedbackTags: tags } : {}),
       });
       closeFlagComposer();
     } finally {
@@ -311,6 +334,14 @@ export const HudCardItem = memo(function HudCardItem({
       : null;
   const flaggedReproPath = ctxMeta?.dictationFlaggedPath ?? null;
   const flaggedAudioSecs = ctxMeta?.dictationFlaggedAudioSecs ?? null;
+  const feedbackSentiment: "up" | "down" | null =
+    ctxMeta?.dictationFeedbackSentiment ??
+    (ctxMeta?.dictationFlaggedTags?.length === 1 &&
+    ctxMeta.dictationFlaggedTags[0] === POSITIVE_FEEDBACK_TAG
+      ? "up"
+      : flaggedReproPath
+        ? "down"
+        : null);
   const appBadge = ctxMeta?.appName?.trim() || meta.target;
   const distinctSubContext = resolveDistinctSubContext(
     appBadge,
@@ -476,8 +507,10 @@ export const HudCardItem = memo(function HudCardItem({
       ctxMeta.autoSendTarget.trim().toLowerCase() ===
         contextPillText.trim().toLowerCase()
   );
-  const showMetaChipRow = Boolean(
-    showContextPill || ctxMeta?.corrected || flaggedReproPath
+  const showMetaChipRow = Boolean(showContextPill || ctxMeta?.corrected);
+  const showDictationFeedbackFooter = Boolean(
+    (kind === "dictation" && card.status !== "error" && onFlagDrop) ||
+      flaggedReproPath
   );
 
   return (
@@ -555,31 +588,6 @@ export const HudCardItem = memo(function HudCardItem({
               {timeLabel}
             </span>
           )}
-
-          {kind === "dictation" &&
-            card.status !== "error" &&
-            onFlagDrop && (
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (flagging) {
-                    closeFlagComposer();
-                  } else {
-                    openFlagComposer();
-                  }
-                }}
-                aria-label="Flag or edit dictation"
-                title="Flag dictation — edit the transcript and/or note what went wrong (saves audio + diff)"
-                className={`rounded-md p-1 transition ${
-                  flagging || flaggedReproPath || ctxMeta?.corrected
-                    ? "bg-amber-500/20 text-amber-300"
-                    : "text-slate-500 hover:bg-amber-500/20 hover:text-amber-200 group-hover:text-slate-300"
-                }`}
-              >
-                <Flag className="h-3 w-3" />
-              </button>
-            )}
 
           {kind === "ai" &&
             !isAskListeningCard &&
@@ -698,23 +706,6 @@ export const HudCardItem = memo(function HudCardItem({
             >
               Edited
             </span>
-          )}
-          {flaggedReproPath && (
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onOpenReprosFolder?.()}
-              title={`Saved audio clip, diff & log: ${flaggedReproPath}${ctxMeta?.dictationFlaggedNote ? ` · Note: "${ctxMeta.dictationFlaggedNote}"` : ""} (click to open folder)`}
-              className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-[1px] text-[9.5px] font-medium text-amber-200 transition hover:bg-amber-500/25"
-            >
-              <FolderOpen className="h-2.5 w-2.5 shrink-0" />
-              <span>
-                Flagged
-                {flaggedAudioSecs && flaggedAudioSecs > 0
-                  ? ` · ${flaggedAudioSecs.toFixed(1)}s`
-                  : ""}
-              </span>
-            </button>
           )}
         </div>
       )}
@@ -858,12 +849,38 @@ export const HudCardItem = memo(function HudCardItem({
               </div>
             )}
 
+            <div
+              data-testid="dictation-feedback-chips"
+              className="flex flex-wrap items-center gap-1"
+            >
+              {DICTATION_FEEDBACK_OPTIONS.map((opt) => {
+                const selected = selectedFeedbackTags.includes(opt.id);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={selected}
+                    title={opt.hint}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => toggleFeedbackTag(opt.id)}
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                      selected
+                        ? "border-amber-400/60 bg-amber-500/25 text-amber-100"
+                        : "border-white/12 bg-white/[0.04] text-slate-300 hover:border-amber-400/35 hover:bg-amber-500/10 hover:text-amber-100"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
             <div className="flex items-center gap-1.5 rounded-md border border-white/10 bg-black/35 px-2 py-1">
-              <Flag className="h-3 w-3 shrink-0 text-amber-300" />
+              <ThumbsDown className="h-3 w-3 shrink-0 text-amber-300" />
               <input
                 ref={flagInputRef}
                 type="text"
-                aria-label="What went wrong"
+                aria-label="Describe what went wrong"
                 value={flagNote}
                 onChange={(e) => setFlagNote(e.target.value)}
                 onKeyDown={(e) => {
@@ -875,7 +892,7 @@ export const HudCardItem = memo(function HudCardItem({
                     closeFlagComposer();
                   }
                 }}
-                placeholder="What went wrong? (optional — Enter to save)"
+                placeholder="Describe what went wrong? (optional)"
                 className="min-w-0 flex-1 bg-transparent text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
               />
             </div>
@@ -903,8 +920,8 @@ export const HudCardItem = memo(function HudCardItem({
                   {savingFlag
                     ? "Saving..."
                     : hasTranscriptEdit
-                      ? "Save Flag & Diff"
-                      : "Save Flag"}
+                      ? "Save Feedback & Diff"
+                      : "Save Feedback"}
                 </button>
               </div>
             </div>
@@ -934,6 +951,101 @@ export const HudCardItem = memo(function HudCardItem({
           </span>
         )}
       </div>
+
+      {/* Bottom Thumbs Up / Thumbs Down Feedback Row underneath the transcript text */}
+      {showDictationFeedbackFooter && (
+        <div
+          data-testid="dictation-feedback-footer"
+          className="mt-1.5 flex flex-wrap items-center gap-1"
+        >
+          {kind === "dictation" && card.status !== "error" && onFlagDrop && (
+            <>
+              <button
+                type="button"
+                disabled={savingFlag}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  if (flagging) closeFlagComposer();
+                  void submitFlagDrop({
+                    overrideTags: [POSITIVE_FEEDBACK_TAG],
+                    overrideNote: "",
+                    skipEdit: true,
+                  });
+                }}
+                aria-label="Thumbs up dictation"
+                aria-pressed={feedbackSentiment === "up"}
+                title="Good dictation & timing (saves positive example)"
+                className={`rounded-md border p-1 transition disabled:opacity-50 ${
+                  feedbackSentiment === "up"
+                    ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-300"
+                    : "border-transparent text-slate-500 hover:border-emerald-400/30 hover:bg-emerald-500/15 hover:text-emerald-200 group-hover:text-slate-400"
+                }`}
+              >
+                <ThumbsUp className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  if (flagging) {
+                    closeFlagComposer();
+                  } else {
+                    openFlagComposer();
+                  }
+                }}
+                aria-label="Thumbs down or edit dictation"
+                aria-pressed={flagging || feedbackSentiment === "down"}
+                title="Thumbs down — pick quick tags, edit transcript, or note what went wrong"
+                className={`rounded-md border p-1 transition ${
+                  flagging || feedbackSentiment === "down" || ctxMeta?.corrected
+                    ? "border-amber-400/40 bg-amber-500/20 text-amber-300"
+                    : "border-transparent text-slate-500 hover:border-amber-400/30 hover:bg-amber-500/15 hover:text-amber-200 group-hover:text-slate-400"
+                }`}
+              >
+                <ThumbsDown className="h-3 w-3" />
+              </button>
+            </>
+          )}
+          {flaggedReproPath && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onOpenReprosFolder?.()}
+              title={
+                feedbackSentiment === "up"
+                  ? `Saved positive example: ${flaggedReproPath} (click to open folder)`
+                  : `Saved audio clip, diff & log: ${flaggedReproPath}${ctxMeta?.dictationFlaggedTags?.length ? ` · Tags: ${ctxMeta.dictationFlaggedTags.map(formatFeedbackTagLabel).join(", ")}` : ""}${ctxMeta?.dictationFlaggedNote ? ` · Note: "${ctxMeta.dictationFlaggedNote}"` : ""} (click to open folder)`
+              }
+              className={`ml-0.5 inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-[1px] text-[9.5px] font-medium transition ${
+                feedbackSentiment === "up"
+                  ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                  : "border-amber-400/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+              }`}
+            >
+              {feedbackSentiment === "up" ? (
+                <ThumbsUp className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <FolderOpen className="h-2.5 w-2.5 shrink-0" />
+              )}
+              <span>
+                {feedbackSentiment === "up" ? (
+                  "Good"
+                ) : (
+                  <>
+                    Reported
+                    {ctxMeta?.dictationFlaggedTags?.length
+                      ? ` · ${ctxMeta.dictationFlaggedTags.map(formatFeedbackTagLabel).join(", ")}`
+                      : ""}
+                    {flaggedAudioSecs && flaggedAudioSecs > 0
+                      ? ` · ${flaggedAudioSecs.toFixed(1)}s`
+                      : ""}
+                  </>
+                )}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Smart Auto-Send / Auto-Submit Circular Countdown Ring */}
       {(hasTimedAutoSend || autoSendArmedOnly) && (

@@ -520,6 +520,47 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
     pub fn is_external_idle_for_standby(&self) -> bool {
         self.external_countdown.is_none() && self.pending_external_keyword.is_none()
     }
+
+    /// Resolves what the `hud_focused` pause loop should do with an external dictation session.
+    ///
+    /// Regression guard (`drop-20261227-180115-936-6a093777-9df.json`): when the user focuses the
+    /// HUD window during a ticking Smart Auto-Submit countdown (e.g., scrolling the Activity Log or
+    /// glancing at cards), pausing the loop unconditionally deadlocked both countdown expiry and
+    /// idle-standby release indefinitely. Speech polling is paused while the HUD is focused, so
+    /// any stale single-tick speech streak is cleared before checking expiry.
+    pub fn poll_hud_focused_external_action(
+        &mut self,
+        now: Instant,
+    ) -> HudFocusedExternalAction<Target> {
+        self.external_countdown_speech_streak = 0;
+        if let Some(expired) = self.poll_expired_external_countdown(now) {
+            return HudFocusedExternalAction::BackgroundSubmit(expired);
+        }
+        if self.is_external_idle_for_standby()
+            || self
+                .external_countdown
+                .as_ref()
+                .is_some_and(|cd| cd.armed_only)
+        {
+            HudFocusedExternalAction::CanReleaseToStandby
+        } else {
+            HudFocusedExternalAction::KeepWaiting
+        }
+    }
+}
+
+/// Action to take on an external dictation session while the HUD window itself has OS focus.
+#[derive(Debug, Clone)]
+pub enum HudFocusedExternalAction<Target> {
+    /// A timed external countdown expired while the HUD was focused; deliver submit in the
+    /// background to `Target` so the countdown never freezes at `0.0s`.
+    BackgroundSubmit(ExternalAutoSubmitCountdown<Target>),
+    /// Safe to release an auto-armed session back to standby once the idle timeout elapses
+    /// (includes `armed_only` SwitchOnly countdowns so focusing the HUD cannot hold the mic open).
+    CanReleaseToStandby,
+    /// A timed external countdown is still ticking (not yet expired) or a keyword confirm is
+    /// pending; keep waiting while respecting explicit Cancel / Send Now.
+    KeepWaiting,
 }
 
 #[cfg(test)]
@@ -779,5 +820,39 @@ mod tests {
             fsm.pending_ask_keyword.as_ref().unwrap().seen_at_samples,
             10_000
         );
+    }
+
+    #[test]
+    fn hud_focused_expires_timed_countdown_instead_of_deadlocking_and_allows_armed_only_standby() {
+        let t0 = Instant::now();
+        let mut fsm: AutoSubmitStateMachine<u32, ()> = AutoSubmitStateMachine::new();
+        fsm.external_countdown = Some(sample_external_cd(t0, 950, false));
+        // Even if a single non-confirmed speech tick bumped the streak right before HUD focus,
+        // the timed countdown must still wait before expiry and fire at >= 950ms.
+        fsm.external_countdown_speech_streak = 1;
+
+        assert!(matches!(
+            fsm.poll_hud_focused_external_action(t0 + Duration::from_millis(500)),
+            HudFocusedExternalAction::KeepWaiting
+        ));
+        match fsm.poll_hud_focused_external_action(t0 + Duration::from_millis(950)) {
+            HudFocusedExternalAction::BackgroundSubmit(cd) => {
+                assert_eq!(cd.target, 42);
+                assert_eq!(cd.typed_text, "fix the build");
+            }
+            other => panic!("expected BackgroundSubmit on expiry, got {other:?}"),
+        }
+        assert!(fsm.external_countdown.is_none());
+        assert!(matches!(
+            fsm.poll_hud_focused_external_action(t0 + Duration::from_millis(1000)),
+            HudFocusedExternalAction::CanReleaseToStandby
+        ));
+
+        // SwitchOnly armed_only countdown must not hold an auto-armed session open forever while HUD is focused.
+        fsm.external_countdown = Some(sample_external_cd(t0, 0, true));
+        assert!(matches!(
+            fsm.poll_hud_focused_external_action(t0 + Duration::from_millis(100)),
+            HudFocusedExternalAction::CanReleaseToStandby
+        ));
     }
 }

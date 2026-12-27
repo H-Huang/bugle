@@ -248,6 +248,7 @@ export interface CompactHudLayoutInput {
   showAmbientStrip: boolean;
   showVoiceFlagStrip: boolean;
   voiceFlagTranscribing: boolean;
+  showSubmitFeedbackStrip?: boolean;
   showBannerStrip: boolean;
   pinnedSessionActive: boolean;
 }
@@ -273,6 +274,7 @@ export function computeCompactHudMetrics(
     input.showDictationStrip ||
       input.showAmbientStrip ||
       input.showVoiceFlagStrip ||
+      input.showSubmitFeedbackStrip ||
       input.showBannerStrip
   );
   const headerHeight = hasBody ? 32 : 34;
@@ -280,6 +282,7 @@ export function computeCompactHudMetrics(
     (input.showDictationStrip ? 48 : 0) +
     (input.showAmbientStrip ? 34 : 0) +
     (input.showVoiceFlagStrip ? (input.voiceFlagTranscribing ? 34 : 36) : 0) +
+    (input.showSubmitFeedbackStrip ? 30 : 0) +
     (input.showBannerStrip ? 28 : 0);
 
   let width = input.pinnedSessionActive ? 288 : 248;
@@ -288,6 +291,9 @@ export function computeCompactHudMetrics(
   }
   if (input.showAmbientStrip) {
     width = Math.max(width, 340);
+  }
+  if (input.showSubmitFeedbackStrip) {
+    width = Math.max(width, 360);
   }
   if (input.showVoiceFlagStrip) {
     width = Math.max(width, input.voiceFlagTranscribing ? 340 : 380);

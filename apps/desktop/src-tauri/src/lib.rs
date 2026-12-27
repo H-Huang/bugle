@@ -63,9 +63,10 @@ pub(crate) use crate::dashcam::dev_recorder::{
 };
 
 pub(crate) use crate::tools::dictation_trace::{
-    compute_transcript_edit_diff, dictation_repros_dir, save_drop_repro_bundle,
-    save_record_repro_bundle, tail_repro_pcm, DictationReproSummary, DictationTraceRecord,
-    DictationTraceRecorder, RecordReproInput, RecordReproTranscriptLine,
+    compute_transcript_edit_diff, dictation_repros_dir, format_feedback_note, is_positive_feedback,
+    sanitize_feedback_tags, save_drop_repro_bundle, save_record_repro_bundle, tail_repro_pcm,
+    DictationReproSummary, DictationTraceRecord, DictationTraceRecorder, RecordReproInput,
+    RecordReproTranscriptLine,
 };
 pub(crate) use crate::tools::live_dictation::{
     apply_tail_edit, compute_safe_tail_diff, is_ptt_noise, FinalAudioPlan, LiveDictationEngine,

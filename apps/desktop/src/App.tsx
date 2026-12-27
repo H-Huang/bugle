@@ -23,7 +23,6 @@ import {
   Check,
   Copy,
   ExternalLink,
-  Flag,
   FolderOpen,
   Headphones,
   KeyRound,
@@ -35,6 +34,8 @@ import {
   Sparkles,
   Square,
   Terminal,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Volume2,
   VolumeX,
@@ -64,6 +65,12 @@ import {
   resolveDistinctSubContext,
   shouldHideCardContextBadge,
 } from "./lib/hudSurface";
+import {
+  POSITIVE_FEEDBACK_TAG,
+  POST_SUBMIT_QUICK_FEEDBACK_OPTIONS,
+  formatFeedbackTagLabel,
+  type DictationFeedbackTag,
+} from "./lib/dictationFeedback";
 import { api } from "./lib/ipc";
 import { getMcpAwarenessSuggestion } from "./lib/mcpDetection";
 import { useAmbientMorphingHud } from "./lib/useAmbientMorphingHud";
@@ -235,6 +242,11 @@ export default function App() {
   const [compactDictationLinger, setCompactDictationLinger] = useState<
     string | null
   >(null);
+  const [recentSubmittedFeedback, setRecentSubmittedFeedback] = useState<{
+    cardId: string;
+    expandedDown?: boolean;
+    savedTag?: string | null;
+  } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTabKey>("dashcam");
@@ -276,6 +288,7 @@ export default function App() {
 
   const toastTimer = useRef<number | null>(null);
   const compactLingerTimerRef = useRef<number | null>(null);
+  const submitFeedbackTimerRef = useRef<number | null>(null);
   const compactLastLiveTextRef = useRef<string>("");
   const compactLiveScrollRef = useRef<HTMLDivElement | null>(null);
   const prevVoiceEventStateRef = useRef<VoiceState>("idle");
@@ -389,6 +402,9 @@ export default function App() {
       }
       if (compactLingerTimerRef.current !== null) {
         window.clearTimeout(compactLingerTimerRef.current);
+      }
+      if (submitFeedbackTimerRef.current !== null) {
+        window.clearTimeout(submitFeedbackTimerRef.current);
       }
       if (deltaRafRef.current !== null) {
         window.cancelAnimationFrame(deltaRafRef.current);
@@ -1085,6 +1101,41 @@ export default function App() {
                       compactLingerTimerRef.current = null;
                       setCompactDictationLinger(null);
                     }, 2500);
+                  }
+                  const submitStatus = evt.data.metadata?.autoSendStatus;
+                  const wasSubmitted =
+                    submitStatus === "sent" || submitStatus === "accelerated";
+                  if (
+                    evt.data.source === "live-dictation" &&
+                    evt.data.status === "done" &&
+                    wasSubmitted &&
+                    liveText &&
+                    !evt.data.metadata?.dictationFlaggedPath
+                  ) {
+                    setRecentSubmittedFeedback((prev) =>
+                      prev?.cardId === evt.data.id && prev.savedTag
+                        ? prev
+                        : { cardId: evt.data.id, savedTag: null }
+                    );
+                    if (submitFeedbackTimerRef.current !== null) {
+                      window.clearTimeout(submitFeedbackTimerRef.current);
+                    }
+                    submitFeedbackTimerRef.current = window.setTimeout(() => {
+                      submitFeedbackTimerRef.current = null;
+                      setRecentSubmittedFeedback(null);
+                    }, 8000);
+                  } else if (
+                    evt.data.status === "streaming" &&
+                    liveText.length > 0
+                  ) {
+                    setRecentSubmittedFeedback((prev) => {
+                      if (!prev || prev.cardId === evt.data.id) return prev;
+                      if (submitFeedbackTimerRef.current !== null) {
+                        window.clearTimeout(submitFeedbackTimerRef.current);
+                        submitFeedbackTimerRef.current = null;
+                      }
+                      return null;
+                    });
                   }
                 }
                 setCards((prev) => {
@@ -2025,23 +2076,48 @@ export default function App() {
       cardId: string;
       expectedNote?: string | null;
       correctedText?: string | null;
+      feedbackTags?: string[] | null;
     }) => {
       if (compactFlagInFlightRef.current) return;
       compactFlagInFlightRef.current = true;
       try {
         const res = await api.flagDictationDrop(args);
         triggerCompactFlagSaved();
+        const savedTags =
+          res.feedbackTags && res.feedbackTags.length > 0
+            ? res.feedbackTags
+            : args.feedbackTags ?? [];
         const audioLabel =
           res.audioSeconds > 0
             ? ` (${res.audioSeconds.toFixed(1)}s audio + log)`
             : " (log)";
         const edited = Boolean(res.edited || args.correctedText?.trim());
+        const tagSummary =
+          savedTags.length > 0
+            ? savedTags.map(formatFeedbackTagLabel).join(", ")
+            : "";
+        setRecentSubmittedFeedback((prev) => {
+          if (!prev || prev.cardId !== args.cardId) return prev;
+          if (submitFeedbackTimerRef.current !== null) {
+            window.clearTimeout(submitFeedbackTimerRef.current);
+          }
+          submitFeedbackTimerRef.current = window.setTimeout(() => {
+            submitFeedbackTimerRef.current = null;
+            setRecentSubmittedFeedback(null);
+          }, 1500);
+          return {
+            cardId: prev.cardId,
+            savedTag: tagSummary || "Saved",
+          };
+        });
         notify(
-          voiceStateRef.current === "listening"
-            ? `Flagged clip${audioLabel} — started fresh episode`
-            : edited
-              ? `Flagged & saved edit diff${audioLabel}`
-              : `Flagged dictation${audioLabel}`
+          tagSummary
+            ? `Feedback "${tagSummary}" saved${audioLabel}`
+            : voiceStateRef.current === "listening"
+              ? `Flagged clip${audioLabel} — started fresh episode`
+              : edited
+                ? `Flagged & saved edit diff${audioLabel}`
+                : `Flagged dictation${audioLabel}`
         );
       } catch (err) {
         notify(`Failed to save flag: ${String(err)}`);
@@ -2051,6 +2127,40 @@ export default function App() {
     },
     [notify, triggerCompactFlagSaved]
   );
+
+  const dismissSubmitFeedback = useCallback(() => {
+    if (submitFeedbackTimerRef.current !== null) {
+      window.clearTimeout(submitFeedbackTimerRef.current);
+      submitFeedbackTimerRef.current = null;
+    }
+    setRecentSubmittedFeedback(null);
+  }, []);
+
+  const handleQuickSubmitFeedback = useCallback(
+    async (tag: DictationFeedbackTag | typeof POSITIVE_FEEDBACK_TAG) => {
+      if (!recentSubmittedFeedback || recentSubmittedFeedback.savedTag) return;
+      await handleFlagDictationDrop({
+        cardId: recentSubmittedFeedback.cardId,
+        expectedNote: null,
+        correctedText: null,
+        feedbackTags: [tag],
+      });
+    },
+    [handleFlagDictationDrop, recentSubmittedFeedback]
+  );
+
+  const handleExpandCompactDownFeedback = useCallback(() => {
+    setRecentSubmittedFeedback((prev) =>
+      prev ? { ...prev, expandedDown: true } : prev
+    );
+    if (submitFeedbackTimerRef.current !== null) {
+      window.clearTimeout(submitFeedbackTimerRef.current);
+    }
+    submitFeedbackTimerRef.current = window.setTimeout(() => {
+      submitFeedbackTimerRef.current = null;
+      setRecentSubmittedFeedback(null);
+    }, 10000);
+  }, []);
 
   const handleOpenDictationReprosFolder = useCallback(() => {
     void api.openDictationReprosFolder().catch((err) => {
@@ -3211,6 +3321,33 @@ export default function App() {
   });
   markManualCompactOverrideRef.current = markManualCompactOverride;
 
+  const handleOpenManualFeedbackFromCompact = useCallback(async () => {
+    if (!recentSubmittedFeedback) return;
+    const cardId = recentSubmittedFeedback.cardId;
+    dismissSubmitFeedback();
+    setAutoFlagCardId(cardId);
+    if (compact) {
+      markManualCompactOverride();
+      setCompact(false);
+      await api.setCompactMode(false);
+    }
+  }, [
+    compact,
+    dismissSubmitFeedback,
+    markManualCompactOverride,
+    recentSubmittedFeedback,
+  ]);
+
+  const handleThumbsUpFromCompact = useCallback(async () => {
+    if (!latestDictationCard) return;
+    await handleFlagDictationDrop({
+      cardId: latestDictationCard.id,
+      expectedNote: null,
+      correctedText: null,
+      feedbackTags: [POSITIVE_FEEDBACK_TAG],
+    });
+  }, [handleFlagDictationDrop, latestDictationCard]);
+
   const handleToggleCompact = useCallback(async () => {
     const next = !compactRef.current;
     shortcutsExpandedFromCompactRef.current = false;
@@ -3258,11 +3395,19 @@ export default function App() {
         : toast;
 
   const showCompactVoiceFlagStrip = Boolean(compact && devFlagCapture?.active);
+  const showCompactSubmitFeedbackStrip = Boolean(
+    compact &&
+      recentSubmittedFeedback &&
+      !showCompactVoiceFlagStrip &&
+      !activeAskListeningCard &&
+      !activeAutoSendCard
+  );
   const showCompactBannerStrip = Boolean(
     compact &&
       compactBannerMessage &&
       !showCompactDictationStrip &&
-      !showCompactVoiceFlagStrip
+      !showCompactVoiceFlagStrip &&
+      !showCompactSubmitFeedbackStrip
   );
   const compactDictationHasQuickActions = Boolean(
     showCompactDictationStrip &&
@@ -3277,6 +3422,7 @@ export default function App() {
     showAmbientStrip: showCompactAmbientStrip,
     showVoiceFlagStrip: showCompactVoiceFlagStrip,
     voiceFlagTranscribing: devFlagCapture?.phase === "transcribing",
+    showSubmitFeedbackStrip: showCompactSubmitFeedbackStrip,
     showBannerStrip: showCompactBannerStrip,
     pinnedSessionActive: compactPinnedSessionActive,
   });
@@ -3715,42 +3861,58 @@ export default function App() {
                 </button>
               )}
               {!activeAskListeningCard && latestDictationCard && (
-                <button
-                  type="button"
-                  disabled={compactFlagSaved && voiceState !== "idle"}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void handleFlagFromCompact()}
-                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
-                    compactFlagSaved ||
-                    latestDictationCard.metadata?.dictationFlaggedPath
-                      ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
-                      : compactDictationHasAlert
-                        ? "border-amber-400/40 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
-                        : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-amber-400/35 hover:bg-amber-500/15 hover:text-amber-100"
-                  }`}
-                  title={
-                    voiceState !== "idle"
-                      ? compactFlagSaved
-                        ? "Flag saved — ready for next dictation episode"
-                        : "Flag dictation (saves clip & starts fresh episode)"
-                      : "Flag or edit dictation (add a note and/or fix transcript to save audio + diff)"
-                  }
-                >
-                  {compactFlagSaved ||
-                  latestDictationCard.metadata?.dictationFlaggedPath ? (
-                    <>
-                      <Check className="h-2.5 w-2.5" />
-                      <span>Saved</span>
-                    </>
-                  ) : compactDictationHasAlert ? (
-                    <>
-                      <AlertTriangle className="h-2.5 w-2.5" />
-                      <span>Missed word?</span>
-                    </>
-                  ) : (
-                    <Flag className="h-2.5 w-2.5" />
-                  )}
-                </button>
+                <>
+                  {voiceState === "idle" &&
+                    !latestDictationCard.metadata?.dictationFlaggedPath && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void handleThumbsUpFromCompact()}
+                        aria-label="Thumbs up dictation"
+                        title="Good dictation & timing (saves positive example)"
+                        className="inline-flex items-center rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-100"
+                      >
+                        <ThumbsUp className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    disabled={compactFlagSaved && voiceState !== "idle"}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleFlagFromCompact()}
+                    aria-label="Thumbs down or edit dictation"
+                    className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                      compactFlagSaved ||
+                      latestDictationCard.metadata?.dictationFlaggedPath
+                        ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                        : compactDictationHasAlert
+                          ? "border-amber-400/40 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                          : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-amber-400/35 hover:bg-amber-500/15 hover:text-amber-100"
+                    }`}
+                    title={
+                      voiceState !== "idle"
+                        ? compactFlagSaved
+                          ? "Feedback saved — ready for next dictation episode"
+                          : "Thumbs down (saves clip & starts fresh episode)"
+                        : "Thumbs down — pick quick tags, edit transcript, or note what went wrong"
+                    }
+                  >
+                    {compactFlagSaved ||
+                    latestDictationCard.metadata?.dictationFlaggedPath ? (
+                      <>
+                        <Check className="h-2.5 w-2.5" />
+                        <span>Saved</span>
+                      </>
+                    ) : compactDictationHasAlert ? (
+                      <>
+                        <AlertTriangle className="h-2.5 w-2.5" />
+                        <span>Missed word?</span>
+                      </>
+                    ) : (
+                      <ThumbsDown className="h-2.5 w-2.5" />
+                    )}
+                  </button>
+                </>
               )}
               {voiceState === "listening" && (
                 <>
@@ -3772,6 +3934,86 @@ export default function App() {
                 </>
               )}
             </div>
+          </div>
+        )}
+
+        {/* Brief Post-Submit Thumbs Up / Thumbs Down Feedback Strip in Compact HUD */}
+        {showCompactSubmitFeedbackStrip && recentSubmittedFeedback && (
+          <div
+            data-testid="compact-submit-feedback-strip"
+            className="flex h-[30px] shrink-0 items-center justify-between gap-1.5 border-t border-white/10 bg-slate-950/65 px-2.5 text-[10px]"
+          >
+            {recentSubmittedFeedback.savedTag ? (
+              <div className="flex min-w-0 items-center gap-1.5 font-medium text-emerald-200">
+                <Check className="h-3 w-3 shrink-0 text-emerald-300" />
+                <span className="truncate">
+                  Saved: {recentSubmittedFeedback.savedTag}
+                </span>
+              </div>
+            ) : recentSubmittedFeedback.expandedDown ? (
+              <div className="flex min-w-0 flex-1 items-center gap-1">
+                {POST_SUBMIT_QUICK_FEEDBACK_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    title={opt.hint}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleQuickSubmitFeedback(opt.id)}
+                    className="shrink-0 rounded-full border border-white/12 bg-white/[0.05] px-2 py-[1px] font-medium text-slate-200 transition hover:border-amber-400/50 hover:bg-amber-500/20 hover:text-amber-100"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  title="Edit transcript, pick more tags, or add a manual note"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void handleOpenManualFeedbackFromCompact()}
+                  className="shrink-0 rounded-full border border-white/12 bg-white/[0.04] px-2 py-[1px] font-medium text-slate-300 transition hover:border-white/25 hover:bg-white/10 hover:text-white"
+                >
+                  More…
+                </button>
+              </div>
+            ) : (
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="shrink-0 font-medium text-emerald-300/90">
+                  Sent
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="Thumbs up submission"
+                    title="Good dictation & timing"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() =>
+                      void handleQuickSubmitFeedback(POSITIVE_FEEDBACK_TAG)
+                    }
+                    className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.05] px-2 py-[1px] font-medium text-slate-200 transition hover:border-emerald-400/50 hover:bg-emerald-500/20 hover:text-emerald-100"
+                  >
+                    <ThumbsUp className="h-2.5 w-2.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Thumbs down submission"
+                    title="Report timing or transcription issue"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleExpandCompactDownFeedback}
+                    className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/[0.05] px-2 py-[1px] font-medium text-slate-200 transition hover:border-amber-400/50 hover:bg-amber-500/20 hover:text-amber-100"
+                  >
+                    <ThumbsDown className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+            <button
+              type="button"
+              aria-label="Dismiss feedback"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={dismissSubmitFeedback}
+              className="shrink-0 rounded p-0.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-3 w-3" />
+            </button>
           </div>
         )}
 
