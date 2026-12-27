@@ -125,6 +125,7 @@ let defaultExpandedSize: { width: number; height: number } =
   getHudWindowSizeDimensions("standard");
 let savedExpandedSize: { width: number; height: number } | null = null;
 let savedPreSettingsSize: { width: number; height: number } | null = null;
+let settingsExpandPending = false;
 let windowGeomSeq = 0;
 let savedCompactPosition: SavedWindowPosition | null =
   loadSavedWindowPosition("compact");
@@ -775,6 +776,7 @@ export const api = {
     compactWidth = 248
   ) => {
     const reqId = ++windowGeomSeq;
+    settingsExpandPending = false;
     lastKnownCompactMode = compact;
     if (compact) {
       savedPreSettingsSize = null;
@@ -869,11 +871,24 @@ export const api = {
     void lastKnownCompactMode;
   },
   setSettingsWindowExpanded: async (expanded: boolean) => {
-    if (!expanded && (lastKnownCompactMode || !savedPreSettingsSize)) {
-      savedPreSettingsSize = null;
-      return;
+    if (!expanded) {
+      if (
+        lastKnownCompactMode ||
+        (!savedPreSettingsSize && !settingsExpandPending)
+      ) {
+        savedPreSettingsSize = null;
+        settingsExpandPending = false;
+        return;
+      }
+      if (!savedPreSettingsSize) {
+        // Cancel an in-flight expand before it finishes awaiting window metrics.
+        ++windowGeomSeq;
+        settingsExpandPending = false;
+        return;
+      }
     }
     const reqId = ++windowGeomSeq;
+    settingsExpandPending = expanded;
     try {
       const win = getCurrentWindow();
       const [physSize, scale] = await Promise.all([
@@ -906,6 +921,10 @@ export const api = {
       }
     } catch {
       // Ignore in non-Tauri browser preview
+    } finally {
+      if (reqId === windowGeomSeq) {
+        settingsExpandPending = false;
+      }
     }
   },
   applyHudWindowSizePreset: async (
@@ -926,6 +945,7 @@ export const api = {
       return;
     }
     const reqId = ++windowGeomSeq;
+    settingsExpandPending = false;
     try {
       const win = getCurrentWindow();
       const [physPos, layout] = await Promise.all([
