@@ -775,6 +775,95 @@ pub async fn complete_embedded_once(
     .await
 }
 
+/// O(1)-per-token streaming decoder for HuggingFace `tokenizers::Tokenizer`.
+///
+/// Decodes only the minimal trailing slice (`tokens[prev_index..]`) at each step instead of
+/// re-decoding the entire `0..step` token history (`O(N^2)`), while preserving preceding-token
+/// context for ByteLevel BPE / SentencePiece spacing and buffering incomplete multi-byte UTF-8
+/// sequences (`U+FFFD`) until the final byte token arrives.
+struct IncrementalTokenDecoder<'a> {
+    tokenizer: &'a Tokenizer,
+    decode_opts: DecodeOptions,
+    tokens: Vec<u32>,
+    prev_index: usize,
+    current_index: usize,
+}
+
+impl<'a> IncrementalTokenDecoder<'a> {
+    fn new(tokenizer: &'a Tokenizer, capacity: usize) -> Self {
+        Self {
+            tokenizer,
+            decode_opts: DecodeOptions::default(),
+            tokens: Vec::with_capacity(capacity),
+            prev_index: 0,
+            current_index: 0,
+        }
+    }
+
+    fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    fn push_token(&mut self, token: u32) -> Option<String> {
+        let prev_text = if self.prev_index == self.current_index {
+            String::new()
+        } else {
+            self.tokenizer
+                .decode(&self.tokens[self.prev_index..self.current_index], &self.decode_opts)
+                .ok()?
+        };
+        self.tokens.push(token);
+        let text = self
+            .tokenizer
+            .decode(&self.tokens[self.prev_index..], &self.decode_opts)
+            .ok()?;
+
+        if !text.ends_with(char::REPLACEMENT_CHARACTER)
+            && text.len() > prev_text.len()
+            && text.is_char_boundary(prev_text.len())
+            && text.starts_with(&prev_text)
+        {
+            let piece = text[prev_text.len()..].to_string();
+            if !piece.is_empty() {
+                self.prev_index = self.current_index;
+                self.current_index = self.tokens.len();
+                return Some(piece);
+            }
+        }
+        None
+    }
+
+    fn flush_remaining(&mut self) -> Option<String> {
+        if self.current_index >= self.tokens.len() {
+            return None;
+        }
+        let prev_text = if self.prev_index == self.current_index {
+            String::new()
+        } else {
+            self.tokenizer
+                .decode(&self.tokens[self.prev_index..self.current_index], &self.decode_opts)
+                .ok()?
+        };
+        let text = self
+            .tokenizer
+            .decode(&self.tokens[self.prev_index..], &self.decode_opts)
+            .ok()?;
+        let clean = text.trim_end_matches(char::REPLACEMENT_CHARACTER);
+        if clean.len() > prev_text.len()
+            && clean.is_char_boundary(prev_text.len())
+            && clean.starts_with(&prev_text)
+        {
+            let piece = clean[prev_text.len()..].to_string();
+            self.prev_index = self.current_index;
+            self.current_index = self.tokens.len();
+            if !piece.is_empty() {
+                return Some(piece);
+            }
+        }
+        None
+    }
+}
+
 fn run_generation_sync<F>(
     loaded: &mut LoadedEmbeddedModel,
     prompt: &str,
@@ -832,8 +921,7 @@ where
         .sample(&logits)
         .map_err(|e| anyhow!("token sampling error: {e}"))?;
 
-    let mut generated_tokens: Vec<u32> = Vec::with_capacity(max_tokens);
-    let decode_opts = DecodeOptions::default();
+    let mut decoder = IncrementalTokenDecoder::new(&loaded.tokenizer, max_tokens);
     let mut out = String::new();
 
     for step in 0..max_tokens {
@@ -844,19 +932,9 @@ where
             break;
         }
 
-        generated_tokens.push(next_token);
-        if let Ok(decoded) = loaded.tokenizer.decode(&generated_tokens, &decode_opts) {
-            if !decoded.ends_with(char::REPLACEMENT_CHARACTER)
-                && decoded.len() > out.len()
-                && decoded.is_char_boundary(out.len())
-                && decoded.starts_with(&out)
-            {
-                let piece = &decoded[out.len()..];
-                if !piece.is_empty() {
-                    on_delta(piece);
-                    out.push_str(piece);
-                }
-            }
+        if let Some(piece) = decoder.push_token(next_token) {
+            on_delta(&piece);
+            out.push_str(&piece);
         }
 
         if step + 1 >= max_tokens {
@@ -871,6 +949,7 @@ where
             .map_err(|e| anyhow!("GGUF decode forward error at pos {pos}: {e}"))?;
         let logits = logits.squeeze(0)?;
 
+        let generated_tokens = decoder.tokens();
         let logits = if generated_tokens.len() > 1 {
             let start = generated_tokens.len().saturating_sub(REPEAT_LAST_N);
             apply_repeat_penalty(&logits, REPEAT_PENALTY, &generated_tokens[start..])
@@ -885,28 +964,18 @@ where
     }
 
     // Flush any remaining valid decoded suffix (e.g. if generation ended right after a multi-byte sequence).
-    if !generated_tokens.is_empty() {
-        if let Ok(decoded) = loaded.tokenizer.decode(&generated_tokens, &decode_opts) {
-            let clean = decoded.trim_end_matches(char::REPLACEMENT_CHARACTER);
-            if clean.len() > out.len()
-                && clean.is_char_boundary(out.len())
-                && clean.starts_with(&out)
-            {
-                let piece = &clean[out.len()..];
-                if !piece.is_empty() {
-                    on_delta(piece);
-                    out.push_str(piece);
-                }
-            }
-        }
+    if let Some(piece) = decoder.flush_remaining() {
+        on_delta(&piece);
+        out.push_str(&piece);
     }
 
     let elapsed = started.elapsed().as_secs_f64().max(0.001);
-    let tok_per_sec = generated_tokens.len() as f64 / elapsed;
+    let generated_len = decoder.tokens().len();
+    let tok_per_sec = generated_len as f64 / elapsed;
     tracing::debug!(
         model = %loaded.model_id,
         prompt_tokens = prompt_tokens.len(),
-        generated_tokens = generated_tokens.len(),
+        generated_tokens = generated_len,
         tok_per_sec = format_args!("{tok_per_sec:.1}"),
         "embedded-llm: generation complete"
     );
@@ -1047,5 +1116,185 @@ mod tests {
             assert_eq!(spec.tokenizer_sha256.len(), 64);
             assert!(spec.tokenizer_sha256.chars().all(|c| c.is_ascii_hexdigit()));
         }
+    }
+
+    fn build_byte_level_bpe_test_tokenizer() -> Tokenizer {
+        // Complete GPT-2/Qwen2.5 ByteLevel 256-byte alphabet so any UTF-8 string
+        // (including split 3-byte CJK and 4-byte emoji sequences) round-trips cleanly.
+        let mut bs: Vec<u8> = (b'!'..=b'~')
+            .chain(0xA1u8..=0xACu8)
+            .chain(0xAEu8..=0xFFu8)
+            .collect();
+        let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+        let mut n = 0u32;
+        for b in 0u8..=255u8 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        let mut vocab = serde_json::Map::new();
+        for (idx, cp) in cs.iter().enumerate() {
+            let ch = char::from_u32(*cp).expect("valid byte-level char");
+            vocab.insert(ch.to_string(), serde_json::json!(idx));
+        }
+        let json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": true,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": "",
+                "end_of_word_suffix": "",
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "vocab": vocab,
+                "merges": []
+            }
+        });
+        let raw = serde_json::to_vec(&json).expect("serialize tokenizer json");
+        tokenizers::from_bytes(&raw).expect("load byte-level BPE test tokenizer")
+    }
+
+    fn decode_full_sequence_baseline(tokenizer: &Tokenizer, tokens: &[u32]) -> String {
+        let opts = DecodeOptions::default();
+        let mut gen: Vec<u32> = Vec::with_capacity(tokens.len());
+        let mut out = String::new();
+        for &tok in tokens {
+            gen.push(tok);
+            if let Ok(decoded) = tokenizer.decode(&gen, &opts) {
+                if !decoded.ends_with(char::REPLACEMENT_CHARACTER)
+                    && decoded.len() > out.len()
+                    && decoded.is_char_boundary(out.len())
+                    && decoded.starts_with(&out)
+                {
+                    out.push_str(&decoded[out.len()..]);
+                }
+            }
+        }
+        if !gen.is_empty() {
+            if let Ok(decoded) = tokenizer.decode(&gen, &opts) {
+                let clean = decoded.trim_end_matches(char::REPLACEMENT_CHARACTER);
+                if clean.len() > out.len()
+                    && clean.is_char_boundary(out.len())
+                    && clean.starts_with(&out)
+                {
+                    out.push_str(&clean[out.len()..]);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn incremental_token_decoder_matches_full_decode_with_utf8_and_emoji() {
+        let tok = build_byte_level_bpe_test_tokenizer();
+        let sample = "Hello Bugle! Testing multi-byte UTF-8: café, 日本語, and 🚀🎉 streaming parity.";
+        let enc = tok
+            .encode(sample, &EncodeOptions::no_specials())
+            .wait()
+            .expect("encode sample");
+        let ids = enc[0].ids();
+        assert!(ids.len() > 60, "expected byte-level split tokens");
+
+        let baseline = decode_full_sequence_baseline(&tok, ids);
+        let mut dec = IncrementalTokenDecoder::new(&tok, ids.len());
+        let mut streamed = String::new();
+        for &id in ids {
+            if let Some(piece) = dec.push_token(id) {
+                streamed.push_str(&piece);
+            }
+        }
+        if let Some(piece) = dec.flush_remaining() {
+            streamed.push_str(&piece);
+        }
+        assert_eq!(streamed, sample);
+        assert_eq!(streamed, baseline);
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark"]
+    fn bench_incremental_token_decoder() {
+        use std::hint::black_box;
+        let tok = EMBEDDED_LLM_MODELS
+            .iter()
+            .map(model_tokenizer_path)
+            .find(|p| p.exists())
+            .and_then(|p| tokenizers::from_file(&p).ok())
+            .unwrap_or_else(build_byte_level_bpe_test_tokenizer);
+
+        let sentence = "The incremental streaming decoder avoids quadratic token re-decoding on every step 🚀 日本語. ";
+        let long_text = sentence.repeat(32);
+        let enc = tok
+            .encode(long_text.as_str(), &EncodeOptions::no_specials())
+            .wait()
+            .expect("encode benchmark text");
+        let all_ids = enc[0].ids();
+        let ids: Vec<u32> = all_ids.iter().copied().cycle().take(640).collect();
+
+        // Warmup + parity check
+        let ref_out = decode_full_sequence_baseline(&tok, &ids);
+        let mut dec = IncrementalTokenDecoder::new(&tok, ids.len());
+        let mut fast_out = String::new();
+        for &id in &ids {
+            if let Some(p) = dec.push_token(id) {
+                fast_out.push_str(&p);
+            }
+        }
+        if let Some(p) = dec.flush_remaining() {
+            fast_out.push_str(&p);
+        }
+        assert_eq!(fast_out, ref_out, "exact string parity required");
+
+        let mut old_ms = Vec::new();
+        let mut new_ms = Vec::new();
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            black_box(decode_full_sequence_baseline(&tok, &ids));
+            old_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let mut d = IncrementalTokenDecoder::new(&tok, ids.len());
+            let mut acc = String::with_capacity(ref_out.len());
+            for &id in &ids {
+                if let Some(p) = d.push_token(id) {
+                    acc.push_str(&p);
+                }
+            }
+            if let Some(p) = d.flush_remaining() {
+                acc.push_str(&p);
+            }
+            black_box(acc);
+            new_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        old_ms.sort_by(|a, b| a.total_cmp(b));
+        new_ms.sort_by(|a, b| a.total_cmp(b));
+        let old_med = old_ms[old_ms.len() / 2];
+        let old_p95 = old_ms[old_ms.len() - 1];
+        let new_med = new_ms[new_ms.len() / 2];
+        let new_p95 = new_ms[new_ms.len() - 1];
+        println!(
+            "BENCH embedded-llm 640-token streaming decode: old_median={old_med:.2}ms (p95={old_p95:.2}ms) new_median={new_med:.2}ms (p95={new_p95:.2}ms) speedup={:.1}x",
+            old_med / new_med.max(1e-6)
+        );
+        assert!(new_med < old_med * 0.5, "expected >2x speedup");
     }
 }
