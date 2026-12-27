@@ -126,11 +126,10 @@ fn lookup_recent_orca_handle(
                 return Some(found.handle.clone());
             }
         }
-        if let Some(found) = recent
-            .iter()
-            .rev()
-            .find(|e| e.pane_key.eq_ignore_ascii_case(wp))
-        {
+        if let Some(found) = recent.iter().rev().find(|e| {
+            (wanted_wt.is_empty() || e.worktree_id.is_empty())
+                && e.pane_key.eq_ignore_ascii_case(wp)
+        }) {
             return Some(found.handle.clone());
         }
         return None;
@@ -313,6 +312,32 @@ async fn send_enter_to_orca_handle(bin: &Path, handle: &str) -> bool {
     true
 }
 
+fn match_cached_active_orca_handle(
+    wt: &OrcaActiveWorktree,
+    worktree_id: &str,
+    pane_key: Option<&str>,
+) -> Option<String> {
+    let wanted_wt = worktree_id.trim();
+    let wt_matches = wanted_wt.is_empty() || wt.worktree_id.trim() == wanted_wt;
+    if !wt_matches {
+        return None;
+    }
+    let wanted_pane = pane_key.map(str::trim).filter(|s| !s.is_empty());
+    let pane_matches = match wanted_pane {
+        Some(wp) => wt
+            .active_pane_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|pk| pk.eq_ignore_ascii_case(wp)),
+        None => !wanted_wt.is_empty(),
+    };
+    if pane_matches {
+        wt.active_terminal_handle.clone()
+    } else {
+        None
+    }
+}
+
 /// Sends an Enter submit key directly to the specified Orca terminal pane (`worktree_id`, `pane_key`)
 /// via the Orca CLI so context-switch acceleration submits the previous Orca pane without touching
 /// whichever pane or app the user just switched to. Returns `true` if delivered.
@@ -328,23 +353,10 @@ pub async fn send_enter_to_orca_pane(worktree_id: &str, pane_key: Option<&str>) 
     let cached_handle = {
         let (mutex, _, _) = orca_cache_state();
         let guard = mutex.lock();
-        let active_match = guard.value.as_ref().and_then(|wt| {
-            let wanted_wt = worktree_id.trim();
-            let wanted_pane = pane_key.map(str::trim).filter(|s| !s.is_empty());
-            let pane_matches = match wanted_pane {
-                Some(wp) => wt
-                    .active_pane_key
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|pk| pk.eq_ignore_ascii_case(wp)),
-                None => !wanted_wt.is_empty() && wt.worktree_id.trim() == wanted_wt,
-            };
-            if pane_matches {
-                wt.active_terminal_handle.clone()
-            } else {
-                None
-            }
-        });
+        let active_match = guard
+            .value
+            .as_ref()
+            .and_then(|wt| match_cached_active_orca_handle(wt, worktree_id, pane_key));
         active_match.or_else(|| {
             lookup_recent_orca_handle(&guard.recent_handles, worktree_id, pane_key)
         })
@@ -1651,6 +1663,40 @@ mod tests {
         assert_eq!(
             match_orca_terminal_handle_in_json(&cross_wt_json, "wt-c", Some("Tab-1:Leaf-1")),
             None
+        );
+
+        // Cached active pane and recent_handles must also enforce worktree disambiguation
+        // so identical pane keys across two worktrees never send Enter to the wrong worktree.
+        let mut cross_recent = Vec::new();
+        record_recent_orca_handles(
+            &mut cross_recent,
+            extract_orca_terminal_handles_from_json(&cross_wt_json),
+        );
+        assert_eq!(
+            lookup_recent_orca_handle(&cross_recent, "wt-b", Some("Tab-1:Leaf-1")).as_deref(),
+            Some("term_wt_b")
+        );
+        assert_eq!(
+            lookup_recent_orca_handle(&cross_recent, "wt-c", Some("Tab-1:Leaf-1")),
+            None,
+            "recent handle cache must not fall back across distinct worktree IDs"
+        );
+        let active_wt = OrcaActiveWorktree {
+            worktree_id: "wt-a".into(),
+            repo: "repo".into(),
+            display_name: "main".into(),
+            active_pane_key: Some("Tab-1:Leaf-1".into()),
+            active_pane_title: None,
+            active_terminal_handle: Some("term_wt_a".into()),
+        };
+        assert_eq!(
+            match_cached_active_orca_handle(&active_wt, "wt-a", Some("Tab-1:Leaf-1")).as_deref(),
+            Some("term_wt_a")
+        );
+        assert_eq!(
+            match_cached_active_orca_handle(&active_wt, "wt-b", Some("Tab-1:Leaf-1")),
+            None,
+            "cached active pane must not match a different worktree ID"
         );
     }
 }

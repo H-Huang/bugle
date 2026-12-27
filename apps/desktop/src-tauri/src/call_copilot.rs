@@ -1022,7 +1022,7 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                         continue;
                     }
                     *state.last_system_speech_at.lock() = Some(Utc::now());
-                    let _ = crate::dashcam::emit_dashcam_status(&state);
+                    let _ = crate::dashcam::emit_dashcam_status_async(&state).await;
 
                     let mut combined_text = String::new();
                     for turn in &turns {
@@ -2150,7 +2150,7 @@ pub(crate) async fn ensure_dashcam_system_audio(state: &AppState) -> Result<bool
     prepare_system_audio_transcription(state, &stt_cfg).await;
     state.call_session.lock().begin_session();
     state.dashcam_sys_audio_active.store(true, Ordering::SeqCst);
-    let _ = crate::dashcam::emit_dashcam_status(state);
+    let _ = crate::dashcam::emit_dashcam_status_async(state).await;
     Ok(true)
 }
 
@@ -2192,7 +2192,7 @@ pub(crate) async fn stop_dashcam_background_audio_internal(state: &AppState) {
         state.call_interim_abort.store(false, Ordering::SeqCst);
     }
     emit_call_interim(state, TranscriptSpeaker::System, String::new(), None);
-    let _ = crate::dashcam::emit_dashcam_status(state);
+    let _ = crate::dashcam::emit_dashcam_status_async(state).await;
 }
 
 /// Starts, stops, or restarts the embedded local MCP + WebSocket server whenever `mcp_enabled`,
@@ -2323,7 +2323,7 @@ pub(crate) async fn set_call_mode_internal(state: &AppState, enabled: bool) -> R
         "ask"
     };
     persist_last_hud_mode_unlocked(state, next_mode).await;
-    let _ = crate::dashcam::emit_dashcam_status(state);
+    let _ = crate::dashcam::emit_dashcam_status_async(state).await;
     Ok(active)
 }
 

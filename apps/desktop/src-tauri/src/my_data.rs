@@ -347,7 +347,11 @@ pub async fn clear_my_data_store(
 }
 
 #[tauri::command]
-pub async fn open_my_data_path(path: String) -> Result<(), String> {
+pub async fn open_my_data_path(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    let configured_clips_dir = state.settings.read().dashcam.clips_dir.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let root = hud_data_root_dir();
         let _ = std::fs::create_dir_all(&root);
@@ -360,6 +364,11 @@ pub async fn open_my_data_path(path: String) -> Result<(), String> {
         }
         if let Some(docs) = dirs::document_dir() {
             allowed.push(docs.join(shared_types::brand::CLIPS_FOLDER_NAME));
+        }
+        let custom_clips_dir =
+            context_engine::default_clips_dir(configured_clips_dir.as_deref());
+        if !allowed.contains(&custom_clips_dir) {
+            allowed.push(custom_clips_dir);
         }
         let validated = validate_path_inside_hud_roots(&path, &allowed)?;
         if !validated.exists() {

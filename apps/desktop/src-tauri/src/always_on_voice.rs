@@ -291,6 +291,44 @@ pub fn is_active_meeting_for_current_focus(state: &AppState) -> bool {
     focused_is_meeting || is_background_meeting_live(state)
 }
 
+/// Merges rich poller-populated window metadata (`url`, `is_private`, `active_child_process`,
+/// `focused_element_role`, `focused_element_label`, `context_key`, `context_label`) into a fresh
+/// lightweight `<2ms` `inspect_focused_window_basic()` snapshot when both describe the same window.
+pub(crate) fn merge_cached_window_enrichment(
+    mut win: ActiveWindowInfo,
+    cached: Option<&ActiveWindowInfo>,
+) -> ActiveWindowInfo {
+    let Some(c) = cached else {
+        return win;
+    };
+    let same_pid_and_app = c.pid == win.pid && c.app_name == win.app_name;
+    if !same_pid_and_app {
+        return win;
+    }
+    if win.context_label.is_none() {
+        win.context_label = c.context_label.clone();
+    }
+    if win.context_key.is_none() {
+        win.context_key = c.context_key.clone();
+    }
+    if c.window_title == win.window_title {
+        if win.url.is_none() {
+            win.url = c.url.clone();
+        }
+        win.is_private |= c.is_private;
+        if win.active_child_process.is_none() {
+            win.active_child_process = c.active_child_process.clone();
+        }
+        if win.focused_element_role.is_none() {
+            win.focused_element_role = c.focused_element_role.clone();
+        }
+        if win.focused_element_label.is_none() {
+            win.focused_element_label = c.focused_element_label.clone();
+        }
+    }
+    win
+}
+
 pub fn compute_always_on_voice_status(
     state: &AppState,
     window_override: Option<&ActiveWindowInfo>,
@@ -345,11 +383,20 @@ pub fn compute_always_on_voice_status(
     let anchor_pill_dictating = state.anchor_pill_dictation.lock().is_some();
     let prompt_bar_dictating = state.prompt_bar_dictation.lock().is_some();
 
-    let cached_redacted =
-        window_override.is_none() && state.focused_window_redaction.read().is_some();
-    let win = window_override
-        .cloned()
-        .or_else(|| state.focused_window.read().clone());
+    let cached_win = state.focused_window.read().clone();
+    let cached_redacted = state.focused_window_redaction.read().is_some()
+        && match (window_override, cached_win.as_ref()) {
+            (None, _) => true,
+            (Some(live), Some(cached)) => live.pid.is_some() && live.pid == cached.pid,
+            (Some(_), None) => false,
+        };
+    let win = match window_override {
+        Some(live) => Some(merge_cached_window_enrichment(
+            live.clone(),
+            cached_win.as_ref(),
+        )),
+        None => cached_win,
+    };
 
     let (
         window_redacted,
@@ -540,7 +587,10 @@ pub fn release_auto_armed_live_dictation_for_prompt_bar(state: &AppState) -> boo
     let info = {
         let guard = state.live_dictation.lock();
         guard.as_ref().and_then(|s| {
-            if s.auto_armed {
+            if s.auto_armed
+                && !s.send_ask_requested.load(Ordering::SeqCst)
+                && !s.active_timed_countdown.load(Ordering::Relaxed)
+            {
                 Some((
                     s.stop_flag.clone(),
                     s.card_id.lock().clone(),
@@ -1274,5 +1324,49 @@ mod tests {
         assert!(!should_defer_wake_voice_lock_reject(24_000, None));
         // Strong rival (>= 0.42) rejects immediately even on a short wake slice.
         assert!(!should_defer_wake_voice_lock_reject(12_000, Some(0.42)));
+    }
+
+    #[test]
+    fn merge_cached_window_enrichment_preserves_privacy_and_adapter_fields_only_for_same_window() {
+        let cached = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            bundle_id: Some("com.google.Chrome".into()),
+            window_title: "Private Tab".into(),
+            pid: Some(4242),
+            url: Some("https://claude.ai/chat/123".into()),
+            is_private: true,
+            active_child_process: Some("claude".into()),
+            focused_element_role: Some("AXTextArea".into()),
+            focused_element_label: Some("Message Claude".into()),
+            context_key: Some("chrome:claude".into()),
+            context_label: Some("Claude".into()),
+            ..Default::default()
+        };
+        let live_same = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "Private Tab".into(),
+            pid: Some(4242),
+            focused_element_editable: Some(true),
+            ..Default::default()
+        };
+        let merged = merge_cached_window_enrichment(live_same, Some(&cached));
+        assert!(merged.is_private);
+        assert_eq!(merged.url.as_deref(), Some("https://claude.ai/chat/123"));
+        assert_eq!(merged.active_child_process.as_deref(), Some("claude"));
+        assert_eq!(merged.focused_element_role.as_deref(), Some("AXTextArea"));
+        assert_eq!(merged.focused_element_label.as_deref(), Some("Message Claude"));
+        assert_eq!(merged.context_key.as_deref(), Some("chrome:claude"));
+
+        // Different tab title on same PID must NOT inherit previous tab's private/URL metadata.
+        let live_other_tab = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "Public Docs".into(),
+            pid: Some(4242),
+            ..Default::default()
+        };
+        let merged_other = merge_cached_window_enrichment(live_other_tab, Some(&cached));
+        assert!(!merged_other.is_private);
+        assert!(merged_other.url.is_none());
+        assert!(merged_other.focused_element_role.is_none());
     }
 }

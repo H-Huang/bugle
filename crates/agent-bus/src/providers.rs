@@ -65,6 +65,28 @@ async fn read_bounded_json(resp: reqwest::Response, max_bytes: usize) -> Result<
     serde_json::from_slice(&buf).context("failed to parse provider model list JSON")
 }
 
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+async fn read_bounded_text(resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(bytes) = chunk else {
+            break;
+        };
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = bytes.len().min(remaining);
+        buf.extend_from_slice(&bytes[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn is_openai_chat_model_id(id: &str) -> bool {
     let m = id.trim().to_ascii_lowercase();
     let is_chat_family = m.starts_with("gpt-")
@@ -256,7 +278,7 @@ pub async fn list_provider_models(
             let resp = req.send().await.context("OpenAI models request failed")?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 300);
                 return Err(anyhow!("OpenAI models error ({status}): {err_text}"));
             }
             let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
@@ -282,7 +304,7 @@ pub async fn list_provider_models(
                 .context("OpenAI-compatible models request failed")?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 300);
                 return Err(anyhow!("Endpoint models error ({status}): {err_text}"));
             }
             let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
@@ -308,7 +330,7 @@ pub async fn list_provider_models(
                 .context("Anthropic models request failed")?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 300);
                 return Err(anyhow!("Anthropic models error ({status}): {err_text}"));
             }
             let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
@@ -333,7 +355,7 @@ pub async fn list_provider_models(
                 .context("Gemini models request failed")?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 300);
                 return Err(anyhow!("Gemini models error ({status}): {err_text}"));
             }
             let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
@@ -350,7 +372,7 @@ pub async fn list_provider_models(
                 .context("Ollama /api/tags request failed (is Ollama running?)")?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 300);
+                let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 300);
                 return Err(anyhow!("Ollama models error ({status}): {err_text}"));
             }
             let val = read_bounded_json(resp, MAX_MODEL_DISCOVERY_BODY_BYTES).await?;
@@ -815,6 +837,30 @@ pub async fn probe_local_open_source_model(cfg: &ModelConfig) -> AnchorLocalMode
     let probe_timeout = Duration::from_millis(750);
 
     match cfg.provider {
+        ProviderKind::Embedded => {
+            let installed: Vec<String> = embedded_llm::list_embedded_llm_models()
+                .into_iter()
+                .filter(|m| m.downloaded)
+                .map(|m| m.id)
+                .collect();
+            let resolved = resolve_best_local_model(&configured_model, &installed);
+            let error = if resolved.is_none() {
+                Some(
+                    "Built-in local engine is ready, but no GGUF model is downloaded yet. Download one in Settings → Models."
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            AnchorLocalModelStatus {
+                reachable: true,
+                endpoint: base,
+                configured_model,
+                resolved_model: resolved,
+                available_models: installed,
+                error,
+            }
+        }
         ProviderKind::Ollama => {
             let url = format!("{base}/api/tags");
             match client.get(&url).timeout(probe_timeout).send().await {
@@ -1004,7 +1050,7 @@ where
     let resp = req.send().await.context("OpenAI request failed")?;
     let status = resp.status();
     if !status.is_success() {
-        let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 512);
+        let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 512);
         return Err(anyhow!("OpenAI API error ({status}): {err_text}"));
     }
 
@@ -1090,7 +1136,7 @@ where
 
     let status = resp.status();
     if !status.is_success() {
-        let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 512);
+        let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 512);
         return Err(anyhow!("Anthropic API error ({status}): {err_text}"));
     }
 
@@ -1201,7 +1247,7 @@ where
 
     let status = resp.status();
     if !status.is_success() {
-        let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 512);
+        let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 512);
         return Err(anyhow!("Gemini API error ({status}): {err_text}"));
     }
 
@@ -1278,7 +1324,7 @@ where
 
     let status = resp.status();
     if !status.is_success() {
-        let err_text = truncate_err_body(&resp.text().await.unwrap_or_default(), 512);
+        let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 512);
         return Err(anyhow!("Ollama API error ({status}): {err_text}"));
     }
 
@@ -1566,6 +1612,27 @@ mod tests {
         assert_eq!(
             parse_ollama_models_json(&ollama_json),
             vec!["qwen2.5vl:7b", "llama3.2:3b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_local_open_source_model_handles_embedded_provider() {
+        let cfg = ModelConfig {
+            provider: ProviderKind::Embedded,
+            model: "qwen2.5-3b-instruct-q4_k_m".to_string(),
+            base_url: None,
+            temperature: 0.2,
+            max_tokens: 256,
+        };
+        let status = probe_local_open_source_model(&cfg).await;
+        assert!(
+            status.reachable,
+            "embedded provider must be reported reachable, got error={:?}",
+            status.error
+        );
+        assert_ne!(
+            status.error.as_deref(),
+            Some("Anchor Pill requires a local open-source provider.")
         );
     }
 

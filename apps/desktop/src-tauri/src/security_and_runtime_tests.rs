@@ -530,6 +530,7 @@ async fn release_auto_armed_live_dictation_for_prompt_bar_respects_manual_and_au
         ask_mode_active: Arc::new(AtomicBool::new(false)),
         send_ask_requested: Arc::new(AtomicBool::new(false)),
         cancel_auto_send_requested: Arc::new(AtomicBool::new(false)),
+        active_timed_countdown: Arc::new(AtomicBool::new(false)),
         target_pid: Arc::new(Mutex::new(Some(1234))),
         target_app_name: Arc::new(Mutex::new("Cursor".to_string())),
         target_context_key: Arc::new(Mutex::new(None)),
@@ -556,6 +557,27 @@ async fn release_auto_armed_live_dictation_for_prompt_bar_respects_manual_and_au
     ));
     assert!(!release_auto_armed_live_dictation_for_prompt_bar(&state));
     assert!(!manual_stop.load(Ordering::Relaxed));
+
+    // 2b. Auto-armed session with an active timed countdown or pending manual send must NOT be killed
+    let cd_stop = Arc::new(AtomicBool::new(false));
+    let cd_session = make_session(true, cd_stop.clone(), "cd-card", "submitting soon");
+    cd_session.active_timed_countdown.store(true, Ordering::Relaxed);
+    *state.live_dictation.lock() = Some(cd_session);
+    assert!(
+        !release_auto_armed_live_dictation_for_prompt_bar(&state),
+        "must not release auto-armed session while timed countdown is active"
+    );
+    assert!(!cd_stop.load(Ordering::Relaxed));
+
+    let send_stop = Arc::new(AtomicBool::new(false));
+    let send_session = make_session(true, send_stop.clone(), "send-card", "send now");
+    send_session.send_ask_requested.store(true, Ordering::SeqCst);
+    *state.live_dictation.lock() = Some(send_session);
+    assert!(
+        !release_auto_armed_live_dictation_for_prompt_bar(&state),
+        "must not release auto-armed session while manual send is pending"
+    );
+    assert!(!send_stop.load(Ordering::Relaxed));
 
     // 3. Auto-armed session with typed text -> marks card Done, stops session, returns true
     let now = Utc::now();

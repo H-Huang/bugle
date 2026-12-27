@@ -987,15 +987,30 @@ async fn get_context_history_handler(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
     let limit = q.limit.unwrap_or(10).min(50);
-    let snapshots: Vec<ContextSnapshot> = state
-        .store
-        .list_snapshots(limit)
-        .into_iter()
-        .map(strip_snapshot_thumb)
-        .collect();
+    let store = state.store.clone();
+    let (snapshots, transcripts) = match tokio::task::spawn_blocking(move || {
+        let snapshots: Vec<ContextSnapshot> = store
+            .list_snapshots(limit)
+            .into_iter()
+            .map(strip_snapshot_thumb)
+            .collect();
+        let transcripts = store.recent_transcripts(limit);
+        (snapshots, transcripts)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("history query failed: {err}") })),
+            )
+                .into_response();
+        }
+    };
     Json(json!({
         "snapshots": snapshots,
-        "transcripts": state.store.recent_transcripts(limit),
+        "transcripts": transcripts,
     }))
     .into_response()
 }
@@ -1934,18 +1949,24 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .and_then(|v| v.as_u64())
                 .unwrap_or(10)
                 .min(30) as usize;
-            let snapshots: Vec<Value> = state
-                .store
-                .list_snapshots(limit)
-                .iter()
-                .map(lean_history_item_json)
-                .collect();
-            let transcripts: Vec<Value> = state
-                .store
-                .recent_transcripts(limit)
-                .iter()
-                .map(lean_transcript_json)
-                .collect();
+            let store = state.store.clone();
+            let (snapshots, transcripts) = tokio::task::spawn_blocking(move || {
+                let snapshots: Vec<Value> = store
+                    .list_snapshots(limit)
+                    .iter()
+                    .map(lean_history_item_json)
+                    .collect();
+                let transcripts: Vec<Value> = store
+                    .recent_transcripts(limit)
+                    .iter()
+                    .map(lean_transcript_json)
+                    .collect();
+                (snapshots, transcripts)
+            })
+            .await
+            .map_err(|e| {
+                json!({ "code": -32603, "message": format!("list_context_history join error: {e}") })
+            })?;
             let payload = json!({
                 "snapshots": snapshots,
                 "transcripts": transcripts,
@@ -2183,13 +2204,18 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 let mut prev_text = String::new();
                 let mut summaries = Vec::with_capacity(filtered.len());
                 let mut disk_frames: Vec<(usize, Vec<u8>)> = Vec::new();
-                for (i, s) in filtered.iter().enumerate() {
+                for s in &filtered {
                     let added_text = if prev_text.is_empty() {
                         String::new()
                     } else {
                         context_engine::compute_added_lines(&prev_text, &s.combined_text, 600)
                     };
+                    let had_prev = !prev_text.is_empty();
                     prev_text = s.combined_text.clone();
+                    if only_with_changes && had_prev && added_text.trim().is_empty() {
+                        continue;
+                    }
+                    let slot_idx = summaries.len() + 1;
                     let seconds_ago = now
                         .signed_duration_since(s.timestamp)
                         .num_seconds()
@@ -2200,7 +2226,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                             if let Some(safe) = resolve_allowed_snapshot_frame_path(p, &store) {
                                 if let Ok(bytes) = std::fs::read(&safe) {
                                     has_image = !bytes.is_empty();
-                                    disk_frames.push((i + 1, bytes));
+                                    disk_frames.push((slot_idx, bytes));
                                 }
                             }
                         }
@@ -2208,7 +2234,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                         has_image = s.screenshot_path.is_some();
                     }
                     summaries.push(context_engine::HotUiMomentSummary {
-                        slot: if contact_sheet { Some(i + 1) } else { None },
+                        slot: if contact_sheet { Some(slot_idx) } else { None },
                         id: s.id.to_string(),
                         timestamp: s.timestamp,
                         seconds_ago,
