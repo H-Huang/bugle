@@ -798,6 +798,38 @@ pub fn messaging_manifest() -> AdapterManifest {
 
 /// System utilities, media players, and password managers where HUD suggestions and voice typing stay quiet.
 pub fn system_utility_manifest() -> AdapterManifest {
+    let mut app_names = vec_s(&[
+        "Finder",
+        "Dock",
+        "WindowManager",
+        "Window Server",
+        "Control Center",
+        "Notification Center",
+        "Spotlight",
+        "System Settings",
+        "System Preferences",
+        "Activity Monitor",
+        "Music",
+        "Apple Music",
+        "Spotify",
+        "Tidal",
+        "Podcasts",
+        "Photos",
+        "Clock",
+        "Calculator",
+        "Voice Memos",
+        "Screenshot",
+        shared_types::brand::APP_NAME,
+    ]);
+    for blocked in shared_types::PrivacyConfig::default().blocked_apps {
+        if !app_names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&blocked))
+        {
+            app_names.push(blocked);
+        }
+    }
+
     AdapterManifest {
         schema_version: 1,
         id: "system-utility".to_string(),
@@ -816,33 +848,7 @@ pub fn system_utility_manifest() -> AdapterManifest {
                 "com.1password.1password",
                 "com.bitwarden.desktop",
             ]),
-            app_names: vec_s(&[
-                "Finder",
-                "Dock",
-                "WindowManager",
-                "Window Server",
-                "Control Center",
-                "Notification Center",
-                "Spotlight",
-                "System Settings",
-                "System Preferences",
-                "Activity Monitor",
-                "Music",
-                "Apple Music",
-                "Spotify",
-                "Tidal",
-                "Podcasts",
-                "Photos",
-                "Clock",
-                "Calculator",
-                "Voice Memos",
-                "Screenshot",
-                shared_types::brand::APP_NAME,
-                "1Password",
-                "Keychain Access",
-                "Passwords",
-                "Bitwarden",
-            ]),
+            app_names,
             priority: 15,
             ..Default::default()
         },
