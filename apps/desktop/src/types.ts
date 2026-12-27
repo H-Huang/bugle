@@ -672,7 +672,9 @@ export interface AppSettings {
   voiceAppRouting?: VoiceAppRoutingConfig;
   anchorPill?: AnchorPillSettings;
   enabledTools?: string[];
+  approvedToolHashes?: Record<string, string>;
   enabledAdapters?: string[];
+  approvedAdapterHashes?: Record<string, string>;
   disabledAdapters?: string[];
   inputContextMode?: InputContextMode;
   showContextSwitchesInActivityLog?: boolean;

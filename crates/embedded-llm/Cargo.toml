@@ -11,6 +11,7 @@ parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 shared-types = { path = "../shared-types" }
 tokenizers = { version = "1.0", default-features = false, features = ["bpe", "convert", "regex", "normalizers", "unicode-scripts"] }
 tokio = { workspace = true }

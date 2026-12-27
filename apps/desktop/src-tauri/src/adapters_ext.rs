@@ -110,14 +110,19 @@ pub fn default_adapters_dir() -> PathBuf {
 
 /// Registers adapter enrichers and ensures disk adapters are synced with current settings.
 pub fn init_adapters_on_startup(state: &AppState) {
-    let (enabled, disabled): (HashSet<String>, HashSet<String>) = {
+    let (enabled, disabled, approved_hashes) = {
         let s = state.settings.read();
         (
-            s.enabled_adapters.iter().cloned().collect(),
-            s.disabled_adapters.iter().cloned().collect(),
+            s.enabled_adapters.iter().cloned().collect::<HashSet<_>>(),
+            s.disabled_adapters.iter().cloned().collect::<HashSet<_>>(),
+            s.approved_adapter_hashes.clone(),
         )
     };
-    if let Err(err) = state.adapter_registry.reload_from_disk(&enabled, &disabled) {
+    if let Err(err) =
+        state
+            .adapter_registry
+            .reload_from_disk_verified(&enabled, &disabled, &approved_hashes)
+    {
         tracing::warn!(%err, app = shared_types::brand::APP_NAME, "failed to load adapters on startup");
     }
     adapters::register_adapter_enrichers(state.adapter_registry.clone());
@@ -138,16 +143,17 @@ pub fn resolve_active_adapter(state: State<'_, AppState>) -> ResolvedAdapter {
 pub fn reload_installed_adapters(
     state: State<'_, AppState>,
 ) -> Result<Vec<InstalledAdapter>, String> {
-    let (enabled, disabled): (HashSet<String>, HashSet<String>) = {
+    let (enabled, disabled, approved_hashes) = {
         let s = state.settings.read();
         (
-            s.enabled_adapters.iter().cloned().collect(),
-            s.disabled_adapters.iter().cloned().collect(),
+            s.enabled_adapters.iter().cloned().collect::<HashSet<_>>(),
+            s.disabled_adapters.iter().cloned().collect::<HashSet<_>>(),
+            s.approved_adapter_hashes.clone(),
         )
     };
     let list = state
         .adapter_registry
-        .reload_from_disk(&enabled, &disabled)
+        .reload_from_disk_verified(&enabled, &disabled, &approved_hashes)
         .map_err(|e| e.to_string())?;
     let _ = state.events_tx.send(HudEvent::AdaptersUpdated);
     Ok(list)
@@ -163,9 +169,20 @@ pub fn set_adapter_enabled(
     if trimmed.is_empty() {
         return Err("adapter_id cannot be empty".to_string());
     }
-    if state.adapter_registry.set_enabled(trimmed, enabled).is_none() {
+    let Some(updated_adapter) = state.adapter_registry.set_enabled(trimmed, enabled) else {
         return Err(format!("adapter `{trimmed}` not found"));
+    };
+    if enabled {
+        state.adapter_registry.set_last_error(trimmed, None);
     }
+
+    let approved_hash = if enabled && updated_adapter.source != hud_sdk::AdapterSource::Builtin {
+        Some(hud_sdk::adapter_manifest_security_hash(
+            &updated_adapter.manifest,
+        ))
+    } else {
+        None
+    };
 
     let updated_settings = {
         let mut s = state.settings.write();
@@ -173,8 +190,12 @@ pub fn set_adapter_enabled(
         s.disabled_adapters.retain(|id| id != trimmed);
         if enabled {
             s.enabled_adapters.push(trimmed.to_string());
+            if let Some(hash) = approved_hash {
+                s.approved_adapter_hashes.insert(trimmed.to_string(), hash);
+            }
         } else {
             s.disabled_adapters.push(trimmed.to_string());
+            s.approved_adapter_hashes.remove(trimmed);
         }
         s.clone()
     };
@@ -211,11 +232,19 @@ pub fn create_starter_adapter(
     )
     .map_err(|e| format!("failed to write starter adapter.json: {e}"))?;
 
+    let starter_hash = serde_json::from_str::<hud_sdk::AdapterManifest>(starter_custom_adapter_json())
+        .ok()
+        .map(|m| hud_sdk::adapter_manifest_security_hash(&m));
+
     let updated_settings = {
         let mut s = state.settings.write();
         s.disabled_adapters.retain(|id| id != "starter.linear");
         if !s.enabled_adapters.iter().any(|id| id == "starter.linear") {
             s.enabled_adapters.push("starter.linear".to_string());
+        }
+        if let Some(hash) = starter_hash {
+            s.approved_adapter_hashes
+                .insert("starter.linear".to_string(), hash);
         }
         s.clone()
     };
@@ -225,7 +254,7 @@ pub fn create_starter_adapter(
     let disabled: HashSet<String> = updated_settings.disabled_adapters.iter().cloned().collect();
     let list = state
         .adapter_registry
-        .reload_from_disk(&enabled, &disabled)
+        .reload_from_disk_verified(&enabled, &disabled, &updated_settings.approved_adapter_hashes)
         .map_err(|e| e.to_string())?;
     let _ = state
         .events_tx

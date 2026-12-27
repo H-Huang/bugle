@@ -4,11 +4,12 @@ pub mod registry;
 pub mod tokens;
 
 pub use adapters::{
-    starter_custom_adapter_json, url_matches_pattern, AdapterActionSpec, AdapterBriefFormat,
-    AdapterCapability, AdapterCategory, AdapterContextPolicy, AdapterHudPolicy, AdapterManifest,
-    AdapterMatchRule, AdapterPromptStyle, AdapterRegistry, AdapterRuntime, AdapterSource,
-    AdapterSpeechMode, AdapterSubmitKey, AdapterSubmitMode, AdapterSubmitPolicy,
-    AdapterVoicePolicy, AdapterVoiceRoute, InstalledAdapter, ResolvedAdapter,
+    adapter_manifest_security_hash, starter_custom_adapter_json, url_matches_pattern,
+    AdapterActionSpec, AdapterBriefFormat, AdapterCapability, AdapterCategory,
+    AdapterContextPolicy, AdapterHudPolicy, AdapterManifest, AdapterMatchRule, AdapterPromptStyle,
+    AdapterRegistry, AdapterRuntime, AdapterSource, AdapterSpeechMode, AdapterSubmitKey,
+    AdapterSubmitMode, AdapterSubmitPolicy, AdapterVoicePolicy, AdapterVoiceRoute,
+    InstalledAdapter, ResolvedAdapter,
 };
 pub use leases::{
     AudioStreamKind, LeaseTransition, TranscriptionLeaseInfo, TranscriptionLeaseManager,
@@ -25,6 +26,55 @@ use serde::{Deserialize, Serialize};
 use shared_types::{ContextSnapshot, HudCard, HudEvent, TranscriptSegment};
 use std::collections::HashMap;
 use tokio::sync::broadcast;
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Computes a canonical SHA-256 fingerprint covering the security-sensitive execution surface
+/// of a `ToolManifest`: `id`, `runtime` (with sorted `env` keys), sorted `capabilities`,
+/// and declarative prompt/input/output specs. Benign metadata (such as `description` or
+/// JSON whitespace/key ordering) does not alter the digest, whereas changing `Declarative`
+/// to `Process`, altering `command`/`args`/`env`, escalating `capabilities`, or tampering
+/// with a prompt immediately invalidates prior approval.
+pub fn tool_manifest_security_hash(manifest: &ToolManifest) -> String {
+    use std::collections::BTreeMap;
+
+    let mut caps: Vec<String> = manifest
+        .capabilities
+        .iter()
+        .filter_map(|c| serde_json::to_string(c).ok())
+        .collect();
+    caps.sort();
+    caps.dedup();
+
+    let canonical_runtime = match &manifest.runtime {
+        ToolRuntime::Builtin => serde_json::json!({ "type": "builtin" }),
+        ToolRuntime::Declarative => serde_json::json!({ "type": "declarative" }),
+        ToolRuntime::External => serde_json::json!({ "type": "external" }),
+        ToolRuntime::Process { command, args, env } => {
+            let sorted_env: BTreeMap<&String, &String> = env.iter().collect();
+            serde_json::json!({
+                "type": "process",
+                "command": command,
+                "args": args,
+                "env": sorted_env,
+            })
+        }
+    };
+
+    let payload = serde_json::json!({
+        "v": 1,
+        "id": manifest.id,
+        "runtime": canonical_runtime,
+        "capabilities": caps,
+        "declarative": manifest.declarative,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    sha256_hex(&bytes)
+}
 
 /// Returns `true` for environment variable names that must never be supplied by untrusted
 /// `tool.json` / `adapter.json` manifests when spawning subprocesses (dynamic-linker injection,

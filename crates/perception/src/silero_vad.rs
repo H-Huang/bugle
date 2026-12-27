@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 
-use crate::whisper::whisper_models_dir;
+use crate::whisper::{finalize_sha256_hex, verify_sha256_digest, whisper_models_dir};
 
 /// Silero VAD processes 16 kHz mono audio in 512-sample (32 ms) frames.
 pub const SILERO_VAD_FRAME_SAMPLES: usize = 512;
@@ -19,12 +20,18 @@ pub const SILERO_VAD_FRAME_SAMPLES: usize = 512;
 /// and room hum stay well below threshold.
 pub const DEFAULT_SILERO_SPEECH_THRESHOLD: f32 = 0.35;
 
-/// Official ggml-org Silero VAD GGML model (885 KB).
+/// Official ggml-org Silero VAD GGML model (885 KB), pinned to immutable HF commit + SHA-256.
 pub const SILERO_VAD_FILENAME: &str = "ggml-silero-v6.2.0.bin";
 const SILERO_VAD_LEGACY_FILENAME: &str = "ggml-silero-v5.1.2.bin";
-const SILERO_VAD_URLS: &[&str] = &[
-    "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
-    "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin",
+const SILERO_VAD_SOURCES: &[(&str, &str)] = &[
+    (
+        "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin",
+        "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+    ),
+    (
+        "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin",
+        "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
+    ),
 ];
 const MIN_SILERO_VAD_BYTES: u64 = 400_000;
 
@@ -339,7 +346,7 @@ pub async fn ensure_silero_vad_model() -> Result<PathBuf> {
         .context("failed to build HTTP client for Silero VAD download")?;
 
     let mut last_err = anyhow!("no Silero VAD download URLs configured");
-    for &url in SILERO_VAD_URLS {
+    for &(url, expected_sha256) in SILERO_VAD_SOURCES {
         let filename = url.rsplit('/').next().unwrap_or(SILERO_VAD_FILENAME);
         let final_path = dir.join(filename);
         let part_path = dir.join(format!("{filename}.part"));
@@ -358,12 +365,14 @@ pub async fn ensure_silero_vad_model() -> Result<PathBuf> {
                 .with_context(|| format!("failed to create {}", part_path.display()))?;
             let mut stream = resp.bytes_stream();
             let mut bytes = 0u64;
+            let mut hasher = Sha256::new();
             while let Some(chunk) =
                 tokio::time::timeout(Duration::from_secs(20), stream.next())
                     .await
                     .map_err(|_| anyhow!("Silero VAD download stalled"))?
             {
                 let chunk = chunk.context("error streaming Silero VAD bytes")?;
+                hasher.update(&chunk);
                 file.write_all(&chunk).await?;
                 bytes += chunk.len() as u64;
             }
@@ -374,6 +383,11 @@ pub async fn ensure_silero_vad_model() -> Result<PathBuf> {
                 return Err(anyhow!(
                     "downloaded Silero VAD file invalid ({bytes} bytes)"
                 ));
+            }
+            let actual_sha256 = finalize_sha256_hex(hasher);
+            if let Err(err) = verify_sha256_digest(&actual_sha256, expected_sha256, filename) {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err);
             }
             tokio::fs::rename(&part_path, &final_path).await?;
             Ok(final_path)

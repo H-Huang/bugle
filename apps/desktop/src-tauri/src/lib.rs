@@ -73,7 +73,7 @@ pub(crate) use crate::tools::live_dictation::{
 };
 pub(crate) use adapters::{
     discover_live_sessions_with_registry, dispatch_submit_via_adapter, dispatch_to_adapter,
-    format_agent_brief, format_agent_prompt, init_adapter_registry, AgentBriefOptions,
+    format_agent_brief, format_agent_prompt, init_adapter_registry_verified, AgentBriefOptions,
 };
 pub(crate) use agent_bus::{
     complete_once, fire_webhook, load_or_create_mcp_token, serve_local_server, stream_completion,
@@ -811,10 +811,11 @@ pub fn run() {
 
     let secrets = SecretStore;
     let settings = load_settings(&secrets);
-    let adapter_registry = init_adapter_registry(
+    let adapter_registry = init_adapter_registry_verified(
         crate::adapters_ext::default_adapters_dir(),
         &settings.enabled_adapters,
         &settings.disabled_adapters,
+        &settings.approved_adapter_hashes,
     );
     // Register pluggable app context enrichers (built-in Orca + extensible AdapterRegistry).
     adapters::register_adapter_enrichers(adapter_registry.clone());

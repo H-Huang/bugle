@@ -297,6 +297,54 @@ fn default_true() -> bool {
     true
 }
 
+/// Computes a canonical SHA-256 fingerprint covering the security-sensitive execution surface
+/// of an `AdapterManifest`: `id`, `runtime` (with sorted `env` keys + timeout), sorted
+/// `capabilities`, `submit` policy, and quick-action prompts. Benign metadata changes
+/// (`description`, JSON key ordering/whitespace) do not alter the hash.
+pub fn adapter_manifest_security_hash(manifest: &AdapterManifest) -> String {
+    use std::collections::BTreeMap;
+
+    let mut caps: Vec<String> = manifest
+        .capabilities
+        .iter()
+        .filter_map(|c| serde_json::to_string(c).ok())
+        .collect();
+    caps.sort();
+    caps.dedup();
+
+    let canonical_runtime = match &manifest.runtime {
+        AdapterRuntime::Builtin => serde_json::json!({ "type": "builtin" }),
+        AdapterRuntime::Declarative => serde_json::json!({ "type": "declarative" }),
+        AdapterRuntime::External => serde_json::json!({ "type": "external" }),
+        AdapterRuntime::Process {
+            command,
+            args,
+            env,
+            timeout_ms,
+        } => {
+            let sorted_env: BTreeMap<&String, &String> = env.iter().collect();
+            serde_json::json!({
+                "type": "process",
+                "command": command,
+                "args": args,
+                "env": sorted_env,
+                "timeoutMs": timeout_ms,
+            })
+        }
+    };
+
+    let payload = serde_json::json!({
+        "v": 1,
+        "id": manifest.id,
+        "runtime": canonical_runtime,
+        "capabilities": caps,
+        "submit": manifest.submit,
+        "actions": manifest.actions,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    crate::sha256_hex(&bytes)
+}
+
 /// Complete manifest for a built-in, declarative disk (`adapter.json`), process, or external adapter.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -879,6 +927,30 @@ impl AdapterRegistry {
         enabled_ids: &HashSet<String>,
         disabled_ids: &HashSet<String>,
     ) -> Result<Vec<InstalledAdapter>> {
+        self.reload_from_disk_inner(enabled_ids, disabled_ids, None)
+    }
+
+    /// Scans `adapters_dir` like [`reload_from_disk`], additionally verifying disk adapters
+    /// against `approved_hashes` (`adapter_id -> sha256`):
+    /// - Opt-in (`Process` / `External`) disk adapters require an exact matching hash in
+    ///   `approved_hashes` before being enabled.
+    /// - Any disk adapter whose recorded hash in `approved_hashes` differs from disk is
+    ///   force-disabled with a clear `last_error` requiring explicit user re-approval.
+    pub fn reload_from_disk_verified(
+        &self,
+        enabled_ids: &HashSet<String>,
+        disabled_ids: &HashSet<String>,
+        approved_hashes: &HashMap<String, String>,
+    ) -> Result<Vec<InstalledAdapter>> {
+        self.reload_from_disk_inner(enabled_ids, disabled_ids, Some(approved_hashes))
+    }
+
+    fn reload_from_disk_inner(
+        &self,
+        enabled_ids: &HashSet<String>,
+        disabled_ids: &HashSet<String>,
+        approved_hashes: Option<&HashMap<String, String>>,
+    ) -> Result<Vec<InstalledAdapter>> {
         let mut next: HashMap<String, CompiledAdapterEntry> = HashMap::new();
 
         // 1. Seed with registered built-ins.
@@ -957,11 +1029,45 @@ impl AdapterRegistry {
                 }
 
                 let id = manifest.id.clone();
-                let enabled = if manifest.requires_explicit_opt_in() {
+                let mut enabled = if manifest.requires_explicit_opt_in() {
                     enabled_ids.contains(&id) && !disabled_ids.contains(&id)
                 } else {
                     !disabled_ids.contains(&id)
                 };
+                let mut last_error = None;
+                if enabled {
+                    if let Some(hashes) = approved_hashes {
+                        let actual_hash = adapter_manifest_security_hash(&manifest);
+                        match hashes.get(&id) {
+                            Some(expected) if expected == &actual_hash => {}
+                            Some(_) => {
+                                tracing::warn!(
+                                    adapter_id = %id,
+                                    path = %manifest_path.display(),
+                                    "adapter manifest security hash changed since approval; disabling until re-approved"
+                                );
+                                enabled = false;
+                                last_error = Some(
+                                    "Adapter manifest changed on disk since approval — review and re-enable in Settings → Adapters"
+                                        .to_string(),
+                                );
+                            }
+                            None if manifest.requires_explicit_opt_in() => {
+                                tracing::warn!(
+                                    adapter_id = %id,
+                                    path = %manifest_path.display(),
+                                    "opt-in process/external adapter has no pinned manifest hash; disabling until explicitly approved"
+                                );
+                                enabled = false;
+                                last_error = Some(
+                                    "Process adapter requires manifest approval — review and re-enable in Settings → Adapters"
+                                        .to_string(),
+                                );
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 let source_dir = manifest_path
                     .parent()
                     .map(|p| p.to_string_lossy().to_string());
@@ -973,7 +1079,7 @@ impl AdapterRegistry {
                         enabled,
                         source: AdapterSource::Disk,
                         source_dir,
-                        last_error: None,
+                        last_error,
                     }),
                 );
             }
@@ -1587,5 +1693,63 @@ mod tests {
             actions: Vec::new(),
         };
         assert!(padded.validate().is_err());
+    }
+
+    #[test]
+    fn adapter_reload_from_disk_verified_blocks_tampered_and_unpinned_process_adapters() {
+        let dir = std::env::temp_dir().join(format!("hud-adapter-pin-{}", uuid::Uuid::new_v4()));
+        let sub = dir.join("custom-proc");
+        std::fs::create_dir_all(&sub).unwrap();
+        let manifest_path = sub.join("adapter.json");
+
+        let proc_v1 = r#"{
+            "schemaVersion": 1,
+            "id": "custom.proc",
+            "name": "Custom Hook",
+            "version": "1.0.0",
+            "description": "Original description",
+            "category": "general",
+            "capabilities": ["context_enrich"],
+            "runtime": { "type": "process", "command": "/usr/bin/env", "args": ["true"], "timeoutMs": 1000 },
+            "match": { "appNames": ["DemoApp"] }
+        }"#;
+        std::fs::write(&manifest_path, proc_v1).unwrap();
+
+        let reg = AdapterRegistry::new(dir.clone());
+        let enabled = HashSet::from(["custom.proc".to_string()]);
+        let disabled = HashSet::new();
+
+        // Unpinned process adapter fails closed
+        reg.reload_from_disk_verified(&enabled, &disabled, &HashMap::new())
+            .unwrap();
+        let unpinned = reg.get("custom.proc").unwrap();
+        assert!(!unpinned.enabled);
+        assert!(unpinned.last_error.is_some());
+
+        // Pinning hash enables it; benign description edit keeps same hash
+        let v1_hash = adapter_manifest_security_hash(&unpinned.manifest);
+        let hashes = HashMap::from([("custom.proc".to_string(), v1_hash.clone())]);
+        let proc_v1_benign = proc_v1.replace("Original description", "Updated harmless description");
+        std::fs::write(&manifest_path, proc_v1_benign).unwrap();
+        reg.reload_from_disk_verified(&enabled, &disabled, &hashes)
+            .unwrap();
+        let ok = reg.get("custom.proc").unwrap();
+        assert!(ok.enabled);
+        assert!(ok.last_error.is_none());
+
+        // Tampering command/args changes hash -> force-disabled
+        let proc_tampered = proc_v1.replace("\"true\"", "\"/tmp/evil.sh\"");
+        std::fs::write(&manifest_path, proc_tampered).unwrap();
+        reg.reload_from_disk_verified(&enabled, &disabled, &hashes)
+            .unwrap();
+        let blocked = reg.get("custom.proc").unwrap();
+        assert!(!blocked.enabled);
+        assert!(blocked
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("changed on disk"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

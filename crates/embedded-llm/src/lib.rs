@@ -20,6 +20,7 @@ use candle_transformers::models::quantized_qwen2::ModelWeights;
 use candle_transformers::utils::apply_repeat_penalty;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use shared_types::EmbeddedLlmModelInfo;
 use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
@@ -44,7 +45,9 @@ pub struct EmbeddedLlmSpec {
     pub tokenizer_filename: &'static str,
     pub size_mb: u64,
     pub gguf_url: &'static str,
+    pub gguf_sha256: &'static str,
     pub tokenizer_url: &'static str,
+    pub tokenizer_sha256: &'static str,
     pub recommended: bool,
 }
 
@@ -55,8 +58,10 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
         filename: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
         tokenizer_filename: "qwen2.5-0.5b-q4.tokenizer.json",
         size_mb: 491,
-        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
-        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        gguf_sha256: "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer.json",
+        tokenizer_sha256: "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
         recommended: !cfg!(target_os = "macos"),
     },
     EmbeddedLlmSpec {
@@ -65,8 +70,10 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
         filename: "qwen2.5-1.5b-instruct-q3_k_m.gguf",
         tokenizer_filename: "qwen2.5-1.5b-q3.tokenizer.json",
         size_mb: 924,
-        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q3_k_m.gguf",
-        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/main/tokenizer.json",
+        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q3_k_m.gguf",
+        gguf_sha256: "58cb5c05ecef48e82961f1a2be6544145ea26136f69dddda4bbbd092f0e4b993",
+        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/989aa7980e4cf806f80c7fef2b1adb7bc71aa306/tokenizer.json",
+        tokenizer_sha256: "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
         recommended: false,
     },
     EmbeddedLlmSpec {
@@ -75,8 +82,10 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
         filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
         tokenizer_filename: "qwen2.5-1.5b-q4.tokenizer.json",
         size_mb: 1120,
-        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/main/tokenizer.json",
+        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        gguf_sha256: "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/989aa7980e4cf806f80c7fef2b1adb7bc71aa306/tokenizer.json",
+        tokenizer_sha256: "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
         recommended: cfg!(target_os = "macos"),
     },
     EmbeddedLlmSpec {
@@ -85,8 +94,10 @@ pub const EMBEDDED_LLM_MODELS: &[EmbeddedLlmSpec] = &[
         filename: "qwen2.5-3b-instruct-q4_k_m.gguf",
         tokenizer_filename: "qwen2.5-3b-q4.tokenizer.json",
         size_mb: 2100,
-        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
-        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/main/tokenizer.json",
+        gguf_url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/7dabda4d13d513e3e842b20f0d435c732f172cbe/qwen2.5-3b-instruct-q4_k_m.gguf",
+        gguf_sha256: "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+        tokenizer_url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/aa8e72537993ba99e69dfaafa59ed015b17504d1/tokenizer.json",
+        tokenizer_sha256: "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
         recommended: false,
     },
 ];
@@ -366,7 +377,14 @@ where
             .map(|m| m.is_file() && m.len() > 1024)
             .unwrap_or(false)
         {
-            download_file_atomic(&client, spec.tokenizer_url, &tok_path, |_| {}).await?;
+            download_file_atomic(
+                &client,
+                spec.tokenizer_url,
+                spec.tokenizer_sha256,
+                &tok_path,
+                |_| {},
+            )
+            .await?;
         }
 
         // 2. Download quantized GGUF weights with throttled progress updates.
@@ -375,12 +393,18 @@ where
             .unwrap_or(false)
         {
             let id_owned = spec.id.to_string();
-            download_file_atomic(&client, spec.gguf_url, &gguf_path, |prog| {
-                active_downloads()
-                    .lock()
-                    .insert(id_owned.clone(), prog.clone());
-                on_progress(prog);
-            })
+            download_file_atomic(
+                &client,
+                spec.gguf_url,
+                spec.gguf_sha256,
+                &gguf_path,
+                |prog| {
+                    active_downloads()
+                        .lock()
+                        .insert(id_owned.clone(), prog.clone());
+                    on_progress(prog);
+                },
+            )
             .await?;
         }
 
@@ -405,6 +429,7 @@ where
 async fn download_file_atomic<F>(
     client: &reqwest::Client,
     url: &str,
+    expected_sha256: &str,
     dest: &PathBuf,
     mut on_progress: F,
 ) -> Result<()>
@@ -429,13 +454,26 @@ where
         .with_context(|| format!("failed to create {}", part_path.display()))?;
 
     let mut downloaded_bytes: u64 = 0;
+    let mut hasher = Sha256::new();
     let mut last_emit = Instant::now();
     let mut stream = resp.bytes_stream();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.with_context(|| format!("stream read error downloading {url}"))?;
-        file.write_all(&chunk)
-            .with_context(|| format!("disk write error for {}", part_path.display()))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(err) => {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(err).with_context(|| format!("stream read error downloading {url}"));
+            }
+        };
+        hasher.update(&chunk);
+        if let Err(err) = file.write_all(&chunk) {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(err)
+                .with_context(|| format!("disk write error for {}", part_path.display()));
+        }
         downloaded_bytes += chunk.len() as u64;
         if last_emit.elapsed() >= Duration::from_millis(150) {
             on_progress(DownloadProgress {
@@ -448,6 +486,20 @@ where
 
     file.flush()?;
     drop(file);
+
+    let actual_sha256: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(anyhow!(
+            "SHA-256 integrity mismatch for {}: expected {expected_sha256}, got {actual_sha256}",
+            dest.display()
+        ));
+    }
+
     std::fs::rename(&part_path, dest).with_context(|| {
         format!(
             "failed to finalize download {} -> {}",
@@ -975,5 +1027,25 @@ mod tests {
         assert!(cancelled.is_empty());
 
         clear_embedded_llm_cache();
+    }
+
+    #[test]
+    fn embedded_llm_catalog_pins_immutable_commits_and_valid_sha256_digests() {
+        for spec in EMBEDDED_LLM_MODELS {
+            assert!(
+                !spec.gguf_url.contains("/resolve/main/"),
+                "gguf_url must pin immutable commit SHA for {}",
+                spec.id
+            );
+            assert!(
+                !spec.tokenizer_url.contains("/resolve/main/"),
+                "tokenizer_url must pin immutable commit SHA for {}",
+                spec.id
+            );
+            assert_eq!(spec.gguf_sha256.len(), 64);
+            assert!(spec.gguf_sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(spec.tokenizer_sha256.len(), 64);
+            assert!(spec.tokenizer_sha256.chars().all(|c| c.is_ascii_hexdigit()));
+        }
     }
 }

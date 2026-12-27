@@ -3,6 +3,7 @@ pub mod redact;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1652,9 +1653,15 @@ pub struct AppSettings {
     /// User-approved IDs of installed disk tools (`<config>/computer-hud/tools/*`).
     #[serde(default)]
     pub enabled_tools: Vec<String>,
+    /// SHA-256 security fingerprints of user-approved disk tool manifests (`tool_id -> sha256`).
+    #[serde(default)]
+    pub approved_tool_hashes: HashMap<String, String>,
     /// User-approved IDs of opt-in disk/external app adapters (`<config>/computer-hud/adapters/*`).
     #[serde(default)]
     pub enabled_adapters: Vec<String>,
+    /// SHA-256 security fingerprints of user-approved opt-in disk adapter manifests (`adapter_id -> sha256`).
+    #[serde(default)]
+    pub approved_adapter_hashes: HashMap<String, String>,
     /// IDs of built-in or declarative app adapters explicitly disabled by the user.
     #[serde(default)]
     pub disabled_adapters: Vec<String>,
@@ -2068,7 +2075,9 @@ impl Default for AppSettings {
             voice_app_routing: VoiceAppRoutingConfig::default(),
             anchor_pill: AnchorPillSettings::default(),
             enabled_tools: Vec::new(),
+            approved_tool_hashes: HashMap::new(),
             enabled_adapters: Vec::new(),
+            approved_adapter_hashes: HashMap::new(),
             disabled_adapters: Vec::new(),
             onboarding_completed: false,
             speak_agent_replies: false,

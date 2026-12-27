@@ -16,6 +16,7 @@ use dictation_core::hallucination::{
 };
 use futures_util::StreamExt;
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use shared_types::{SttConfig, WhisperModelInfo};
 use tokio::io::AsyncWriteExt;
 use whisper_rs::{
@@ -25,12 +26,30 @@ use whisper_rs::{
 
 pub const DEFAULT_WHISPER_MODEL_ID: &str = "large-v3-turbo-q8_0";
 
-const HF_MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+/// Immutable Hugging Face commit for `ggerganov/whisper.cpp` (never floats on `/resolve/main/`).
+const HF_MODEL_BASE_URL: &str =
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1";
+
+pub(crate) fn finalize_sha256_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn verify_sha256_digest(actual: &str, expected: &str, label: &str) -> Result<()> {
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "SHA-256 integrity mismatch for {label}: expected {expected}, got {actual}"
+        ))
+    }
+}
 
 struct ModelCatalogEntry {
     id: &'static str,
     label: &'static str,
     filename: &'static str,
+    sha256: &'static str,
     size_mb: u64,
     multilingual: bool,
     recommended: bool,
@@ -41,6 +60,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "tiny.en-q5_1",
         label: "Tiny Compact (English) — Ultra-Light (~31 MB)",
         filename: "ggml-tiny.en-q5_1.bin",
+        sha256: "c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b",
         size_mb: 31,
         multilingual: false,
         recommended: false,
@@ -49,6 +69,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "tiny.en",
         label: "Tiny Standard (English) — Fastest",
         filename: "ggml-tiny.en.bin",
+        sha256: "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
         size_mb: 75,
         multilingual: false,
         recommended: false,
@@ -57,6 +78,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "base.en-q5_1",
         label: "Base Compact (English) — Fast & Light (~57 MB)",
         filename: "ggml-base.en-q5_1.bin",
+        sha256: "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
         size_mb: 57,
         multilingual: false,
         recommended: false,
@@ -65,6 +87,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "base.en",
         label: "Base Standard (English)",
         filename: "ggml-base.en.bin",
+        sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
         size_mb: 142,
         multilingual: false,
         recommended: false,
@@ -73,6 +96,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "small.en-q5_1",
         label: "Small Compact (English) — Recommended Live (~181 MB)",
         filename: "ggml-small.en-q5_1.bin",
+        sha256: "bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30",
         size_mb: 181,
         multilingual: false,
         recommended: false,
@@ -81,6 +105,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "small.en",
         label: "Small Standard (English) — Higher Accuracy",
         filename: "ggml-small.en.bin",
+        sha256: "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d",
         size_mb: 466,
         multilingual: false,
         recommended: false,
@@ -89,6 +114,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "base-q5_1",
         label: "Base Compact (Multilingual) (~57 MB)",
         filename: "ggml-base-q5_1.bin",
+        sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
         size_mb: 57,
         multilingual: true,
         recommended: false,
@@ -97,6 +123,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "base",
         label: "Base Standard (Multilingual)",
         filename: "ggml-base.bin",
+        sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
         size_mb: 142,
         multilingual: true,
         recommended: false,
@@ -105,6 +132,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "small-q5_1",
         label: "Small Compact (Multilingual) — Fast & Accurate (~181 MB)",
         filename: "ggml-small-q5_1.bin",
+        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
         size_mb: 181,
         multilingual: true,
         recommended: false,
@@ -113,6 +141,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "small",
         label: "Small Standard (Multilingual)",
         filename: "ggml-small.bin",
+        sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
         size_mb: 466,
         multilingual: true,
         recommended: false,
@@ -121,6 +150,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "large-v3-turbo-q5_0",
         label: "Turbo Compact (Multilingual) — Fast High Accuracy (~547 MB)",
         filename: "ggml-large-v3-turbo-q5_0.bin",
+        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
         size_mb: 547,
         multilingual: true,
         recommended: false,
@@ -129,6 +159,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "large-v3-turbo-q8_0",
         label: "Turbo High Accuracy (Multilingual) — Recommended (~834 MB)",
         filename: "ggml-large-v3-turbo-q8_0.bin",
+        sha256: "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
         size_mb: 834,
         multilingual: true,
         recommended: true,
@@ -137,6 +168,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "large-v3-turbo",
         label: "Turbo Full Precision (Multilingual) (~1.5 GB)",
         filename: "ggml-large-v3-turbo.bin",
+        sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
         size_mb: 1549,
         multilingual: true,
         recommended: false,
@@ -145,6 +177,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         id: "large-v3-q5_0",
         label: "Max Quality (Multilingual) — Slower (~1.0 GB)",
         filename: "ggml-large-v3-q5_0.bin",
+        sha256: "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1",
         size_mb: 1031,
         multilingual: true,
         recommended: false,
@@ -772,6 +805,7 @@ where
 
         let mut stream = resp.bytes_stream();
         let mut downloaded: u64 = 0;
+        let mut hasher = Sha256::new();
         let mut last_emit = Instant::now();
 
         loop {
@@ -782,6 +816,7 @@ where
                 break;
             };
             let chunk = chunk.context("error while streaming Whisper model bytes")?;
+            hasher.update(&chunk);
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
 
@@ -813,6 +848,9 @@ where
                 "downloaded Whisper model is unexpectedly small ({downloaded} bytes, expected >= {min_expected_bytes})"
             ));
         }
+
+        let actual_sha256 = finalize_sha256_hex(hasher);
+        verify_sha256_digest(&actual_sha256, entry.sha256, entry.filename)?;
 
         if !has_ggml_magic(&part_path) {
             return Err(anyhow!(
@@ -2909,5 +2947,29 @@ mod tests {
 
         let zero = WhisperStageTimings::default();
         assert_eq!(zero.dominant_stage(), "whisper_other");
+    }
+
+    #[test]
+    fn whisper_catalog_pins_immutable_commit_and_valid_sha256_digests() {
+        assert!(!HF_MODEL_BASE_URL.contains("/resolve/main"));
+        for entry in MODEL_CATALOG {
+            assert_eq!(
+                entry.sha256.len(),
+                64,
+                "invalid sha256 length for {}",
+                entry.id
+            );
+            assert!(
+                entry.sha256.chars().all(|c| c.is_ascii_hexdigit()),
+                "non-hex sha256 for {}",
+                entry.id
+            );
+        }
+
+        let mut h = Sha256::new();
+        h.update(b"hello-model");
+        let digest = finalize_sha256_hex(h);
+        assert!(verify_sha256_digest(&digest, &digest, "test.bin").is_ok());
+        assert!(verify_sha256_digest(&digest, &"0".repeat(64), "test.bin").is_err());
     }
 }

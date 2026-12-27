@@ -10,7 +10,10 @@ use dictation_core::voiceprint::{l2_normalize, KALDI_FBANK_BINS};
 #[cfg(target_os = "macos")]
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
+
+use crate::whisper::{finalize_sha256_hex, verify_sha256_digest};
 
 #[cfg(target_os = "macos")]
 const COREML_BACKEND_ID: &str = "coreml-campplus-v1";
@@ -25,14 +28,31 @@ const COREML_DEFAULT_DIM: usize = 192;
 const CAMPLUSPLUS_DIR_NAME: &str = "CamPlusPlus.mlmodelc";
 #[cfg(target_os = "macos")]
 const CAMPLUSPLUS_ANE_OPT_DIR_NAME: &str = "CamPlusPlus-ane-t300-v1.mlmodelc";
+/// Pinned to immutable HF commit + per-file SHA-256 digests so upstream repo mutations
+/// cannot alter downloaded CoreML weights or MIL graphs.
 const CAMPLUSPLUS_HF_BASE: &str =
-    "https://huggingface.co/aufklarer/CamPlusPlus-Speaker-CoreML/resolve/main/CamPlusPlus.mlmodelc";
-const CAMPLUSPLUS_FILES: &[&str] = &[
-    "coremldata.bin",
-    "metadata.json",
-    "model.mil",
-    "analytics/coremldata.bin",
-    "weights/weight.bin",
+    "https://huggingface.co/aufklarer/CamPlusPlus-Speaker-CoreML/resolve/c3cbd83f0c1028cf753b3e3e67639854218206a1/CamPlusPlus.mlmodelc";
+const CAMPLUSPLUS_FILES: &[(&str, &str)] = &[
+    (
+        "coremldata.bin",
+        "8a92c38810ab12796c1c9c6ff49a47fc3c539dc73fd55f79ae6084c995695b1b",
+    ),
+    (
+        "metadata.json",
+        "fab69ba7f236533e3cbb1163f071d8655ef994a6c52ea0e15a17d622e79543a3",
+    ),
+    (
+        "model.mil",
+        "bae40fe39195bf878cc28e65eca8924d1a558aa892914fa14a3530b194ed228d",
+    ),
+    (
+        "analytics/coremldata.bin",
+        "078a62ad867e7b005f4a8a4b4326291b3b6cc88956550a219914d48209998592",
+    ),
+    (
+        "weights/weight.bin",
+        "c877516a45280e1f2d8834a905a65a9a45c4007ee3a7b2983b4ebe4586fa2ab2",
+    ),
 ];
 
 fn default_models_cache_dir() -> PathBuf {
@@ -146,7 +166,7 @@ pub async fn ensure_coreml_speaker_model() -> anyhow::Result<PathBuf> {
             "Downloading CAM++ CoreML speaker-embedding model (~14 MB, Apache-2.0) for Apple Neural Engine diarization..."
         );
 
-        for rel in CAMPLUSPLUS_FILES {
+        for &(rel, expected_sha256) in CAMPLUSPLUS_FILES {
             let url = format!("{CAMPLUSPLUS_HF_BASE}/{rel}");
             let dst = staging_dir.join(rel);
             if let Some(parent) = dst.parent() {
@@ -157,6 +177,10 @@ pub async fn ensure_coreml_speaker_model() -> anyhow::Result<PathBuf> {
             if bytes.is_empty() {
                 anyhow::bail!("downloaded empty CoreML artifact for {rel}");
             }
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let actual_sha256 = finalize_sha256_hex(hasher);
+            verify_sha256_digest(&actual_sha256, expected_sha256, rel)?;
             tokio::fs::write(&dst, &bytes).await?;
         }
         Ok(())
