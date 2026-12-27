@@ -48,11 +48,42 @@ pub fn count_non_empty_lines(path: &Path) -> usize {
     let Ok(file) = std::fs::File::open(path) else {
         return 0;
     };
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter(|l| !l.trim().is_empty())
-        .count()
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::with_capacity(512);
+    let mut count = 0usize;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                // Fast ASCII path: the first non-ASCII-whitespace byte decides immediately.
+                let mut non_empty = false;
+                let mut saw_non_ascii = false;
+                for &b in &buf {
+                    if b <= 0x7f {
+                        if !b.is_ascii_whitespace() {
+                            non_empty = true;
+                            break;
+                        }
+                    } else {
+                        saw_non_ascii = true;
+                        break;
+                    }
+                }
+                if non_empty {
+                    count += 1;
+                } else if saw_non_ascii {
+                    if let Ok(s) = std::str::from_utf8(&buf) {
+                        if !s.trim().is_empty() {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    count
 }
 
 pub fn classify_activity_source(source: &str) -> (&'static str, bool) {

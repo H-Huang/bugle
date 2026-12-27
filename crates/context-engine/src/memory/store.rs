@@ -3,7 +3,7 @@ use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use shared_types::{
     ContextSnapshot, DashcamSettings, DashcamStatus, MemorySearchHit, SavedDashcamClip,
-    TimelineItem, TranscriptSegment,
+    TimelineItem, TranscriptSegment, TranscriptSpeaker,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -32,44 +32,91 @@ pub struct PruneReport {
     pub freed_bytes: u64,
 }
 
+#[inline]
+fn starts_with_ascii_icase(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 /// Strips boilerplate metadata/section headers (`Active App:`, `URL:`, `--- OCR Text ---`, etc.)
 /// from `combined_text` and collapses whitespace into a concise, high-signal single-line excerpt.
 pub fn clean_screen_excerpt(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let mut parts: Vec<String> = Vec::new();
-    for line in raw.lines() {
+    let mut out = String::with_capacity(max_chars.min(raw.len()).saturating_add(4));
+    let mut char_count = 0usize;
+    let mut truncated = false;
+    let mut has_any_line = false;
+
+    'lines: for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("active app:")
-            || lower.starts_with("window:")
-            || lower.starts_with("url:")
-            || lower == "--- accessibility text ---"
-            || lower == "--- ocr text ---"
-            || lower == "--- selected text ---"
+        if starts_with_ascii_icase(trimmed, "active app:")
+            || starts_with_ascii_icase(trimmed, "window:")
+            || starts_with_ascii_icase(trimmed, "url:")
+            || trimmed.eq_ignore_ascii_case("--- accessibility text ---")
+            || trimmed.eq_ignore_ascii_case("--- ocr text ---")
+            || trimmed.eq_ignore_ascii_case("--- selected text ---")
         {
             continue;
         }
-        let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !collapsed.is_empty() {
-            parts.push(collapsed);
-        }
-        if parts.iter().map(|p| p.len() + 3).sum::<usize>() > max_chars.saturating_mul(2) {
-            break;
+
+        let mut first_word = true;
+        for word in trimmed.split_whitespace() {
+            if first_word {
+                if has_any_line {
+                    // Emit " · " (3 chars) between non-empty lines
+                    for ch in [' ', '·', ' '] {
+                        if char_count >= max_chars {
+                            truncated = true;
+                            break 'lines;
+                        }
+                        out.push(ch);
+                        char_count += 1;
+                    }
+                }
+                has_any_line = true;
+                first_word = false;
+            } else {
+                if char_count >= max_chars {
+                    truncated = true;
+                    break 'lines;
+                }
+                out.push(' ');
+                char_count += 1;
+            }
+
+            if word.is_ascii() {
+                let remaining = max_chars.saturating_sub(char_count);
+                if word.len() <= remaining {
+                    out.push_str(word);
+                    char_count += word.len();
+                } else {
+                    out.push_str(&word[..remaining]);
+                    truncated = true;
+                    break 'lines;
+                }
+            } else {
+                for ch in word.chars() {
+                    if char_count >= max_chars {
+                        truncated = true;
+                        break 'lines;
+                    }
+                    out.push(ch);
+                    char_count += 1;
+                }
+            }
         }
     }
-    let joined = parts.join(" · ");
-    let mut chars = joined.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{}…", taken.trim_end())
-    } else {
-        taken
+
+    if truncated {
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+        out.push('…');
     }
+    out
 }
 
 pub struct ContextStore {
@@ -294,55 +341,55 @@ impl ContextStore {
         &self.frames_dir
     }
 
-    pub fn push_snapshot(&self, snapshot: ContextSnapshot) -> PathBuf {
+    pub fn push_snapshot(&self, mut snapshot: ContextSnapshot) -> PathBuf {
         // Persist to SQLite WAL + FTS5 (excluding bulky base64 thumbnail & redacted content)
-        let mut persisted = snapshot.clone();
-        persisted.screenshot_thumb_base64 = None;
-        let frame_bytes = persisted
+        // Temporarily detach `screenshot_thumb_base64` instead of cloning the full snapshot.
+        let saved_thumb = snapshot.screenshot_thumb_base64.take();
+        let frame_bytes = snapshot
             .screenshot_path
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
             .unwrap_or(0);
-        let serialized_json = serde_json::to_string(&persisted).ok();
+        let serialized_json = serde_json::to_string(&snapshot).ok();
 
         let write_seq = {
             let conn = self.db.lock();
             if let Some(ref json) = serialized_json {
                 let pinned_session_id =
                     self.active_session.read().as_ref().map(|s| s.id.clone());
-                let ts_ms = persisted.timestamp.timestamp_millis();
-                let id_str = persisted.id.to_string();
-                let img_hash_i64 = persisted.image_hash.map(|h| h as i64);
+                let ts_ms = snapshot.timestamp.timestamp_millis();
+                let id_str = snapshot.id.to_string();
+                let img_hash_i64 = snapshot.image_hash.map(|h| h as i64);
                 let _ = with_immediate_tx(&conn, |tx| {
-                    tx.execute(
+                    let mut insert_stmt = tx.prepare_cached(
                         "INSERT OR REPLACE INTO snapshots (
                             id, ts_ms, app_name, bundle_id, window_title, url, context_label, context_key,
                             ax_text, ocr_text, combined_text, image_hash, frame_path, frame_bytes,
                             redacted, redaction_reason, pinned_session_id, payload_json
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-                        params![
-                            id_str,
-                            ts_ms,
-                            persisted.window.app_name,
-                            persisted.window.bundle_id,
-                            persisted.window.window_title,
-                            persisted.window.url,
-                            persisted.window.context_label,
-                            persisted.window.context_key,
-                            persisted.ax_text,
-                            persisted.ocr_text,
-                            persisted.combined_text,
-                            img_hash_i64,
-                            persisted.screenshot_path,
-                            frame_bytes as i64,
-                            if persisted.redacted { 1 } else { 0 },
-                            persisted.redaction_reason,
-                            pinned_session_id,
-                            json,
-                        ],
                     )?;
+                    insert_stmt.execute(params![
+                        id_str,
+                        ts_ms,
+                        snapshot.window.app_name,
+                        snapshot.window.bundle_id,
+                        snapshot.window.window_title,
+                        snapshot.window.url,
+                        snapshot.window.context_label,
+                        snapshot.window.context_key,
+                        snapshot.ax_text,
+                        snapshot.ocr_text,
+                        snapshot.combined_text,
+                        img_hash_i64,
+                        snapshot.screenshot_path,
+                        frame_bytes as i64,
+                        if snapshot.redacted { 1 } else { 0 },
+                        snapshot.redaction_reason,
+                        pinned_session_id,
+                        json,
+                    ])?;
                     // PrivacyGuard: NEVER index redacted snapshots in FTS5.
-                    if persisted.redacted {
+                    if snapshot.redacted {
                         fts_delete_item(tx, "screen", &id_str)?;
                     } else {
                         fts_upsert_item(
@@ -350,15 +397,16 @@ impl ContextStore {
                             "screen",
                             &id_str,
                             ts_ms,
-                            &persisted.window.app_name,
+                            &snapshot.window.app_name,
                             "",
-                            &persisted.window.window_title,
-                            &persisted.combined_text,
+                            &snapshot.window.window_title,
+                            &snapshot.combined_text,
                         )?;
                     }
                     Ok(())
                 });
             }
+            snapshot.screenshot_thumb_base64 = saved_thumb;
             // Update the hot RAM ring under `self.db.lock()` so concurrent `clear_all_unpinned`
             // and `push_snapshot` calls serialize identically across SQLite, RAM ring, and `latest.json`.
             {
@@ -492,24 +540,24 @@ impl ContextStore {
                 .unwrap_or_else(|_| "\"systemAudio\"".to_string());
             let display_speaker = segment.display_speaker().to_string();
             let _ = with_immediate_tx(&conn, |tx| {
-                tx.execute(
+                let mut insert_stmt = tx.prepare_cached(
                     "INSERT OR REPLACE INTO transcripts (
                         id, ts_ms, speaker, source, speaker_id, speaker_label, speaker_color,
                         text, pinned_session_id, payload_json
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![
-                        id_str,
-                        ts_ms,
-                        speaker_str,
-                        source_str,
-                        segment.speaker_id,
-                        segment.speaker_label,
-                        segment.speaker_color.map(i64::from),
-                        segment.text,
-                        pinned_session_id,
-                        json,
-                    ],
                 )?;
+                insert_stmt.execute(params![
+                    id_str,
+                    ts_ms,
+                    speaker_str,
+                    source_str,
+                    segment.speaker_id,
+                    segment.speaker_label,
+                    segment.speaker_color.map(i64::from),
+                    segment.text,
+                    pinned_session_id,
+                    json,
+                ])?;
                 fts_upsert_item(
                     tx,
                     "transcript",
@@ -1024,51 +1072,133 @@ impl ContextStore {
             .filter(|s| !s.is_empty())
             .map(|s| format!("%{}%", escape_sql_like(s)));
 
-        let snaps = self.get_snapshots_in_range_filtered(
-            lo,
-            hi,
-            app_like.as_deref(),
-            domain_like.as_deref(),
-            limit,
-        );
-        let transcripts = self.get_transcript_window(None, Some(lo), Some(hi), None, limit);
+        let mut items: Vec<(i64, TimelineItem)> = Vec::with_capacity(limit.saturating_mul(2));
+        {
+            let conn = self.db.lock();
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT id, ts_ms, app_name, window_title, url, context_label, combined_text, frame_path, redacted
+                 FROM snapshots
+                 WHERE ts_ms >= ?1 AND ts_ms <= ?2
+                   AND (?3 IS NULL
+                        OR LOWER(app_name) LIKE LOWER(?3) ESCAPE '\\'
+                        OR LOWER(window_title) LIKE LOWER(?3) ESCAPE '\\')
+                   AND (?4 IS NULL
+                        OR LOWER(COALESCE(url, '')) LIKE LOWER(?4) ESCAPE '\\')
+                 ORDER BY ts_ms DESC, rowid DESC
+                 LIMIT ?5",
+            ) {
+                if let Ok(rows) = stmt.query_map(
+                    params![lo, hi, app_like.as_deref(), domain_like.as_deref(), limit as i64],
+                    |r| {
+                        let id: String = r.get(0)?;
+                        let ts_ms: i64 = r.get(1)?;
+                        let app_name: String = r.get(2)?;
+                        let window_title: String = r.get(3)?;
+                        let url: Option<String> = r.get(4)?;
+                        let context_label: Option<String> = r.get(5)?;
+                        let combined_text: String = r.get(6)?;
+                        let frame_path: Option<String> = r.get(7)?;
+                        let redacted_int: i64 = r.get(8)?;
+                        Ok((
+                            id,
+                            ts_ms,
+                            app_name,
+                            window_title,
+                            url,
+                            context_label,
+                            combined_text,
+                            frame_path,
+                            redacted_int != 0,
+                        ))
+                    },
+                ) {
+                    let mut snap_items: Vec<(i64, TimelineItem)> = Vec::new();
+                    for row in rows.flatten() {
+                        let (
+                            id,
+                            ts_ms,
+                            app_name,
+                            window_title,
+                            url,
+                            context_label,
+                            combined_text,
+                            frame_path,
+                            redacted,
+                        ) = row;
+                        let excerpt = if redacted {
+                            "[Redacted by PrivacyGuard]".to_string()
+                        } else {
+                            clean_screen_excerpt(&combined_text, 220)
+                        };
+                        snap_items.push((
+                            ts_ms,
+                            TimelineItem::Screen {
+                                id,
+                                timestamp: millis_to_utc(ts_ms),
+                                app_name,
+                                window_title,
+                                url,
+                                context_label,
+                                excerpt,
+                                screenshot_path: if redacted { None } else { frame_path },
+                                redacted,
+                            },
+                        ));
+                    }
+                    snap_items.reverse();
+                    items.extend(snap_items);
+                }
+            }
 
-        let mut items: Vec<(i64, TimelineItem)> = Vec::with_capacity(snaps.len() + transcripts.len());
-        for s in snaps {
-            let ts_ms = s.timestamp.timestamp_millis();
-            let excerpt: String = if s.redacted {
-                "[Redacted by PrivacyGuard]".to_string()
-            } else {
-                clean_screen_excerpt(&s.combined_text, 220)
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT id, ts_ms, speaker, speaker_label, text
+                 FROM transcripts
+                 WHERE ts_ms >= ?1 AND ts_ms <= ?2
+                 ORDER BY ts_ms DESC, rowid DESC
+                 LIMIT ?3",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![lo, hi, limit as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                }) {
+                    let mut tr_items: Vec<(i64, TimelineItem)> = Vec::new();
+                    for row in rows.flatten() {
+                        let (id, ts_ms, speaker_raw, speaker_label_opt, text) = row;
+                        let speaker = match speaker_raw.as_str() {
+                            "\"user\"" => TranscriptSpeaker::User,
+                            "\"system\"" => TranscriptSpeaker::System,
+                            other => serde_json::from_str::<TranscriptSpeaker>(other)
+                                .unwrap_or(TranscriptSpeaker::System),
+                        };
+                        let speaker_label = speaker_label_opt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| match speaker {
+                                TranscriptSpeaker::User => "You".to_string(),
+                                TranscriptSpeaker::System => "Them".to_string(),
+                            });
+                        tr_items.push((
+                            ts_ms,
+                            TimelineItem::Transcript {
+                                id,
+                                timestamp: millis_to_utc(ts_ms),
+                                speaker,
+                                speaker_label,
+                                text,
+                            },
+                        ));
+                    }
+                    tr_items.reverse();
+                    items.extend(tr_items);
+                }
             };
-            items.push((
-                ts_ms,
-                TimelineItem::Screen {
-                    id: s.id.to_string(),
-                    timestamp: s.timestamp,
-                    app_name: s.window.app_name,
-                    window_title: s.window.window_title,
-                    url: s.window.url,
-                    context_label: s.window.context_label,
-                    excerpt,
-                    screenshot_path: if s.redacted { None } else { s.screenshot_path },
-                    redacted: s.redacted,
-                },
-            ));
-        }
-        for t in transcripts {
-            let ts_ms = t.timestamp.timestamp_millis();
-            let speaker_label = t.display_speaker().to_string();
-            items.push((
-                ts_ms,
-                TimelineItem::Transcript {
-                    id: t.id.to_string(),
-                    timestamp: t.timestamp,
-                    speaker: t.speaker,
-                    speaker_label,
-                    text: t.text,
-                },
-            ));
         }
 
         items.sort_by_key(|(ts, _)| *ts);
@@ -1732,19 +1862,26 @@ impl ContextStore {
         let conn = self.db.lock();
 
         let (snapshot_count, min_snap, max_snap, disk_bytes): (i64, Option<i64>, Option<i64>, i64) =
-            conn.query_row(
-                "SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms), COALESCE(SUM(frame_bytes), 0) FROM snapshots",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            conn.prepare_cached(
+                "SELECT
+                    (SELECT COUNT(*) FROM snapshots),
+                    (SELECT MIN(ts_ms) FROM snapshots),
+                    (SELECT MAX(ts_ms) FROM snapshots),
+                    (SELECT COALESCE(SUM(frame_bytes), 0) FROM snapshots WHERE frame_bytes > 0)",
             )
+            .and_then(|mut stmt| {
+                stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            })
             .unwrap_or((0, None, None, 0));
 
         let (transcript_count, min_tr, max_tr): (i64, Option<i64>, Option<i64>) = conn
-            .query_row(
-                "SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM transcripts",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            .prepare_cached(
+                "SELECT
+                    (SELECT COUNT(*) FROM transcripts),
+                    (SELECT MIN(ts_ms) FROM transcripts),
+                    (SELECT MAX(ts_ms) FROM transcripts)",
             )
+            .and_then(|mut stmt| stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))
             .unwrap_or((0, None, None));
 
         let oldest_ms = match (min_snap, min_tr) {
@@ -2032,6 +2169,8 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_snapshots_ts ON snapshots(ts_ms);
         CREATE INDEX IF NOT EXISTS idx_snapshots_ts_frame_bytes ON snapshots(ts_ms, frame_bytes);
+        CREATE INDEX IF NOT EXISTS idx_snapshots_frame_bytes_pos
+            ON snapshots(frame_bytes) WHERE frame_bytes > 0;
         CREATE INDEX IF NOT EXISTS idx_snapshots_session ON snapshots(pinned_session_id);
         DROP INDEX IF EXISTS idx_snapshots_unpinned_frames;
         CREATE INDEX IF NOT EXISTS idx_snapshots_unpinned_frames_ts
@@ -2128,19 +2267,17 @@ where
 }
 
 fn fts_delete_item(conn: &Connection, kind: &str, item_id: &str) -> rusqlite::Result<()> {
-    if let Some(fts_rowid) = conn
-        .query_row(
-            "SELECT fts_rowid FROM fts_item_map WHERE kind = ?1 AND item_id = ?2",
-            params![kind, item_id],
-            |r| r.get::<_, i64>(0),
-        )
+    let mut select_stmt = conn.prepare_cached(
+        "SELECT fts_rowid FROM fts_item_map WHERE kind = ?1 AND item_id = ?2",
+    )?;
+    if let Some(fts_rowid) = select_stmt
+        .query_row(params![kind, item_id], |r| r.get::<_, i64>(0))
         .optional()?
     {
-        conn.execute("DELETE FROM memory_fts WHERE rowid = ?1", params![fts_rowid])?;
-        conn.execute(
-            "DELETE FROM fts_item_map WHERE kind = ?1 AND item_id = ?2",
-            params![kind, item_id],
-        )?;
+        conn.prepare_cached("DELETE FROM memory_fts WHERE rowid = ?1")?
+            .execute(params![fts_rowid])?;
+        conn.prepare_cached("DELETE FROM fts_item_map WHERE kind = ?1 AND item_id = ?2")?
+            .execute(params![kind, item_id])?;
     }
     Ok(())
 }
@@ -2157,16 +2294,24 @@ fn fts_upsert_item(
     content: &str,
 ) -> rusqlite::Result<()> {
     fts_delete_item(conn, kind, item_id)?;
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO memory_fts (kind, item_id, ts_ms, app_name, speaker_label, title, content)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![kind, item_id, ts_ms, app_name, speaker_label, title, content],
-    )?;
+    )?
+    .execute(params![
+        kind,
+        item_id,
+        ts_ms,
+        app_name,
+        speaker_label,
+        title,
+        content
+    ])?;
     let rowid = conn.last_insert_rowid();
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO fts_item_map (kind, item_id, fts_rowid) VALUES (?1, ?2, ?3)",
-        params![kind, item_id, rowid],
-    )?;
+    )?
+    .execute(params![kind, item_id, rowid])?;
     Ok(())
 }
 
