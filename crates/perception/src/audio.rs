@@ -3324,7 +3324,7 @@ impl SystemAudioHandle {
     }
 
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
+        self.active.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> SystemAudioStatus {
@@ -3477,24 +3477,25 @@ fn sys_audio_thread_loop(
 
                 match backend.start(buffer.clone(), rms_bits.clone()) {
                     Ok(()) => {
+                        // Publish active/status BEFORE replying so callers immediately observing
+                        // `handle.is_active()` or `handle.status()` after `start()` never race.
+                        desired_running = true;
+                        running = true;
+                        next_tick = std::time::Instant::now() + sys_tick;
+                        active.store(true, Ordering::Release);
+                        *status.lock() = SystemAudioStatus {
+                            active: true,
+                            reconnecting: None,
+                            last_error: None,
+                        };
                         if reply_tx.send(Ok(())).is_err() {
                             // Caller timed out waiting for start; stop immediately so stream doesn't leak.
                             backend.stop();
                             desired_running = false;
                             running = false;
-                            active.store(false, Ordering::Relaxed);
+                            active.store(false, Ordering::Release);
                             rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                             *status.lock() = SystemAudioStatus::default();
-                        } else {
-                            desired_running = true;
-                            running = true;
-                            next_tick = std::time::Instant::now() + sys_tick;
-                            active.store(true, Ordering::Relaxed);
-                            *status.lock() = SystemAudioStatus {
-                                active: true,
-                                reconnecting: None,
-                                last_error: None,
-                            };
                         }
                     }
                     Err(err) => {
@@ -3540,7 +3541,7 @@ fn sys_audio_thread_loop(
                 } else {
                     chunker.reset();
                 }
-                active.store(false, Ordering::Relaxed);
+                active.store(false, Ordering::Release);
                 rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                 *status.lock() = SystemAudioStatus::default();
                 let _ = reply_tx.send(());

@@ -29,7 +29,17 @@ Runs 100% on your machine — no API key, no meeting bots, and zero telemetry re
 
 ## Install on Your Computer
 
-### 1. Prerequisites
+### Quick Install (macOS Prebuilt Release)
+
+Once a public GitHub Release is published, install or update in one command (automatically picks Apple Silicon or Intel, copies to `/Applications`, and clears Gatekeeper quarantine):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/H-Huang/computer-hud/main/scripts/install-macos.sh | bash
+```
+
+Or build from source on macOS, Windows, or Linux below.
+
+### 1. Prerequisites (Build from Source)
 
 Make sure you have **[Node.js](https://nodejs.org/) 20+**, **[pnpm](https://pnpm.io/) 9+**, and **[Rust](https://rustup.rs/) (stable)** installed, plus your OS build tools:
 

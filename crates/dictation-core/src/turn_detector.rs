@@ -46,10 +46,17 @@ pub const SUSTAINED_SILENCE_OVERRIDE_MS: u64 = 2_200;
 /// mid-sentence restarts at `0.50`, and incomplete clauses `<= 0.25`) may overcome a hesitant
 /// acoustic `p_eou` Hold.
 pub const SUSTAINED_SILENCE_DECLARATIVE_OVERRIDE_MS: u64 = 2_400;
+/// Minimum sustained unbroken silence (ms) before a complete unpunctuated multi-word declarative
+/// (`syntactic >= 0.60`, still strictly excluding setup declaratives at `0.48`, mid-sentence
+/// restarts at `0.50`, short fragments at `0.42`, and incomplete clauses `<= 0.25`) may overcome
+/// a hesitant acoustic `p_eou` Hold when Whisper omits trailing punctuation.
+pub const SUSTAINED_SILENCE_UNPUNCT_DECLARATIVE_OVERRIDE_MS: u64 = 2_600;
 /// Minimum syntactic closure score eligible for fast 2.2s sustained-silence completion override.
 pub const SUSTAINED_SILENCE_MIN_SYNTACTIC: f32 = 0.82;
 /// Minimum syntactic closure score for complete punctuated multi-word declaratives (2.4s override).
 pub const SUSTAINED_SILENCE_DECLARATIVE_MIN_SYNTACTIC: f32 = 0.68;
+/// Minimum syntactic closure score for complete unpunctuated multi-word declaratives (2.6s override).
+pub const SUSTAINED_SILENCE_UNPUNCT_DECLARATIVE_MIN_SYNTACTIC: f32 = 0.60;
 /// Post-speech trailing silence kept at the right edge of Smart Turn's 8s audio window (~400ms),
 /// matching Smart Turn's training distribution so long pauses (2-3s) don't push the
 /// speaker's final syllables away from the right edge or feed AGC-boosted room tone into ONNX.
@@ -94,14 +101,19 @@ pub fn next_hold_retry_silence_ms(eval: &TurnEvaluation, silence_ms: u64) -> Opt
         Some(1_400)
     } else if silence_ms < 2_500 {
         Some((silence_ms + 900).max(2_400))
+    } else if silence_ms < SUSTAINED_SILENCE_UNPUNCT_DECLARATIVE_OVERRIDE_MS
+        && eval.syntactic_score >= SUSTAINED_SILENCE_UNPUNCT_DECLARATIVE_MIN_SYNTACTIC
+    {
+        Some(SUSTAINED_SILENCE_UNPUNCT_DECLARATIVE_OVERRIDE_MS + 50)
     } else {
         None
     }
 }
 
 /// Applies a sustained-silence completion override when a syntactically complete question,
-/// imperative (`syntactic >= 0.82`, `>= 2.2s` silence), or punctuated multi-word declarative
-/// (`syntactic >= 0.68`, `>= 2.4s` silence) has been followed by unbroken silence despite a
+/// imperative (`syntactic >= 0.82`, `>= 2.2s` silence), punctuated multi-word declarative
+/// (`syntactic >= 0.68`, `>= 2.4s` silence), or unpunctuated multi-word declarative
+/// (`syntactic >= 0.60`, `>= 2.6s` silence) has been followed by unbroken silence despite a
 /// hesitant prosodic `p_eou`.
 pub fn apply_sustained_silence_override(
     mut eval: TurnEvaluation,
@@ -112,11 +124,13 @@ pub fn apply_sustained_silence_override(
         && ((silence_ms >= SUSTAINED_SILENCE_OVERRIDE_MS
             && eval.syntactic_score >= SUSTAINED_SILENCE_MIN_SYNTACTIC)
             || (silence_ms >= SUSTAINED_SILENCE_DECLARATIVE_OVERRIDE_MS
-                && eval.syntactic_score >= SUSTAINED_SILENCE_DECLARATIVE_MIN_SYNTACTIC));
+                && eval.syntactic_score >= SUSTAINED_SILENCE_DECLARATIVE_MIN_SYNTACTIC)
+            || (silence_ms >= SUSTAINED_SILENCE_UNPUNCT_DECLARATIVE_OVERRIDE_MS
+                && eval.syntactic_score >= SUSTAINED_SILENCE_UNPUNCT_DECLARATIVE_MIN_SYNTACTIC));
     if eligible {
         let eou = eval.acoustic_eou.unwrap_or(0.5).clamp(0.0, 1.0);
         let boosted =
-            (0.78 * eval.syntactic_score + 0.12 * eou.max(0.35) + 0.10 * eval.context_score)
+            (0.78 * eval.syntactic_score + 0.12 * eou.max(0.50) + 0.10 * eval.context_score)
                 .clamp(0.0, 1.0);
         if boosted >= 0.55 {
             eval.decision = TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS);
@@ -452,6 +466,545 @@ fn is_wh_word(word: &str) -> bool {
     )
 }
 
+fn is_prepositional_to_verb(word: &str) -> bool {
+    matches!(
+        word,
+        "contribute"
+            | "contributed"
+            | "contributing"
+            | "talk"
+            | "talked"
+            | "talking"
+            | "speak"
+            | "spoke"
+            | "speaking"
+            | "listen"
+            | "listened"
+            | "listening"
+            | "refer"
+            | "referred"
+            | "referring"
+            | "relate"
+            | "relates"
+            | "related"
+            | "relating"
+            | "belong"
+            | "belongs"
+            | "belonged"
+            | "belonging"
+            | "reply"
+            | "replied"
+            | "replying"
+            | "respond"
+            | "responded"
+            | "responding"
+            | "connect"
+            | "connects"
+            | "connected"
+            | "connecting"
+            | "subscribe"
+            | "subscribed"
+            | "subscribing"
+            | "migrate"
+            | "migrated"
+            | "migrating"
+            | "deploy"
+            | "deployed"
+            | "deploying"
+            | "adhere"
+            | "adhered"
+            | "adhering"
+            | "conform"
+            | "conforms"
+            | "conformed"
+            | "conforming"
+            | "adapt"
+            | "adapted"
+            | "adapting"
+            | "react"
+            | "reacted"
+            | "reacting"
+            | "object"
+            | "objected"
+            | "objecting"
+            | "default"
+            | "defaults"
+            | "defaulted"
+            | "defaulting"
+            | "point"
+            | "points"
+            | "pointed"
+            | "pointing"
+            | "link"
+            | "links"
+            | "linked"
+            | "linking"
+            | "append"
+            | "appended"
+            | "appending"
+            | "push"
+            | "pushed"
+            | "pushing"
+            | "switch"
+            | "switched"
+            | "switching"
+            | "stick"
+            | "stuck"
+            | "sticking"
+            | "commit"
+            | "committed"
+            | "committing"
+            | "apply"
+            | "applies"
+            | "applied"
+            | "applying"
+            | "compare"
+            | "compared"
+            | "comparing"
+            | "correspond"
+            | "corresponds"
+            | "corresponded"
+            | "corresponding"
+            | "appeal"
+            | "appeals"
+            | "appealed"
+            | "appealing"
+            | "cater"
+            | "caters"
+            | "catered"
+            | "catering"
+    )
+}
+
+fn is_relative_clause_stranded_prep_verb(word: &str, prep: &str) -> bool {
+    match prep {
+        "to" => is_prepositional_to_verb(word),
+        "with" => matches!(
+            word,
+            "work"
+                | "working"
+                | "worked"
+                | "deal"
+                | "dealing"
+                | "dealt"
+                | "interact"
+                | "interacting"
+                | "integrate"
+                | "integrating"
+                | "collaborate"
+                | "collaborating"
+                | "stick"
+                | "stuck"
+                | "agree"
+                | "agreeing"
+                | "start"
+                | "starting"
+                | "end"
+                | "ending"
+                | "play"
+                | "playing"
+                | "live"
+                | "living"
+                | "comply"
+                | "complying"
+                | "help"
+                | "helping"
+                | "talk"
+                | "talking"
+                | "speak"
+                | "speaking"
+                | "chat"
+                | "chatting"
+                | "pair"
+                | "pairing"
+                | "sync"
+                | "syncing"
+                | "connect"
+                | "connecting"
+                | "compare"
+                | "experiment"
+                | "experimenting"
+                | "mess"
+                | "messing"
+                | "tinker"
+                | "tinkering"
+        ),
+        "about" => matches!(
+            word,
+            "talk"
+                | "talking"
+                | "think"
+                | "thinking"
+                | "care"
+                | "caring"
+                | "worry"
+                | "worrying"
+                | "ask"
+                | "asking"
+                | "read"
+                | "reading"
+                | "hear"
+                | "hearing"
+                | "learn"
+                | "learning"
+                | "know"
+                | "complain"
+                | "complaining"
+        ),
+        "for" => matches!(
+            word,
+            "look"
+                | "looking"
+                | "wait"
+                | "waiting"
+                | "ask"
+                | "asking"
+                | "search"
+                | "searching"
+                | "watch"
+                | "watching"
+                | "pay"
+                | "paying"
+                | "account"
+                | "accounting"
+                | "aim"
+                | "aiming"
+                | "optimize"
+                | "optimizing"
+                | "test"
+                | "testing"
+                | "plan"
+                | "planning"
+                | "prepare"
+                | "preparing"
+                | "build"
+                | "building"
+                | "design"
+                | "designing"
+                | "solve"
+                | "solving"
+        ),
+        "at" => matches!(
+            word,
+            "look"
+                | "looking"
+                | "point"
+                | "pointing"
+                | "aim"
+                | "aiming"
+                | "work"
+                | "working"
+                | "arrive"
+                | "arriving"
+                | "stare"
+                | "staring"
+        ),
+        "from" => matches!(
+            word,
+            "come"
+                | "coming"
+                | "read"
+                | "reading"
+                | "pull"
+                | "pulling"
+                | "fetch"
+                | "fetching"
+                | "load"
+                | "loading"
+                | "import"
+                | "importing"
+                | "inherit"
+                | "inheriting"
+                | "learn"
+                | "learning"
+                | "benefit"
+                | "benefiting"
+                | "recover"
+                | "recovering"
+                | "switch"
+                | "switching"
+                | "migrate"
+                | "migrating"
+                | "start"
+                | "starting"
+        ),
+        _ => false,
+    }
+}
+
+fn is_complementizer_trigger(word: &str) -> bool {
+    matches!(
+        word,
+        "sure"
+            | "think"
+            | "thought"
+            | "know"
+            | "knew"
+            | "believe"
+            | "believed"
+            | "hope"
+            | "hoped"
+            | "guess"
+            | "guessed"
+            | "feel"
+            | "felt"
+            | "mean"
+            | "means"
+            | "meant"
+            | "realize"
+            | "realized"
+            | "notice"
+            | "noticed"
+            | "ensure"
+            | "verify"
+            | "guarantee"
+            | "check"
+            | "see"
+            | "clear"
+            | "true"
+            | "possible"
+            | "likely"
+            | "aware"
+            | "certain"
+            | "glad"
+            | "sorry"
+            | "afraid"
+            | "worried"
+            | "so"
+            | "such"
+            | "now"
+            | "given"
+            | "assuming"
+            | "provided"
+            | "except"
+            | "order"
+    )
+}
+
+fn is_non_antecedent_word(word: &str) -> bool {
+    is_complementizer_trigger(word)
+        || matches!(
+            word,
+            "want"
+                | "need"
+                | "try"
+                | "trying"
+                | "make"
+                | "if"
+                | "whether"
+                | "that"
+                | "because"
+                | "since"
+                | "although"
+                | "while"
+                | "when"
+                | "where"
+                | "how"
+                | "why"
+                | "unless"
+                | "until"
+                | "and"
+                | "or"
+                | "but"
+                | "to"
+                | "for"
+                | "of"
+                | "in"
+                | "on"
+                | "at"
+                | "with"
+                | "from"
+                | "about"
+                | "into"
+                | "onto"
+                | "by"
+                | "as"
+                | "than"
+                | "the"
+                | "a"
+                | "an"
+                | "my"
+                | "your"
+                | "our"
+                | "their"
+                | "his"
+                | "her"
+                | "its"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "be"
+                | "been"
+                | "being"
+                | "have"
+                | "has"
+                | "had"
+                | "do"
+                | "does"
+                | "did"
+                | "can"
+                | "could"
+                | "would"
+                | "should"
+                | "will"
+                | "may"
+                | "might"
+                | "must"
+                | "just"
+                | "very"
+                | "really"
+                | "also"
+                | "still"
+                | "not"
+                | "don't"
+                | "doesn't"
+                | "didn't"
+                | "can't"
+                | "won't"
+                | "going"
+                | "supposed"
+                | "able"
+                | "ready"
+                | "easy"
+                | "hard"
+                | "good"
+                | "bad"
+                | "say"
+                | "said"
+                | "tell"
+                | "told"
+                | "ask"
+                | "asked"
+                | "show"
+                | "give"
+                | "let"
+                | "let's"
+                | "lets"
+                | "please"
+        )
+}
+
+fn has_contact_relative_antecedent(final_sentence: &[String], rel_start: usize) -> bool {
+    if rel_start == 0 {
+        return false;
+    }
+    let head = final_sentence[rel_start - 1].as_str();
+    if is_non_antecedent_word(head) {
+        return false;
+    }
+    if matches!(
+        head,
+        "something"
+            | "anything"
+            | "everything"
+            | "nothing"
+            | "someone"
+            | "anyone"
+            | "everyone"
+            | "one"
+            | "ones"
+            | "stuff"
+            | "things"
+            | "people"
+    ) {
+        return true;
+    }
+    let search_start = rel_start.saturating_sub(4);
+    final_sentence[search_start..(rel_start - 1)]
+        .iter()
+        .any(|w| {
+            matches!(
+                w.as_str(),
+                "a" | "an"
+                    | "the"
+                    | "this"
+                    | "that"
+                    | "these"
+                    | "those"
+                    | "some"
+                    | "any"
+                    | "no"
+                    | "every"
+                    | "each"
+                    | "my"
+                    | "your"
+                    | "our"
+                    | "their"
+                    | "his"
+                    | "her"
+                    | "its"
+                    | "another"
+                    | "other"
+                    | "such"
+                    | "many"
+                    | "few"
+                    | "several"
+                    | "more"
+                    | "most"
+                    | "all"
+                    | "both"
+            )
+        })
+}
+
+fn is_vp_ellipsis_to_ending(final_sentence: &[String]) -> bool {
+    let n = final_sentence.len();
+    if n < 6 {
+        return false;
+    }
+    let last = final_sentence[n - 1].as_str();
+    let prev = final_sentence[n - 2].as_str();
+    if last != "to" {
+        return false;
+    }
+    let is_vp_head = matches!(
+        prev,
+        "want"
+            | "wants"
+            | "wanted"
+            | "need"
+            | "needs"
+            | "needed"
+            | "have"
+            | "has"
+            | "had"
+            | "like"
+            | "try"
+            | "decide"
+            | "choose"
+            | "plan"
+            | "able"
+            | "ready"
+            | "supposed"
+            | "allowed"
+            | "meant"
+            | "expected"
+            | "used"
+    );
+    if !is_vp_head {
+        return false;
+    }
+    let min_sub = n.saturating_sub(6).max(3);
+    let max_sub = n.saturating_sub(3);
+    (min_sub..=max_sub).any(|sub_pos| {
+        matches!(
+            final_sentence[sub_pos].as_str(),
+            "when"
+                | "whenever"
+                | "if"
+                | "unless"
+                | "until"
+                | "because"
+                | "before"
+                | "after"
+                | "as"
+                | "than"
+                | "wherever"
+        )
+    })
+}
+
 /// Checks whether a trailing word from `AMBIGUOUS_TRAILING_WORDS` forms a genuinely complete
 /// English clause ending (embedded/direct wh-clause stranding, phrasal verb particle, preference
 /// predicate, or elliptical pro-form).
@@ -515,7 +1068,10 @@ fn is_valid_ambiguous_ending(
                         | "her"
                         | "them"
                 );
-                if is_nominal_wh && ends_question && !is_infinitive_head {
+                if is_nominal_wh
+                    && !is_infinitive_head
+                    && (ends_question || is_prepositional_to_verb(prev))
+                {
                     return true;
                 }
             } else if last == "of" {
@@ -605,12 +1161,9 @@ fn is_valid_ambiguous_ending(
         }
     }
 
-    // 1b. Relative clause with "that" + stranded preposition:
-    //     e.g. "...only just the current page that we're on", "...the branch that I'm working on".
-    if matches!(
-        last,
-        "at" | "for" | "about" | "with" | "from" | "in" | "on" | "of"
-    ) && matches!(
+    // 1b. Relative clause with explicit relativizer ("that"/"which"/"who") + stranded preposition:
+    //     e.g. "...only just the current page that we're on", "...a project that people can contribute to".
+    let is_rel_copula_or_ing = matches!(
         prev,
         "i'm" | "im"
             | "we're"
@@ -635,13 +1188,111 @@ fn is_valid_ambiguous_ending(
             | "going"
             | "sitting"
             | "stuck"
-    ) {
-        if let Some(that_pos) = final_sentence.iter().rposition(|w| w == "that") {
-            let span = n - that_pos;
-            if (3..=8).contains(&span) {
+    );
+    let explicit_rel_prep_ok = (matches!(
+        last,
+        "at" | "for" | "about" | "with" | "from" | "in" | "on" | "of"
+    ) && is_rel_copula_or_ing)
+        || is_relative_clause_stranded_prep_verb(prev, last);
+    if explicit_rel_prep_ok {
+        if let Some(rel_pos) = final_sentence
+            .iter()
+            .rposition(|w| matches!(w.as_str(), "that" | "which" | "who"))
+        {
+            let span = n - rel_pos;
+            let preceded_by_comp_trigger = rel_pos > 0
+                && final_sentence[rel_pos] == "that"
+                && is_complementizer_trigger(final_sentence[rel_pos - 1].as_str());
+            if (3..=10).contains(&span) && !preceded_by_comp_trigger {
                 return true;
             }
         }
+    }
+
+    // 1c. Contact (zero-relative) or infinitival relative clause + stranded prepositional verb:
+    //     e.g. "...an open source project other people can work on and contribute to",
+    //     "Is there a repo we can push to", "Is there someone I can talk to",
+    //     "We need to find a server to connect to".
+    //     Requires an antecedent NP before the relative subject/infinitive so direct incomplete
+    //     clauses ("I want to contribute to", "How do we migrate to",
+    //     "We need to make sure the app can connect to") still Hold.
+    if n >= 6 && is_relative_clause_stranded_prep_verb(prev, last) {
+        let min_start = n.saturating_sub(9).max(2);
+        let max_start = n - 3;
+        for rel_start in min_start..=max_start {
+            let tok = final_sentence[rel_start].as_str();
+            let is_rel_starter = if tok == "to" {
+                rel_start == n - 3
+            } else if tok == "other" {
+                rel_start + 1 < n - 2
+                    && matches!(
+                        final_sentence[rel_start + 1].as_str(),
+                        "people"
+                            | "users"
+                            | "devs"
+                            | "developers"
+                            | "folks"
+                            | "teams"
+                            | "agents"
+                            | "apps"
+                            | "ones"
+                    )
+            } else {
+                matches!(
+                    tok,
+                    "i" | "we"
+                        | "you"
+                        | "they"
+                        | "he"
+                        | "she"
+                        | "it"
+                        | "this"
+                        | "i'm"
+                        | "im"
+                        | "we're"
+                        | "you're"
+                        | "they're"
+                        | "it's"
+                        | "i've"
+                        | "we've"
+                        | "you've"
+                        | "they've"
+                        | "i'd"
+                        | "we'd"
+                        | "you'd"
+                        | "they'd"
+                        | "i'll"
+                        | "we'll"
+                        | "you'll"
+                        | "they'll"
+                        | "people"
+                        | "users"
+                        | "others"
+                        | "anyone"
+                        | "someone"
+                        | "everyone"
+                        | "nobody"
+                        | "devs"
+                        | "developers"
+                        | "folks"
+                        | "teams"
+                        | "clients"
+                        | "apps"
+                        | "agents"
+                )
+            };
+            if is_rel_starter && has_contact_relative_antecedent(final_sentence, rel_start) {
+                return true;
+            }
+        }
+    }
+
+    // 1d. Complete English VP-ellipsis ending in "to" inside a subordinate clause after an
+    //     established main clause:
+    //     e.g. "...so I can turn it off when I want to?", "You can skip that step if you want to",
+    //     "Let's run it whenever we need to".
+    if is_vp_ellipsis_to_ending(final_sentence) {
+        return true;
     }
 
     // 2. Fronted-object preference verb + "like" ("whichever you like", "anything you'd like").
@@ -1230,6 +1881,182 @@ fn last_sentence_words(trimmed: &str) -> Vec<String> {
         .collect()
 }
 
+/// Extracts the normalized words after the last comma in the final sentence (when present),
+/// used to detect main imperative/question clauses preceded by a fronted topic or conditional
+/// phrase (e.g., `"Yeah, for these low-risk things, then let's add them"`,
+/// `"If that passes, push the changes"`, `"For the desktop app, can we fix that"`).
+fn last_comma_clause_words(trimmed: &str) -> Vec<String> {
+    let bytes = trimmed.as_bytes();
+    let mut last_sentence_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            last_sentence_start = i + 1;
+            i += 1;
+            continue;
+        }
+        if b == b'.' || b == b'!' || b == b'?' {
+            if b == b'.' && i + 1 < bytes.len() && bytes[i + 1] == b'.' {
+                while i < bytes.len() && bytes[i] == b'.' {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace() {
+                last_sentence_start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    let final_slice = &trimmed[last_sentence_start..];
+    let Some(comma_idx) = final_slice.rfind(',') else {
+        return Vec::new();
+    };
+    final_slice[comma_idx + 1..]
+        .split_whitespace()
+        .map(normalize_word)
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn comma_clause_is_direct_question(clause: &[String]) -> bool {
+    if clause.len() < 3 {
+        return false;
+    }
+    let start_idx = if DISCOURSE_PREFIXES.contains(&clause[0].as_str()) {
+        1
+    } else {
+        0
+    };
+    if clause.len() - start_idx < 3 {
+        return false;
+    }
+    let first = clause[start_idx].as_str();
+    let second = clause[start_idx + 1].as_str();
+    let is_aux = matches!(
+        first,
+        "can"
+            | "could"
+            | "would"
+            | "will"
+            | "should"
+            | "do"
+            | "does"
+            | "did"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "has"
+            | "have"
+    );
+    let is_subject = matches!(
+        second,
+        "i" | "we"
+            | "you"
+            | "they"
+            | "he"
+            | "she"
+            | "it"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "there"
+    );
+    if is_aux && is_subject {
+        return true;
+    }
+    let is_wh_q = matches!(
+        first,
+        "what" | "what's" | "whats" | "why" | "why's" | "how" | "how's" | "where" | "where's"
+            | "when" | "who" | "who's"
+    );
+    let second_is_aux = matches!(
+        second,
+        "do" | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "would"
+            | "will"
+            | "should"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "has"
+            | "have"
+            | "shouldn't"
+            | "don't"
+            | "doesn't"
+            | "isn't"
+            | "aren't"
+    );
+    is_wh_q && second_is_aux
+}
+
+/// Reattaches Whisper's trailing terminal punctuation (`?`, `!`, `.`) from `last_transcript`
+/// onto `typed_text` strictly for Smart Turn syntactic scoring when live streaming stripped
+/// trailing punctuation (`strip_live_end_punct`) and `pause_polish` has not yet run (e.g. when
+/// the primary model was idle-evicted or in single-model mode).
+///
+/// Only transfers punctuation when `typed_text` does not already end in terminal/continuation
+/// punctuation, `last_transcript` ends with a single `?`/`!`/`.` (never `...`), and both end
+/// on the same normalized word so unconfirmed trailing words never leak punctuation backward.
+pub fn transcript_with_streaming_terminal_punct(
+    typed_text: &str,
+    last_transcript: &str,
+) -> String {
+    let typed = typed_text.trim();
+    if typed.is_empty() {
+        return String::new();
+    }
+    if typed.ends_with('?')
+        || typed.ends_with('!')
+        || typed.ends_with('.')
+        || typed.ends_with("...")
+        || typed.ends_with('…')
+        || typed.ends_with(',')
+        || typed.ends_with(':')
+        || typed.ends_with(';')
+        || typed.ends_with('-')
+        || typed.ends_with('—')
+    {
+        return typed.to_string();
+    }
+    let last = last_transcript.trim();
+    if last.ends_with("...") || last.ends_with('…') {
+        return typed.to_string();
+    }
+    let Some(term_punct) = last
+        .chars()
+        .last()
+        .filter(|c| matches!(c, '?' | '!' | '.'))
+    else {
+        return typed.to_string();
+    };
+    let typed_last_word = typed
+        .split_whitespace()
+        .rev()
+        .map(normalize_word)
+        .find(|w| !w.is_empty());
+    let raw_last_word = last
+        .split_whitespace()
+        .rev()
+        .map(normalize_word)
+        .find(|w| !w.is_empty());
+    if typed_last_word.is_some() && typed_last_word == raw_last_word {
+        let mut out = String::with_capacity(typed.len() + 1);
+        out.push_str(typed);
+        out.push(term_punct);
+        out
+    } else {
+        typed.to_string()
+    }
+}
+
 /// Estimates linguistic completeness of an Ask HUD utterance in `[0.0, 1.0]`.
 ///
 /// - `0.0`: empty or pure filler/backchannel
@@ -1271,11 +2098,16 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
     let final_sentence = last_sentence_words(trimmed);
     let final_n = final_sentence.len();
     let final_first = effective_clause_starter(&final_sentence);
+    let final_comma_clause = last_comma_clause_words(trimmed);
+    let final_comma_first = effective_clause_starter(&final_comma_clause);
 
-    // Check incomplete trailing bigrams first ("can you", "what is", "let me", etc.).
+    // Check incomplete trailing bigrams first ("can you", "what is", "let me", etc.),
+    // while allowing complete subordinate VP-ellipsis ("...when I want to?", "...whenever we need to").
     if n >= 2 {
         let last_two = format!("{} {}", words[n - 2], last);
-        if TRAILING_INCOMPLETE_BIGRAMS.contains(&last_two.as_str()) {
+        if TRAILING_INCOMPLETE_BIGRAMS.contains(&last_two.as_str())
+            && !is_vp_ellipsis_to_ending(&final_sentence)
+        {
             return 0.16;
         }
     }
@@ -1284,9 +2116,11 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
     let ends_terminal_punct =
         ends_question || trimmed.ends_with('.') || trimmed.ends_with('!');
     let starts_interrogative = INTERROGATIVE_STARTERS.contains(&effective_first)
-        || (final_n >= 3 && INTERROGATIVE_STARTERS.contains(&final_first));
+        || (final_n >= 3 && INTERROGATIVE_STARTERS.contains(&final_first))
+        || comma_clause_is_direct_question(&final_comma_clause);
     let starts_imperative = IMPERATIVE_STARTERS.contains(&effective_first)
-        || (final_n >= 3 && IMPERATIVE_STARTERS.contains(&final_first));
+        || (final_n >= 3 && IMPERATIVE_STARTERS.contains(&final_first))
+        || (final_comma_clause.len() >= 3 && IMPERATIVE_STARTERS.contains(&final_comma_first));
 
     // Hard incomplete trailing word (articles, possessives, pure conjunctions, hesitations):
     // never let acoustic prosody alone cut off a speaker mid-clause.
@@ -2501,6 +3335,209 @@ mod tests {
         assert_eq!(
             auto_submit_accidental_guard_reason("There we go.", false, Some(0.91)),
             None
+        );
+    }
+
+    #[test]
+    fn contact_and_explicit_relative_stranded_prepositions_submit_while_incomplete_to_clauses_hold() {
+        let signals = TurnContextSignals {
+            has_selected_text: false,
+            idle_keyboard_secs: 1.0,
+            focused_element_editable: false,
+            in_active_call: false,
+            speech_duration_secs: 6.5,
+        };
+
+        // Exact repro from drop-20261227-042706 (both unpunctuated streaming typed_text and with `?`).
+        let repro_unpunct = "How realistic is it for this to become an open source project other people can work on and contribute to";
+        let repro_raw = "How realistic is it for this to become an open source project other people can work on and contribute to?";
+        assert_eq!(
+            transcript_with_streaming_terminal_punct(repro_unpunct, repro_raw),
+            repro_raw
+        );
+        // Never graft punctuation when typed_text lags behind last_transcript or on `...` ellipses.
+        assert_eq!(
+            transcript_with_streaming_terminal_punct(
+                "How realistic is it",
+                "How realistic is it for this?"
+            ),
+            "How realistic is it"
+        );
+        assert_eq!(
+            transcript_with_streaming_terminal_punct(
+                "Can you check why this",
+                "Can you check why this..."
+            ),
+            "Can you check why this"
+        );
+
+        for candidate in [repro_unpunct, repro_raw] {
+            let eval = compute_adaptive_turn_score(Some(0.422), candidate, &signals);
+            assert_eq!(
+                eval.suppressed_reason, None,
+                "expected no incomplete_clause suppression for `{candidate}`, got {eval:?}"
+            );
+            assert!(
+                eval.syntactic_score >= 0.85,
+                "expected high syntactic score for `{candidate}`, got {}",
+                eval.syntactic_score
+            );
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for `{candidate}` at acoustic_eou=0.422, got {eval:?}"
+            );
+        }
+
+        // Generalizable complete utterances with stranded prepositional verbs (contact relative,
+        // explicit relative, infinitival relative, and unpunctuated nominal wh-questions).
+        for complete in [
+            "Is there a project that other people can work on and contribute to",
+            "Is there a repo we can push to",
+            "Is there someone I can talk to",
+            "This is the API we connect to.",
+            "Can we build a plugin users can contribute to",
+            "We need to find a server to connect to.",
+            "Is this a pattern we should stick with",
+            "Is this something people care about",
+            "Who are you talking to",
+            "What does this point to",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.75), complete, &signals);
+            assert_eq!(
+                eval.suppressed_reason, None,
+                "complete utterance `{complete}` must not be suppressed, got {eval:?}"
+            );
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for `{complete}`, got {eval:?}"
+            );
+        }
+
+        // Genuinely incomplete trailing prepositional/infinitive clauses MUST still Hold even at p_eou=0.95.
+        for incomplete in [
+            "I want to contribute to",
+            "I want to work on and contribute to",
+            "How do we migrate to",
+            "We should migrate to",
+            "Please contribute to",
+            "We need to make sure the app can connect to",
+            "We need to make sure people can connect to",
+            "Can we make sure that we can switch to",
+            "I think we should migrate to",
+            "We should check if it connects to",
+            "Can you tell me how to contribute to",
+            "A tool that people can use to",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete utterance `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete}`, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fronted_comma_clauses_vp_ellipsis_to_and_unpunctuated_declaratives_auto_submit_safely() {
+        let signals = TurnContextSignals {
+            has_selected_text: false,
+            idle_keyboard_secs: 2.0,
+            focused_element_editable: false,
+            in_active_call: false,
+            speech_duration_secs: 8.0,
+        };
+
+        // 1. Real 2026-12-27 04:32:41 stall: fronted prepositional phrase + comma + main imperative.
+        for fronted in [
+            "Yeah, for these low-risk things, then let's add them",
+            "For these two files, let's commit them",
+            "If the tests pass, push the changes",
+            "For the desktop app, can we fix that",
+            "Okay, on this screen, how do we simplify it",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.65), fronted, &signals);
+            assert!(
+                eval.syntactic_score >= 0.85,
+                "fronted main clause `{fronted}` should score >= 0.85, got {}",
+                eval.syntactic_score
+            );
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "fronted main clause `{fronted}` should submit, got {eval:?}"
+            );
+        }
+        // Non-restrictive relative clause after comma must NOT falsely score as a question (0.88).
+        let non_restrictive = syntactic_closure_score("I checked the log, which shows an error");
+        assert!(
+            non_restrictive < 0.70,
+            "non-restrictive relative clause should stay declarative, got {non_restrictive}"
+        );
+
+        // 2. Real 2026-12-27 01:50:25 stall: complete English VP-ellipsis ending in "to".
+        for vp_ellipsis in [
+            "Okay, is the command running right now? Also, how do I know if the command is running so I can turn it off when I want to?",
+            "You can skip that step if you want to",
+            "Let's run it whenever we need to",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.70), vp_ellipsis, &signals);
+            assert_eq!(
+                eval.suppressed_reason, None,
+                "complete VP-ellipsis `{vp_ellipsis}` must not be suppressed, got {eval:?}"
+            );
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "complete VP-ellipsis `{vp_ellipsis}` should submit, got {eval:?}"
+            );
+        }
+        // Standalone incomplete infinitives MUST still Hold.
+        for incomplete_inf in [
+            "I want to",
+            "When I want to",
+            "We really need to",
+            "If you want to",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete_inf, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete infinitive `{incomplete_inf}` must Hold, got {eval:?}"
+            );
+        }
+
+        // 3. Real 2026-12-27 01:01:00 stall: unpunctuated 6+ word complete declarative with hesitant p_eou.
+        let unpunct_decl = "That's the timing breakdown cause any slowness? It seems like it's a little bit slower now";
+        let eval_decl = compute_adaptive_turn_score(Some(0.15), unpunct_decl, &signals);
+        assert_eq!(eval_decl.decision, TurnDecision::Hold);
+        assert!(eval_decl.syntactic_score >= 0.60);
+        // Still holds before 2.6s sustained silence
+        assert_eq!(
+            apply_sustained_silence_override(eval_decl, 2_450).decision,
+            TurnDecision::Hold
+        );
+        // Schedules a retry past 2.6s and unblocks cleanly once unbroken silence >= 2.6s
+        assert!(next_hold_retry_silence_ms(&eval_decl, 2_500).is_some());
+        let unblocked = apply_sustained_silence_override(eval_decl, 2_650);
+        assert_eq!(
+            unblocked.decision,
+            TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS)
+        );
+        assert!(unblocked.combined_score >= 0.55);
+
+        // Setup declaratives (0.48) and mid-sentence restarts (0.50) remain strictly excluded.
+        let setup = compute_adaptive_turn_score(Some(0.10), "I'm looking at this repo right now", &signals);
+        assert_eq!(
+            apply_sustained_silence_override(setup, 3_500).decision,
+            TurnDecision::Hold
+        );
+        let restart = compute_adaptive_turn_score(Some(0.10), "for auto-submit, can we What do they say?", &signals);
+        assert_eq!(
+            apply_sustained_silence_override(restart, 3_500).decision,
+            TurnDecision::Hold
         );
     }
 }

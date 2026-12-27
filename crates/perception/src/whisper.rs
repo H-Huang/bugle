@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use dictation_core::hallucination::{
-    active_speech_frame_stats, dedup_whisper_repetitions, extract_prompt_term_set,
+    active_speech_frame_stats, dedup_whisper_repetitions_for_confidence, extract_prompt_term_set,
     is_hallucinated_blank, is_known_silence_outro_hallucination, is_prompt_echo_hallucination,
     is_repetition_hallucination, is_short_noise_filler_hallucination,
-    sanitize_timed_segments_for_repetitions as sanitize_timed_segments_generic,
+    sanitize_timed_segments_for_repetitions_with_confidence as sanitize_timed_segments_generic_with_conf,
     should_drop_decode_loop_segment, should_drop_low_confidence_hallucination,
     should_drop_standalone_outro_segment, strip_trailing_hallucinated_outro,
     text_compression_ratio,
@@ -1259,6 +1259,7 @@ fn run_whisper_pass_locked(
     let mut token_prob_count = 0usize;
     let mut min_token_prob = f32::INFINITY;
     let mut lazy_vad_ms = 0.0f64;
+    let mut all_high_conf_clean_speech = true;
     for segment in state.as_iter() {
         let no_speech_prob = segment.no_speech_probability();
         if no_speech_prob >= 0.72 {
@@ -1281,11 +1282,52 @@ fn run_whisper_pass_locked(
             pcm_dur_ms
         }
         .max(seg_start_ms);
+        let seg_dur_ms = seg_end_ms.saturating_sub(seg_start_ms).max(1);
+
+        // Compute per-segment non-special token probabilities upfront so repetition dedup and
+        // decode-loop guards can distinguish intentional high-confidence user tests ("hello,
+        // hello... no, no, no...") from low-confidence Whisper hallucinations over silence/bleed.
+        let n_tokens = segment.n_tokens();
+        let mut seg_prob_sum = 0.0f64;
+        let mut seg_prob_count = 0usize;
+        let mut seg_min_prob = f32::INFINITY;
+        for tok_idx in 0..n_tokens {
+            if let Some(tok) = segment.get_token(tok_idx) {
+                let data = tok.token_data();
+                if data.id >= eot_id {
+                    continue;
+                }
+                let p = tok.token_probability();
+                if p.is_finite() && (0.0..=1.0).contains(&p) {
+                    seg_prob_sum += p as f64;
+                    seg_prob_count += 1;
+                    if p < seg_min_prob {
+                        seg_min_prob = p;
+                    }
+                }
+            }
+        }
+        let seg_avg_prob = if seg_prob_count > 0 {
+            Some((seg_prob_sum / seg_prob_count as f64) as f32)
+        } else {
+            None
+        };
+        let seg_tokens_per_sec = if seg_dur_ms >= 500 {
+            seg_prob_count as f32 / (seg_dur_ms as f32 / 1000.0)
+        } else {
+            0.0
+        };
+        let high_conf_clean_speech = no_speech_prob < 0.15
+            && seg_avg_prob.is_some_and(|p| p >= 0.85)
+            && seg_tokens_per_sec < 16.0;
 
         let cleaned_cow: std::borrow::Cow<'_, str> = if is_repetition_hallucination(raw_cleaned) {
             // Preserve any non-repetitive prefix inside the segment while still routing it
             // through ALL downstream blank, VAD, outro, confidence, and prompt-echo filters.
-            std::borrow::Cow::Owned(dedup_whisper_repetitions(raw_cleaned))
+            std::borrow::Cow::Owned(dedup_whisper_repetitions_for_confidence(
+                raw_cleaned,
+                high_conf_clean_speech,
+            ))
         } else {
             std::borrow::Cow::Borrowed(raw_cleaned)
         };
@@ -1431,33 +1473,6 @@ fn run_whisper_pass_locked(
         if cleaned_owned.is_empty() || is_hallucinated_blank(&cleaned_owned) {
             continue;
         }
-        // Compute per-segment non-special token probabilities first so we can drop prompt-primed
-        // low-confidence hallucinations over non-speech (keyboard/clicks/room noise) before keeping.
-        let n_tokens = segment.n_tokens();
-        let mut seg_prob_sum = 0.0f64;
-        let mut seg_prob_count = 0usize;
-        let mut seg_min_prob = f32::INFINITY;
-        for tok_idx in 0..n_tokens {
-            if let Some(tok) = segment.get_token(tok_idx) {
-                let data = tok.token_data();
-                if data.id >= eot_id {
-                    continue;
-                }
-                let p = tok.token_probability();
-                if p.is_finite() && (0.0..=1.0).contains(&p) {
-                    seg_prob_sum += p as f64;
-                    seg_prob_count += 1;
-                    if p < seg_min_prob {
-                        seg_min_prob = p;
-                    }
-                }
-            }
-        }
-        let seg_avg_prob = if seg_prob_count > 0 {
-            Some((seg_prob_sum / seg_prob_count as f64) as f32)
-        } else {
-            None
-        };
         if let Some(avg_p) = seg_avg_prob {
             if should_drop_low_confidence_hallucination(avg_p, seg_prob_count, no_speech_prob) {
                 tracing::debug!(
@@ -1470,7 +1485,6 @@ fn run_whisper_pass_locked(
                 continue;
             }
         }
-        let seg_dur_ms = seg_end_ms.saturating_sub(seg_start_ms).max(1);
         if should_drop_decode_loop_segment(
             &cleaned_owned,
             seg_prob_count,
@@ -1499,6 +1513,7 @@ fn run_whisper_pass_locked(
             );
             continue;
         }
+        all_high_conf_clean_speech &= high_conf_clean_speech;
         token_prob_sum += seg_prob_sum;
         token_prob_count += seg_prob_count;
         if seg_min_prob < min_token_prob {
@@ -1513,8 +1528,15 @@ fn run_whisper_pass_locked(
     }
 
     let joined = parts.join(" ");
-    let deduped = dedup_whisper_repetitions(&joined);
-    timed_segments = sanitize_timed_segments_for_repetitions(timed_segments, &joined, &deduped);
+    let clip_high_conf = !parts.is_empty() && all_high_conf_clean_speech;
+    let deduped = dedup_whisper_repetitions_for_confidence(&joined, clip_high_conf);
+    timed_segments = sanitize_timed_segments_generic_with_conf(
+        timed_segments,
+        &joined,
+        &deduped,
+        clip_high_conf,
+        |s| &mut s.text,
+    );
 
     let avg_prob = if token_prob_count > 0 && !deduped.is_empty() {
         Some((token_prob_sum / token_prob_count as f64) as f32)
@@ -1536,12 +1558,13 @@ fn run_whisper_pass_locked(
     })
 }
 
+#[cfg(test)]
 fn sanitize_timed_segments_for_repetitions(
     segments: Vec<WhisperTimedSegment>,
     joined: &str,
     deduped: &str,
 ) -> Vec<WhisperTimedSegment> {
-    sanitize_timed_segments_generic(segments, joined, deduped, |s| &mut s.text)
+    sanitize_timed_segments_generic_with_conf(segments, joined, deduped, false, |s| &mut s.text)
 }
 
 fn run_whisper_inference(
@@ -2057,6 +2080,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dictation_core::hallucination::dedup_whisper_repetitions;
 
     #[test]
     fn detects_repetition_hallucinations() {
