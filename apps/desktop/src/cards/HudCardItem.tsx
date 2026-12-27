@@ -56,7 +56,7 @@ interface Props {
     expectedNote?: string | null;
     correctedText?: string | null;
     feedbackTags?: string[] | null;
-  }) => Promise<void>;
+  }) => Promise<boolean | void> | boolean | void;
   onOpenReprosFolder?: () => void;
   sendAskHotkeyLabel?: string;
   cancelAutoSendHotkeyLabel?: string;
@@ -244,13 +244,15 @@ export const HudCardItem = memo(function HudCardItem({
       const tags = opts?.overrideTags ?? selectedFeedbackTags;
       const edited =
         !opts?.skipEdit && hasTranscriptEdit ? editDraft.trim() : null;
-      await onFlagDrop({
+      const ok = await onFlagDrop({
         cardId: card.id,
         expectedNote: note || null,
         correctedText: edited,
         ...(tags.length > 0 ? { feedbackTags: tags } : {}),
       });
-      closeFlagComposer();
+      if (ok !== false) {
+        closeFlagComposer();
+      }
     } finally {
       setSavingFlag(false);
     }

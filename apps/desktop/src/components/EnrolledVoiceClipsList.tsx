@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Loader2, Square, Volume2 } from "lucide-react";
 import type { WavPlaybackControls } from "../lib/audioPlayback";
 import { api } from "../lib/ipc";
@@ -26,20 +26,41 @@ export const EnrolledVoiceClipsList = memo(function EnrolledVoiceClipsList({
   disabled = false,
 }: EnrolledVoiceClipsListProps) {
   const wavCacheRef = useRef<Map<string, string>>(new Map());
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const mountedRef = useRef(true);
+  const playReqIdRef = useRef(0);
   const [loadingClipId, setLoadingClipId] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      playReqIdRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (disabled) {
+      playReqIdRef.current += 1;
+    }
+  }, [disabled]);
 
   if (!clips.length) {
     return null;
   }
 
   const handleToggleClip = async (clip: OwnerVoiceEnrollmentClip) => {
+    if (disabledRef.current) return;
     const key = `clip:${clip.id}`;
     if (playback.playingKey === key) {
+      playReqIdRef.current += 1;
       playback.stop();
       return;
     }
 
+    const reqId = ++playReqIdRef.current;
     setErrorText(null);
     const cached =
       preloadedWavs?.[clip.id] ?? wavCacheRef.current.get(clip.id);
@@ -56,11 +77,22 @@ export const EnrolledVoiceClipsList = memo(function EnrolledVoiceClipsList({
     try {
       const wavB64 = await api.getOwnerVoiceEnrollmentClipWav(clip.id);
       wavCacheRef.current.set(clip.id, wavB64);
+      if (
+        !mountedRef.current ||
+        disabledRef.current ||
+        reqId !== playReqIdRef.current
+      ) {
+        return;
+      }
       playback.play(wavB64, key);
     } catch (err) {
-      setErrorText(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && reqId === playReqIdRef.current) {
+        setErrorText(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoadingClipId((cur) => (cur === clip.id ? null : cur));
+      if (mountedRef.current) {
+        setLoadingClipId((cur) => (cur === clip.id ? null : cur));
+      }
     }
   };
 

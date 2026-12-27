@@ -171,4 +171,61 @@ describe("UpdatesPanel", () => {
     });
     expect(mockApi.listAvailableReleases).toHaveBeenLastCalledWith(false);
   });
+
+  it("ignores out-of-order channel check responses so stale channel results do not overwrite newer ones", async () => {
+    let resolveBeta!: (v: unknown) => void;
+    let resolveNightly!: (v: unknown) => void;
+    mockApi.checkForUpdates.mockImplementation((channel: string) => {
+      if (channel === "beta") {
+        return new Promise((resolve) => {
+          resolveBeta = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveNightly = resolve;
+      });
+    });
+
+    render(
+      <UpdatesPanel
+        settings={createDefaultSettings()}
+        onUpdateSettings={vi.fn()}
+      />
+    );
+
+    await screen.findByText(/Installed Version: v0\.1\.0/);
+
+    fireEvent.click(screen.getByText("Beta"));
+    fireEvent.click(screen.getByText("Nightly"));
+
+    // Nightly resolves first with 0.3.0-nightly.1, then stale Beta resolves later with 0.2.0-beta.1.
+    resolveNightly({
+      currentVersion: "0.1.0",
+      channel: "nightly",
+      configured: true,
+      updateAvailable: true,
+      latestVersion: "0.3.0-nightly.1",
+      releaseNotes: null,
+      publishedAt: null,
+      checkedAt: "2026-04-20T18:00:00.000Z",
+    });
+
+    await screen.findByText(/0\.3\.0-nightly\.1/);
+
+    resolveBeta({
+      currentVersion: "0.1.0",
+      channel: "beta",
+      configured: true,
+      updateAvailable: true,
+      latestVersion: "0.2.0-beta.1",
+      releaseNotes: null,
+      publishedAt: null,
+      checkedAt: "2026-04-20T17:59:00.000Z",
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText(/0\.2\.0-beta\.1/)).not.toBeInTheDocument();
+    });
+    expect(screen.getByText(/0\.3\.0-nightly\.1/)).toBeInTheDocument();
+  });
 });

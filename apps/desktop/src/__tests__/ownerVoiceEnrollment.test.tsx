@@ -1,12 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { OwnerVoiceEnrollment } from "../components/OwnerVoiceEnrollment";
+import { EnrolledVoiceClipsList } from "../components/EnrolledVoiceClipsList";
 
 const mocks = vi.hoisted(() => ({
   getOwnerVoiceprintStatus: vi.fn(),
   startOwnerVoiceCapture: vi.fn(),
   testOwnerVoiceMatch: vi.fn(),
   cancelOwnerVoiceCapture: vi.fn(),
+  getOwnerVoiceEnrollmentClipWav: vi.fn(),
 }));
 
 vi.mock("../lib/ipc", async () => {
@@ -21,6 +23,7 @@ vi.mock("../lib/ipc", async () => {
       startOwnerVoiceCapture: mocks.startOwnerVoiceCapture,
       testOwnerVoiceMatch: mocks.testOwnerVoiceMatch,
       cancelOwnerVoiceCapture: mocks.cancelOwnerVoiceCapture,
+      getOwnerVoiceEnrollmentClipWav: mocks.getOwnerVoiceEnrollmentClipWav,
     },
   };
 });
@@ -80,5 +83,77 @@ describe("OwnerVoiceEnrollment", () => {
     }
 
     expect(mocks.testOwnerVoiceMatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels mic capture when unmounted while startOwnerVoiceCapture is still pending", async () => {
+    let resolveStart: (() => void) | null = null;
+    mocks.startOwnerVoiceCapture.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStart = resolve;
+        })
+    );
+
+    const { unmount } = render(<OwnerVoiceEnrollment micGranted={true} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const testBtn = screen.getByTestId("owner-voice-test-btn");
+    fireEvent.click(testBtn);
+    // Double-click while starting must not invoke a second capture.
+    fireEvent.click(testBtn);
+    expect(mocks.startOwnerVoiceCapture).toHaveBeenCalledTimes(1);
+
+    unmount();
+    await act(async () => {
+      resolveStart?.();
+      await Promise.resolve();
+    });
+
+    expect(mocks.cancelOwnerVoiceCapture).toHaveBeenCalled();
+  });
+
+  it("ignores stale clip WAV fetches if EnrolledVoiceClipsList becomes disabled mid-flight", async () => {
+    let resolveWav: ((wav: string) => void) | null = null;
+    mocks.getOwnerVoiceEnrollmentClipWav.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveWav = resolve;
+        })
+    );
+    const playback = {
+      playingKey: null,
+      play: vi.fn(),
+      toggle: vi.fn(),
+      stop: vi.fn(),
+    };
+    const clips = [
+      {
+        id: "clip-1",
+        promptText: "Sample one",
+        durationSecs: 2.1,
+        createdAt: "2026-04-20T18:00:00.000Z",
+      },
+    ];
+
+    const { rerender } = render(
+      <EnrolledVoiceClipsList clips={clips} playback={playback} disabled={false} />
+    );
+
+    fireEvent.click(screen.getByTestId("enrolled-clip-play-clip-1"));
+    expect(mocks.getOwnerVoiceEnrollmentClipWav).toHaveBeenCalledWith("clip-1");
+
+    // Recording starts -> list becomes disabled before WAV fetch resolves.
+    rerender(
+      <EnrolledVoiceClipsList clips={clips} playback={playback} disabled={true} />
+    );
+
+    await act(async () => {
+      resolveWav?.("UklGRg==");
+      await Promise.resolve();
+    });
+
+    expect(playback.play).not.toHaveBeenCalled();
   });
 });

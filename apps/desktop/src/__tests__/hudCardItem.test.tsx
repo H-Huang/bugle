@@ -742,4 +742,47 @@ describe("HudCardItem Ask HUD visibility", () => {
     expect(onAction).not.toHaveBeenCalled();
     expect(copyBtn.querySelector(".text-emerald-400")).toBeNull();
   });
+
+  it("keeps the dictation flag composer open and preserves user edits when onFlagDrop returns false", async () => {
+    const onFlagDrop = vi.fn().mockResolvedValue(false);
+    const dictCard = makeCard({
+      id: "dict-flag-fail-1",
+      source: "live-dictation",
+      title: "Live Dictation",
+      status: "done",
+      markdown: "Initial transcript text",
+    });
+
+    render(
+      <HudCardItem
+        card={dictCard}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+        onFlagDrop={onFlagDrop}
+      />
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Thumbs down or edit dictation" })
+    );
+    const noteInput = screen.getByLabelText("Describe what went wrong");
+    fireEvent.change(noteInput, {
+      target: { value: "Missed the trailing phrase" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Feedback" }));
+
+    await waitFor(() => {
+      expect(onFlagDrop).toHaveBeenCalledWith({
+        cardId: "dict-flag-fail-1",
+        expectedNote: "Missed the trailing phrase",
+        correctedText: null,
+      });
+    });
+
+    // Composer remains open with the user's draft intact so they can retry.
+    expect(screen.getByLabelText("Describe what went wrong")).toHaveValue(
+      "Missed the trailing phrase"
+    );
+  });
 });

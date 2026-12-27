@@ -136,6 +136,15 @@ export function MemoryDbInspector({
 
   const tableReqRef = useRef(0);
   const analyticsReqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -243,7 +252,11 @@ export function MemoryDbInspector({
         JSON.stringify(row.rawJson ?? row, null, 2)
       );
       setCopiedRowId(row.id);
-      window.setTimeout(() => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
         setCopiedRowId((prev) => (prev === row.id ? null : prev));
       }, 1600);
     } catch {

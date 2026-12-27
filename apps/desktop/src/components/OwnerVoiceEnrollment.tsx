@@ -46,10 +46,11 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     initialStatus
   );
   const [captureMode, setCaptureMode] = useState<
-    "idle" | "enroll" | "test" | "saving"
+    "idle" | "starting" | "enroll" | "test" | "saving"
   >("idle");
   const captureModeRef = useRef(captureMode);
   captureModeRef.current = captureMode;
+  const mountedRef = useRef(true);
   const [promptIdx, setPromptIdx] = useState(() =>
     initialStatus ? initialStatus.sampleCount % OWNER_VOICE_PROMPTS.length : 0
   );
@@ -93,8 +94,11 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
 
   // Safety cleanup: never leave enrollment mic capture open if user skips or leaves onboarding.
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (
+        captureModeRef.current === "starting" ||
         captureModeRef.current === "enroll" ||
         captureModeRef.current === "test"
       ) {
@@ -112,6 +116,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
   );
 
   const handleStartEnroll = async () => {
+    if (captureModeRef.current !== "idle") return;
     if (!micGranted && onRequestMicPermission) {
       onRequestMicPermission();
       return;
@@ -120,14 +125,27 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     setFeedback(null);
     setTestResult(null);
     setLastSampleWav(null);
+    captureModeRef.current = "starting";
+    setCaptureMode("starting");
     try {
       await api.startOwnerVoiceCapture();
+      if (!mountedRef.current || captureModeRef.current !== "starting") {
+        if (typeof api.cancelOwnerVoiceCapture === "function") {
+          void Promise.resolve(api.cancelOwnerVoiceCapture()).catch(() => {});
+        }
+        return;
+      }
+      captureModeRef.current = "enroll";
       setCaptureMode("enroll");
     } catch (err) {
-      setFeedback({
-        text: err instanceof Error ? err.message : String(err),
-        tone: "err",
-      });
+      if (mountedRef.current) {
+        captureModeRef.current = "idle";
+        setCaptureMode("idle");
+        setFeedback({
+          text: err instanceof Error ? err.message : String(err),
+          tone: "err",
+        });
+      }
     }
   };
 
@@ -209,6 +227,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
   }, [captureMode, handleFinishTest]);
 
   const handleStartTest = async () => {
+    if (captureModeRef.current !== "idle") return;
     if (!micGranted && onRequestMicPermission) {
       onRequestMicPermission();
       return;
@@ -216,19 +235,33 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     wavPlayback.stop();
     setFeedback(null);
     setTestResult(null);
+    captureModeRef.current = "starting";
+    setCaptureMode("starting");
     try {
       await api.startOwnerVoiceCapture();
+      if (!mountedRef.current || captureModeRef.current !== "starting") {
+        if (typeof api.cancelOwnerVoiceCapture === "function") {
+          void Promise.resolve(api.cancelOwnerVoiceCapture()).catch(() => {});
+        }
+        return;
+      }
+      captureModeRef.current = "test";
       setCaptureMode("test");
     } catch (err) {
-      setFeedback({
-        text: err instanceof Error ? err.message : String(err),
-        tone: "err",
-      });
+      if (mountedRef.current) {
+        captureModeRef.current = "idle";
+        setCaptureMode("idle");
+        setFeedback({
+          text: err instanceof Error ? err.message : String(err),
+          tone: "err",
+        });
+      }
     }
   };
 
   const handleCancel = async () => {
     wavPlayback.stop();
+    captureModeRef.current = "idle";
     setCaptureMode("idle");
     try {
       await api.cancelOwnerVoiceCapture();
@@ -361,11 +394,11 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
               <button
                 type="button"
                 data-testid="owner-voice-record-btn"
-                disabled={captureMode === "saving"}
+                disabled={captureMode === "saving" || captureMode === "starting"}
                 onClick={() => void handleStartEnroll()}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25 disabled:opacity-40"
               >
-                {captureMode === "saving" ? (
+                {captureMode === "saving" || captureMode === "starting" ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
                 ) : (
                   <Mic className="h-3 w-3" />
@@ -373,9 +406,11 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
                 <span>
                   {captureMode === "saving"
                     ? "Saving voiceprint…"
-                    : !micGranted
-                      ? "Enable Microphone first"
-                      : `Record Sample ${Math.min(sampleCount + 1, targetSamples)}/${targetSamples}`}
+                    : captureMode === "starting"
+                      ? "Starting mic…"
+                      : !micGranted
+                        ? "Enable Microphone first"
+                        : `Record Sample ${Math.min(sampleCount + 1, targetSamples)}/${targetSamples}`}
                 </span>
               </button>
             )}
@@ -384,7 +419,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
               <button
                 type="button"
                 data-testid="owner-voice-test-btn"
-                disabled={captureMode === "saving"}
+                disabled={captureMode === "saving" || captureMode === "starting"}
                 onClick={() => void handleStartTest()}
                 className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/[0.05] px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
               >

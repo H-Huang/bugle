@@ -830,4 +830,61 @@ describe("MyDataTab", () => {
       document.querySelector('[data-setting-id="data-storage"]')
     ).not.toBeNull();
   });
+
+  it("disables all Clear buttons while a store clear is in flight and refreshes child viewers afterward", async () => {
+    const user = userEvent.setup();
+    let resolveClear!: (v: unknown) => void;
+    mockApi.clearMyDataStore.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveClear = resolve;
+        })
+    );
+
+    let current = makeSettings();
+    render(
+      <MyDataTab
+        draft={current}
+        commitDraft={(updater) => {
+          current = updater(current);
+        }}
+        highlightedSettingId={null}
+      />
+    );
+
+    const dashcamRow = await screen.findByTestId("mydata-store-dashcam");
+    const voiceRow = await screen.findByTestId("mydata-store-voiceDataset");
+    const initialWorkEpisodeCalls =
+      mockApi.listMyDataWorkEpisodes.mock.calls.length;
+
+    const dashcamClear = within(dashcamRow).getByRole("button", {
+      name: /^Clear$/i,
+    });
+    await user.click(dashcamClear);
+    await user.click(
+      within(dashcamRow).getByRole("button", { name: /Confirm\?/i })
+    );
+
+    // While dashcam is clearing, other store clear buttons must also be disabled.
+    expect(
+      within(voiceRow).getByRole("button", { name: /^Clear$/i })
+    ).toBeDisabled();
+
+    resolveClear({
+      ...SAMPLE_OVERVIEW,
+      totalBytes: 64 * 1024 * 1024,
+      stores: SAMPLE_OVERVIEW.stores.map((s) =>
+        s.id === "dashcam" ? { ...s, itemCount: 0, sizeBytes: 0 } : s
+      ),
+    });
+
+    await waitFor(() => {
+      expect(
+        mockApi.listMyDataWorkEpisodes.mock.calls.length
+      ).toBeGreaterThan(initialWorkEpisodeCalls);
+    });
+    expect(
+      within(voiceRow).getByRole("button", { name: /^Clear$/i })
+    ).not.toBeDisabled();
+  });
 });

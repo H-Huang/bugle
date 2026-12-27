@@ -651,14 +651,22 @@ export const WelcomeFlow = memo(function WelcomeFlow({
                 </div>
               </div>
               {ownerVoiceStatus?.enrolled ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-200">
+                <button
+                  type="button"
+                  data-testid="setup-voice-lock-toggle"
+                  onClick={() => setShowVoiceEnroll((v) => !v)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-200 transition hover:bg-emerald-500/22"
+                >
                   <Check className="h-2.5 w-2.5" />
                   <span>
                     {ownerVoiceStatus.sampleCount >= 3
                       ? "Ready"
                       : `${ownerVoiceStatus.sampleCount}/3`}
                   </span>
-                </span>
+                  {showVoiceEnroll && (
+                    <span className="text-emerald-300/80">· Hide</span>
+                  )}
+                </button>
               ) : (
                 <button
                   type="button"

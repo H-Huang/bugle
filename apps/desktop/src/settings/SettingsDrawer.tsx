@@ -1214,6 +1214,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     secretStatus.openai,
     secretStatus.anthropic,
     secretStatus.gemini,
+    secretStatus.openaiCompatible,
     fetchLiveProviderModels,
   ]);
 
