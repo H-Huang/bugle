@@ -172,6 +172,11 @@ pub(crate) async fn try_auto_route_fast_action(state: &AppState, raw_prompt: &st
     }
 
     let win = active_target_window(state);
+    // Never scan AX trees or auto-click inside password managers, Secure Event Input fields,
+    // incognito tabs, or privacy-blocked windows.
+    if check_target_window_privacy_blocked(state, win.as_ref()).is_some() {
+        return false;
+    }
     let app_name = win
         .as_ref()
         .map(|w| w.app_name.clone())
@@ -303,16 +308,7 @@ pub(crate) async fn handle_fast_action_prompt(
 ) -> bool {
     let started = Instant::now();
     let win = active_target_window(&state);
-    let privacy = state.settings.read().privacy.clone();
-    let privacy_block_reason = if perception::is_secure_event_input_enabled() {
-        Some("Secure Event Input active (password or protected field)".to_string())
-    } else if let Some(reason) = state.focused_window_redaction.read().clone() {
-        Some(reason)
-    } else {
-        win.as_ref()
-            .and_then(|w| context_engine::PrivacyGuard::check(w, &privacy))
-    };
-    if let Some(reason) = privacy_block_reason {
+    if let Some(reason) = check_target_window_privacy_blocked(&state, win.as_ref()) {
         let mut card = HudCard::new(
             "Fast Action · Paused for privacy",
             None,

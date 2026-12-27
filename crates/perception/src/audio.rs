@@ -1006,6 +1006,12 @@ fn audio_thread_loop(
                 dev_ring_len_samples.store(dev_ring.len() as u32, Ordering::Relaxed);
             }
         }
+        // Prevent a long non-streaming recording from permanently pinning tens of MB in
+        // `drain_scratch` after `std::mem::swap`.
+        if scratch.capacity() > 262_144 {
+            scratch.clear();
+            scratch.shrink_to(16_384);
+        }
     };
 
     loop {
@@ -1019,7 +1025,7 @@ fn audio_thread_loop(
             Ordering::Relaxed,
         );
 
-        let cmd_res = if (vad_enabled || dev_ring_active) && !manual_ptt_active {
+        let cmd_res = if vad_enabled || dev_ring_active || manual_ptt_active {
             let wait = next_vad_tick.saturating_duration_since(std::time::Instant::now());
             rx.recv_timeout(wait)
         } else {
@@ -1582,7 +1588,16 @@ fn audio_thread_loop(
                             &mut vad_chunk_16k,
                         );
                         if !vad_chunk_16k.is_empty() {
-                            vad_hpf.process_in_place(&mut vad_chunk_16k);
+                            // Keep raw pre-HPF audio in `dev_ring` and `vad_chunker` (matching the
+                            // main VAD tick invariant) because `process_mic_pcm_with_tracker` below
+                            // runs a single HPF pass over the full drained utterance.
+                            if dev_ring.is_enabled()
+                                && !dev_ring_privacy_paused.load(Ordering::Relaxed)
+                            {
+                                dev_ring.push_f32(&vad_chunk_16k);
+                                dev_ring_len_samples
+                                    .store(dev_ring.len() as u32, Ordering::Relaxed);
+                            }
                             vad_chunker.append_tail_if_capturing(&vad_chunk_16k);
                         }
                     }
@@ -1757,12 +1772,29 @@ fn audio_thread_loop(
                 let now_ms = boot_instant.elapsed().as_millis() as u64;
 
                 // Auto-recover microphone stream after OS sleep/wake, USB unplug, or Bluetooth
-                // HFP<->A2DP profile switch (e.g. AirPods joining a Zoom/Meet call).
+                // HFP<->A2DP profile switch (e.g. AirPods joining a Zoom/Meet call), including
+                // during active `manual_ptt_active` sessions so live dictation never wedges deaf.
                 let stream_dead = active_stream.as_ref().map(|s| !s.is_alive()).unwrap_or(true);
-                if (vad_enabled || dev_ring_active) && stream_dead {
+                if (vad_enabled || dev_ring_active || manual_ptt_active) && stream_dead {
                     if active_stream.is_some() {
                         tracing::warn!("microphone input stream stopped unexpectedly; scheduling recovery");
-                        if vad_enabled {
+                        if manual_ptt_active {
+                            let effective_sr = active_stream
+                                .as_ref()
+                                .map(|s| s.effective_sample_rate(sample_rate))
+                                .unwrap_or(sample_rate);
+                            flush_ptt_tail(
+                                &buffer,
+                                &mut drain_scratch,
+                                &mut ptt_pcm_16k,
+                                &mut dev_ring,
+                                dev_ring_privacy_paused.load(Ordering::Relaxed),
+                                &dev_ring_len_samples,
+                                effective_sr,
+                                channels,
+                                true,
+                            );
+                        } else if vad_enabled {
                             if let Some(mut pcm_16k) =
                                 vad_chunker.drain_remaining(TARGET_SAMPLE_RATE, 1)
                             {
@@ -1890,6 +1922,29 @@ fn audio_thread_loop(
                     continue;
                 }
                 mic_recovery.on_healthy_tick(now_ms);
+
+                // While `manual_ptt_active` is running (including non-streaming PTT sessions
+                // without periodic `SnapshotPcm*` callers), drain the producer buffer into
+                // `ptt_pcm_16k` + `dev_ring` on each tick so `buffer` never hits the 12M drop cap,
+                // then skip idle VAD/hot-swap work.
+                if manual_ptt_active {
+                    let effective_sr = active_stream
+                        .as_ref()
+                        .map(|s| s.effective_sample_rate(sample_rate))
+                        .unwrap_or(sample_rate);
+                    flush_ptt_tail(
+                        &buffer,
+                        &mut drain_scratch,
+                        &mut ptt_pcm_16k,
+                        &mut dev_ring,
+                        dev_ring_privacy_paused.load(Ordering::Relaxed),
+                        &dev_ring_len_samples,
+                        effective_sr,
+                        channels,
+                        false,
+                    );
+                    continue;
+                }
 
                 // When following "System Default" (`selected_device.is_none()`) and strictly idle
                 // (not recording PTT or mid-speech), probe every 2s so plugging in a USB mic or

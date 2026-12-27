@@ -900,9 +900,12 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                 maybe_ev = interaction_rx.recv() => {
                     if let Some(first_ev) = maybe_ev {
                         // Process every friction key signal individually (never coalesce away
-                        // rapid Backspace bursts), while still coalescing navigation bursts
-                        // (clicks / app switches / shortcuts) so rapid double-clicks trigger once.
+                        // rapid Backspace bursts), while keeping navigation events (`Click` /
+                        // `AppSwitch` / `Shortcut` / `ManualReturn`) and Anchor Pill pointer
+                        // events (`MouseUp` / `RightClick`) in separate slots so a `MouseUp`
+                        // arriving 50ms after `Click` never overwrites `Click` (or vice versa).
                         let mut nav_ev: Option<perception::InteractionEvent> = None;
+                        let mut pill_ev: Option<perception::InteractionEvent> = None;
                         let mut inspect_ev = |ev: perception::InteractionEvent| {
                             match ev.kind {
                                 InteractionKind::BackspaceOrUndo | InteractionKind::ManualReturn => {
@@ -910,6 +913,9 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                     if ev.kind == InteractionKind::ManualReturn {
                                         nav_ev = Some(ev);
                                     }
+                                }
+                                InteractionKind::MouseUp | InteractionKind::RightClick => {
+                                    pill_ev = Some(ev);
                                 }
                                 _ => {
                                     nav_ev = Some(ev);
@@ -919,6 +925,28 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                         inspect_ev(first_ev);
                         while let Ok(newer) = interaction_rx.try_recv() {
                             inspect_ev(newer);
+                        }
+
+                        if let Some(ev) = pill_ev {
+                            match ev.kind {
+                                InteractionKind::MouseUp => {
+                                    crate::anchor_pill::on_mouse_up(
+                                        &state,
+                                        ev.x,
+                                        ev.y,
+                                        current_redacted,
+                                    );
+                                }
+                                InteractionKind::RightClick => {
+                                    crate::anchor_pill::on_right_click(
+                                        &state,
+                                        ev.x,
+                                        ev.y,
+                                        current_redacted,
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
 
                         if let Some(ev) = nav_ev {
@@ -974,23 +1002,9 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                     );
                                     run_now = true;
                                 }
-                                InteractionKind::MouseUp => {
-                                    crate::anchor_pill::on_mouse_up(
-                                        &state,
-                                        ev.x,
-                                        ev.y,
-                                        current_redacted,
-                                    );
-                                }
-                                InteractionKind::RightClick => {
-                                    crate::anchor_pill::on_right_click(
-                                        &state,
-                                        ev.x,
-                                        ev.y,
-                                        current_redacted,
-                                    );
-                                }
-                                InteractionKind::BackspaceOrUndo => {}
+                                InteractionKind::MouseUp
+                                | InteractionKind::RightClick
+                                | InteractionKind::BackspaceOrUndo => {}
                             }
                         }
                     } else {
@@ -1481,13 +1495,11 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                                 std::process::id(),
                                 st_bg.call_mode_active.load(Ordering::Relaxed),
                             );
-                            let privacy_blocked = st_bg.focused_window_redaction.read().is_some()
-                                || perception::is_secure_event_input_enabled()
-                                || context_engine::PrivacyGuard::check(
-                                    &target_win,
-                                    &st_bg.settings.read().privacy,
-                                )
-                                .is_some();
+                            let privacy_blocked = check_target_window_privacy_blocked(
+                                &st_bg,
+                                Some(&target_win),
+                            )
+                            .is_some();
                             let ask_app_label = target_win.app_name.trim().to_string();
                             show_window(&app_bg);
                             let live = if force_ask_hud || privacy_blocked {

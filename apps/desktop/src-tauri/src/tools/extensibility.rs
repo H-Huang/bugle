@@ -77,7 +77,23 @@ impl ToolProcessSupervisor {
 
     pub fn stop_tool(&self, state: &AppState, tool_id: &str) {
         if let Some(mut entry) = self.children.lock().remove(tool_id) {
+            #[cfg(unix)]
+            if let Some(pid) = entry.child.id() {
+                if pid > 0 && pid <= i32::MAX as u32 {
+                    extern "C" {
+                        fn kill(pid: i32, sig: i32) -> i32;
+                    }
+                    const SIGKILL: i32 = 9;
+                    // SAFETY: Tier-2 process tools are spawned in their own process group via
+                    // `process_group(0)`, so signalling `-pgid` terminates orphaned grandchildren
+                    // spawned by wrapper shells/Node/Python tools.
+                    unsafe {
+                        let _ = kill(-(pid as i32), SIGKILL);
+                    }
+                }
+            }
             let _ = entry.child.start_kill();
+            let _ = entry.child.try_wait();
         }
         state.tool_tokens.revoke(tool_id);
         let (released, transition) = state.transcription_leases.release_all_for_owner(tool_id);
@@ -744,23 +760,16 @@ pub fn create_starter_tool(state: State<'_, AppState>) -> Result<Vec<InstalledTo
     let tool_dir = state.tool_registry.tools_dir().join("action-items");
     std::fs::create_dir_all(&tool_dir)
         .map_err(|e| format!("failed to create starter tool dir: {e}"))?;
-    std::fs::write(tool_dir.join("tool.json"), starter_action_items_tool_json())
+    let starter_json = starter_action_items_tool_json();
+    std::fs::write(tool_dir.join("tool.json"), &starter_json)
         .map_err(|e| format!("failed to write starter tool.json: {e}"))?;
 
-    // Load once to compute the canonical security hash of the newly created starter manifest.
-    let mut enabled_preview: HashSet<String> = state
-        .settings
-        .read()
-        .enabled_tools
-        .iter()
-        .cloned()
-        .collect();
-    enabled_preview.insert("starter.action-items".to_string());
-    let _ = state.tool_registry.reload_from_disk(&enabled_preview);
-    let starter_hash = state
-        .tool_registry
-        .get("starter.action-items")
-        .map(|t| hud_sdk::tool_manifest_security_hash(&t.manifest));
+    // Compute the canonical security hash directly from the newly written starter manifest
+    // without calling unverified `reload_from_disk` on the live shared tool registry (which would
+    // temporarily expose tampered/unpinned disk tools as enabled).
+    let starter_manifest: hud_sdk::ToolManifest = serde_json::from_str(&starter_json)
+        .map_err(|e| format!("failed to parse starter tool.json: {e}"))?;
+    let starter_hash = Some(hud_sdk::tool_manifest_security_hash(&starter_manifest));
 
     let updated_settings = {
         let mut s = state.settings.write();

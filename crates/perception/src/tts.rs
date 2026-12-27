@@ -892,7 +892,17 @@ impl SpeechStreamChunker {
         if flush_all {
             Some(s.len())
         } else if s.len() >= 260 {
-            s.rfind(char::is_whitespace).map(|idx| idx + 1)
+            s.char_indices()
+                .rev()
+                .find(|(_, ch)| ch.is_whitespace())
+                .map(|(idx, ch)| idx + ch.len_utf8())
+                .or_else(|| {
+                    let mut cut = 260.min(s.len());
+                    while cut > 0 && !s.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    (cut > 0).then_some(cut)
+                })
         } else {
             None
         }
@@ -971,5 +981,27 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.5).abs() < 1e-4);
         assert!((out[1] + 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn stream_chunker_handles_multibyte_whitespace_and_unspaced_long_text_without_panicking() {
+        let mut chunker = SpeechStreamChunker::new();
+        // Multi-byte NBSP (\u{00A0}) and ideographic space (\u{3000}) past the 260-byte threshold.
+        let nbsp_text = format!("{}\u{00A0}tail\u{3000}end", "a".repeat(262));
+        let chunks = chunker.push_delta(&nbsp_text);
+        assert!(
+            !chunks.is_empty(),
+            "should split cleanly on multi-byte whitespace without panicking"
+        );
+        let mut rest = chunker.finish();
+        assert!(!rest.is_empty());
+
+        // Unspaced multi-byte CJK text past 260 bytes should split on a valid UTF-8 char boundary.
+        let mut cjk_chunker = SpeechStreamChunker::new();
+        let long_cjk = "漢".repeat(100); // 300 bytes, zero whitespace
+        let cjk_chunks = cjk_chunker.push_delta(&long_cjk);
+        assert!(!cjk_chunks.is_empty());
+        rest = cjk_chunker.finish();
+        assert!(!rest.is_empty());
     }
 }

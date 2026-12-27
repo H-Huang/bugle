@@ -526,6 +526,53 @@ pub(crate) fn scrub_window_if_redacted(
     (win, reason)
 }
 
+/// Returns `true` when browser URL / private-browsing inspection is required for privacy checks.
+#[inline]
+pub(crate) fn privacy_needs_browser_metadata(privacy: &shared_types::PrivacyConfig) -> bool {
+    !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito
+}
+
+/// Centralized privacy/security gate shared across dictation, Fast Action, prompt routing,
+/// and card paste actions. Checks macOS Secure Event Input, the live poller's redaction state,
+/// and `PrivacyGuard::check` against the provided target window.
+pub(crate) fn check_target_window_privacy_blocked(
+    state: &AppState,
+    win: Option<&shared_types::ActiveWindowInfo>,
+) -> Option<String> {
+    if perception::is_secure_event_input_enabled() {
+        return Some("Secure Event Input active (password or protected field)".to_string());
+    }
+    if let Some(reason) = state.focused_window_redaction.read().clone() {
+        return Some(reason);
+    }
+    let privacy = state.settings.read().privacy.clone();
+    win.and_then(|w| context_engine::PrivacyGuard::check(w, &privacy))
+}
+
+/// Resolves an external (non-self) target window when the user clicked inside Bugle's own HUD
+/// window (so `inspect_focused_window_basic()` returns our own PID).
+pub(crate) fn resolve_external_target_window(
+    live_win: shared_types::ActiveWindowInfo,
+    cached_focused: Option<shared_types::ActiveWindowInfo>,
+    recent_windows: &[shared_types::ActiveWindowInfo],
+    own_pid: u32,
+) -> Option<shared_types::ActiveWindowInfo> {
+    let is_self = |w: &shared_types::ActiveWindowInfo| {
+        w.pid == Some(own_pid)
+            || w.app_name.trim().is_empty()
+            || shared_types::brand::is_self_app_name(&w.app_name)
+    };
+    if !is_self(&live_win) {
+        return Some(live_win);
+    }
+    if let Some(cached) = cached_focused {
+        if !is_self(&cached) {
+            return Some(cached);
+        }
+    }
+    recent_windows.iter().find(|w| !is_self(w)).cloned()
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) const PASTE_SHORTCUT_LABEL: &str = "⌘V";
 #[cfg(not(target_os = "macos"))]
@@ -651,5 +698,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn privacy_needs_browser_metadata_respects_incognito_even_without_url_patterns() {
+        let mut privacy = shared_types::PrivacyConfig::default();
+        privacy.blocked_url_patterns.clear();
+        privacy.pause_on_incognito = false;
+        assert!(!privacy_needs_browser_metadata(&privacy));
+
+        privacy.pause_on_incognito = true;
+        assert!(privacy_needs_browser_metadata(&privacy));
+
+        privacy.pause_on_incognito = false;
+        privacy.blocked_url_patterns.push("bank.example.com".to_string());
+        assert!(privacy_needs_browser_metadata(&privacy));
+    }
+
+    #[test]
+    fn resolve_external_target_window_skips_self_pid_and_falls_back_to_external() {
+        let own_pid = 4242;
+        let self_win = shared_types::ActiveWindowInfo {
+            app_name: "Bugle".to_string(),
+            pid: Some(own_pid),
+            ..Default::default()
+        };
+        let cached_ext = shared_types::ActiveWindowInfo {
+            app_name: "Google Chrome".to_string(),
+            window_title: "Docs".to_string(),
+            pid: Some(1001),
+            ..Default::default()
+        };
+        let recent_ext = shared_types::ActiveWindowInfo {
+            app_name: "Cursor".to_string(),
+            window_title: "main.rs".to_string(),
+            pid: Some(1002),
+            ..Default::default()
+        };
+
+        // Live external window wins directly.
+        let picked = resolve_external_target_window(
+            cached_ext.clone(),
+            Some(recent_ext.clone()),
+            &[recent_ext.clone()],
+            own_pid,
+        );
+        assert_eq!(picked.as_ref().map(|w| w.app_name.as_str()), Some("Google Chrome"));
+
+        // Self live window falls back to cached external window.
+        let picked = resolve_external_target_window(
+            self_win.clone(),
+            Some(cached_ext.clone()),
+            &[recent_ext.clone()],
+            own_pid,
+        );
+        assert_eq!(picked.as_ref().map(|w| w.app_name.as_str()), Some("Google Chrome"));
+
+        // Self live + self cached falls back to recent external window.
+        let picked = resolve_external_target_window(
+            self_win.clone(),
+            Some(self_win.clone()),
+            &[self_win.clone(), recent_ext.clone()],
+            own_pid,
+        );
+        assert_eq!(picked.as_ref().map(|w| w.app_name.as_str()), Some("Cursor"));
+
+        // All self -> None.
+        let picked = resolve_external_target_window(self_win.clone(), Some(self_win.clone()), &[self_win], own_pid);
+        assert!(picked.is_none());
     }
 }
