@@ -9,14 +9,6 @@ import {
 } from "react";
 import { BRAND } from "./lib/brand";
 import {
-  buildHudHelpCardActions,
-  buildHudHelpCardMarkdown,
-  getHudQuickToggleSpec,
-  matchHudFeatureHelp,
-  parseHudHelpActionPayload,
-} from "./lib/hudFeatureHelp";
-import { SETTINGS_SEARCH_INDEX } from "./settings/settingsIndex";
-import {
   AlertTriangle,
   AppWindow,
   Bookmark,
@@ -42,10 +34,6 @@ import {
   X,
 } from "lucide-react";
 import { HudCardItem } from "./cards/HudCardItem";
-import {
-  AmbientInsightCard,
-  AmbientSuggestionStrip,
-} from "./components/AmbientInsightCard";
 import { AutoSendRing } from "./components/AutoSendRing";
 import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
 import { setAudioLevel } from "./lib/audioLevelStore";
@@ -117,6 +105,16 @@ const LazyTranscriptDrawer = lazy(() =>
 const LazyWelcomeFlow = lazy(() =>
   import("./components/WelcomeFlow").then((m) => ({
     default: m.WelcomeFlow,
+  }))
+);
+const LazyAmbientInsightCard = lazy(() =>
+  import("./components/AmbientInsightCard").then((m) => ({
+    default: m.AmbientInsightCard,
+  }))
+);
+const LazyAmbientSuggestionStrip = lazy(() =>
+  import("./components/AmbientInsightCard").then((m) => ({
+    default: m.AmbientSuggestionStrip,
   }))
 );
 const LazyTranscriptInspector = lazy(
@@ -300,6 +298,8 @@ export default function App() {
   const modeReqIdRef = useRef(0);
   const inspectReqIdRef = useRef(0);
   const settingsRef = useRef<AppSettings | null>(null);
+  const focusedWindowRef = useRef<ActiveWindowInfo | null>(null);
+  focusedWindowRef.current = focusedWindow;
   const isMacPlatform = detectIsMac(permissions?.platform);
   const isMacPlatformRef = useRef<boolean>(isMacPlatform);
   const focusedWindowRedactedRef = useRef(false);
@@ -1977,7 +1977,12 @@ export default function App() {
     ) => {
       try {
         if (!opts?.bypassHudHelp && !contextOverride && text?.trim()) {
-          const help = matchHudFeatureHelp(text, settings, focusedWindow?.appName);
+          const { matchHudFeatureHelp } = await import("./lib/hudFeatureHelp");
+          const help = matchHudFeatureHelp(
+            text,
+            settingsRef.current,
+            focusedWindowRef.current?.appName
+          );
           if (help) {
             setCards((prev) => [help.card, ...prev].slice(0, 40));
             return;
@@ -1997,7 +2002,7 @@ export default function App() {
         throw err;
       }
     },
-    [focusedWindow?.appName, formatFlaggedContext, notify, settings]
+    [formatFlaggedContext, notify]
   );
 
   const handleCopyAgentBrief = useCallback(
@@ -2532,80 +2537,92 @@ export default function App() {
 
   const handleCardAction = useCallback(
     async (card: HudCard, action: HudCardAction) => {
-      const helpAction = parseHudHelpActionPayload(action.payload);
-      if (helpAction) {
-        if (helpAction.kind === "open") {
-          setSettingsInitialTab(helpAction.tab);
-          setSettingsInitialSettingId(helpAction.settingId);
-          setSettingsJumpNonce((n) => n + 1);
-          setShowSettings(true);
-          return;
-        }
-        if (helpAction.kind === "toggle") {
-          if (!settings) return;
-          const spec = getHudQuickToggleSpec(helpAction.settingId);
-          if (!spec) return;
-          const prevSettings = settings;
-          const updated = spec.apply(prevSettings, helpAction.nextValue);
-          const seq = ++saveSettingsSeqRef.current;
-          setSettings(updated);
-          try {
-            const saved = await api.updateSettings(updated);
-            if (seq === saveSettingsSeqRef.current) {
-              setSettings(saved);
-            }
-            const matchIds = Array.isArray(card.metadata?.hudHelpMatchIds)
-              ? (card.metadata?.hudHelpMatchIds as string[])
-              : [helpAction.settingId];
-            const rebuiltMatches = matchIds
-              .map((id) => SETTINGS_SEARCH_INDEX.find((e) => e.id === id))
-              .filter((e): e is (typeof SETTINGS_SEARCH_INDEX)[number] => Boolean(e))
-              .map((entry) => ({
-                entry,
-                score: 10,
-                currentValueLabel: null,
-                toggleSpec: getHudQuickToggleSpec(entry.id),
-              }));
-            const origPrompt =
-              typeof card.metadata?.hudHelpPrompt === "string"
-                ? card.metadata.hudHelpPrompt
-                : "";
-            if (rebuiltMatches.length > 0) {
-              setCards((prev) =>
-                prev.map((c) =>
-                  c.id === card.id
-                    ? {
-                        ...c,
-                        markdown: buildHudHelpCardMarkdown(rebuiltMatches, saved),
-                        actions: buildHudHelpCardActions(
-                          rebuiltMatches[0],
-                          null,
-                          origPrompt,
-                          saved
-                        ),
-                        updatedAt: new Date().toISOString(),
-                      }
-                    : c
-                )
-              );
-            }
-            notify(
-              `${spec.label} turned ${helpAction.nextValue ? "on" : "off"}`
-            );
-          } catch (err) {
-            if (seq === saveSettingsSeqRef.current) {
-              setSettings(prevSettings);
-            }
-            notify(`Failed to update ${spec.label}: ${String(err)}`);
+      if (action.payload?.startsWith("hud-help:")) {
+        const hudHelpMod = await import("./lib/hudFeatureHelp");
+        const helpAction = hudHelpMod.parseHudHelpActionPayload(action.payload);
+        if (helpAction) {
+          if (helpAction.kind === "open") {
+            setSettingsInitialTab(helpAction.tab);
+            setSettingsInitialSettingId(helpAction.settingId);
+            setSettingsJumpNonce((n) => n + 1);
+            setShowSettings(true);
+            return;
           }
-          return;
-        }
-        if (helpAction.kind === "askScreen") {
-          setCards((prev) => prev.filter((c) => c.id !== card.id));
-          await handleSubmitPrompt(helpAction.prompt, null, {
-            bypassHudHelp: true,
-          });
-          return;
+          if (helpAction.kind === "toggle") {
+            const currentSettings = settingsRef.current;
+            if (!currentSettings) return;
+            const spec = hudHelpMod.getHudQuickToggleSpec(helpAction.settingId);
+            if (!spec) return;
+            const prevSettings = currentSettings;
+            const updated = spec.apply(prevSettings, helpAction.nextValue);
+            const seq = ++saveSettingsSeqRef.current;
+            setSettings(updated);
+            try {
+              const saved = await api.updateSettings(updated);
+              if (seq === saveSettingsSeqRef.current) {
+                setSettings(saved);
+              }
+              const { SETTINGS_SEARCH_INDEX } = await import(
+                "./settings/settingsIndex"
+              );
+              const matchIds = Array.isArray(card.metadata?.hudHelpMatchIds)
+                ? (card.metadata?.hudHelpMatchIds as string[])
+                : [helpAction.settingId];
+              const rebuiltMatches = matchIds
+                .map((id) => SETTINGS_SEARCH_INDEX.find((e) => e.id === id))
+                .filter((e): e is (typeof SETTINGS_SEARCH_INDEX)[number] =>
+                  Boolean(e)
+                )
+                .map((entry) => ({
+                  entry,
+                  score: 10,
+                  currentValueLabel: null,
+                  toggleSpec: hudHelpMod.getHudQuickToggleSpec(entry.id),
+                }));
+              const origPrompt =
+                typeof card.metadata?.hudHelpPrompt === "string"
+                  ? card.metadata.hudHelpPrompt
+                  : "";
+              if (rebuiltMatches.length > 0) {
+                setCards((prev) =>
+                  prev.map((c) =>
+                    c.id === card.id
+                      ? {
+                          ...c,
+                          markdown: hudHelpMod.buildHudHelpCardMarkdown(
+                            rebuiltMatches,
+                            saved
+                          ),
+                          actions: hudHelpMod.buildHudHelpCardActions(
+                            rebuiltMatches[0],
+                            null,
+                            origPrompt,
+                            saved
+                          ),
+                          updatedAt: new Date().toISOString(),
+                        }
+                      : c
+                  )
+                );
+              }
+              notify(
+                `${spec.label} turned ${helpAction.nextValue ? "on" : "off"}`
+              );
+            } catch (err) {
+              if (seq === saveSettingsSeqRef.current) {
+                setSettings(prevSettings);
+              }
+              notify(`Failed to update ${spec.label}: ${String(err)}`);
+            }
+            return;
+          }
+          if (helpAction.kind === "askScreen") {
+            setCards((prev) => prev.filter((c) => c.id !== card.id));
+            await handleSubmitPrompt(helpAction.prompt, null, {
+              bypassHudHelp: true,
+            });
+            return;
+          }
         }
       }
       if (action.kind === "copy") {
@@ -2627,7 +2644,7 @@ export default function App() {
         notify(String(err));
       }
     },
-    [handleSubmitPrompt, handleToggleVoice, notify, settings]
+    [handleSubmitPrompt, handleToggleVoice, notify]
   );
 
   const handleSpeakCard = useCallback(
@@ -4023,12 +4040,14 @@ export default function App() {
 
         {/* Compact Ambient Pill Strip — unified reading-context suggestion inside Main HUD */}
         {showCompactAmbientStrip && ambientSuggestion && (
-          <AmbientSuggestionStrip
-            variant="compact"
-            payload={ambientSuggestion}
-            onOpen={handleOpenAmbientSuggestion}
-            onDismiss={handleDismissAmbientInsight}
-          />
+          <Suspense fallback={null}>
+            <LazyAmbientSuggestionStrip
+              variant="compact"
+              payload={ambientSuggestion}
+              onOpen={handleOpenAmbientSuggestion}
+              onDismiss={handleDismissAmbientInsight}
+            />
+          </Suspense>
         )}
 
         {/* High-Contrast 2-Column Keyboard Shortcuts Panel (toggled by ⌥/ or holding ⌥) */}
@@ -4692,22 +4711,26 @@ export default function App() {
                   ) : (
                     <>
                   {showExpandedAmbientInsight && ambientSuggestion && (
-                    <AmbientInsightCard
-                      payload={ambientSuggestion}
-                      onAsk={handleAskAmbientInsight}
-                      onCollapseToPill={() => void handleCollapseAmbientInsight()}
-                      onDismiss={handleDismissAmbientInsight}
-                      onSendToHud={handleSendAmbientToHud}
-                      onCopy={(text) => api.copyToClipboard(text)}
-                    />
+                    <Suspense fallback={null}>
+                      <LazyAmbientInsightCard
+                        payload={ambientSuggestion}
+                        onAsk={handleAskAmbientInsight}
+                        onCollapseToPill={() => void handleCollapseAmbientInsight()}
+                        onDismiss={handleDismissAmbientInsight}
+                        onSendToHud={handleSendAmbientToHud}
+                        onCopy={(text) => api.copyToClipboard(text)}
+                      />
+                    </Suspense>
                   )}
                   {showExpandedAmbientBanner && ambientSuggestion && (
-                    <AmbientSuggestionStrip
-                      variant="banner"
-                      payload={ambientSuggestion}
-                      onOpen={handleOpenAmbientSuggestion}
-                      onDismiss={handleDismissAmbientInsight}
-                    />
+                    <Suspense fallback={null}>
+                      <LazyAmbientSuggestionStrip
+                        variant="banner"
+                        payload={ambientSuggestion}
+                        onOpen={handleOpenAmbientSuggestion}
+                        onDismiss={handleDismissAmbientInsight}
+                      />
+                    </Suspense>
                   )}
                   {modeCards.length === 0 && !showExpandedAmbientInsight ? (
                     <div className="flex h-full flex-col items-center justify-center px-4 text-center">

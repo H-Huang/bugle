@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   Brain,
@@ -22,9 +22,16 @@ import type {
   MyDataTimelineItem,
 } from "../types";
 import { SettingCard, SettingRow, ToggleSwitch } from "./controls";
-import { AccountOptInCard } from "./AccountOptInCard";
-import { MemoryDbInspector } from "./MemoryDbInspector";
-import { WorkTracesViewer } from "./WorkTracesViewer";
+
+const LazyAccountOptInCard = lazy(() =>
+  import("./AccountOptInCard").then((m) => ({ default: m.AccountOptInCard }))
+);
+const LazyMemoryDbInspector = lazy(() =>
+  import("./MemoryDbInspector").then((m) => ({ default: m.MemoryDbInspector }))
+);
+const LazyWorkTracesViewer = lazy(() =>
+  import("./WorkTracesViewer").then((m) => ({ default: m.WorkTracesViewer }))
+);
 
 type TimelineFilter = "all" | "voice" | "training" | "screen" | "activity";
 
@@ -688,24 +695,30 @@ export function MyDataTab({
       </SettingCard>
 
       {/* Account-Gated Opt-In Trace Sharing & Scrubbed Export */}
-      <AccountOptInCard
-        draft={draft}
-        commitDraft={commitDraft}
-        onOpenPath={(p) => void handleOpenPath(p)}
-        refreshSignal={refreshTick + accountPreviewTick}
-      />
+      <Suspense fallback={null}>
+        <LazyAccountOptInCard
+          draft={draft}
+          commitDraft={commitDraft}
+          onOpenPath={(p) => void handleOpenPath(p)}
+          refreshSignal={refreshTick + accountPreviewTick}
+        />
+      </Suspense>
 
       {/* Structured Work Episodes & Ordered Event Traces */}
-      <WorkTracesViewer
-        refreshSignal={refreshTick}
-        onShareStateChanged={() => setAccountPreviewTick((t) => t + 1)}
-      />
+      <Suspense fallback={null}>
+        <LazyWorkTracesViewer
+          refreshSignal={refreshTick}
+          onShareStateChanged={() => setAccountPreviewTick((t) => t + 1)}
+        />
+      </Suspense>
 
       {/* Unified memory.db Friction Analytics & Table Explorer */}
-      <MemoryDbInspector
-        onOpenPath={(p) => void handleOpenPath(p)}
-        refreshSignal={refreshTick}
-      />
+      <Suspense fallback={null}>
+        <LazyMemoryDbInspector
+          onOpenPath={(p) => void handleOpenPath(p)}
+          refreshSignal={refreshTick}
+        />
+      </Suspense>
 
       {/* Searchable Interaction & Data Timeline */}
       <SettingCard
