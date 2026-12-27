@@ -38,6 +38,11 @@ const DESKTOP_BIN_NAME =
     ? "computer-hud-desktop.exe"
     : "computer-hud-desktop";
 const DESKTOP_BIN_PATH = path.join(TARGET_DIR, "debug", DESKTOP_BIN_NAME);
+const LLM_WORKER_BIN_NAME =
+  process.platform === "win32"
+    ? "computer-hud-llm.exe"
+    : "computer-hud-llm";
+const LLM_WORKER_BIN_PATH = path.join(TARGET_DIR, "debug", LLM_WORKER_BIN_NAME);
 const DEV_DYLIB_NAME =
   process.platform === "darwin"
     ? "libhud_dev_dylib.dylib"
@@ -52,6 +57,7 @@ let stopping = false;
 let currentChild = null; // legacy tauri-dev mode child
 let viteChild = null; // persistent Vite dev server
 let viteReadyPromise = null; // tracks in-flight persistent Vite startup
+let viteHealthTimer = null; // detects when an external/reused Vite dies
 let appChild = null; // currently running desktop binary
 let appStoppingForSwap = false;
 let buildChild = null; // currently running cargo build
@@ -545,51 +551,95 @@ async function waitForPort(host, port, timeoutMs = 20000) {
 }
 
 async function ensurePersistentVite() {
+  if (viteReadyPromise) {
+    return viteReadyPromise;
+  }
   if (await isPortListening(VITE_HOST, VITE_PORT)) {
-    log(
-      `Reusing existing Vite dev server on http://${VITE_HOST}:${VITE_PORT} (HMR stays hot across Rust rebuilds).`
-    );
+    if (!viteChild) {
+      log(
+        `Reusing existing Vite dev server on http://${VITE_HOST}:${VITE_PORT} (HMR stays hot across Rust rebuilds).`
+      );
+    }
     return;
   }
 
-  log(`Starting persistent Vite dev server on http://${VITE_HOST}:${VITE_PORT}...`);
-  const child = spawn("pnpm", ["--filter", "desktop", "dev"], {
-    cwd: ROOT_DIR,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: process.env,
-    ...DETACHED_OPT,
-  });
-  viteChild = child;
+  const startPromise = (async () => {
+    log(`Starting persistent Vite dev server on http://${VITE_HOST}:${VITE_PORT}...`);
+    const child = spawn("pnpm", ["--filter", "desktop", "dev"], {
+      cwd: ROOT_DIR,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: process.env,
+      ...DETACHED_OPT,
+    });
+    viteChild = child;
 
-  child.stdout.on("data", (chunk) => process.stdout.write(chunk));
-  child.stderr.on("data", (chunk) => process.stderr.write(chunk));
-  child.on("close", (code, signal) => {
-    if (viteChild === child) viteChild = null;
-    if (!stopping) {
+    child.stdout.on("data", (chunk) => process.stdout.write(chunk));
+    child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+    child.on("close", (code, signal) => {
+      if (viteChild === child) viteChild = null;
+      if (!stopping) {
+        log(
+          `Persistent Vite exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}); restarting in 2s...`
+        );
+        setTimeout(() => {
+          if (!stopping && !viteChild) {
+            ensurePersistentVite().catch((err) =>
+              log(`Failed to restart Vite: ${err.message}`)
+            );
+          }
+        }, 2000);
+      }
+    });
+    child.on("error", (err) => {
+      log(`Failed to start Vite dev server: ${err.message}`);
+    });
+
+    const ready = await waitForPort(VITE_HOST, VITE_PORT, 25000);
+    if (ready) {
+      log(`Vite dev server ready on http://${VITE_HOST}:${VITE_PORT}.`);
+    } else {
       log(
-        `Persistent Vite exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}); restarting in 2s...`
+        `Warning: Vite did not open port ${VITE_PORT} within 25s — continuing Rust build anyway.`
       );
-      setTimeout(() => {
-        if (!stopping && !viteChild) {
-          ensurePersistentVite().catch((err) =>
-            log(`Failed to restart Vite: ${err.message}`)
-          );
-        }
-      }, 2000);
+    }
+  })().finally(() => {
+    if (viteReadyPromise === startPromise) {
+      viteReadyPromise = null;
     }
   });
-  child.on("error", (err) => {
-    log(`Failed to start Vite dev server: ${err.message}`);
-  });
 
-  const ready = await waitForPort(VITE_HOST, VITE_PORT, 25000);
-  if (ready) {
-    log(`Vite dev server ready on http://${VITE_HOST}:${VITE_PORT}.`);
-  } else {
+  viteReadyPromise = startPromise;
+  return startPromise;
+}
+
+/**
+ * Watches port `VITE_PORT` when `dev-watch` reused an externally-started Vite server
+ * (so we have no `viteChild.on("close")` listener). If that external Vite disappears,
+ * restart a managed Vite server immediately and bounce the desktop binary so its
+ * WebView doesn't stay stuck on a blank `Connection refused` page.
+ */
+function startViteHealthWatchdog() {
+  if (viteHealthTimer) return;
+  viteHealthTimer = setInterval(async () => {
+    if (stopping || viteChild || viteReadyPromise) return;
+    if (await isPortListening(VITE_HOST, VITE_PORT)) return;
     log(
-      `Warning: Vite did not open port ${VITE_PORT} within 25s — continuing Rust build anyway.`
+      `External Vite dev server on http://${VITE_HOST}:${VITE_PORT} stopped responding — starting managed Vite...`
     );
-  }
+    try {
+      await ensurePersistentVite();
+      if (!stopping && appChild && !buildChild && (await isPortListening(VITE_HOST, VITE_PORT))) {
+        log("Reloading desktop binary so WebView reconnects to fresh Vite server...");
+        await stopAppGracefully();
+        if (!stopping && !buildChild) {
+          launchDesktopBinary();
+        }
+      }
+    } catch (err) {
+      log(`Failed to recover Vite dev server: ${err.message}`);
+    }
+  }, 4000);
+  viteHealthTimer.unref?.();
 }
 
 function isIgnoredRustPath(relPath) {
@@ -949,6 +999,10 @@ function runDebouncedBuild(reason) {
         ? changed.join(", ")
         : `${changed.slice(0, 3).join(", ")} +${changed.length - 3} more`;
 
+  const llmWorkerChanged =
+    !fs.existsSync(LLM_WORKER_BIN_PATH) ||
+    changed.some((p) => p.replace(/\\/g, "/").startsWith("crates/hud-llm-worker/"));
+
   const cargoArgs = [
     "build",
     "-p",
@@ -956,8 +1010,11 @@ function runDebouncedBuild(reason) {
     "--bin",
     "computer-hud-desktop",
   ];
+  if (llmWorkerChanged) {
+    cargoArgs.push("-p", "hud-llm-worker", "--bin", "computer-hud-llm");
+  }
   if (DEV_DYLIB_ENABLED) {
-    cargoArgs.push("--features", "dev-dylib");
+    cargoArgs.push("--features", "computer-hud-desktop/dev-dylib");
   }
 
   const preBuildOutputSig = getBuildOutputSignature();
@@ -1002,9 +1059,7 @@ function runDebouncedBuild(reason) {
         );
       } else {
         log(`Build succeeded in ${secs}s — hot-swapping desktop binary.`);
-        if (viteReadyPromise) {
-          await viteReadyPromise;
-        }
+        await ensurePersistentVite();
         await stopAppGracefully();
         if (!stopping) {
           launchDesktopBinary();
@@ -1049,6 +1104,10 @@ function shutdown(signal) {
   if (rustPollTimer) {
     clearInterval(rustPollTimer);
     rustPollTimer = null;
+  }
+  if (viteHealthTimer) {
+    clearInterval(viteHealthTimer);
+    viteHealthTimer = null;
   }
 
   for (const w of watchers) {
@@ -1165,9 +1224,10 @@ async function runLegacyLoop() {
 }
 
 async function runDebouncedSupervisor() {
-  viteReadyPromise = ensurePersistentVite().finally(() => {
-    viteReadyPromise = null;
-  });
+  ensurePersistentVite().catch((err) =>
+    log(`Initial Vite startup failed: ${err.message}`)
+  );
+  startViteHealthWatchdog();
   startRustWatchers();
   startRustMtimeFallbackPoller();
   runDebouncedBuild("startup");
