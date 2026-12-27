@@ -125,13 +125,11 @@ let defaultExpandedSize: { width: number; height: number } =
   getHudWindowSizeDimensions("standard");
 let savedExpandedSize: { width: number; height: number } | null = null;
 let savedPreSettingsSize: { width: number; height: number } | null = null;
-let windowSizePresetReqSeq = 0;
+let windowGeomSeq = 0;
 let savedCompactPosition: SavedWindowPosition | null =
   loadSavedWindowPosition("compact");
 let savedExpandedPosition: SavedWindowPosition | null =
   loadSavedWindowPosition("expanded");
-let compactReqSeq = 0;
-let settingsExpandSeq = 0;
 let programmaticMoveDepth = 0;
 let programmaticMoveIgnoreUntilMs = 0;
 let lastKnownCompactMode = false;
@@ -278,11 +276,13 @@ export const api = {
     cardId: string;
     expectedNote?: string | null;
     correctedText?: string | null;
+    feedbackTags?: string[] | null;
   }) =>
     invoke<DictationReproSummary>("flag_dictation_drop", {
       cardId: args.cardId,
       expectedNote: args.expectedNote ?? null,
       correctedText: args.correctedText ?? null,
+      feedbackTags: args.feedbackTags?.length ? args.feedbackTags : null,
     }),
   flagRecordMishear: (args?: {
     expectedNote?: string | null;
@@ -720,44 +720,37 @@ export const api = {
         })
         .catch(() => {});
 
-      // Restore the user's last expanded position on startup if we booted in expanded mode.
-      const initialPos = isCompactGetter()
-        ? savedCompactPosition
-        : savedExpandedPosition;
-      if (initialPos && compactReqSeq === 0) {
+      // Rust restores the authoritative saved position from `window-state.json`
+      // synchronously during `.setup()`. Sync our in-memory slot with the actual
+      // restored bounds instead of issuing a competing `setPosition` from stale
+      // `localStorage`, so compact/expanded morphing stays anchored to it.
+      if (windowGeomSeq === 0) {
         void (async () => {
           try {
-            const [physSize, curMon, allMons] = await Promise.all([
+            const [physPos, physSize, curMon, allMons] = await Promise.all([
+              win.outerPosition(),
               win.innerSize(),
               currentMonitor().catch(() => null),
               availableMonitors().catch(() => [] as Monitor[]),
             ]);
-            if (disposed || compactReqSeq > 0) return;
+            if (disposed || windowGeomSeq > 0) return;
             const monitors = allMons
               .map(toMonitorBounds)
               .filter((m): m is PhysicalMonitorBounds => m !== null);
             const fallback = toMonitorBounds(curMon);
-            const mon = pickMonitorForPoint(
-              initialPos.x + (initialPos.width ?? physSize.width) / 2,
-              initialPos.y + 20,
+            const slot = isCompactGetter() ? "compact" : "expanded";
+            const synced = buildSavedWindowPosition(
+              { x: physPos.x, y: physPos.y },
+              physSize.width,
               monitors,
               fallback
             );
-            const clamped = clampWindowToMonitor(
-              initialPos.x,
-              initialPos.y,
-              physSize.width,
-              physSize.height,
-              mon
-            );
-            beginProgrammaticMove();
-            try {
-              await win.setPosition(
-                new PhysicalPosition(clamped.x, clamped.y)
-              );
-            } finally {
-              endProgrammaticMove();
+            if (slot === "compact") {
+              savedCompactPosition = synced;
+            } else {
+              savedExpandedPosition = synced;
             }
+            saveWindowPosition(slot, synced);
           } catch {
             // Ignore in non-Tauri browser preview
           }
@@ -781,8 +774,11 @@ export const api = {
     compactHeight = 44,
     compactWidth = 248
   ) => {
-    const reqId = ++compactReqSeq;
+    const reqId = ++windowGeomSeq;
     lastKnownCompactMode = compact;
+    if (compact) {
+      savedPreSettingsSize = null;
+    }
     try {
       const win = getCurrentWindow();
       const [physSize, physPos, layout] = await Promise.all([
@@ -790,7 +786,7 @@ export const api = {
         win.outerPosition().catch(() => null),
         getMonitorLayout(win),
       ]);
-      if (reqId !== compactReqSeq) return;
+      if (reqId !== windowGeomSeq) return;
       const { scale, monitors, fallbackMon } = layout;
       const logicalWidth = Math.max(220, Math.round(physSize.width / scale));
       const logicalHeight = Math.round(physSize.height / scale);
@@ -818,6 +814,7 @@ export const api = {
             currentMonitor: fallbackMon,
           });
           await win.setSize(new LogicalSize(targetWidth, targetHeight));
+          if (reqId !== windowGeomSeq) return;
           if (
             targetPos &&
             (!physPos ||
@@ -859,6 +856,7 @@ export const api = {
             await win.setPosition(
               new PhysicalPosition(targetPos.x, targetPos.y)
             );
+            if (reqId !== windowGeomSeq) return;
           }
           await win.setSize(new LogicalSize(targetWidth, targetHeight));
         }
@@ -871,27 +869,40 @@ export const api = {
     void lastKnownCompactMode;
   },
   setSettingsWindowExpanded: async (expanded: boolean) => {
-    const reqId = ++settingsExpandSeq;
+    if (!expanded && lastKnownCompactMode) {
+      savedPreSettingsSize = null;
+      return;
+    }
+    const reqId = ++windowGeomSeq;
     try {
       const win = getCurrentWindow();
       const [physSize, scale] = await Promise.all([
         win.innerSize(),
         win.scaleFactor(),
       ]);
-      if (reqId !== settingsExpandSeq) return;
+      if (reqId !== windowGeomSeq) return;
+      if (!expanded && lastKnownCompactMode) {
+        savedPreSettingsSize = null;
+        return;
+      }
       const logicalWidth = Math.max(360, Math.round(physSize.width / scale));
       const logicalHeight = Math.max(240, Math.round(physSize.height / scale));
-      if (expanded) {
-        if (!savedPreSettingsSize) {
-          savedPreSettingsSize = { width: logicalWidth, height: logicalHeight };
+      beginProgrammaticMove();
+      try {
+        if (expanded) {
+          if (!savedPreSettingsSize) {
+            savedPreSettingsSize = { width: logicalWidth, height: logicalHeight };
+          }
+          const targetWidth = Math.max(logicalWidth, 740);
+          const targetHeight = Math.max(logicalHeight, 640);
+          await win.setSize(new LogicalSize(targetWidth, targetHeight));
+        } else if (savedPreSettingsSize) {
+          const restore = savedPreSettingsSize;
+          savedPreSettingsSize = null;
+          await win.setSize(new LogicalSize(restore.width, restore.height));
         }
-        const targetWidth = Math.max(logicalWidth, 740);
-        const targetHeight = Math.max(logicalHeight, 640);
-        await win.setSize(new LogicalSize(targetWidth, targetHeight));
-      } else if (savedPreSettingsSize) {
-        const restore = savedPreSettingsSize;
-        savedPreSettingsSize = null;
-        await win.setSize(new LogicalSize(restore.width, restore.height));
+      } finally {
+        endProgrammaticMove();
       }
     } catch {
       // Ignore in non-Tauri browser preview
@@ -914,14 +925,14 @@ export const api = {
     ) {
       return;
     }
-    const reqId = ++windowSizePresetReqSeq;
+    const reqId = ++windowGeomSeq;
     try {
       const win = getCurrentWindow();
       const [physPos, layout] = await Promise.all([
         win.outerPosition().catch(() => null),
         getMonitorLayout(win),
       ]);
-      if (reqId !== windowSizePresetReqSeq || lastKnownCompactMode) return;
+      if (reqId !== windowGeomSeq || lastKnownCompactMode) return;
       const { scale, monitors, fallbackMon } = layout;
       const targetPhysSize = {
         width: Math.round(dims.width * scale),
@@ -945,6 +956,7 @@ export const api = {
           );
           if (clamped.x !== physPos.x || clamped.y !== physPos.y) {
             await win.setPosition(new PhysicalPosition(clamped.x, clamped.y));
+            if (reqId !== windowGeomSeq || lastKnownCompactMode) return;
           }
         }
         await win.setSize(new LogicalSize(dims.width, dims.height));

@@ -386,4 +386,47 @@ describe("AnchorPillApp", () => {
       screen.getByText("Authoritative completed answer.")
     ).toBeInTheDocument();
   });
+
+  it("cancels transcribing voice and ignores late finalText when user types manually", async () => {
+    let voiceHandler: ((evt: AnchorPillVoiceEvent) => void) | null = null;
+    mockedApi.onAnchorPillVoice.mockImplementationOnce(async (cb) => {
+      voiceHandler = cb;
+      return () => {};
+    });
+
+    const expanded: AnchorPillPayload = {
+      ...AMBIENT_PAYLOAD,
+      expanded: true,
+    };
+    render(<AnchorPillApp initialPayload={expanded} />);
+    const input = screen.getByPlaceholderText(
+      "Ask a follow-up about this page…"
+    ) as HTMLInputElement;
+    await waitFor(() => {
+      expect(voiceHandler).not.toBeNull();
+    });
+
+    act(() => {
+      voiceHandler?.({
+        state: "transcribing",
+        level: 0.1,
+        partialText: "old voice",
+      });
+    });
+
+    // User overrides input while Whisper is still transcribing.
+    fireEvent.change(input, { target: { value: "My typed question" } });
+    expect(mockedApi.anchorPillCancelDictation).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe("My typed question");
+
+    // Late idle event with finalText from cancelled transcription must NOT overwrite user text.
+    act(() => {
+      voiceHandler?.({
+        state: "idle",
+        level: 0,
+        finalText: "old voice finalized",
+      });
+    });
+    expect(input.value).toBe("My typed question");
+  });
 });

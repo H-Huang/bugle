@@ -73,6 +73,29 @@ describe("codeHighlight tokenizer", () => {
     expect(tokens.map((t) => t.text).join("")).toBe(partial);
     expect(tokens).toContainEqual({ kind: "string", text: '"unterminated' });
   });
+
+  it("ignores brackets inside strings in Rust attributes and handles escaped backticks in TS/JS vs Go raw strings", () => {
+    const rust = `#[doc = "array [x] and unmatched ]"]\nfn run() {}`;
+    const rustTokens = tokenizeCode(rust, "rust");
+    expect(rustTokens.map((t) => t.text).join("")).toBe(rust);
+    expect(rustTokens).toContainEqual({
+      kind: "decorator",
+      text: '#[doc = "array [x] and unmatched ]"]',
+    });
+    expect(rustTokens).toContainEqual({ kind: "keyword", text: "fn" });
+
+    const ts = "const s = `hello \\`world\\``;\nconst n = 42;";
+    const tsTokens = tokenizeCode(ts, "typescript");
+    expect(tsTokens.map((t) => t.text).join("")).toBe(ts);
+    expect(tsTokens).toContainEqual({ kind: "string", text: "`hello \\`world\\``" });
+    expect(tsTokens).toContainEqual({ kind: "number", text: "42" });
+
+    const go = "s := `raw \\`\nn := 42";
+    const goTokens = tokenizeCode(go, "go");
+    expect(goTokens.map((t) => t.text).join("")).toBe(go);
+    expect(goTokens).toContainEqual({ kind: "string", text: "`raw \\`" });
+    expect(goTokens).toContainEqual({ kind: "number", text: "42" });
+  });
 });
 
 describe("MarkdownContent rich code blocks", () => {

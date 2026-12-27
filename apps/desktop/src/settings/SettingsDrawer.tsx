@@ -116,7 +116,7 @@ const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
 
 const DEFAULT_ANCHOR_LOCAL_MODEL = {
   provider: "embedded" as ProviderKind,
-  model: "qwen2.5-1.5b-q4",
+  model: "qwen3.5-4b-q4",
   baseUrl: null as string | null,
   temperature: 0.2,
   maxTokens: 480,
@@ -166,7 +166,7 @@ const PRIMARY_MODEL_PRESETS: Record<ProviderKind, string[]> = {
   gemini: ["gemini-2.5-flash", "gemini-2.5-pro"],
   ollama: ["qwen2.5vl:7b", "llama3.2-vision:11b"],
   openAiCompatible: ["gpt-4o"],
-  embedded: ["qwen2.5-1.5b-q4", "qwen2.5-0.5b-q4", "qwen2.5-3b-q4"],
+  embedded: ["qwen3.5-4b-q4", "qwen3.5-2b-q4", "qwen3.5-0.8b-q4"],
 };
 
 const SHORTCUT_DEFINITIONS: Array<{
@@ -672,11 +672,12 @@ export const SettingsDrawer = memo(function SettingsDrawer({
         nextAnchorEnabled === undefined ||
         prev.anchorPill?.enabled === nextAnchorEnabled;
       if (sameRouting && sameAnchor) return prev;
+      const anchorBase = prev.anchorPill ?? settings.anchorPill;
       const next: AppSettings = {
         ...prev,
         voiceAppRouting: nextRouting,
-        ...(nextAnchorEnabled !== undefined && prev.anchorPill
-          ? { anchorPill: { ...prev.anchorPill, enabled: nextAnchorEnabled } }
+        ...(nextAnchorEnabled !== undefined && anchorBase
+          ? { anchorPill: { ...anchorBase, enabled: nextAnchorEnabled } }
           : {}),
       };
       latestDraftRef.current = next;
@@ -754,8 +755,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           clipsDir: candidate.dashcam?.clipsDir?.trim() || null,
         },
       };
+      let saveSucceeded = false;
       try {
         await onSaveSettings(payload, { close: false, silent: true });
+        saveSucceeded = true;
         // Advance `latestSettingsRef.current` synchronously for locally saved fields that were
         // not superseded by an external prop render during Save #1, so a queued Save #2 draining
         // in `finally` (before React flushes `setSettings(saved)`) never reverts them.
@@ -810,20 +813,22 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           setSaveError(String(err));
         }
       } finally {
-        dirtyExternalRef.current.excludeFromCapture = Math.max(
-          0,
-          dirtyExternalRef.current.excludeFromCapture -
-            dirtySnap.excludeFromCapture
-        );
-        dirtyExternalRef.current.voiceAppRouting = Math.max(
-          0,
-          dirtyExternalRef.current.voiceAppRouting - dirtySnap.voiceAppRouting
-        );
-        dirtyExternalRef.current.anchorPillEnabled = Math.max(
-          0,
-          dirtyExternalRef.current.anchorPillEnabled -
-            dirtySnap.anchorPillEnabled
-        );
+        if (saveSucceeded) {
+          dirtyExternalRef.current.excludeFromCapture = Math.max(
+            0,
+            dirtyExternalRef.current.excludeFromCapture -
+              dirtySnap.excludeFromCapture
+          );
+          dirtyExternalRef.current.voiceAppRouting = Math.max(
+            0,
+            dirtyExternalRef.current.voiceAppRouting - dirtySnap.voiceAppRouting
+          );
+          dirtyExternalRef.current.anchorPillEnabled = Math.max(
+            0,
+            dirtyExternalRef.current.anchorPillEnabled -
+              dirtySnap.anchorPillEnabled
+          );
+        }
         saveInFlightRef.current = false;
         if (queuedSaveRef.current) {
           queuedSaveRef.current = false;
@@ -856,14 +861,15 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 nextAnchorEnabled === undefined ||
                 prev.anchorPill?.enabled === nextAnchorEnabled;
               if (sameStealth && sameRouting && sameAnchor) return prev;
+              const anchorBase = prev.anchorPill ?? latestLive.anchorPill;
               const reconciled: AppSettings = {
                 ...prev,
                 excludeFromCapture: nextStealth,
                 voiceAppRouting: nextRouting,
-                ...(nextAnchorEnabled !== undefined && prev.anchorPill
+                ...(nextAnchorEnabled !== undefined && anchorBase
                   ? {
                       anchorPill: {
-                        ...prev.anchorPill,
+                        ...anchorBase,
                         enabled: nextAnchorEnabled,
                       },
                     }
@@ -2148,7 +2154,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                     if (nextProvider === "embedded") {
                                       updateLocalModel({
                                         provider: "embedded",
-                                        model: "qwen2.5-1.5b-q4",
+                                        model: "qwen3.5-4b-q4",
                                         baseUrl: null,
                                       });
                                     } else {
@@ -2219,35 +2225,35 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                     ? embeddedLlmModels
                                     : [
                                         {
-                                          id: "qwen2.5-0.5b-q4",
+                                          id: "qwen3.5-0.8b-q4",
                                           label:
-                                            "Qwen2.5 0.5B (Ultra-Light, ~491 MB)",
+                                            "Qwen3.5 0.8B (Ultra-Light, ~508 MB)",
                                           filename:
-                                            "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-                                          sizeMb: 491,
+                                            "Qwen3.5-0.8B-Q4_K_M.gguf",
+                                          sizeMb: 508,
                                           recommended: false,
                                           downloaded: false,
                                           path: "",
                                         },
                                         {
-                                          id: "qwen2.5-1.5b-q4",
+                                          id: "qwen3.5-2b-q4",
                                           label:
-                                            "Qwen2.5 1.5B (Recommended, ~1.1 GB)",
+                                            "Qwen3.5 2B (Compact, ~1.2 GB)",
                                           filename:
-                                            "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-                                          sizeMb: 1120,
+                                            "Qwen3.5-2B-Q4_K_M.gguf",
+                                          sizeMb: 1222,
+                                          recommended: false,
+                                          downloaded: false,
+                                          path: "",
+                                        },
+                                        {
+                                          id: "qwen3.5-4b-q4",
+                                          label:
+                                            "Qwen3.5 4B (Recommended, ~2.6 GB)",
+                                          filename:
+                                            "Qwen3.5-4B-Q4_K_M.gguf",
+                                          sizeMb: 2614,
                                           recommended: true,
-                                          downloaded: false,
-                                          path: "",
-                                        },
-                                        {
-                                          id: "qwen2.5-3b-q4",
-                                          label:
-                                            "Qwen2.5 3B (Higher Quality, ~2.1 GB)",
-                                          filename:
-                                            "qwen2.5-3b-instruct-q4_k_m.gguf",
-                                          sizeMb: 2100,
-                                          recommended: false,
                                           downloaded: false,
                                           path: "",
                                         },
@@ -6402,19 +6408,23 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     }
                     onChange={(e) => {
                       const val = e.target.value;
-                      commitDraft((prev) => ({
-                        ...prev,
-                        devRecorder: {
-                          ...prev.devRecorder,
-                          enabled: prev.devRecorder?.enabled ?? false,
-                          clipRetentionMins:
-                            prev.devRecorder?.clipRetentionMins ?? 30,
-                          maxClipStorageMb:
-                            prev.devRecorder?.maxClipStorageMb ?? 120,
-                          voiceFlagPhrases: val,
-                        },
-                      }));
+                      commitDraft(
+                        (prev) => ({
+                          ...prev,
+                          devRecorder: {
+                            ...prev.devRecorder,
+                            enabled: prev.devRecorder?.enabled ?? false,
+                            clipRetentionMins:
+                              prev.devRecorder?.clipRetentionMins ?? 30,
+                            maxClipStorageMb:
+                              prev.devRecorder?.maxClipStorageMb ?? 120,
+                            voiceFlagPhrases: val,
+                          },
+                        }),
+                        "debounced"
+                      );
                     }}
+                    onBlur={flushPendingSave}
                     placeholder="flag bug, flag issue"
                     className="w-full select-text rounded-md border border-white/10 bg-slate-900/90 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-amber-400/50 focus:outline-none"
                   />

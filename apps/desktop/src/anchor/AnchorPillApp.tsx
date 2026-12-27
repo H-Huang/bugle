@@ -60,6 +60,21 @@ export default function AnchorPillApp({
     }
   }, []);
   const stateEpochRef = useRef(0);
+  // Suppress late `transcribing`/`idle` events from a voice session the user cancelled by typing.
+  const ignoreCancelledVoiceRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      if (voiceMsgTimerRef.current !== null) {
+        window.clearTimeout(voiceMsgTimerRef.current);
+        voiceMsgTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (initialPayload !== null) {
@@ -188,12 +203,6 @@ export default function AnchorPillApp({
       unlistenState?.();
       unlistenDelta?.();
       unlistenHud?.();
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      if (voiceMsgTimerRef.current !== null) {
-        window.clearTimeout(voiceMsgTimerRef.current);
-      }
     };
   }, [initialPayload]);
 
@@ -233,6 +242,13 @@ export default function AnchorPillApp({
           voiceMsgTimerRef.current = null;
         }
         if (evt.state === "listening") {
+          // A fresh listening start (without a late partial from a cancelled session) re-arms voice.
+          if (ignoreCancelledVoiceRef.current) {
+            if (typeof evt.partialText === "string" && evt.partialText.trim()) {
+              return;
+            }
+            ignoreCancelledVoiceRef.current = false;
+          }
           if (dictationBaseRef.current === null) {
             dictationBaseRef.current = customInputRef.current;
           }
@@ -252,10 +268,18 @@ export default function AnchorPillApp({
             scrollInputToEnd();
           }
         } else if (evt.state === "transcribing") {
+          if (ignoreCancelledVoiceRef.current) return;
           setVoiceState("transcribing");
           updateMicGlow(0);
           setVoiceMessage(evt.message ?? "Finishing…");
         } else if (evt.state === "idle") {
+          if (ignoreCancelledVoiceRef.current) {
+            ignoreCancelledVoiceRef.current = false;
+            dictationBaseRef.current = null;
+            setVoiceState("idle");
+            updateMicGlow(0);
+            return;
+          }
           const base = dictationBaseRef.current ?? customInputRef.current;
           if (typeof evt.finalText === "string" && evt.finalText.trim()) {
             const next = mergeDictatedText(base, evt.finalText);
@@ -271,6 +295,7 @@ export default function AnchorPillApp({
             scheduleClearVoiceMessage(2400);
           }
         } else if (evt.state === "error") {
+          ignoreCancelledVoiceRef.current = false;
           dictationBaseRef.current = null;
           setVoiceState("error");
           updateMicGlow(0);
@@ -404,7 +429,8 @@ export default function AnchorPillApp({
 
   const handleInputChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
-      if (voiceState === "listening") {
+      if (voiceState === "listening" || voiceState === "transcribing") {
+        ignoreCancelledVoiceRef.current = true;
         dictationBaseRef.current = null;
         setVoiceState("idle");
         updateMicGlow(0);
@@ -417,6 +443,7 @@ export default function AnchorPillApp({
   );
 
   const handleToggleDictation = useCallback(() => {
+    ignoreCancelledVoiceRef.current = false;
     inputRef.current?.focus();
     void api.anchorPillToggleDictation();
   }, []);

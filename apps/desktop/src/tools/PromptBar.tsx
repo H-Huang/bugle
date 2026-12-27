@@ -198,7 +198,14 @@ export const PromptBar = memo(function PromptBar({
         dictationBaseRef.current = null;
         promptVoiceActiveRef.current = false;
         if (evt.autoSubmit && merged.trim()) {
-          void submitPromptText(merged, true);
+          if (submittingRef.current) {
+            // Keep dictated text in the input box instead of dropping it if a previous submit is still in flight.
+            promptInputRef.current = merged;
+            setPromptInput(merged);
+            scrollInputToEnd();
+          } else {
+            void submitPromptText(merged, true);
+          }
         } else if (typeof evt.finalText === "string" && evt.finalText.trim()) {
           promptInputRef.current = merged;
           setPromptInput(merged);
