@@ -95,6 +95,7 @@ export function UpdatesPanel({
   const [includePrereleases, setIncludePrereleases] = useState(true);
   const [confirmTag, setConfirmTag] = useState<string | null>(null);
   const releasesReqRef = useRef(0);
+  const statusReqRef = useRef(0);
   const checkReqRef = useRef(0);
   const mountedRef = useRef(true);
   const didMountInitRef = useRef(false);
@@ -107,16 +108,21 @@ export function UpdatesPanel({
   }, []);
 
   const loadStatus = useCallback(async () => {
-    const reqId = ++checkReqRef.current;
+    const statusReq = ++statusReqRef.current;
+    const checkReq = ++checkReqRef.current;
     try {
       const s = await api.getUpdaterStatus();
-      if (!mountedRef.current || reqId !== checkReqRef.current) return;
-      setStatus(s);
-      if (s.lastCheck) {
+      if (!mountedRef.current) return;
+      // Always apply the latest status response independently of concurrent checkForUpdates
+      // calls so installed version, signing configuration, and restartRequired are never lost.
+      if (statusReq === statusReqRef.current) {
+        setStatus(s);
+      }
+      if (checkReq === checkReqRef.current && s.lastCheck) {
         setCheckResult(s.lastCheck);
       }
     } catch (err) {
-      if (!mountedRef.current || reqId !== checkReqRef.current) return;
+      if (!mountedRef.current || checkReq !== checkReqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   }, []);
@@ -132,8 +138,9 @@ export function UpdatesPanel({
         );
         if (!mountedRef.current || reqId !== checkReqRef.current) return;
         setCheckResult(res);
+        const statusReq = ++statusReqRef.current;
         const latestStatus = await api.getUpdaterStatus();
-        if (!mountedRef.current || reqId !== checkReqRef.current) return;
+        if (!mountedRef.current || statusReq !== statusReqRef.current) return;
         setStatus(latestStatus);
       } catch (err) {
         if (!mountedRef.current || reqId !== checkReqRef.current) return;

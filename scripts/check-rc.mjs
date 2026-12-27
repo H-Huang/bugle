@@ -266,7 +266,7 @@ function evaluateCommit(commit, lkgTags, telemetry, opts) {
     stats.utterances >= opts.minUtterances &&
     frictionRate !== null &&
     frictionRate >= regressionThreshold;
-  const hasSoak = stats.utterances >= opts.minUtterances;
+  const hasSoak = telemetry.available && stats.utterances >= opts.minUtterances;
   const flagged = stats.manualFlags > 0;
 
   let status = "UNVERIFIED";

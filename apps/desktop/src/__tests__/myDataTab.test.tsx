@@ -887,4 +887,72 @@ describe("MyDataTab", () => {
       within(voiceRow).getByRole("button", { name: /^Clear$/i })
     ).not.toBeDisabled();
   });
+
+  it("clears overviewLoading when a store clear supersedes an in-flight Refresh so Refresh never deadlocks", async () => {
+    const user = userEvent.setup();
+    let overviewCalls = 0;
+    let resolveSecondOverview!: (v: unknown) => void;
+    mockApi.getMyDataOverview.mockImplementation(() => {
+      overviewCalls += 1;
+      if (overviewCalls === 1) {
+        return Promise.resolve(SAMPLE_OVERVIEW);
+      }
+      return new Promise((resolve) => {
+        resolveSecondOverview = resolve;
+      });
+    });
+
+    render(
+      <MyDataTab
+        draft={makeSettings()}
+        commitDraft={vi.fn()}
+        highlightedSettingId={null}
+      />
+    );
+
+    const dashcamRow = await screen.findByTestId("mydata-store-dashcam");
+    const refreshBtn = screen.getByRole("button", { name: /Refresh/i });
+
+    // Start Refresh (overviewLoading = true), then clear a store while Refresh is still in flight.
+    await user.click(refreshBtn);
+    expect(refreshBtn).toBeDisabled();
+
+    await user.click(within(dashcamRow).getByRole("button", { name: /^Clear$/i }));
+    await user.click(
+      within(dashcamRow).getByRole("button", { name: /Confirm\?/i })
+    );
+
+    // Store clear resolves with fresh overview -> Refresh must immediately re-enable.
+    await waitFor(() => {
+      expect(refreshBtn).not.toBeDisabled();
+    });
+
+    // Superseded Refresh resolving afterward must not break state or re-disable Refresh.
+    resolveSecondOverview(SAMPLE_OVERVIEW);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(refreshBtn).not.toBeDisabled();
+  });
+
+  it("re-scrolls to data-timeline after lazy sub-viewers above it resolve", async () => {
+    const scrollSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      render(
+        <MyDataTab
+          draft={makeSettings()}
+          commitDraft={vi.fn()}
+          highlightedSettingId="data-timeline"
+        />
+      );
+      await screen.findByTestId("account-opt-in-card");
+      await screen.findByTestId("work-episode-item");
+      await screen.findByTestId("friction-overall-rate");
+      await waitFor(() => {
+        expect(scrollSpy).toHaveBeenCalled();
+      });
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
 });

@@ -1142,7 +1142,15 @@ fn parse_orca_layout_once<'a>(
                 type Value = Option<serde_json::Value>;
 
                 fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("visualLayouts sequence")
+                    f.write_str("visualLayouts sequence or null")
+                }
+
+                fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(None)
                 }
 
                 fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
@@ -1179,7 +1187,7 @@ fn parse_orca_layout_once<'a>(
                     }
                 }
             }
-            deserializer.deserialize_seq(SeqVisitor {
+            deserializer.deserialize_any(SeqVisitor {
                 expected_wt: self.expected_wt,
             })
         }
@@ -1203,7 +1211,15 @@ fn parse_orca_layout_once<'a>(
                 type Value = (Option<serde_json::Value>, Vec<BorrowedOrcaTerminal<'de>>);
 
                 fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("result object")
+                    f.write_str("result object or null")
+                }
+
+                fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok((None, Vec::new()))
+                }
+
+                fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok((None, Vec::new()))
                 }
 
                 fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
@@ -1232,7 +1248,7 @@ fn parse_orca_layout_once<'a>(
                     Ok((root, terminals))
                 }
             }
-            deserializer.deserialize_map(ResVisitor {
+            deserializer.deserialize_any(ResVisitor {
                 expected_wt: self.expected_wt,
             })
         }
@@ -2229,5 +2245,28 @@ mod tests {
         assert_eq!(wt.active_pane_title.as_deref(), Some("Active Agent Task"));
         assert_eq!(wt.active_terminal_handle.as_deref(), Some("term-active"));
         assert_eq!(handles.len(), 2);
+
+        // Regression: `"visualLayouts": null` must NOT discard `terminals` handles.
+        let null_layouts_json = serde_json::json!({
+            "ok": true,
+            "result": {
+                "terminals": [{
+                    "handle": "term-fallback",
+                    "worktreeId": "wt-active",
+                    "tabId": "tab-2",
+                    "leafId": "leaf-9",
+                    "connected": true,
+                    "writable": true,
+                    "orphaned": false
+                }],
+                "visualLayouts": null
+            }
+        })
+        .to_string();
+        let (wt2, handles2) =
+            parse_orca_worktree_and_layout(&ps_json, Some(&null_layouts_json)).unwrap();
+        assert_eq!(wt2.active_pane_key, None);
+        assert_eq!(wt2.active_terminal_handle.as_deref(), Some("term-fallback"));
+        assert_eq!(handles2.len(), 1);
     }
 }
