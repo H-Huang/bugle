@@ -3310,7 +3310,7 @@ pub struct SystemAudioStatus {
 
 /// Pluggable OS loopback backend so `sys_audio_thread_loop` supports deterministic fault-injection
 /// testing (unexpected disconnects, backoff retries, recovery, and permanent failures).
-trait SystemAudioLoopbackBackend: Send {
+trait SystemAudioLoopbackBackend {
     fn start(
         &mut self,
         buffer: Arc<Mutex<(Vec<f32>, u32, u16)>>,
@@ -3454,20 +3454,33 @@ pub struct SystemAudioHandle {
 
 impl SystemAudioHandle {
     pub fn spawn() -> Self {
-        Self::spawn_with_backend(
-            Box::new(OsSystemAudioBackend::default()),
+        Self::spawn_with_backend_factory(
+            || Box::new(OsSystemAudioBackend::default()),
             StreamRecoveryPolicy::default(),
             true,
             10,
         )
     }
 
+    #[cfg(test)]
     fn spawn_with_backend(
-        backend: Box<dyn SystemAudioLoopbackBackend>,
+        backend: Box<dyn SystemAudioLoopbackBackend + Send>,
         recovery: StreamRecoveryPolicy,
         silero_gate: bool,
         max_chunk_secs: usize,
     ) -> Self {
+        Self::spawn_with_backend_factory(move || backend, recovery, silero_gate, max_chunk_secs)
+    }
+
+    fn spawn_with_backend_factory<F>(
+        make_backend: F,
+        recovery: StreamRecoveryPolicy,
+        silero_gate: bool,
+        max_chunk_secs: usize,
+    ) -> Self
+    where
+        F: FnOnce() -> Box<dyn SystemAudioLoopbackBackend> + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel::<SysAudioCmd>();
         let active = Arc::new(AtomicBool::new(false));
         let rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -3486,6 +3499,7 @@ impl SystemAudioHandle {
         std::thread::Builder::new()
             .name("hud-sys-audio".to_string())
             .spawn(move || {
+                let backend = make_backend();
                 sys_audio_thread_loop(
                     rx,
                     active_ref,

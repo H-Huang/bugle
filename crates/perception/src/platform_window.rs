@@ -207,8 +207,12 @@ mod win32_backend {
                 // release it best-effort so the user's keyboard does not get stuck in Ctrl mode.
                 let mut ctrl_down = false;
                 for inp in &chunk[..sent.min(chunk.len())] {
-                    if inp.r#type == INPUT_KEYBOARD && inp.ki.w_vk == VK_CONTROL {
-                        ctrl_down = (inp.ki.dw_flags & KEYEVENTF_KEYUP) == 0;
+                    if inp.r#type == INPUT_KEYBOARD {
+                        // SAFETY: `r#type == INPUT_KEYBOARD` guarantees the `ki` union variant is initialized.
+                        let ki = unsafe { inp.u.ki };
+                        if ki.w_vk == VK_CONTROL {
+                            ctrl_down = (ki.dw_flags & KEYEVENTF_KEYUP) == 0;
+                        }
                     }
                 }
                 if ctrl_down {
@@ -484,6 +488,7 @@ mod win32_backend {
                                             y: rect.top,
                                             width: w,
                                             height: h,
+                                            ..Default::default()
                                         });
                                     }
                                 }

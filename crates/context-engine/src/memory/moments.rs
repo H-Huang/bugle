@@ -258,13 +258,9 @@ impl HotMomentRing {
                         return false;
                     }
                 }
-                if only_with_changes
+                !(only_with_changes
                     && m.added_text.is_empty()
-                    && !matches!(m.trigger.as_str(), "click" | "app_switch" | "shortcut")
-                {
-                    return false;
-                }
-                true
+                    && !matches!(m.trigger.as_str(), "click" | "app_switch" | "shortcut"))
             })
             .cloned()
             .collect();
