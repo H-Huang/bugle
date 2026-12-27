@@ -400,7 +400,10 @@ pub(crate) async fn assemble_routed_agent_brief(
             let privacy_for_cap = privacy.clone();
             let cap_outcome = tokio::task::spawn_blocking(move || {
                 if !is_hud && !is_recent {
-                    let need_url = !privacy_for_cap.blocked_url_patterns.is_empty();
+                    if perception::is_secure_event_input_enabled() {
+                        return BriefCaptureOutcome::PrivacyBlocked;
+                    }
+                    let need_url = privacy_needs_browser_metadata(&privacy_for_cap);
                     let live_win = inspect_focused_window_for_privacy(need_url);
                     if context_engine::PrivacyGuard::check(&live_win, &privacy_for_cap).is_some() {
                         return BriefCaptureOutcome::PrivacyBlocked;
@@ -453,9 +456,14 @@ pub(crate) async fn assemble_routed_agent_brief(
                         if is_hud || is_recent {
                             BriefCaptureOutcome::Failed
                         } else {
-                            match perception::ScreenCapturer::capture_active(
+                            let excluded = context_engine::find_excluded_visible_windows(
+                                Some(&target_win),
+                                &privacy_for_cap,
+                            );
+                            match perception::ScreenCapturer::capture_active_with_exclusions(
                                 &capturer,
                                 Some(&target_win),
+                                &excluded,
                             ) {
                                 Ok(frame) => BriefCaptureOutcome::Captured(frame),
                                 Err(_) => BriefCaptureOutcome::Failed,
@@ -792,9 +800,27 @@ pub(crate) fn spawn_route_prompt_with_capture(
             ));
             let card_id = card.id.clone();
 
-            let target_win = tokio::task::spawn_blocking(inspect_focused_window_basic)
+            let live_win = tokio::task::spawn_blocking(inspect_focused_window_basic)
                 .await
                 .unwrap_or_default();
+            let cached_focused = state.focused_window.read().clone();
+            let recent_windows: Vec<_> = state
+                .recent_windows
+                .lock()
+                .list()
+                .into_iter()
+                .map(|e| e.window)
+                .collect();
+            let raw_target_win = resolve_external_target_window(
+                live_win.clone(),
+                cached_focused,
+                &recent_windows,
+                std::process::id(),
+            )
+            .unwrap_or(live_win);
+            let privacy_block =
+                check_target_window_privacy_blocked(&state, Some(&raw_target_win));
+            let (target_win, _) = scrub_window_if_redacted(raw_target_win, &settings.privacy);
             state.set_card_metadata(
                 &card_id,
                 build_card_context_metadata(
@@ -804,6 +830,19 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     None,
                 ),
             );
+            if let Some(reason) = privacy_block {
+                state.finish_card_with_details(
+                    &card_id,
+                    HudCardStatus::Info,
+                    Some(format!(
+                        "Paste blocked while a protected window is active: {reason}"
+                    )),
+                    Some("Paused for privacy".to_string()),
+                    None,
+                    false,
+                );
+                return;
+            }
             let app_name = if target_win.app_name.trim().is_empty() {
                 "focused app".to_string()
             } else {
@@ -1577,6 +1616,12 @@ pub(crate) fn spawn_paste_context(
 
         let privacy_for_win = privacy.clone();
         let win_res = tokio::task::spawn_blocking(move || {
+            if perception::is_secure_event_input_enabled() {
+                return Err(Box::new((
+                    shared_types::ActiveWindowInfo::default(),
+                    "Secure Event Input active (password or protected field)".to_string(),
+                )));
+            }
             let live_win = inspect_focused_window_for_privacy(true);
             if live_win.pid != Some(own_pid) {
                 if let Some(reason) =

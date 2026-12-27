@@ -680,16 +680,17 @@ impl DefaultScreenCapturer {
     }
 
     fn save_window_snapshot(&self, bytes: &[u8]) -> Option<String> {
-        if let Err(err) = std::fs::create_dir_all(&self.snapshot_dir) {
+        if let Err(err) = create_private_dir_all(&self.snapshot_dir) {
             tracing::warn!(%err, "failed to create snapshot directory");
             return None;
         }
         let filename = format!("win-{}.jpg", chrono::Utc::now().timestamp_millis());
         let path = self.snapshot_dir.join(filename);
-        if let Err(err) = std::fs::write(&path, bytes) {
+        if let Err(err) = write_private_bytes(&path, bytes) {
             tracing::warn!(%err, "failed to persist targeted window screenshot");
             return None;
         }
+        prune_old_files_with_prefix(&self.snapshot_dir, "win-", 24);
         Some(path.to_string_lossy().into_owned())
     }
 
@@ -1815,6 +1816,10 @@ pub fn hamming_distance(a: u64, b: u64) -> u32 {
 }
 
 fn prune_old_files(dir: &Path, keep: usize) {
+    prune_old_files_with_prefix(dir, "snap-", keep);
+}
+
+fn prune_old_files_with_prefix(dir: &Path, prefix: &str, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1823,7 +1828,7 @@ fn prune_old_files(dir: &Path, keep: usize) {
         .filter_map(|e| {
             let path = e.path();
             let name = path.file_name()?.to_string_lossy();
-            if !name.starts_with("snap-") || !name.ends_with(".jpg") {
+            if !name.starts_with(prefix) || !name.ends_with(".jpg") {
                 return None;
             }
             let modified = e.metadata().ok()?.modified().ok()?;
@@ -2176,5 +2181,56 @@ mod tests {
             warm_avg_ms < old_ms,
             "native single-pass list_visible_windows ({warm_avg_ms:.2}ms) should be faster than xcap ({old_ms:.2}ms)"
         );
+    }
+
+    #[test]
+    fn save_window_snapshot_sets_private_perms_and_prunes_old_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "hud-win-snapshot-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let capturer = DefaultScreenCapturer::new(dir.clone());
+
+        // Pre-seed 30 older win-*.jpg files and one unrelated file.
+        create_private_dir_all(&dir).expect("create private dir");
+        for i in 0..30u64 {
+            let p = dir.join(format!("win-{:010}.jpg", 1_000_000 + i));
+            std::fs::write(&p, b"old").expect("write old snapshot");
+        }
+        let unrelated = dir.join("latest.jpg");
+        std::fs::write(&unrelated, b"keep").expect("write unrelated");
+
+        let saved = capturer
+            .save_window_snapshot(b"fresh-jpeg-bytes")
+            .expect("save_window_snapshot");
+        let saved_path = PathBuf::from(&saved);
+        assert!(saved_path.exists());
+        assert!(unrelated.exists(), "unrelated files must not be pruned");
+
+        let win_count = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("win-"))
+            .count();
+        assert_eq!(win_count, 24, "win-*.jpg snapshots should be capped at 24");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&saved_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "window snapshot file should be 0600");
+            let dir_mode = std::fs::metadata(&dir)
+                .expect("dir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "snapshot dir should be 0700");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

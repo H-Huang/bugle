@@ -240,7 +240,13 @@ pub fn parse_fast_action_command(raw: &str) -> Option<FastActionCommand> {
         if slash_only && !explicit_slash {
             continue;
         }
-        if lower.starts_with(prefix) {
+        // Match ASCII prefixes directly against `body` (rather than indexing `body` by
+        // `prefix.len()` after `to_lowercase()`), because Unicode case-folding can shrink byte
+        // length (e.g. Kelvin sign U+212A 3B -> 'k' 1B) and land mid-codepoint.
+        if body.len() >= prefix.len()
+            && body.is_char_boundary(prefix.len())
+            && body[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
             let target_raw = body[prefix.len()..].trim();
             let target = strip_wrapping_quotes(target_raw);
             if target.is_empty() {
@@ -1588,5 +1594,23 @@ mod tests {
         let dup_hit = match_strict_ax_bare_command("toggle sidebar", &dup_elements)
             .expect("should report duplicate count");
         assert_eq!(dup_hit.duplicate_count, 2);
+    }
+
+    #[test]
+    fn parse_fast_action_command_does_not_panic_on_unicode_case_fold_shrink() {
+        // Kelvin sign U+212A (3 UTF-8 bytes) lowercases to ASCII 'k' (1 byte).
+        // Previously `lower.starts_with("click ")` matched and sliced `body[6..]` mid-codepoint.
+        assert!(parse_fast_action_command("clic\u{212A} Submit").is_none());
+        assert!(parse_fast_action_command("/find\u{212A} button").is_none());
+        // Normal mixed-case ASCII prefixes continue to parse cleanly.
+        assert_eq!(
+            parse_fast_action_command("CLICK Submit"),
+            Some(FastActionCommand::Click {
+                target: "Submit".to_string(),
+                button: MouseButtonKind::Left,
+                click_count: 1,
+                dry_run: false,
+            })
+        );
     }
 }

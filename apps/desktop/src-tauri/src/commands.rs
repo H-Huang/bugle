@@ -2561,8 +2561,10 @@ pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<
         std::process::id(),
         state.call_mode_active.load(Ordering::Relaxed),
     );
+    let privacy_blocked =
+        check_target_window_privacy_blocked(state.inner(), Some(&target_win)).is_some();
     let ask_app_label = target_win.app_name.trim().to_string();
-    let live = if force_ask_hud {
+    let live = if force_ask_hud || privacy_blocked {
         false
     } else {
         maybe_start_live_dictation(state.inner(), Some(target_win.clone()), true, false)
@@ -2746,9 +2748,33 @@ pub(crate) async fn trigger_card_action(
                 target_cfg.kind,
                 AgentTargetKind::FocusedAppPaste | AgentTargetKind::FocusedAppAiDraft
             ) {
-                let target_win = tokio::task::spawn_blocking(inspect_focused_window_basic)
+                let live_win = tokio::task::spawn_blocking(inspect_focused_window_basic)
                     .await
                     .unwrap_or_default();
+                let cached_focused = state.focused_window.read().clone();
+                let recent_windows: Vec<_> = state
+                    .recent_windows
+                    .lock()
+                    .list()
+                    .into_iter()
+                    .map(|e| e.window)
+                    .collect();
+                let Some(target_win) = resolve_external_target_window(
+                    live_win,
+                    cached_focused,
+                    &recent_windows,
+                    std::process::id(),
+                ) else {
+                    return Err(
+                        "No external target window found — click into the app you want to paste into first."
+                            .to_string(),
+                    );
+                };
+                if let Some(reason) =
+                    check_target_window_privacy_blocked(state.inner(), Some(&target_win))
+                {
+                    return Err(format!("Blocked for privacy: {reason}"));
+                }
                 let auto_submit_apps = state.settings.read().stt.dictation_auto_submit_apps.clone();
                 let press_enter = target_cfg.kind == AgentTargetKind::FocusedAppAiDraft
                     && target_cfg.auto_submit

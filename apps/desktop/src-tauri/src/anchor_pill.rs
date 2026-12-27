@@ -1279,6 +1279,9 @@ pub fn is_summarization_question(question: &str, lens: &str) -> bool {
 }
 
 fn capture_browser_window_ocr(state: &AppState, win: &ActiveWindowInfo) -> Option<String> {
+    if perception::is_secure_event_input_enabled() {
+        return None;
+    }
     let privacy = state.settings.read().privacy.clone();
     if context_engine::PrivacyGuard::check(win, &privacy).is_some() {
         return None;
@@ -1307,9 +1310,9 @@ fn capture_browser_window_ocr(state: &AppState, win: &ActiveWindowInfo) -> Optio
                     return false;
                 }
                 // Fail closed if a browser window navigated to a different tab title while URL
-                // privacy rules are configured (we cannot verify the new tab's URL from xcap).
+                // or incognito privacy rules are configured (xcap does not inspect live tab URL/incognito).
                 if is_browser
-                    && !privacy.blocked_url_patterns.is_empty()
+                    && crate::privacy_needs_browser_metadata(&privacy)
                     && !expected_title.is_empty()
                     && !live_title.trim().is_empty()
                     && live_title.trim() != expected_title
@@ -1560,7 +1563,10 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
         let live_still_allowed = {
             let win_check = win_bg.clone();
             tokio::task::spawn_blocking(move || {
-                let need_url = !privacy_now.blocked_url_patterns.is_empty();
+                if perception::is_secure_event_input_enabled() {
+                    return false;
+                }
+                let need_url = crate::privacy_needs_browser_metadata(&privacy_now);
                 let live_win = perception::inspect_focused_window_for_privacy(need_url);
                 if context_engine::PrivacyGuard::check(&live_win, &privacy_now).is_some() {
                     return false;
@@ -1824,6 +1830,7 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
 
     let state_bg = state.clone();
     let app_bg = app.clone();
+    let captured_gen = state.anchor_pill.lock().generation;
     tauri::async_runtime::spawn(async move {
         // Let the target app finalize its selection range (~110ms).
         tokio::time::sleep(Duration::from_millis(110)).await;
@@ -1831,9 +1838,24 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
         if state_bg.focused_window_redaction.read().is_some() {
             return;
         }
+        {
+            let cfg = state_bg.settings.read().anchor_pill.clone();
+            if !cfg.enabled || !cfg.highlight_to_ask {
+                return;
+            }
+            let rt = state_bg.anchor_pill.lock();
+            if rt.generation != captured_gen
+                || rt.current.as_ref().is_some_and(|p| p.expanded)
+            {
+                return;
+            }
+        }
         let privacy = state_bg.settings.read().privacy.clone();
         let selected = tokio::task::spawn_blocking(move || {
-            let need_url = !privacy.blocked_url_patterns.is_empty();
+            if perception::is_secure_event_input_enabled() {
+                return None;
+            }
+            let need_url = crate::privacy_needs_browser_metadata(&privacy);
             let live_win = perception::inspect_focused_window_for_privacy(need_url);
             if context_engine::PrivacyGuard::check(&live_win, &privacy).is_some() {
                 return None;
@@ -1851,10 +1873,12 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
             // If user clicked elsewhere and cleared selection while a collapsed highlight pill was showing, hide it.
             let should_hide = {
                 let rt = state_bg.anchor_pill.lock();
-                rt.current
-                    .as_ref()
-                    .map(|p| p.mode == AnchorPillMode::Highlight && !p.expanded)
-                    .unwrap_or(false)
+                rt.generation == captured_gen
+                    && rt
+                        .current
+                        .as_ref()
+                        .map(|p| p.mode == AnchorPillMode::Highlight && !p.expanded)
+                        .unwrap_or(false)
             };
             if should_hide {
                 clear_and_hide(&state_bg, &app_bg, false);
@@ -1862,9 +1886,18 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
             return;
         };
 
-        // Ignore if this exact selection is already shown or was just dismissed.
+        // Ignore if this exact selection is already shown, was just dismissed, or generation/state advanced.
         {
+            let cfg = state_bg.settings.read().anchor_pill.clone();
+            if !cfg.enabled || !cfg.highlight_to_ask {
+                return;
+            }
             let rt = state_bg.anchor_pill.lock();
+            if rt.generation != captured_gen
+                || rt.current.as_ref().is_some_and(|p| p.expanded)
+            {
+                return;
+            }
             if let Some((ref last_text, ts)) = rt.dismissed_selection {
                 if last_text == &sel.text && ts.elapsed() < SELECTION_DISMISS_COOLDOWN {
                     return;
@@ -1929,6 +1962,7 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
 
     let state_bg = state.clone();
     let app_bg = app.clone();
+    let captured_gen = state.anchor_pill.lock().generation;
     tauri::async_runtime::spawn(async move {
         // Give the target app ~90ms to auto-select any word under the cursor on right-click.
         tokio::time::sleep(Duration::from_millis(90)).await;
@@ -1936,10 +1970,25 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
         if state_bg.focused_window_redaction.read().is_some() {
             return;
         }
+        {
+            let cfg = state_bg.settings.read().anchor_pill.clone();
+            if !cfg.enabled || !cfg.highlight_to_ask {
+                return;
+            }
+            let rt = state_bg.anchor_pill.lock();
+            if rt.generation != captured_gen
+                || rt.current.as_ref().is_some_and(|p| p.expanded)
+            {
+                return;
+            }
+        }
         let privacy = state_bg.settings.read().privacy.clone();
         let win_for_probe = win.clone();
         let target = tokio::task::spawn_blocking(move || {
-            let need_url = !privacy.blocked_url_patterns.is_empty();
+            if perception::is_secure_event_input_enabled() {
+                return None;
+            }
+            let need_url = crate::privacy_needs_browser_metadata(&privacy);
             let live_win = perception::inspect_focused_window_for_privacy(need_url);
             let live_redacted =
                 context_engine::PrivacyGuard::check(&live_win, &privacy).is_some();
@@ -1973,11 +2022,11 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
             if live_redacted && hit.hit_pid == live_win.pid {
                 return None;
             }
-            // If clicking an unfocused browser window while URL privacy rules are active, fail
-            // closed because `inspect_text_at_position` does not inspect unfocused browser URLs.
+            // If clicking an unfocused browser window while URL or incognito privacy rules are active,
+            // fail closed because `inspect_text_at_position` does not inspect unfocused browser tabs.
             if is_browser_app_name(&hit_win.app_name)
                 && hit.hit_pid != live_win.pid
-                && !privacy.blocked_url_patterns.is_empty()
+                && crate::privacy_needs_browser_metadata(&privacy)
             {
                 return None;
             }
@@ -1995,6 +2044,19 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
         let Some((sel, effective_win)) = target else {
             return;
         };
+
+        {
+            let cfg = state_bg.settings.read().anchor_pill.clone();
+            if !cfg.enabled || !cfg.highlight_to_ask {
+                return;
+            }
+            let rt = state_bg.anchor_pill.lock();
+            if rt.generation != captured_gen
+                || rt.current.as_ref().is_some_and(|p| p.expanded)
+            {
+                return;
+            }
+        }
 
         let rect = compute_right_click_rect(&sel, false);
         present_highlight_pill(&state_bg, &app_bg, effective_win, sel, rect).await;
@@ -2323,7 +2385,10 @@ pub fn ask_question(
                 if st_ctx.focused_window_redaction.read().is_some() {
                     return AnchorAskContextOutcome::PrivacyBlocked;
                 }
-                let need_url = !privacy.blocked_url_patterns.is_empty();
+                if perception::is_secure_event_input_enabled() {
+                    return AnchorAskContextOutcome::PrivacyBlocked;
+                }
+                let need_url = crate::privacy_needs_browser_metadata(&privacy);
                 let live_win = perception::inspect_focused_window_for_privacy(need_url);
                 if live_win.pid != Some(own_pid)
                     && context_engine::PrivacyGuard::check(&live_win, &privacy).is_some()
