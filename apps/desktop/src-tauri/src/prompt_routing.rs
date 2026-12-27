@@ -1119,21 +1119,34 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         &transcript_lines.join("\n"),
                     ));
                 }
-                // Run local FTS5 Dashcam memory retrieval and screenshot base64 encoding
-                // concurrently on blocking threads so Tokio async workers stay unblocked.
+                let api_key = state
+                    .secrets
+                    .get_for_provider(&settings.primary_model.provider);
+                let use_local_embedded = should_use_embedded_local_fallback(
+                    &settings.primary_model.provider,
+                    api_key.as_deref(),
+                );
+
+                // Run local FTS5 Dashcam memory retrieval and (only for vision-capable models)
+                // screenshot base64 encoding concurrently on blocking threads so Tokio async
+                // workers stay unblocked. Text-only local embedded models skip base64 encoding
+                // entirely and omit the "screenshot attached" system prompt claim.
                 let store_for_fts = state.store.clone();
                 let prompt_for_fts = prompt_text.clone();
                 let fts_fut = tokio::task::spawn_blocking(move || {
                     retrieve_dashcam_context(&store_for_fts, &prompt_for_fts, 2800)
                 });
                 let img_fut = async move {
-                    if let Some(f) = frame {
-                        tokio::task::spawn_blocking(move || (Some(f.to_base64()), f.mime_type))
+                    if !use_local_embedded {
+                        if let Some(f) = frame {
+                            return tokio::task::spawn_blocking(move || {
+                                (Some(f.to_base64()), f.mime_type)
+                            })
                             .await
-                            .unwrap_or_else(|_| (None, "image/jpeg".to_string()))
-                    } else {
-                        (None, "image/jpeg".to_string())
+                            .unwrap_or_else(|_| (None, "image/jpeg".to_string()));
+                        }
                     }
+                    (None, "image/jpeg".to_string())
                 };
                 let (fts_res, (image_base64, image_mime)) = tokio::join!(fts_fut, img_fut);
                 if let Ok(retrieved) = fts_res {
@@ -1185,14 +1198,6 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     image_base64,
                     image_mime,
                 };
-
-                let api_key = state
-                    .secrets
-                    .get_for_provider(&settings.primary_model.provider);
-                let use_local_embedded = should_use_embedded_local_fallback(
-                    &settings.primary_model.provider,
-                    api_key.as_deref(),
-                );
 
                 let state_delta = state.clone();
                 let cid_delta = card_id.clone();
@@ -1342,14 +1347,26 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     ));
                 }
 
+                let api_key = state
+                    .secrets
+                    .get_for_provider(&settings.primary_model.provider);
+                let use_local_embedded = should_use_embedded_local_fallback(
+                    &settings.primary_model.provider,
+                    api_key.as_deref(),
+                );
+
                 let draft_system = format!(
                     "You are a coding and writing copilot drafting text to be pasted directly into the user's currently focused input field (IDE, PR review, chat, or browser). Return ONLY the exact text, code, or reply to paste — no preamble, no meta-commentary, and no wrapper explanations unless the user asked for them.\n\n{}",
                     shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
                 );
-                let (image_base64, image_mime) = if let Some(f) = frame {
-                    tokio::task::spawn_blocking(move || (Some(f.to_base64()), f.mime_type))
-                        .await
-                        .unwrap_or_else(|_| (None, "image/jpeg".to_string()))
+                let (image_base64, image_mime) = if !use_local_embedded {
+                    if let Some(f) = frame {
+                        tokio::task::spawn_blocking(move || (Some(f.to_base64()), f.mime_type))
+                            .await
+                            .unwrap_or_else(|_| (None, "image/jpeg".to_string()))
+                    } else {
+                        (None, "image/jpeg".to_string())
+                    }
                 } else {
                     (None, "image/jpeg".to_string())
                 };
@@ -1359,14 +1376,6 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     image_base64,
                     image_mime,
                 };
-
-                let api_key = state
-                    .secrets
-                    .get_for_provider(&settings.primary_model.provider);
-                let use_local_embedded = should_use_embedded_local_fallback(
-                    &settings.primary_model.provider,
-                    api_key.as_deref(),
-                );
 
                 let state_delta = state.clone();
                 let cid_delta = card_id.clone();

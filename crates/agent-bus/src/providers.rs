@@ -287,6 +287,30 @@ pub struct VisionMessage {
     pub image_mime: String,
 }
 
+struct VisionMessageRef<'a> {
+    system_prompt: &'a str,
+    user_text: std::borrow::Cow<'a, str>,
+    image_base64: Option<&'a str>,
+    image_mime: &'a str,
+}
+
+fn prepare_vision_message<'a>(config: &ModelConfig, msg: &'a VisionMessage) -> VisionMessageRef<'a> {
+    // Defense-in-depth egress scrubber: redact secrets, tokens, and PII before sending any
+    // prompt payload to a non-local cloud or remote endpoint, borrowing `image_base64` instead
+    // of cloning multi-megabyte screenshots.
+    let user_text = if validate_local_open_source_model(config).is_err() {
+        std::borrow::Cow::Owned(shared_types::redact::redact_secrets_and_pii(&msg.user_text))
+    } else {
+        std::borrow::Cow::Borrowed(msg.user_text.as_str())
+    };
+    VisionMessageRef {
+        system_prompt: msg.system_prompt.as_str(),
+        user_text,
+        image_base64: msg.image_base64.as_deref(),
+        image_mime: msg.image_mime.as_str(),
+    }
+}
+
 /// Streams tokens from the configured provider (OpenAI, Anthropic, Gemini, Ollama, OpenAI-compatible)
 /// invoking `on_delta` for each streamed text fragment, and returns the full assembled text.
 pub async fn stream_completion<F>(
@@ -298,29 +322,18 @@ pub async fn stream_completion<F>(
 where
     F: FnMut(&str) + Send,
 {
-    // Defense-in-depth egress scrubber: redact secrets, tokens, and PII before sending any
-    // prompt payload to a non-local cloud or remote endpoint.
-    let scrubbed_owned;
-    let effective_msg = if validate_local_open_source_model(config).is_err() {
-        scrubbed_owned = VisionMessage {
-            system_prompt: msg.system_prompt.clone(),
-            user_text: shared_types::redact::redact_secrets_and_pii(&msg.user_text),
-            image_base64: msg.image_base64.clone(),
-            image_mime: msg.image_mime.clone(),
-        };
-        &scrubbed_owned
-    } else {
-        msg
-    };
+    let effective_msg = prepare_vision_message(config, msg);
     match config.provider {
         ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
-            stream_openai(config, api_key, effective_msg, &mut on_delta).await
+            stream_openai(config, api_key, &effective_msg, &mut on_delta).await
         }
         ProviderKind::Anthropic => {
-            stream_anthropic(config, api_key, effective_msg, &mut on_delta).await
+            stream_anthropic(config, api_key, &effective_msg, &mut on_delta).await
         }
-        ProviderKind::Gemini => stream_gemini(config, api_key, effective_msg, &mut on_delta).await,
-        ProviderKind::Ollama => stream_ollama(config, effective_msg, &mut on_delta).await,
+        ProviderKind::Gemini => {
+            stream_gemini(config, api_key, &effective_msg, &mut on_delta).await
+        }
+        ProviderKind::Ollama => stream_ollama(config, &effective_msg, &mut on_delta).await,
         ProviderKind::Embedded => Err(anyhow!(
             "ProviderKind::Embedded runs in-process via the bundled embedded-llm engine"
         )),
@@ -437,27 +450,13 @@ pub async fn probe_local_open_source_model(cfg: &ModelConfig) -> AnchorLocalMode
         }
     };
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(750))
-        .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            return AnchorLocalModelStatus {
-                reachable: false,
-                endpoint: base,
-                configured_model,
-                resolved_model: None,
-                available_models: Vec::new(),
-                error: Some(err.to_string()),
-            };
-        }
-    };
+    let client = shared_http_client();
+    let probe_timeout = Duration::from_millis(750);
 
     match cfg.provider {
         ProviderKind::Ollama => {
             let url = format!("{base}/api/tags");
-            match client.get(&url).send().await {
+            match client.get(&url).timeout(probe_timeout).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let json: Value = resp.json().await.unwrap_or(Value::Null);
                     let models: Vec<String> = json
@@ -516,7 +515,7 @@ pub async fn probe_local_open_source_model(cfg: &ModelConfig) -> AnchorLocalMode
             } else {
                 format!("{base}/v1/models")
             };
-            match client.get(&url).send().await {
+            match client.get(&url).timeout(probe_timeout).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let json: Value = resp.json().await.unwrap_or(Value::Null);
                     let models: Vec<String> = json
@@ -587,7 +586,7 @@ pub async fn complete_once(
 async fn stream_openai<F>(
     config: &ModelConfig,
     api_key: Option<&str>,
-    msg: &VisionMessage,
+    msg: &VisionMessageRef<'_>,
     on_delta: &mut F,
 ) -> Result<String>
 where
@@ -676,7 +675,7 @@ where
 async fn stream_anthropic<F>(
     config: &ModelConfig,
     api_key: Option<&str>,
-    msg: &VisionMessage,
+    msg: &VisionMessageRef<'_>,
     on_delta: &mut F,
 ) -> Result<String>
 where
@@ -791,7 +790,7 @@ fn gemini_stream_url(base: &str, model: &str) -> Result<String> {
 async fn stream_gemini<F>(
     config: &ModelConfig,
     api_key: Option<&str>,
-    msg: &VisionMessage,
+    msg: &VisionMessageRef<'_>,
     on_delta: &mut F,
 ) -> Result<String>
 where
@@ -872,7 +871,7 @@ where
 
 async fn stream_ollama<F>(
     config: &ModelConfig,
-    msg: &VisionMessage,
+    msg: &VisionMessageRef<'_>,
     on_delta: &mut F,
 ) -> Result<String>
 where
@@ -1119,6 +1118,80 @@ mod tests {
         assert_eq!(
             anthropic_messages_url("https://proxy.example.com/v1/"),
             "https://proxy.example.com/v1/messages"
+        );
+    }
+
+    #[test]
+    fn prepare_vision_message_scrubs_cloud_without_cloning_image() {
+        let cloud_cfg = ModelConfig {
+            provider: ProviderKind::OpenAi,
+            model: "gpt-4o".to_string(),
+            base_url: None,
+            temperature: 0.2,
+            max_tokens: 512,
+        };
+        let b64 = "B".repeat(128 * 1024);
+        let msg = VisionMessage {
+            system_prompt: "sys".to_string(),
+            user_text: "key sk-proj-abcdefghijklmnopqrstuvwxyz123456".to_string(),
+            image_base64: Some(b64),
+            image_mime: "image/jpeg".to_string(),
+        };
+        let prepared = prepare_vision_message(&cloud_cfg, &msg);
+        assert!(!prepared.user_text.contains("sk-proj-"));
+        assert_eq!(
+            prepared.image_base64.unwrap().as_ptr(),
+            msg.image_base64.as_deref().unwrap().as_ptr(),
+            "image_base64 must be borrowed zero-copy"
+        );
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark"]
+    fn bench_vision_egress_scrub_zero_clone() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let cloud_cfg = ModelConfig {
+            provider: ProviderKind::OpenAi,
+            model: "gpt-4o".to_string(),
+            base_url: None,
+            temperature: 0.2,
+            max_tokens: 512,
+        };
+        let msg = VisionMessage {
+            system_prompt: "You are an assistant.".to_string(),
+            user_text: "Explain this screen architecture diagram cleanly.".to_string(),
+            image_base64: Some("Z".repeat(1_500_000)),
+            image_mime: "image/jpeg".to_string(),
+        };
+
+        let mut old_us = Vec::new();
+        let mut new_us = Vec::new();
+        for _ in 0..15 {
+            let t0 = Instant::now();
+            let cloned = VisionMessage {
+                system_prompt: msg.system_prompt.clone(),
+                user_text: shared_types::redact::redact_secrets_and_pii(&msg.user_text),
+                image_base64: msg.image_base64.clone(),
+                image_mime: msg.image_mime.clone(),
+            };
+            black_box(&cloned);
+            old_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+
+            let t1 = Instant::now();
+            let borrowed = prepare_vision_message(&cloud_cfg, &msg);
+            black_box(&borrowed);
+            new_us.push(t1.elapsed().as_secs_f64() * 1_000_000.0);
+
+            assert_eq!(cloned.user_text, borrowed.user_text.as_ref());
+            assert_eq!(cloned.image_base64.as_deref(), borrowed.image_base64);
+        }
+        old_us.sort_by(|a, b| a.total_cmp(b));
+        new_us.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH prepare_vision_message (1.5MB screenshot): old_median={:.1}us (p95={:.1}us) new_median={:.1}us (p95={:.1}us) speedup={:.2}x",
+            old_us[7], old_us[14], new_us[7], new_us[14], old_us[7] / new_us[7].max(1e-6)
         );
     }
 }

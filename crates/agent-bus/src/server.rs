@@ -1273,6 +1273,7 @@ async fn mcp_handler(
         return StatusCode::ACCEPTED.into_response();
     };
 
+    let mut tool_call_metrics: Option<(String, f64)> = None;
     let result = match req.method.as_str() {
         "initialize" => {
             if let Some(client_name) = req
@@ -1306,21 +1307,9 @@ async fn mcp_handler(
             let started = std::time::Instant::now();
             let res = handle_mcp_tool_call(&state, &req.params).await;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            if let Ok(ref val) = res {
+            if res.is_ok() {
                 if let Some(name) = tool_name {
-                    let payload_bytes = serde_json::to_vec(val).map(|b| b.len()).unwrap_or(0);
-                    state
-                        .mcp_usage
-                        .write()
-                        .record_tool_call_with_metrics(&name, elapsed_ms, payload_bytes);
-                    if elapsed_ms >= MCP_SLOW_CALL_THRESHOLD_MS {
-                        tracing::warn!(
-                            tool = %name,
-                            duration_ms = round_tenth_ms(elapsed_ms),
-                            payload_bytes,
-                            "Slow MCP tool call"
-                        );
-                    }
+                    tool_call_metrics = Some((name, elapsed_ms));
                 }
             }
             res
@@ -1358,7 +1347,38 @@ async fn mcp_handler(
         },
     };
 
-    Json(resp).into_response()
+    // Single-pass JSON serialization: avoids double-serializing multi-hundred-KB screenshot/context
+    // MCP responses just to compute payload_bytes for telemetry.
+    match serde_json::to_vec(&resp) {
+        Ok(body) => {
+            if let Some((name, elapsed_ms)) = tool_call_metrics {
+                let payload_bytes = body.len();
+                state
+                    .mcp_usage
+                    .write()
+                    .record_tool_call_with_metrics(&name, elapsed_ms, payload_bytes);
+                if elapsed_ms >= MCP_SLOW_CALL_THRESHOLD_MS {
+                    tracing::warn!(
+                        tool = %name,
+                        duration_ms = round_tenth_ms(elapsed_ms),
+                        payload_bytes,
+                        "Slow MCP tool call"
+                    );
+                }
+            }
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to serialize JSON-RPC response: {err}"),
+        )
+            .into_response(),
+    }
 }
 
 fn mcp_tool_definitions() -> Value {
@@ -3109,5 +3129,59 @@ mod tests {
         assert_eq!(dismissed, vec!["card-0".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark"]
+    fn bench_mcp_single_vs_double_serialize() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Simulate a realistic 512 KB base64 screenshot + screen context MCP tool response.
+        let fake_b64 = "A".repeat(512 * 1024);
+        let result_val = json!({
+            "content": [
+                { "type": "text", "text": "Observed screen text ".repeat(200) },
+                { "type": "image", "data": fake_b64, "mimeType": "image/jpeg" }
+            ]
+        });
+
+        let mut old_us = Vec::new();
+        let mut new_us = Vec::new();
+        for _ in 0..15 {
+            let resp_old = JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: json!(1),
+                result: Some(result_val.clone()),
+                error: None,
+            };
+            let t0 = Instant::now();
+            let metric_bytes = serde_json::to_vec(resp_old.result.as_ref().unwrap())
+                .unwrap()
+                .len();
+            let body_old = serde_json::to_vec(&resp_old).unwrap();
+            black_box((metric_bytes, &body_old));
+            old_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+
+            let resp_new = JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: json!(1),
+                result: Some(result_val.clone()),
+                error: None,
+            };
+            let t1 = Instant::now();
+            let body_new = serde_json::to_vec(&resp_new).unwrap();
+            let metric_bytes_new = body_new.len();
+            black_box((metric_bytes_new, &body_new));
+            new_us.push(t1.elapsed().as_secs_f64() * 1_000_000.0);
+
+            assert_eq!(body_old, body_new, "single-pass JSON bytes must match exactly");
+        }
+        old_us.sort_by(|a, b| a.total_cmp(b));
+        new_us.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH mcp_handler serialize (512KB image payload): old_median={:.1}us (p95={:.1}us) new_median={:.1}us (p95={:.1}us) speedup={:.2}x",
+            old_us[7], old_us[14], new_us[7], new_us[14], old_us[7] / new_us[7].max(1e-6)
+        );
     }
 }
