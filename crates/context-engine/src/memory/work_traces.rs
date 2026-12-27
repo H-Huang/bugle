@@ -593,6 +593,46 @@ pub(crate) fn list_all_approved_work_episodes(
     Ok(rows.flatten().collect())
 }
 
+/// Loads every `'approved'` work episode together with its ordered `work_events` in just
+/// 2 SQL queries (eliminating 2N+1 per-episode queries) so callers can drop the DB lock
+/// before running PII scrubbing, hashing, and disk export I/O.
+pub(crate) fn load_approved_episode_details(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<WorkEpisodeDetail>> {
+    let episodes = list_all_approved_work_episodes(conn)?;
+    if episodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut events_by_ep: std::collections::HashMap<String, Vec<WorkEventRow>> =
+        std::collections::HashMap::with_capacity(episodes.len());
+    let mut stmt = conn.prepare(
+        "SELECT e.id, e.episode_id, e.seq, e.ts_ms, e.kind, e.source, e.app_name, e.window_title,
+                e.context_label, e.url_domain, e.trigger_action, e.summary, e.ref_table, e.ref_id, e.metadata_json
+         FROM work_events e
+         INNER JOIN work_episodes ep ON ep.id = e.episode_id
+         WHERE ep.share_state = 'approved'
+         ORDER BY e.episode_id, e.seq ASC, e.ts_ms ASC",
+    )?;
+    let rows = stmt.query_map([], parse_event_row)?;
+    for ev in rows.flatten() {
+        events_by_ep
+            .entry(ev.episode_id.clone())
+            .or_default()
+            .push(ev);
+    }
+    Ok(episodes
+        .into_iter()
+        .map(|episode| {
+            let events = events_by_ep.remove(&episode.id).unwrap_or_default();
+            WorkEpisodeDetail {
+                schema_version: 1,
+                episode,
+                events,
+            }
+        })
+        .collect())
+}
+
 pub(crate) fn list_work_events(
     conn: &Connection,
     query: Option<&str>,

@@ -178,6 +178,7 @@ pub(crate) fn init_dev_telemetry_schema(conn: &Connection) -> rusqlite::Result<(
             ON dev_friction_signals(trigger, app_name, ts_ms);
         CREATE INDEX IF NOT EXISTS idx_dev_friction_git ON dev_friction_signals(git_head);
         CREATE INDEX IF NOT EXISTS idx_dev_friction_utterance ON dev_friction_signals(utterance_id);
+        CREATE INDEX IF NOT EXISTS idx_dev_friction_status_ts ON dev_friction_signals(status, ts_ms DESC);
 
         CREATE TABLE IF NOT EXISTS dev_flags (
             id TEXT PRIMARY KEY,

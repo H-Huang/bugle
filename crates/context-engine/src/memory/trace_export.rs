@@ -10,14 +10,11 @@ use std::sync::OnceLock;
 
 use chrono::Utc;
 use regex::Regex;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use shared_types::redact::redact_secrets_and_pii;
 use shared_types::sha256_hex;
 
-use super::work_traces::{
-    get_work_episode_detail, list_all_approved_work_episodes, WorkEpisodeRow, WorkEventRow,
-};
+use super::work_traces::{WorkEpisodeDetail, WorkEpisodeRow, WorkEventRow};
 
 const MAX_REDACTION_SAMPLES: usize = 6;
 const MAX_SAMPLE_CHARS: usize = 160;
@@ -218,21 +215,16 @@ fn scrub_json_value(val: &mut serde_json::Value) -> usize {
     }
 }
 
-fn build_scrubbed_records(
-    conn: &Connection,
+fn build_scrubbed_records_from_details(
+    details: Vec<WorkEpisodeDetail>,
     user_id: &str,
     options: &TraceExportOptions,
-) -> anyhow::Result<(Vec<WorkEpisodeExportRecord>, usize, Vec<TraceRedactionSample>)> {
-    let approved = list_all_approved_work_episodes(conn)?;
-    let mut records = Vec::with_capacity(approved.len());
+) -> (Vec<WorkEpisodeExportRecord>, usize, Vec<TraceRedactionSample>) {
+    let mut records = Vec::with_capacity(details.len());
     let mut total_redactions = 0usize;
     let mut samples: Vec<TraceRedactionSample> = Vec::new();
 
-    for ep in approved {
-        let Some(mut detail) = get_work_episode_detail(conn, &ep.id)? else {
-            continue;
-        };
-
+    for mut detail in details {
         // Always stamp the connected account's opaque userId on the exported episode.
         detail.episode.user_id = Some(user_id.to_string());
 
@@ -340,13 +332,13 @@ fn build_scrubbed_records(
         });
     }
 
-    Ok((records, total_redactions, samples))
+    (records, total_redactions, samples)
 }
 
 /// Builds a read-only preview of what an opt-in export of `'approved'` episodes would contain,
-/// including exact redaction counts and before/after samples.
-pub(crate) fn preview_approved_trace_export(
-    conn: &Connection,
+/// including exact redaction counts and before/after samples (runs without holding `self.db`).
+pub(crate) fn preview_approved_trace_export_from_details(
+    details: Vec<WorkEpisodeDetail>,
     user_id: Option<&str>,
     opt_in_enabled: bool,
     options: &TraceExportOptions,
@@ -354,7 +346,7 @@ pub(crate) fn preview_approved_trace_export(
     let clean_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
     let preview_uid = clean_uid.unwrap_or("usr_preview_unlinked");
     let (records, redaction_count, redaction_samples) =
-        build_scrubbed_records(conn, preview_uid, options)?;
+        build_scrubbed_records_from_details(details, preview_uid, options);
 
     let approved_episode_count = records.len();
     let total_event_count: usize = records.iter().map(|r| r.events.len()).sum();
@@ -395,9 +387,9 @@ fn sanitize_dir_segment(s: &str) -> String {
 /// Exports all `'approved'` work episodes into a scrubbed JSONL bundle directory
 /// (`<exports_root>/<timestamp>-<user_id>/{manifest.json,episodes.jsonl}`).
 ///
-/// Enforces that `user_id` is non-empty and there is at least one approved episode.
-pub(crate) fn export_approved_work_traces(
-    conn: &Connection,
+/// Runs entirely without holding `ContextStore`'s SQLite mutex.
+pub(crate) fn export_approved_work_traces_from_details(
+    details: Vec<WorkEpisodeDetail>,
     exports_root: &Path,
     user_id: &str,
     auth_provider: &str,
@@ -408,7 +400,8 @@ pub(crate) fn export_approved_work_traces(
         anyhow::bail!("A connected account userId is required before exporting opt-in work traces.");
     }
 
-    let (records, redaction_count, _samples) = build_scrubbed_records(conn, clean_uid, options)?;
+    let (records, redaction_count, _samples) =
+        build_scrubbed_records_from_details(details, clean_uid, options);
     if records.is_empty() {
         anyhow::bail!(
             "No approved work episodes to export. Mark at least one episode as Approved first."
