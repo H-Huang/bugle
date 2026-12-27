@@ -259,6 +259,7 @@ pub(crate) struct LiveDictationSession {
     pub(crate) ask_mode_active: Arc<AtomicBool>,
     pub(crate) send_ask_requested: Arc<AtomicBool>,
     pub(crate) cancel_auto_send_requested: Arc<AtomicBool>,
+    pub(crate) active_timed_countdown: Arc<AtomicBool>,
     pub(crate) target_pid: Arc<Mutex<Option<u32>>>,
     pub(crate) target_app_name: Arc<Mutex<String>>,
     pub(crate) target_context_key: Arc<Mutex<Option<String>>>,
@@ -642,19 +643,11 @@ pub(crate) fn maybe_start_live_dictation(
     let mut target_win = captured_win
         .or_else(|| state.focused_window.read().clone())
         .unwrap_or_else(inspect_focused_window_basic);
-    // Preserve any already-enriched granular context from the background poller when PID/app match.
-    if target_win.context_key.is_none() || target_win.context_label.is_none() {
-        if let Some(cached) = state.focused_window.read().clone() {
-            if cached.pid == target_win.pid && cached.app_name == target_win.app_name {
-                if target_win.context_label.is_none() {
-                    target_win.context_label = cached.context_label;
-                }
-                if target_win.context_key.is_none() {
-                    target_win.context_key = cached.context_key;
-                }
-            }
-        }
-    }
+    // Preserve any already-enriched metadata (`url`, `is_private`, `active_child_process`,
+    // `focused_element_*`, `context_key`/`label`) from the background poller when the window matches.
+    let cached_win = state.focused_window.read().clone();
+    target_win =
+        crate::always_on_voice::merge_cached_window_enrichment(target_win, cached_win.as_ref());
 
     let (active_target, stt_cfg, primary_model_name) = {
         let dictate_enabled =
@@ -725,6 +718,7 @@ pub(crate) fn maybe_start_live_dictation(
     let ask_mode_active = Arc::new(AtomicBool::new(false));
     let send_ask_requested = Arc::new(AtomicBool::new(false));
     let cancel_auto_send_requested = Arc::new(AtomicBool::new(false));
+    let active_timed_countdown = Arc::new(AtomicBool::new(false));
     let typed_text = Arc::new(Mutex::new(String::new()));
     let engine_snapshot = Arc::new(Mutex::new(
         LiveDictationEngine::new(dual_model)
@@ -747,6 +741,7 @@ pub(crate) fn maybe_start_live_dictation(
     let ask_mode_active_clone = ask_mode_active.clone();
     let send_ask_requested_clone = send_ask_requested.clone();
     let cancel_auto_send_clone = cancel_auto_send_requested.clone();
+    let active_timed_countdown_clone = active_timed_countdown.clone();
     let initial_win = target_win.clone();
     let typed_clone = typed_text.clone();
     let engine_snapshot_clone = engine_snapshot.clone();
@@ -834,6 +829,12 @@ pub(crate) fn maybe_start_live_dictation(
         let mut pending_turn_eval: Option<PendingTurnEval> = None;
 
         while !stop_clone.load(Ordering::Relaxed) {
+            let has_active_timed_cd = auto_fsm
+                .external_countdown
+                .as_ref()
+                .is_some_and(|cd| !cd.armed_only)
+                || auto_fsm.ask_countdown.is_some();
+            active_timed_countdown_clone.store(has_active_timed_cd, Ordering::Relaxed);
             if cancel_auto_send_clone.swap(false, Ordering::SeqCst) {
                 cancel_pending_turn_eval(&mut pending_turn_eval);
                 let cleared = auto_fsm.cancel_explicit();
@@ -1117,11 +1118,135 @@ pub(crate) fn maybe_start_live_dictation(
                         }
                         hud_can_release_to_standby = true;
                     }
+                } else {
+                    // Ask HUD mode while HUD window itself is focused: still honor explicit
+                    // "Send now" clicks and expire any ticking Smart Auto-Send countdown cleanly
+                    // so Ask cards never freeze at `0.0s` or drop manual Send clicks.
+                    let now_hud = std::time::Instant::now();
+                    let manual_ask_send = send_ask_requested_clone.swap(false, Ordering::SeqCst);
+                    let ask_prompt_to_send: Option<(String, bool, f32, bool)> = if manual_ask_send {
+                        let prev_cd = auto_fsm.ask_countdown.take();
+                        if prev_cd.is_some() {
+                            set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                        }
+                        let raw_draft = if !engine.typed_text.trim().is_empty() {
+                            engine.typed_text.trim().to_string()
+                        } else if !engine.last_transcript.trim().is_empty() {
+                            engine.last_transcript.trim().to_string()
+                        } else {
+                            prev_cd
+                                .as_ref()
+                                .map(|cd| cd.prompt.clone())
+                                .unwrap_or_default()
+                        };
+                        let cur_stt_cfg = st.settings.read().stt.clone();
+                        let stripped = match apply_ask_send_keyword_strip(&raw_draft, &cur_stt_cfg)
+                        {
+                            AskKeywordStripOutcome::Stripped { prompt, .. } => prompt,
+                            AskKeywordStripOutcome::EmptyAfterStrip { .. } => String::new(),
+                            AskKeywordStripOutcome::Unchanged(t) => t,
+                        };
+                        let combined = combine_ask_amend_prompt(
+                            auto_fsm.ask_amend_prefix.as_deref(),
+                            &stripped,
+                        );
+                        let trimmed = combined.trim().to_string();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some((trimmed, true, 1.0_f32, false))
+                        }
+                    } else if let Some(fired) = auto_fsm.poll_expired_ask_countdown(now_hud) {
+                        set_ask_card_countdown_metadata(&st, &current_card_id, None);
+                        Some((fired.prompt, false, fired.score, fired.used_smart_turn))
+                    } else {
+                        None
+                    };
+
+                    if let Some((prompt, is_manual, score, used_smart_turn)) = ask_prompt_to_send {
+                        cancel_pending_turn_eval(&mut pending_turn_eval);
+                        let (cur_stt_cfg, cur_hotkeys) = {
+                            let s = st.settings.read();
+                            (s.stt.clone(), s.hotkeys.clone())
+                        };
+                        let pre_send_card_ids: std::collections::HashSet<String> =
+                            st.cards.read().iter().map(|c| c.id.clone()).collect();
+                        tracing::info!(
+                            score = format!("{:.2}", score),
+                            smart_turn = used_smart_turn,
+                            manual = is_manual,
+                            prompt_len = prompt.len(),
+                            "continuous Ask dispatch firing while HUD focused"
+                        );
+                        let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
+                            TranscriptSegment::new(
+                                TranscriptSpeaker::User,
+                                TranscriptSource::PushToTalk,
+                                prompt.clone(),
+                            ),
+                        ));
+                        spawn_route_prompt_with_capture(
+                            st.clone(),
+                            Some(prompt.clone()),
+                            None,
+                            Some(AgentTargetKind::DirectVlm),
+                            None,
+                            "voice".to_string(),
+                            None,
+                            Vec::new(),
+                            None,
+                        );
+                        auto_fsm.reset_ask_episode();
+                        if !is_manual {
+                            auto_fsm.last_auto_sent_ask = Some(LastAutoSentAsk {
+                                sent_at: std::time::Instant::now(),
+                                prompt,
+                                meta: pre_send_card_ids,
+                            });
+                        }
+                        active_timed_countdown_clone.store(false, Ordering::Relaxed);
+                        engine.reset_for_context_switch(last_sample_count);
+                        episode_start_sample = last_sample_count;
+                        typed_clone.lock().clear();
+                        *engine_snapshot_clone.lock() = engine.clone();
+                        let updated = {
+                            let mut guard = st.cards.write();
+                            if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id) {
+                                c.markdown.clear();
+                                c.subtitle = Some(format_ask_card_hint(
+                                    &cur_stt_cfg,
+                                    &cur_hotkeys,
+                                    &current_display,
+                                ));
+                                c.updated_at = Utc::now();
+                                Some(c.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(c) = updated {
+                            let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
+                        }
+                        hud_was_focused = true;
+                        last_active_pass_finished_at = None;
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        continue;
+                    }
+                    hud_can_release_to_standby = auto_fsm.ask_countdown.is_none();
                 }
+                active_timed_countdown_clone.store(
+                    auto_fsm
+                        .external_countdown
+                        .as_ref()
+                        .is_some_and(|cd| !cd.armed_only)
+                        || auto_fsm.ask_countdown.is_some(),
+                    Ordering::Relaxed,
+                );
                 // If this is an auto-armed external session and the user focused the HUD's
                 // PromptBar (or left the HUD focused past the idle standby timeout), release
                 // the external session back to VAD standby immediately instead of holding the
-                // microphone hostage in a pause loop.
+                // microphone hostage in a pause loop — unless a timed countdown or manual send
+                // is still in flight.
                 if auto_armed {
                     let prompt_bar_wants_mic = is_prompt_bar_dictation_target_active(&st);
                     let standby_secs = st
@@ -1133,7 +1258,9 @@ pub(crate) fn maybe_start_live_dictation(
                     let idle_timed_out = hud_can_release_to_standby
                         && auto_armed_last_activity_at.elapsed()
                             >= std::time::Duration::from_secs(standby_secs);
-                    if prompt_bar_wants_mic || idle_timed_out {
+                    let safe_to_release = hud_can_release_to_standby
+                        && !send_ask_requested_clone.load(Ordering::SeqCst);
+                    if safe_to_release && (prompt_bar_wants_mic || idle_timed_out) {
                         auto_fsm.external_countdown = None;
                         set_dictation_card_countdown_metadata(
                             &st,
@@ -4223,6 +4350,7 @@ pub(crate) fn maybe_start_live_dictation(
         ask_mode_active,
         send_ask_requested,
         cancel_auto_send_requested,
+        active_timed_countdown,
         target_pid,
         target_app_name,
         target_context_key,

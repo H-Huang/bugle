@@ -743,7 +743,7 @@ pub(crate) async fn update_settings(
         } else {
             let _ = ensure_dashcam_system_audio(state.inner()).await;
         }
-        let _ = crate::dashcam::emit_dashcam_status(state.inner());
+        let _ = crate::dashcam::emit_dashcam_status_async(state.inner()).await;
     }
 
     let fresh_settings = state.settings.read().clone();
@@ -1433,9 +1433,13 @@ pub(crate) async fn flag_dictation_drop(
                 );
                 if let Some(note) = cleaned_note {
                     obj.insert("dictationFlaggedNote".to_string(), json!(note));
+                } else {
+                    obj.remove("dictationFlaggedNote");
                 }
                 if !cleaned_tags.is_empty() {
                     obj.insert("dictationFlaggedTags".to_string(), json!(cleaned_tags));
+                } else {
+                    obj.remove("dictationFlaggedTags");
                 }
                 obj.insert(
                     "dictationFeedbackSentiment".to_string(),

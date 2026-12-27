@@ -153,8 +153,8 @@ pub async fn run_process_hook_async(
 
     let timeout = Duration::from_millis(cfg.timeout_ms);
     let mut stdin_pipe = child.stdin.take();
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
     let run_fut = async move {
         let in_fut = async move {
@@ -164,17 +164,25 @@ pub async fn run_process_hook_async(
                 let _ = stdin.shutdown().await;
             }
         };
-        let out_fut = async {
+        let out_fut = async move {
             let mut buf = Vec::new();
-            if let Some(out) = stdout_pipe.as_mut() {
-                let _ = out.take(MAX_HOOK_STDOUT_BYTES).read_to_end(&mut buf).await;
+            if let Some(mut out) = stdout_pipe {
+                let _ = (&mut out)
+                    .take(MAX_HOOK_STDOUT_BYTES)
+                    .read_to_end(&mut buf)
+                    .await;
+                let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
             }
             buf
         };
-        let err_fut = async {
+        let err_fut = async move {
             let mut buf = Vec::new();
-            if let Some(err) = stderr_pipe.as_mut() {
-                let _ = err.take(MAX_HOOK_STDERR_BYTES).read_to_end(&mut buf).await;
+            if let Some(mut err) = stderr_pipe {
+                let _ = (&mut err)
+                    .take(MAX_HOOK_STDERR_BYTES)
+                    .read_to_end(&mut buf)
+                    .await;
+                let _ = tokio::io::copy(&mut err, &mut tokio::io::sink()).await;
             }
             buf
         };
@@ -447,5 +455,33 @@ mod tests {
             tmp.file_name().and_then(|n| n.to_str())
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn process_hook_async_drains_large_stderr_without_deadlocking_or_sigpipe() {
+        let cfg = ProcessExecConfig {
+            command: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                // Emit ~256 KiB of stderr (well above MAX_HOOK_STDERR_BYTES and OS pipe buffer)
+                // then write valid JSON to stdout and exit 0.
+                r#"cat >/dev/null; dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\0' 'e' >&2; printf '{"contextLabel":"Drained OK"}'"#.to_string(),
+            ],
+            env: HashMap::new(),
+            timeout_ms: 4_000,
+            source_dir: None,
+        };
+        let resp = run_process_hook_async(
+            &cfg,
+            &ProcessHookRequest {
+                op: "enrich",
+                window: None,
+                target_id: None,
+                payload: None,
+            },
+        )
+        .await
+        .expect("async hook should drain excess stderr without deadlock or SIGPIPE");
+        assert_eq!(resp.context_label.as_deref(), Some("Drained OK"));
     }
 }

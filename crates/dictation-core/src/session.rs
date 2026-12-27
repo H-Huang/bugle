@@ -536,6 +536,12 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
         if let Some(expired) = self.poll_expired_external_countdown(now) {
             return HudFocusedExternalAction::BackgroundSubmit(expired);
         }
+        // Speech polling is paused while the HUD is focused, so a pending keyword confirm without
+        // an active timed countdown can never observe trailing speech and would otherwise stall
+        // idle-standby release indefinitely.
+        if self.external_countdown.is_none() {
+            self.pending_external_keyword = None;
+        }
         if self.is_external_idle_for_standby()
             || self
                 .external_countdown
@@ -602,6 +608,25 @@ mod tests {
         fsm.on_external_user_interaction(t0 + Duration::from_millis(500));
         let expired = fsm.take_external_countdown_for_switch(t0 + Duration::from_millis(2_600));
         assert!(expired.is_none());
+    }
+
+    #[test]
+    fn hud_focused_external_poll_clears_stale_pending_keyword_when_no_countdown() {
+        let mut fsm: AutoSubmitStateMachine<u32, ()> = AutoSubmitStateMachine::new();
+        let t0 = Instant::now();
+        fsm.arm_pending_external_keyword(
+            16_000,
+            4,
+            String::new(),
+            "run tests".to_string(),
+            SubmitKeyKind::Return,
+        );
+        assert!(fsm.pending_external_keyword.is_some());
+        assert!(!fsm.is_external_idle_for_standby());
+
+        let action = fsm.poll_hud_focused_external_action(t0);
+        assert!(matches!(action, HudFocusedExternalAction::CanReleaseToStandby));
+        assert!(fsm.pending_external_keyword.is_none());
     }
 
     #[test]

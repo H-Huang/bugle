@@ -103,6 +103,20 @@ impl Default for ContextStore {
     }
 }
 
+fn escape_sql_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 impl ContextStore {
     /// Creates an in-memory SQLite FTS5-backed store (ideal for tests and isolated instances).
     pub fn new(max_snapshots: usize, max_transcripts: usize, latest_json_path: PathBuf) -> Self {
@@ -1001,42 +1015,26 @@ impl ContextStore {
                 .unwrap_or(0)
         });
         let hi = end_ms.unwrap_or_else(|| now_ms.saturating_add(60_000));
-        let app_filter = app_name
+        let app_like = app_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
-        let domain_filter = domain
+            .map(|s| format!("%{}%", escape_sql_like(s)));
+        let domain_like = domain
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
-        let fetch_limit = if app_filter.is_some() || domain_filter.is_some() {
-            (limit.saturating_mul(4)).min(1000)
-        } else {
-            limit
-        };
+            .map(|s| format!("%{}%", escape_sql_like(s)));
 
-        let snaps = self.get_snapshots_in_range(lo, hi, fetch_limit);
+        let snaps = self.get_snapshots_in_range_filtered(
+            lo,
+            hi,
+            app_like.as_deref(),
+            domain_like.as_deref(),
+            limit,
+        );
         let transcripts = self.get_transcript_window(None, Some(lo), Some(hi), None, limit);
 
         let mut items: Vec<(i64, TimelineItem)> = Vec::with_capacity(snaps.len() + transcripts.len());
         for s in snaps {
-            if let Some(ref af) = app_filter {
-                if !s.window.app_name.to_ascii_lowercase().contains(af)
-                    && !s.window.window_title.to_ascii_lowercase().contains(af)
-                {
-                    continue;
-                }
-            }
-            if let Some(ref df) = domain_filter {
-                let url_ok = s
-                    .window
-                    .url
-                    .as_deref()
-                    .is_some_and(|u| u.to_ascii_lowercase().contains(df));
-                if !url_ok {
-                    continue;
-                }
-            }
             let ts_ms = s.timestamp.timestamp_millis();
             let excerpt: String = if s.redacted {
                 "[Redacted by PrivacyGuard]".to_string()
@@ -1087,21 +1085,38 @@ impl ContextStore {
         end_ms: i64,
         limit: usize,
     ) -> Vec<ContextSnapshot> {
+        self.get_snapshots_in_range_filtered(start_ms, end_ms, None, None, limit)
+    }
+
+    pub(crate) fn get_snapshots_in_range_filtered(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        app_like: Option<&str>,
+        domain_like: Option<&str>,
+        limit: usize,
+    ) -> Vec<ContextSnapshot> {
         if limit == 0 {
             return Vec::new();
         }
         let conn = self.db.lock();
-        let Ok(mut stmt) = conn.prepare(
+        let Ok(mut stmt) = conn.prepare_cached(
             "SELECT payload_json FROM snapshots
              WHERE ts_ms >= ?1 AND ts_ms <= ?2
+               AND (?3 IS NULL
+                    OR LOWER(app_name) LIKE LOWER(?3) ESCAPE '\\'
+                    OR LOWER(window_title) LIKE LOWER(?3) ESCAPE '\\')
+               AND (?4 IS NULL
+                    OR LOWER(COALESCE(url, '')) LIKE LOWER(?4) ESCAPE '\\')
              ORDER BY ts_ms DESC, rowid DESC
-             LIMIT ?3",
+             LIMIT ?5",
         ) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map(params![start_ms, end_ms, limit as i64], |r| {
-            r.get::<_, String>(0)
-        }) else {
+        let Ok(rows) = stmt.query_map(
+            params![start_ms, end_ms, app_like, domain_like, limit as i64],
+            |r| r.get::<_, String>(0),
+        ) else {
             return Vec::new();
         };
         let mut out: Vec<ContextSnapshot> = rows
@@ -3229,6 +3244,46 @@ mod tests {
         let short = clean_screen_excerpt(raw, 20);
         assert!(short.ends_with('…'));
         assert!(short.chars().count() <= 21);
+    }
+
+    #[test]
+    fn get_timeline_filtered_pushes_app_and_domain_filters_into_sql() {
+        let store = ContextStore::default();
+        let now = Utc::now();
+
+        // Insert 1 older target snapshot buried behind 120 unrelated snapshots (far past 4x limit=10).
+        let mut older = sample_snap(
+            "Google Chrome",
+            "Linear Issue ENG-77",
+            "Bug details",
+            now - Duration::minutes(10),
+        );
+        older.window.url = Some("https://linear.app/acme/issue/ENG-77".to_string());
+        store.push_snapshot(older);
+
+        for i in 0..120i64 {
+            let snap = sample_snap(
+                "Cursor",
+                &format!("file_{i}.rs"),
+                "code",
+                now - Duration::seconds(200 - i),
+            );
+            store.push_snapshot(snap);
+        }
+
+        let by_app = store.get_timeline_filtered(Some(60), None, None, Some("chrome"), None, 5);
+        assert_eq!(
+            by_app.len(),
+            1,
+            "SQL app filter must find older matching snapshot past recent noise"
+        );
+        let by_domain =
+            store.get_timeline_filtered(Some(60), None, None, None, Some("linear.app"), 5);
+        assert_eq!(
+            by_domain.len(),
+            1,
+            "SQL domain filter must find older matching snapshot past recent noise"
+        );
     }
 
     #[test]

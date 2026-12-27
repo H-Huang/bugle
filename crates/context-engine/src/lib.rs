@@ -544,11 +544,15 @@ pub fn collect_context_snapshot_with_trigger(
                 } else {
                     trigger.kind.clone()
                 };
+                let scrubbed_trigger_label = trigger
+                    .label
+                    .as_deref()
+                    .map(shared_types::redact::redact_secrets_and_pii);
                 store.push_hot_moment(HotUiMoment {
                     id: snapshot.id.to_string(),
                     timestamp: snapshot.timestamp,
                     trigger: effective_trigger,
-                    trigger_label: trigger.label.clone(),
+                    trigger_label: scrubbed_trigger_label,
                     app_name: snapshot.window.app_name.clone(),
                     window_title: snapshot.window.window_title.clone(),
                     url: snapshot.window.url.clone(),

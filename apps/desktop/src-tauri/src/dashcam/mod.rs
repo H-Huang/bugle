@@ -117,8 +117,11 @@ pub fn spawn_dashcam_pruner(state: AppState) {
 }
 
 #[tauri::command]
-pub fn get_dashcam_status(state: State<'_, AppState>) -> DashcamStatus {
-    current_dashcam_status(state.inner())
+pub async fn get_dashcam_status(state: State<'_, AppState>) -> Result<DashcamStatus, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || current_dashcam_status(&st))
+        .await
+        .map_err(|e| format!("dashcam status worker error: {e}"))
 }
 
 #[tauri::command]

@@ -408,6 +408,9 @@ pub(crate) fn on_main_window_bounds_event(window: &tauri::Window) {
 
         let _ = tokio::task::spawn_blocking(move || {
             let _io = io_lock().lock();
+            if tracker().lock().save_generation != generation {
+                return;
+            }
             let path = window_state_path();
             if let Err(err) = save_main_window_bounds_to_path(&path, to_save) {
                 tracing::debug!(%err, "failed to persist window-state.json");
@@ -435,6 +438,7 @@ pub(crate) fn flush_main_window_bounds(app: &tauri::AppHandle) {
         let Some(latest) = st.latest else {
             return;
         };
+        st.save_generation = st.save_generation.wrapping_add(1);
         let path = window_state_path();
         if st.last_persisted.is_some_and(|p| p.approx_eq(&latest)) && path.exists() {
             return;
