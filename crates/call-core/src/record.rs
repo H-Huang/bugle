@@ -1306,9 +1306,9 @@ mod tests {
     #[test]
     fn effective_mic_vad_threshold_guards_nan_and_inf() {
         let from_nan = effective_mic_vad_threshold(f32::NAN, 0.05);
-        assert!(from_nan.is_finite() && from_nan >= 0.002 && from_nan <= 0.25);
+        assert!(from_nan.is_finite() && (0.002..=0.25).contains(&from_nan));
         let from_inf = effective_mic_vad_threshold(f32::INFINITY, f32::NAN);
-        assert!(from_inf.is_finite() && from_inf >= 0.002 && from_inf <= 0.25);
+        assert!(from_inf.is_finite() && (0.002..=0.25).contains(&from_inf));
     }
 
     #[test]
