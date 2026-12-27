@@ -33,6 +33,11 @@ pub const MAX_LIVE_BACKSPACES: usize = 20;
 pub const MAX_LIVE_SINGLE_WORD_BACKSPACES: usize = 32;
 pub const MAX_FINAL_BACKSPACES: usize = 40;
 pub const MAX_FINAL_SINGLE_WORD_BACKSPACES: usize = 48;
+/// Upper bound for primary-model (`pause_polish` / final stop) in-clause repair when streaming
+/// `small.en` misheard a multi-word opening span (`>= 2` words) inside an uncompleted clause
+/// while `>= 4` words and `>= 50%` of the clause still match in order. Still strictly bounded by
+/// `locked_prefix_chars` so completed sentences (`. `, `? `, `! `) are never crossed.
+pub const MAX_FINAL_CLAUSE_BACKSPACES: usize = 80;
 
 /// Peak amplitude above quiet room/electronics floor (~0.002-0.009) indicating speech onset.
 pub const SPEECH_ONSET_PEAK: f32 = 0.015;
@@ -799,6 +804,84 @@ pub fn compute_safe_tail_diff_detailed(
                 insert,
                 strategy: DiffStrategy::ExactTail,
             });
+        }
+    }
+
+    // During primary-model polish (`pause_polish` / final stop reconciliation), if streaming
+    // `small.en` misheard a multi-word opening span inside an uncompleted clause (e.g.
+    // "That's gonna make a lot of changes right now" [44 chars] -> "Let's commit a lot of our
+    // changes right now."), allow an in-clause ExactTail replacement up to
+    // `MAX_FINAL_CLAUSE_BACKSPACES` without crossing any completed sentence boundary, provided:
+    // - At least 2 words diverged before the first shared >= 2-word anchor (so benign 1-word
+    //   prefix wobbles like "The" <-> "A" or "Before" <-> "For" stay locked),
+    // - At least 4 words and >= 50% of the active clause's words match in order (proving it is
+    //   the same utterance rather than a competing speaker or hallucination), and
+    // - No severe truncation occurred (`desired` keeps >= 60% of the active clause's word count).
+    if max_backspaces >= MAX_FINAL_BACKSPACES {
+        let clause_max_bs = max_backspaces.max(MAX_FINAL_CLAUSE_BACKSPACES);
+        let clause_allowed =
+            total_chars.saturating_sub(locked_prefix_chars(already_typed, clause_max_bs));
+        if backspaces <= clause_allowed && backspaces > allowed_backspaces {
+            let mut prefix_eq = 0usize;
+            while prefix_eq < already_norm.len()
+                && prefix_eq < desired_norm.len()
+                && !already_norm[prefix_eq].is_empty()
+                && already_norm[prefix_eq] == desired_norm[prefix_eq]
+            {
+                prefix_eq += 1;
+            }
+            let rem_a = &already_norm[prefix_eq..];
+            let rem_d = &desired_norm[prefix_eq..];
+            let mut first_anchor: Option<(usize, usize)> = None;
+            'anchor_search: for ai in 0..rem_a.len().saturating_sub(1) {
+                if ai > 6 {
+                    break;
+                }
+                if rem_a[ai].is_empty() || rem_a[ai + 1].is_empty() {
+                    continue;
+                }
+                for di in 0..rem_d.len().saturating_sub(1) {
+                    if di > 6 {
+                        break;
+                    }
+                    if rem_a[ai] == rem_d[di] && rem_a[ai + 1] == rem_d[di + 1] {
+                        first_anchor = Some((ai, di));
+                        break 'anchor_search;
+                    }
+                }
+            }
+            if let Some((a_diff, d_diff)) = first_anchor {
+                let is_multi_word_mishearing = (a_diff >= 2 || d_diff >= 2)
+                    && (a_diff > 0 || d_diff > 0)
+                    && a_diff <= 6
+                    && d_diff <= 6;
+                if is_multi_word_mishearing {
+                    let mut matched_tail = 0usize;
+                    let mut dj = d_diff;
+                    for aw in &rem_a[a_diff..] {
+                        if aw.is_empty() {
+                            continue;
+                        }
+                        if let Some(rel) = rem_d[dj..].iter().position(|dw| dw == aw) {
+                            matched_tail += 1;
+                            dj += rel + 1;
+                        }
+                    }
+                    let active_a_words = rem_a.len();
+                    let active_d_words = rem_d.len();
+                    let not_truncated = active_d_words * 10 >= active_a_words * 6;
+                    if matched_tail >= 4
+                        && matched_tail * 2 >= active_a_words
+                        && not_truncated
+                    {
+                        return Some(TailDiff {
+                            backspaces,
+                            insert,
+                            strategy: DiffStrategy::ExactTail,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -5552,5 +5635,106 @@ mod tests {
         });
         engine.skip_muted_audio(24_000);
         assert!(engine.cached_tail_silero.is_none());
+    }
+
+    #[test]
+    fn pause_polish_repairs_multi_word_opening_mishearing_past_40_chars_in_uncompleted_clause() {
+        // Repro from drop-20261227-070811-467-1eb6c866-2dd:
+        // small.en-q5_1 misheard "Let's commit" as "That's gonna make" and typed a 44-char single
+        // clause ("That's gonna make a lot of changes right now", 4 chars past MAX_FINAL_BACKSPACES).
+        // large-v3-turbo pause_polish decoded "Let's commit a lot of our changes right now." — it
+        // must replace the full uncompleted clause via ExactTail rather than anchoring on "a lot of"
+        // and stranding "That's gonna make" in place.
+        let mut engine = LiveDictationEngine::new(true);
+        let passes = [
+            (13_461, "Let's commit"),
+            (16_704, "Let's come in a while."),
+            (19_093, "Let's commit a large"),
+            (22_507, "Let's commit a large angle."),
+            (24_725, "Let's commit a lot of changes."),
+            (28_139, "Let's commit all our changes right now."),
+            (31_381, "That's gonna make a lot of changes right now."),
+            (34_624, "That's gonna make a lot of changes right now."),
+            (39_573, "That's gonna make a lot of changes right now."),
+        ];
+        for (samples, raw) in passes {
+            if let Some(plan) = engine.plan_pass(samples, raw) {
+                let ok = plan.delta.is_some();
+                engine.commit_pass(&plan, ok);
+            }
+        }
+        assert_eq!(
+            engine.typed_text,
+            "That's gonna make a lot of changes right now"
+        );
+
+        let polish = engine
+            .plan_pause_polish_diff("Let's commit a lot of our changes right now.")
+            .expect("pause polish plan");
+        assert_eq!(polish.strategy, Some(DiffStrategy::ExactTail));
+        let (bs, ins) = polish.delta.clone().expect("must emit full-clause repair");
+        assert_eq!(bs, 44);
+        assert_eq!(ins, "Let's commit a lot of our changes right now.");
+        engine.commit_pause_polish(&polish, true);
+        assert_eq!(
+            engine.typed_text,
+            "Let's commit a lot of our changes right now."
+        );
+
+        // Multi-sentence safety: completed prior sentence must stay untouched while the active
+        // uncompleted second clause is cleanly repaired.
+        let two_sent = compute_safe_tail_diff_detailed(
+            "We fixed the bug. That's gonna make a lot of changes right now",
+            "We fixed the bug. Let's commit a lot of our changes right now.",
+            MAX_FINAL_BACKSPACES,
+        )
+        .expect("second clause repair");
+        assert_eq!(two_sent.strategy, DiffStrategy::ExactTail);
+        assert_eq!(two_sent.backspaces, 44);
+        assert_eq!(
+            apply_tail_edit(
+                "We fixed the bug. That's gonna make a lot of changes right now",
+                two_sent.backspaces,
+                &two_sent.insert,
+            ),
+            "We fixed the bug. Let's commit a lot of our changes right now."
+        );
+
+        // Completed sentence boundary must NEVER be crossed even if the earlier sentence wobbled.
+        let cross_sent = compute_safe_tail_diff_detailed(
+            "We fixed the bugs. That's gonna make a lot of changes right now",
+            "We fixed the bug. Let's commit a lot of our changes right now.",
+            MAX_FINAL_BACKSPACES,
+        );
+        if let Some(ref d) = cross_sent {
+            assert!(
+                d.backspaces <= 44,
+                "must never backspace across completed sentence boundary: {d:?}"
+            );
+        }
+
+        // Competing speaker / unrelated hallucination must still be rejected.
+        let unrelated = compute_safe_tail_diff_detailed(
+            "That's gonna make a lot of changes right now",
+            "Thank you for watching please subscribe to my channel",
+            MAX_FINAL_BACKSPACES,
+        );
+        assert!(
+            unrelated.is_none(),
+            "unrelated hallucination must never overwrite active clause: {unrelated:?}"
+        );
+
+        // Live streaming (`MAX_LIVE_BACKSPACES`) must NOT use the 80-char final clause cap.
+        let live = compute_safe_tail_diff_detailed(
+            "That's gonna make a lot of changes right now",
+            "Let's commit a lot of our changes right now",
+            MAX_LIVE_BACKSPACES,
+        );
+        if let Some(ref d) = live {
+            assert!(
+                d.backspaces <= MAX_LIVE_BACKSPACES,
+                "live streaming must remain bounded by MAX_LIVE_BACKSPACES: {d:?}"
+            );
+        }
     }
 }
