@@ -333,6 +333,9 @@ impl ToolManifest {
         {
             anyhow::bail!("tool id `{id}` contains invalid characters (allowed: a-zA-Z0-9._-)");
         }
+        if id == "." || id == ".." || id.contains("..") || id.starts_with('.') || id.ends_with('.') {
+            anyhow::bail!("tool id `{id}` must not start/end with `.` or contain `..`");
+        }
         if id.eq_ignore_ascii_case("master") {
             anyhow::bail!("tool id `{id}` is reserved");
         }
@@ -456,6 +459,12 @@ mod tests {
             ..manifest
         };
         assert!(padded.validate().is_err());
+
+        for bad_id in [".", "..", "a..b", ".leading", "trailing."] {
+            let mut m = padded.clone();
+            m.id = bad_id.into();
+            assert!(m.validate().is_err(), "tool id {bad_id:?} must be rejected");
+        }
     }
 
     #[test]

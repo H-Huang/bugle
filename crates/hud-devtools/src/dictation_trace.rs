@@ -1075,6 +1075,26 @@ pub struct TranscriptEditDiff {
     pub deleted_phrases: Vec<String>,
 }
 
+impl TranscriptEditDiff {
+    pub fn redacted(&self) -> Self {
+        use shared_types::redact::redact_secrets_and_pii as scrub;
+        Self {
+            original_text: scrub(&self.original_text),
+            edited_text: scrub(&self.edited_text),
+            replacements: self
+                .replacements
+                .iter()
+                .map(|r| TranscriptReplacement {
+                    from: scrub(&r.from),
+                    to: scrub(&r.to),
+                })
+                .collect(),
+            inserted_phrases: self.inserted_phrases.iter().map(|s| scrub(s)).collect(),
+            deleted_phrases: self.deleted_phrases.iter().map(|s| scrub(s)).collect(),
+        }
+    }
+}
+
 /// Computes a structured word-level diff between the original dictated transcript and the user's
 /// edited transcript so offline personalization / debugging gets exact `(from -> to)` replacements,
 /// dropped-word insertions, and hallucination deletions.
@@ -1335,17 +1355,23 @@ pub fn save_drop_repro_bundle(
         (None, 0.0)
     };
 
+    let scrubbed_card_text = shared_types::redact::redact_secrets_and_pii(card_text);
+    let scrubbed_corrected = cleaned_corrected.map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_note = cleaned_note.map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_diff = edit_diff.map(TranscriptEditDiff::redacted);
+    let scrubbed_trace = trace.map(DictationTraceRecord::redacted);
+
     let bundle = DictationReproBundle {
         timestamp: now.to_rfc3339(),
         card_id,
-        card_text,
-        corrected_text: cleaned_corrected,
-        edit_diff,
+        card_text: &scrubbed_card_text,
+        corrected_text: scrubbed_corrected.as_deref(),
+        edit_diff: scrubbed_diff.as_ref(),
         feedback_tags: &cleaned_tags,
-        expected_note: cleaned_note,
+        expected_note: scrubbed_note.as_deref(),
         wav_path: wav_path_str.as_deref(),
         audio_seconds,
-        trace,
+        trace: scrubbed_trace.as_ref(),
     };
     let json_bytes = serde_json::to_vec_pretty(&bundle)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1470,6 +1496,18 @@ pub fn save_record_repro_bundle(
     };
     let cleaned_note = input.expected_note.map(str::trim).filter(|s| !s.is_empty());
     let cleaned_excerpt = input.excerpt.map(str::trim).filter(|s| !s.is_empty());
+    let scrubbed_note = cleaned_note.map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_excerpt = cleaned_excerpt.map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_transcripts: Vec<RecordReproTranscriptLine> = input
+        .transcripts
+        .iter()
+        .map(|line| RecordReproTranscriptLine {
+            id: line.id.clone(),
+            timestamp: line.timestamp.clone(),
+            speaker: line.speaker.clone(),
+            text: shared_types::redact::redact_secrets_and_pii(&line.text),
+        })
+        .collect();
 
     let bundle = RecordReproBundle {
         kind: "record",
@@ -1481,15 +1519,15 @@ pub fn save_record_repro_bundle(
         dual_model: input.dual_model,
         mic_active: input.mic_active,
         vad_threshold: input.vad_threshold,
-        excerpt: cleaned_excerpt,
-        expected_note: cleaned_note,
+        excerpt: scrubbed_excerpt.as_deref(),
+        expected_note: scrubbed_note.as_deref(),
         wav_path: primary_wav,
         audio_seconds: primary_secs,
         system_wav_path: sys_wav_str.as_deref(),
         system_audio_seconds: sys_secs,
         mic_wav_path: mic_wav_str.as_deref(),
         mic_audio_seconds: mic_secs,
-        transcripts: input.transcripts,
+        transcripts: &scrubbed_transcripts,
     };
     let json_bytes = serde_json::to_vec_pretty(&bundle)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -2143,5 +2181,81 @@ mod tests {
         assert_eq!(parsed["stages"]["bottleneck"], "whisper_lock_wait");
         assert_eq!(parsed["stages"]["lockWaitMs"], 1120.0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn repro_bundles_redact_secrets_and_pii_before_writing_json() {
+        let dir = std::env::temp_dir().join(format!("hud-repro-redact-{}", uuid::Uuid::new_v4()));
+        let secret_key = "sk-proj-1234567890abcdefghijklmnop";
+        let secret_pw = "my multi word passphrase";
+        let secret_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+
+        let card_text = format!("Use key {secret_key} and PASSWORD=\"{secret_pw}\"");
+        let corrected = format!("Use token {secret_jwt} instead of {secret_key}");
+        let diff = compute_transcript_edit_diff(&card_text, &corrected);
+
+        let mut engine = LiveDictationEngine::new(false);
+        engine.typed_text = card_text.clone();
+        engine.last_transcript = corrected.clone();
+        let mut rec = DictationTraceRecorder::new("sess-redact", "Cursor", false);
+        let plan = LivePassPlan {
+            merged_transcript: card_text.clone(),
+            desired: Some(card_text.clone()),
+            delta: Some((0, card_text.clone())),
+            strategy: None,
+        };
+        rec.record_pass(16_000, 0, "small.en", 95.0, &card_text, &plan, true, 5);
+        let trace = rec.snapshot_record("flag", &engine, Some(&corrected), Some(&card_text));
+
+        let drop_summary = save_drop_repro_bundle(
+            &dir,
+            "card-sec-1",
+            &card_text,
+            Some(&corrected),
+            diff.as_ref(),
+            &["mishear".to_string()],
+            Some(&format!("Header \"Authorization\": \"Bearer {secret_jwt}\"")),
+            Some(&trace),
+            None,
+        )
+        .expect("save drop repro bundle");
+
+        let drop_json = std::fs::read_to_string(&drop_summary.json_path).expect("read drop json");
+        assert!(!drop_json.contains(secret_key), "drop bundle leaked api key: {drop_json}");
+        assert!(!drop_json.contains(secret_pw), "drop bundle leaked password: {drop_json}");
+        assert!(!drop_json.contains(secret_jwt), "drop bundle leaked jwt: {drop_json}");
+        assert!(drop_json.contains("[REDACTED_API_KEY]"));
+
+        let lines = vec![RecordReproTranscriptLine {
+            id: "seg-1".into(),
+            timestamp: "2026-12-27T00:00:00Z".into(),
+            speaker: "You".into(),
+            text: format!("My api_key: \"{secret_key}\" and jwt {secret_jwt}"),
+        }];
+        let rec_summary = save_record_repro_bundle(
+            &dir,
+            RecordReproInput {
+                trigger: "flag",
+                app_name: "Zoom",
+                model: "small.en",
+                streaming_model: None,
+                dual_model: false,
+                mic_active: true,
+                vad_threshold: 0.015,
+                excerpt: Some(&format!("PASSWORD=\"{secret_pw}\"")),
+                expected_note: Some(&format!("should not contain {secret_key}")),
+                transcripts: &lines,
+                system_pcm_16k: None,
+                mic_pcm_16k: None,
+            },
+        )
+        .expect("save record repro bundle");
+
+        let rec_json = std::fs::read_to_string(&rec_summary.json_path).expect("read record json");
+        assert!(!rec_json.contains(secret_key), "record bundle leaked api key: {rec_json}");
+        assert!(!rec_json.contains(secret_pw), "record bundle leaked password: {rec_json}");
+        assert!(!rec_json.contains(secret_jwt), "record bundle leaked jwt: {rec_json}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

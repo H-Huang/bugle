@@ -400,6 +400,9 @@ impl AdapterManifest {
         {
             anyhow::bail!("adapter id `{id}` contains invalid characters (allowed: a-zA-Z0-9._-)");
         }
+        if id == "." || id == ".." || id.contains("..") || id.starts_with('.') || id.ends_with('.') {
+            anyhow::bail!("adapter id `{id}` must not start/end with `.` or contain `..`");
+        }
         if self.name.trim().is_empty() {
             anyhow::bail!("adapter `{id}` must have a non-empty name");
         }
@@ -821,11 +824,16 @@ pub fn url_matches_pattern(url_lower: &str, raw_pattern: &str) -> bool {
     if pat.is_empty() {
         return false;
     }
-    let stripped_url = url_lower
-        .trim()
+    let trimmed_url = url_lower.trim();
+    let url_cow: std::borrow::Cow<'_, str> = if trimmed_url.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed_url.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed_url)
+    };
+    let stripped_url = url_cow
         .strip_prefix("https://")
-        .or_else(|| url_lower.trim().strip_prefix("http://"))
-        .unwrap_or_else(|| url_lower.trim());
+        .or_else(|| url_cow.strip_prefix("http://"))
+        .unwrap_or(url_cow.as_ref());
     let stripped_pat = pat
         .strip_prefix("https://")
         .or_else(|| pat.strip_prefix("http://"))
@@ -1144,10 +1152,18 @@ impl AdapterRegistry {
                 let replace = match best {
                     None => true,
                     Some((best_score, best_entry)) => {
+                        let rank = |src: AdapterSource| match src {
+                            AdapterSource::Disk => 2u8,
+                            AdapterSource::External => 1u8,
+                            AdapterSource::Builtin => 0u8,
+                        };
                         score > best_score
                             || (score == best_score
-                                && entry.installed.source == AdapterSource::Disk
-                                && best_entry.installed.source == AdapterSource::Builtin)
+                                && (rank(entry.installed.source)
+                                    > rank(best_entry.installed.source)
+                                    || (entry.installed.source == best_entry.installed.source
+                                        && entry.installed.manifest.id
+                                            < best_entry.installed.manifest.id)))
                     }
                 };
                 if replace {
@@ -1693,6 +1709,57 @@ mod tests {
             actions: Vec::new(),
         };
         assert!(padded.validate().is_err());
+        for bad_id in [".", "..", "foo..bar", ".hidden", "trailing."] {
+            let mut m = padded.clone();
+            m.id = bad_id.into();
+            assert!(
+                m.validate().is_err(),
+                "adapter id {bad_id:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn url_matches_pattern_is_case_insensitive_and_resolve_breaks_ties_deterministically() {
+        assert!(url_matches_pattern(
+            "HTTPS://ChatGPT.COM/c/12345",
+            "chatgpt.com/*"
+        ));
+        assert!(url_matches_pattern(
+            "https://APP.Linear.App/acme/issue/ENG-1",
+            "*.linear.app/*"
+        ));
+
+        let dir = std::env::temp_dir().join(format!("hud-adapter-tie-{}", uuid::Uuid::new_v4()));
+        let reg = AdapterRegistry::new(dir.clone());
+        for id in ["zeta-adapter", "alpha-adapter", "mid-adapter"] {
+            reg.register_builtin(AdapterManifest {
+                schema_version: 1,
+                id: id.into(),
+                name: id.into(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                category: AdapterCategory::General,
+                capabilities: Vec::new(),
+                runtime: AdapterRuntime::Declarative,
+                match_rule: AdapterMatchRule {
+                    app_names: vec!["TieApp".into()],
+                    priority: 10,
+                    ..Default::default()
+                },
+                context: AdapterContextPolicy::default(),
+                voice: AdapterVoicePolicy::default(),
+                submit: AdapterSubmitPolicy::default(),
+                hud: AdapterHudPolicy::default(),
+                actions: Vec::new(),
+            })
+            .unwrap();
+        }
+        let win = sample_win("TieApp", None, "Window", None);
+        for _ in 0..10 {
+            assert_eq!(reg.resolve(&win).adapter_id, "alpha-adapter");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
