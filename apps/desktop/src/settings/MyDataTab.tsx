@@ -121,7 +121,9 @@ export function MyDataTab({
   const [refreshTick, setRefreshTick] = useState(0);
   const [accountPreviewTick, setAccountPreviewTick] = useState(0);
   const confirmTimerRef = useRef<number | null>(null);
+  const overviewReqIdRef = useRef(0);
   const timelineReqIdRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -131,7 +133,9 @@ export function MyDataTab({
   }, [timelineQuery]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (confirmTimerRef.current !== null) {
         window.clearTimeout(confirmTimerRef.current);
       }
@@ -158,6 +162,7 @@ export function MyDataTab({
   }, [highlightedSettingId]);
 
   const loadOverview = useCallback(async () => {
+    const reqId = ++overviewReqIdRef.current;
     if (typeof api.getMyDataOverview !== "function") {
       setOverviewLoading(false);
       return;
@@ -166,13 +171,17 @@ export function MyDataTab({
     setOverviewError(null);
     try {
       const next = await api.getMyDataOverview();
+      if (!mountedRef.current || reqId !== overviewReqIdRef.current) return;
       setOverview(next);
     } catch (err) {
+      if (!mountedRef.current || reqId !== overviewReqIdRef.current) return;
       setOverviewError(
         err instanceof Error ? err.message : String(err ?? "Failed to load data overview")
       );
     } finally {
-      setOverviewLoading(false);
+      if (mountedRef.current && reqId === overviewReqIdRef.current) {
+        setOverviewLoading(false);
+      }
     }
   }, []);
 
@@ -232,6 +241,7 @@ export function MyDataTab({
 
   const handleClearStore = useCallback(
     async (storeId: string, label: string) => {
+      if (clearingId !== null) return;
       if (confirmClearId !== storeId) {
         setConfirmClearId(storeId);
         if (confirmTimerRef.current !== null) {
@@ -252,18 +262,25 @@ export function MyDataTab({
       setOverviewError(null);
       try {
         const updated = await api.clearMyDataStore(storeId);
+        if (!mountedRef.current) return;
+        overviewReqIdRef.current += 1;
         setOverview(updated);
         setActionBanner(`Cleared ${label}.`);
+        setRefreshTick((n) => n + 1);
+        setAccountPreviewTick((n) => n + 1);
         void loadTimeline(timelineFilter, debouncedQuery);
       } catch (err) {
+        if (!mountedRef.current) return;
         setOverviewError(
           err instanceof Error ? err.message : String(err ?? "Failed to clear store")
         );
       } finally {
-        setClearingId(null);
+        if (mountedRef.current) {
+          setClearingId(null);
+        }
       }
     },
-    [confirmClearId, loadTimeline, timelineFilter, debouncedQuery]
+    [clearingId, confirmClearId, loadTimeline, timelineFilter, debouncedQuery]
   );
 
   const autoLearnVocab = draft.stt.autoLearnVocabulary ?? true;
@@ -517,11 +534,11 @@ export function MyDataTab({
               {(personalization?.learnedVocabCount ?? 0) > 0 && (
                 <button
                   type="button"
-                  disabled={clearingId === "learnedVocab"}
+                  disabled={clearingId !== null}
                   onClick={() =>
                     void handleClearStore("learnedVocab", "learned vocabulary profile")
                   }
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[9.5px] transition ${
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[9.5px] transition disabled:opacity-50 ${
                     confirmClearId === "learnedVocab"
                       ? "border-rose-400/50 bg-rose-500/25 text-rose-100"
                       : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-rose-400/35 hover:text-rose-200"
@@ -651,7 +668,7 @@ export function MyDataTab({
                     </button>
                     <button
                       type="button"
-                      disabled={isClearing}
+                      disabled={clearingId !== null}
                       onClick={() => void handleClearStore(store.id, store.label)}
                       className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] transition disabled:opacity-50 ${
                         isConfirming

@@ -125,6 +125,15 @@ export function WorkTracesViewer({
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const reqIdRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -250,7 +259,11 @@ export function WorkTracesViewer({
       try {
         await api.copyToClipboard(JSON.stringify(payload, null, 2));
         setCopiedId(episode.id);
-        window.setTimeout(() => {
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
           setCopiedId((prev) => (prev === episode.id ? null : prev));
         }, 1600);
       } catch {

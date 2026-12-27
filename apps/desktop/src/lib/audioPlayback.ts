@@ -18,6 +18,7 @@ export interface WavPlaybackControls {
 export function useWavPlayback(): WavPlaybackControls {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const playingKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
   const [playingKey, setPlayingKey] = useState<string | null>(null);
 
   const stop = useCallback(() => {
@@ -28,32 +29,44 @@ export function useWavPlayback(): WavPlaybackControls {
       try {
         cur.pause();
         cur.currentTime = 0;
+        cur.src = "";
       } catch {
         // Ignore teardown errors in headless/test environments
       }
       audioRef.current = null;
     }
     playingKeyRef.current = null;
-    setPlayingKey(null);
+    if (mountedRef.current) {
+      setPlayingKey(null);
+    }
   }, []);
 
   const play = useCallback(
     (wavBase64: string, key: string) => {
       stop();
-      if (!wavBase64 || typeof Audio === "undefined") {
+      if (!mountedRef.current || !wavBase64 || typeof Audio === "undefined") {
         return;
       }
       try {
         const audio = new Audio(`data:audio/wav;base64,${wavBase64}`);
         audioRef.current = audio;
         playingKeyRef.current = key;
-        setPlayingKey(key);
+        if (mountedRef.current) {
+          setPlayingKey(key);
+        }
 
         const clearIfCurrent = () => {
           if (audioRef.current === audio) {
+            try {
+              audio.src = "";
+            } catch {
+              // ignore
+            }
             audioRef.current = null;
             playingKeyRef.current = null;
-            setPlayingKey(null);
+            if (mountedRef.current) {
+              setPlayingKey(null);
+            }
           }
         };
         audio.onended = clearIfCurrent;
@@ -83,7 +96,13 @@ export function useWavPlayback(): WavPlaybackControls {
     [play, stop]
   );
 
-  useEffect(() => stop, [stop]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stop();
+    };
+  }, [stop]);
 
   return useMemo(
     () => ({ playingKey, play, toggle, stop }),

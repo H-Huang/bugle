@@ -288,7 +288,6 @@ export default function App() {
 
   const toastTimer = useRef<number | null>(null);
   const compactLingerTimerRef = useRef<number | null>(null);
-  const submitFeedbackTimerRef = useRef<number | null>(null);
   const compactLastLiveTextRef = useRef<string>("");
   const compactLiveScrollRef = useRef<HTMLDivElement | null>(null);
   const prevVoiceEventStateRef = useRef<VoiceState>("idle");
@@ -402,9 +401,6 @@ export default function App() {
       }
       if (compactLingerTimerRef.current !== null) {
         window.clearTimeout(compactLingerTimerRef.current);
-      }
-      if (submitFeedbackTimerRef.current !== null) {
-        window.clearTimeout(submitFeedbackTimerRef.current);
       }
       if (deltaRafRef.current !== null) {
         window.cancelAnimationFrame(deltaRafRef.current);
@@ -1117,23 +1113,12 @@ export default function App() {
                         ? prev
                         : { cardId: evt.data.id, savedTag: null }
                     );
-                    if (submitFeedbackTimerRef.current !== null) {
-                      window.clearTimeout(submitFeedbackTimerRef.current);
-                    }
-                    submitFeedbackTimerRef.current = window.setTimeout(() => {
-                      submitFeedbackTimerRef.current = null;
-                      setRecentSubmittedFeedback(null);
-                    }, 8000);
                   } else if (
                     evt.data.status === "streaming" &&
                     liveText.length > 0
                   ) {
                     setRecentSubmittedFeedback((prev) => {
                       if (!prev || prev.cardId === evt.data.id) return prev;
-                      if (submitFeedbackTimerRef.current !== null) {
-                        window.clearTimeout(submitFeedbackTimerRef.current);
-                        submitFeedbackTimerRef.current = null;
-                      }
                       return null;
                     });
                   }
@@ -1914,7 +1899,9 @@ export default function App() {
     if (!current || current.onboardingCompleted === true) return;
     const updated: AppSettings = { ...current, onboardingCompleted: true };
     setSettings(updated);
-    void handleSaveSettings(updated, { close: false, silent: true });
+    void handleSaveSettings(updated, { close: false, silent: true }).catch(
+      () => {}
+    );
   }, [handleSaveSettings]);
 
   const handleReplayWelcome = useCallback(() => {
@@ -1927,7 +1914,9 @@ export default function App() {
     if (!current) return;
     const updated: AppSettings = { ...current, onboardingCompleted: false };
     setSettings(updated);
-    void handleSaveSettings(updated, { close: false, silent: true });
+    void handleSaveSettings(updated, { close: false, silent: true }).catch(
+      () => {}
+    );
   }, [handleSaveSettings]);
 
   const handleInstallMcpClient = useCallback(
@@ -2077,8 +2066,8 @@ export default function App() {
       expectedNote?: string | null;
       correctedText?: string | null;
       feedbackTags?: string[] | null;
-    }) => {
-      if (compactFlagInFlightRef.current) return;
+    }): Promise<boolean> => {
+      if (compactFlagInFlightRef.current) return false;
       compactFlagInFlightRef.current = true;
       try {
         const res = await api.flagDictationDrop(args);
@@ -2098,13 +2087,6 @@ export default function App() {
             : "";
         setRecentSubmittedFeedback((prev) => {
           if (!prev || prev.cardId !== args.cardId) return prev;
-          if (submitFeedbackTimerRef.current !== null) {
-            window.clearTimeout(submitFeedbackTimerRef.current);
-          }
-          submitFeedbackTimerRef.current = window.setTimeout(() => {
-            submitFeedbackTimerRef.current = null;
-            setRecentSubmittedFeedback(null);
-          }, 1500);
           return {
             cardId: prev.cardId,
             savedTag: tagSummary || "Saved",
@@ -2119,8 +2101,10 @@ export default function App() {
                 ? `Flagged & saved edit diff${audioLabel}`
                 : `Flagged dictation${audioLabel}`
         );
+        return true;
       } catch (err) {
         notify(`Failed to save flag: ${String(err)}`);
+        return false;
       } finally {
         compactFlagInFlightRef.current = false;
       }
@@ -2128,11 +2112,20 @@ export default function App() {
     [notify, triggerCompactFlagSaved]
   );
 
+  useEffect(() => {
+    if (!recentSubmittedFeedback) return;
+    const delayMs = recentSubmittedFeedback.savedTag
+      ? 1500
+      : recentSubmittedFeedback.expandedDown
+        ? 10000
+        : 8000;
+    const timer = window.setTimeout(() => {
+      setRecentSubmittedFeedback(null);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [recentSubmittedFeedback]);
+
   const dismissSubmitFeedback = useCallback(() => {
-    if (submitFeedbackTimerRef.current !== null) {
-      window.clearTimeout(submitFeedbackTimerRef.current);
-      submitFeedbackTimerRef.current = null;
-    }
     setRecentSubmittedFeedback(null);
   }, []);
 
@@ -2153,13 +2146,6 @@ export default function App() {
     setRecentSubmittedFeedback((prev) =>
       prev ? { ...prev, expandedDown: true } : prev
     );
-    if (submitFeedbackTimerRef.current !== null) {
-      window.clearTimeout(submitFeedbackTimerRef.current);
-    }
-    submitFeedbackTimerRef.current = window.setTimeout(() => {
-      submitFeedbackTimerRef.current = null;
-      setRecentSubmittedFeedback(null);
-    }, 10000);
   }, []);
 
   const handleOpenDictationReprosFolder = useCallback(() => {
@@ -2301,6 +2287,7 @@ export default function App() {
           cachedCard.markdown.trim().length > 0
         ) {
           inspectReqIdRef.current += 1;
+          void api.cancelCallInspect().catch(() => {});
           setActiveInspect({
             ...target,
             lens,
@@ -3242,7 +3229,7 @@ export default function App() {
 
   const handleAskDraft = useCallback(
     (draft: string) => {
-      void handleSubmitPrompt(draft);
+      void handleSubmitPrompt(draft).catch(() => {});
     },
     [handleSubmitPrompt]
   );
@@ -3330,6 +3317,11 @@ export default function App() {
     if (!recentSubmittedFeedback) return;
     const cardId = recentSubmittedFeedback.cardId;
     dismissSubmitFeedback();
+    showSettingsRef.current = false;
+    setShowSettings(false);
+    if (!visibleCards.some((c) => c.id === cardId)) {
+      setFeedContextFilter("all");
+    }
     setAutoFlagCardId(cardId);
     if (compact) {
       markManualCompactOverride();
@@ -3341,6 +3333,7 @@ export default function App() {
     dismissSubmitFeedback,
     markManualCompactOverride,
     recentSubmittedFeedback,
+    visibleCards,
   ]);
 
   const handleThumbsUpFromCompact = useCallback(async () => {
@@ -3379,6 +3372,11 @@ export default function App() {
       });
       return;
     }
+    showSettingsRef.current = false;
+    setShowSettings(false);
+    if (!visibleCards.some((c) => c.id === latestDictationCard.id)) {
+      setFeedContextFilter("all");
+    }
     setAutoFlagCardId(latestDictationCard.id);
     if (compact) {
       markManualCompactOverride();
@@ -3390,6 +3388,7 @@ export default function App() {
     handleFlagDictationDrop,
     latestDictationCard,
     markManualCompactOverride,
+    visibleCards,
   ]);
 
   const compactBannerMessage =

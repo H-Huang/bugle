@@ -95,35 +95,53 @@ export function UpdatesPanel({
   const [includePrereleases, setIncludePrereleases] = useState(true);
   const [confirmTag, setConfirmTag] = useState<string | null>(null);
   const releasesReqRef = useRef(0);
+  const checkReqRef = useRef(0);
+  const mountedRef = useRef(true);
   const didMountInitRef = useRef(false);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadStatus = useCallback(async () => {
+    const reqId = ++checkReqRef.current;
     try {
       const s = await api.getUpdaterStatus();
+      if (!mountedRef.current || reqId !== checkReqRef.current) return;
       setStatus(s);
       if (s.lastCheck) {
         setCheckResult(s.lastCheck);
       }
     } catch (err) {
+      if (!mountedRef.current || reqId !== checkReqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
   const handleCheck = useCallback(
     async (channelOverride?: UpdateChannel) => {
+      const reqId = ++checkReqRef.current;
       setChecking(true);
       setError(null);
       try {
         const res = await api.checkForUpdates(
           channelOverride ?? updaterCfg.channel
         );
+        if (!mountedRef.current || reqId !== checkReqRef.current) return;
         setCheckResult(res);
         const latestStatus = await api.getUpdaterStatus();
+        if (!mountedRef.current || reqId !== checkReqRef.current) return;
         setStatus(latestStatus);
       } catch (err) {
+        if (!mountedRef.current || reqId !== checkReqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setChecking(false);
+        if (mountedRef.current && reqId === checkReqRef.current) {
+          setChecking(false);
+        }
       }
     },
     [updaterCfg.channel]
@@ -135,15 +153,15 @@ export function UpdatesPanel({
     setReleasesError(null);
     try {
       const list = await api.listAvailableReleases(withPrereleases);
-      if (reqId === releasesReqRef.current) {
+      if (mountedRef.current && reqId === releasesReqRef.current) {
         setReleases(list);
       }
     } catch (err) {
-      if (reqId === releasesReqRef.current) {
+      if (mountedRef.current && reqId === releasesReqRef.current) {
         setReleasesError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (reqId === releasesReqRef.current) {
+      if (mountedRef.current && reqId === releasesReqRef.current) {
         setLoadingReleases(false);
       }
     }
@@ -190,6 +208,7 @@ export function UpdatesPanel({
   const handleInstall = async (targetTag?: string | null) => {
     setError(null);
     setConfirmTag(null);
+    setProgress(null);
     setInstallingTag(targetTag ?? "latest");
     try {
       const nextStatus = await api.installUpdate({
@@ -197,11 +216,18 @@ export function UpdatesPanel({
         channel: updaterCfg.channel,
         restartAfter: true,
       });
-      setStatus(nextStatus);
+      if (mountedRef.current) {
+        setStatus(nextStatus);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setInstallingTag(null);
+      if (mountedRef.current) {
+        setInstallingTag(null);
+        setProgress(null);
+      }
     }
   };
 

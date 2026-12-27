@@ -302,6 +302,12 @@ describe("WelcomeFlow Setup Checklist", () => {
       expect(screen.getByText("1/3")).toBeInTheDocument();
     });
 
+    // Enrolled Voice Lock badge stays interactive so users can collapse or reopen enrollment.
+    fireEvent.click(screen.getByTestId("setup-voice-lock-toggle"));
+    expect(screen.queryByTestId("owner-voice-enrollment")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("setup-voice-lock-toggle"));
+    expect(screen.getByTestId("owner-voice-enrollment")).toBeInTheDocument();
+
     fireEvent.click(screen.getByTestId("setup-open-model-settings"));
     expect(props.onOpenModelSettings).toHaveBeenCalledTimes(1);
   });
