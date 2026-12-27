@@ -467,6 +467,33 @@ fn contains_phrase(haystack_lower: &str, phrase: &str) -> bool {
     }
 }
 
+#[inline]
+fn contains_phrase_with_words(
+    haystack_lower: &str,
+    words: &HashSet<&str>,
+    phrase: &str,
+) -> bool {
+    if phrase.contains(' ') || phrase.contains('-') {
+        haystack_lower.contains(phrase)
+    } else {
+        words.contains(phrase)
+    }
+}
+
+fn tokenize_words_borrowed(lower: &str) -> HashSet<&str> {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+fn tokenize_meaningful_borrowed(lower: &str) -> HashSet<&str> {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| tok.len() >= 3 && !STOP_WORDS.contains(tok))
+        .collect()
+}
+
 fn tokenize_meaningful(text: &str) -> HashSet<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -477,7 +504,8 @@ fn tokenize_meaningful(text: &str) -> HashSet<String> {
 
 fn score_window_against_prompt(
     prompt_lower: &str,
-    prompt_tokens: &HashSet<String>,
+    prompt_words: &HashSet<&str>,
+    prompt_tokens: &HashSet<&str>,
     entry: &RecentWindowEntry,
     now_ms: u64,
     is_focused: bool,
@@ -491,30 +519,48 @@ fn score_window_against_prompt(
         other => other,
     };
 
-    if (!app_short.is_empty() && contains_phrase(prompt_lower, app_short))
-        || (!app_lower.is_empty() && contains_phrase(prompt_lower, &app_lower))
+    if (!app_short.is_empty() && contains_phrase_with_words(prompt_lower, prompt_words, app_short))
+        || (!app_lower.is_empty() && contains_phrase_with_words(prompt_lower, prompt_words, &app_lower))
     {
         score += 5.0;
     }
 
     if let Some(url) = entry.window.url.as_deref() {
-        let url_lower = url.to_lowercase();
-        if url_lower.contains("localhost") && contains_phrase(prompt_lower, "localhost") {
+        let url_lower = url.to_ascii_lowercase();
+        if url_lower.contains("localhost")
+            && contains_phrase_with_words(prompt_lower, prompt_words, "localhost")
+        {
             score += 4.5;
         }
-        let url_tokens = tokenize_meaningful(&url_lower);
-        let overlap = prompt_tokens.intersection(&url_tokens).count();
-        score += (overlap as f32) * 2.2;
+        let mut matched: Vec<&str> = Vec::new();
+        for tok in url_lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if tok.len() >= 3 && prompt_tokens.contains(tok) && !matched.contains(&tok) {
+                matched.push(tok);
+            }
+        }
+        score += (matched.len() as f32) * 2.2;
     }
 
-    let mut meta_text = entry.window.window_title.clone();
-    if let Some(ctx) = entry.window.context_label.as_deref() {
-        meta_text.push(' ');
-        meta_text.push_str(ctx);
+    let title_lower = entry.window.window_title.to_ascii_lowercase();
+    let ctx_lower = entry
+        .window
+        .context_label
+        .as_deref()
+        .map(str::to_ascii_lowercase);
+    let mut meta_matched: Vec<&str> = Vec::new();
+    for tok in title_lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() >= 3 && prompt_tokens.contains(tok) && !meta_matched.contains(&tok) {
+            meta_matched.push(tok);
+        }
     }
-    let meta_tokens = tokenize_meaningful(&meta_text);
-    let meta_overlap = prompt_tokens.intersection(&meta_tokens).count();
-    score += (meta_overlap as f32) * 1.8;
+    if let Some(ctx) = ctx_lower.as_deref() {
+        for tok in ctx.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if tok.len() >= 3 && prompt_tokens.contains(tok) && !meta_matched.contains(&tok) {
+                meta_matched.push(tok);
+            }
+        }
+    }
+    score += (meta_matched.len() as f32) * 1.8;
 
     // Recency bonus only helps break ties when there is at least some match or focused bias
     let age_secs = now_ms.saturating_sub(entry.last_seen_ms) / 1000;
@@ -545,21 +591,40 @@ fn suggest_agent_session(
             return Some(s.clone());
         }
     }
-    let prompt_tokens = tokenize_meaningful(prompt_lower);
+    let prompt_tokens = tokenize_meaningful_borrowed(prompt_lower);
+    // Hoist window tokenization ONCE outside the sessions loop.
+    let win_lower = chosen_win.map(|win| {
+        format!(
+            "{} {} {}",
+            win.app_name,
+            win.window_title,
+            win.context_label.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase()
+    });
+    let win_tokens: Option<HashSet<&str>> = win_lower
+        .as_deref()
+        .map(tokenize_meaningful_borrowed);
+
     let mut best: Option<(f32, &String)> = None;
     for s in sessions {
-        let mut score = 0.0f32;
-        let s_tokens = tokenize_meaningful(s);
-        score += (prompt_tokens.intersection(&s_tokens).count() as f32) * 3.0;
-        if let Some(win) = chosen_win {
-            let win_tokens = tokenize_meaningful(&format!(
-                "{} {} {}",
-                win.app_name,
-                win.window_title,
-                win.context_label.as_deref().unwrap_or("")
-            ));
-            score += (win_tokens.intersection(&s_tokens).count() as f32) * 2.0;
+        let s_lower = s.to_ascii_lowercase();
+        let mut matched_prompt: Vec<&str> = Vec::new();
+        let mut matched_win: Vec<&str> = Vec::new();
+        for tok in s_lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if tok.len() < 3 {
+                continue;
+            }
+            if prompt_tokens.contains(tok) && !matched_prompt.contains(&tok) {
+                matched_prompt.push(tok);
+            }
+            if let Some(ref wt) = win_tokens {
+                if wt.contains(tok) && !matched_win.contains(&tok) {
+                    matched_win.push(tok);
+                }
+            }
         }
+        let score = (matched_prompt.len() as f32) * 3.0 + (matched_win.len() as f32) * 2.0;
         if score > 0.0 && best.is_none_or(|(b, _)| score > b) {
             best = Some((score, s));
         }
@@ -1025,27 +1090,28 @@ pub fn route_context_local(input: &ContextRouteInput) -> ContextDecision {
         };
     }
 
-    let prompt_tokens = tokenize_meaningful(prompt_trimmed);
+    let prompt_words = tokenize_words_borrowed(&prompt_lower);
+    let prompt_tokens = tokenize_meaningful_borrowed(&prompt_lower);
     let hud_self_hits = HUD_SELF_PHRASES
         .iter()
-        .filter(|p| contains_phrase(&prompt_lower, p))
+        .filter(|p| contains_phrase_with_words(&prompt_lower, &prompt_words, p))
         .count()
         + usize::from(shared_types::brand::contains_self_app_name(&prompt_lower));
     let visual_hits = VISUAL_UI_PHRASES
         .iter()
-        .filter(|p| contains_phrase(&prompt_lower, p))
+        .filter(|p| contains_phrase_with_words(&prompt_lower, &prompt_words, p))
         .count();
     let strong_visual_hits = STRONG_VISUAL_UI_PHRASES
         .iter()
-        .filter(|p| contains_phrase(&prompt_lower, p))
+        .filter(|p| contains_phrase_with_words(&prompt_lower, &prompt_words, p))
         .count();
     let app_rel_hits = APP_RELATIVE_PHRASES
         .iter()
-        .filter(|p| contains_phrase(&prompt_lower, p))
+        .filter(|p| contains_phrase_with_words(&prompt_lower, &prompt_words, p))
         .count();
     let explicit_resnap = EXPLICIT_RESNAP_PHRASES
         .iter()
-        .any(|p| contains_phrase(&prompt_lower, p));
+        .any(|p| contains_phrase_with_words(&prompt_lower, &prompt_words, p));
     let has_file_ref = has_explicit_code_file_ref(prompt_trimmed);
     let looks_self_contained = SELF_CONTAINED_STARTERS
         .iter()
@@ -1077,6 +1143,7 @@ pub fn route_context_local(input: &ContextRouteInput) -> ContextDecision {
             let is_focused = focused_key.as_deref() == Some(entry.key.as_str());
             let score = score_window_against_prompt(
                 &prompt_lower,
+                &prompt_words,
                 &prompt_tokens,
                 entry,
                 input.now_ms,

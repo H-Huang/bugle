@@ -392,7 +392,18 @@ pub fn collect_context_snapshot(
         watcher_summary: None,
     };
 
-    let changed = force_capture || detector.has_changed(prev.as_ref(), &snapshot);
+    // Avoid re-running `token_change_ratio` on `ax_text` a second time: `meta_or_ax_changed`
+    // already checked `prev.is_none()`, `redacted`, `app_name`, `window_title`, `url`, and
+    // `ax_text` token diff. When it is `false`, only a visual `image_hash` change can trigger.
+    let changed = force_capture
+        || meta_or_ax_changed
+        || match (prev.as_ref().and_then(|p| p.image_hash), snapshot.image_hash) {
+            (Some(h1), Some(h2)) => {
+                perception::hamming_distance(h1, h2) >= detector.image_hash_threshold
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        };
 
     let mut ocr_ms = 0.0;
     let mut ocr_ran = false;

@@ -124,22 +124,26 @@ impl TriggerEngine {
         if haystack.is_empty() {
             return false;
         }
-        if !self.regex_cache.contains_key(pattern) {
-            let compiled = RegexBuilder::new(pattern)
-                .case_insensitive(true)
-                .size_limit(1 << 20)
-                .build()
-                .ok();
-            if self.regex_cache.len() >= 256 {
-                self.regex_cache.clear();
-            }
-            self.regex_cache.insert(pattern.to_string(), compiled);
+        if let Some(cached) = self.regex_cache.get(pattern) {
+            return match cached {
+                Some(re) => re.is_match(haystack),
+                None => crate::privacy::contains_ignore_ascii_case(haystack, pattern),
+            };
         }
-        if let Some(Some(re)) = self.regex_cache.get(pattern) {
-            re.is_match(haystack)
-        } else {
-            haystack.to_lowercase().contains(&pattern.to_lowercase())
+        let compiled = RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .size_limit(1 << 20)
+            .build()
+            .ok();
+        let matched = match compiled.as_ref() {
+            Some(re) => re.is_match(haystack),
+            None => crate::privacy::contains_ignore_ascii_case(haystack, pattern),
+        };
+        if self.regex_cache.len() >= 256 {
+            self.regex_cache.clear();
         }
+        self.regex_cache.insert(pattern.to_string(), compiled);
+        matched
     }
 }
 
