@@ -67,6 +67,31 @@ pub fn init_adapter_registry(
     enabled_ids: &[String],
     disabled_ids: &[String],
 ) -> Arc<AdapterRegistry> {
+    init_adapter_registry_inner(adapters_dir, enabled_ids, disabled_ids, None)
+}
+
+/// Initializes an `AdapterRegistry` while enforcing SHA-256 manifest hash pinning on
+/// disk-installed adapters against `approved_hashes`.
+pub fn init_adapter_registry_verified(
+    adapters_dir: PathBuf,
+    enabled_ids: &[String],
+    disabled_ids: &[String],
+    approved_hashes: &std::collections::HashMap<String, String>,
+) -> Arc<AdapterRegistry> {
+    init_adapter_registry_inner(
+        adapters_dir,
+        enabled_ids,
+        disabled_ids,
+        Some(approved_hashes),
+    )
+}
+
+fn init_adapter_registry_inner(
+    adapters_dir: PathBuf,
+    enabled_ids: &[String],
+    disabled_ids: &[String],
+    approved_hashes: Option<&std::collections::HashMap<String, String>>,
+) -> Arc<AdapterRegistry> {
     let registry = Arc::new(AdapterRegistry::new(adapters_dir));
     for manifest in builtin_adapter_manifests() {
         let id = manifest.id.clone();
@@ -80,7 +105,11 @@ pub fn init_adapter_registry(
     }
     let enabled_set: std::collections::HashSet<String> = enabled_ids.iter().cloned().collect();
     let disabled_set: std::collections::HashSet<String> = disabled_ids.iter().cloned().collect();
-    if let Err(err) = registry.reload_from_disk(&enabled_set, &disabled_set) {
+    let res = match approved_hashes {
+        Some(hashes) => registry.reload_from_disk_verified(&enabled_set, &disabled_set, hashes),
+        None => registry.reload_from_disk(&enabled_set, &disabled_set),
+    };
+    if let Err(err) = res {
         tracing::warn!(error = %err, "failed to load disk adapters on startup");
     }
     registry

@@ -18,15 +18,17 @@ use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use crate::whisper::whisper_models_dir;
+use crate::whisper::{finalize_sha256_hex, verify_sha256_digest, whisper_models_dir};
 
-/// Cached Smart Turn ONNX model filename.
+/// Cached Smart Turn ONNX model filename, pinned to immutable HF commit + SHA-256.
 pub const SMART_TURN_FILENAME: &str = "smart-turn-v3.2-cpu.onnx";
-const SMART_TURN_URLS: &[&str] = &[
-    "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx",
-];
+const SMART_TURN_SOURCES: &[(&str, &str)] = &[(
+    "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx",
+    "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+)];
 const MIN_SMART_TURN_BYTES: u64 = 4_000_000;
 
 struct CachedSmartTurn {
@@ -123,7 +125,7 @@ pub async fn ensure_smart_turn_model() -> Result<PathBuf> {
         .context("failed to build HTTP client for Smart Turn download")?;
 
     let mut last_err = anyhow!("no Smart Turn download URLs configured");
-    for &url in SMART_TURN_URLS {
+    for &(url, expected_sha256) in SMART_TURN_SOURCES {
         let final_path = dir.join(SMART_TURN_FILENAME);
         let part_path = dir.join(format!("{SMART_TURN_FILENAME}.part"));
 
@@ -141,12 +143,14 @@ pub async fn ensure_smart_turn_model() -> Result<PathBuf> {
                 .with_context(|| format!("failed to create {}", part_path.display()))?;
             let mut stream = resp.bytes_stream();
             let mut bytes = 0u64;
+            let mut hasher = Sha256::new();
             while let Some(chunk) =
                 tokio::time::timeout(Duration::from_secs(30), stream.next())
                     .await
                     .map_err(|_| anyhow!("Smart Turn download stalled"))?
             {
                 let chunk = chunk.context("error streaming Smart Turn bytes")?;
+                hasher.update(&chunk);
                 file.write_all(&chunk).await?;
                 bytes += chunk.len() as u64;
             }
@@ -157,6 +161,13 @@ pub async fn ensure_smart_turn_model() -> Result<PathBuf> {
                 return Err(anyhow!(
                     "downloaded Smart Turn file too small ({bytes} bytes)"
                 ));
+            }
+            let actual_sha256 = finalize_sha256_hex(hasher);
+            if let Err(err) =
+                verify_sha256_digest(&actual_sha256, expected_sha256, SMART_TURN_FILENAME)
+            {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err);
             }
             tokio::fs::rename(&part_path, &final_path).await?;
             Ok(final_path)

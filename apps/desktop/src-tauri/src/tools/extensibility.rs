@@ -610,16 +610,19 @@ fn spawn_declarative_tool_run(
     });
 }
 
-/// Initializes disk tools on app startup using `settings.enabled_tools`.
+/// Initializes disk tools on app startup using `settings.enabled_tools` + pinned SHA-256 hashes.
 pub fn init_tools_on_startup(state: &AppState) {
-    let enabled: HashSet<String> = state
-        .settings
-        .read()
-        .enabled_tools
-        .iter()
-        .cloned()
-        .collect();
-    if let Err(err) = state.tool_registry.reload_from_disk(&enabled) {
+    let (enabled, approved_hashes): (HashSet<String>, HashMap<String, String>) = {
+        let s = state.settings.read();
+        (
+            s.enabled_tools.iter().cloned().collect(),
+            s.approved_tool_hashes.clone(),
+        )
+    };
+    if let Err(err) = state
+        .tool_registry
+        .reload_from_disk_verified(&enabled, &approved_hashes)
+    {
         tracing::warn!(%err, app = shared_types::brand::APP_NAME, "failed to load tools on startup");
     }
     state.tool_supervisor.sync_with_registry(state);
@@ -632,16 +635,16 @@ pub fn list_installed_tools(state: State<'_, AppState>) -> Vec<InstalledTool> {
 
 #[tauri::command]
 pub fn reload_installed_tools(state: State<'_, AppState>) -> Result<Vec<InstalledTool>, String> {
-    let enabled: HashSet<String> = state
-        .settings
-        .read()
-        .enabled_tools
-        .iter()
-        .cloned()
-        .collect();
+    let (enabled, approved_hashes): (HashSet<String>, HashMap<String, String>) = {
+        let s = state.settings.read();
+        (
+            s.enabled_tools.iter().cloned().collect(),
+            s.approved_tool_hashes.clone(),
+        )
+    };
     let list = state
         .tool_registry
-        .reload_from_disk(&enabled)
+        .reload_from_disk_verified(&enabled, &approved_hashes)
         .map_err(|e| e.to_string())?;
     state.tool_supervisor.sync_with_registry(state.inner());
     let _ = state.events_tx.send(HudEvent::ToolsUpdated);
@@ -658,15 +661,30 @@ pub fn set_tool_enabled(
     if trimmed.is_empty() {
         return Err("tool_id cannot be empty".to_string());
     }
-    if state.tool_registry.set_enabled(trimmed, enabled).is_none() {
+    let Some(updated_tool) = state.tool_registry.set_enabled(trimmed, enabled) else {
         return Err(format!("tool `{trimmed}` not found"));
+    };
+    if enabled {
+        // Clear any prior manifest-changed error now that the user explicitly re-approved it.
+        state
+            .tool_registry
+            .set_runtime_status(trimmed, updated_tool.running, None);
     }
+
+    let approved_hash = if enabled {
+        Some(hud_sdk::tool_manifest_security_hash(&updated_tool.manifest))
+    } else {
+        None
+    };
 
     let updated_settings = {
         let mut s = state.settings.write();
         s.enabled_tools.retain(|id| id != trimmed);
-        if enabled {
+        if let Some(hash) = approved_hash {
             s.enabled_tools.push(trimmed.to_string());
+            s.approved_tool_hashes.insert(trimmed.to_string(), hash);
+        } else {
+            s.approved_tool_hashes.remove(trimmed);
         }
         s.clone()
     };
@@ -729,10 +747,29 @@ pub fn create_starter_tool(state: State<'_, AppState>) -> Result<Vec<InstalledTo
     std::fs::write(tool_dir.join("tool.json"), starter_action_items_tool_json())
         .map_err(|e| format!("failed to write starter tool.json: {e}"))?;
 
+    // Load once to compute the canonical security hash of the newly created starter manifest.
+    let mut enabled_preview: HashSet<String> = state
+        .settings
+        .read()
+        .enabled_tools
+        .iter()
+        .cloned()
+        .collect();
+    enabled_preview.insert("starter.action-items".to_string());
+    let _ = state.tool_registry.reload_from_disk(&enabled_preview);
+    let starter_hash = state
+        .tool_registry
+        .get("starter.action-items")
+        .map(|t| hud_sdk::tool_manifest_security_hash(&t.manifest));
+
     let updated_settings = {
         let mut s = state.settings.write();
         if !s.enabled_tools.iter().any(|id| id == "starter.action-items") {
             s.enabled_tools.push("starter.action-items".to_string());
+        }
+        if let Some(hash) = starter_hash {
+            s.approved_tool_hashes
+                .insert("starter.action-items".to_string(), hash);
         }
         s.clone()
     };
@@ -741,7 +778,7 @@ pub fn create_starter_tool(state: State<'_, AppState>) -> Result<Vec<InstalledTo
     let enabled: HashSet<String> = updated_settings.enabled_tools.iter().cloned().collect();
     let list = state
         .tool_registry
-        .reload_from_disk(&enabled)
+        .reload_from_disk_verified(&enabled, &updated_settings.approved_tool_hashes)
         .map_err(|e| e.to_string())?;
     let _ = state
         .events_tx

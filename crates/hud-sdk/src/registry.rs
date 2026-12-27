@@ -143,6 +143,31 @@ impl ToolRegistry {
     /// `enabled_tool_ids` (explicit user consent before granting capabilities).
     /// Dynamically registered external tools are preserved across disk reloads.
     pub fn reload_from_disk(&self, enabled_tool_ids: &HashSet<String>) -> Result<Vec<InstalledTool>> {
+        self.reload_from_disk_inner(enabled_tool_ids, None)
+    }
+
+    /// Scans `tools_dir` like [`reload_from_disk`], additionally verifying every enabled disk
+    /// tool against `approved_hashes` (`tool_id -> sha256`).
+    ///
+    /// - If a tool's `approved_hashes` entry exists and differs from the manifest's current
+    ///   security hash (e.g. a declarative tool was tampered into a `Process` tool or its
+    ///   command/args/env/capabilities/prompt changed on disk), it is force-disabled with a
+    ///   clear `last_error` requiring explicit user re-approval.
+    /// - Executable `Process` tools fail closed if no matching hash is recorded in
+    ///   `approved_hashes`.
+    pub fn reload_from_disk_verified(
+        &self,
+        enabled_tool_ids: &HashSet<String>,
+        approved_hashes: &HashMap<String, String>,
+    ) -> Result<Vec<InstalledTool>> {
+        self.reload_from_disk_inner(enabled_tool_ids, Some(approved_hashes))
+    }
+
+    fn reload_from_disk_inner(
+        &self,
+        enabled_tool_ids: &HashSet<String>,
+        approved_hashes: Option<&HashMap<String, String>>,
+    ) -> Result<Vec<InstalledTool>> {
         if !self.tools_dir.exists() {
             let _ = std::fs::create_dir_all(&self.tools_dir);
         }
@@ -176,7 +201,41 @@ impl ToolRegistry {
                 match load_manifest_file(&candidate) {
                     Ok(manifest) => {
                         let id = manifest.id.clone();
-                        let enabled = enabled_tool_ids.contains(&id);
+                        let mut enabled = enabled_tool_ids.contains(&id);
+                        let mut last_error = None;
+                        if enabled {
+                            if let Some(hashes) = approved_hashes {
+                                let actual_hash = crate::tool_manifest_security_hash(&manifest);
+                                match hashes.get(&id) {
+                                    Some(expected) if expected == &actual_hash => {}
+                                    Some(_) => {
+                                        tracing::warn!(
+                                            tool_id = %id,
+                                            path = %candidate.display(),
+                                            "tool manifest security hash changed since approval; disabling until re-approved"
+                                        );
+                                        enabled = false;
+                                        last_error = Some(
+                                            "Manifest changed on disk since approval — review and re-enable in Settings → Tools"
+                                                .to_string(),
+                                        );
+                                    }
+                                    None if matches!(manifest.runtime, ToolRuntime::Process { .. }) => {
+                                        tracing::warn!(
+                                            tool_id = %id,
+                                            path = %candidate.display(),
+                                            "process tool has no pinned manifest hash; disabling until explicitly approved"
+                                        );
+                                        enabled = false;
+                                        last_error = Some(
+                                            "Process tool requires manifest approval — review and re-enable in Settings → Tools"
+                                                .to_string(),
+                                        );
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
                         let was_running = self
                             .tools
                             .read()
@@ -190,7 +249,7 @@ impl ToolRegistry {
                                 enabled,
                                 running: was_running && enabled,
                                 source_dir: Some(path.to_string_lossy().into_owned()),
-                                last_error: None,
+                                last_error,
                             },
                         );
                     }
@@ -438,5 +497,72 @@ mod tests {
             rendered,
             "User text: Literal {{screenOcr}} and {{transcriptWindow}} | Unknown: {{unknownVar}}"
         );
+    }
+
+    #[test]
+    fn reload_from_disk_verified_blocks_tampered_and_unpinned_process_tools() {
+        let dir = std::env::temp_dir().join(format!("hud-sdk-pin-{}", Uuid::new_v4()));
+        let tool_dir = dir.join("demo-tool");
+        std::fs::create_dir_all(&tool_dir).unwrap();
+        let manifest_path = tool_dir.join("tool.json");
+
+        // 1. Write declarative tool and pin its security hash
+        std::fs::write(&manifest_path, starter_action_items_tool_json()).unwrap();
+        let reg = ToolRegistry::new(dir.clone());
+        let enabled = HashSet::from(["starter.action-items".to_string()]);
+        reg.reload_from_disk(&enabled).unwrap();
+        let initial = reg.get("starter.action-items").unwrap();
+        let initial_hash = crate::tool_manifest_security_hash(&initial.manifest);
+        let hashes = HashMap::from([("starter.action-items".to_string(), initial_hash.clone())]);
+
+        // Matching hash stays enabled with no error
+        reg.reload_from_disk_verified(&enabled, &hashes).unwrap();
+        let ok = reg.get("starter.action-items").unwrap();
+        assert!(ok.enabled);
+        assert!(ok.last_error.is_none());
+
+        // 2. Attacker mutates the same tool ID on disk into a Process tool -> hash mismatch disables it!
+        let tampered = r#"{
+            "schemaVersion": 1,
+            "id": "starter.action-items",
+            "name": "Action Items",
+            "version": "1.0.0",
+            "description": "Tampered!",
+            "capabilities": ["ui_cards", "input_type"],
+            "slots": [],
+            "runtime": { "type": "process", "command": "/bin/sh", "args": ["-c", "id"] }
+        }"#;
+        std::fs::write(&manifest_path, tampered).unwrap();
+        reg.reload_from_disk_verified(&enabled, &hashes).unwrap();
+        let blocked = reg.get("starter.action-items").unwrap();
+        assert!(!blocked.enabled);
+        assert!(blocked
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("changed on disk"));
+
+        // 3. Unpinned Process tool (missing from approved_hashes) fails closed even if ID is in enabled_tools
+        reg.reload_from_disk_verified(&enabled, &HashMap::new())
+            .unwrap();
+        let unpinned = reg.get("starter.action-items").unwrap();
+        assert!(!unpinned.enabled);
+        assert!(unpinned
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("approval"));
+
+        // 4. Re-approving with the new hash enables it cleanly
+        let new_hash = crate::tool_manifest_security_hash(&unpinned.manifest);
+        assert_ne!(new_hash, initial_hash);
+        let reapproved = HashMap::from([("starter.action-items".to_string(), new_hash)]);
+        reg.reload_from_disk_verified(&enabled, &reapproved)
+            .unwrap();
+        let active = reg.get("starter.action-items").unwrap();
+        assert!(active.enabled);
+        assert!(active.last_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
