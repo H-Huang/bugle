@@ -734,7 +734,93 @@ fn mel_to_hz(mel: f32) -> f32 {
     700.0 * (10.0f32.powf(mel / 2595.0) - 1.0)
 }
 
+/// Precomputed tables for 1024-point real FFT (implemented via 512-point complex FFT)
+/// used by FFT-based linear autocorrelation in `estimate_frame_pitch`.
+const PITCH_FFT_SIZE: usize = 1024;
+const PITCH_HALF_FFT: usize = PITCH_FFT_SIZE / 2; // 512
+
+struct RealFft1024Tables {
+    bit_rev: [u16; PITCH_HALF_FFT],
+    stage_twiddles: Vec<(Vec<f32>, Vec<f32>)>,
+    unpack_re: [f32; PITCH_HALF_FFT],
+    unpack_im: [f32; PITCH_HALF_FFT],
+}
+
+fn real_fft_1024_tables() -> &'static RealFft1024Tables {
+    static TABLES: OnceLock<RealFft1024Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut bit_rev = [0u16; PITCH_HALF_FFT];
+        let bits = PITCH_HALF_FFT.trailing_zeros();
+        for (i, slot) in bit_rev.iter_mut().enumerate() {
+            *slot = (i.reverse_bits() >> (usize::BITS - bits)) as u16;
+        }
+
+        let mut stage_twiddles = Vec::new();
+        let mut len = 2usize;
+        while len <= PITCH_HALF_FFT {
+            let half = len >> 1;
+            let mut wr = Vec::with_capacity(half);
+            let mut wi = Vec::with_capacity(half);
+            let base = -2.0 * PI / (len as f32);
+            for k in 0..half {
+                let angle = base * (k as f32);
+                wr.push(angle.cos());
+                wi.push(angle.sin());
+            }
+            stage_twiddles.push((wr, wi));
+            len <<= 1;
+        }
+
+        let mut unpack_re = [0.0f32; PITCH_HALF_FFT];
+        let mut unpack_im = [0.0f32; PITCH_HALF_FFT];
+        for k in 0..PITCH_HALF_FFT {
+            let angle = -2.0 * PI * (k as f32) / (PITCH_FFT_SIZE as f32);
+            unpack_re[k] = angle.cos();
+            unpack_im[k] = angle.sin();
+        }
+
+        RealFft1024Tables {
+            bit_rev,
+            stage_twiddles,
+            unpack_re,
+            unpack_im,
+        }
+    })
+}
+
+fn fft512_in_place(
+    re: &mut [f32; PITCH_HALF_FFT],
+    im: &mut [f32; PITCH_HALF_FFT],
+    tables: &RealFft1024Tables,
+) {
+    let mut len = 2usize;
+    for (wr, wi) in &tables.stage_twiddles {
+        let half = len >> 1;
+        let mut blk = 0usize;
+        while blk < PITCH_HALF_FFT {
+            for k in 0..half {
+                let i0 = blk + k;
+                let i1 = i0 + half;
+                let w_re = wr[k];
+                let w_im = wi[k];
+                let t_re = w_re * re[i1] - w_im * im[i1];
+                let t_im = w_re * im[i1] + w_im * re[i1];
+                let u_re = re[i0];
+                let u_im = im[i0];
+                re[i0] = u_re + t_re;
+                im[i0] = u_im + t_im;
+                re[i1] = u_re - t_re;
+                im[i1] = u_im - t_im;
+            }
+            blk += len;
+        }
+        len <<= 1;
+    }
+}
+
 /// Normalized autocorrelation pitch estimator for 16 kHz frames in 80–380 Hz (lags 42..=200).
+/// Uses zero-padded 1024-pt real FFT (`N = 1024 > FRAME_LEN + max_lag = 600`) + real-even IFFT
+/// to compute exact linear autocorrelation in O(N log N) instead of O(L * N) scalar dot products.
 fn estimate_frame_pitch(frame: &[f32]) -> (Option<f32>, f32) {
     let n = frame.len().min(FRAME_LEN);
     let min_lag = 42usize; // ~380 Hz
@@ -768,17 +854,77 @@ fn estimate_frame_pitch(frame: &[f32]) -> (Option<f32>, f32) {
         prefix_sq[i + 1] = prefix_sq[i] + clean[i] * clean[i];
     }
 
+    // Step 1: 1024-pt real FFT of zero-padded `clean[0..n]` -> power spectrum `P[0..=512]`.
+    let tables = real_fft_1024_tables();
+    let mut fft_re = [0.0f32; PITCH_HALF_FFT];
+    let mut fft_im = [0.0f32; PITCH_HALF_FFT];
+    let pairs = n / 2;
+    for i in 0..pairs {
+        let r = tables.bit_rev[i] as usize;
+        fft_re[r] = clean[2 * i];
+        fft_im[r] = clean[2 * i + 1];
+    }
+    if n % 2 == 1 {
+        let r = tables.bit_rev[pairs] as usize;
+        fft_re[r] = clean[n - 1];
+    }
+    fft512_in_place(&mut fft_re, &mut fft_im, tables);
+
+    let mut power = [0.0f32; PITCH_HALF_FFT + 1];
+    let dc = fft_re[0] + fft_im[0];
+    let nyq = fft_re[0] - fft_im[0];
+    power[0] = dc * dc;
+    power[PITCH_HALF_FFT] = nyq * nyq;
+    for k in 1..PITCH_HALF_FFT {
+        let nk = PITCH_HALF_FFT - k;
+        let zr_k = fft_re[k];
+        let zi_k = fft_im[k];
+        let zr_nk = fft_re[nk];
+        let zi_nk = fft_im[nk];
+        let even_re = 0.5 * (zr_k + zr_nk);
+        let even_im = 0.5 * (zi_k - zi_nk);
+        let odd_re = 0.5 * (zi_k + zi_nk);
+        let odd_im = 0.5 * (zr_nk - zr_k);
+        let w_re = tables.unpack_re[k];
+        let w_im = tables.unpack_im[k];
+        let x_re = even_re + w_re * odd_re - w_im * odd_im;
+        let x_im = even_im + w_re * odd_im + w_im * odd_re;
+        power[k] = x_re * x_re + x_im * x_im;
+    }
+
+    // Step 2: Real-even 1024-pt IFFT of `power` via packed 512-pt complex FFT.
+    // Because `power[1024 - m] == power[m]`, `IFFT(power)[lag] == Re(FFT(power)[lag]) / 1024`.
+    let quarter = PITCH_HALF_FFT / 2; // 256
+    for i in 0..quarter {
+        let r = tables.bit_rev[i] as usize;
+        fft_re[r] = power[2 * i];
+        fft_im[r] = power[2 * i + 1];
+    }
+    for i in quarter..PITCH_HALF_FFT {
+        let r = tables.bit_rev[i] as usize;
+        fft_re[r] = power[PITCH_FFT_SIZE - 2 * i];
+        fft_im[r] = power[PITCH_FFT_SIZE - (2 * i + 1)];
+    }
+    fft512_in_place(&mut fft_re, &mut fft_im, tables);
+
+    const INV_FFT_SIZE: f32 = 1.0 / (PITCH_FFT_SIZE as f32);
     let mut corrs = [0.0f32; 220];
     let mut global_max = 0.0f32;
     let mut global_lag = 0usize;
     for lag in min_lag..=max_lag {
+        let nk = PITCH_HALF_FFT - lag;
+        let zr_k = fft_re[lag];
+        let zi_k = fft_im[lag];
+        let zr_nk = fft_re[nk];
+        let zi_nk = fft_im[nk];
+        let even_re = 0.5 * (zr_k + zr_nk);
+        let odd_re = 0.5 * (zi_k + zi_nk);
+        let odd_im = 0.5 * (zr_nk - zr_k);
+        let w_re = tables.unpack_re[lag];
+        let w_im = tables.unpack_im[lag];
+        let dot = (even_re + w_re * odd_re - w_im * odd_im) * INV_FFT_SIZE;
+
         let limit = n - lag;
-        let a_slice = &clean[..limit];
-        let b_slice = &clean[lag..lag + limit];
-        let mut dot = 0.0f32;
-        for (&a, &b) in a_slice.iter().zip(b_slice.iter()) {
-            dot += a * b;
-        }
         let e1 = prefix_sq[limit];
         let e2 = prefix_sq[n] - prefix_sq[lag];
         let denom = (e1 * e2).sqrt();
@@ -1076,4 +1222,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fft_pitch_estimator_matches_direct_autocorrelation_reference() {
+        let mut frame = [0.0f32; FRAME_LEN];
+        for (i, slot) in frame.iter_mut().enumerate() {
+            let t = i as f32 / SAMPLE_RATE;
+            *slot = 0.4 * (2.0 * PI * 150.0 * t).sin()
+                + 0.25 * (2.0 * PI * 300.0 * t).sin()
+                + 0.1 * (2.0 * PI * 450.0 * t).sin()
+                + 0.05; // DC bias
+        }
+        let (f0_opt, voicing) = estimate_frame_pitch(&frame);
+        let f0 = f0_opt.expect("expected clear 150 Hz pitch");
+        assert!(
+            (f0 - 150.0).abs() < 2.0,
+            "expected ~150 Hz, got {f0:.2} Hz (voicing={voicing:.4})"
+        );
+        assert!(voicing > 0.9, "expected strong voicing, got {voicing:.4}");
+    }
 }

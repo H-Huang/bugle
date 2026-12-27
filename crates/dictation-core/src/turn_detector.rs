@@ -2577,6 +2577,127 @@ fn fft16_in_place(re: &mut [f32; 16], im: &mut [f32; 16], w_re: &[f32; 8], w_im:
     }
 }
 
+/// Exact 5-point complex DFT (`exp(-j * 2*pi*k*m / 5)`) using Winograd's 8-real-multiply
+/// register formulation instead of 25 complex multiplies (100 real multiplies).
+#[inline(always)]
+fn dft5(xr: [f32; 5], xi: [f32; 5]) -> ([f32; 5], [f32; 5]) {
+    const C1: f32 = 0.309_017;       // cos(2*pi/5)
+    const C2: f32 = -0.809_017;      // cos(4*pi/5)
+    const S1: f32 = 0.951_056_54;    // sin(2*pi/5)
+    const S2: f32 = 0.587_785_24;    // sin(4*pi/5)
+
+    let t1r = xr[1] + xr[4];
+    let t1i = xi[1] + xi[4];
+    let t2r = xr[2] + xr[3];
+    let t2i = xi[2] + xi[3];
+    let t3r = xr[1] - xr[4];
+    let t3i = xi[1] - xi[4];
+    let t4r = xr[2] - xr[3];
+    let t4i = xi[2] - xi[3];
+
+    let y0r = xr[0] + t1r + t2r;
+    let y0i = xi[0] + t1i + t2i;
+
+    let m1r = xr[0] + C1 * t1r + C2 * t2r;
+    let m1i = xi[0] + C1 * t1i + C2 * t2i;
+    let m2r = xr[0] + C2 * t1r + C1 * t2r;
+    let m2i = xi[0] + C2 * t1i + C1 * t2i;
+
+    let s1r = S1 * t3r + S2 * t4r;
+    let s1i = S1 * t3i + S2 * t4i;
+    let s2r = S2 * t3r - S1 * t4r;
+    let s2i = S2 * t3i - S1 * t4i;
+
+    let re = [y0r, m1r + s1i, m2r + s2i, m2r - s2i, m1r - s1i];
+    let im = [y0i, m1i - s1r, m2i - s2r, m2i + s2r, m1i + s1r];
+    (re, im)
+}
+
+/// Computes the 201-bin power spectra `|A[k]|^2` and `|B[k]|^2` for TWO real 400-sample windowed
+/// frames simultaneously using ONE 16×25 mixed-radix complex FFT (`z[n] = a[n] + j*b[n]`),
+/// Winograd 5-point DFTs, and Hermitian symmetry unpacking.
+fn power_spectrum_400_pair(
+    frame_a: &[f32; SMART_TURN_N_FFT],
+    frame_b: &[f32; SMART_TURN_N_FFT],
+    tables: &WhisperMelTables,
+    out_a: &mut [f32; SMART_TURN_FREQ_BINS],
+    out_b: &mut [f32; SMART_TURN_FREQ_BINS],
+) {
+    // Stage 1: For each column n2 in 0..25, take 16-point complex FFT of a[n] + j*b[n],
+    // then multiply by twiddle W_400^(k1 * n2).
+    let mut mid_re = [[0.0_f32; 25]; 16];
+    let mut mid_im = [[0.0_f32; 25]; 16];
+
+    for n2 in 0..25 {
+        let mut col_re = [0.0_f32; 16];
+        let mut col_im = [0.0_f32; 16];
+        for n1 in 0..16 {
+            let idx = n1 * 25 + n2;
+            col_re[n1] = frame_a[idx];
+            col_im[n1] = frame_b[idx];
+        }
+        fft16_in_place(&mut col_re, &mut col_im, &tables.fft16_re, &tables.fft16_im);
+        for k1 in 0..16 {
+            let wr = tables.tw400_re[k1][n2];
+            let wi = tables.tw400_im[k1][n2];
+            let vr = col_re[k1];
+            let vi = col_im[k1];
+            mid_re[k1][n2] = vr * wr - vi * wi;
+            mid_im[k1][n2] = vr * wi + vi * wr;
+        }
+    }
+
+    // Stage 2: For each row k1 in 0..16, compute 25-point FFT via 5×5 Winograd radix-5 -> Z[0..400].
+    let mut z_re = [0.0_f32; SMART_TURN_N_FFT];
+    let mut z_im = [0.0_f32; SMART_TURN_N_FFT];
+    for k1 in 0..16 {
+        let r = &mid_re[k1];
+        let im = &mid_im[k1];
+        let mut sub_re = [[0.0_f32; 5]; 5];
+        let mut sub_im = [[0.0_f32; 5]; 5];
+        for c in 0..5 {
+            let (yr, yi) = dft5(
+                [r[c], r[5 + c], r[10 + c], r[15 + c], r[20 + c]],
+                [im[c], im[5 + c], im[10 + c], im[15 + c], im[20 + c]],
+            );
+            for r1 in 0..5 {
+                let tr = tables.tw25_re[r1][c];
+                let ti = tables.tw25_im[r1][c];
+                sub_re[r1][c] = yr[r1] * tr - yi[r1] * ti;
+                sub_im[r1][c] = yr[r1] * ti + yi[r1] * tr;
+            }
+        }
+        for r1 in 0..5 {
+            let (yr, yi) = dft5(sub_re[r1], sub_im[r1]);
+            for r2 in 0..5 {
+                let bin = k1 + 16 * (r1 + 5 * r2);
+                z_re[bin] = yr[r2];
+                z_im[bin] = yi[r2];
+            }
+        }
+    }
+
+    // Unpack real spectra A[0..=200] and B[0..=200] from Z[0..400].
+    out_a[0] = z_re[0] * z_re[0];
+    out_b[0] = z_im[0] * z_im[0];
+    let nyq = SMART_TURN_N_FFT / 2; // 200
+    out_a[nyq] = z_re[nyq] * z_re[nyq];
+    out_b[nyq] = z_im[nyq] * z_im[nyq];
+    for k in 1..nyq {
+        let nk = SMART_TURN_N_FFT - k;
+        let zr_k = z_re[k];
+        let zi_k = z_im[k];
+        let zr_nk = z_re[nk];
+        let zi_nk = z_im[nk];
+        let ar = 0.5 * (zr_k + zr_nk);
+        let ai = 0.5 * (zi_k - zi_nk);
+        let br = 0.5 * (zi_k + zi_nk);
+        let bi = 0.5 * (zr_nk - zr_k);
+        out_a[k] = ar * ar + ai * ai;
+        out_b[k] = br * br + bi * bi;
+    }
+}
+
 /// Computes the 201-bin power spectrum `|X[k]|^2` of a real 400-sample windowed frame
 /// using a Cooley-Tukey 16×25 mixed-radix FFT (`N = 400 = N1 * N2`, `N1 = 16, N2 = 25`).
 fn power_spectrum_400(frame: &[f32; SMART_TURN_N_FFT], tables: &WhisperMelTables, out_power: &mut [f32; SMART_TURN_FREQ_BINS]) {
@@ -2745,22 +2866,16 @@ pub fn extract_smart_turn_mel_features(pcm_16k: &[f32]) -> Vec<f32> {
     };
 
     let mut features = vec![0.0_f32; SMART_TURN_N_MELS * SMART_TURN_N_FRAMES];
-    let mut frame_buf = [0.0_f32; SMART_TURN_N_FFT];
-    let mut power = [0.0_f32; SMART_TURN_FREQ_BINS];
+    let mut frame_a = [0.0_f32; SMART_TURN_N_FFT];
+    let mut frame_b = [0.0_f32; SMART_TURN_N_FFT];
+    let mut power_a = [0.0_f32; SMART_TURN_FREQ_BINS];
+    let mut power_b = [0.0_f32; SMART_TURN_FREQ_BINS];
     let mut global_max = f32::NEG_INFINITY;
 
-    let compute_frame = |t: usize,
-                         frame_buf: &mut [f32; SMART_TURN_N_FFT],
-                         power: &mut [f32; SMART_TURN_FREQ_BINS],
-                         features: &mut [f32],
-                         global_max: &mut f32| {
-        let start = t * SMART_TURN_HOP_LENGTH;
-        let slice = &padded[start..start + SMART_TURN_N_FFT];
-        for i in 0..SMART_TURN_N_FFT {
-            frame_buf[i] = slice[i] * tables.hann[i];
-        }
-        power_spectrum_400(frame_buf, tables, power);
-
+    let write_mel_column = |t: usize,
+                            power: &[f32; SMART_TURN_FREQ_BINS],
+                            features: &mut [f32],
+                            global_max: &mut f32| {
         for m in 0..SMART_TURN_N_MELS {
             let (k_start, k_end) = tables.mel_ranges[m];
             let mut acc = 0.0_f32;
@@ -2777,20 +2892,50 @@ pub fn extract_smart_turn_mel_features(pcm_16k: &[f32]) -> Vec<f32> {
         }
     };
 
-    if const_prefix_frames > 1 {
-        compute_frame(0, &mut frame_buf, &mut power, &mut features, &mut global_max);
+    let compute_single_frame = |t: usize,
+                                frame_buf: &mut [f32; SMART_TURN_N_FFT],
+                                power: &mut [f32; SMART_TURN_FREQ_BINS],
+                                features: &mut [f32],
+                                global_max: &mut f32| {
+        let start = t * SMART_TURN_HOP_LENGTH;
+        let slice = &padded[start..start + SMART_TURN_N_FFT];
+        for i in 0..SMART_TURN_N_FFT {
+            frame_buf[i] = slice[i] * tables.hann[i];
+        }
+        power_spectrum_400(frame_buf, tables, power);
+        write_mel_column(t, power, features, global_max);
+    };
+
+    let start_t = if const_prefix_frames > 1 {
+        compute_single_frame(0, &mut frame_a, &mut power_a, &mut features, &mut global_max);
         for m in 0..SMART_TURN_N_MELS {
             let row_base = m * SMART_TURN_N_FRAMES;
             let val = features[row_base];
             features[row_base + 1..row_base + const_prefix_frames].fill(val);
         }
-        for t in const_prefix_frames..SMART_TURN_N_FRAMES {
-            compute_frame(t, &mut frame_buf, &mut power, &mut features, &mut global_max);
-        }
+        const_prefix_frames
     } else {
-        for t in 0..SMART_TURN_N_FRAMES {
-            compute_frame(t, &mut frame_buf, &mut power, &mut features, &mut global_max);
+        0
+    };
+
+    let mut t = start_t;
+    while t + 1 < SMART_TURN_N_FRAMES {
+        let start_a = t * SMART_TURN_HOP_LENGTH;
+        let start_b = (t + 1) * SMART_TURN_HOP_LENGTH;
+        let slice_a = &padded[start_a..start_a + SMART_TURN_N_FFT];
+        let slice_b = &padded[start_b..start_b + SMART_TURN_N_FFT];
+        for i in 0..SMART_TURN_N_FFT {
+            let w = tables.hann[i];
+            frame_a[i] = slice_a[i] * w;
+            frame_b[i] = slice_b[i] * w;
         }
+        power_spectrum_400_pair(&frame_a, &frame_b, tables, &mut power_a, &mut power_b);
+        write_mel_column(t, &power_a, &mut features, &mut global_max);
+        write_mel_column(t + 1, &power_b, &mut features, &mut global_max);
+        t += 2;
+    }
+    if t < SMART_TURN_N_FRAMES {
+        compute_single_frame(t, &mut frame_a, &mut power_a, &mut features, &mut global_max);
     }
 
     // 5. Dynamic range clamp & Whisper scaling: `max(x, global_max - 8.0)`, then `(x + 4.0) / 4.0`.
@@ -3611,6 +3756,45 @@ mod tests {
                 eval.suppressed_reason,
                 Some("incomplete_clause"),
                 "expected incomplete_clause for `{epistemic_incomplete}`, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn power_spectrum_400_pair_matches_single_frame_fft() {
+        let tables = whisper_mel_tables();
+        let mut frame_a = [0.0_f32; SMART_TURN_N_FFT];
+        let mut frame_b = [0.0_f32; SMART_TURN_N_FFT];
+        for i in 0..SMART_TURN_N_FFT {
+            let t = i as f32 / SMART_TURN_SAMPLE_RATE as f32;
+            frame_a[i] = ((2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                + 0.5 * (2.0 * std::f32::consts::PI * 880.0 * t).cos())
+                * tables.hann[i];
+            frame_b[i] = ((2.0 * std::f32::consts::PI * 330.0 * t).cos()
+                - 0.3 * (2.0 * std::f32::consts::PI * 1320.0 * t).sin())
+                * tables.hann[i];
+        }
+        let mut single_a = [0.0_f32; SMART_TURN_FREQ_BINS];
+        let mut single_b = [0.0_f32; SMART_TURN_FREQ_BINS];
+        power_spectrum_400(&frame_a, tables, &mut single_a);
+        power_spectrum_400(&frame_b, tables, &mut single_b);
+
+        let mut pair_a = [0.0_f32; SMART_TURN_FREQ_BINS];
+        let mut pair_b = [0.0_f32; SMART_TURN_FREQ_BINS];
+        power_spectrum_400_pair(&frame_a, &frame_b, tables, &mut pair_a, &mut pair_b);
+
+        for k in 0..SMART_TURN_FREQ_BINS {
+            assert!(
+                (single_a[k] - pair_a[k]).abs() < 1e-2,
+                "bin {k} mismatch on frame A: single={} pair={}",
+                single_a[k],
+                pair_a[k]
+            );
+            assert!(
+                (single_b[k] - pair_b[k]).abs() < 1e-2,
+                "bin {k} mismatch on frame B: single={} pair={}",
+                single_b[k],
+                pair_b[k]
             );
         }
     }
