@@ -30,7 +30,7 @@ pub const DEFAULT_EMBEDDED_LLM_ID: &str = "qwen3.5-4b-q4";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_EMBEDDED_LLM_ID: &str = "qwen3.5-0.8b-q4";
 
-/// Default context window allocated in the `llama.cpp` worker (uses Q8_0 KV cache).
+/// Default context window allocated in the `llama.cpp` worker (native F16 KV on hybrid DeltaNet).
 const DEFAULT_CONTEXT_TOKENS: u32 = 8192;
 
 #[derive(Debug, Clone, Copy)]
