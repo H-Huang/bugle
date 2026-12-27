@@ -52,10 +52,12 @@ import type {
   InstalledAdapter,
   InstalledTool,
   McpClientStatus,
+  McpUsageStats,
   OwnerVoiceprintStatus,
   OwnerVoiceTestResult,
   PermissionStatus,
   PersonalLoraStatus,
+  PipelinePerfReport,
   ProviderKind,
   ResolvedAdapter,
   SecretKeyStatus,
@@ -85,6 +87,7 @@ import {
   type SettingsTabKey,
 } from "./settingsIndex";
 import { MyDataTab } from "./MyDataTab";
+import { UpdatesPanel } from "./UpdatesPanel";
 import { OWNER_VOICE_PROMPTS } from "../components/OwnerVoiceEnrollment";
 
 const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
@@ -251,6 +254,7 @@ const NAV_ITEMS: Array<{
   { id: "models", label: "Models & Keys", shortLabel: "Models", icon: Cpu },
   { id: "shortcuts", label: "Shortcuts", shortLabel: "Shortcuts", icon: Keyboard },
   { id: "privacy", label: "Privacy & Rules", shortLabel: "Privacy", icon: Shield },
+  { id: "updates", label: "Updates & Versions", shortLabel: "Updates", icon: Download },
   { id: "developer", label: "Developer", shortLabel: "Dev", icon: Wrench },
 ];
 
@@ -520,6 +524,11 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const [clearingDevClips, setClearingDevClips] = useState(false);
   const [devFlagFeedback, setDevFlagFeedback] = useState<string | null>(null);
   const [mcpClients, setMcpClients] = useState<McpClientStatus[]>([]);
+  const [mcpUsage, setMcpUsage] = useState<McpUsageStats | null>(null);
+  const [pipelinePerf, setPipelinePerf] = useState<PipelinePerfReport | null>(
+    null
+  );
+  const [refreshingPerf, setRefreshingPerf] = useState(false);
   const [wiringClientId, setWiringClientId] = useState<string | null>(null);
   const [mcpWireFeedback, setMcpWireFeedback] = useState<string | null>(null);
   const [installedTools, setInstalledTools] = useState<InstalledTool[]>([]);
@@ -542,6 +551,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const keyToastTimerRef = useRef<number | null>(null);
   const [mcpSnippet, setMcpSnippet] = useState("");
   const [copiedSnippet, triggerCopiedSnippet] = useTransientFlag(1600);
+  const [rotatedMcpToken, triggerRotatedMcpToken] = useTransientFlag(2400);
+  const [rotatingMcpToken, setRotatingMcpToken] = useState(false);
   const [whisperModels, setWhisperModels] = useState<WhisperModelInfo[]>([]);
   const [smartTurnStatus, setSmartTurnStatus] = useState<{
     available: boolean;
@@ -946,6 +957,22 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           if (!disposed && Array.isArray(clients)) setMcpClients(clients);
         })
         .catch(() => {});
+      if (typeof api.getMcpUsageStats === "function") {
+        api
+          .getMcpUsageStats()
+          .then((stats) => {
+            if (!disposed && stats) setMcpUsage(stats);
+          })
+          .catch(() => {});
+      }
+      if (tab === "developer" && typeof api.getPipelinePerfStats === "function") {
+        api
+          .getPipelinePerfStats()
+          .then((report) => {
+            if (!disposed && report) setPipelinePerf(report);
+          })
+          .catch(() => {});
+      }
     }
     if (tab === "tools") {
       const listFn = api.listInstalledTools;
@@ -1471,6 +1498,19 @@ export const SettingsDrawer = memo(function SettingsDrawer({
       triggerCopiedSnippet();
     } catch {
       // Clipboard write can fail outside native runtime
+    }
+  };
+
+  const handleRotateMcpToken = async () => {
+    if (rotatingMcpToken) return;
+    setRotatingMcpToken(true);
+    try {
+      await api.rotateMcpToken();
+      triggerRotatedMcpToken();
+    } catch {
+      // Best-effort UI feedback; error surfaced in backend logs
+    } finally {
+      setRotatingMcpToken(false);
     }
   };
 
@@ -4384,6 +4424,66 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       : ""
                   }`}
                 >
+                  {mcpUsage && (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-white/[0.06] bg-white/[0.025] px-2.5 py-1.5 text-[10px] text-slate-300">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            mcpUsage.totalCalls > 0
+                              ? "bg-emerald-400"
+                              : mcpUsage.connectedClients.length > 0
+                                ? "bg-sky-400"
+                                : "bg-slate-500"
+                          }`}
+                        />
+                        {mcpUsage.totalCalls > 0 ? (
+                          <span>
+                            Session activity:{" "}
+                            <strong className="font-semibold text-slate-100">
+                              {mcpUsage.totalCalls}{" "}
+                              {mcpUsage.totalCalls === 1 ? "call" : "calls"}
+                            </strong>
+                            {mcpUsage.lastTool ? (
+                              <>
+                                {" "}
+                                · last{" "}
+                                <code className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[9.5px] text-sky-200">
+                                  {mcpUsage.lastTool}
+                                </code>
+                                {mcpUsage.toolLatencies?.[mcpUsage.lastTool] ? (
+                                  <span className="ml-1 font-mono text-[9.5px] text-slate-400">
+                                    (
+                                    {mcpUsage.toolLatencies[
+                                      mcpUsage.lastTool
+                                    ].lastMs.toFixed(0)}
+                                    ms · avg{" "}
+                                    {mcpUsage.toolLatencies[
+                                      mcpUsage.lastTool
+                                    ].avgMs.toFixed(0)}
+                                    ms)
+                                  </span>
+                                ) : null}
+                              </>
+                            ) : null}
+                          </span>
+                        ) : mcpUsage.connectedClients.length > 0 ? (
+                          <span>
+                            MCP connected ({mcpUsage.connectedClients.join(", ")}) · 0 calls this session
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">
+                            No MCP tool calls yet this session — enable Rule/Skill below so agents query {BRAND.name} proactively.
+                          </span>
+                        )}
+                      </div>
+                      {mcpUsage.totalCalls > 0 && mcpUsage.connectedClients.length > 0 && (
+                        <span className="text-[9.5px] text-slate-400">
+                          Clients: {mcpUsage.connectedClients.join(", ")}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
                   {mcpClients.length === 0 ? (
                     <div className="text-[10.5px] text-slate-400">
                       Detecting installed coding agents…
@@ -4405,8 +4505,17 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                     Connected
                                   </span>
                                 ) : client.needsUpdate ? (
-                                  <span className="rounded-full border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.2 text-[9px] text-amber-200">
-                                    Update needed
+                                  <span
+                                    className="rounded-full border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.2 text-[9px] text-amber-200"
+                                    title={
+                                      client.ruleNeedsUpdate
+                                        ? "Auto-context rule/skill is outdated — click Update to refresh"
+                                        : "MCP config needs an update"
+                                    }
+                                  >
+                                    {client.ruleNeedsUpdate
+                                      ? "Rule update"
+                                      : "Update needed"}
                                   </span>
                                 ) : client.detected ? (
                                   <span className="rounded-full border border-white/10 bg-white/[0.06] px-1.5 py-0.2 text-[9px] text-slate-300">
@@ -4437,7 +4546,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                   }
                                 >
                                   <span className="text-[9.5px] text-slate-400">
-                                    Rule
+                                    {client.id === "antigravity" ? "Skill" : "Rule"}
                                   </span>
                                   <ToggleSwitch
                                     tone="emerald"
@@ -4503,7 +4612,11 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                   }}
                                   className="rounded-md border border-amber-400/45 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
                                 >
-                                  {busy ? "Updating…" : "Update MCP"}
+                                  {busy
+                                    ? "Updating…"
+                                    : client.ruleNeedsUpdate
+                                      ? "Update"
+                                      : "Update MCP"}
                                 </button>
                               ) : (
                                 <div className="flex items-center gap-1.5">
@@ -4772,24 +4885,45 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     <p className="select-text truncate text-[10px] text-slate-400">
                       Token: <code className="text-slate-300">{mcpTokenPath}</code>
                     </p>
-                    <button
-                      type="button"
-                      onClick={handleCopySnippet}
-                      disabled={!mcpSnippet}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
-                    >
-                      {copiedSnippet ? (
-                        <>
-                          <Check className="h-3 w-3 text-emerald-400" />
-                          Copied
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" />
-                          Copy JSON
-                        </>
-                      )}
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleRotateMcpToken}
+                        disabled={rotatingMcpToken}
+                        title="Generate a fresh 256-bit MCP bearer token immediately (connected MCP bridges auto-reload without restarting)"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                      >
+                        {rotatedMcpToken ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-400" />
+                            Rotated
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw className={`h-3 w-3 ${rotatingMcpToken ? "animate-spin" : ""}`} />
+                            Rotate Token
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCopySnippet}
+                        disabled={!mcpSnippet}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                      >
+                        {copiedSnippet ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-400" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            Copy JSON
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                   <pre className="max-h-36 select-text overflow-auto rounded-lg border border-white/10 bg-slate-950 p-2 font-mono text-[10px] text-sky-200">
                     {mcpSnippet || "Loading MCP config…"}
@@ -6296,6 +6430,264 @@ export const SettingsDrawer = memo(function SettingsDrawer({
               </SettingCard>
 
               <SettingCard
+                title="Pipeline Profiler & Latency"
+                description="Live per-stage timings for background Dashcam capture ticks and MCP tool calls (rolling 60-tick window; slow threshold ≥ 500 ms)."
+                icon={<Cpu className="h-3.5 w-3.5 text-sky-300" />}
+                right={
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={refreshingPerf}
+                      onClick={() => {
+                        if (typeof api.getPipelinePerfStats !== "function") return;
+                        setRefreshingPerf(true);
+                        void api
+                          .getPipelinePerfStats()
+                          .then((report) => {
+                            if (report) setPipelinePerf(report);
+                          })
+                          .catch(() => {})
+                          .finally(() => setRefreshingPerf(false));
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${refreshingPerf ? "animate-spin" : ""}`}
+                      />
+                      Refresh
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (typeof api.resetPipelinePerfStats !== "function") return;
+                        void api
+                          .resetPipelinePerfStats()
+                          .then(() =>
+                            typeof api.getPipelinePerfStats === "function"
+                              ? api.getPipelinePerfStats()
+                              : null
+                          )
+                          .then((report) => {
+                            if (report) setPipelinePerf(report);
+                          })
+                          .catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-300 transition hover:bg-white/10"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                }
+              >
+                {pipelinePerf ? (
+                  <div className="space-y-2.5 text-[10.5px]">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-300">
+                      <span className="rounded bg-white/[0.05] px-1.5 py-0.5">
+                        Ticks:{" "}
+                        <strong className="text-slate-100">
+                          {pipelinePerf.contextPipeline.totalTicks}
+                        </strong>
+                      </span>
+                      <span className="rounded bg-white/[0.05] px-1.5 py-0.5">
+                        Skipped unchanged:{" "}
+                        <strong className="text-emerald-300">
+                          {pipelinePerf.contextPipeline.unchangedSkips}
+                          {pipelinePerf.contextPipeline.totalTicks > 0
+                            ? ` (${Math.round(
+                                (pipelinePerf.contextPipeline.unchangedSkips /
+                                  pipelinePerf.contextPipeline.totalTicks) *
+                                  100
+                              )}%)`
+                            : ""}
+                        </strong>
+                      </span>
+                      <span className="rounded bg-white/[0.05] px-1.5 py-0.5">
+                        Saved:{" "}
+                        <strong className="text-sky-200">
+                          {pipelinePerf.contextPipeline.changedSnapshots}
+                        </strong>
+                      </span>
+                      <span className="rounded bg-white/[0.05] px-1.5 py-0.5">
+                        OCR:{" "}
+                        <strong className="text-slate-100">
+                          {pipelinePerf.contextPipeline.ocrRuns}
+                        </strong>{" "}
+                        run /{" "}
+                        <strong className="text-slate-200">
+                          {pipelinePerf.contextPipeline.ocrReused}
+                        </strong>{" "}
+                        reused
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 ${
+                          pipelinePerf.contextPipeline.slowTicks > 0
+                            ? "bg-amber-500/15 text-amber-200"
+                            : "bg-white/[0.05] text-slate-300"
+                        }`}
+                      >
+                        Slow (≥500ms):{" "}
+                        <strong>{pipelinePerf.contextPipeline.slowTicks}</strong>
+                      </span>
+                      {pipelinePerf.contextPipeline.dictationYields > 0 && (
+                        <span className="rounded bg-white/[0.05] px-1.5 py-0.5">
+                          Dictation yields:{" "}
+                          <strong className="text-slate-100">
+                            {pipelinePerf.contextPipeline.dictationYields}
+                          </strong>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="overflow-hidden rounded-lg border border-white/[0.07] bg-slate-950/60">
+                      <table className="w-full border-collapse text-left font-mono text-[10px]">
+                        <thead>
+                          <tr className="border-b border-white/[0.07] text-slate-400">
+                            <th className="px-2 py-1 font-sans font-medium">
+                              Dashcam Stage
+                            </th>
+                            <th className="px-2 py-1 text-right font-medium">avg</th>
+                            <th className="px-2 py-1 text-right font-medium">p95</th>
+                            <th className="px-2 py-1 text-right font-medium">max</th>
+                            <th className="px-2 py-1 text-right font-medium">last</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(
+                            [
+                              ["Total tick", pipelinePerf.contextPipeline.stages.total],
+                              ["Window + AX", pipelinePerf.contextPipeline.stages.inspect],
+                              [
+                                "Privacy scan",
+                                pipelinePerf.contextPipeline.stages.excludeWindows,
+                              ],
+                              ["Capture / dHash", pipelinePerf.contextPipeline.stages.capture],
+                              ["Vision OCR", pipelinePerf.contextPipeline.stages.ocr],
+                              ["Secret redact", pipelinePerf.contextPipeline.stages.redact],
+                              ["SQLite write", pipelinePerf.contextPipeline.stages.store],
+                            ] as const
+                          ).map(([label, st]) => {
+                            const tone =
+                              st.p95Ms >= 500
+                                ? "text-rose-300"
+                                : st.p95Ms >= 100
+                                  ? "text-amber-300"
+                                  : "text-emerald-300";
+                            return (
+                              <tr
+                                key={label}
+                                className="border-b border-white/[0.04] last:border-b-0"
+                              >
+                                <td className="px-2 py-1 font-sans text-slate-200">
+                                  {label}
+                                  {st.samples > 0 ? (
+                                    <span className="ml-1 text-[9px] text-slate-500">
+                                      (n={st.samples})
+                                    </span>
+                                  ) : null}
+                                </td>
+                                <td className="px-2 py-1 text-right text-slate-200">
+                                  {st.samples > 0 ? `${st.avgMs.toFixed(1)}ms` : "—"}
+                                </td>
+                                <td className={`px-2 py-1 text-right ${st.samples > 0 ? tone : "text-slate-500"}`}>
+                                  {st.samples > 0 ? `${st.p95Ms.toFixed(1)}ms` : "—"}
+                                </td>
+                                <td className="px-2 py-1 text-right text-slate-300">
+                                  {st.samples > 0 ? `${st.maxMs.toFixed(1)}ms` : "—"}
+                                </td>
+                                <td className="px-2 py-1 text-right text-slate-400">
+                                  {st.samples > 0 ? `${st.lastMs.toFixed(1)}ms` : "—"}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {Object.keys(pipelinePerf.mcp.toolLatencies ?? {}).length > 0 && (
+                      <div className="overflow-hidden rounded-lg border border-white/[0.07] bg-slate-950/60">
+                        <table className="w-full border-collapse text-left font-mono text-[10px]">
+                          <thead>
+                            <tr className="border-b border-white/[0.07] text-slate-400">
+                              <th className="px-2 py-1 font-sans font-medium">
+                                MCP Tool
+                              </th>
+                              <th className="px-2 py-1 text-right font-medium">calls</th>
+                              <th className="px-2 py-1 text-right font-medium">avg</th>
+                              <th className="px-2 py-1 text-right font-medium">p95</th>
+                              <th className="px-2 py-1 text-right font-medium">last KB</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {Object.entries(pipelinePerf.mcp.toolLatencies ?? {}).map(
+                              ([tool, st]) => (
+                                <tr
+                                  key={tool}
+                                  className="border-b border-white/[0.04] last:border-b-0"
+                                >
+                                  <td className="px-2 py-1 text-sky-200">{tool}</td>
+                                  <td className="px-2 py-1 text-right text-slate-300">
+                                    {st.calls}
+                                  </td>
+                                  <td className="px-2 py-1 text-right text-slate-200">
+                                    {st.avgMs.toFixed(1)}ms
+                                  </td>
+                                  <td
+                                    className={`px-2 py-1 text-right ${
+                                      st.p95Ms >= 500
+                                        ? "text-rose-300"
+                                        : st.p95Ms >= 100
+                                          ? "text-amber-300"
+                                          : "text-emerald-300"
+                                    }`}
+                                  >
+                                    {st.p95Ms.toFixed(1)}ms
+                                  </td>
+                                  <td className="px-2 py-1 text-right text-slate-400">
+                                    {(st.lastPayloadBytes / 1024).toFixed(1)} KB
+                                  </td>
+                                </tr>
+                              )
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    {pipelinePerf.contextPipeline.recentSlowTicks.length > 0 && (
+                      <div className="rounded-lg border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-1.5 text-[10px] text-amber-100/90">
+                        <div className="mb-1 font-medium text-amber-200">
+                          Recent slow ticks (≥500ms)
+                        </div>
+                        {pipelinePerf.contextPipeline.recentSlowTicks
+                          .slice(-3)
+                          .reverse()
+                          .map((t, idx) => (
+                            <div
+                              key={`${t.tsMs}-${idx}`}
+                              className="flex items-center justify-between gap-2 font-mono text-[9.5px]"
+                            >
+                              <span className="truncate font-sans">
+                                {t.appName || "Display"} ({t.outcome})
+                              </span>
+                              <span className="shrink-0 text-amber-200">
+                                {t.totalMs.toFixed(0)}ms [ax:{t.inspectMs.toFixed(0)} priv:
+                                {t.excludeWindowsMs.toFixed(0)} cap:{t.captureMs.toFixed(0)} ocr:
+                                {t.ocrMs.toFixed(0)}]
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-[10.5px] text-slate-400">
+                    Loading pipeline profiler metrics…
+                  </div>
+                )}
+              </SettingCard>
+
+              <SettingCard
                 title="Local Voice Dataset (Model Improvement)"
                 description="Saves short voice clips strictly on this device so you can train a personalized voice model. Blocked & private apps are always skipped."
                 icon={<Database className="h-3.5 w-3.5 text-emerald-300" />}
@@ -6585,6 +6977,25 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
               </SettingCard>
             </>
+          )}
+
+          {tab === "updates" && (
+            <UpdatesPanel
+              settings={draft}
+              onUpdateSettings={(patch) =>
+                commitDraft((prev) => ({
+                  ...prev,
+                  updater: {
+                    channel: prev.updater?.channel ?? "stable",
+                    autoCheck: prev.updater?.autoCheck ?? true,
+                    autoDownload: prev.updater?.autoDownload ?? false,
+                    checkIntervalHours: prev.updater?.checkIntervalHours ?? 6,
+                    customEndpoint: prev.updater?.customEndpoint ?? null,
+                    ...patch,
+                  },
+                }))
+              }
+            />
           )}
         </div>
       </div>

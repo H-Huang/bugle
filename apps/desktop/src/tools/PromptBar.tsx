@@ -455,7 +455,7 @@ export const PromptBar = memo(function PromptBar({
       </form>
 
       {!callActive &&
-        codePresets.length > 0 &&
+        codePresets.length > 1 &&
         activeTargetKind === "directVlm" && (
           <div className="mt-1.5 flex items-center justify-between px-0.5 text-[10.5px] text-slate-400">
             <span>Style</span>

@@ -271,12 +271,28 @@ fn write_secrets_file(path: &Path, map: &HashMap<String, String>) -> Result<()> 
     write_private_file(path, json.as_bytes())
 }
 
-pub fn load_or_create_mcp_token() -> Result<(String, PathBuf)> {
+pub fn generate_random_hex_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::fill(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mcp_token_path() -> Result<PathBuf> {
     let dir = dirs::config_dir()
         .ok_or_else(|| anyhow!("unable to determine user config directory for mcp-token"))?
         .join(shared_types::brand::APP_SLUG);
     std::fs::create_dir_all(&dir)?;
-    let token_path = dir.join("mcp-token");
+    Ok(dir.join("mcp-token"))
+}
+
+pub(crate) fn rotate_mcp_token_at(token_path: &Path) -> Result<String> {
+    let token = generate_random_hex_token();
+    write_private_file(token_path, token.as_bytes())?;
+    Ok(token)
+}
+
+pub fn load_or_create_mcp_token() -> Result<(String, PathBuf)> {
+    let token_path = mcp_token_path()?;
     if let Ok(existing) = std::fs::read_to_string(&token_path) {
         let trimmed = existing.trim().to_string();
         if trimmed.len() >= 16 {
@@ -295,10 +311,16 @@ pub fn load_or_create_mcp_token() -> Result<(String, PathBuf)> {
             return Ok((trimmed, token_path));
         }
     }
-    let mut bytes = [0u8; 32];
-    rand::fill(&mut bytes);
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    write_private_file(&token_path, token.as_bytes())?;
+    let token = rotate_mcp_token_at(&token_path)?;
+    Ok((token, token_path))
+}
+
+/// Generates a fresh 256-bit MCP bearer token and atomically replaces the on-disk
+/// `mcp-token` file with `0o600` permissions. Connected `computer-hud-mcp` stdio bridges
+/// automatically reload the file on the next 401 response without restarting.
+pub fn rotate_mcp_token() -> Result<(String, PathBuf)> {
+    let token_path = mcp_token_path()?;
+    let token = rotate_mcp_token_at(&token_path)?;
     Ok((token, token_path))
 }
 
@@ -360,5 +382,30 @@ mod tests {
             let mut guard = cache_lock().write().unwrap_or_else(|e| e.into_inner());
             *guard = prev_state;
         }
+    }
+
+    #[test]
+    fn rotate_mcp_token_at_replaces_token_with_fresh_256bit_secret_and_0600_perms() {
+        let tmp = std::env::temp_dir().join(format!(
+            "computer-hud-mcp-token-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let first = rotate_mcp_token_at(&tmp).expect("first token");
+        assert_eq!(first.len(), 64);
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap().trim(), first);
+
+        let second = rotate_mcp_token_at(&tmp).expect("rotated token");
+        assert_eq!(second.len(), 64);
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap().trim(), second);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -11,9 +11,12 @@ Computer HUD downloads and executes optional on-device machine-learning models o
 | **Qwen2.5 Instruct (GGUF)** (built-in on-device Anchor Pill LLM) | `https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF` / `https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF` | Apache-2.0 | Qwen Team, Alibaba Cloud |
 | **Qwen2.5-VL 7B** (default Ollama watcher recommendation) | `https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct` | Apache-2.0 | Qwen Team, Alibaba Cloud |
 | **Hugging Face Candle** (embedded Rust ML inference runtime) | `https://github.com/huggingface/candle` | MIT / Apache-2.0 | Hugging Face & Candle contributors |
+| **LibriSpeech ASR Corpus** (dev/test-only audio fixtures, not shipped in app binary) | `https://www.openslr.org/12/` | CC BY 4.0 | Vassil Panayotov, Guoguo Chen, Daniel Povey, and Sanjeev Khudanpur |
+| **Kokoro-82M / kokoro-onnx** (dev/test-only multi-voice fixtures, not shipped in app binary) | `https://huggingface.co/hexgrad/Kokoro-82M` / `https://github.com/thewh1teagle/kokoro-onnx` | Apache-2.0 / MIT | hexgrad (Kokoro-82M weights) & thewh1teagle (kokoro-onnx wrapper) |
 
 ## License Notes
 
 - **MIT License:** Permission is granted, free of charge, to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the software and model weights, subject to retaining the original copyright and permission notices from each upstream repository.
 - **Apache License 2.0:** Licensed under the Apache License, Version 2.0 (`https://www.apache.org/licenses/LICENSE-2.0`). Upstream NOTICE and license files are hosted in each respective repository.
 - **BSD 2-Clause License:** Redistribution and use in source and binary forms, with or without modification, are permitted provided that the upstream copyright notice and disclaimer are retained (`https://opensource.org/license/bsd-2-clause`).
+- **CC BY 4.0:** Creative Commons Attribution 4.0 International (`https://creativecommons.org/licenses/by/4.0/`), used strictly for repository test fixtures in `apps/desktop/src-tauri/tests/fixtures/`.

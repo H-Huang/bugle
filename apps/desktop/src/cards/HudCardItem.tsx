@@ -723,7 +723,7 @@ export const HudCardItem = memo(function HudCardItem({
       {(() => {
         const visibleTalkingTo =
           talkingTo &&
-          labelText.toLowerCase().startsWith("ask hud") &&
+          kind === "ai" &&
           talkingTo.toLowerCase().startsWith("ask hud")
             ? null
             : talkingTo;
@@ -1090,23 +1090,43 @@ export const HudCardItem = memo(function HudCardItem({
       {/* Extra non-standard actions (Webhooks, Reply by Voice) */}
       {extraActions.length > 0 && card.status !== "streaming" && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          {extraActions.map((action) => (
-            <button
-              type="button"
-              key={action.id}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onAction(card, action)}
-              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
-                action.style === "primary"
-                  ? "border-sky-400/40 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30 hover:text-white"
-                  : "border-white/12 bg-white/[0.05] text-slate-200 hover:bg-white/12 hover:text-white"
-              }`}
-            >
-              {action.kind === "runWebhook" && <Webhook className="h-3 w-3" />}
-              {action.kind === "replyByVoice" && <Mic className="h-3 w-3" />}
-              {action.label}
-            </button>
-          ))}
+          {extraActions.map((action) => {
+            let webhookHost: string | null = null;
+            if (action.kind === "runWebhook" && action.payload) {
+              try {
+                webhookHost = new URL(action.payload).host || null;
+              } catch {
+                webhookHost = null;
+              }
+            }
+            return (
+              <button
+                type="button"
+                key={action.id}
+                title={
+                  action.kind === "runWebhook" && action.payload
+                    ? `POST webhook to ${action.payload}`
+                    : action.label
+                }
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onAction(card, action)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                  action.style === "primary"
+                    ? "border-sky-400/40 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30 hover:text-white"
+                    : "border-white/12 bg-white/[0.05] text-slate-200 hover:bg-white/12 hover:text-white"
+                }`}
+              >
+                {action.kind === "runWebhook" && <Webhook className="h-3 w-3" />}
+                {action.kind === "replyByVoice" && <Mic className="h-3 w-3" />}
+                <span>{action.label}</span>
+                {webhookHost && (
+                  <span className="font-mono text-[10px] opacity-65">
+                    ({webhookHost})
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
     </article>

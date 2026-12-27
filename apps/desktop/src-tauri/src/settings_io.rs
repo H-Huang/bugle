@@ -131,22 +131,42 @@ pub(crate) fn activity_log_path() -> PathBuf {
 
 pub(crate) const MAX_ACTIVITY_LOG_BYTES: u64 = 20 * 1024 * 1024;
 
-pub(crate) fn spawn_activity_log_writer() -> std::sync::mpsc::Sender<(HudCard, Option<shared_types::ActiveWindowInfo>)> {
+pub(crate) fn spawn_activity_log_writer(
+    store: Arc<ContextStore>,
+) -> std::sync::mpsc::Sender<(HudCard, Option<shared_types::ActiveWindowInfo>)> {
     let (tx, rx) = std::sync::mpsc::channel::<(HudCard, Option<shared_types::ActiveWindowInfo>)>();
     let _ = std::thread::Builder::new()
         .name("hud-activity-log".to_string())
         .spawn(move || {
             let mut dir_ready = false;
             while let Ok((card, cached_win)) = rx.recv() {
-                write_activity_log_entry(&card, cached_win.as_ref(), &mut dir_ready);
+                write_activity_log_entry(&card, cached_win.as_ref(), &store, &mut dir_ready);
             }
         });
     tx
 }
 
+fn classify_card_work_event_kind(source: &str) -> &'static str {
+    let lower = source.trim().to_ascii_lowercase();
+    if lower == "context-switch" {
+        "app_switch"
+    } else if lower.contains("dictation") || lower == "push-to-talk" || lower == "voice-type" {
+        "dictation"
+    } else if lower.contains("anchor") {
+        "anchor_qa"
+    } else if lower.contains("ask") || lower == "prompt" || lower == "capture-ask" {
+        "ask"
+    } else if lower.contains("call") || lower.contains("record") {
+        "call"
+    } else {
+        "other"
+    }
+}
+
 pub(crate) fn write_activity_log_entry(
     card: &HudCard,
     cached_win: Option<&shared_types::ActiveWindowInfo>,
+    store: &ContextStore,
     dir_ready: &mut bool,
 ) {
     let path = activity_log_path();
@@ -266,6 +286,44 @@ pub(crate) fn write_activity_log_entry(
         if let Ok(mut file) = opts.open(&path) {
             let _ = file.write_all(line.as_bytes());
         }
+    }
+
+    // Also project non-redacted interactions into unified `work_episodes` + `work_events` in
+    // `memory.db` for chronological work traces, workflow mining, and future opt-in export.
+    let is_redacted = meta
+        .get("redacted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let summary_text = card.markdown.trim();
+    if !is_redacted && !summary_text.is_empty() {
+        let kind = classify_card_work_event_kind(&card.source);
+        let resolved_app = app_name
+            .clone()
+            .or_else(|| talking_to.clone())
+            .unwrap_or_else(|| shared_types::brand::APP_NAME.to_string());
+        let workspace_project = cached_win
+            .or(fallback_win.as_ref())
+            .and_then(context_engine::extract_workspace_project);
+        let _ = store.record_work_event(&context_engine::WorkEventInput {
+            ts_ms: card.updated_at.timestamp_millis(),
+            kind: kind.to_string(),
+            source: card.source.clone(),
+            app_name: resolved_app,
+            window_title,
+            context_label,
+            url,
+            workspace_project,
+            trigger_action,
+            summary: summary_text.to_string(),
+            ref_table: None,
+            ref_id: Some(card.id.clone()),
+            metadata: json!({
+                "cardTitle": card.title,
+                "subtitle": card.subtitle,
+                "clickedElement": clicked_element,
+                "targetMode": target_mode,
+            }),
+        });
     }
 }
 
@@ -395,7 +453,11 @@ pub(crate) fn save_settings_unlocked(settings: &AppSettings) -> Result<()> {
         .parent()
         .ok_or_else(|| anyhow::anyhow!("settings path has no parent directory"))?;
     std::fs::create_dir_all(parent)?;
-    let json = serde_json::to_string_pretty(settings)?;
+    let mut normalized = settings.clone();
+    if normalized.trace_sharing.opt_in_enabled && normalized.connected_user_id().is_none() {
+        normalized.trace_sharing.opt_in_enabled = false;
+    }
+    let json = serde_json::to_string_pretty(&normalized)?;
     let tmp_path = parent.join(format!(".settings-{}.json.tmp", uuid::Uuid::new_v4()));
     let write_res = (|| -> Result<()> {
         use std::io::Write;

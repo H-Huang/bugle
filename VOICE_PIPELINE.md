@@ -1,4 +1,4 @@
-# Computer HUD — Voice Pipeline Architecture & Configuration Guide
+# Bugle — Voice Pipeline Architecture & Configuration Guide
 
 This document maps the entire voice stack end-to-end: **what each stage does**, **where it lives in code**, **every user-facing degree of freedom**, **which modules are optional/opt-in**, and **the internal tuning constants** that govern latency and noise rejection.
 

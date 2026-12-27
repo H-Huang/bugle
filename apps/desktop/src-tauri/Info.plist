@@ -3,14 +3,14 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Computer HUD uses your microphone for Push-to-Talk and Hands-Free voice prompts.</string>
+  <string>Bugle uses your microphone for Push-to-Talk and Hands-Free voice prompts.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
-  <string>Computer HUD uses macOS Speech Recognition to transcribe your spoken prompts on-device.</string>
+  <string>Bugle uses macOS Speech Recognition to transcribe your spoken prompts on-device.</string>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>Computer HUD captures your active screen to provide real-time visual context to your AI assistants and agents.</string>
+  <string>Bugle captures your active screen to provide real-time visual context to your AI assistants and agents.</string>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Computer HUD uses Apple Events to read the active browser URL and deliver prompts to your selected terminal agent.</string>
+  <string>Bugle uses Apple Events to read the active browser URL and deliver prompts to your selected terminal agent.</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>Computer HUD captures audio to transcribe voice and meeting context.</string>
+  <string>Bugle captures audio to transcribe voice and meeting context.</string>
 </dict>
 </plist>

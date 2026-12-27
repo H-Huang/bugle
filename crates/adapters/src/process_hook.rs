@@ -128,7 +128,11 @@ pub async fn run_process_hook_async(
         cmd.env_remove(var);
     }
     cmd.args(&cfg.args)
-        .envs(&cfg.env)
+        .envs(
+            cfg.env
+                .iter()
+                .filter(|(k, _)| !hud_sdk::is_blocked_subprocess_env_key(k)),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -210,7 +214,11 @@ pub fn run_process_hook_blocking(
         cmd.env_remove(var);
     }
     cmd.args(&cfg.args)
-        .envs(&cfg.env)
+        .envs(
+            cfg.env
+                .iter()
+                .filter(|(k, _)| !hud_sdk::is_blocked_subprocess_env_key(k)),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

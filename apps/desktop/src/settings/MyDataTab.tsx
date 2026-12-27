@@ -22,6 +22,9 @@ import type {
   MyDataTimelineItem,
 } from "../types";
 import { SettingCard, SettingRow, ToggleSwitch } from "./controls";
+import { AccountOptInCard } from "./AccountOptInCard";
+import { MemoryDbInspector } from "./MemoryDbInspector";
+import { WorkTracesViewer } from "./WorkTracesViewer";
 
 type TimelineFilter = "all" | "voice" | "training" | "screen" | "activity";
 
@@ -115,6 +118,7 @@ export function MyDataTab({
   const [confirmClearId, setConfirmClearId] = useState<string | null>(null);
   const [clearingId, setClearingId] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
   const confirmTimerRef = useRef<number | null>(null);
   const timelineReqIdRef = useRef(0);
 
@@ -190,6 +194,7 @@ export function MyDataTab({
 
   const handleRefreshAll = useCallback(() => {
     setActionBanner(null);
+    setRefreshTick((n) => n + 1);
     void loadOverview();
     void loadTimeline(timelineFilter, debouncedQuery);
   }, [loadOverview, loadTimeline, timelineFilter, debouncedQuery]);
@@ -644,6 +649,26 @@ export function MyDataTab({
           )}
         </div>
       </SettingCard>
+
+      {/* Account-Gated Opt-In Trace Sharing & Scrubbed Export */}
+      <AccountOptInCard
+        draft={draft}
+        commitDraft={commitDraft}
+        onOpenPath={(p) => void handleOpenPath(p)}
+        refreshSignal={refreshTick}
+      />
+
+      {/* Structured Work Episodes & Ordered Event Traces */}
+      <WorkTracesViewer
+        refreshSignal={refreshTick}
+        onShareStateChanged={() => setRefreshTick((t) => t + 1)}
+      />
+
+      {/* Unified memory.db Friction Analytics & Table Explorer */}
+      <MemoryDbInspector
+        onOpenPath={(p) => void handleOpenPath(p)}
+        refreshSignal={refreshTick}
+      />
 
       {/* Searchable Interaction & Data Timeline */}
       <SettingCard

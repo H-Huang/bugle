@@ -1,0 +1,754 @@
+//! Structured SQLite tables for Dev Flight Recorder telemetry inside the unified `memory.db`.
+//!
+//! Tables are cleanly separated by signal tier so raw utterances, implicit friction telemetry,
+//! and explicit user bug flags can be queried together (e.g. friction rates by app or git commit)
+//! while maintaining independent retention policies and an easy future split if ever needed:
+//! - `dev_utterances`: baseline utterance denominator (bounded retention, default 90 days)
+//! - `dev_friction_signals`: implicit auto-detected friction events (`auto_heavy_backspace`,
+//!   `auto_missed_submit`) linked to `utterance_id` and rolling `signals/<id>/` audio bundles
+//! - `dev_flags`: explicit user-triggered bug reports (`flags/<id>/`), never auto-pruned
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Default retention window (days) for structured `dev_utterances` and `dev_friction_signals` rows.
+/// Explicit `dev_flags` rows are never auto-pruned.
+pub const DEFAULT_DEV_TELEMETRY_RETENTION_DAYS: u64 = 90;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevUtteranceRow {
+    pub id: String,
+    pub ts_ms: i64,
+    pub source: String,
+    pub app_name: String,
+    pub context_label: Option<String>,
+    pub model: String,
+    pub raw_transcript: String,
+    pub typed_text: Option<String>,
+    pub final_text: String,
+    pub vad_threshold: f32,
+    pub raw_rms: Option<f32>,
+    pub processed_rms: Option<f32>,
+    pub audio_secs: f32,
+    pub dropped_words: Vec<String>,
+    pub anomalies: Vec<String>,
+    pub clip_dir: Option<String>,
+    pub git_head: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevFrictionSignalRow {
+    pub id: String,
+    pub ts_ms: i64,
+    pub trigger: String,
+    pub utterance_id: Option<String>,
+    pub app_name: String,
+    pub context_label: Option<String>,
+    pub source: Option<String>,
+    pub typed_text: String,
+    pub typed_chars: u32,
+    pub delay_ms: u64,
+    pub backspaces: u32,
+    pub word_deletes: u32,
+    pub undos: u32,
+    pub stt_model: String,
+    pub vad_threshold: f32,
+    pub raw_rms: Option<f32>,
+    pub processed_rms: Option<f32>,
+    pub audio_secs: f32,
+    pub signal_dir: Option<String>,
+    pub note: Option<String>,
+    pub git_head: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevFlagRow {
+    pub id: String,
+    pub ts_ms: i64,
+    pub trigger: String,
+    pub app_name: Option<String>,
+    pub context_label: Option<String>,
+    pub card_id: Option<String>,
+    pub typed_text: Option<String>,
+    pub corrected_text: Option<String>,
+    pub note: Option<String>,
+    pub stt_model: String,
+    pub vad_threshold: f32,
+    pub raw_rms: Option<f32>,
+    pub processed_rms: Option<f32>,
+    pub audio_secs: f32,
+    pub flag_dir: String,
+    pub git_head: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevFrictionBucketStats {
+    pub key: String,
+    pub utterances: usize,
+    pub total_signals: usize,
+    pub heavy_backspaces: usize,
+    pub missed_submits: usize,
+    pub friction_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevFrictionAnalyticsSummary {
+    pub since_days: u32,
+    pub total_utterances: usize,
+    pub total_signals: usize,
+    pub total_flags: usize,
+    pub overall_friction_rate: f64,
+    pub by_app: Vec<DevFrictionBucketStats>,
+    pub by_commit: Vec<DevFrictionBucketStats>,
+    pub recent_signals: Vec<DevFrictionSignalRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryDbTableCounts {
+    pub snapshots: usize,
+    pub transcripts: usize,
+    pub clips: usize,
+    pub dev_utterances: usize,
+    pub dev_friction_signals: usize,
+    pub dev_flags: usize,
+    pub work_episodes: usize,
+    pub work_events: usize,
+}
+
+pub(crate) fn init_dev_telemetry_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS dev_utterances (
+            id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            app_name TEXT NOT NULL,
+            context_label TEXT,
+            model TEXT NOT NULL,
+            raw_transcript TEXT NOT NULL,
+            typed_text TEXT,
+            final_text TEXT NOT NULL,
+            vad_threshold REAL NOT NULL,
+            raw_rms REAL,
+            processed_rms REAL,
+            audio_secs REAL NOT NULL DEFAULT 0,
+            dropped_words_json TEXT NOT NULL DEFAULT '[]',
+            anomalies_json TEXT NOT NULL DEFAULT '[]',
+            clip_dir TEXT,
+            git_head TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_dev_utterances_ts ON dev_utterances(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_dev_utterances_app_ts ON dev_utterances(app_name, ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_dev_utterances_git ON dev_utterances(git_head);
+
+        CREATE TABLE IF NOT EXISTS dev_friction_signals (
+            id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            trigger TEXT NOT NULL,
+            utterance_id TEXT,
+            app_name TEXT NOT NULL,
+            context_label TEXT,
+            source TEXT,
+            typed_text TEXT NOT NULL,
+            typed_chars INTEGER NOT NULL DEFAULT 0,
+            delay_ms INTEGER NOT NULL DEFAULT 0,
+            backspaces INTEGER NOT NULL DEFAULT 0,
+            word_deletes INTEGER NOT NULL DEFAULT 0,
+            undos INTEGER NOT NULL DEFAULT 0,
+            stt_model TEXT NOT NULL,
+            vad_threshold REAL NOT NULL,
+            raw_rms REAL,
+            processed_rms REAL,
+            audio_secs REAL NOT NULL DEFAULT 0,
+            signal_dir TEXT,
+            note TEXT,
+            git_head TEXT,
+            status TEXT NOT NULL DEFAULT 'open'
+        );
+        CREATE INDEX IF NOT EXISTS idx_dev_friction_ts ON dev_friction_signals(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_dev_friction_trigger_app
+            ON dev_friction_signals(trigger, app_name, ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_dev_friction_git ON dev_friction_signals(git_head);
+        CREATE INDEX IF NOT EXISTS idx_dev_friction_utterance ON dev_friction_signals(utterance_id);
+
+        CREATE TABLE IF NOT EXISTS dev_flags (
+            id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            trigger TEXT NOT NULL,
+            app_name TEXT,
+            context_label TEXT,
+            card_id TEXT,
+            typed_text TEXT,
+            corrected_text TEXT,
+            note TEXT,
+            stt_model TEXT NOT NULL,
+            vad_threshold REAL NOT NULL,
+            raw_rms REAL,
+            processed_rms REAL,
+            audio_secs REAL NOT NULL DEFAULT 0,
+            flag_dir TEXT NOT NULL,
+            git_head TEXT,
+            status TEXT NOT NULL DEFAULT 'open'
+        );
+        CREATE INDEX IF NOT EXISTS idx_dev_flags_ts ON dev_flags(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_dev_flags_status ON dev_flags(status, ts_ms);",
+    )
+}
+
+pub(crate) fn insert_dev_utterance(
+    conn: &Connection,
+    row: &DevUtteranceRow,
+) -> rusqlite::Result<()> {
+    let dropped_json =
+        serde_json::to_string(&row.dropped_words).unwrap_or_else(|_| "[]".to_string());
+    let anomalies_json = serde_json::to_string(&row.anomalies).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "INSERT OR REPLACE INTO dev_utterances (
+            id, ts_ms, source, app_name, context_label, model,
+            raw_transcript, typed_text, final_text, vad_threshold,
+            raw_rms, processed_rms, audio_secs,
+            dropped_words_json, anomalies_json, clip_dir, git_head
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![
+            row.id,
+            row.ts_ms,
+            row.source,
+            row.app_name,
+            row.context_label,
+            row.model,
+            row.raw_transcript,
+            row.typed_text,
+            row.final_text,
+            f64::from(row.vad_threshold),
+            row.raw_rms.map(f64::from),
+            row.processed_rms.map(f64::from),
+            f64::from(row.audio_secs),
+            dropped_json,
+            anomalies_json,
+            row.clip_dir,
+            row.git_head,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn insert_dev_friction_signal(
+    conn: &Connection,
+    row: &DevFrictionSignalRow,
+) -> rusqlite::Result<()> {
+    let status = if row.status.trim().is_empty() {
+        "open"
+    } else {
+        row.status.as_str()
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO dev_friction_signals (
+            id, ts_ms, trigger, utterance_id, app_name, context_label, source,
+            typed_text, typed_chars, delay_ms, backspaces, word_deletes, undos,
+            stt_model, vad_threshold, raw_rms, processed_rms, audio_secs,
+            signal_dir, note, git_head, status
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22
+        )",
+        params![
+            row.id,
+            row.ts_ms,
+            row.trigger,
+            row.utterance_id,
+            row.app_name,
+            row.context_label,
+            row.source,
+            row.typed_text,
+            i64::from(row.typed_chars),
+            row.delay_ms as i64,
+            i64::from(row.backspaces),
+            i64::from(row.word_deletes),
+            i64::from(row.undos),
+            row.stt_model,
+            f64::from(row.vad_threshold),
+            row.raw_rms.map(f64::from),
+            row.processed_rms.map(f64::from),
+            f64::from(row.audio_secs),
+            row.signal_dir,
+            row.note,
+            row.git_head,
+            status,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn insert_dev_flag(conn: &Connection, row: &DevFlagRow) -> rusqlite::Result<()> {
+    let status = if row.status.trim().is_empty() {
+        "open"
+    } else {
+        row.status.as_str()
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO dev_flags (
+            id, ts_ms, trigger, app_name, context_label, card_id,
+            typed_text, corrected_text, note, stt_model, vad_threshold,
+            raw_rms, processed_rms, audio_secs, flag_dir, git_head, status
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15, ?16, ?17
+        )",
+        params![
+            row.id,
+            row.ts_ms,
+            row.trigger,
+            row.app_name,
+            row.context_label,
+            row.card_id,
+            row.typed_text,
+            row.corrected_text,
+            row.note,
+            row.stt_model,
+            f64::from(row.vad_threshold),
+            row.raw_rms.map(f64::from),
+            row.processed_rms.map(f64::from),
+            f64::from(row.audio_secs),
+            row.flag_dir,
+            row.git_head,
+            status,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Prunes aged baseline utterances and implicit friction signals while preserving explicit `dev_flags`.
+pub(crate) fn prune_dev_telemetry(
+    conn: &Connection,
+    cutoff_ts_ms: i64,
+) -> rusqlite::Result<(usize, usize)> {
+    let pruned_utterances = conn.execute(
+        "DELETE FROM dev_utterances WHERE ts_ms < ?1",
+        params![cutoff_ts_ms],
+    )?;
+    let pruned_signals = conn.execute(
+        "DELETE FROM dev_friction_signals WHERE ts_ms < ?1",
+        params![cutoff_ts_ms],
+    )?;
+    Ok((pruned_utterances, pruned_signals))
+}
+
+fn compute_rate(signals: usize, utterances: usize) -> f64 {
+    if utterances == 0 {
+        0.0
+    } else {
+        (signals as f64 / utterances as f64).min(1.0)
+    }
+}
+
+fn collect_bucket_stats(
+    utterance_counts: HashMap<String, usize>,
+    signal_counts: HashMap<String, (usize, usize, usize)>,
+) -> Vec<DevFrictionBucketStats> {
+    let mut keys: Vec<String> = utterance_counts
+        .keys()
+        .chain(signal_counts.keys())
+        .cloned()
+        .collect();
+    keys.sort();
+    keys.dedup();
+
+    let mut out: Vec<DevFrictionBucketStats> = keys
+        .into_iter()
+        .map(|key| {
+            let utterances = utterance_counts.get(&key).copied().unwrap_or(0);
+            let (total_signals, heavy_backspaces, missed_submits) =
+                signal_counts.get(&key).copied().unwrap_or((0, 0, 0));
+            DevFrictionBucketStats {
+                key,
+                utterances,
+                total_signals,
+                heavy_backspaces,
+                missed_submits,
+                friction_rate: compute_rate(total_signals, utterances),
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        b.total_signals
+            .cmp(&a.total_signals)
+            .then_with(|| b.utterances.cmp(&a.utterances))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    out
+}
+
+pub(crate) fn query_dev_friction_analytics(
+    conn: &Connection,
+    since_ts_ms: i64,
+    since_days: u32,
+    recent_limit: usize,
+) -> rusqlite::Result<DevFrictionAnalyticsSummary> {
+    let total_utterances: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM dev_utterances WHERE ts_ms >= ?1",
+            params![since_ts_ms],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let total_signals: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM dev_friction_signals WHERE ts_ms >= ?1",
+            params![since_ts_ms],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let total_flags: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM dev_flags WHERE ts_ms >= ?1",
+            params![since_ts_ms],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let mut app_utts = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT app_name, COUNT(*) FROM dev_utterances WHERE ts_ms >= ?1 GROUP BY app_name",
+        )?;
+        let rows = stmt.query_map(params![since_ts_ms], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+        for row in rows.flatten() {
+            app_utts.insert(row.0, row.1);
+        }
+    }
+
+    let mut app_sigs = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT app_name,
+                    COUNT(*),
+                    SUM(CASE WHEN trigger = 'auto_heavy_backspace' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN trigger = 'auto_missed_submit' THEN 1 ELSE 0 END)
+             FROM dev_friction_signals
+             WHERE ts_ms >= ?1
+             GROUP BY app_name",
+        )?;
+        let rows = stmt.query_map(params![since_ts_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                    r.get::<_, i64>(2)?.max(0) as usize,
+                    r.get::<_, i64>(3)?.max(0) as usize,
+                ),
+            ))
+        })?;
+        for row in rows.flatten() {
+            app_sigs.insert(row.0, row.1);
+        }
+    }
+
+    let mut commit_utts = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(git_head, 'unknown'), COUNT(*)
+             FROM dev_utterances
+             WHERE ts_ms >= ?1
+             GROUP BY COALESCE(git_head, 'unknown')",
+        )?;
+        let rows = stmt.query_map(params![since_ts_ms], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+        for row in rows.flatten() {
+            commit_utts.insert(row.0, row.1);
+        }
+    }
+
+    let mut commit_sigs = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(git_head, 'unknown'),
+                    COUNT(*),
+                    SUM(CASE WHEN trigger = 'auto_heavy_backspace' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN trigger = 'auto_missed_submit' THEN 1 ELSE 0 END)
+             FROM dev_friction_signals
+             WHERE ts_ms >= ?1
+             GROUP BY COALESCE(git_head, 'unknown')",
+        )?;
+        let rows = stmt.query_map(params![since_ts_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                    r.get::<_, i64>(2)?.max(0) as usize,
+                    r.get::<_, i64>(3)?.max(0) as usize,
+                ),
+            ))
+        })?;
+        for row in rows.flatten() {
+            commit_sigs.insert(row.0, row.1);
+        }
+    }
+
+    let mut recent_signals = Vec::new();
+    if recent_limit > 0 {
+        let mut stmt = conn.prepare(
+            "SELECT id, ts_ms, trigger, utterance_id, app_name, context_label, source,
+                    typed_text, typed_chars, delay_ms, backspaces, word_deletes, undos,
+                    stt_model, vad_threshold, raw_rms, processed_rms, audio_secs,
+                    signal_dir, note, git_head, status
+             FROM dev_friction_signals
+             WHERE ts_ms >= ?1
+             ORDER BY ts_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_ts_ms, recent_limit as i64], |r| {
+            Ok(DevFrictionSignalRow {
+                id: r.get(0)?,
+                ts_ms: r.get(1)?,
+                trigger: r.get(2)?,
+                utterance_id: r.get(3)?,
+                app_name: r.get(4)?,
+                context_label: r.get(5)?,
+                source: r.get(6)?,
+                typed_text: r.get(7)?,
+                typed_chars: r.get::<_, i64>(8)?.max(0) as u32,
+                delay_ms: r.get::<_, i64>(9)?.max(0) as u64,
+                backspaces: r.get::<_, i64>(10)?.max(0) as u32,
+                word_deletes: r.get::<_, i64>(11)?.max(0) as u32,
+                undos: r.get::<_, i64>(12)?.max(0) as u32,
+                stt_model: r.get(13)?,
+                vad_threshold: r.get::<_, f64>(14)? as f32,
+                raw_rms: r.get::<_, Option<f64>>(15)?.map(|v| v as f32),
+                processed_rms: r.get::<_, Option<f64>>(16)?.map(|v| v as f32),
+                audio_secs: r.get::<_, f64>(17)? as f32,
+                signal_dir: r.get(18)?,
+                note: r.get(19)?,
+                git_head: r.get(20)?,
+                status: r.get(21)?,
+            })
+        })?;
+        for row in rows.flatten() {
+            recent_signals.push(row);
+        }
+    }
+
+    Ok(DevFrictionAnalyticsSummary {
+        since_days,
+        total_utterances,
+        total_signals,
+        total_flags,
+        overall_friction_rate: compute_rate(total_signals, total_utterances),
+        by_app: collect_bucket_stats(app_utts, app_sigs),
+        by_commit: collect_bucket_stats(commit_utts, commit_sigs),
+        recent_signals,
+    })
+}
+
+fn like_pattern(query: Option<&str>) -> Option<String> {
+    let trimmed = query.map(str::trim).filter(|s| !s.is_empty())?;
+    let escaped = trimmed
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    Some(format!("%{escaped}%"))
+}
+
+fn table_row_count(conn: &Connection, table: &str) -> usize {
+    let sql = format!("SELECT COUNT(*) FROM {table}");
+    conn.query_row(&sql, [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        .max(0) as usize
+}
+
+pub(crate) fn query_memory_db_table_counts(conn: &Connection) -> MemoryDbTableCounts {
+    MemoryDbTableCounts {
+        snapshots: table_row_count(conn, "snapshots"),
+        transcripts: table_row_count(conn, "transcripts"),
+        clips: table_row_count(conn, "clips"),
+        dev_utterances: table_row_count(conn, "dev_utterances"),
+        dev_friction_signals: table_row_count(conn, "dev_friction_signals"),
+        dev_flags: table_row_count(conn, "dev_flags"),
+        work_episodes: table_row_count(conn, "work_episodes"),
+        work_events: table_row_count(conn, "work_events"),
+    }
+}
+
+pub(crate) fn list_dev_utterances(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<DevUtteranceRow>> {
+    let clamped = limit.clamp(1, 200) as i64;
+    let pattern = like_pattern(query);
+    let mut stmt = conn.prepare(
+        "SELECT id, ts_ms, source, app_name, context_label, model,
+                raw_transcript, typed_text, final_text, vad_threshold,
+                raw_rms, processed_rms, audio_secs,
+                dropped_words_json, anomalies_json, clip_dir, git_head
+         FROM dev_utterances
+         WHERE (?1 IS NULL
+                OR app_name LIKE ?1 ESCAPE '\\'
+                OR COALESCE(context_label, '') LIKE ?1 ESCAPE '\\'
+                OR raw_transcript LIKE ?1 ESCAPE '\\'
+                OR COALESCE(typed_text, '') LIKE ?1 ESCAPE '\\'
+                OR final_text LIKE ?1 ESCAPE '\\'
+                OR source LIKE ?1 ESCAPE '\\'
+                OR COALESCE(git_head, '') LIKE ?1 ESCAPE '\\')
+         ORDER BY ts_ms DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![pattern, clamped], |r| {
+        let dropped_json: String = r.get(13)?;
+        let anomalies_json: String = r.get(14)?;
+        Ok(DevUtteranceRow {
+            id: r.get(0)?,
+            ts_ms: r.get(1)?,
+            source: r.get(2)?,
+            app_name: r.get(3)?,
+            context_label: r.get(4)?,
+            model: r.get(5)?,
+            raw_transcript: r.get(6)?,
+            typed_text: r.get(7)?,
+            final_text: r.get(8)?,
+            vad_threshold: r.get::<_, f64>(9)? as f32,
+            raw_rms: r.get::<_, Option<f64>>(10)?.map(|v| v as f32),
+            processed_rms: r.get::<_, Option<f64>>(11)?.map(|v| v as f32),
+            audio_secs: r.get::<_, f64>(12)? as f32,
+            dropped_words: serde_json::from_str(&dropped_json).unwrap_or_default(),
+            anomalies: serde_json::from_str(&anomalies_json).unwrap_or_default(),
+            clip_dir: r.get(15)?,
+            git_head: r.get(16)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+pub(crate) fn list_dev_friction_signals(
+    conn: &Connection,
+    status: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<DevFrictionSignalRow>> {
+    let clamped = limit.clamp(1, 200) as i64;
+    let status_filter = status
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let pattern = like_pattern(query);
+    let mut stmt = conn.prepare(
+        "SELECT id, ts_ms, trigger, utterance_id, app_name, context_label, source,
+                typed_text, typed_chars, delay_ms, backspaces, word_deletes, undos,
+                stt_model, vad_threshold, raw_rms, processed_rms, audio_secs,
+                signal_dir, note, git_head, status
+         FROM dev_friction_signals
+         WHERE (?1 IS NULL OR status = ?1)
+           AND (?2 IS NULL
+                OR app_name LIKE ?2 ESCAPE '\\'
+                OR trigger LIKE ?2 ESCAPE '\\'
+                OR typed_text LIKE ?2 ESCAPE '\\'
+                OR COALESCE(note, '') LIKE ?2 ESCAPE '\\'
+                OR COALESCE(context_label, '') LIKE ?2 ESCAPE '\\'
+                OR COALESCE(git_head, '') LIKE ?2 ESCAPE '\\')
+         ORDER BY ts_ms DESC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![status_filter, pattern, clamped], |r| {
+        Ok(DevFrictionSignalRow {
+            id: r.get(0)?,
+            ts_ms: r.get(1)?,
+            trigger: r.get(2)?,
+            utterance_id: r.get(3)?,
+            app_name: r.get(4)?,
+            context_label: r.get(5)?,
+            source: r.get(6)?,
+            typed_text: r.get(7)?,
+            typed_chars: r.get::<_, i64>(8)?.max(0) as u32,
+            delay_ms: r.get::<_, i64>(9)?.max(0) as u64,
+            backspaces: r.get::<_, i64>(10)?.max(0) as u32,
+            word_deletes: r.get::<_, i64>(11)?.max(0) as u32,
+            undos: r.get::<_, i64>(12)?.max(0) as u32,
+            stt_model: r.get(13)?,
+            vad_threshold: r.get::<_, f64>(14)? as f32,
+            raw_rms: r.get::<_, Option<f64>>(15)?.map(|v| v as f32),
+            processed_rms: r.get::<_, Option<f64>>(16)?.map(|v| v as f32),
+            audio_secs: r.get::<_, f64>(17)? as f32,
+            signal_dir: r.get(18)?,
+            note: r.get(19)?,
+            git_head: r.get(20)?,
+            status: r.get(21)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+pub(crate) fn list_dev_flags(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<DevFlagRow>> {
+    let clamped = limit.clamp(1, 200) as i64;
+    let pattern = like_pattern(query);
+    let mut stmt = conn.prepare(
+        "SELECT id, ts_ms, trigger, app_name, context_label, card_id,
+                typed_text, corrected_text, note, stt_model, vad_threshold,
+                raw_rms, processed_rms, audio_secs, flag_dir, git_head, status
+         FROM dev_flags
+         WHERE (?1 IS NULL
+                OR COALESCE(app_name, '') LIKE ?1 ESCAPE '\\'
+                OR trigger LIKE ?1 ESCAPE '\\'
+                OR COALESCE(typed_text, '') LIKE ?1 ESCAPE '\\'
+                OR COALESCE(corrected_text, '') LIKE ?1 ESCAPE '\\'
+                OR COALESCE(note, '') LIKE ?1 ESCAPE '\\'
+                OR COALESCE(git_head, '') LIKE ?1 ESCAPE '\\')
+         ORDER BY ts_ms DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![pattern, clamped], |r| {
+        Ok(DevFlagRow {
+            id: r.get(0)?,
+            ts_ms: r.get(1)?,
+            trigger: r.get(2)?,
+            app_name: r.get(3)?,
+            context_label: r.get(4)?,
+            card_id: r.get(5)?,
+            typed_text: r.get(6)?,
+            corrected_text: r.get(7)?,
+            note: r.get(8)?,
+            stt_model: r.get(9)?,
+            vad_threshold: r.get::<_, f64>(10)? as f32,
+            raw_rms: r.get::<_, Option<f64>>(11)?.map(|v| v as f32),
+            processed_rms: r.get::<_, Option<f64>>(12)?.map(|v| v as f32),
+            audio_secs: r.get::<_, f64>(13)? as f32,
+            flag_dir: r.get(14)?,
+            git_head: r.get(15)?,
+            status: r.get(16)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+pub(crate) fn update_dev_friction_signal_status(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE dev_friction_signals SET status = ?1 WHERE id = ?2",
+        params![status, id],
+    )?;
+    Ok(changed > 0)
+}

@@ -21,11 +21,13 @@ import {
   type SavedWindowPosition,
 } from "./hudWindowPosition";
 import type {
+  AccountAuthProvider,
   AgentBriefSummary,
   AlwaysOnVoiceStatus,
   AnchorLocalModelStatus,
   AnchorPillPayload,
   AnchorPillVoiceEvent,
+  AppReleaseInfo,
   AppSettings,
   AudioInputDeviceInfo,
   BootstrapState,
@@ -46,8 +48,19 @@ import type {
   ResolvedAdapter,
   McpClientStatus,
   McpInstallResult,
+  McpUsageStats,
+  PipelinePerfReport,
+  MyDataDbTableName,
   MyDataOverview,
+  MyDataTablePage,
+  MyDataTelemetryAnalytics,
   MyDataTimelineItem,
+  TraceExportPreview,
+  TraceExportResult,
+  TraceSharingConfig,
+  WorkEpisodeDetail,
+  WorkEpisodeRow,
+  WorkEpisodeShareState,
   OwnerVoiceprintStatus,
   OwnerVoiceSampleResult,
   OwnerVoiceTestResult,
@@ -66,6 +79,10 @@ import type {
   StealthVerification,
   ToolOverrides,
   ToolRouteState,
+  UpdateChannel,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+  UpdaterStatus,
   VoiceDatasetStats,
   WhisperModelInfo,
 } from "../types";
@@ -332,6 +349,72 @@ export const api = {
   clearMyDataStore: (storeId: string) =>
     invoke<MyDataOverview>("clear_my_data_store", { storeId }),
   openMyDataPath: (path: string) => invoke<void>("open_my_data_path", { path }),
+  getMyDataFrictionAnalytics: (args?: {
+    sinceDays?: number | null;
+    recentLimit?: number | null;
+  }) =>
+    invoke<MyDataTelemetryAnalytics>("get_my_data_friction_analytics", {
+      sinceDays: args?.sinceDays ?? null,
+      recentLimit: args?.recentLimit ?? null,
+    }),
+  queryMyDataDbTable: (args: {
+    table: MyDataDbTableName;
+    query?: string | null;
+    status?: string | null;
+    limit?: number | null;
+  }) =>
+    invoke<MyDataTablePage>("query_my_data_db_table", {
+      table: args.table,
+      query: args.query ?? null,
+      status: args.status ?? null,
+      limit: args.limit ?? null,
+    }),
+  setFrictionSignalStatus: (
+    id: string,
+    status: "open" | "ignored" | "promoted"
+  ) => invoke<boolean>("set_friction_signal_status", { id, status }),
+  listMyDataWorkEpisodes: (args?: {
+    shareState?: string | null;
+    query?: string | null;
+    limit?: number | null;
+  }) =>
+    invoke<WorkEpisodeRow[]>("list_my_data_work_episodes", {
+      shareState: args?.shareState ?? null,
+      query: args?.query ?? null,
+      limit: args?.limit ?? null,
+    }),
+  getMyDataWorkEpisode: (episodeId: string) =>
+    invoke<WorkEpisodeDetail | null>("get_my_data_work_episode", {
+      episodeId,
+    }),
+  setWorkEpisodeShareState: (
+    episodeId: string,
+    shareState: WorkEpisodeShareState
+  ) =>
+    invoke<boolean>("set_work_episode_share_state", {
+      episodeId,
+      shareState,
+    }),
+  connectTraceAccount: (args: {
+    provider?: AccountAuthProvider;
+    email?: string | null;
+    displayName?: string | null;
+    userId?: string | null;
+  }) =>
+    invoke<AppSettings>("connect_trace_account", {
+      provider: args.provider ?? "google",
+      email: args.email ?? null,
+      displayName: args.displayName ?? null,
+      userId: args.userId ?? null,
+    }),
+  disconnectTraceAccount: () =>
+    invoke<AppSettings>("disconnect_trace_account"),
+  setTraceSharingConfig: (config: TraceSharingConfig) =>
+    invoke<AppSettings>("set_trace_sharing_config", { config }),
+  previewMyDataTraceExport: () =>
+    invoke<TraceExportPreview>("preview_my_data_trace_export"),
+  exportMyDataWorkTraces: () =>
+    invoke<TraceExportResult>("export_my_data_work_traces"),
   getPermissions: () => invoke<PermissionStatus>("get_permissions"),
   requestPermission: (kind: string) =>
     invoke<PermissionStatus>("request_os_permission", { kind }),
@@ -522,7 +605,12 @@ export const api = {
   triggerCardAction: (cardId: string, actionId: string) =>
     invoke<string>("trigger_card_action", { cardId, actionId }),
   getMcpConfigSnippet: () => invoke<string>("get_mcp_config_snippet"),
+  rotateMcpToken: () => invoke<string>("rotate_mcp_token"),
   getMcpClientsStatus: () => invoke<McpClientStatus[]>("get_mcp_clients_status"),
+  getMcpUsageStats: () => invoke<McpUsageStats>("get_mcp_usage_stats"),
+  getPipelinePerfStats: () =>
+    invoke<PipelinePerfReport>("get_pipeline_perf_stats"),
+  resetPipelinePerfStats: () => invoke<void>("reset_pipeline_perf_stats"),
   installMcpClient: (clientId: string, includeRule = false) =>
     invoke<McpInstallResult>("install_mcp_client", { clientId, includeRule }),
   uninstallMcpClient: (clientId: string) =>
@@ -535,6 +623,35 @@ export const api = {
       prompt: prompt ?? null,
     }),
   revealLocalPath: (path: string) => invoke<void>("reveal_local_path", { path }),
+  getUpdaterStatus: () => invoke<UpdaterStatus>("get_updater_status"),
+  checkForUpdates: (channel?: UpdateChannel) =>
+    invoke<UpdateCheckResult>("check_for_updates", {
+      channel: channel ?? null,
+    }),
+  listAvailableReleases: (includePrereleases = true) =>
+    invoke<AppReleaseInfo[]>("list_available_releases", {
+      includePrereleases,
+    }),
+  installUpdate: (args?: {
+    targetTag?: string | null;
+    channel?: UpdateChannel | null;
+    restartAfter?: boolean;
+  }) =>
+    invoke<UpdaterStatus>("install_update", {
+      targetTag: args?.targetTag ?? null,
+      channel: args?.channel ?? null,
+      restartAfter: args?.restartAfter ?? true,
+    }),
+  onUpdateProgress: (
+    cb: (evt: UpdateProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<UpdateProgressEvent>("app-update-progress", (e) => cb(e.payload)),
+  onUpdateAvailable: (
+    cb: (res: UpdateCheckResult) => void
+  ): Promise<UnlistenFn> =>
+    listen<UpdateCheckResult>("app-update-available", (e) => cb(e.payload)),
+  onOpenUpdatesSettings: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("open-updates-settings", () => cb()),
   copyToClipboard: async (text: string) => {
     try {
       await writeText(text);

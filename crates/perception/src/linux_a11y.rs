@@ -471,6 +471,21 @@ mod runtime {
             }
             visited += 1;
 
+            // Never inspect AT-SPI password text fields (`ATSPI_ROLE_PASSWORD_TEXT == 39`).
+            if let Ok(role_reply) = conn.call_method(
+                Some(bus.as_str()),
+                path.as_str(),
+                Some("org.a11y.atspi.Accessible"),
+                "GetRole",
+                &(),
+            ) {
+                if let Ok(role) = role_reply.body().deserialize::<u32>() {
+                    if role == 39 {
+                        continue;
+                    }
+                }
+            }
+
             if let Ok(name_reply) = conn.call_method(
                 Some(bus.as_str()),
                 path.as_str(),

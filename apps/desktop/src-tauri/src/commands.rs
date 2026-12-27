@@ -1187,6 +1187,7 @@ pub(crate) async fn flag_dictation_drop(
     let settings_for_dev = state.settings.read().clone();
     let window_for_dev = state.focused_window.read().clone();
     let audio_for_dev = state.audio.clone();
+    let store_for_dev = state.store.clone();
     let summary = tokio::task::spawn_blocking(move || {
         let dir = dictation_repros_dir();
         let repro = save_drop_repro_bundle(
@@ -1206,7 +1207,7 @@ pub(crate) async fn flag_dictation_drop(
             .snapshot_dev_ring_tail(raw_samples)
             .ok()
             .filter(|p| !p.is_empty());
-        let _ = save_dev_flag_bundle(
+        if let Ok(flag_summary) = save_dev_flag_bundle(
             &dev_recorder_dir(),
             DevFlagInput {
                 trigger: "card_flag",
@@ -1223,7 +1224,51 @@ pub(crate) async fn flag_dictation_drop(
                 corrected_text: corrected_bg.as_deref(),
                 edit_diff: diff_bg.as_ref(),
             },
-        );
+        ) {
+            let _ = store_for_dev.record_dev_flag_row(&DevFlagRow {
+                id: flag_summary.id.clone(),
+                ts_ms: Utc::now().timestamp_millis(),
+                trigger: "card_flag".to_string(),
+                app_name: window_for_dev.as_ref().map(|w| w.app_name.clone()),
+                context_label: window_for_dev
+                    .as_ref()
+                    .and_then(|w| w.context_label.clone()),
+                card_id: Some(card_id_bg.clone()),
+                typed_text: Some(card_text_bg.clone()),
+                corrected_text: corrected_bg.clone(),
+                note: note_bg.clone(),
+                stt_model: settings_for_dev.stt.model.clone(),
+                vad_threshold: settings_for_dev.stt.vad_threshold,
+                raw_rms: None,
+                processed_rms: None,
+                audio_secs: flag_summary.audio_seconds,
+                flag_dir: flag_summary.flag_dir,
+                git_head: current_git_head_cached(),
+                status: "open".to_string(),
+            });
+            let _ = store_for_dev.record_work_event(&context_engine::WorkEventInput {
+                ts_ms: Utc::now().timestamp_millis(),
+                kind: "flag".to_string(),
+                source: "card_flag".to_string(),
+                app_name: window_for_dev
+                    .as_ref()
+                    .map(|w| w.app_name.clone())
+                    .unwrap_or_else(|| shared_types::brand::APP_NAME.to_string()),
+                window_title: window_for_dev.as_ref().map(|w| w.window_title.clone()),
+                context_label: window_for_dev
+                    .as_ref()
+                    .and_then(|w| w.context_label.clone()),
+                url: window_for_dev.as_ref().and_then(|w| w.url.clone()),
+                workspace_project: window_for_dev
+                    .as_ref()
+                    .and_then(context_engine::extract_workspace_project),
+                trigger_action: Some("card_flag".to_string()),
+                summary: note_bg.clone().unwrap_or_else(|| card_text_bg.clone()),
+                ref_table: Some("dev_flags".to_string()),
+                ref_id: Some(flag_summary.id),
+                metadata: json!({ "cardId": card_id_bg, "correctedText": corrected_bg }),
+            });
+        }
         // When the user edited the transcript inside the unified Flag flow, also record the
         // `(raw -> corrected)` pair in the local voice dataset for offline personalization.
         if let Some(ref edited) = corrected_bg {
@@ -1349,21 +1394,81 @@ pub(crate) fn spawn_dev_utterance_recording(
     if !effective_dev_recorder_enabled(&cfg) || state.audio.is_dev_ring_privacy_paused() {
         return;
     }
+
+    let utterance_id = generate_dev_utterance_id();
+
+    // Track completed external dictation utterances for automatic post-dictation friction
+    // detection (heavy Backspace/Undo bursts and manual Return after missed Smart Turn submits).
+    if let Some(typed) = typed_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        if matches!(
+            source,
+            "always_on_idle_standby"
+                | "live_dictation"
+                | "live_dictation_switch"
+                | "live_dictation_auto_submit"
+                | "live_dictation_submit"
+                | "push_to_talk"
+        ) {
+            let focused = state.focused_window.read().clone();
+            let stt_cfg = state.settings.read().stt.clone();
+            let auto_submit_expected = focused.as_ref().is_some_and(|win| {
+                stt_cfg.dictation_auto_submit_enabled
+                    && stt_cfg.dictation_auto_submit_mode
+                        == shared_types::DictationAutoSubmitMode::Timed
+                    && crate::adapters_ext::resolve_dictation_submit_for_window(
+                        &state, win, &stt_cfg,
+                    )
+                    .policy
+                        == dictation_core::DictationSubmitPolicy::AutoSubmit
+            });
+            let target_pid = focused.as_ref().and_then(|w| w.pid);
+            let now_ms = state.monotonic_ms();
+            let key = state
+                .live_dictation
+                .lock()
+                .as_ref()
+                .map(|s| s.card_id.lock().clone())
+                .unwrap_or_else(|| format!("{source}-{now_ms}"));
+            state
+                .dictation_friction
+                .lock()
+                .record_finished_utterance(
+                    hud_devtools::friction_detector::TrackedDictationUtterance {
+                        key,
+                        utterance_id: Some(utterance_id.clone()),
+                        source: source.to_string(),
+                        app_name: app_name.clone(),
+                        target_pid,
+                        typed_text: typed.to_string(),
+                        auto_submit_expected,
+                        ended_at_ms: now_ms,
+                    },
+                );
+        }
+    }
+
     let processed_pcm_16k = processed_pcm_16k.filter(|p| !p.is_empty());
     let audio = state.audio.clone();
+    let store = state.store.clone();
     let wanted_raw_samples = processed_pcm_16k
         .as_ref()
         .map(|p| p.len().clamp(16_000, 16_000 * 60))
         .unwrap_or(16_000 * 15);
     tauri::async_runtime::spawn_blocking(move || {
+        static LAST_DEV_DB_PRUNE_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
         let raw_pcm = audio
             .snapshot_dev_ring_tail(wanted_raw_samples)
             .ok()
             .filter(|p| !p.is_empty());
-        if let Err(err) = record_dev_utterance(
+        match record_dev_utterance(
             &dev_recorder_dir(),
             &cfg,
             DevUtteranceInput {
+                id_override: Some(&utterance_id),
                 source,
                 app_name: &app_name,
                 context_label: context_label.as_deref(),
@@ -1378,7 +1483,219 @@ pub(crate) fn spawn_dev_utterance_recording(
                 processed_pcm_16k: processed_pcm_16k.as_deref(),
             },
         ) {
-            tracing::warn!(%err, "failed to record Dev Flight Recorder utterance");
+            Ok(recorded) => {
+                if let Err(err) = store.record_dev_utterance_row(&DevUtteranceRow {
+                    id: recorded.id,
+                    ts_ms: recorded.ts_ms,
+                    source: source.to_string(),
+                    app_name,
+                    context_label,
+                    model,
+                    raw_transcript,
+                    typed_text,
+                    final_text,
+                    vad_threshold,
+                    raw_rms: recorded.raw_rms,
+                    processed_rms: recorded.processed_rms,
+                    audio_secs: recorded.audio_secs,
+                    dropped_words,
+                    anomalies,
+                    clip_dir: recorded.clip_dir,
+                    git_head: recorded.git_head,
+                }) {
+                    tracing::warn!(%err, "failed to record dev_utterances row in memory.db");
+                }
+                let now_secs = Utc::now().timestamp().max(0) as u64;
+                let prev = LAST_DEV_DB_PRUNE_EPOCH_SECS.load(Ordering::Relaxed);
+                if now_secs.saturating_sub(prev) >= 3_600
+                    && LAST_DEV_DB_PRUNE_EPOCH_SECS
+                        .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let _ = store.prune_dev_telemetry_older_than(
+                        DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to record Dev Flight Recorder utterance");
+            }
+        }
+    });
+}
+
+/// Silently records a Tier-2 automatic post-dictation friction signal (`auto_heavy_backspace` /
+/// `auto_missed_submit`) into the unified `memory.db` (`dev_friction_signals` table) and a
+/// bounded rolling audio/log bundle under `dev-recorder/signals/` (7 days / 100 MB FIFO).
+///
+/// Intentionally keeps permanent `dev-recorder/flags/` strictly for explicit user bug reports and
+/// never emits `HudEvent::DevFlagSaved` popup toasts.
+pub(crate) fn spawn_auto_friction_signal(
+    state: AppState,
+    flag: hud_devtools::friction_detector::AutoFrictionFlag,
+) {
+    let cfg = state.settings.read().dev_recorder.clone();
+    if !effective_dev_recorder_enabled(&cfg) || state.audio.is_dev_ring_privacy_paused() {
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let max_samples = (DEFAULT_SIGNAL_AUDIO_SECONDS as usize) * 16_000;
+        let audio = state.audio.clone();
+        let raw_pcm = tokio::task::spawn_blocking(move || {
+            audio
+                .snapshot_dev_ring_tail(max_samples)
+                .ok()
+                .filter(|p| !p.is_empty())
+        })
+        .await
+        .unwrap_or(None);
+
+        let live_trace = {
+            let guard = state.live_dictation.lock();
+            guard.as_ref().map(|sess| {
+                let engine = sess.engine_snapshot.lock().clone();
+                let trace = sess
+                    .trace_recorder
+                    .lock()
+                    .snapshot_record(flag.trigger, &engine, None, None);
+                trace
+            })
+        };
+
+        let (trace_opt, fallback_proc_pcm) = if let Some(trace) = live_trace {
+            (Some(trace), None)
+        } else {
+            let target_typed = flag.typed_text.trim();
+            let recent = state
+                .recent_dictation_repros
+                .lock()
+                .last()
+                .filter(|r| !target_typed.is_empty() && r.trace.typed_text.trim() == target_typed)
+                .cloned();
+            match recent {
+                Some(r) => (Some(r.trace), Some(r.pcm_16k)),
+                None => (None, None),
+            }
+        };
+
+        let settings = state.settings.read().clone();
+        let window = state.focused_window.read().clone();
+        let store = state.store.clone();
+        let trigger = flag.trigger;
+        let utterance_id = flag.utterance_id.clone();
+        let source = flag.source.clone();
+        let note = flag.note.clone();
+        let typed_text = flag.typed_text.clone();
+        let app_name = flag.app_name.clone();
+        let delay_ms = flag.delay_ms;
+        let backspaces = flag.backspaces;
+        let word_deletes = flag.word_deletes;
+        let undos = flag.undos;
+
+        let result = tokio::task::spawn_blocking(move || {
+            let summary = save_dev_signal_bundle(
+                &dev_recorder_dir(),
+                DevSignalInput {
+                    trigger,
+                    utterance_id: utterance_id.as_deref(),
+                    source: Some(&source),
+                    note: Some(&note),
+                    window: window.as_ref(),
+                    settings: &settings,
+                    trace: trace_opt.as_ref(),
+                    raw_pcm_16k: raw_pcm.as_deref(),
+                    fallback_processed_pcm_16k: fallback_proc_pcm.as_deref(),
+                    typed_text: &typed_text,
+                    delay_ms,
+                    backspaces,
+                    word_deletes,
+                    undos,
+                },
+            )?;
+            let context_label = window.as_ref().and_then(|w| w.context_label.clone());
+            let row_app = if !app_name.trim().is_empty() {
+                app_name
+            } else {
+                window
+                    .as_ref()
+                    .map(|w| w.app_name.clone())
+                    .unwrap_or_default()
+            };
+            if let Err(err) = store.record_dev_friction_signal_row(&DevFrictionSignalRow {
+                id: summary.id.clone(),
+                ts_ms: summary.ts_ms,
+                trigger: trigger.to_string(),
+                utterance_id: utterance_id.clone(),
+                app_name: row_app.clone(),
+                context_label: context_label.clone(),
+                source: Some(source.clone()),
+                typed_chars: typed_text.trim().chars().count() as u32,
+                typed_text: typed_text.clone(),
+                delay_ms,
+                backspaces,
+                word_deletes,
+                undos,
+                stt_model: settings.stt.model.clone(),
+                vad_threshold: settings.stt.vad_threshold,
+                raw_rms: summary.raw_rms,
+                processed_rms: summary.processed_rms,
+                audio_secs: summary.audio_seconds,
+                signal_dir: Some(summary.rel_signal_dir.clone()),
+                note: Some(note.clone()),
+                git_head: summary.git_head.clone(),
+                status: "open".to_string(),
+            }) {
+                tracing::warn!(%err, trigger, "failed to record dev_friction_signals row in memory.db");
+            }
+            let _ = store.record_work_event(&context_engine::WorkEventInput {
+                ts_ms: summary.ts_ms,
+                kind: "friction".to_string(),
+                source: trigger.to_string(),
+                app_name: row_app,
+                window_title: window.as_ref().map(|w| w.window_title.clone()),
+                context_label,
+                url: window.as_ref().and_then(|w| w.url.clone()),
+                workspace_project: window
+                    .as_ref()
+                    .and_then(context_engine::extract_workspace_project),
+                trigger_action: Some(trigger.to_string()),
+                summary: note,
+                ref_table: Some("dev_friction_signals".to_string()),
+                ref_id: Some(summary.id.clone()),
+                metadata: json!({
+                    "utteranceId": utterance_id,
+                    "delayMs": delay_ms,
+                    "backspaces": backspaces,
+                    "wordDeletes": word_deletes,
+                    "undos": undos,
+                    "typedText": typed_text,
+                }),
+            });
+            Ok::<_, std::io::Error>(summary)
+        })
+        .await;
+
+        match result {
+            Ok(Ok(summary)) => {
+                tracing::info!(
+                    signal_id = %summary.id,
+                    signal_dir = %summary.rel_signal_dir,
+                    trigger,
+                    app = %flag.app_name,
+                    delay_ms,
+                    backspaces,
+                    word_deletes,
+                    undos,
+                    "recorded post-dictation friction signal"
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(%err, trigger, "failed to save automatic friction signal bundle");
+            }
+            Err(err) => {
+                tracing::warn!(%err, trigger, "automatic friction signal task panicked");
+            }
         }
     });
 }
@@ -1393,20 +1710,30 @@ pub(crate) async fn flag_dev_issue_internal(
         .unwrap_or(DEFAULT_FLAG_AUDIO_SECONDS)
         .clamp(5, MAX_FLAG_AUDIO_SECONDS);
     let max_samples = (secs as usize) * 16_000;
+    let privacy_paused = state.audio.is_dev_ring_privacy_paused()
+        || state.focused_window_redaction.read().is_some()
+        || perception::is_secure_event_input_enabled();
 
-    // Immediately freeze raw pre-DSP audio from the 5-min RAM ring before anything overwrites it.
+    // Immediately freeze raw pre-DSP audio from the 5-min RAM ring before anything overwrites it
+    // (skipped whenever Privacy Guard or Secure Event Input is active).
     let audio = state.audio.clone();
-    let raw_pcm = tokio::task::spawn_blocking(move || {
-        audio
-            .snapshot_dev_ring_tail(max_samples)
-            .ok()
-            .filter(|p| !p.is_empty())
-    })
-    .await
-    .unwrap_or(None);
+    let raw_pcm = if privacy_paused {
+        None
+    } else {
+        tokio::task::spawn_blocking(move || {
+            audio
+                .snapshot_dev_ring_tail(max_samples)
+                .ok()
+                .filter(|p| !p.is_empty())
+        })
+        .await
+        .unwrap_or(None)
+    };
 
     // Attach active live dictation trace if running, otherwise most recent cached dictation trace.
-    let live_trace = {
+    let live_trace = if privacy_paused {
+        None
+    } else {
         let guard = state.live_dictation.lock();
         guard.as_ref().map(|sess| {
             let engine = sess.engine_snapshot.lock().clone();
@@ -1419,7 +1746,9 @@ pub(crate) async fn flag_dev_issue_internal(
         })
     };
 
-    let (card_id_opt, trace_opt, fallback_proc_pcm) = if let Some((cid, trace)) = live_trace {
+    let (card_id_opt, trace_opt, fallback_proc_pcm) = if privacy_paused {
+        (None, None, None)
+    } else if let Some((cid, trace)) = live_trace {
         (cid, Some(trace), None)
     } else {
         let recent = state.recent_dictation_repros.lock().last().cloned();
@@ -1432,9 +1761,10 @@ pub(crate) async fn flag_dev_issue_internal(
     let settings = state.settings.read().clone();
     let window = state.focused_window.read().clone();
     let note_bg = note.clone();
+    let store_bg = state.store.clone();
 
     let summary = tokio::task::spawn_blocking(move || {
-        save_dev_flag_bundle(
+        let summary = save_dev_flag_bundle(
             &dev_recorder_dir(),
             DevFlagInput {
                 trigger,
@@ -1451,7 +1781,56 @@ pub(crate) async fn flag_dev_issue_internal(
                 corrected_text: None,
                 edit_diff: None,
             },
-        )
+        )?;
+        let flag_ts_ms = Utc::now().timestamp_millis();
+        let flag_app = window
+            .as_ref()
+            .map(|w| w.app_name.clone())
+            .or_else(|| trace_opt.as_ref().map(|t| t.app_name.clone()));
+        let flag_ctx = window.as_ref().and_then(|w| w.context_label.clone());
+        let flag_typed = trace_opt
+            .as_ref()
+            .map(|t| t.typed_text.clone())
+            .filter(|s| !s.trim().is_empty());
+        let _ = store_bg.record_dev_flag_row(&DevFlagRow {
+            id: summary.id.clone(),
+            ts_ms: flag_ts_ms,
+            trigger: trigger.to_string(),
+            app_name: flag_app.clone(),
+            context_label: flag_ctx.clone(),
+            card_id: card_id_opt,
+            typed_text: flag_typed.clone(),
+            corrected_text: None,
+            note: note_bg.clone(),
+            stt_model: settings.stt.model.clone(),
+            vad_threshold: settings.stt.vad_threshold,
+            raw_rms: None,
+            processed_rms: None,
+            audio_secs: summary.audio_seconds,
+            flag_dir: summary.flag_dir.clone(),
+            git_head: current_git_head_cached(),
+            status: "open".to_string(),
+        });
+        let _ = store_bg.record_work_event(&context_engine::WorkEventInput {
+            ts_ms: flag_ts_ms,
+            kind: "flag".to_string(),
+            source: trigger.to_string(),
+            app_name: flag_app.unwrap_or_else(|| shared_types::brand::APP_NAME.to_string()),
+            window_title: window.as_ref().map(|w| w.window_title.clone()),
+            context_label: flag_ctx,
+            url: window.as_ref().and_then(|w| w.url.clone()),
+            workspace_project: window
+                .as_ref()
+                .and_then(context_engine::extract_workspace_project),
+            trigger_action: Some(trigger.to_string()),
+            summary: note_bg
+                .or(flag_typed)
+                .unwrap_or_else(|| format!("Manual flag ({trigger})")),
+            ref_table: Some("dev_flags".to_string()),
+            ref_id: Some(summary.id.clone()),
+            metadata: json!({ "flagDir": summary.flag_dir }),
+        });
+        Ok::<_, std::io::Error>(summary)
     })
     .await
     .map_err(|e| format!("dev flag worker error: {e}"))?
@@ -1933,8 +2312,22 @@ pub(crate) async fn capture_fast_preview_frame(
     let own_pid = std::process::id();
     tokio::task::spawn_blocking(move || {
         // Fast metadata + cached URL privacy check — skips expensive 240-node AX text dump.
-        let need_url = !privacy.blocked_url_patterns.is_empty();
+        let need_url = !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito;
         let win_info = inspect_focused_window_for_privacy(need_url);
+        if perception::is_secure_event_input_enabled() {
+            let mut scrubbed = win_info;
+            crate::scrub_sensitive_window_fields(&mut scrubbed);
+            return Ok(FastPreviewFrame {
+                window: scrubbed,
+                thumb_base64: None,
+                width: None,
+                height: None,
+                redacted: true,
+                redaction_reason: Some(
+                    "Secure Event Input active (password or protected input)".to_string(),
+                ),
+            });
+        }
         if win_info.pid != Some(own_pid) {
             let (scrubbed, live_reason) = scrub_window_if_redacted(win_info.clone(), &privacy);
             if let Some(reason) = live_reason {
@@ -1981,8 +2374,9 @@ pub(crate) async fn capture_fast_preview_frame(
                 redaction_reason: Some(reason),
             });
         }
-        let (thumb, w, h) =
-            capture_fast_preview(Some(&scrubbed)).map_err(|e| e.to_string())?;
+        let excluded = context_engine::find_excluded_visible_windows(Some(&scrubbed), &privacy);
+        let (thumb, w, h) = perception::capture_fast_preview_excluding(Some(&scrubbed), &excluded)
+            .map_err(|e| e.to_string())?;
         Ok(FastPreviewFrame {
             window: scrubbed,
             thumb_base64: Some(thumb),
@@ -2355,8 +2749,19 @@ pub(crate) async fn trigger_card_action(
                 let target_win = tokio::task::spawn_blocking(inspect_focused_window_basic)
                     .await
                     .unwrap_or_default();
-                let press_enter =
-                    target_cfg.kind == AgentTargetKind::FocusedAppAiDraft && target_cfg.auto_submit;
+                let auto_submit_apps = state.settings.read().stt.dictation_auto_submit_apps.clone();
+                let press_enter = target_cfg.kind == AgentTargetKind::FocusedAppAiDraft
+                    && target_cfg.auto_submit
+                    && dictation_core::resolve_dictation_submit_policy(
+                        &target_win.app_name,
+                        &target_win.window_title,
+                        target_win.url.as_deref(),
+                        &auto_submit_apps,
+                        true,
+                        false,
+                    )
+                    .policy
+                        == dictation_core::DictationSubmitPolicy::AutoSubmit;
                 let paste_text = action.payload.as_deref().unwrap_or(&card.markdown);
                 let pasted =
                     copy_and_paste_into_focused_app(paste_text, target_win.pid, press_enter)
@@ -2408,6 +2813,15 @@ pub(crate) async fn trigger_card_action(
 }
 
 #[tauri::command]
+pub(crate) fn rotate_mcp_token(state: State<'_, AppState>) -> Result<String, String> {
+    let (new_token, path) =
+        agent_bus::rotate_mcp_token().map_err(|e| format!("Failed to rotate MCP token: {e}"))?;
+    *state.mcp_token.write() = new_token;
+    tracing::info!(path = %path.display(), "rotated local MCP bearer token");
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 pub(crate) fn get_mcp_config_snippet(state: State<'_, AppState>) -> String {
     let port = state.settings.read().mcp_port;
     let (bin_path, _) = mcp_installer::resolve_mcp_binary_path();
@@ -2433,6 +2847,26 @@ pub(crate) async fn get_mcp_clients_status(
     tokio::task::spawn_blocking(move || mcp_installer::inspect_mcp_clients(port))
         .await
         .map_err(|e| format!("MCP status worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) fn get_mcp_usage_stats(state: State<'_, AppState>) -> agent_bus::McpUsageStats {
+    state.mcp_usage.read().clone()
+}
+
+#[tauri::command]
+pub(crate) fn get_pipeline_perf_stats(
+    state: State<'_, AppState>,
+) -> agent_bus::PipelinePerfReport {
+    agent_bus::PipelinePerfReport {
+        context_pipeline: context_engine::global_pipeline_perf().snapshot(),
+        mcp: state.mcp_usage.read().clone(),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn reset_pipeline_perf_stats() {
+    context_engine::global_pipeline_perf().reset();
 }
 
 #[tauri::command]

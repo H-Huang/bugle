@@ -8,6 +8,9 @@ const mockApi = vi.hoisted(() => ({
   getRecentWindows: vi.fn(),
   getMcpConfigSnippet: vi.fn(),
   getMcpClientsStatus: vi.fn(),
+  getMcpUsageStats: vi.fn(),
+  getPipelinePerfStats: vi.fn(),
+  resetPipelinePerfStats: vi.fn(),
   installMcpClient: vi.fn(),
   uninstallMcpClient: vi.fn(),
   setMcpRuleEnabled: vi.fn(),
@@ -129,8 +132,9 @@ const ANTIGRAVITY_CLIENT: McpClientStatus = {
   detected: true,
   configured: false,
   needsUpdate: false,
-  rulePath: "/Users/test/.gemini/config/rules/computer-hud.md",
+  rulePath: "/Users/test/.gemini/config/skills/computer-hud/SKILL.md",
   ruleInstalled: false,
+  ruleNeedsUpdate: false,
   binaryPath: "/usr/local/bin/computer-hud-mcp",
   binaryAvailable: true,
   restartHint: "Reload Antigravity MCP",
@@ -157,6 +161,71 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     ]);
     mockApi.getMcpConfigSnippet.mockResolvedValue('{"mcpServers":{}}');
     mockApi.getMcpClientsStatus.mockResolvedValue([ANTIGRAVITY_CLIENT]);
+    mockApi.getMcpUsageStats.mockResolvedValue({
+      totalCalls: 3,
+      lastCalledAt: "2026-12-27T05:30:00Z",
+      lastTool: "list_visible_windows",
+      toolCounts: { list_visible_windows: 2, capture_screen: 1 },
+      connectedClients: ["antigravity"],
+      slowCalls: 0,
+      toolLatencies: {
+        list_visible_windows: {
+          calls: 2,
+          avgMs: 3.2,
+          p95Ms: 4.1,
+          maxMs: 4.1,
+          lastMs: 2.3,
+          lastPayloadBytes: 1200,
+          slowCalls: 0,
+        },
+      },
+      recentSlowCalls: [],
+    });
+    mockApi.getPipelinePerfStats.mockResolvedValue({
+      contextPipeline: {
+        totalTicks: 24,
+        unchangedSkips: 20,
+        changedSnapshots: 4,
+        redactedTicks: 0,
+        ocrRuns: 2,
+        ocrReused: 1,
+        slowTicks: 0,
+        dictationYields: 3,
+        windowSize: 24,
+        stages: {
+          total: { avgMs: 22.4, p95Ms: 65.0, maxMs: 92.1, lastMs: 14.2, samples: 24 },
+          inspect: { avgMs: 4.5, p95Ms: 9.0, maxMs: 12.0, lastMs: 3.8, samples: 24 },
+          excludeWindows: { avgMs: 2.1, p95Ms: 3.5, maxMs: 4.2, lastMs: 1.9, samples: 24 },
+          capture: { avgMs: 14.0, p95Ms: 35.0, maxMs: 48.0, lastMs: 8.5, samples: 24 },
+          ocr: { avgMs: 180.0, p95Ms: 210.0, maxMs: 210.0, lastMs: 150.0, samples: 2 },
+          redact: { avgMs: 0.4, p95Ms: 0.8, maxMs: 0.8, lastMs: 0.4, samples: 4 },
+          store: { avgMs: 3.2, p95Ms: 5.1, maxMs: 5.1, lastMs: 2.9, samples: 4 },
+        },
+        lastTick: null,
+        recentSlowTicks: [],
+      },
+      mcp: {
+        totalCalls: 3,
+        lastCalledAt: "2026-12-27T05:30:00Z",
+        lastTool: "list_visible_windows",
+        toolCounts: { list_visible_windows: 2, capture_screen: 1 },
+        connectedClients: ["antigravity"],
+        slowCalls: 0,
+        toolLatencies: {
+          list_visible_windows: {
+            calls: 2,
+            avgMs: 3.2,
+            p95Ms: 4.1,
+            maxMs: 4.1,
+            lastMs: 2.3,
+            lastPayloadBytes: 1200,
+            slowCalls: 0,
+          },
+        },
+        recentSlowCalls: [],
+      },
+    });
+    mockApi.resetPipelinePerfStats.mockResolvedValue(undefined);
     mockApi.installMcpClient.mockResolvedValue({
       client: { ...ANTIGRAVITY_CLIENT, configured: true, ruleInstalled: true },
       message: "Configured Antigravity MCP + rule",
@@ -411,6 +480,8 @@ describe("SettingsDrawer (Orca-style UI)", () => {
 
     // Switch to Agents tab and toggle Antigravity MCP switch ON
     await user.click(screen.getByRole("button", { name: "Agents" }));
+    expect(await screen.findByText(/3 calls/)).toBeInTheDocument();
+    expect(screen.getByText("list_visible_windows")).toBeInTheDocument();
     const mcpSwitch = await screen.findByRole("switch", {
       name: "Toggle MCP for Antigravity",
     });
@@ -419,6 +490,14 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     await waitFor(() => {
       expect(mockApi.installMcpClient).toHaveBeenCalledWith("antigravity", true);
     });
+
+    // Switch to Developer tab and verify Pipeline Profiler & Latency table renders
+    await user.click(screen.getByRole("button", { name: /^(Dev|Developer)$/ }));
+    expect(
+      await screen.findByText("Pipeline Profiler & Latency")
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Privacy scan")).toBeInTheDocument();
+    expect(screen.getByText("2.1ms")).toBeInTheDocument();
   });
 
   it("configures Ask mode voice send keyword via search, presets, and toggle", async () => {

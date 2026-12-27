@@ -26,6 +26,40 @@ use shared_types::{ContextSnapshot, HudCard, HudEvent, TranscriptSegment};
 use std::collections::HashMap;
 use tokio::sync::broadcast;
 
+/// Returns `true` for environment variable names that must never be supplied by untrusted
+/// `tool.json` / `adapter.json` manifests when spawning subprocesses (dynamic-linker injection,
+/// shell/runtime startup hooks, and host bus control variables).
+pub fn is_blocked_subprocess_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return true;
+    }
+    if upper.starts_with("DYLD_") || upper.starts_with("LD_") || upper.starts_with("_RLD_") {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "IFS"
+            | "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "NODE_OPTIONS"
+            | "PYTHONSTARTUP"
+            | "PYTHONPATH"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "GCONV_PATH"
+            | "LOCPATH"
+            | "HOSTALIASES"
+            | "COMPUTER_HUD_MCP_TOKEN"
+            | "COMPUTER_HUD_TOOL_TOKEN"
+            | "COMPUTER_HUD_BUS_URL"
+            | "COMPUTER_HUD_TOOL_ID"
+    )
+}
+
 /// Explicit capability scopes declared by a tool in its manifest.
 ///
 /// Enforced on both in-process declarative tools and out-of-process `agent-bus` tools via
@@ -415,5 +449,31 @@ mod tests {
                 url_patterns: vec!["github.com/*".into()],
             }
         );
+    }
+
+    #[test]
+    fn blocked_subprocess_env_keys_strip_linker_and_runtime_hooks() {
+        for blocked in [
+            "DYLD_INSERT_LIBRARIES",
+            "dyld_framework_path",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "BASH_ENV",
+            "NODE_OPTIONS",
+            "PYTHONSTARTUP",
+            "COMPUTER_HUD_MCP_TOKEN",
+            "",
+        ] {
+            assert!(
+                is_blocked_subprocess_env_key(blocked),
+                "expected {blocked:?} to be blocked"
+            );
+        }
+        for allowed in ["RUST_LOG", "MY_TOOL_MODE", "LANG", "NO_COLOR"] {
+            assert!(
+                !is_blocked_subprocess_env_key(allowed),
+                "expected {allowed:?} to be allowed"
+            );
+        }
     }
 }

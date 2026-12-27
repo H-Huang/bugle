@@ -467,6 +467,55 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
         }
     }
 
+    /// Arms or updates a pending Ask spoken-keyword confirmation, preserving `seen_at_samples`
+    /// when a repeated streaming pass matches the exact same stripped prompt & keyword so the
+    /// 250 ms quiet-tail confirmation timer is never stalled by back-to-back identical passes.
+    pub fn arm_pending_ask_keyword(
+        &mut self,
+        seen_at_samples: usize,
+        matched_keyword: String,
+        prompt: String,
+    ) {
+        let same_pending = self.pending_ask_keyword.as_ref().is_some_and(|p| {
+            p.matched_keyword == matched_keyword && p.prompt == prompt
+        });
+        if !same_pending {
+            self.pending_ask_keyword = Some(PendingAskKeywordConfirm {
+                seen_at_samples,
+                matched_keyword,
+                prompt,
+            });
+        }
+    }
+
+    /// Arms or updates a pending external spoken-keyword confirmation, preserving `seen_at_samples`
+    /// when a repeated streaming pass produces the exact same strip plan so the 250 ms quiet-tail
+    /// confirmation timer is never stalled by back-to-back identical passes.
+    pub fn arm_pending_external_keyword(
+        &mut self,
+        seen_at_samples: usize,
+        backspaces: usize,
+        suffix_insert: String,
+        cleaned_text: String,
+        submit_key: SubmitKeyKind,
+    ) {
+        let same_pending = self.pending_external_keyword.as_ref().is_some_and(|p| {
+            p.backspaces == backspaces
+                && p.suffix_insert == suffix_insert
+                && p.cleaned_text == cleaned_text
+                && p.submit_key == submit_key
+        });
+        if !same_pending {
+            self.pending_external_keyword = Some(PendingExternalKeywordConfirm {
+                seen_at_samples,
+                backspaces,
+                suffix_insert,
+                cleaned_text,
+                submit_key,
+            });
+        }
+    }
+
     /// Returns true when no external countdown or pending keyword blocks idle standby timeout.
     pub fn is_external_idle_for_standby(&self) -> bool {
         self.external_countdown.is_none() && self.pending_external_keyword.is_none()
@@ -687,5 +736,48 @@ mod tests {
         let (c_b, cl_b, _) = fsm.on_ask_speech_tick(17_920, 640, t0 + Duration::from_millis(540));
         assert!(c_b && cl_b);
         assert!(fsm.ask_countdown.is_none());
+    }
+
+    #[test]
+    fn arm_pending_keywords_preserve_seen_at_across_identical_passes() {
+        let mut fsm: AutoSubmitStateMachine<u32, ()> = AutoSubmitStateMachine::new();
+        fsm.arm_pending_external_keyword(
+            16_000,
+            5,
+            String::new(),
+            "fix the tests".to_string(),
+            SubmitKeyKind::Return,
+        );
+        // Repeated identical pass 200ms later must NOT reset `seen_at_samples`.
+        fsm.arm_pending_external_keyword(
+            19_200,
+            5,
+            String::new(),
+            "fix the tests".to_string(),
+            SubmitKeyKind::Return,
+        );
+        assert_eq!(
+            fsm.pending_external_keyword.as_ref().unwrap().seen_at_samples,
+            16_000
+        );
+        // A genuinely changed transcript resets `seen_at_samples`.
+        fsm.arm_pending_external_keyword(
+            22_400,
+            5,
+            String::new(),
+            "fix the unit tests".to_string(),
+            SubmitKeyKind::Return,
+        );
+        assert_eq!(
+            fsm.pending_external_keyword.as_ref().unwrap().seen_at_samples,
+            22_400
+        );
+
+        fsm.arm_pending_ask_keyword(10_000, "send".to_string(), "explain this".to_string());
+        fsm.arm_pending_ask_keyword(13_200, "send".to_string(), "explain this".to_string());
+        assert_eq!(
+            fsm.pending_ask_keyword.as_ref().unwrap().seen_at_samples,
+            10_000
+        );
     }
 }

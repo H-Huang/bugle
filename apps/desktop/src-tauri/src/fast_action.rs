@@ -10,11 +10,53 @@ use perception::{
     encode_jpeg_base64, execute_click_at, execute_scroll_at, is_ambiguous_match,
     is_bare_ui_control_candidate, is_risky_action_target, parse_fast_action_command,
     parse_vlm_grounding_json, probe_strict_ax_bare_command, resolve_visual_target_local,
-    FastActionCommand, MouseButtonKind, ResolvedVisualTarget, ScreenRect,
+    FastActionCommand, FastActionTier, MouseButtonKind, ResolvedVisualTarget, ScreenRect,
     AUTO_EXECUTE_MIN_CONFIDENCE, AUTO_ROUTE_MIN_CONFIDENCE,
 };
 use shared_types::ActiveWindowInfo;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+const MAX_PENDING_FAST_ACTION_CLICKS: usize = 32;
+const PENDING_FAST_ACTION_CLICK_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone)]
+struct PendingFastActionClick {
+    target_pid: Option<u32>,
+    x: f64,
+    y: f64,
+    button: MouseButtonKind,
+    click_count: u8,
+    label: String,
+    created_at: Instant,
+}
+
+fn pending_clicks_store() -> &'static parking_lot::Mutex<Vec<(String, PendingFastActionClick)>> {
+    static STORE: OnceLock<parking_lot::Mutex<Vec<(String, PendingFastActionClick)>>> =
+        OnceLock::new();
+    STORE.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
+}
+
+fn register_pending_click(card_id: &str, click: PendingFastActionClick) {
+    let now = Instant::now();
+    let mut guard = pending_clicks_store().lock();
+    guard.retain(|(id, entry)| {
+        id != card_id && now.duration_since(entry.created_at) <= PENDING_FAST_ACTION_CLICK_TTL
+    });
+    if guard.len() >= MAX_PENDING_FAST_ACTION_CLICKS {
+        let excess = guard.len() + 1 - MAX_PENDING_FAST_ACTION_CLICKS;
+        guard.drain(0..excess);
+    }
+    guard.push((card_id.to_string(), click));
+}
+
+fn take_pending_click(card_id: &str) -> Option<PendingFastActionClick> {
+    let now = Instant::now();
+    let mut guard = pending_clicks_store().lock();
+    guard.retain(|(_, entry)| now.duration_since(entry.created_at) <= PENDING_FAST_ACTION_CLICK_TTL);
+    let pos = guard.iter().position(|(id, _)| id == card_id)?;
+    Some(guard.remove(pos).1)
+}
 
 fn active_target_window(state: &AppState) -> Option<ActiveWindowInfo> {
     if let Some(win) = state.focused_window.read().clone() {
@@ -58,6 +100,11 @@ async fn try_vlm_grounding_fallback(
     jpeg_bytes: &[u8],
     display_bounds: ScreenRect,
 ) -> Option<ResolvedVisualTarget> {
+    if perception::is_secure_event_input_enabled()
+        || state.focused_window_redaction.read().is_some()
+    {
+        return None;
+    }
     let settings = state.settings.read().clone();
     let api_key = state
         .secrets
@@ -229,6 +276,20 @@ pub(crate) async fn try_auto_route_fast_action(state: &AppState, raw_prompt: &st
             "ocrCount": 0,
         }
     });
+    if !executed {
+        register_pending_click(
+            &card.id,
+            PendingFastActionClick {
+                target_pid,
+                x: hit.center_x,
+                y: hit.center_y,
+                button: MouseButtonKind::Left,
+                click_count: 1,
+                label: hit.label.clone(),
+                created_at: Instant::now(),
+            },
+        );
+    }
     state.upsert_card(card);
     true
 }
@@ -242,6 +303,27 @@ pub(crate) async fn handle_fast_action_prompt(
 ) -> bool {
     let started = Instant::now();
     let win = active_target_window(&state);
+    let privacy = state.settings.read().privacy.clone();
+    let privacy_block_reason = if perception::is_secure_event_input_enabled() {
+        Some("Secure Event Input active (password or protected field)".to_string())
+    } else if let Some(reason) = state.focused_window_redaction.read().clone() {
+        Some(reason)
+    } else {
+        win.as_ref()
+            .and_then(|w| context_engine::PrivacyGuard::check(w, &privacy))
+    };
+    if let Some(reason) = privacy_block_reason {
+        let mut card = HudCard::new(
+            "Fast Action · Paused for privacy",
+            None,
+            format!("UI scanning and click/scroll automation are blocked while a protected window is active: {reason}"),
+            "fast-action",
+            HudCardStatus::Info,
+        );
+        card.actions.clear();
+        state.upsert_card(card);
+        return true;
+    }
     let app_name = win
         .as_ref()
         .map(|w| w.app_name.clone())
@@ -412,8 +494,15 @@ pub(crate) async fn handle_fast_action_prompt(
 
             let risky = is_risky_action_target(&hit.label);
             let ambiguous = is_ambiguous_match(&hit, &local_res.alternatives);
-            let should_auto_execute =
-                !dry_run && !risky && !ambiguous && hit.confidence >= AUTO_EXECUTE_MIN_CONFIDENCE;
+            // Never auto-click coordinates returned by a remote/local VLM (Tier 3):
+            // a prompt-injected screenshot could hijack VLM coordinates onto destructive UI.
+            // Deterministic local AX (Tier 1) and Vision OCR (Tier 2) keep fast auto-click.
+            let is_vlm_hit = hit.tier == FastActionTier::Vlm;
+            let should_auto_execute = !dry_run
+                && !risky
+                && !ambiguous
+                && !is_vlm_hit
+                && hit.confidence >= AUTO_EXECUTE_MIN_CONFIDENCE;
             let executed = if should_auto_execute {
                 let cx = hit.center_x;
                 let cy = hit.center_y;
@@ -455,6 +544,8 @@ pub(crate) async fn handle_fast_action_prompt(
             } else {
                 let reason = if dry_run {
                     "Dry-run preview"
+                } else if is_vlm_hit {
+                    "Vision-model coordinate match — confirm before clicking"
                 } else if risky {
                     "Destructive or side-effect control — confirm before clicking"
                 } else if ambiguous {
@@ -515,6 +606,20 @@ pub(crate) async fn handle_fast_action_prompt(
                     "ocrCount": local_res.ocr_box_count,
                 }
             });
+            if !executed {
+                register_pending_click(
+                    &card.id,
+                    PendingFastActionClick {
+                        target_pid,
+                        x: hit.center_x,
+                        y: hit.center_y,
+                        button,
+                        click_count: click_count.clamp(1, 2),
+                        label: hit.label.clone(),
+                        created_at: Instant::now(),
+                    },
+                );
+            }
             state.upsert_card(card);
             true
         }
@@ -526,19 +631,27 @@ pub(crate) async fn handle_fast_action_prompt(
 pub(crate) async fn execute_fast_action_click(
     state: State<'_, AppState>,
     card_id: String,
-    target_pid: Option<u32>,
-    x: f64,
-    y: f64,
-    button: Option<String>,
-    click_count: Option<u8>,
-    label: Option<String>,
+    _target_pid: Option<u32>,
+    _x: f64,
+    _y: f64,
+    _button: Option<String>,
+    _click_count: Option<u8>,
+    _label: Option<String>,
 ) -> Result<bool, String> {
-    let btn = if button.as_deref() == Some("right") {
-        MouseButtonKind::Right
-    } else {
-        MouseButtonKind::Left
-    };
-    let count = click_count.unwrap_or(1).clamp(1, 2);
+    if perception::is_secure_event_input_enabled()
+        || state.focused_window_redaction.read().is_some()
+    {
+        return Err("Fast Action click blocked while a protected window or password field is active.".to_string());
+    }
+    let pending = take_pending_click(&card_id).ok_or_else(|| {
+        "No pending Fast Action click target found for this card (expired or already executed)."
+            .to_string()
+    })?;
+    let target_pid = pending.target_pid;
+    let x = pending.x;
+    let y = pending.y;
+    let btn = pending.button;
+    let count = pending.click_count.clamp(1, 2);
     let ok = tokio::task::spawn_blocking(move || execute_click_at(target_pid, x, y, btn, count))
         .await
         .map_err(|e| format!("click task failed: {e}"))?;
@@ -548,17 +661,16 @@ pub(crate) async fn execute_fast_action_click(
         let updated = {
             let mut cards = state.cards.write();
             if let Some(card) = cards.iter_mut().find(|c| c.id == card_id) {
-                let display_label = label
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        card.metadata
-                            .get("fastAction")
-                            .and_then(|fa| fa.get("label"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("target")
-                    .to_string();
+                let display_label = if !pending.label.trim().is_empty() {
+                    pending.label.clone()
+                } else {
+                    card.metadata
+                        .get("fastAction")
+                        .and_then(|fa| fa.get("label"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("target")
+                        .to_string()
+                };
                 card.title = format!("Fast Action · {verb_past} \"{display_label}\"");
                 card.status = HudCardStatus::Done;
                 card.updated_at = Utc::now();
@@ -580,4 +692,35 @@ pub(crate) async fn execute_fast_action_click(
     }
 
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_fast_action_click_is_server_bound_and_single_use() {
+        let id = format!("test-card-{}", uuid::Uuid::new_v4());
+        assert!(take_pending_click(&id).is_none());
+
+        register_pending_click(
+            &id,
+            PendingFastActionClick {
+                target_pid: Some(4242),
+                x: 320.5,
+                y: 180.0,
+                button: MouseButtonKind::Left,
+                click_count: 1,
+                label: "Submit".to_string(),
+                created_at: Instant::now(),
+            },
+        );
+        let taken = take_pending_click(&id).expect("expected registered pending click");
+        assert_eq!(taken.target_pid, Some(4242));
+        assert_eq!(taken.x, 320.5);
+        assert_eq!(taken.y, 180.0);
+        assert_eq!(taken.label, "Submit");
+        // Single-use: cannot replay the same card_id
+        assert!(take_pending_click(&id).is_none());
+    }
 }

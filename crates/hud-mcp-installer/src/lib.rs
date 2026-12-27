@@ -54,6 +54,8 @@ pub struct McpClientStatus {
     pub needs_update: bool,
     pub rule_path: Option<String>,
     pub rule_installed: bool,
+    #[serde(default)]
+    pub rule_needs_update: bool,
     pub binary_path: String,
     pub binary_available: bool,
     pub restart_hint: String,
@@ -74,7 +76,7 @@ enum ConfigFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuleKind {
-    AntigravityRuleFile,
+    AntigravitySkillFile,
     CursorMdcFile,
     FencedMarkdownBlock,
 }
@@ -158,11 +160,12 @@ fn known_clients() -> Vec<ClientSpec> {
             rule_spec: Some((
                 home.join(".gemini")
                     .join("config")
-                    .join("rules")
-                    .join(format!("{}.md", brand::APP_SLUG)),
-                RuleKind::AntigravityRuleFile,
+                    .join("skills")
+                    .join(brand::APP_SLUG)
+                    .join("SKILL.md"),
+                RuleKind::AntigravitySkillFile,
             )),
-            restart_hint: "Antigravity hot-reloads MCP automatically; start a new chat to pick up rule changes.",
+            restart_hint: "Antigravity hot-reloads MCP automatically; start a new chat to pick up skill changes.",
         },
         ClientSpec {
             id: "claude-code",
@@ -295,7 +298,7 @@ fn inspect_client_spec(
     binary_available: bool,
 ) -> McpClientStatus {
     let detected = spec.config_path.is_file() || spec.detect_dir.is_dir();
-    let (configured, needs_update) = match spec.config_format {
+    let (configured, config_needs_update) = match spec.config_format {
         ConfigFormat::JsonMcpServers => {
             inspect_existing_json_mcp_entry(&spec.config_path, port, binary_path, binary_available)
         }
@@ -304,12 +307,16 @@ fn inspect_client_spec(
         }
     };
 
-    let (rule_path, rule_installed) = match spec.rule_spec.as_ref() {
-        Some((path, kind)) => (
-            Some(path.to_string_lossy().into_owned()),
-            inspect_rule_installed(path, *kind),
-        ),
-        None => (None, false),
+    let (rule_path, rule_installed, rule_needs_update) = match spec.rule_spec.as_ref() {
+        Some((path, kind)) => {
+            let (installed, stale) = inspect_rule_status(path, *kind);
+            (
+                Some(path.to_string_lossy().into_owned()),
+                installed,
+                stale,
+            )
+        }
+        None => (None, false, false),
     };
 
     McpClientStatus {
@@ -318,9 +325,10 @@ fn inspect_client_spec(
         config_path: spec.config_path.to_string_lossy().into_owned(),
         detected,
         configured,
-        needs_update,
+        needs_update: config_needs_update || rule_needs_update,
         rule_path,
         rule_installed,
+        rule_needs_update,
         binary_path: binary_path.to_string(),
         binary_available,
         restart_hint: spec.restart_hint.to_string(),
@@ -675,15 +683,79 @@ pub fn remove_mcp_entry_from_file(config_path: &Path) -> Result<(), String> {
     atomic_write_file(config_path, serialized.as_bytes(), existing_perms)
 }
 
-fn inspect_rule_installed(rule_path: &Path, kind: RuleKind) -> bool {
-    let start = rule_marker_start_for(brand::MCP_SERVER_NAME);
-    let end = rule_marker_end_for(brand::MCP_SERVER_NAME);
+fn render_rule_payload(kind: RuleKind) -> String {
+    let body = core_auto_context_rule_body();
+    let app = brand::APP_NAME;
+    let srv = brand::MCP_SERVER_NAME;
     match kind {
-        RuleKind::AntigravityRuleFile | RuleKind::CursorMdcFile => rule_path.is_file(),
-        RuleKind::FencedMarkdownBlock => std::fs::read_to_string(rule_path)
-            .map(|raw| raw.contains(&start) && raw.contains(&end))
-            .unwrap_or(false),
+        RuleKind::AntigravitySkillFile => format!(
+            "---\nname: {srv}\ndescription: >-\n  Observe the user's live desktop windows across all displays, take fresh\n  non-focus-stealing screenshots, inspect recent app/tab timelines, and search\n  diarized voice or meeting transcripts via the {srv} MCP server. Use\n  proactively whenever the user refers to what they are seeing, watching,\n  reading, or hearing (\"this page\", \"this bug\", \"look at this\", \"my screen\",\n  \"what I was just looking at\", \"my call\") or includes a [HUD Context | ...]\n  trailer.\n---\n\n# {app} Live Screen & Audio Context\n\n{body}\n"
+        ),
+        RuleKind::CursorMdcFile => format!(
+            "---\ndescription: Pull live screen, recent window, and audio context from {app} MCP\nalwaysApply: true\n---\n\n{body}\n"
+        ),
+        RuleKind::FencedMarkdownBlock => {
+            let start_marker = rule_marker_start_for(srv);
+            let end_marker = rule_marker_end_for(srv);
+            format!("{start_marker}\n## {app} Live Context (MCP)\n\n{body}\n{end_marker}\n")
+        }
     }
+}
+
+fn legacy_antigravity_rule_path(skill_path: &Path) -> Option<PathBuf> {
+    // `~/.gemini/config/skills/<slug>/SKILL.md` -> `~/.gemini/config/rules/<slug>.md`
+    let config_dir = skill_path.parent()?.parent()?.parent()?;
+    Some(
+        config_dir
+            .join("rules")
+            .join(format!("{}.md", brand::APP_SLUG)),
+    )
+}
+
+fn normalize_rule_text(text: &str) -> String {
+    text.replace("\r\n", "\n").trim().to_string()
+}
+
+/// Returns `(rule_installed, rule_needs_update)` for the given rule path & format.
+fn inspect_rule_status(rule_path: &Path, kind: RuleKind) -> (bool, bool) {
+    let expected = normalize_rule_text(&render_rule_payload(kind));
+    match kind {
+        RuleKind::AntigravitySkillFile | RuleKind::CursorMdcFile => {
+            let Ok(raw) = std::fs::read_to_string(rule_path) else {
+                // Legacy `~/.gemini/config/rules/computer-hud.md` counts as installed + needing upgrade
+                if kind == RuleKind::AntigravitySkillFile
+                    && legacy_antigravity_rule_path(rule_path)
+                        .is_some_and(|legacy| legacy.is_file())
+                {
+                    return (true, true);
+                }
+                return (false, false);
+            };
+            let needs_update = normalize_rule_text(&raw) != expected;
+            (true, needs_update)
+        }
+        RuleKind::FencedMarkdownBlock => {
+            let Ok(raw) = std::fs::read_to_string(rule_path) else {
+                return (false, false);
+            };
+            let start = rule_marker_start_for(brand::MCP_SERVER_NAME);
+            let end = rule_marker_end_for(brand::MCP_SERVER_NAME);
+            let Some(start_idx) = raw.find(&start) else {
+                return (false, false);
+            };
+            let Some(rel_end) = raw[start_idx..].find(&end) else {
+                return (false, false);
+            };
+            let block = &raw[start_idx..start_idx + rel_end + end.len()];
+            let needs_update = normalize_rule_text(block) != expected;
+            (true, needs_update)
+        }
+    }
+}
+
+#[cfg(test)]
+fn inspect_rule_installed(rule_path: &Path, kind: RuleKind) -> bool {
+    inspect_rule_status(rule_path, kind).0
 }
 
 fn strip_fenced_markdown_block(raw: &str) -> String {
@@ -710,28 +782,31 @@ fn strip_fenced_markdown_block(raw: &str) -> String {
 }
 
 fn apply_rule_for_path(rule_path: &Path, kind: RuleKind, enabled: bool) -> Result<(), String> {
-    let body = core_auto_context_rule_body();
-    let app = brand::APP_NAME;
+    let content = render_rule_payload(kind);
     match kind {
-        RuleKind::AntigravityRuleFile => {
+        RuleKind::AntigravitySkillFile => {
+            // Always clean up legacy `~/.gemini/config/rules/<slug>.md` so only SKILL.md exists.
+            if let Some(legacy) = legacy_antigravity_rule_path(rule_path) {
+                if legacy.is_file() {
+                    let _ = std::fs::remove_file(&legacy);
+                }
+            }
             if enabled {
-                let content = format!(
-                    "---\ntrigger: always_on\n---\n\n# {app} Live Screen & Audio Context\n\n{body}\n"
-                );
                 let existing_perms = std::fs::metadata(rule_path).ok().map(|m| m.permissions());
                 atomic_write_file(rule_path, content.as_bytes(), existing_perms)
-            } else if rule_path.is_file() {
-                std::fs::remove_file(rule_path)
-                    .map_err(|e| format!("Failed to remove rule {}: {e}", rule_path.display()))
             } else {
+                if rule_path.is_file() {
+                    std::fs::remove_file(rule_path)
+                        .map_err(|e| format!("Failed to remove skill {}: {e}", rule_path.display()))?;
+                }
+                if let Some(skill_dir) = rule_path.parent() {
+                    let _ = std::fs::remove_dir(skill_dir);
+                }
                 Ok(())
             }
         }
         RuleKind::CursorMdcFile => {
             if enabled {
-                let content = format!(
-                    "---\ndescription: Pull live screen, recent window, and audio context from {app} MCP\nalwaysApply: true\n---\n\n{body}\n"
-                );
                 let existing_perms = std::fs::metadata(rule_path).ok().map(|m| m.permissions());
                 atomic_write_file(rule_path, content.as_bytes(), existing_perms)
             } else if rule_path.is_file() {
@@ -756,15 +831,10 @@ fn apply_rule_for_path(rule_path: &Path, kind: RuleKind, enabled: bool) -> Resul
                 }
                 return atomic_write_file(rule_path, cleaned.as_bytes(), existing_perms);
             }
-            let start_marker = rule_marker_start_for(brand::MCP_SERVER_NAME);
-            let end_marker = rule_marker_end_for(brand::MCP_SERVER_NAME);
-            let block = format!(
-                "{start_marker}\n## {app} Live Context (MCP)\n\n{body}\n{end_marker}\n"
-            );
             let next = if cleaned.trim().is_empty() {
-                block
+                content
             } else {
-                format!("{}\n\n{block}", cleaned.trim_end_matches('\n'))
+                format!("{}\n\n{content}", cleaned.trim_end_matches('\n'))
             };
             atomic_write_file(rule_path, next.as_bytes(), existing_perms)
         }
@@ -1002,26 +1072,64 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Dedicated Antigravity rule file
-        let agy_rule = dir.join("rules").join("computer-hud.md");
-        assert!(!inspect_rule_installed(&agy_rule, RuleKind::AntigravityRuleFile));
-        apply_rule_for_path(&agy_rule, RuleKind::AntigravityRuleFile, true).unwrap();
-        assert!(inspect_rule_installed(&agy_rule, RuleKind::AntigravityRuleFile));
-        let agy_text = std::fs::read_to_string(&agy_rule).unwrap();
-        assert!(agy_text.contains("trigger: always_on"));
-        assert!(agy_text.contains("get_current_context"));
-        apply_rule_for_path(&agy_rule, RuleKind::AntigravityRuleFile, false).unwrap();
-        assert!(!agy_rule.exists());
+        // Dedicated Antigravity global skill (`skills/computer-hud/SKILL.md`) + legacy migration
+        let agy_skill = dir
+            .join("skills")
+            .join(brand::APP_SLUG)
+            .join("SKILL.md");
+        let legacy_rule = dir.join("rules").join(format!("{}.md", brand::APP_SLUG));
+        std::fs::create_dir_all(legacy_rule.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_rule, "---\ntrigger: always_on\n---\nold rule\n").unwrap();
+        assert_eq!(
+            inspect_rule_status(&agy_skill, RuleKind::AntigravitySkillFile),
+            (true, true)
+        );
 
-        // Fenced Markdown block inside existing CLAUDE.md
+        apply_rule_for_path(&agy_skill, RuleKind::AntigravitySkillFile, true).unwrap();
+        assert_eq!(
+            inspect_rule_status(&agy_skill, RuleKind::AntigravitySkillFile),
+            (true, false)
+        );
+        assert!(
+            !legacy_rule.exists(),
+            "legacy rules/computer-hud.md should be cleaned up on skill install"
+        );
+        let agy_text = std::fs::read_to_string(&agy_skill).unwrap();
+        assert!(agy_text.contains(&format!("name: {}", brand::MCP_SERVER_NAME)));
+        assert!(agy_text.contains("description:"));
+        assert!(agy_text.contains("list_visible_windows"));
+        assert!(agy_text.contains("get_current_context"));
+        apply_rule_for_path(&agy_skill, RuleKind::AntigravitySkillFile, false).unwrap();
+        assert!(!agy_skill.exists());
+        assert_eq!(
+            inspect_rule_status(&agy_skill, RuleKind::AntigravitySkillFile),
+            (false, false)
+        );
+
+        // Fenced Markdown block inside existing CLAUDE.md + stale rule detection
         let claude_md = dir.join("CLAUDE.md");
-        std::fs::write(&claude_md, "# Personal Rules\n\nAlways use ripgrep.\n").unwrap();
+        let start_marker = rule_marker_start_for(brand::MCP_SERVER_NAME);
+        let end_marker = rule_marker_end_for(brand::MCP_SERVER_NAME);
+        std::fs::write(
+            &claude_md,
+            format!("# Personal Rules\n\nAlways use ripgrep.\n\n{start_marker}\nold content\n{end_marker}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_rule_status(&claude_md, RuleKind::FencedMarkdownBlock),
+            (true, true)
+        );
+
         apply_rule_for_path(&claude_md, RuleKind::FencedMarkdownBlock, true).unwrap();
         assert!(inspect_rule_installed(&claude_md, RuleKind::FencedMarkdownBlock));
+        assert_eq!(
+            inspect_rule_status(&claude_md, RuleKind::FencedMarkdownBlock),
+            (true, false)
+        );
         let with_rule = std::fs::read_to_string(&claude_md).unwrap();
-        let start_marker = rule_marker_start_for(brand::MCP_SERVER_NAME);
         assert!(with_rule.contains("Always use ripgrep."));
         assert!(with_rule.contains(&start_marker));
+        assert!(with_rule.contains("list_visible_windows"));
 
         // Disabling cleanly restores only user's original content
         apply_rule_for_path(&claude_md, RuleKind::FencedMarkdownBlock, false).unwrap();

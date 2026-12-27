@@ -300,6 +300,29 @@ pub struct DictationTraceRecord {
     pub turn_evals: Vec<TurnEvalTrace>,
 }
 
+impl DictationTraceRecord {
+    /// Returns a copy of this trace record with secrets, tokens, and PII redacted from every
+    /// transcript field before persisting to disk.
+    pub fn redacted(&self) -> Self {
+        use shared_types::redact::redact_secrets_and_pii as scrub;
+        let mut copy = self.clone();
+        copy.typed_text = scrub(&copy.typed_text);
+        copy.last_transcript = scrub(&copy.last_transcript);
+        copy.final_text = copy.final_text.as_deref().map(scrub);
+        copy.display_text = copy.display_text.as_deref().map(scrub);
+        for p in &mut copy.passes {
+            p.raw = scrub(&p.raw);
+            p.merged = scrub(&p.merged);
+            p.desired = p.desired.as_deref().map(scrub);
+            p.insert = p.insert.as_deref().map(scrub);
+        }
+        for te in &mut copy.turn_evals {
+            te.candidate_tail = scrub(&te.candidate_tail);
+        }
+        copy
+    }
+}
+
 /// Captures per-pass live dictation telemetry and flushes bounded JSONL diagnostic records
 /// on session stop, context switch, and window rollover (so always-on sessions are tracked
 /// even when the user never stops dictation).
@@ -814,7 +837,8 @@ impl DictationTraceRecorder {
             .trace_path_override
             .clone()
             .unwrap_or_else(dictation_trace_path);
-        let _ = append_trace_record(&path, &record, MAX_DICTATION_TRACE_BYTES);
+        let scrubbed = record.redacted();
+        let _ = append_trace_record(&path, &scrubbed, MAX_DICTATION_TRACE_BYTES);
         Some(record)
     }
 

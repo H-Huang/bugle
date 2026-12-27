@@ -18,4 +18,6 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+adapters = { path = "../adapters" }
+hud-sdk = { path = "../hud-sdk" }
 tokio = { workspace = true }

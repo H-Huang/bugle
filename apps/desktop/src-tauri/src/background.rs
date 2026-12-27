@@ -63,12 +63,37 @@ pub(crate) fn is_macos_bundle_path(target: &std::path::Path) -> bool {
     )
 }
 
+pub(crate) fn is_safe_direct_open_file(target: &std::path::Path) -> bool {
+    let Some(ext) = target.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "txt"
+            | "json"
+            | "jsonl"
+            | "log"
+            | "wav"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "pdf"
+    )
+}
+
 pub(crate) fn open_or_reveal_path_blocking(target: &std::path::Path, reveal_in_folder: bool) -> Result<(), String> {
+    let is_dir = target.is_dir();
+    // Never directly execute scripts, apps, bundles, or unknown file types via OS open handlers;
+    // force reveal-in-folder for anything outside our read-only data-file allowlist.
+    let force_reveal = !is_dir && !is_safe_direct_open_file(target);
+
     #[cfg(target_os = "macos")]
     {
         // Never pass a macOS bundle (.app/.pkg/.bundle/etc.) directly to `open`, because macOS
         // treats bundles as directories (`is_dir() == true`) and `open <bundle>` executes them.
-        let use_reveal = is_macos_bundle_path(target) || (reveal_in_folder && !target.is_dir());
+        let use_reveal =
+            is_macos_bundle_path(target) || force_reveal || (reveal_in_folder && !is_dir);
         let status = if use_reveal {
             std::process::Command::new("open")
                 .arg("-R")
@@ -86,7 +111,7 @@ pub(crate) fn open_or_reveal_path_blocking(target: &std::path::Path, reveal_in_f
     #[cfg(target_os = "windows")]
     {
         // `explorer.exe` routinely returns exit code 1 even on success; spawn detached cleanly.
-        let spawn_res = if reveal_in_folder && !target.is_dir() {
+        let spawn_res = if force_reveal || (reveal_in_folder && !is_dir) {
             std::process::Command::new("explorer")
                 .arg(format!("/select,{}", target.display()))
                 .spawn()
@@ -99,7 +124,7 @@ pub(crate) fn open_or_reveal_path_blocking(target: &std::path::Path, reveal_in_f
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let open_target = if reveal_in_folder && !target.is_dir() {
+        let open_target = if force_reveal || (reveal_in_folder && !is_dir) {
             target.parent().unwrap_or(target)
         } else {
             target
@@ -344,6 +369,7 @@ pub(crate) fn spawn_background_watcher(state: AppState) {
             // Yield Dashcam screen capture + Vision GPU/ANE OCR while foreground live dictation
             // holds Whisper/Metal priority so background captures never contend with active speech.
             if state.is_dictation_priority_active() {
+                context_engine::global_pipeline_perf().record_dictation_yield();
                 continue;
             }
 
@@ -405,10 +431,16 @@ pub(crate) fn spawn_background_watcher(state: AppState) {
                             "Reply YES if something actionable or a new question appeared on screen; otherwise NO.".to_string()
                         });
                         let msg = VisionMessage {
-                            system_prompt: "You are an ultra-concise screen-change classifier. Reply only YES or NO followed by a 1-sentence reason.".to_string(),
+                            system_prompt: format!(
+                                "You are an ultra-concise screen-change classifier. Reply only YES or NO followed by a 1-sentence reason.\n\n{}",
+                                shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+                            ),
                             user_text: format!(
                                 "{watcher_prompt}\n\n[Screen Context]\n{}",
-                                snapshot.combined_text
+                                shared_types::redact::wrap_untrusted_context(
+                                    "screen_context",
+                                    &snapshot.combined_text,
+                                )
                             ),
                             image_base64: cached_frame_b64.as_ref().and_then(|o| o.clone()),
                             image_mime: frame_mime.clone(),
@@ -677,13 +709,21 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
             if run_now {
                 run_now = false;
                 let privacy = state.settings.read().privacy.clone();
-                let need_url = !privacy.blocked_url_patterns.is_empty();
+                let need_url =
+                    !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito;
                 let win_res = tokio::task::spawn_blocking(move || {
-                    let win = inspect_focused_window_for_privacy(need_url);
+                    let mut win = inspect_focused_window_for_privacy(need_url);
+                    if perception::is_secure_event_input_enabled() {
+                        crate::scrub_sensitive_window_fields(&mut win);
+                        return (
+                            win,
+                            Some("Secure Event Input active (password or protected input)".to_string()),
+                        );
+                    }
                     let (mut scrubbed, redaction_reason) = scrub_window_if_redacted(win, &privacy);
                     if redaction_reason.is_none() {
                         enrich_granular_context(&mut scrubbed);
-                        // Re-check privacy in case AX/URL enrichment discovered a blocked URL.
+                        // Re-check privacy in case AX/URL enrichment discovered a blocked URL or child process.
                         let (rechecked, recheck_reason) =
                             scrub_window_if_redacted(scrubbed, &privacy);
                         (rechecked, recheck_reason)
@@ -858,78 +898,99 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
 
             tokio::select! {
                 maybe_ev = interaction_rx.recv() => {
-                    if let Some(mut ev) = maybe_ev {
-                        // Coalesce burst events already queued so rapid double-clicks trigger once.
+                    if let Some(first_ev) = maybe_ev {
+                        // Process every friction key signal individually (never coalesce away
+                        // rapid Backspace bursts), while still coalescing navigation bursts
+                        // (clicks / app switches / shortcuts) so rapid double-clicks trigger once.
+                        let mut nav_ev: Option<perception::InteractionEvent> = None;
+                        let mut inspect_ev = |ev: perception::InteractionEvent| {
+                            match ev.kind {
+                                InteractionKind::BackspaceOrUndo | InteractionKind::ManualReturn => {
+                                    handle_dictation_friction_key_event(&state, ev);
+                                    if ev.kind == InteractionKind::ManualReturn {
+                                        nav_ev = Some(ev);
+                                    }
+                                }
+                                _ => {
+                                    nav_ev = Some(ev);
+                                }
+                            }
+                        };
+                        inspect_ev(first_ev);
                         while let Ok(newer) = interaction_rx.try_recv() {
-                            ev = newer;
+                            inspect_ev(newer);
                         }
-                        let ev_now = tokio::time::Instant::now();
-                        let focused_snapshot = state.focused_window.read().clone();
 
-                        match ev.kind {
-                            InteractionKind::Click => {
-                                let clicked_label = if !current_redacted {
-                                    tokio::task::spawn_blocking(move || {
-                                        inspect_clicked_element(ev.x, ev.y).and_then(|c| c.label)
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                } else {
-                                    None
-                                };
-                                recent_trigger = Some(("click".to_string(), clicked_label, ev_now));
-                                // Give the target app ~110ms to apply the click (switch worktree/tab)
-                                // before inspecting focused context, and force-refresh any matching adapter cache.
-                                tokio::time::sleep(std::time::Duration::from_millis(110)).await;
-                                if let Some(ref w) = focused_snapshot {
-                                    invalidate_context_enricher_for(w);
+                        if let Some(ev) = nav_ev {
+                            let ev_now = tokio::time::Instant::now();
+                            let focused_snapshot = state.focused_window.read().clone();
+
+                            match ev.kind {
+                                InteractionKind::Click => {
+                                    let clicked_label = if !current_redacted {
+                                        tokio::task::spawn_blocking(move || {
+                                            inspect_clicked_element(ev.x, ev.y).and_then(|c| c.label)
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                    } else {
+                                        None
+                                    };
+                                    recent_trigger = Some(("click".to_string(), clicked_label, ev_now));
+                                    // Give the target app ~110ms to apply the click (switch worktree/tab)
+                                    // before inspecting focused context, and force-refresh any matching adapter cache.
+                                    tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+                                    if let Some(ref w) = focused_snapshot {
+                                        invalidate_context_enricher_for(w);
+                                    }
+                                    followup_check_at = Some(
+                                        tokio::time::Instant::now()
+                                            + std::time::Duration::from_millis(250),
+                                    );
+                                    run_now = true;
                                 }
-                                followup_check_at = Some(
-                                    tokio::time::Instant::now()
-                                        + std::time::Duration::from_millis(250),
-                                );
-                                run_now = true;
-                            }
-                            InteractionKind::AppSwitch => {
-                                recent_trigger = Some(("app_switch".to_string(), None, ev_now));
-                                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                                if let Some(ref w) = focused_snapshot {
-                                    invalidate_context_enricher_for(w);
+                                InteractionKind::AppSwitch => {
+                                    recent_trigger = Some(("app_switch".to_string(), None, ev_now));
+                                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                                    if let Some(ref w) = focused_snapshot {
+                                        invalidate_context_enricher_for(w);
+                                    }
+                                    followup_check_at = Some(
+                                        tokio::time::Instant::now()
+                                            + std::time::Duration::from_millis(250),
+                                    );
+                                    run_now = true;
                                 }
-                                followup_check_at = Some(
-                                    tokio::time::Instant::now()
-                                        + std::time::Duration::from_millis(250),
-                                );
-                                run_now = true;
-                            }
-                            InteractionKind::Shortcut => {
-                                recent_trigger = Some(("shortcut".to_string(), None, ev_now));
-                                tokio::time::sleep(std::time::Duration::from_millis(110)).await;
-                                if let Some(ref w) = focused_snapshot {
-                                    invalidate_context_enricher_for(w);
+                                InteractionKind::Shortcut | InteractionKind::ManualReturn => {
+                                    recent_trigger = Some(("shortcut".to_string(), None, ev_now));
+                                    tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+                                    if let Some(ref w) = focused_snapshot {
+                                        invalidate_context_enricher_for(w);
+                                    }
+                                    followup_check_at = Some(
+                                        tokio::time::Instant::now()
+                                            + std::time::Duration::from_millis(250),
+                                    );
+                                    run_now = true;
                                 }
-                                followup_check_at = Some(
-                                    tokio::time::Instant::now()
-                                        + std::time::Duration::from_millis(250),
-                                );
-                                run_now = true;
-                            }
-                            InteractionKind::MouseUp => {
-                                crate::anchor_pill::on_mouse_up(
-                                    &state,
-                                    ev.x,
-                                    ev.y,
-                                    current_redacted,
-                                );
-                            }
-                            InteractionKind::RightClick => {
-                                crate::anchor_pill::on_right_click(
-                                    &state,
-                                    ev.x,
-                                    ev.y,
-                                    current_redacted,
-                                );
+                                InteractionKind::MouseUp => {
+                                    crate::anchor_pill::on_mouse_up(
+                                        &state,
+                                        ev.x,
+                                        ev.y,
+                                        current_redacted,
+                                    );
+                                }
+                                InteractionKind::RightClick => {
+                                    crate::anchor_pill::on_right_click(
+                                        &state,
+                                        ev.x,
+                                        ev.y,
+                                        current_redacted,
+                                    );
+                                }
+                                InteractionKind::BackspaceOrUndo => {}
                             }
                         }
                     } else {
@@ -951,8 +1012,92 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
     });
 }
 
+fn handle_dictation_friction_key_event(state: &AppState, ev: perception::InteractionEvent) {
+    let cfg = state.settings.read().dev_recorder.clone();
+    if !effective_dev_recorder_enabled(&cfg) || state.audio.is_dev_ring_privacy_paused() {
+        return;
+    }
+
+    let focused_pid = state
+        .focused_window
+        .read()
+        .as_ref()
+        .and_then(|w| w.pid);
+    let now_ms = state.monotonic_ms();
+
+    let maybe_flag = match ev.kind {
+        InteractionKind::BackspaceOrUndo => {
+            let delete_kind =
+                hud_devtools::friction_detector::DeleteKeyKind::from_interaction_tag(ev.x);
+            // If an external live-dictation session is currently open and has already typed text,
+            // attribute immediate Backspace/Undo bursts to it before the idle-standby timeout.
+            let active_live = {
+                let guard = state.live_dictation.lock();
+                guard.as_ref().and_then(|sess| {
+                    if sess.ask_mode_active.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let typed = sess.typed_text.lock().clone();
+                    if typed.trim().is_empty() {
+                        return None;
+                    }
+                    Some((
+                        sess.card_id.lock().clone(),
+                        sess.target_app_name.lock().clone(),
+                        *sess.target_pid.lock(),
+                        typed,
+                    ))
+                })
+            };
+
+            let mut tracker = state.dictation_friction.lock();
+            if let Some((session_key, app_name, target_pid, typed_text)) = active_live {
+                tracker.observe_live_session_delete(
+                    &session_key,
+                    &app_name,
+                    target_pid,
+                    &typed_text,
+                    delete_kind,
+                    focused_pid,
+                    now_ms,
+                )
+            } else {
+                tracker.on_delete_key(delete_kind, focused_pid, now_ms)
+            }
+        }
+        InteractionKind::ManualReturn => state
+            .dictation_friction
+            .lock()
+            .on_manual_return(focused_pid, now_ms),
+        _ => None,
+    };
+
+    if let Some(flag) = maybe_flag {
+        crate::commands::spawn_auto_friction_signal(state.clone(), flag);
+    }
+}
+
+fn tray_display_name(app: &AppHandle) -> String {
+    let base = shared_types::brand::APP_NAME;
+    let is_debug_bundle = app
+        .config()
+        .product_name
+        .as_deref()
+        .map(|name| name.trim_end().ends_with("Debug"))
+        .unwrap_or(false);
+    if is_debug_bundle && !base.trim_end().ends_with("Debug") {
+        format!("{base} Debug")
+    } else {
+        base.to_string()
+    }
+}
+
 pub(crate) fn build_tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let toggle_hud = MenuItemBuilder::with_id("toggle_hud", "Show / Hide HUD").build(app)?;
+    let toggle_hud = MenuItemBuilder::with_id(
+        "toggle_hud",
+        format!("Show / Hide {}", shared_types::brand::APP_NAME),
+    )
+    .build(app)?;
     let toggle_voice_mute =
         MenuItemBuilder::with_id("toggle_voice_mute", "Mute / Unmute Dictation")
             .build(app)?;
@@ -966,11 +1111,9 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Men
             .build(app)?;
     let toggle_click_through =
         MenuItemBuilder::with_id("toggle_click_through", "Toggle Click-Through").build(app)?;
-    let display_name = app
-        .config()
-        .product_name
-        .as_deref()
-        .unwrap_or(shared_types::brand::APP_NAME);
+    let check_updates =
+        MenuItemBuilder::with_id("check_updates", "Check for Updates…").build(app)?;
+    let display_name = tray_display_name(app);
     let quit = MenuItemBuilder::with_id("quit", format!("Quit {display_name}"))
         .build(app)?;
     MenuBuilder::new(app)
@@ -982,6 +1125,7 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Men
         .item(&toggle_stealth)
         .item(&toggle_click_through)
         .separator()
+        .item(&check_updates)
         .item(&quit)
         .build()
 }
@@ -990,11 +1134,7 @@ pub(crate) fn setup_tray_and_hotkeys(app: &AppHandle, state: AppState) {
     // 1. System Tray menu so the HUD can always be recovered or toggled even in click-through mode
     if let Ok(menu) = build_tray_menu(app) {
         let st_menu = state.clone();
-        let display_name = app
-            .config()
-            .product_name
-            .as_deref()
-            .unwrap_or(shared_types::brand::APP_NAME);
+        let display_name = tray_display_name(app);
         let mut builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
             .menu(&menu)
             .tooltip(display_name)
@@ -1068,6 +1208,10 @@ pub(crate) fn setup_tray_and_hotkeys(app: &AppHandle, state: AppState) {
                         click_through: cfg.click_through,
                         paused_for_privacy: false,
                     });
+                }
+                "check_updates" => {
+                    show_window(app_handle);
+                    let _ = app_handle.emit("open-updates-settings", ());
                 }
                 "quit" => {
                     shutdown_cleanup(&st_menu);
@@ -1337,9 +1481,16 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                                 std::process::id(),
                                 st_bg.call_mode_active.load(Ordering::Relaxed),
                             );
+                            let privacy_blocked = st_bg.focused_window_redaction.read().is_some()
+                                || perception::is_secure_event_input_enabled()
+                                || context_engine::PrivacyGuard::check(
+                                    &target_win,
+                                    &st_bg.settings.read().privacy,
+                                )
+                                .is_some();
                             let ask_app_label = target_win.app_name.trim().to_string();
                             show_window(&app_bg);
-                            let live = if force_ask_hud {
+                            let live = if force_ask_hud || privacy_blocked {
                                 false
                             } else {
                                 maybe_start_live_dictation(
@@ -1689,6 +1840,7 @@ pub(crate) fn show_window(app: &AppHandle) {
 #[cfg(test)]
 mod focused_window_tests {
     use super::preserve_granular_context_on_transient_miss;
+    use crate::is_safe_direct_open_file;
     use shared_types::ActiveWindowInfo;
 
     fn orca_window(label: Option<&str>, key: Option<&str>) -> ActiveWindowInfo {
@@ -1756,5 +1908,36 @@ mod focused_window_tests {
             Some("computer-hud / main · Tab B")
         );
         assert_eq!(next.context_key.as_deref(), Some("orca:wt-1|pane:tab-b"));
+    }
+
+    #[test]
+    fn safe_direct_open_file_blocks_executables_and_allows_read_only_artifacts() {
+        for safe in [
+            "/tmp/timeline.md",
+            "/tmp/frame.jpg",
+            "/tmp/clip.WAV",
+            "/tmp/manifest.json",
+            "/tmp/logs.txt",
+            "/tmp/preview.png",
+        ] {
+            assert!(
+                is_safe_direct_open_file(std::path::Path::new(safe)),
+                "expected {safe} to be allowed for direct open"
+            );
+        }
+        for unsafe_path in [
+            "/tmp/evil.command",
+            "/tmp/run.sh",
+            "/tmp/payload.exe",
+            "/tmp/script.bat",
+            "/tmp/App.app",
+            "/tmp/launcher.desktop",
+            "/tmp/no_extension",
+        ] {
+            assert!(
+                !is_safe_direct_open_file(std::path::Path::new(unsafe_path)),
+                "expected {unsafe_path} to force reveal-in-folder instead of direct open"
+            );
+        }
     }
 }

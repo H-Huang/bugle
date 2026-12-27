@@ -65,6 +65,124 @@ pub fn default_auto_submit_apps() -> Vec<String> {
     .collect()
 }
 
+const BROWSER_APPS: &[&str] = &[
+    "google chrome",
+    "chrome",
+    "arc",
+    "safari",
+    "firefox",
+    "brave browser",
+    "brave",
+    "microsoft edge",
+    "edge",
+    "vivaldi",
+    "opera",
+    "orion",
+    "zen",
+    "zen browser",
+    "dia",
+    "comet",
+    "waterfox",
+    "librewolf",
+];
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        &trimmed[idx + 3..]
+    } else {
+        trimmed
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+/// Checks whether a browser URL's **hostname** matches an auto-submit allowlist entry.
+/// Never matches against URL paths, query strings, or spoofable `<title>` strings.
+fn url_host_matches_allowlist_entry(url: Option<&str>, needle: &str) -> bool {
+    let Some(host) = url.and_then(extract_url_host) else {
+        return false;
+    };
+    let needle = needle.trim().trim_end_matches('.').to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    // Explicit domain entry (e.g. "claude.ai", "chat.openai.com", "ai.internal.corp").
+    if needle.contains('.') {
+        return host_matches_domain(&host, &needle);
+    }
+    // Canonical first-party hostnames for well-known AI chat names in the default allowlist,
+    // blocking spoofed subdomains like `claude.evil.com` or path tricks like `evil.com/claude`.
+    let canonical_domains: Option<&[&str]> = match needle.as_str() {
+        "claude" => Some(&["claude.ai"]),
+        "chatgpt" | "codex" => Some(&["chatgpt.com", "chat.openai.com"]),
+        "perplexity" => Some(&["perplexity.ai"]),
+        "gemini" => Some(&["gemini.google.com", "aistudio.google.com"]),
+        "poe" => Some(&["poe.com"]),
+        "grok" => Some(&["grok.com"]),
+        "deepseek" => Some(&["chat.deepseek.com"]),
+        _ => None,
+    };
+    if let Some(domains) = canonical_domains {
+        return domains.iter().any(|d| host_matches_domain(&host, d));
+    }
+    // For custom bare allowlist entries added by the user, match only the registrable
+    // second-level domain label (e.g. `myagent` -> `myagent.com` / `app.myagent.io`),
+    // never an attacker-controlled subdomain or URL path.
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2 && labels[labels.len() - 2] == needle
+}
+
+fn is_keyword_only_web_host(url: Option<&str>) -> bool {
+    let Some(host) = url.and_then(extract_url_host) else {
+        return false;
+    };
+    ["slack.com", "discord.com", "github.com", "linear.app"]
+        .iter()
+        .any(|d| host_matches_domain(&host, d))
+}
+
+fn is_cmd_enter_web_host(url: Option<&str>) -> bool {
+    let Some(host) = url.and_then(extract_url_host) else {
+        return false;
+    };
+    ["github.com", "linear.app", "atlassian.net"]
+        .iter()
+        .any(|d| host_matches_domain(&host, d))
+}
+
 /// Resolves the submit policy and submit key for a focused external application, honoring a
 /// matched `AdapterSubmitHint` from `AdapterRegistry` when available while preserving hard
 /// password-manager blocks and user Settings allowlist overrides.
@@ -106,29 +224,12 @@ pub fn resolve_dictation_submit_policy_with_adapter(
         );
     };
 
-    const BROWSER_APPS: &[&str] = &[
-        "google chrome",
-        "chrome",
-        "arc",
-        "safari",
-        "firefox",
-        "brave browser",
-        "microsoft edge",
-        "dia",
-        "comet",
-    ];
     let is_browser = BROWSER_APPS.iter().any(|b| app == *b);
-    let title = window_title.trim().to_lowercase();
-    let url_l = url.unwrap_or("").trim().to_lowercase();
-    let is_keyword_only_web = is_browser
-        && (url_l.contains("slack.com")
-            || url_l.contains("discord.com")
-            || url_l.contains("github.com")
-            || url_l.contains("linear.app"));
+    let is_keyword_only_web = is_browser && is_keyword_only_web_host(url);
 
     // For `KeywordOnly` adapters (Slack, Terminals, GitHub/Linear web), never upgrade via window
     // `title` substring — otherwise Slack `#claude-code` or a shell titled `~/mycode/claude`
-    // would silently auto-submit! Only match `app_name`, or browser `url` when not on a
+    // would silently auto-submit! Only match `app_name`, or browser URL hostname when not on a
     // keyword-only web domain.
     // For `AutoSubmit` adapters (e.g. Orca, Cursor, Ghostty running Claude Code), honor user
     // opt-out when `allowlist` is non-empty (an empty allowlist trusts the adapter hint directly).
@@ -137,10 +238,10 @@ pub fn resolve_dictation_submit_policy_with_adapter(
         if needle.is_empty() {
             return false;
         }
-        if app.contains(&needle) {
+        if !is_browser && app.contains(&needle) {
             return true;
         }
-        if is_browser && !is_keyword_only_web && url_l.contains(&needle) {
+        if is_browser && !is_keyword_only_web && url_host_matches_allowlist_entry(url, &needle) {
             return true;
         }
         false
@@ -149,10 +250,16 @@ pub fn resolve_dictation_submit_policy_with_adapter(
         || allowlist.is_empty()
         || allowlist.iter().any(|entry| {
             let needle = entry.trim().to_lowercase();
-            !needle.is_empty()
-                && (app.contains(&needle)
-                    || url_l.contains(&needle)
-                    || title.contains(&needle))
+            if needle.is_empty() {
+                return false;
+            }
+            if is_browser {
+                // In web browsers, require verified URL hostname matching — never trust
+                // spoofable `<title>` strings or URL query/path substrings.
+                !is_keyword_only_web && url_host_matches_allowlist_entry(url, &needle)
+            } else {
+                app.contains(&needle)
+            }
         });
 
     let effective_policy = match hint.policy {
@@ -188,15 +295,13 @@ pub fn resolve_dictation_submit_policy_with_adapter(
 /// Resolves the submit policy and submit key for a focused external application.
 pub fn resolve_dictation_submit_policy(
     app_name: &str,
-    window_title: &str,
+    _window_title: &str,
     url: Option<&str>,
     allowlist: &[String],
     auto_submit_enabled: bool,
     keyword_enabled: bool,
 ) -> DictationSubmitResolution {
     let app = app_name.trim().to_lowercase();
-    let title = window_title.trim().to_lowercase();
-    let url_l = url.unwrap_or("").trim().to_lowercase();
 
     // Never auto-submit in password managers, mail clients, or long-form document/code editors.
     const NEVER_EXACT_APPS: &[&str] = &[
@@ -242,36 +347,17 @@ pub fn resolve_dictation_submit_policy(
     }
 
     // Check web apps that use Cmd+Return for submitting comments (GitHub PR/Issues, Linear, Jira).
-    let is_cmd_enter_web = url_l.contains("github.com")
-        || url_l.contains("linear.app")
-        || url_l.contains("atlassian.net");
+    let is_browser = BROWSER_APPS.iter().any(|b| app == *b);
+    let is_cmd_enter_web = is_browser && is_cmd_enter_web_host(url);
     let submit_key = if is_cmd_enter_web || app == "linear" {
         SubmitKeyKind::CmdReturn
     } else {
         SubmitKeyKind::Return
     };
 
-    // Check browser AI chat URLs (ChatGPT, Claude.ai, Perplexity, Gemini) even when app_name is Chrome/Arc/Safari.
-    const BROWSER_APPS: &[&str] = &[
-        "google chrome",
-        "chrome",
-        "arc",
-        "safari",
-        "firefox",
-        "brave browser",
-        "microsoft edge",
-        "dia",
-        "comet",
-    ];
-    let is_browser = BROWSER_APPS.iter().any(|b| app == *b);
-
     // Keyword-only web domains (GitHub PRs, Slack web, Discord web, Linear web) must NOT be
     // upgraded to AutoSubmit merely because a PR or channel title mentions "Claude" or "Orca".
-    let is_keyword_only_web = is_browser
-        && (url_l.contains("slack.com")
-            || url_l.contains("discord.com")
-            || url_l.contains("github.com")
-            || url_l.contains("linear.app"));
+    let is_keyword_only_web = is_browser && is_keyword_only_web_host(url);
 
     let matches_allowlist = !is_keyword_only_web
         && allowlist.iter().any(|entry| {
@@ -279,10 +365,10 @@ pub fn resolve_dictation_submit_policy(
             if needle.is_empty() {
                 return false;
             }
-            if app.contains(&needle) {
+            if !is_browser && app.contains(&needle) {
                 return true;
             }
-            if is_browser && (url_l.contains(&needle) || title.contains(&needle)) {
+            if is_browser && url_host_matches_allowlist_entry(url, &needle) {
                 return true;
             }
             false
@@ -523,6 +609,49 @@ pub fn detect_voice_flag_phrase(
     })
 }
 
+/// Safe dispatch decision for Switch-to-Submit ("Fire & Walk Away") when the user switches
+/// windows or panes while a completed prompt is armed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchSubmitDispatch {
+    /// Target has a dedicated adapter submit handler (e.g. Orca `orca terminal send --enter`),
+    /// which safely routes to the exact previous pane even when the newly focused pane shares the
+    /// same OS PID.
+    AdapterCustom,
+    /// Safe to post a background submit keystroke (`CGEventPostToPid`) directly to `target_pid`
+    /// because the newly focused window belongs to a different PID.
+    BackgroundPidKey {
+        target_pid: u32,
+        submit_key: SubmitKeyKind,
+    },
+    /// Do NOT send a blind keystroke (same-PID switch with no adapter target, missing PID, or
+    /// switch acceleration disallowed) — keep the draft safely untouched.
+    KeepDraft,
+}
+
+/// Single-source-of-truth planner deciding how Switch-to-Submit should deliver (or safely skip)
+/// submission when focus transitions from `previous_pid` to `new_focused_pid`.
+pub fn plan_switch_submit_dispatch(
+    can_accelerate_on_switch: bool,
+    has_adapter_custom_submit: bool,
+    previous_pid: Option<u32>,
+    new_focused_pid: Option<u32>,
+    submit_key: SubmitKeyKind,
+) -> SwitchSubmitDispatch {
+    if !can_accelerate_on_switch {
+        return SwitchSubmitDispatch::KeepDraft;
+    }
+    if has_adapter_custom_submit {
+        return SwitchSubmitDispatch::AdapterCustom;
+    }
+    match previous_pid {
+        Some(pid) if new_focused_pid != Some(pid) => SwitchSubmitDispatch::BackgroundPidKey {
+            target_pid: pid,
+            submit_key,
+        },
+        _ => SwitchSubmitDispatch::KeepDraft,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +674,77 @@ mod tests {
         );
         assert_eq!(claude_web.policy, DictationSubmitPolicy::AutoSubmit);
         assert!(claude_web.can_accelerate_on_switch);
+
+        let chatgpt_web = resolve_dictation_submit_policy(
+            "Arc",
+            "ChatGPT",
+            Some("https://chatgpt.com/c/abc"),
+            &allow,
+            true,
+            true,
+        );
+        assert_eq!(chatgpt_web.policy, DictationSubmitPolicy::AutoSubmit);
+    }
+
+    #[test]
+    fn rejects_spoofed_browser_titles_paths_and_subdomains_for_auto_submit() {
+        let allow = default_auto_submit_apps();
+
+        // Spoofed <title>Claude</title> on unrelated domain must NOT auto-submit.
+        let spoofed_title = resolve_dictation_submit_policy(
+            "Google Chrome",
+            "Claude",
+            Some("https://evil.example.com/phishing"),
+            &allow,
+            true,
+            true,
+        );
+        assert_eq!(spoofed_title.policy, DictationSubmitPolicy::Disabled);
+
+        // Missing URL with spoofed title in a browser must NOT auto-submit.
+        let missing_url = resolve_dictation_submit_policy(
+            "Safari",
+            "ChatGPT — New chat",
+            None,
+            &allow,
+            true,
+            true,
+        );
+        assert_eq!(missing_url.policy, DictationSubmitPolicy::Disabled);
+
+        // Path/query containing allowlist token on unrelated domain must NOT auto-submit.
+        let spoofed_path = resolve_dictation_submit_policy(
+            "Google Chrome",
+            "Docs",
+            Some("https://evil.example.com/claude?ref=chatgpt"),
+            &allow,
+            true,
+            true,
+        );
+        assert_eq!(spoofed_path.policy, DictationSubmitPolicy::Disabled);
+
+        // Attacker subdomain `claude.evil.example.com` must NOT auto-submit.
+        let spoofed_sub = resolve_dictation_submit_policy(
+            "Google Chrome",
+            "Claude",
+            Some("https://claude.evil.example.com/"),
+            &allow,
+            true,
+            true,
+        );
+        assert_eq!(spoofed_sub.policy, DictationSubmitPolicy::Disabled);
+
+        // Custom explicit domain in user allowlist matches exact host and subdomains.
+        let custom_allow = vec!["ai.internal.corp".to_string()];
+        let corp = resolve_dictation_submit_policy(
+            "Google Chrome",
+            "Internal Assistant",
+            Some("https://chat.ai.internal.corp/session"),
+            &custom_allow,
+            true,
+            true,
+        );
+        assert_eq!(corp.policy, DictationSubmitPolicy::AutoSubmit);
     }
 
     #[test]

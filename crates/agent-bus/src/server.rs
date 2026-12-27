@@ -54,6 +54,151 @@ pub struct TargetedWindowCaptureResult {
     pub redaction_reason: Option<String>,
 }
 
+const MCP_SLOW_CALL_THRESHOLD_MS: f64 = 500.0;
+const MAX_MCP_TOOL_SAMPLES: usize = 32;
+const MAX_MCP_SLOW_CALLS: usize = 10;
+
+#[inline]
+fn round_tenth_ms(ms: f64) -> f64 {
+    (ms * 10.0).round() / 10.0
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolLatencyStats {
+    pub calls: u64,
+    pub avg_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub last_ms: f64,
+    pub last_payload_bytes: usize,
+    pub slow_calls: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSlowCall {
+    pub ts_ms: i64,
+    pub tool: String,
+    pub duration_ms: f64,
+    pub payload_bytes: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelinePerfReport {
+    pub context_pipeline: context_engine::PipelinePerfSnapshot,
+    pub mcp: McpUsageStats,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpUsageStats {
+    pub total_calls: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_called_at: Option<chrono::DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    #[serde(default)]
+    pub tool_counts: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub connected_clients: Vec<String>,
+    #[serde(default)]
+    pub slow_calls: u64,
+    #[serde(default)]
+    pub tool_latencies: std::collections::BTreeMap<String, McpToolLatencyStats>,
+    #[serde(default)]
+    pub recent_slow_calls: Vec<McpSlowCall>,
+    #[serde(skip)]
+    recent_samples: std::collections::BTreeMap<String, std::collections::VecDeque<f64>>,
+}
+
+impl McpUsageStats {
+    pub fn record_client(&mut self, raw_name: &str) {
+        let mut name = raw_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        truncate_chars(&mut name, 64);
+        if !self
+            .connected_clients
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            if self.connected_clients.len() >= 16 {
+                self.connected_clients.remove(0);
+            }
+            self.connected_clients.push(name);
+        }
+    }
+
+    pub fn record_tool_call(&mut self, tool_name: &str) {
+        self.record_tool_call_with_metrics(tool_name, 0.0, 0);
+    }
+
+    pub fn record_tool_call_with_metrics(
+        &mut self,
+        tool_name: &str,
+        duration_ms: f64,
+        payload_bytes: usize,
+    ) {
+        let now = Utc::now();
+        let rounded_ms = round_tenth_ms(duration_ms.max(0.0));
+        self.total_calls = self.total_calls.saturating_add(1);
+        self.last_called_at = Some(now);
+        self.last_tool = Some(tool_name.to_string());
+        *self.tool_counts.entry(tool_name.to_string()).or_insert(0) += 1;
+
+        let samples = self
+            .recent_samples
+            .entry(tool_name.to_string())
+            .or_default();
+        if samples.len() >= MAX_MCP_TOOL_SAMPLES {
+            samples.pop_front();
+        }
+        samples.push_back(rounded_ms);
+
+        let mut sorted: Vec<f64> = samples.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let sum: f64 = sorted.iter().copied().sum();
+        let avg_ms = round_tenth_ms(sum / sorted.len().max(1) as f64);
+        let p95_idx = ((sorted.len().saturating_sub(1)) as f64 * 0.95).ceil() as usize;
+        let p95_ms = round_tenth_ms(*sorted.get(p95_idx).unwrap_or(&rounded_ms));
+
+        let is_slow = rounded_ms >= MCP_SLOW_CALL_THRESHOLD_MS;
+        let entry = self
+            .tool_latencies
+            .entry(tool_name.to_string())
+            .or_default();
+        entry.calls = entry.calls.saturating_add(1);
+        entry.avg_ms = avg_ms;
+        entry.p95_ms = p95_ms;
+        entry.max_ms = round_tenth_ms(entry.max_ms.max(rounded_ms));
+        entry.last_ms = rounded_ms;
+        entry.last_payload_bytes = payload_bytes;
+        if is_slow {
+            entry.slow_calls = entry.slow_calls.saturating_add(1);
+            self.slow_calls = self.slow_calls.saturating_add(1);
+            if self.recent_slow_calls.len() >= MAX_MCP_SLOW_CALLS {
+                self.recent_slow_calls.remove(0);
+            }
+            self.recent_slow_calls.push(McpSlowCall {
+                ts_ms: now.timestamp_millis(),
+                tool: tool_name.to_string(),
+                duration_ms: rounded_ms,
+                payload_bytes,
+            });
+        }
+    }
+}
+
+pub type CaptureActiveOptionsCallback = Arc<
+    dyn Fn(bool) -> Result<(shared_types::ContextSnapshot, Option<CapturedFrame>)> + Send + Sync,
+>;
+
+pub type VisibleSummaryCallback =
+    Arc<dyn Fn() -> Vec<shared_types::VisibleWindowSummary> + Send + Sync>;
+
 pub type CaptureWindowCallback = Arc<
     dyn Fn(WindowCaptureSelector) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)>
         + Send
@@ -72,6 +217,12 @@ pub fn list_visible_windows_with_privacy(
         .filter(|w| {
             context_engine::PrivacyGuard::check(&w.to_active_window_info(), privacy).is_none()
         })
+        .map(|mut w| {
+            if let Some(ref url) = w.url {
+                w.url = Some(shared_types::redact::redact_url(url));
+            }
+            w
+        })
         .collect())
 }
 
@@ -85,8 +236,8 @@ pub fn capture_window_with_privacy(
 ) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)> {
     let active = perception::window::inspect_focused_window_basic();
     let capturer = DefaultScreenCapturer {
-        max_dimension: 2048,
-        jpeg_quality: 90,
+        max_dimension: 1440,
+        jpeg_quality: 80,
         snapshot_dir,
         max_saved_files: usize::MAX,
     };
@@ -95,27 +246,36 @@ pub fn capture_window_with_privacy(
     })?;
 
     match outcome {
-        WindowCaptureOutcome::Blocked { window, reason } => Ok((
-            TargetedWindowCaptureResult {
-                window,
-                timestamp: Utc::now(),
-                ocr_text: String::new(),
-                screenshot_path: None,
-                screenshot_mime: None,
-                screenshot_width: None,
-                screenshot_height: None,
-                redacted: true,
-                redaction_reason: Some(reason),
-            },
-            None,
-        )),
-        WindowCaptureOutcome::Captured { window, frame } => {
+        WindowCaptureOutcome::Blocked { mut window, reason } => {
+            window.window_title = "[redacted]".to_string();
+            window.url = None;
+            Ok((
+                TargetedWindowCaptureResult {
+                    window,
+                    timestamp: Utc::now(),
+                    ocr_text: String::new(),
+                    screenshot_path: None,
+                    screenshot_mime: None,
+                    screenshot_width: None,
+                    screenshot_height: None,
+                    redacted: true,
+                    redaction_reason: Some(reason),
+                },
+                None,
+            ))
+        }
+        WindowCaptureOutcome::Captured { mut window, frame } => {
+            if let Some(ref url) = window.url {
+                window.url = Some(shared_types::redact::redact_url(url));
+            }
             let ocr_text = if enable_ocr && selector.run_ocr {
                 let ocr = DefaultOcrEngine;
-                ocr.extract_text(&frame.bytes)
+                let raw = ocr
+                    .extract_text(&frame.bytes)
                     .ok()
                     .flatten()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                shared_types::redact::redact_secrets_and_pii(&raw)
             } else {
                 String::new()
             };
@@ -143,17 +303,32 @@ const MAX_CARD_ACTIONS: usize = 16;
 const MAX_WS_CONNECTIONS: usize = 32;
 pub(crate) const MAX_WS_FRAME_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_WS_MESSAGE_BYTES: usize = 512 * 1024;
+const VISIBLE_WINDOWS_CACHE_TTL: Duration = Duration::from_secs(2);
+const DEFAULT_MCP_MAX_TEXT_CHARS: usize = 6_000;
+const MAX_MCP_TEXT_CHARS: usize = 20_000;
+
+type VisibleWindowsCache = Arc<RwLock<Option<(std::time::Instant, Vec<VisibleWindowInfo>)>>>;
 
 #[derive(Clone)]
 pub struct BusServerState {
-    pub token: String,
+    /// Live rotatable MCP bearer token (`mcp-token` file). Grants access ONLY to
+    /// `/mcp` and legacy context/card/WS endpoints — NEVER to `/api/v1/*` host-control routes.
+    pub token: Arc<RwLock<String>>,
+    /// Dedicated ephemeral 256-bit host-control token for `/api/v1/*` master endpoints.
+    /// Kept strictly in-memory and distinct from `mcp-token` so external MCP clients
+    /// cannot register arbitrary tools, type keystrokes, or acquire audio leases.
+    pub host_token: String,
     pub store: Arc<ContextStore>,
     pub cards: Arc<RwLock<Vec<HudCard>>>,
     pub events_tx: broadcast::Sender<HudEvent>,
     pub on_capture: CaptureCallback,
+    pub on_capture_with_ocr: Option<CaptureActiveOptionsCallback>,
     pub on_list_windows: ListWindowsCallback,
+    pub on_visible_summary: Option<VisibleSummaryCallback>,
     pub on_capture_window: CaptureWindowCallback,
+    pub(crate) visible_windows_cache: VisibleWindowsCache,
     pub clips_dir: Arc<RwLock<Option<String>>>,
+    pub mcp_usage: Arc<RwLock<McpUsageStats>>,
     pub tool_registry: Arc<hud_sdk::ToolRegistry>,
     pub tool_tokens: Arc<hud_sdk::ToolTokenStore>,
     pub transcription_leases: Arc<hud_sdk::TranscriptionLeaseManager>,
@@ -209,14 +384,19 @@ impl BusServerState {
             .join("tools");
 
         Self {
-            token,
+            token: Arc::new(RwLock::new(token)),
+            host_token: crate::secrets::generate_random_hex_token(),
             store,
             cards,
             events_tx,
             on_capture: capture_cb,
+            on_capture_with_ocr: None,
             on_list_windows: default_list_windows_cb,
+            on_visible_summary: None,
             on_capture_window: default_capture_window_cb,
+            visible_windows_cache: Arc::new(RwLock::new(None)),
             clips_dir: Arc::new(RwLock::new(None)),
+            mcp_usage: Arc::new(RwLock::new(McpUsageStats::default())),
             tool_registry: Arc::new(hud_sdk::ToolRegistry::new(default_tools_dir)),
             tool_tokens: Arc::new(hud_sdk::ToolTokenStore::new()),
             transcription_leases: Arc::new(hud_sdk::TranscriptionLeaseManager::new()),
@@ -226,8 +406,26 @@ impl BusServerState {
         }
     }
 
+    pub fn with_shared_token(mut self, token: Arc<RwLock<String>>) -> Self {
+        self.token = token;
+        self
+    }
+
+    pub fn current_token(&self) -> String {
+        self.token.read().clone()
+    }
+
+    pub fn rotate_token(&self, new_token: String) {
+        *self.token.write() = new_token;
+    }
+
     pub fn with_clips_dir(mut self, clips_dir: Arc<RwLock<Option<String>>>) -> Self {
         self.clips_dir = clips_dir;
+        self
+    }
+
+    pub fn with_mcp_usage(mut self, mcp_usage: Arc<RwLock<McpUsageStats>>) -> Self {
+        self.mcp_usage = mcp_usage;
         self
     }
 
@@ -238,6 +436,22 @@ impl BusServerState {
     ) -> Self {
         self.on_list_windows = on_list_windows;
         self.on_capture_window = on_capture_window;
+        self
+    }
+
+    pub fn with_active_capture_with_ocr(
+        mut self,
+        on_capture_with_ocr: CaptureActiveOptionsCallback,
+    ) -> Self {
+        self.on_capture_with_ocr = Some(on_capture_with_ocr);
+        self
+    }
+
+    pub fn with_visible_summary_callback(
+        mut self,
+        on_visible_summary: VisibleSummaryCallback,
+    ) -> Self {
+        self.on_visible_summary = Some(on_visible_summary);
         self
     }
 
@@ -380,8 +594,17 @@ async fn check_host_header(req: Request, next: Next) -> Response {
         if !is_allowed_host_header(host) {
             return (StatusCode::FORBIDDEN, "forbidden host").into_response();
         }
+        return next.run(req).await;
     }
-    next.run(req).await
+    if let Some(authority) = req.uri().authority() {
+        if let Ok(hv) = axum::http::HeaderValue::from_str(authority.as_str()) {
+            if is_allowed_host_header(&hv) {
+                return next.run(req).await;
+            }
+        }
+        return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+    }
+    (StatusCode::BAD_REQUEST, "missing host header").into_response()
 }
 
 fn truncate_chars(s: &mut String, max_chars: usize) {
@@ -443,6 +666,8 @@ pub fn build_router(state: BusServerState) -> Router {
         .route("/api/context/history", get(get_context_history_handler))
         .route("/api/cards", get(list_cards_handler).post(push_card_handler))
         .route("/api/cards/{id}", delete(delete_card_handler))
+        .route("/api/mcp/stats", get(get_mcp_stats_handler))
+        .route("/api/perf", get(get_perf_handler))
         .route("/mcp", post(mcp_handler))
         .route("/ws", get(ws_handler))
         .merge(crate::tools_api::tool_api_router())
@@ -529,11 +754,187 @@ pub(crate) fn strip_snapshot_thumb(mut snap: ContextSnapshot) -> ContextSnapshot
     snap
 }
 
+fn lean_snapshot_text(snap: &ContextSnapshot, max_chars: usize) -> (String, bool) {
+    if snap.redacted || max_chars == 0 {
+        return (String::new(), false);
+    }
+    let source = if !snap.combined_text.trim().is_empty() {
+        snap.combined_text.as_str()
+    } else if let Some(ax) = snap.ax_text.as_deref().filter(|s| !s.trim().is_empty()) {
+        ax
+    } else {
+        snap.ocr_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_default()
+    };
+    let mut cleaned_lines: Vec<&str> = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("active app:")
+            || lower.starts_with("window:")
+            || lower.starts_with("url:")
+        {
+            continue;
+        }
+        cleaned_lines.push(line);
+    }
+    let cleaned = cleaned_lines.join("\n");
+    let trimmed = cleaned.trim();
+    let mut chars = trimmed.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        (format!("{}…", taken.trim_end()), true)
+    } else {
+        (taken, false)
+    }
+}
+
+fn lean_snapshot_json(snap: &ContextSnapshot, max_text_chars: usize) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(snap.id));
+    obj.insert("timestamp".into(), json!(snap.timestamp));
+    obj.insert("appName".into(), json!(snap.window.app_name));
+    obj.insert("windowTitle".into(), json!(snap.window.window_title));
+    if let Some(url) = snap.window.url.as_deref().filter(|u| !u.trim().is_empty()) {
+        obj.insert("url".into(), json!(url));
+    }
+    if let Some(label) = snap
+        .window
+        .context_label
+        .as_deref()
+        .filter(|l| !l.trim().is_empty())
+    {
+        obj.insert("contextLabel".into(), json!(label));
+    }
+    if snap.redacted {
+        obj.insert("redacted".into(), json!(true));
+        if let Some(reason) = snap.redaction_reason.as_deref() {
+            obj.insert("redactionReason".into(), json!(reason));
+        }
+        return Value::Object(obj);
+    }
+    if let Some(path) = snap.screenshot_path.as_deref() {
+        obj.insert("screenshotPath".into(), json!(path));
+    }
+    if let Some(w) = snap.screenshot_width {
+        obj.insert("screenshotWidth".into(), json!(w));
+    }
+    if let Some(h) = snap.screenshot_height {
+        obj.insert("screenshotHeight".into(), json!(h));
+    }
+    let (text, truncated) = lean_snapshot_text(snap, max_text_chars);
+    if !text.is_empty() {
+        obj.insert("text".into(), json!(text));
+    }
+    if truncated {
+        obj.insert("textTruncated".into(), json!(true));
+    }
+    Value::Object(obj)
+}
+
+fn lean_history_item_json(snap: &ContextSnapshot) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(snap.id));
+    obj.insert("timestamp".into(), json!(snap.timestamp));
+    obj.insert("appName".into(), json!(snap.window.app_name));
+    obj.insert("windowTitle".into(), json!(snap.window.window_title));
+    if let Some(url) = snap.window.url.as_deref().filter(|u| !u.trim().is_empty()) {
+        obj.insert("url".into(), json!(url));
+    }
+    if let Some(label) = snap
+        .window
+        .context_label
+        .as_deref()
+        .filter(|l| !l.trim().is_empty())
+    {
+        obj.insert("contextLabel".into(), json!(label));
+    }
+    if snap.redacted {
+        obj.insert("redacted".into(), json!(true));
+        obj.insert("excerpt".into(), json!("[Redacted by PrivacyGuard]"));
+    } else {
+        let excerpt = context_engine::clean_screen_excerpt(&snap.combined_text, 220);
+        if !excerpt.is_empty() {
+            obj.insert("excerpt".into(), json!(excerpt));
+        }
+        if let Some(path) = snap.screenshot_path.as_deref() {
+            obj.insert("screenshotPath".into(), json!(path));
+            obj.insert("hasScreenshot".into(), json!(true));
+        }
+    }
+    Value::Object(obj)
+}
+
+fn lean_transcript_json(seg: &shared_types::TranscriptSegment) -> Value {
+    json!({
+        "id": seg.id,
+        "timestamp": seg.timestamp,
+        "speaker": seg.display_speaker(),
+        "text": seg.text,
+    })
+}
+
+fn lean_visible_window_json(w: &VisibleWindowInfo) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("windowId".into(), json!(w.window_id));
+    obj.insert("appName".into(), json!(w.app_name));
+    obj.insert("windowTitle".into(), json!(w.window_title));
+    if let Some(url) = w.url.as_deref().filter(|u| !u.trim().is_empty()) {
+        obj.insert("url".into(), json!(url));
+    }
+    if let Some(disp) = w.display_name.as_deref().filter(|d| !d.trim().is_empty()) {
+        obj.insert("displayName".into(), json!(disp));
+    }
+    obj.insert("isPrimaryDisplay".into(), json!(w.is_primary_display));
+    if w.is_focused {
+        obj.insert("isFocused".into(), json!(true));
+    }
+    obj.insert("width".into(), json!(w.width));
+    obj.insert("height".into(), json!(w.height));
+    Value::Object(obj)
+}
+
+fn lean_targeted_capture_json(result: &TargetedWindowCaptureResult, max_text_chars: usize) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("window".into(), lean_visible_window_json(&result.window));
+    obj.insert("timestamp".into(), json!(result.timestamp));
+    if result.redacted {
+        obj.insert("redacted".into(), json!(true));
+        if let Some(reason) = result.redaction_reason.as_deref() {
+            obj.insert("redactionReason".into(), json!(reason));
+        }
+        return Value::Object(obj);
+    }
+    if let Some(path) = result.screenshot_path.as_deref() {
+        obj.insert("screenshotPath".into(), json!(path));
+    }
+    if let Some(w) = result.screenshot_width {
+        obj.insert("screenshotWidth".into(), json!(w));
+    }
+    if let Some(h) = result.screenshot_height {
+        obj.insert("screenshotHeight".into(), json!(h));
+    }
+    let trimmed = result.ocr_text.trim();
+    if !trimmed.is_empty() && max_text_chars > 0 {
+        let mut chars = trimmed.chars();
+        let taken: String = chars.by_ref().take(max_text_chars).collect();
+        if chars.next().is_some() {
+            obj.insert("ocrText".into(), json!(format!("{}…", taken.trim_end())));
+            obj.insert("textTruncated".into(), json!(true));
+        } else {
+            obj.insert("ocrText".into(), json!(taken));
+        }
+    }
+    Value::Object(obj)
+}
+
 async fn get_context_handler(
     State(state): State<BusServerState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !check_auth(&headers, None, &state.token) {
+    if !check_auth(&headers, None, &state.current_token()) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
     Json(json!({
@@ -553,7 +954,7 @@ async fn get_context_history_handler(
     headers: HeaderMap,
     Query(q): Query<HistoryQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&headers, None, &state.token) {
+    if !check_auth(&headers, None, &state.current_token()) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
     let limit = q.limit.unwrap_or(10).min(50);
@@ -574,7 +975,7 @@ async fn list_cards_handler(
     State(state): State<BusServerState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !check_auth(&headers, None, &state.token) {
+    if !check_auth(&headers, None, &state.current_token()) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
     let cards = state.cards.read().clone();
@@ -598,7 +999,7 @@ async fn push_card_handler(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> impl IntoResponse {
-    if !check_auth(&headers, None, &state.token) {
+    if !check_auth(&headers, None, &state.current_token()) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
     let body: PushCardBody = match serde_json::from_slice(&raw_body) {
@@ -640,7 +1041,7 @@ async fn delete_card_handler(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    if !check_auth(&headers, None, &state.token) {
+    if !check_auth(&headers, None, &state.current_token()) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
     let removed = state.dismiss_card(&id);
@@ -663,7 +1064,7 @@ async fn ws_handler(
             return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
         }
     }
-    if !check_auth(&headers, q.token.as_deref(), &state.token) {
+    if !check_auth(&headers, q.token.as_deref(), &state.current_token()) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     let Ok(permit) = state.ws_conn_limit.clone().try_acquire_owned() else {
@@ -783,8 +1184,32 @@ struct JsonRpcResponse {
 fn mcp_server_instructions() -> String {
     let app = shared_types::brand::APP_NAME;
     format!(
-        "{app} continuously observes the user's desktop windows across all displays, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'the landing page', 'this bug', 'look at this', 'the UI'), a window open side-by-side or on another monitor, a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call {app} MCP tools instead of asking the user to paste context manually:\n- `list_visible_windows`: list all non-redacted visible windows across all displays (great when the user is chatting in Orca/an IDE while looking at Chrome or another app on a second window/monitor).\n- `capture_screen`: take a fresh screenshot right now — pass optional `windowId`, `appName`, or `title` to capture a specific non-focused window (like Chrome) without switching the user's focus, or omit them to capture the active window.\n- `get_current_context`: active app, title, URL, extracted Accessibility/OCR text, recent transcripts, and screenshot path.\n- `get_timeline`: chronological recent app/tab switches and spoken turns.\n- `search_memory`: full-text search across past screens and transcripts.\n- `get_transcript_window`: recent diarized call/recording quotes.\n- `get_snapshot_frame`: fetch a specific historical keyframe image returned by `search_memory` or `get_timeline`.\n- `push_hud_card` / `update_hud_card`: post concise floating updates to the user's HUD overlay."
+        "{app} continuously observes the user's desktop windows across all displays, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'the landing page', 'this bug', 'look at this', 'the UI'), a window open side-by-side or on another monitor, a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call {app} MCP tools instead of asking the user to paste context manually:\n- `get_current_context`: fast snapshot of active app, title, URL, deduplicated screen text, recent transcripts, screenshot path, and `otherVisibleWindows`; pass `includeImage: true` to attach the latest saved screenshot immediately.\n- `capture_screen`: take a fresh live screenshot right now (returns JPEG image by default; skips slow OCR unless `runOcr: true` or `includeImage: false`) — pass optional `windowId`, `appName`, or `title` to capture a specific non-focused window (like Chrome) without switching focus.\n- `list_visible_windows`: list all non-redacted visible windows across all displays (great for picking a `windowId` when the user is chatting in Orca/an IDE while looking at Chrome or another app).\n- `get_timeline`: chronological recent app/tab switches and spoken turns.\n- `search_memory`: full-text search across past screens and transcripts.\n- `get_transcript_window`: recent diarized call/recording quotes.\n- `get_snapshot_frame`: fetch a specific historical keyframe image returned by `search_memory` or `get_timeline`.\n- `push_hud_card` / `update_hud_card`: post concise floating updates to the user's HUD overlay."
     )
+}
+
+async fn get_mcp_stats_handler(
+    State(state): State<BusServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_auth(&headers, None, &state.current_token()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    Json(state.mcp_usage.read().clone()).into_response()
+}
+
+async fn get_perf_handler(
+    State(state): State<BusServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_auth(&headers, None, &state.current_token()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    let report = PipelinePerfReport {
+        context_pipeline: context_engine::global_pipeline_perf().snapshot(),
+        mcp: state.mcp_usage.read().clone(),
+    };
+    Json(report).into_response()
 }
 
 async fn mcp_handler(
@@ -792,7 +1217,7 @@ async fn mcp_handler(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> impl IntoResponse {
-    if !check_auth(&headers, None, &state.token) {
+    if !check_auth(&headers, None, &state.current_token()) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
 
@@ -815,21 +1240,57 @@ async fn mcp_handler(
     };
 
     let result = match req.method.as_str() {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {
-                "tools": {},
-                "resources": {}
-            },
-            "serverInfo": {
-                "name": shared_types::brand::MCP_SERVER_NAME,
-                "version": env!("CARGO_PKG_VERSION")
-            },
-            "instructions": mcp_server_instructions()
-        })),
+        "initialize" => {
+            if let Some(client_name) = req
+                .params
+                .pointer("/clientInfo/name")
+                .and_then(Value::as_str)
+            {
+                state.mcp_usage.write().record_client(client_name);
+            }
+            Ok(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": {},
+                    "resources": {}
+                },
+                "serverInfo": {
+                    "name": shared_types::brand::MCP_SERVER_NAME,
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "instructions": mcp_server_instructions()
+            }))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
-        "tools/call" => handle_mcp_tool_call(&state, &req.params).await,
+        "tools/call" => {
+            let tool_name = req
+                .params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let started = std::time::Instant::now();
+            let res = handle_mcp_tool_call(&state, &req.params).await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if let Ok(ref val) = res {
+                if let Some(name) = tool_name {
+                    let payload_bytes = serde_json::to_vec(val).map(|b| b.len()).unwrap_or(0);
+                    state
+                        .mcp_usage
+                        .write()
+                        .record_tool_call_with_metrics(&name, elapsed_ms, payload_bytes);
+                    if elapsed_ms >= MCP_SLOW_CALL_THRESHOLD_MS {
+                        tracing::warn!(
+                            tool = %name,
+                            duration_ms = round_tenth_ms(elapsed_ms),
+                            payload_bytes,
+                            "Slow MCP tool call"
+                        );
+                    }
+                }
+            }
+            res
+        }
         "resources/list" => Ok(json!({
             "resources": [
                 {
@@ -870,15 +1331,26 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "get_current_context",
-            "description": "Returns the latest observed screen context snapshot (active app, window title, URL, extracted Accessibility/OCR text, recent voice transcripts, and screenshot file path).",
+            "description": "Returns a concise snapshot of the latest observed screen context (active app, window title, URL, deduplicated text, screenshot file path, recent transcripts, and other visible windows). Pass `includeImage: true` to attach the latest saved screenshot image immediately without waiting for a fresh capture.",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "includeImage": {
+                        "type": "boolean",
+                        "description": "Attach the latest saved screenshot image block if available and non-redacted (default false)."
+                    },
+                    "maxTextChars": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 20000,
+                        "description": "Maximum characters of screen text to include (default 6000)."
+                    }
+                }
             }
         },
         {
             "name": "list_visible_windows",
-            "description": "Lists all visible, non-minimized, non-redacted application windows across all connected displays (ordered front-to-back). Use this when the user is chatting in an IDE/Orca while referring to another open window (e.g. Chrome, Simulator, Figma) on the same or another monitor.",
+            "description": "Lists all visible, non-minimized, non-redacted application windows across all connected displays (ordered front-to-back, cached briefly for fast lookup). Use this when the user is chatting in an IDE/Orca while referring to another open window (e.g. Chrome, Simulator, Figma) on the same or another monitor.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -894,13 +1366,17 @@ fn mcp_tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 100
+                    },
+                    "forceRefresh": {
+                        "type": "boolean",
+                        "description": "Bypass the short 2s window-list cache (default false)."
                     }
                 }
             }
         },
         {
             "name": "capture_screen",
-            "description": "Captures a fresh screenshot and text right now and returns both structured metadata and the JPEG image. By default captures the active window; pass optional `windowId`, `appName`, or `title` (from `list_visible_windows`) to capture any visible non-focused window across any display without stealing focus (always respecting Privacy Guard).",
+            "description": "Captures a fresh screenshot right now and returns compact metadata plus the JPEG image. By default captures the active window; pass optional `windowId`, `appName`, or `title` (from `list_visible_windows`) to capture any visible non-focused window across any display without stealing focus (always respecting Privacy Guard). OCR is skipped by default when `includeImage: true` for speed; pass `runOcr: true` if you also need extracted OCR text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -922,14 +1398,14 @@ fn mcp_tool_definitions() -> Value {
                     },
                     "runOcr": {
                         "type": "boolean",
-                        "description": "Whether to run on-device OCR on targeted window captures (default true)."
+                        "description": "Whether to run on-device OCR (defaults to false when includeImage is true, true when includeImage is false)."
                     }
                 }
             }
         },
         {
             "name": "list_context_history",
-            "description": "Lists recent diffed screen context snapshots and recent spoken voice transcripts.",
+            "description": "Lists compact summaries of recent diffed screen snapshots (with snapshot IDs for `get_snapshot_frame`) and recent spoken voice transcripts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1054,14 +1530,91 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
 
     match name {
         "get_current_context" => {
-            let payload = json!({
-                "snapshot": state.store.latest_snapshot().map(strip_snapshot_thumb),
-                "recentTranscripts": state.store.recent_transcripts(10),
-                "latestJsonPath": state.store.latest_json_path(),
-            });
-            Ok(json!({
-                "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
-            }))
+            let include_image = args
+                .get("includeImage")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let max_text_chars = args
+                .get("maxTextChars")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as usize).clamp(200, MAX_MCP_TEXT_CHARS))
+                .unwrap_or(DEFAULT_MCP_MAX_TEXT_CHARS);
+
+            let latest = state.store.latest_snapshot();
+            let active_app_lower = latest
+                .as_ref()
+                .map(|s| s.window.app_name.to_lowercase())
+                .unwrap_or_default();
+            let active_title_lower = latest
+                .as_ref()
+                .map(|s| s.window.window_title.to_lowercase())
+                .unwrap_or_default();
+
+            let transcripts: Vec<Value> = state
+                .store
+                .recent_transcripts(8)
+                .iter()
+                .map(lean_transcript_json)
+                .collect();
+
+            let mut payload = serde_json::Map::new();
+            payload.insert(
+                "snapshot".into(),
+                latest
+                    .as_ref()
+                    .map(|s| lean_snapshot_json(s, max_text_chars))
+                    .unwrap_or(Value::Null),
+            );
+            payload.insert("recentTranscripts".into(), json!(transcripts));
+
+            if let Some(ref summary_cb) = state.on_visible_summary {
+                let others: Vec<Value> = summary_cb()
+                    .into_iter()
+                    .filter(|w| {
+                        !(w.app_name.to_lowercase() == active_app_lower
+                            && w.window_title.to_lowercase() == active_title_lower)
+                    })
+                    .take(8)
+                    .map(|w| {
+                        json!({
+                            "appName": w.app_name,
+                            "windowTitle": w.window_title,
+                        })
+                    })
+                    .collect();
+                if !others.is_empty() {
+                    payload.insert("otherVisibleWindows".into(), json!(others));
+                }
+            }
+
+            let mut content = vec![json!({
+                "type": "text",
+                "text": serde_json::to_string(&Value::Object(payload)).unwrap_or_default()
+            })];
+
+            if include_image {
+                if let Some(ref snap) = latest {
+                    if !snap.redacted {
+                        if let Some(path) = snap.screenshot_path.as_deref() {
+                            if let Ok(bytes) = tokio::fs::read(path).await {
+                                use base64::Engine;
+                                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                let mime = snap
+                                    .screenshot_mime
+                                    .clone()
+                                    .unwrap_or_else(|| "image/jpeg".to_string());
+                                content.push(json!({
+                                    "type": "image",
+                                    "data": b64,
+                                    "mimeType": mime
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(json!({ "content": content }))
         }
         "list_visible_windows" => {
             let app_filter = args
@@ -1081,13 +1634,38 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .and_then(|v| v.as_u64())
                 .unwrap_or(25)
                 .clamp(1, 100) as usize;
-            let cb = state.on_list_windows.clone();
-            let windows = tokio::task::spawn_blocking(move || cb())
-                .await
-                .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows join error: {e}") }))?
-                .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows failed: {e}") }))?;
+            let force_refresh = args
+                .get("forceRefresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
-            let filtered: Vec<VisibleWindowInfo> = windows
+            let cached = if !force_refresh {
+                let guard = state.visible_windows_cache.read();
+                guard.as_ref().and_then(|(ts, wins)| {
+                    if ts.elapsed() <= VISIBLE_WINDOWS_CACHE_TTL {
+                        Some(wins.clone())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            let windows = if let Some(wins) = cached {
+                wins
+            } else {
+                let cb = state.on_list_windows.clone();
+                let fresh = tokio::task::spawn_blocking(move || cb())
+                    .await
+                    .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows join error: {e}") }))?
+                    .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows failed: {e}") }))?;
+                *state.visible_windows_cache.write() =
+                    Some((std::time::Instant::now(), fresh.clone()));
+                fresh
+            };
+
+            let filtered: Vec<Value> = windows
                 .into_iter()
                 .filter(|w| {
                     if let Some(ref af) = app_filter {
@@ -1105,6 +1683,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     true
                 })
                 .take(limit)
+                .map(|w| lean_visible_window_json(&w))
                 .collect();
 
             let payload = json!({
@@ -1120,6 +1699,10 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("includeImage")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let run_ocr = args
+                .get("runOcr")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!include_image);
             let selector = WindowCaptureSelector {
                 window_id: args
                     .get("windowId")
@@ -1133,10 +1716,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     .get("title")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
-                run_ocr: args
-                    .get("runOcr")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
+                run_ocr,
             };
             let _capture_permit = state
                 .capture_lock
@@ -1151,9 +1731,10 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     .map_err(|e| json!({ "code": -32603, "message": format!("targeted capture join error: {e}") }))?
                     .map_err(|e| json!({ "code": -32603, "message": format!("targeted capture failed: {e}") }))?;
 
+                let meta = lean_targeted_capture_json(&result, DEFAULT_MCP_MAX_TEXT_CHARS);
                 let mut content = vec![json!({
                     "type": "text",
-                    "text": serde_json::to_string(&result).unwrap_or_default()
+                    "text": serde_json::to_string(&meta).unwrap_or_default()
                 })];
                 if include_image && !result.redacted {
                     if let Some(f) = frame {
@@ -1167,19 +1748,27 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 return Ok(json!({ "content": content }));
             }
 
-            let cb = state.on_capture.clone();
-            let capture_res = tokio::task::spawn_blocking(move || cb())
-                .await
-                .map_err(|e| json!({ "code": -32603, "message": format!("capture join error: {e}") }))?
-                .map_err(|e| json!({ "code": -32603, "message": format!("capture failed: {e}") }))?;
+            let capture_res = if let Some(ref cb_opts) = state.on_capture_with_ocr {
+                let cb = cb_opts.clone();
+                tokio::task::spawn_blocking(move || cb(run_ocr))
+                    .await
+                    .map_err(|e| json!({ "code": -32603, "message": format!("capture join error: {e}") }))?
+                    .map_err(|e| json!({ "code": -32603, "message": format!("capture failed: {e}") }))?
+            } else {
+                let cb = state.on_capture.clone();
+                tokio::task::spawn_blocking(move || cb())
+                    .await
+                    .map_err(|e| json!({ "code": -32603, "message": format!("capture join error: {e}") }))?
+                    .map_err(|e| json!({ "code": -32603, "message": format!("capture failed: {e}") }))?
+            };
 
             let (snapshot, frame) = capture_res;
-            let light_snapshot = strip_snapshot_thumb(snapshot);
+            let meta = lean_snapshot_json(&snapshot, DEFAULT_MCP_MAX_TEXT_CHARS);
             let mut content = vec![json!({
                 "type": "text",
-                "text": serde_json::to_string(&light_snapshot).unwrap_or_default()
+                "text": serde_json::to_string(&meta).unwrap_or_default()
             })];
-            if include_image {
+            if include_image && !snapshot.redacted {
                 if let Some(f) = frame {
                     content.push(json!({
                         "type": "image",
@@ -1196,15 +1785,21 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .and_then(|v| v.as_u64())
                 .unwrap_or(10)
                 .min(30) as usize;
-            let snapshots: Vec<ContextSnapshot> = state
+            let snapshots: Vec<Value> = state
                 .store
                 .list_snapshots(limit)
-                .into_iter()
-                .map(strip_snapshot_thumb)
+                .iter()
+                .map(lean_history_item_json)
+                .collect();
+            let transcripts: Vec<Value> = state
+                .store
+                .recent_transcripts(limit)
+                .iter()
+                .map(lean_transcript_json)
                 .collect();
             let payload = json!({
                 "snapshots": snapshots,
-                "transcripts": state.store.recent_transcripts(limit),
+                "transcripts": transcripts,
             });
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
@@ -1381,25 +1976,28 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             if snap.redacted {
                 return Err(json!({ "code": -32602, "message": "snapshot was redacted by PrivacyGuard" }));
             }
-            let light = strip_snapshot_thumb(snap.clone());
+            let meta = lean_snapshot_json(&snap, DEFAULT_MCP_MAX_TEXT_CHARS);
             let mut content = vec![json!({
                 "type": "text",
-                "text": serde_json::to_string(&light).unwrap_or_default()
+                "text": serde_json::to_string(&meta).unwrap_or_default()
             })];
             if include_image {
                 if let Some(path) = snap.screenshot_path.as_deref() {
-                    if let Ok(bytes) = tokio::fs::read(path).await {
-                        use base64::Engine;
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                        let mime = snap
-                            .screenshot_mime
-                            .clone()
-                            .unwrap_or_else(|| "image/jpeg".to_string());
-                        content.push(json!({
-                            "type": "image",
-                            "data": b64,
-                            "mimeType": mime
-                        }));
+                    if let Some(safe_path) = resolve_allowed_snapshot_frame_path(path, &state.store)
+                    {
+                        if let Ok(bytes) = tokio::fs::read(&safe_path).await {
+                            use base64::Engine;
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            let mime = snap
+                                .screenshot_mime
+                                .clone()
+                                .unwrap_or_else(|| "image/jpeg".to_string());
+                            content.push(json!({
+                                "type": "image",
+                                "data": b64,
+                                "mimeType": mime
+                            }));
+                        }
                     }
                 }
             }
@@ -1463,6 +2061,48 @@ fn handle_mcp_resource_read(state: &BusServerState, params: &Value) -> Result<Va
             }))
         }
         _ => Err(json!({ "code": -32602, "message": format!("Unknown resource URI: {uri}") })),
+    }
+}
+
+/// Ensures `get_snapshot_frame` only reads canonical image files contained inside the store's
+/// snapshot directories (`frames_dir`, `latest_json_path` parent, or cache `snapshots/`),
+/// preventing symlink or DB-tampering path traversal reads of arbitrary local files.
+fn resolve_allowed_snapshot_frame_path(
+    raw_path: &str,
+    store: &ContextStore,
+) -> Option<std::path::PathBuf> {
+    let candidate = std::fs::canonicalize(raw_path).ok()?;
+    if !candidate.is_file() {
+        return None;
+    }
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+        return None;
+    }
+    let mut allowed_roots = Vec::with_capacity(3);
+    if let Ok(p) = std::fs::canonicalize(store.frames_dir()) {
+        allowed_roots.push(p);
+    }
+    if let Some(parent) = store.latest_json_path().parent() {
+        if let Ok(p) = std::fs::canonicalize(parent) {
+            allowed_roots.push(p);
+        }
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        let snap_dir = cache
+            .join(shared_types::brand::APP_SLUG)
+            .join("snapshots");
+        if let Ok(p) = std::fs::canonicalize(snap_dir) {
+            allowed_roots.push(p);
+        }
+    }
+    if allowed_roots.iter().any(|root| candidate.starts_with(root)) {
+        Some(candidate)
+    } else {
+        None
     }
 }
 
@@ -1536,9 +2176,29 @@ pub fn validate_webhook_url(raw: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+fn scrub_json_strings(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            *s = shared_types::redact::redact_secrets_and_pii(s);
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                scrub_json_strings(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Sends an outbound JSON webhook payload (used by trigger rules or card action buttons).
 /// Pins validated DNS resolution results onto the HTTP client to eliminate DNS-rebinding TOCTOU.
-pub async fn fire_webhook(url: &str, payload: Value) -> Result<u16> {
+pub async fn fire_webhook(url: &str, mut payload: Value) -> Result<u16> {
+    scrub_json_strings(&mut payload);
     let parsed = validate_webhook_url(url)?;
     let resp = if let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default())
     {
@@ -1674,7 +2334,14 @@ mod tests {
         let init_resp: Value = client
             .post(format!("{base}/mcp"))
             .bearer_auth("test-secret-token")
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "clientInfo": { "name": "antigravity", "version": "1.0.0" }
+                }
+            }))
             .send()
             .await
             .unwrap()
@@ -1689,6 +2356,22 @@ mod tests {
         assert!(instructions.contains("search_memory"));
         assert!(instructions.contains("get_timeline"));
         assert!(instructions.contains("list_visible_windows"));
+
+        // Verify live MCP usage stats tracked the client and tool calls
+        let stats: McpUsageStats = client
+            .get(format!("{base}/api/mcp/stats"))
+            .bearer_auth("test-secret-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stats.total_calls, 2);
+        assert_eq!(stats.last_tool.as_deref(), Some("update_hud_card"));
+        assert_eq!(stats.tool_counts.get("push_hud_card"), Some(&1));
+        assert_eq!(stats.tool_counts.get("update_hud_card"), Some(&1));
+        assert_eq!(stats.connected_clients, vec!["antigravity".to_string()]);
 
         // 5. List tools & read resources
         let tools_resp: Value = client
@@ -1814,6 +2497,41 @@ mod tests {
         assert!(is_allowed_host_header(&HeaderValue::from_static("[::1]:47291")));
         assert!(!is_allowed_host_header(&HeaderValue::from_static("evil.rebind.example:47291")));
         assert!(!is_allowed_host_header(&HeaderValue::from_static("localhost.evil.com")));
+    }
+
+    #[tokio::test]
+    async fn host_header_middleware_rejects_missing_and_rebound_hosts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let store = Arc::new(ContextStore::default());
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, _rx) = broadcast::channel(8);
+        let state = BusServerState::new("tok".to_string(), store, cards, tx, None);
+        let (addr, handle) = start_local_server(0, state).await.expect("start server");
+
+        // HTTP/1.0 request without Host header must be rejected (400 Bad Request)
+        let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s1.write_all(b"GET /health HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut buf1 = String::new();
+        s1.read_to_string(&mut buf1).await.unwrap();
+        assert!(
+            buf1.starts_with("HTTP/1.0 400") || buf1.starts_with("HTTP/1.1 400"),
+            "expected 400 for missing Host header, got: {buf1}"
+        );
+
+        // Request with spoofed Host header must be rejected (403 Forbidden)
+        let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s2.write_all(b"GET /health HTTP/1.1\r\nHost: evil.rebind.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf2 = String::new();
+        s2.read_to_string(&mut buf2).await.unwrap();
+        assert!(
+            buf2.starts_with("HTTP/1.1 403"),
+            "expected 403 for rebound Host header, got: {buf2}"
+        );
+
+        handle.abort();
     }
 
     #[test]
@@ -2040,5 +2758,254 @@ mod tests {
         let meta: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(meta["window"]["windowId"], 22);
         assert_eq!(meta["ocrText"], "Open-source, local-first AI");
+    }
+
+    #[test]
+    fn scrub_json_strings_redacts_nested_secrets_for_webhooks() {
+        let mut payload = json!({
+            "event": "trigger",
+            "text": "leaked sk-proj-abcdefghijklmnopqrstuvwx123456 and Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "nested": ["normal text", "postgres://admin:supersecret@db.internal:5432/app"]
+        });
+        scrub_json_strings(&mut payload);
+        let text = payload["text"].as_str().unwrap();
+        assert!(!text.contains("sk-proj-"));
+        assert!(!text.contains("eyJhbGci"));
+        assert_eq!(payload["nested"][0].as_str().unwrap(), "normal text");
+        let db = payload["nested"][1].as_str().unwrap();
+        assert!(!db.contains("supersecret"));
+    }
+
+    #[tokio::test]
+    async fn mcp_lean_context_supports_include_image_history_summaries_and_window_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("hud-mcp-lean-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let frame_path = dir.join("latest.jpg");
+        std::fs::write(&frame_path, b"\xff\xd8\xff\xd9").unwrap();
+
+        let store = Arc::new(ContextStore::new(16, 64, dir.join("latest.json")));
+        let big_body = "Actual editor content line\n".repeat(40);
+        let snap = ContextSnapshot {
+            id: uuid::Uuid::new_v4(),
+            timestamp: Utc::now(),
+            window: shared_types::ActiveWindowInfo {
+                app_name: "Orca".into(),
+                window_title: "computer-hud".into(),
+                ..Default::default()
+            },
+            ax_text: Some(big_body.clone()),
+            ocr_text: Some(big_body.clone()),
+            combined_text: format!(
+                "Active App: Orca — computer-hud\n--- Accessibility Text ---\n{big_body}"
+            ),
+            image_hash: Some(99),
+            screenshot_path: Some(frame_path.to_string_lossy().to_string()),
+            screenshot_thumb_base64: Some("A".repeat(4096)),
+            screenshot_mime: Some("image/jpeg".into()),
+            screenshot_width: Some(1440),
+            screenshot_height: Some(900),
+            recent_transcripts: Vec::new(),
+            redacted: false,
+            redaction_reason: None,
+            watcher_summary: None,
+        };
+        store.push_snapshot(snap);
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls_cb = list_calls.clone();
+        let list_cb: ListWindowsCallback = Arc::new(move || {
+            list_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![VisibleWindowInfo {
+                window_id: 7,
+                pid: 42,
+                app_name: "Google Chrome".into(),
+                window_title: "Docs".into(),
+                width: 1440,
+                height: 900,
+                is_primary_display: true,
+                is_focused: false,
+                ..Default::default()
+            }])
+        });
+
+        let summary_cb: VisibleSummaryCallback = Arc::new(|| {
+            vec![
+                shared_types::VisibleWindowSummary {
+                    app_name: "Orca".into(),
+                    bundle_id: None,
+                    window_title: "computer-hud".into(),
+                    pid: Some(10),
+                },
+                shared_types::VisibleWindowSummary {
+                    app_name: "Google Chrome".into(),
+                    bundle_id: None,
+                    window_title: "Docs".into(),
+                    pid: Some(42),
+                },
+            ]
+        });
+
+        let last_run_ocr = Arc::new(RwLock::new(None::<bool>));
+        let last_run_ocr_cb = last_run_ocr.clone();
+        let store_cap = store.clone();
+        let cap_with_ocr: CaptureActiveOptionsCallback = Arc::new(move |run_ocr| {
+            *last_run_ocr_cb.write() = Some(run_ocr);
+            let s = store_cap.latest_snapshot().unwrap();
+            Ok((s, None))
+        });
+
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, _) = broadcast::channel(8);
+        let state = BusServerState::new("tok".to_string(), store, cards, tx, None)
+            .with_window_capture_callbacks(
+                list_cb,
+                Arc::new(|_| Err(anyhow::anyhow!("unused"))),
+            )
+            .with_visible_summary_callback(summary_cb)
+            .with_active_capture_with_ocr(cap_with_ocr);
+
+        // 1. get_current_context deduplicates text, includes otherVisibleWindows, and attaches image on includeImage: true
+        let ctx = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "get_current_context", "arguments": { "includeImage": true } }),
+        )
+        .await
+        .expect("get_current_context ok");
+        let blocks = ctx["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["type"], "image");
+        let ctx_json: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+        assert!(ctx_json["snapshot"].get("axText").is_none());
+        assert!(ctx_json["snapshot"].get("ocrText").is_none());
+        assert!(ctx_json["snapshot"].get("combinedText").is_none());
+        assert!(ctx_json["snapshot"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Actual editor content line"));
+        assert_eq!(ctx_json["otherVisibleWindows"].as_array().unwrap().len(), 1);
+        assert_eq!(ctx_json["otherVisibleWindows"][0]["appName"], "Google Chrome");
+
+        // 2. list_context_history returns compact summaries instead of full text dumps
+        let hist = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "list_context_history", "arguments": { "limit": 5 } }),
+        )
+        .await
+        .expect("list_context_history ok");
+        let hist_json: Value =
+            serde_json::from_str(hist["content"][0]["text"].as_str().unwrap()).unwrap();
+        let h0 = &hist_json["snapshots"][0];
+        assert!(h0.get("axText").is_none());
+        assert!(h0.get("combinedText").is_none());
+        assert!(h0["excerpt"].as_str().unwrap().len() <= 230);
+        assert_eq!(h0["hasScreenshot"], true);
+
+        // 3. list_visible_windows caches within 2s and refreshes when forceRefresh: true
+        let _ = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "list_visible_windows", "arguments": {} }),
+        )
+        .await
+        .unwrap();
+        let _ = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "list_visible_windows", "arguments": {} }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        let _ = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "list_visible_windows", "arguments": { "forceRefresh": true } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+
+        // 4. capture_screen defaults runOcr to !includeImage
+        let _ = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "capture_screen", "arguments": { "includeImage": true } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*last_run_ocr.read(), Some(false));
+        let _ = handle_mcp_tool_call(
+            &state,
+            &json!({ "name": "capture_screen", "arguments": { "includeImage": false } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*last_run_ocr.read(), Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_frame_path_containment_blocks_outside_files_and_non_images() {
+        let dir = std::env::temp_dir().join(format!("hud-frame-safe-{}", uuid::Uuid::new_v4()));
+        let outside =
+            std::env::temp_dir().join(format!("hud-frame-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let store = ContextStore::new(8, 16, dir.join("latest.json"));
+        let good_img = dir.join("ok.jpg");
+        let bad_ext = dir.join("secrets.json");
+        let outside_img = outside.join("escape.jpg");
+        std::fs::write(&good_img, b"jpg").unwrap();
+        std::fs::write(&bad_ext, b"{}").unwrap();
+        std::fs::write(&outside_img, b"jpg").unwrap();
+
+        assert!(resolve_allowed_snapshot_frame_path(good_img.to_str().unwrap(), &store).is_some());
+        assert!(resolve_allowed_snapshot_frame_path(bad_ext.to_str().unwrap(), &store).is_none());
+        assert!(
+            resolve_allowed_snapshot_frame_path(outside_img.to_str().unwrap(), &store).is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_latency_stats_and_perf_endpoint_work() {
+        let dir = std::env::temp_dir().join(format!("hud-perf-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(ContextStore::new(8, 16, dir.join("latest.json")));
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, _rx) = broadcast::channel(8);
+        let state = BusServerState::new("secret-token".to_string(), store, cards, tx, None);
+
+        {
+            let mut stats = state.mcp_usage.write();
+            stats.record_tool_call_with_metrics("get_current_context", 12.4, 1800);
+            stats.record_tool_call_with_metrics("capture_screen", 640.2, 410_000);
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer secret-token"),
+        );
+        let resp = get_perf_handler(State(state), headers).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["mcp"]["totalCalls"], 2);
+        assert_eq!(json["mcp"]["slowCalls"], 1);
+        assert_eq!(json["mcp"]["toolLatencies"]["get_current_context"]["calls"], 1);
+        assert_eq!(
+            json["mcp"]["toolLatencies"]["get_current_context"]["lastPayloadBytes"],
+            1800
+        );
+        assert_eq!(json["mcp"]["recentSlowCalls"].as_array().unwrap().len(), 1);
+        assert_eq!(json["mcp"]["recentSlowCalls"][0]["tool"], "capture_screen");
+        assert!(json["contextPipeline"]["stages"]["excludeWindows"].is_object());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

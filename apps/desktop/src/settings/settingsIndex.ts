@@ -9,6 +9,7 @@ export type SettingsTabKey =
   | "shortcuts"
   | "data"
   | "privacy"
+  | "updates"
   | "developer";
 
 export interface SettingsSearchEntry {
@@ -399,6 +400,23 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     title: "Installed tools & extensions",
     description: "Enable custom prompt tools and local or remote plugins",
     keywords: ["tools", "plugins", "extensions", "sdk", "custom", "tool.json", "starter", "api"],
+  },
+  // Updates
+  {
+    id: "updates-check",
+    tab: "updates",
+    tabLabel: "Updates",
+    title: "Check for updates & install in-place",
+    description: "Download cryptographically signed app updates without redownloading local AI models",
+    keywords: ["update", "updates", "upgrade", "version", "release", "latest", "download", "check"],
+  },
+  {
+    id: "updates-channel",
+    tab: "updates",
+    tabLabel: "Updates",
+    title: "Release channel & version rollback",
+    description: "Switch between Stable, Beta, and Nightly channels or roll back to an earlier signed release",
+    keywords: ["channel", "stable", "beta", "nightly", "prerelease", "rollback", "downgrade", "switch version"],
   },
 ];
 

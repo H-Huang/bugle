@@ -9,9 +9,9 @@ pub mod voiceprint;
 
 pub use auto_submit::{
     default_auto_submit_apps, detect_voice_flag_phrase, plan_external_keyword_strip,
-    resolve_dictation_submit_policy, resolve_dictation_submit_policy_with_adapter,
-    AdapterSubmitHint, DictationSubmitPolicy, DictationSubmitResolution, SubmitKeyKind,
-    VoiceFlagPhraseMatch,
+    plan_switch_submit_dispatch, resolve_dictation_submit_policy,
+    resolve_dictation_submit_policy_with_adapter, AdapterSubmitHint, DictationSubmitPolicy,
+    DictationSubmitResolution, SubmitKeyKind, SwitchSubmitDispatch, VoiceFlagPhraseMatch,
 };
 pub use dsp::{
     compute_rms, dedup_overlap_prefix, finish_process_mic_pcm_from_hpf, process_mic_pcm,
@@ -27,6 +27,7 @@ pub use hallucination::{
     is_short_noise_filler_hallucination, is_stt_noise_with_profile,
     is_unambiguous_youtube_outro_hallucination, sanitize_timed_segments_for_repetitions,
     sanitize_timed_segments_for_repetitions_with_confidence, should_drop_decode_loop_segment,
+    should_drop_decode_loop_segment_with_speech_confirmation,
     should_drop_low_confidence_hallucination, should_drop_standalone_outro_segment,
     strip_trailing_hallucinated_outro, text_compression_ratio, SttNoiseProfile,
 };

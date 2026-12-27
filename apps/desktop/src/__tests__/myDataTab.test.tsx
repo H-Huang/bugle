@@ -12,6 +12,17 @@ const mockApi = vi.hoisted(() => ({
   queryMyDataTimeline: vi.fn(),
   clearMyDataStore: vi.fn(),
   openMyDataPath: vi.fn(),
+  getMyDataFrictionAnalytics: vi.fn(),
+  queryMyDataDbTable: vi.fn(),
+  setFrictionSignalStatus: vi.fn(),
+  listMyDataWorkEpisodes: vi.fn(),
+  getMyDataWorkEpisode: vi.fn(),
+  setWorkEpisodeShareState: vi.fn(),
+  connectTraceAccount: vi.fn(),
+  disconnectTraceAccount: vi.fn(),
+  setTraceSharingConfig: vi.fn(),
+  previewMyDataTraceExport: vi.fn(),
+  exportMyDataWorkTraces: vi.fn(),
 }));
 
 vi.mock("../lib/ipc", () => ({
@@ -195,6 +206,219 @@ describe("MyDataTab", () => {
       ),
     });
     mockApi.openMyDataPath.mockResolvedValue(undefined);
+    mockApi.getMyDataFrictionAnalytics.mockResolvedValue({
+      dbPath:
+        "/Users/test/Library/Application Support/computer-hud/dashcam/memory.db",
+      tableCounts: {
+        snapshots: 12,
+        transcripts: 8,
+        clips: 1,
+        devUtterances: 10,
+        devFrictionSignals: 2,
+        devFlags: 1,
+        workEpisodes: 3,
+        workEvents: 14,
+      },
+      analytics: {
+        sinceDays: 30,
+        totalUtterances: 10,
+        totalSignals: 2,
+        totalFlags: 1,
+        overallFrictionRate: 0.2,
+        byApp: [
+          {
+            key: "Cursor",
+            utterances: 6,
+            totalSignals: 2,
+            heavyBackspaces: 1,
+            missedSubmits: 1,
+            frictionRate: 2 / 6,
+          },
+        ],
+        byCommit: [
+          {
+            key: "abc1234",
+            utterances: 10,
+            totalSignals: 2,
+            heavyBackspaces: 1,
+            missedSubmits: 1,
+            frictionRate: 0.2,
+          },
+        ],
+        recentSignals: [],
+      },
+    });
+    mockApi.queryMyDataDbTable.mockResolvedValue({
+      table: "dev_friction_signals",
+      totalCount: 2,
+      rows: [
+        {
+          id: "sig-1",
+          tsMs: Date.parse("2026-04-20T18:00:00.000Z"),
+          primaryLabel: "Cursor",
+          badge: "auto_missed_submit",
+          status: "open",
+          summary: "what files are in this repo",
+          meta: ["2.4s delay", "rms 0.041", "@abc1234"],
+          artifactPath:
+            "/Users/test/Library/Application Support/computer-hud/dev-recorder/signals/sig-1",
+          rawJson: {
+            id: "sig-1",
+            trigger: "auto_missed_submit",
+            utteranceId: "utt-1",
+            appName: "Cursor",
+          },
+        },
+      ],
+    });
+    mockApi.setFrictionSignalStatus.mockResolvedValue(true);
+    mockApi.listMyDataWorkEpisodes.mockResolvedValue([
+      {
+        id: "ep-1",
+        startedAtMs: Date.parse("2026-04-20T18:00:00.000Z"),
+        endedAtMs: Date.parse("2026-04-20T18:02:15.000Z"),
+        workspaceProject: "computer-hud",
+        primaryApp: "Cursor",
+        apps: ["Cursor", "Google Chrome"],
+        title: "Implement work_episodes table in memory.db",
+        eventCount: 2,
+        dictationCount: 1,
+        askCount: 0,
+        frictionCount: 0,
+        flagCount: 0,
+        shareState: "local",
+      },
+    ]);
+    mockApi.getMyDataWorkEpisode.mockResolvedValue({
+      schemaVersion: 1,
+      episode: {
+        id: "ep-1",
+        startedAtMs: Date.parse("2026-04-20T18:00:00.000Z"),
+        endedAtMs: Date.parse("2026-04-20T18:02:15.000Z"),
+        workspaceProject: "computer-hud",
+        primaryApp: "Cursor",
+        apps: ["Cursor", "Google Chrome"],
+        title: "Implement work_episodes table in memory.db",
+        eventCount: 2,
+        dictationCount: 1,
+        askCount: 0,
+        frictionCount: 0,
+        flagCount: 0,
+        shareState: "local",
+      },
+      events: [
+        {
+          id: "ev-1",
+          episodeId: "ep-1",
+          seq: 1,
+          tsMs: Date.parse("2026-04-20T18:00:00.000Z"),
+          kind: "app_switch",
+          source: "active-window",
+          appName: "Google Chrome",
+          windowTitle: "SQLite WAL Mode",
+          contextLabel: "SQLite WAL Mode",
+          urlDomain: "sqlite.org",
+          triggerAction: null,
+          summary: "Switched to Google Chrome",
+          refTable: null,
+          refId: null,
+          metadata: {},
+        },
+        {
+          id: "ev-2",
+          episodeId: "ep-1",
+          seq: 2,
+          tsMs: Date.parse("2026-04-20T18:02:15.000Z"),
+          kind: "dictation",
+          source: "live-dictation",
+          appName: "Cursor",
+          windowTitle: "computer-hud — store.rs",
+          contextLabel: "✓ Sent",
+          urlDomain: null,
+          triggerAction: "live-dictation",
+          summary: "Implement work_episodes table in memory.db",
+          refTable: null,
+          refId: "card-2",
+          metadata: {},
+        },
+      ],
+    });
+    mockApi.setWorkEpisodeShareState.mockResolvedValue(true);
+    mockApi.previewMyDataTraceExport.mockResolvedValue({
+      userId: null,
+      optInEnabled: false,
+      approvedEpisodeCount: 1,
+      totalEventCount: 2,
+      redactionCount: 2,
+      redactionSamples: [
+        {
+          episodeId: "ep-1",
+          eventSeq: 2,
+          field: "event.summary",
+          before: "Email bob@company.io at /Users/alice/repo",
+          after: "Email [REDACTED_EMAIL] at ~/repo",
+        },
+      ],
+      sampleJsonlLine:
+        '{"schemaVersion":1,"userId":"usr_a1b2c3d4e5f60718","episode":{"id":"ep-1"},"events":[]}',
+    });
+    mockApi.connectTraceAccount.mockImplementation(async ({ provider, email, displayName }) => ({
+      ...makeSettings(),
+      account: {
+        userId: "usr_a1b2c3d4e5f60718",
+        provider: provider ?? "google",
+        email: email ?? null,
+        displayName: displayName ?? null,
+        connectedAtMs: Date.parse("2026-04-20T18:05:00.000Z"),
+      },
+      traceSharing: {
+        optInEnabled: false,
+        includeDictationText: true,
+        scrubPiiAndPaths: true,
+        lastExportedAtMs: null,
+      },
+    }));
+    mockApi.disconnectTraceAccount.mockResolvedValue({
+      ...makeSettings(),
+      account: null,
+      traceSharing: {
+        optInEnabled: false,
+        includeDictationText: true,
+        scrubPiiAndPaths: true,
+        lastExportedAtMs: null,
+      },
+    });
+    mockApi.setTraceSharingConfig.mockImplementation(async (config) => ({
+      ...makeSettings(),
+      account: {
+        userId: "usr_a1b2c3d4e5f60718",
+        provider: "google",
+        email: "dev@gmail.com",
+        displayName: "Dev",
+        connectedAtMs: Date.parse("2026-04-20T18:05:00.000Z"),
+      },
+      traceSharing: config,
+    }));
+    mockApi.exportMyDataWorkTraces.mockResolvedValue({
+      exportDir:
+        "/Users/test/Library/Application Support/computer-hud/trace-exports/20260420-180500-usr_a1b2c3d4e5f60718",
+      manifestPath:
+        "/Users/test/Library/Application Support/computer-hud/trace-exports/20260420-180500-usr_a1b2c3d4e5f60718/manifest.json",
+      jsonlPath:
+        "/Users/test/Library/Application Support/computer-hud/trace-exports/20260420-180500-usr_a1b2c3d4e5f60718/episodes.jsonl",
+      manifest: {
+        schemaVersion: 1,
+        exportedAtMs: Date.parse("2026-04-20T18:05:00.000Z"),
+        userId: "usr_a1b2c3d4e5f60718",
+        authProvider: "google",
+        episodeCount: 1,
+        eventCount: 2,
+        redactionCount: 2,
+        includeDictationText: true,
+        scrubPiiAndPaths: true,
+        episodesJsonlSha256: "deadbeef".repeat(8),
+      },
+    });
   });
 
   it("renders local footprint, stores, learned vocabulary, corrections, and timeline", async () => {
@@ -391,5 +615,190 @@ describe("MyDataTab", () => {
     expect(
       screen.queryByText("Stale item that must be ignored")
     ).not.toBeInTheDocument();
+  });
+
+  it("renders memory.db friction analytics, switches tables, inspects JSON, and triages signals", async () => {
+    const user = userEvent.setup({ delay: null });
+
+    render(
+      <MyDataTab
+        draft={makeSettings()}
+        commitDraft={vi.fn()}
+        highlightedSettingId={null}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("friction-overall-rate")).toHaveTextContent(
+        "20.0%"
+      );
+    });
+    expect(screen.getByTestId("friction-total-utterances")).toHaveTextContent(
+      "10"
+    );
+    expect(screen.getByTestId("friction-total-signals")).toHaveTextContent("2");
+
+    // Expand the friction signal row and promote it.
+    const row = await screen.findByTestId("db-table-row");
+    await user.click(within(row).getByRole("button"));
+    const details = await screen.findByTestId("db-row-details");
+    expect(details).toHaveTextContent("utt-1");
+
+    await user.click(within(details).getByRole("button", { name: /Promote/i }));
+    await waitFor(() => {
+      expect(mockApi.setFrictionSignalStatus).toHaveBeenCalledWith(
+        "sig-1",
+        "promoted"
+      );
+    });
+
+    // Switch to the Utterances table tab.
+    await user.click(screen.getByTestId("db-tab-dev_utterances"));
+    await waitFor(() => {
+      expect(mockApi.queryMyDataDbTable).toHaveBeenCalledWith({
+        table: "dev_utterances",
+        query: null,
+        status: null,
+        limit: 60,
+      });
+    });
+  });
+
+  it("renders Work Traces episodes, expands ordered steps, and updates shareState", async () => {
+    const user = userEvent.setup({ delay: null });
+
+    render(
+      <MyDataTab
+        draft={makeSettings()}
+        commitDraft={vi.fn()}
+        highlightedSettingId={null}
+      />
+    );
+
+    const episodeRow = await screen.findByTestId("work-episode-item");
+    expect(episodeRow).toHaveTextContent(
+      "Implement work_episodes table in memory.db"
+    );
+    expect(episodeRow).toHaveTextContent("Cursor → Google Chrome");
+    expect(episodeRow).toHaveTextContent("computer-hud");
+
+    // Expand episode to fetch and inspect ordered work_events.
+    await user.click(within(episodeRow).getByRole("button"));
+    const detail = await screen.findByTestId("work-episode-detail");
+    expect(mockApi.getMyDataWorkEpisode).toHaveBeenCalledWith("ep-1");
+
+    const steps = await within(detail).findAllByTestId("work-event-step");
+    expect(steps).toHaveLength(2);
+    expect(steps[0]).toHaveTextContent("#1");
+    expect(steps[0]).toHaveTextContent("sqlite.org");
+    expect(steps[1]).toHaveTextContent("#2");
+    expect(steps[1]).toHaveTextContent("dictation");
+
+    // Approve episode for future workflow/model training.
+    await user.click(within(detail).getByRole("button", { name: /Approve/i }));
+    await waitFor(() => {
+      expect(mockApi.setWorkEpisodeShareState).toHaveBeenCalledWith(
+        "ep-1",
+        "approved"
+      );
+    });
+  });
+
+  it("gates trace opt-in and export behind a connected account userId", async () => {
+    const user = userEvent.setup({ delay: null });
+    let current = makeSettings();
+    const { rerender } = render(
+      <MyDataTab
+        draft={current}
+        commitDraft={(updater) => {
+          current = updater(current);
+        }}
+        highlightedSettingId={null}
+      />
+    );
+
+    const card = await screen.findByTestId("account-opt-in-card");
+    const optInSwitch = within(card).getByRole("switch", {
+      name: "Opt in to work trace sharing",
+    });
+    const exportBtn = within(card).getByRole("button", {
+      name: /Export Scrubbed Bundle/i,
+    });
+
+    // While signed out, both opt-in and export are disabled.
+    expect(optInSwitch).toBeDisabled();
+    expect(exportBtn).toBeDisabled();
+
+    // Connect a Google account to acquire a stable opaque userId.
+    await user.type(
+      within(card).getByLabelText("Account email"),
+      "dev@gmail.com"
+    );
+    await user.type(within(card).getByLabelText("Account display name"), "Dev");
+    await user.click(
+      within(card).getByRole("button", { name: /Connect Google/i })
+    );
+
+    await waitFor(() => {
+      expect(mockApi.connectTraceAccount).toHaveBeenCalledWith({
+        provider: "google",
+        email: "dev@gmail.com",
+        displayName: "Dev",
+      });
+    });
+
+    // Re-render with updated draft from commitDraft (as SettingsDrawer does).
+    rerender(
+      <MyDataTab
+        draft={current}
+        commitDraft={(updater) => {
+          current = updater(current);
+        }}
+        highlightedSettingId={null}
+      />
+    );
+
+    expect(screen.getByTestId("connected-user-id")).toHaveTextContent(
+      "usr_a1b2c3d4e5f60718"
+    );
+    const unlockedSwitch = within(card).getByRole("switch", {
+      name: "Opt in to work trace sharing",
+    });
+    expect(unlockedSwitch).not.toBeDisabled();
+
+    // Enable opt-in sharing.
+    await user.click(unlockedSwitch);
+    await waitFor(() => {
+      expect(mockApi.setTraceSharingConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ optInEnabled: true })
+      );
+    });
+
+    rerender(
+      <MyDataTab
+        draft={current}
+        commitDraft={(updater) => {
+          current = updater(current);
+        }}
+        highlightedSettingId={null}
+      />
+    );
+
+    // Preview redactions before exporting.
+    await user.click(
+      within(card).getByRole("button", { name: /Preview Redactions/i })
+    );
+    const previewBox = await screen.findByTestId("export-redaction-preview");
+    expect(previewBox).toHaveTextContent("[REDACTED_EMAIL]");
+
+    // Export scrubbed bundle and verify Open Export button appears.
+    await user.click(
+      within(card).getByRole("button", { name: /Export Scrubbed Bundle/i })
+    );
+    await waitFor(() => {
+      expect(mockApi.exportMyDataWorkTraces).toHaveBeenCalledTimes(1);
+    });
+    const banner = await screen.findByTestId("export-success-banner");
+    expect(banner).toHaveTextContent("usr_a1b2c3d4e5f60718");
   });
 });

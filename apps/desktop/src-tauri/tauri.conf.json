@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Computer HUD",
+        "title": "Bugle",
         "width": 560,
         "height": 720,
         "minWidth": 220,
@@ -30,7 +30,7 @@
       },
       {
         "label": "anchor-pill",
-        "title": "Computer HUD Anchor",
+        "title": "Bugle Anchor",
         "url": "/?view=anchor-pill",
         "width": 340,
         "height": 46,
@@ -46,7 +46,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: http://asset.localhost https://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; object-src 'none'; frame-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {
@@ -62,6 +62,15 @@
     "macOS": {
       "minimumSystemVersion": "13.0",
       "entitlements": "Entitlements.plist"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "requireSignedVersion": true,
+      "endpoints": [
+        "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json"
+      ]
     }
   }
 }

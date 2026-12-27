@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import <CoreAudio/CoreAudio.h>
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
 #import <CoreAudio/AudioHardwareTapping.h>
@@ -33,6 +34,25 @@ void hud_free_string(char *ptr) {
 void hud_free_bytes(uint8_t *ptr) {
     if (ptr != NULL) {
         free(ptr);
+    }
+}
+
+bool hud_macos_is_secure_input_enabled(void) {
+    return IsSecureEventInputEnabled() ? true : false;
+}
+
+char *hud_macos_pid_bundle_id(int32_t pid) {
+    if (pid <= 0) {
+        return NULL;
+    }
+    @autoreleasepool {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        NSString *bid = app.bundleIdentifier;
+        if (bid == nil || bid.length == 0) {
+            return NULL;
+        }
+        const char *utf8 = [bid UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
     }
 }
 
@@ -1289,6 +1309,7 @@ typedef struct {
 static NSObject *sHudScCacheLock = nil;
 static NSMutableDictionary *sHudScDisplaysById = nil;
 static NSMutableDictionary *sHudScFiltersById = nil;
+static NSMutableDictionary *sHudScExcludedFiltersByKey = nil;
 
 static void hud_sc_display_reconfig_cb(
     CGDirectDisplayID display,
@@ -1304,6 +1325,7 @@ static void hud_sc_display_reconfig_cb(
     @synchronized (sHudScCacheLock) {
         [sHudScDisplaysById removeAllObjects];
         [sHudScFiltersById removeAllObjects];
+        [sHudScExcludedFiltersByKey removeAllObjects];
     }
 }
 
@@ -1313,15 +1335,18 @@ static void hud_sc_cache_init_once(void) {
         sHudScCacheLock = [[NSObject alloc] init];
         sHudScDisplaysById = [[NSMutableDictionary alloc] init];
         sHudScFiltersById = [[NSMutableDictionary alloc] init];
+        sHudScExcludedFiltersByKey = [[NSMutableDictionary alloc] init];
         CGDisplayRegisterReconfigurationCallback(hud_sc_display_reconfig_cb, NULL);
     });
 }
 
-bool hud_macos_capture_display_bgra(
+bool hud_macos_capture_display_bgra_excluding(
     bool has_point,
     double cx,
     double cy,
     uint32_t max_dim,
+    const uint32_t *excluded_window_ids,
+    size_t excluded_count,
     HudMacosRawFrame *out_frame
 ) {
     if (out_frame == NULL) {
@@ -1342,6 +1367,50 @@ bool hud_macos_capture_display_bgra(
                 }
             }
 
+            // Deduplicate and sort excluded window IDs into a compact stack buffer so the
+            // cache key is deterministic regardless of Z-order jitter.
+            uint32_t sortedExcluded[64];
+            size_t uniqueExcludedCount = 0;
+            if (excluded_window_ids != NULL && excluded_count > 0) {
+                for (size_t i = 0; i < excluded_count && uniqueExcludedCount < 64; i++) {
+                    uint32_t wid = excluded_window_ids[i];
+                    if (wid == 0) {
+                        continue;
+                    }
+                    bool dup = false;
+                    for (size_t j = 0; j < uniqueExcludedCount; j++) {
+                        if (sortedExcluded[j] == wid) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        sortedExcluded[uniqueExcludedCount++] = wid;
+                    }
+                }
+                for (size_t i = 1; i < uniqueExcludedCount; i++) {
+                    uint32_t key = sortedExcluded[i];
+                    size_t j = i;
+                    while (j > 0 && sortedExcluded[j - 1] > key) {
+                        sortedExcluded[j] = sortedExcluded[j - 1];
+                        j--;
+                    }
+                    sortedExcluded[j] = key;
+                }
+            }
+
+            NSString *excludedCacheKey = nil;
+            if (uniqueExcludedCount > 0) {
+                NSMutableString *keyBuf = [NSMutableString stringWithFormat:@"%u:", targetDisplayId];
+                for (size_t i = 0; i < uniqueExcludedCount; i++) {
+                    if (i > 0) {
+                        [keyBuf appendString:@","];
+                    }
+                    [keyBuf appendFormat:@"%u", sortedExcluded[i]];
+                }
+                excludedCacheKey = keyBuf;
+            }
+
             CGImageRef image = NULL;
             size_t nativeW = 0;
             size_t nativeH = 0;
@@ -1353,7 +1422,11 @@ bool hud_macos_capture_display_bgra(
                 if (attempt == 0) {
                     @synchronized (sHudScCacheLock) {
                         chosenDisplay = sHudScDisplaysById[@(targetDisplayId)];
-                        filter = sHudScFiltersById[@(targetDisplayId)];
+                        if (excludedCacheKey != nil) {
+                            filter = sHudScExcludedFiltersByKey[excludedCacheKey];
+                        } else {
+                            filter = sHudScFiltersById[@(targetDisplayId)];
+                        }
                     }
                     if (chosenDisplay != nil && filter != nil) {
                         usedCache = true;
@@ -1363,6 +1436,7 @@ bool hud_macos_capture_display_bgra(
                 if (!usedCache) {
                     HUDOneShotGate *contentGate = [[HUDOneShotGate alloc] init];
                     __block NSArray<SCDisplay *> *allDisplays = nil;
+                    __block NSArray<SCWindow *> *allWindows = nil;
                     dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
                     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                                onScreenWindowsOnly:YES
@@ -1370,6 +1444,9 @@ bool hud_macos_capture_display_bgra(
                         if (error == nil && content != nil && content.displays.count > 0) {
                             if (!atomic_exchange(&contentGate->finished, true)) {
                                 allDisplays = [content.displays copy];
+                                if (uniqueExcludedCount > 0 && content.windows != nil) {
+                                    allWindows = [content.windows copy];
+                                }
                                 dispatch_semaphore_signal(contentSem);
                             }
                         } else {
@@ -1400,18 +1477,42 @@ bool hud_macos_capture_display_bgra(
                         }
                         if (d.displayID == targetDisplayId) {
                             chosenDisplay = d;
-                            filter = f;
+                            if (excludedCacheKey == nil) {
+                                filter = f;
+                            }
                         }
                     }
-                    if (chosenDisplay == nil || filter == nil) {
-                        SCDisplay *first = allDisplays.firstObject;
-                        chosenDisplay = first;
-                        filter = nextFilters[@(first.displayID)];
+                    if (chosenDisplay == nil) {
+                        chosenDisplay = allDisplays.firstObject;
+                        if (excludedCacheKey == nil && chosenDisplay != nil) {
+                            filter = nextFilters[@(chosenDisplay.displayID)];
+                        }
+                    }
+
+                    if (excludedCacheKey != nil && chosenDisplay != nil) {
+                        NSMutableArray<SCWindow *> *excludedScWindows = [NSMutableArray arrayWithCapacity:uniqueExcludedCount];
+                        for (SCWindow *w in allWindows) {
+                            uint32_t wid = (uint32_t)w.windowID;
+                            for (size_t i = 0; i < uniqueExcludedCount; i++) {
+                                if (sortedExcluded[i] == wid) {
+                                    [excludedScWindows addObject:w];
+                                    break;
+                                }
+                            }
+                        }
+                        filter = [[SCContentFilter alloc] initWithDisplay:chosenDisplay
+                                                         excludingWindows:excludedScWindows];
                     }
 
                     @synchronized (sHudScCacheLock) {
                         [sHudScDisplaysById setDictionary:nextDisplays];
                         [sHudScFiltersById setDictionary:nextFilters];
+                        if (excludedCacheKey != nil && filter != nil) {
+                            if (sHudScExcludedFiltersByKey.count >= 8) {
+                                [sHudScExcludedFiltersByKey removeAllObjects];
+                            }
+                            sHudScExcludedFiltersByKey[excludedCacheKey] = filter;
+                        }
                     }
                 }
 
@@ -1504,6 +1605,7 @@ bool hud_macos_capture_display_bgra(
                     @synchronized (sHudScCacheLock) {
                         [sHudScDisplaysById removeAllObjects];
                         [sHudScFiltersById removeAllObjects];
+                        [sHudScExcludedFiltersByKey removeAllObjects];
                     }
                     continue;
                 }
@@ -1576,6 +1678,24 @@ bool hud_macos_capture_display_bgra(
     return false;
 }
 
+bool hud_macos_capture_display_bgra(
+    bool has_point,
+    double cx,
+    double cy,
+    uint32_t max_dim,
+    HudMacosRawFrame *out_frame
+) {
+    return hud_macos_capture_display_bgra_excluding(
+        has_point,
+        cx,
+        cy,
+        max_dim,
+        NULL,
+        0,
+        out_frame
+    );
+}
+
 void hud_macos_free_bgra_frame(const void *cf_data) {
     if (cf_data != NULL) {
         CFRelease((CFDataRef)cf_data);
@@ -1625,6 +1745,92 @@ char *hud_macos_list_app_windows(const char *owner_substring) {
                 @"height": @(bh)
             }];
         }
+        NSError *jsonError = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:&jsonError];
+        if (!jsonData || jsonError) {
+            return NULL;
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
+    }
+}
+
+/// Single-pass on-screen visible window listing via ONE `CGWindowListCopyWindowInfo` call (~1–3 ms).
+/// Replaces `xcap::Window::all()` + per-property getters, which called `CGWindowListCopyWindowInfo`
+/// ~10 times per window (O(N²) WindowServer IPCs, ~500–1,600 ms per call).
+char *hud_macos_list_visible_windows(int32_t self_pid) {
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (list == NULL) {
+            return NULL;
+        }
+        NSArray<NSDictionary *> *windows = (__bridge_transfer NSArray<NSDictionary *> *)list;
+        pid_t frontPid = [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier;
+        NSMutableDictionary<NSNumber *, NSString *> *pidBundleCache = [NSMutableDictionary dictionary];
+        NSMutableArray<NSDictionary *> *out = [NSMutableArray arrayWithCapacity:windows.count];
+
+        for (NSDictionary *win in windows) {
+            NSNumber *sharingNum = win[(id)kCGWindowSharingState];
+            if (sharingNum != nil && [sharingNum intValue] == 0) {
+                continue;
+            }
+            NSNumber *onscreenNum = win[(id)kCGWindowIsOnscreen];
+            if (onscreenNum != nil && ![onscreenNum boolValue]) {
+                continue;
+            }
+            NSNumber *pidNum = win[(id)kCGWindowOwnerPID];
+            int32_t pid = pidNum ? [pidNum intValue] : 0;
+            if (pid <= 0 || (self_pid > 0 && pid == self_pid)) {
+                continue;
+            }
+            NSString *owner = win[(id)kCGWindowOwnerName] ?: @"";
+            NSString *title = win[(id)kCGWindowName] ?: @"";
+            if ([title isEqualToString:@"StatusIndicator"] && [owner isEqualToString:@"Window Server"]) {
+                continue;
+            }
+            NSDictionary *bounds = win[(id)kCGWindowBounds];
+            double bx = [bounds[@"X"] doubleValue];
+            double by = [bounds[@"Y"] doubleValue];
+            double bw = [bounds[@"Width"] doubleValue];
+            double bh = [bounds[@"Height"] doubleValue];
+            if (bw < 80.0 || bh < 80.0) {
+                continue;
+            }
+            NSNumber *winIdNum = win[(id)kCGWindowNumber];
+            uint32_t windowId = winIdNum ? [winIdNum unsignedIntValue] : 0;
+            if (windowId == 0) {
+                continue;
+            }
+
+            NSString *bundleId = pidBundleCache[pidNum];
+            if (bundleId == nil) {
+                NSRunningApplication *app =
+                    [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+                bundleId = app.bundleIdentifier ?: @"";
+                pidBundleCache[pidNum] = bundleId;
+            }
+
+            NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"windowId": @(windowId),
+                @"pid": @(pid),
+                @"appName": owner,
+                @"windowTitle": title,
+                @"x": @((int)llround(bx)),
+                @"y": @((int)llround(by)),
+                @"width": @((uint32_t)llround(bw)),
+                @"height": @((uint32_t)llround(bh)),
+                @"isFrontmostApp": (frontPid > 0 && pid == (int32_t)frontPid) ? @YES : @NO
+            }];
+            if (bundleId.length > 0) {
+                entry[@"bundleId"] = bundleId;
+            }
+            [out addObject:entry];
+        }
+
         NSError *jsonError = nil;
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:&jsonError];
         if (!jsonData || jsonError) {
@@ -1938,6 +2144,29 @@ static NSString *copyAXStringAttr(AXUIElementRef element, CFStringRef attr) {
     return nil;
 }
 
+static bool hud_ax_is_secure_role_subrole(NSString *role, NSString *subrole) {
+    if (role != nil &&
+        ([role isEqualToString:@"AXSecureTextField"] ||
+         [role isEqualToString:@"AXPasswordField"])) {
+        return true;
+    }
+    if (subrole != nil &&
+        ([subrole isEqualToString:@"AXSecureTextField"] ||
+         [subrole isEqualToString:@"AXPasswordField"])) {
+        return true;
+    }
+    return false;
+}
+
+static bool hud_ax_is_secure_element(AXUIElementRef element) {
+    if (!element) {
+        return false;
+    }
+    NSString *role = copyAXStringAttr(element, kAXRoleAttribute);
+    NSString *subrole = copyAXStringAttr(element, kAXSubroleAttribute);
+    return hud_ax_is_secure_role_subrole(role, subrole);
+}
+
 static void walkAXElement(
     AXUIElementRef element,
     NSMutableArray<NSString *> *chunks,
@@ -1964,12 +2193,15 @@ static void walkAXElement(
     AXUIElementSetMessagingTimeout(element, (float)fmax(0.05, fmin(0.25, remaining)));
     (*visitedNodes)++;
 
-    // Batch 4-6 attribute lookups into a single Mach IPC round-trip per node (~5x faster).
+    // Batch attribute lookups into a single Mach IPC round-trip per node (~5x faster),
+    // including Role + Subrole so secure password fields are skipped with zero extra IPC.
     static CFArrayRef s_attrsWithUrl = NULL;
     static CFArrayRef s_attrsWithoutUrl = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        CFStringRef withUrl[6] = {
+        CFStringRef withUrl[8] = {
+            kAXRoleAttribute,
+            kAXSubroleAttribute,
             kAXValueAttribute,
             kAXTitleAttribute,
             kAXDescriptionAttribute,
@@ -1977,14 +2209,16 @@ static void walkAXElement(
             kAXDocumentAttribute,
             CFSTR("AXURL")
         };
-        CFStringRef withoutUrl[4] = {
+        CFStringRef withoutUrl[6] = {
+            kAXRoleAttribute,
+            kAXSubroleAttribute,
             kAXValueAttribute,
             kAXTitleAttribute,
             kAXDescriptionAttribute,
             kAXChildrenAttribute
         };
-        s_attrsWithUrl = CFArrayCreate(kCFAllocatorDefault, (const void **)withUrl, 6, &kCFTypeArrayCallBacks);
-        s_attrsWithoutUrl = CFArrayCreate(kCFAllocatorDefault, (const void **)withoutUrl, 4, &kCFTypeArrayCallBacks);
+        s_attrsWithUrl = CFArrayCreate(kCFAllocatorDefault, (const void **)withUrl, 8, &kCFTypeArrayCallBacks);
+        s_attrsWithoutUrl = CFArrayCreate(kCFAllocatorDefault, (const void **)withoutUrl, 6, &kCFTypeArrayCallBacks);
     });
 
     bool needUrl = (*foundUrl == nil);
@@ -1996,12 +2230,21 @@ static void walkAXElement(
     }
 
     CFIndex count = CFArrayGetCount(values);
-    if (needUrl && count >= 6) {
-        NSString *doc = axValueToNSString(CFArrayGetValueAtIndex(values, 4));
+    if (count >= 2) {
+        NSString *role = axValueToNSString(CFArrayGetValueAtIndex(values, 0));
+        NSString *subrole = axValueToNSString(CFArrayGetValueAtIndex(values, 1));
+        if (hud_ax_is_secure_role_subrole(role, subrole)) {
+            CFRelease(values);
+            return;
+        }
+    }
+
+    if (needUrl && count >= 8) {
+        NSString *doc = axValueToNSString(CFArrayGetValueAtIndex(values, 6));
         if (doc.length > 0 && ([doc hasPrefix:@"http://"] || [doc hasPrefix:@"https://"])) {
             *foundUrl = doc;
         } else {
-            NSString *urlAttr = axValueToNSString(CFArrayGetValueAtIndex(values, 5));
+            NSString *urlAttr = axValueToNSString(CFArrayGetValueAtIndex(values, 7));
             if (urlAttr.length > 0 && ([urlAttr hasPrefix:@"http://"] || [urlAttr hasPrefix:@"https://"])) {
                 *foundUrl = urlAttr;
             }
@@ -2009,7 +2252,7 @@ static void walkAXElement(
     }
 
     NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
-    for (CFIndex i = 0; i < 3 && i < count; i++) {
+    for (CFIndex i = 2; i < 5 && i < count; i++) {
         if (*totalChars >= maxChars) break;
         NSString *val = axValueToNSString(CFArrayGetValueAtIndex(values, i));
         if (val.length > 0) {
@@ -2025,8 +2268,8 @@ static void walkAXElement(
         }
     }
 
-    if (count >= 4) {
-        CFTypeRef childrenRef = CFArrayGetValueAtIndex(values, 3);
+    if (count >= 6) {
+        CFTypeRef childrenRef = CFArrayGetValueAtIndex(values, 5);
         if (childrenRef != NULL && CFGetTypeID(childrenRef) == CFArrayGetTypeID()) {
             CFArrayRef children = (CFArrayRef)childrenRef;
             CFIndex childCount = CFArrayGetCount(children);
@@ -2133,7 +2376,7 @@ static BOOL hud_ax_ensure_manual_accessibility_for_pid(AXUIElementRef app, int32
 char *hud_ax_extract_focused_window(int32_t pid, int max_nodes, int max_chars) {
     // Never inspect our own process via AXUIElement on a background thread:
     // macOS dispatches in-process AX queries synchronously into WKWebView, which asserts main-thread-only.
-    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted() || IsSecureEventInputEnabled()) {
         return NULL;
     }
 
@@ -2170,7 +2413,9 @@ char *hud_ax_extract_focused_window(int32_t pid, int max_nodes, int max_chars) {
             && focusedElemRef != NULL) {
             AXUIElementRef focusedElem = (AXUIElementRef)focusedElemRef;
             AXUIElementSetMessagingTimeout(focusedElem, 0.15f);
-            NSString *selectedText = copyAXStringAttr(focusedElem, kAXSelectedTextAttribute);
+            NSString *selectedText = hud_ax_is_secure_element(focusedElem)
+                ? nil
+                : copyAXStringAttr(focusedElem, kAXSelectedTextAttribute);
             if (selectedText != nil) {
                 NSString *trimmedSel = [selectedText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 if (trimmedSel.length > 0) {
@@ -2351,6 +2596,7 @@ static void walkAXInteractiveElements(
     dispatch_once(&onceToken, ^{
         const void *keys[] = {
             kAXRoleAttribute,
+            kAXSubroleAttribute,
             kAXTitleAttribute,
             kAXDescriptionAttribute,
             kAXHelpAttribute,
@@ -2360,7 +2606,7 @@ static void walkAXInteractiveElements(
             kAXEnabledAttribute,
             kAXChildrenAttribute,
         };
-        queryAttrs = CFArrayCreate(kCFAllocatorDefault, keys, 9, &kCFTypeArrayCallBacks);
+        queryAttrs = CFArrayCreate(kCFAllocatorDefault, keys, 10, &kCFTypeArrayCallBacks);
     });
 
     CFArrayRef values = NULL;
@@ -2369,24 +2615,29 @@ static void walkAXInteractiveElements(
         return;
     }
     CFIndex count = CFArrayGetCount(values);
-    if (count < 9) {
+    if (count < 10) {
         CFRelease(values);
         return;
     }
 
     NSString *role = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 0), 64);
-    NSString *title = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 1), 160);
-    NSString *desc = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 2), 160);
-    NSString *help = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 3), 160);
-    NSString *valStr = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 4), 120);
+    NSString *subrole = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 1), 64);
+    if (hud_ax_is_secure_role_subrole(role, subrole)) {
+        CFRelease(values);
+        return;
+    }
+    NSString *title = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 2), 160);
+    NSString *desc = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 3), 160);
+    NSString *help = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 4), 160);
+    NSString *valStr = hud_ax_clean_short_str(CFArrayGetValueAtIndex(values, 5), 120);
 
     CGPoint pt = CGPointZero;
     CGSize sz = CGSizeZero;
-    bool hasBounds = hud_ax_extract_cgpoint(CFArrayGetValueAtIndex(values, 5), &pt)
-        && hud_ax_extract_cgsize(CFArrayGetValueAtIndex(values, 6), &sz);
+    bool hasBounds = hud_ax_extract_cgpoint(CFArrayGetValueAtIndex(values, 6), &pt)
+        && hud_ax_extract_cgsize(CFArrayGetValueAtIndex(values, 7), &sz);
 
     BOOL enabled = YES;
-    CFTypeRef enabledVal = CFArrayGetValueAtIndex(values, 7);
+    CFTypeRef enabledVal = CFArrayGetValueAtIndex(values, 8);
     if (enabledVal && CFGetTypeID(enabledVal) == CFBooleanGetTypeID()) {
         enabled = CFBooleanGetValue((CFBooleanRef)enabledVal) ? YES : NO;
     }
@@ -2430,7 +2681,7 @@ static void walkAXInteractiveElements(
         }];
     }
 
-    CFTypeRef childrenVal = CFArrayGetValueAtIndex(values, 8);
+    CFTypeRef childrenVal = CFArrayGetValueAtIndex(values, 9);
     if (childrenVal && CFGetTypeID(childrenVal) == CFArrayGetTypeID()) {
         CFArrayRef children = (CFArrayRef)childrenVal;
         CFIndex childCount = CFArrayGetCount(children);
@@ -2795,6 +3046,10 @@ int32_t hud_ax_is_focused_element_editable(int32_t pid) {
     if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
         return -1;
     }
+    // Never treat macOS Secure Event Input (password fields, sudo prompts, SecurityAgent) as editable.
+    if (IsSecureEventInputEnabled()) {
+        return 0;
+    }
     @autoreleasepool {
         BOOL isTerminal = hud_pid_is_terminal_app(pid);
         AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
@@ -3005,7 +3260,7 @@ char *hud_ax_focused_context(int32_t pid) {
 // Fast (<3ms) selected-text + screen bounding rect inspection for Highlight-to-Ask across any app.
 // Never inspects secure password fields or Computer HUD's own windows.
 char *hud_ax_selected_text(int32_t pid) {
-    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted()) {
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted() || IsSecureEventInputEnabled()) {
         return NULL;
     }
 
@@ -3025,8 +3280,7 @@ char *hud_ax_selected_text(int32_t pid) {
         AXUIElementRef focused = (AXUIElementRef)focusedRef;
         AXUIElementSetMessagingTimeout(focused, 0.05f);
 
-        NSString *role = copyAXStringAttr(focused, kAXRoleAttribute);
-        if (role && ([role isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXPasswordField"])) {
+        if (hud_ax_is_secure_element(focused)) {
             CFRelease(focused);
             CFRelease(app);
             return NULL;
@@ -3238,6 +3492,11 @@ bool hud_macos_activate_pid(int32_t target_pid) {
     }
 }
 
+// Magic `kCGEventSourceUserData` tag stamped on every synthetic keyboard CGEvent emitted by
+// Computer HUD so our global NSEvent key monitor never miscounts HUD-injected Backspace/Return
+// keystrokes as manual user edits or manual submits.
+static const int64_t kHudSyntheticKeyEventTag = 0x43485544LL; // 'CHUD'
+
 // Activates the given target app PID (if > 0) and posts Cmd+V (+ optional Enter) into its focused field.
 // Requires Accessibility permission (AXIsProcessTrusted); returns false if permission is missing.
 bool hud_macos_paste_to_pid(int32_t target_pid, bool press_enter) {
@@ -3265,6 +3524,7 @@ bool hud_macos_paste_to_pid(int32_t target_pid, bool press_enter) {
         if (!source) {
             return false;
         }
+        CGEventSourceSetUserData(source, kHudSyntheticKeyEventTag);
 
         // Keycode 9 = 'V' on US ANSI layout
         CGEventRef vDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)9, true);
@@ -3468,6 +3728,7 @@ bool hud_macos_press_submit_key_to_pid(int32_t target_pid, bool use_cmd_enter, b
         if (!source) {
             return false;
         }
+        CGEventSourceSetUserData(source, kHudSyntheticKeyEventTag);
 
         if (!background_only) {
             usleep(35000); // Allow Electron/Chromium input fields to flush recent typed characters
@@ -3542,6 +3803,7 @@ bool hud_macos_replace_tail_to_pid(int32_t target_pid, uint32_t backspace_count,
         if (!source) {
             return false;
         }
+        CGEventSourceSetUserData(source, kHudSyntheticKeyEventTag);
 
         // 1. Delete divergent suffix characters (only characters typed by this dictation session).
         // Keycode 51 = kVK_Delete (Backspace) on macOS.
@@ -3682,6 +3944,43 @@ bool hud_macos_copy_text_to_clipboard(const uint8_t *utf8_bytes, size_t len) {
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
             [pb clearContents];
             ok = [pb setString:str forType:NSPasteboardTypeString];
+        };
+
+        if ([NSThread isMainThread]) {
+            copyBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), copyBlock);
+        }
+        return ok ? true : false;
+    }
+}
+
+// Copies UTF-8 text onto the macOS general pasteboard tagged with standard Transient +
+// AutoGenerated markers (nspasteboard.org convention) so clipboard history managers
+// (Raycast, Maccy, Paste, 1Password) ignore synthetic paste-transport writes.
+bool hud_macos_copy_text_to_clipboard_transient(const uint8_t *utf8_bytes, size_t len) {
+    if (utf8_bytes == NULL && len > 0) {
+        return false;
+    }
+
+    @autoreleasepool {
+        NSString *str = len == 0
+            ? @""
+            : [[NSString alloc] initWithBytes:utf8_bytes length:len encoding:NSUTF8StringEncoding];
+        if (str == nil) {
+            return false;
+        }
+
+        __block BOOL ok = NO;
+        dispatch_block_t copyBlock = ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            ok = [pb setString:str forType:NSPasteboardTypeString];
+            if (ok) {
+                NSData *empty = [NSData data];
+                [pb setData:empty forType:@"org.nspasteboard.TransientType"];
+                [pb setData:empty forType:@"org.nspasteboard.AutoGeneratedType"];
+            }
         };
 
         if ([NSThread isMainThread]) {
@@ -4782,7 +5081,7 @@ void hud_macos_system_audio_stop(void) {
 // Never inspects our own HUD PID, macOS system overlays, or password/text-entry field values.
 char *hud_ax_element_at_position(double ax_x, double ax_y, int32_t self_pid) {
     @autoreleasepool {
-        if (!AXIsProcessTrusted()) {
+        if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) {
             return NULL;
         }
         AXUIElementRef sysWide = AXUIElementCreateSystemWide();
@@ -4816,7 +5115,8 @@ char *hud_ax_element_at_position(double ax_x, double ax_y, int32_t self_pid) {
         for (int depth = 0; depth < 4 && cur != NULL; depth++) {
             AXUIElementSetMessagingTimeout(cur, 0.04f);
             NSString *role = trimConciseAX(copyAXStringAttr(cur, kAXRoleAttribute));
-            if ([role isEqualToString:@"AXSecureTextField"]) {
+            NSString *subrole = trimConciseAX(copyAXStringAttr(cur, kAXSubroleAttribute));
+            if (hud_ax_is_secure_role_subrole(role, subrole)) {
                 CFRelease(cur);
                 CFRelease(hit);
                 return NULL;
@@ -5083,7 +5383,8 @@ char *hud_ax_text_at_position(double ax_x, double ax_y, int32_t self_pid) {
         for (int depth = 0; depth < 3 && cur != NULL && bestText == nil; depth++) {
             AXUIElementSetMessagingTimeout(cur, 0.05f);
             NSString *role = trimConciseAX(copyAXStringAttr(cur, kAXRoleAttribute));
-            if (role && ([role isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXPasswordField"])) {
+            NSString *subrole = trimConciseAX(copyAXStringAttr(cur, kAXSubroleAttribute));
+            if (IsSecureEventInputEnabled() || hud_ax_is_secure_role_subrole(role, subrole)) {
                 CFRelease(cur);
                 cur = NULL;
                 if (pointVal) CFRelease(pointVal);
@@ -5342,15 +5643,42 @@ void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) 
                                                   cb(5, axX, axY);
                                               }];
 
-            // Prompt-free shortcut wakeup: only attach if Input Monitoring is already granted.
-            // Never reads `event.characters` — only checks modifier/navigation keycodes.
+            // Prompt-free shortcut & dictation-friction wakeup: only attach if Input Monitoring
+            // is already granted. Never reads `event.characters` — only inspects keycodes/modifiers
+            // and ignores HUD's own synthetic CGEvents stamped with `kHudSyntheticKeyEventTag`.
             if (CGPreflightListenEventAccess()) {
                 g_shortcut_key_monitor = [NSEvent
                     addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown
                                                   handler:^(NSEvent * _Nonnull event) {
+                                                      CGEventRef cgEv = [event CGEvent];
+                                                      if (cgEv != NULL &&
+                                                          CGEventGetIntegerValueField(cgEv, kCGEventSourceUserData) == kHudSyntheticKeyEventTag) {
+                                                          return;
+                                                      }
                                                       NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
                                                       unsigned short kc = event.keyCode;
-                                                      bool hasNavMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
+                                                      bool hasCmd = (flags & NSEventModifierFlagCommand) != 0;
+                                                      bool hasCtrl = (flags & NSEventModifierFlagControl) != 0;
+                                                      bool hasOpt = (flags & NSEventModifierFlagOption) != 0;
+                                                      bool hasShift = (flags & NSEventModifierFlagShift) != 0;
+
+                                                      // Backspace / Forward Delete (51 / 117): x=2.0 for word/line delete (Opt/Cmd), x=0.0 for char delete.
+                                                      if (kc == 51 || kc == 117) {
+                                                          double kindTag = (hasOpt || hasCmd) ? 2.0 : 0.0;
+                                                          cb(6, kindTag, 0.0);
+                                                          return;
+                                                      }
+                                                      // Cmd+Z (Undo, keycode 6 on US ANSI): x=1.0.
+                                                      if (kc == 6 && hasCmd && !hasShift && !hasOpt && !hasCtrl) {
+                                                          cb(6, 1.0, 0.0);
+                                                          return;
+                                                      }
+                                                      // Manual Return / Keypad Enter (36 / 76) without Shift (Shift+Enter inserts newline).
+                                                      if ((kc == 36 || kc == 76) && !hasShift) {
+                                                          cb(7, hasCmd ? 1.0 : 0.0, 0.0);
+                                                          return;
+                                                      }
+                                                      bool hasNavMod = hasCmd || hasCtrl;
                                                       bool isNavKey = (kc == 48 || kc == 36 || kc == 76 || kc == 53); // Tab, Return, Enter, Esc
                                                       if (hasNavMod || isNavKey) {
                                                           cb(3, 0.0, 0.0);

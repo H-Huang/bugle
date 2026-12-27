@@ -10,9 +10,9 @@ use dictation_core::hallucination::{
     is_hallucinated_blank, is_known_silence_outro_hallucination, is_prompt_echo_hallucination,
     is_repetition_hallucination, is_short_noise_filler_hallucination,
     sanitize_timed_segments_for_repetitions_with_confidence as sanitize_timed_segments_generic_with_conf,
-    should_drop_decode_loop_segment, should_drop_low_confidence_hallucination,
-    should_drop_standalone_outro_segment, strip_trailing_hallucinated_outro,
-    text_compression_ratio,
+    should_drop_decode_loop_segment_with_speech_confirmation,
+    should_drop_low_confidence_hallucination, should_drop_standalone_outro_segment,
+    strip_trailing_hallucinated_outro, text_compression_ratio,
 };
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -20,6 +20,7 @@ use shared_types::{SttConfig, WhisperModelInfo};
 use tokio::io::AsyncWriteExt;
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    WhisperSysContext, WhisperSysState, WhisperTokenData,
 };
 
 pub const DEFAULT_WHISPER_MODEL_ID: &str = "large-v3-turbo-q8_0";
@@ -967,6 +968,94 @@ fn load_or_get_engine(model_path: &Path) -> Result<Arc<CachedWhisperEngine>> {
     Ok(engine)
 }
 
+#[repr(C)]
+struct LogitsRepetitionGuard {
+    eot_id: i32,
+    n_vocab: usize,
+}
+
+/// Identifies text token IDs that would extend an active consecutive repetition loop at the tail
+/// of Whisper's decoded token stream (`period` 1..=8):
+/// - `period` 1..=2 (`" no" * 7` or `[" no", ","] * 7`): suppresses copy #8 so deliberate human
+///   tests up to 6-7 repeats still surface while greedy/beam 100-token decode loops are broken
+///   immediately inside `whisper.cpp` instead of stalling for 1.5–3.0s until `max_tokens`.
+/// - `period` 3 (e.g. `[" Thank", " you", "."] * 4`): suppresses copy #5.
+/// - `period` 4..=8 (longer phrase loops): suppresses copy #4.
+fn find_looping_next_tokens(text_tokens: &[i32]) -> ([i32; 8], usize) {
+    let mut suppressed = [0i32; 8];
+    let mut count = 0usize;
+    let len = text_tokens.len();
+    for period in 1..=8usize {
+        let min_repeats = match period {
+            1 | 2 => 7usize,
+            3 => 4usize,
+            _ => 3usize,
+        };
+        if len < period * min_repeats {
+            continue;
+        }
+        let pat = &text_tokens[len - period..len];
+        let mut is_loop = true;
+        for k in 1..min_repeats {
+            let start = len - (k + 1) * period;
+            if &text_tokens[start..start + period] != pat {
+                is_loop = false;
+                break;
+            }
+        }
+        if is_loop {
+            let next_tok = pat[0];
+            if !suppressed[..count].contains(&next_tok) && count < suppressed.len() {
+                suppressed[count] = next_tok;
+                count += 1;
+            }
+        }
+    }
+    (suppressed, count)
+}
+
+/// Per-token `whisper.cpp` logits filter that prevents autoregressive decode loops from burning
+/// 100–224 tokens (1.5–3.0s GPU stall) in greedy streaming or beam search.
+/// Never suppresses special/EOT/timestamp tokens (`id >= eot_id`), so decoding always terminates.
+unsafe extern "C" fn filter_whisper_loop_logits(
+    _ctx: *mut WhisperSysContext,
+    _state: *mut WhisperSysState,
+    tokens: *const WhisperTokenData,
+    n_tokens: std::os::raw::c_int,
+    logits: *mut f32,
+    user_data: *mut std::ffi::c_void,
+) {
+    if tokens.is_null() || logits.is_null() || n_tokens <= 0 || user_data.is_null() {
+        return;
+    }
+    let guard = &*(user_data as *const LogitsRepetitionGuard);
+    if guard.eot_id <= 0 || guard.n_vocab == 0 {
+        return;
+    }
+    let slice = std::slice::from_raw_parts(tokens, n_tokens as usize);
+    let mut tail_buf = [0i32; 32];
+    let mut write_idx = tail_buf.len();
+    for td in slice.iter().rev() {
+        if td.id >= 0 && td.id < guard.eot_id {
+            write_idx -= 1;
+            tail_buf[write_idx] = td.id;
+            if write_idx == 0 {
+                break;
+            }
+        }
+    }
+    let text_tokens = &tail_buf[write_idx..];
+    if text_tokens.len() < 7 {
+        return;
+    }
+    let (suppressed, count) = find_looping_next_tokens(text_tokens);
+    for &tok_id in &suppressed[..count] {
+        if tok_id >= 0 && (tok_id as usize) < guard.n_vocab {
+            *logits.add(tok_id as usize) = f32::NEG_INFINITY;
+        }
+    }
+}
+
 unsafe extern "C" fn abort_on_atomic_bool(user_data: *mut std::ffi::c_void) -> bool {
     if SHUTTING_DOWN.load(Ordering::Relaxed) {
         return true;
@@ -1190,15 +1279,24 @@ fn run_whisper_pass_locked(
     let lang = normalize_whisper_language(lang_cfg, engine.ctx.is_multilingual());
     params.set_language(lang.as_deref());
 
-    // Always install abort callback so app shutdown (SHUTTING_DOWN) aborts active Metal passes
-    // immediately even when the caller did not pass an explicit abort_flag.
-    // Safety: `flag` (if Some) stays alive on the stack for the entire synchronous `state.full` call.
+    // Always install abort callback (for immediate shutdown/cancel) and live repetition logits
+    // guard (breaks 1..=8-token autoregressive decode loops before they stall for 1.5–3.0s).
+    // Safety: `abort_flag` (if Some) and `logits_guard` stay alive on the stack for the entire
+    // synchronous `state.full` call.
+    let logits_guard = LogitsRepetitionGuard {
+        eot_id: engine.ctx.token_eot(),
+        n_vocab: engine.ctx.n_vocab().max(0) as usize,
+    };
     unsafe {
         params.set_abort_callback(Some(abort_on_atomic_bool));
         params.set_abort_callback_user_data(
             abort_flag
                 .map(|f| f as *const AtomicBool as *mut std::ffi::c_void)
                 .unwrap_or(std::ptr::null_mut()),
+        );
+        params.set_filter_logits_callback(Some(filter_whisper_loop_logits));
+        params.set_filter_logits_callback_user_data(
+            &logits_guard as *const LogitsRepetitionGuard as *mut std::ffi::c_void,
         );
     }
 
@@ -1317,7 +1415,61 @@ fn run_whisper_pass_locked(
         } else {
             0.0
         };
-        let high_conf_clean_speech = no_speech_prob < 0.15
+        let starts_past_audio =
+            t0 >= 0 && t1 > t0 && (t0 as usize).saturating_mul(160) >= pcm.len();
+
+        // Evaluate the segment's actual PCM speech evidence once upfront so we can:
+        // 1. Immediately drop silent hallucinated segments with zero sustained human speech.
+        // 2. Require strong acoustic speech confirmation (not phantom past-PCM / weak-bleed
+        //    windows) before relaxing repetition guards for deliberate high-confidence tests.
+        // 3. Reuse the exact same VAD/energy stats for short-noise-filler filtering below.
+        let mut acoustic_speech_confirmed = false;
+        let mut vad_filler_stats: Option<(f32, usize)> = None;
+        let mut energy_filler_stats: Option<(usize, f32)> = None;
+        if t0 >= 0 && t1 > t0 {
+            let start_sample = (t0 as usize).saturating_mul(160);
+            let end_sample = (t1 as usize).saturating_mul(160).min(pcm.len());
+            if start_sample < end_sample && (end_sample - start_sample) >= 1_600 {
+                if let Some(vad) = vad_analysis {
+                    let (seg_max_p, seg_vad_frames, seg_vad_run) = vad.segment_stats(
+                        start_sample,
+                        end_sample,
+                        crate::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
+                    );
+                    if seg_vad_run < 2 {
+                        continue;
+                    }
+                    acoustic_speech_confirmed =
+                        !starts_past_audio && seg_max_p >= 0.70 && seg_vad_run >= 4;
+                    vad_filler_stats = Some((seg_max_p, seg_vad_frames));
+                } else {
+                    let seg_slice = &pcm[start_sample..end_sample];
+                    let (seg_frames, seg_max_run) = active_speech_frame_stats(seg_slice);
+                    if seg_max_run < 2 {
+                        // Lazy Silero fallback ONLY when energy frames fail (e.g. ultra-quiet USB
+                        // mics) so fast streaming passes skip 20-65ms full-clip CPU VAD while
+                        // still preserving quiet speech and dropping silent hallucinations.
+                        let lazy_vad_t0 = Instant::now();
+                        let lazy_silero_speech = crate::silero_vad::has_human_speech(
+                            seg_slice,
+                            crate::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
+                            2,
+                        );
+                        lazy_vad_ms += lazy_vad_t0.elapsed().as_secs_f64() * 1000.0;
+                        if lazy_silero_speech != Some(true) {
+                            continue;
+                        }
+                    }
+                    let (_, seg_rms) = slice_peak_rms(seg_slice);
+                    acoustic_speech_confirmed =
+                        !starts_past_audio && seg_max_run >= 4 && seg_rms >= 0.015;
+                    energy_filler_stats = Some((seg_frames, seg_rms));
+                }
+            }
+        }
+
+        let high_conf_clean_speech = acoustic_speech_confirmed
+            && no_speech_prob < 0.15
             && seg_avg_prob.is_some_and(|p| p >= 0.85)
             && seg_tokens_per_sec < 16.0;
 
@@ -1337,8 +1489,6 @@ fn run_whisper_pass_locked(
             continue;
         }
 
-        let starts_past_audio =
-            t0 >= 0 && t1 > t0 && (t0 as usize).saturating_mul(160) >= pcm.len();
         // Drop phantom segments timestamped entirely past the actual PCM end (inside Whisper's 30s
         // zero-padding) whenever they look like silence/outro hallucinations.
         if starts_past_audio
@@ -1347,52 +1497,17 @@ fn run_whisper_pass_locked(
             continue;
         }
 
-        // Drop any hallucinated segment whose actual PCM window contains zero sustained human
-        // speech. When Silero VAD is available, use its neural speech probabilities (mic-gain and
-        // keyboard-click invariant); otherwise fall back to energy-frame heuristics.
-        if t0 >= 0 && t1 > t0 {
-            let start_sample = (t0 as usize).saturating_mul(160);
-            let end_sample = (t1 as usize).saturating_mul(160).min(pcm.len());
-            if start_sample < end_sample && (end_sample - start_sample) >= 1_600 {
-                if let Some(vad) = vad_analysis {
-                    let (seg_max_p, seg_vad_frames, seg_vad_run) = vad.segment_stats(
-                        start_sample,
-                        end_sample,
-                        crate::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
-                    );
-                    if seg_vad_run < 2 {
-                        continue;
-                    }
-                    if is_short_noise_filler_hallucination(cleaned)
-                        && (no_speech_prob >= 0.30 || seg_vad_frames < 3 || seg_max_p < 0.55)
-                    {
-                        continue;
-                    }
-                } else {
-                    let seg_slice = &pcm[start_sample..end_sample];
-                    let (seg_frames, seg_max_run) = active_speech_frame_stats(seg_slice);
-                    if seg_max_run < 2 {
-                        // Lazy Silero fallback ONLY when energy frames fail (e.g. ultra-quiet USB
-                        // mics) so fast streaming passes skip 20-65ms full-clip CPU VAD while
-                        // still preserving quiet speech and dropping silent hallucinations.
-                        let lazy_vad_t0 = Instant::now();
-                        let lazy_silero_speech = crate::silero_vad::has_human_speech(
-                            seg_slice,
-                            crate::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
-                            2,
-                        );
-                        lazy_vad_ms += lazy_vad_t0.elapsed().as_secs_f64() * 1000.0;
-                        if lazy_silero_speech != Some(true) {
-                            continue;
-                        }
-                    }
-                    if is_short_noise_filler_hallucination(cleaned) {
-                        let (_, seg_rms) = slice_peak_rms(seg_slice);
-                        if no_speech_prob >= 0.30 || seg_frames < 4 || seg_rms < 0.014 {
-                            continue;
-                        }
-                    }
-                }
+        if let Some((seg_max_p, seg_vad_frames)) = vad_filler_stats {
+            if is_short_noise_filler_hallucination(cleaned)
+                && (no_speech_prob >= 0.30 || seg_vad_frames < 3 || seg_max_p < 0.55)
+            {
+                continue;
+            }
+        } else if let Some((seg_frames, seg_rms)) = energy_filler_stats {
+            if is_short_noise_filler_hallucination(cleaned)
+                && (no_speech_prob >= 0.30 || seg_frames < 4 || seg_rms < 0.014)
+            {
+                continue;
             }
         }
 
@@ -1485,12 +1600,13 @@ fn run_whisper_pass_locked(
                 continue;
             }
         }
-        if should_drop_decode_loop_segment(
+        if should_drop_decode_loop_segment_with_speech_confirmation(
             &cleaned_owned,
             seg_prob_count,
             seg_dur_ms,
             no_speech_prob,
             seg_avg_prob,
+            acoustic_speech_confirmed,
         ) {
             tracing::debug!(
                 compression_ratio = format_args!("{:.2}", text_compression_ratio(&cleaned_owned)),
@@ -1600,6 +1716,7 @@ fn run_whisper_inference_inner(
     use_vad: bool,
 ) -> Result<WhisperInferenceOutput> {
     let t0 = Instant::now();
+    let _qos = crate::qos::InteractiveQosGuard::enter();
     if SHUTTING_DOWN.load(Ordering::SeqCst)
         || abort_flag
             .map(|f| f.load(Ordering::Relaxed))
@@ -1820,6 +1937,7 @@ where
     let enqueued_at = Instant::now();
     let abort_flag_for_log = abort_flag.clone();
     let (out, queue_ms, model_load_ms) = tokio::task::spawn_blocking(move || {
+        let _qos = crate::qos::InteractiveQosGuard::enter();
         let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
         let load_t0 = Instant::now();
         let engine = load_or_get_engine(&model_path)?;
@@ -2080,7 +2198,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dictation_core::hallucination::dedup_whisper_repetitions;
+    use dictation_core::hallucination::{
+        dedup_whisper_repetitions, should_drop_decode_loop_segment,
+    };
+
+    #[test]
+    fn find_looping_next_tokens_breaks_runaway_cycles_without_hurting_short_repeats() {
+        // 6 consecutive identical tokens (e.g. "hello" x6): untouched.
+        let (sup, n) = find_looping_next_tokens(&[10, 20, 42, 42, 42, 42, 42, 42]);
+        assert_eq!(n, 0, "6 repeats must not be suppressed: {:?}", &sup[..n]);
+
+        // 7 consecutive identical tokens: suppress copy #8.
+        let (sup, n) = find_looping_next_tokens(&[10, 20, 42, 42, 42, 42, 42, 42, 42]);
+        assert_eq!(&sup[..n], &[42]);
+
+        // Period-2 comma loop ([" no", ","] x7): suppresses " no" so decoder moves on cleanly.
+        let mut period2 = vec![10, 20];
+        for _ in 0..7 {
+            period2.push(99);
+            period2.push(11);
+        }
+        let (sup, n) = find_looping_next_tokens(&period2);
+        assert_eq!(&sup[..n], &[99]);
+
+        // Period-3 loop ([" Thank", " you", "."] x4): suppresses " Thank".
+        let mut period3 = vec![5];
+        for _ in 0..4 {
+            period3.extend_from_slice(&[100, 101, 102]);
+        }
+        let (sup, n) = find_looping_next_tokens(&period3);
+        assert_eq!(&sup[..n], &[100]);
+
+        // Period-4 phrase loop x3: suppresses phrase start token.
+        let mut period4 = vec![1, 2];
+        for _ in 0..3 {
+            period4.extend_from_slice(&[200, 201, 202, 203]);
+        }
+        let (sup, n) = find_looping_next_tokens(&period4);
+        assert_eq!(&sup[..n], &[200]);
+
+        // Normal speech with 2x repeated phrase ("I don't know I don't know"): untouched.
+        let (_, n) = find_looping_next_tokens(&[1, 2, 3, 4, 1, 2, 3, 4]);
+        assert_eq!(n, 0);
+    }
 
     #[test]
     fn detects_repetition_hallucinations() {
@@ -2518,6 +2678,118 @@ mod tests {
                     );
                 }
                 ctx.print_timings();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmarks Whisper Metal decode under idle vs 16-core CPU contention across n_threads & macOS QoS"]
+    fn profile_whisper_cpu_contention_threads_and_qos() {
+        let wav_path = dirs::cache_dir()
+            .unwrap()
+            .join(shared_types::brand::APP_SLUG)
+            .join("test-fixtures/librispeech_0.wav");
+        let wav_bytes = std::fs::read(&wav_path).expect("read librispeech_0.wav");
+        let pcm_full = decode_wav_to_f32_mono_16k(&wav_bytes).expect("decode wav");
+        let pcm_11s = pcm_full
+            .iter()
+            .copied()
+            .cycle()
+            .take(176_000)
+            .collect::<Vec<_>>();
+        let pcm_7s = pcm_full
+            .iter()
+            .copied()
+            .cycle()
+            .take(112_000)
+            .collect::<Vec<_>>();
+
+        let models = [
+            ("small.en-q5_1", "ggml-small.en-q5_1.bin", &pcm_11s),
+            ("large-v3-turbo-q8_0", "ggml-large-v3-turbo-q8_0.bin", &pcm_7s),
+        ];
+
+        for (name, file, clip) in models {
+            let path = whisper_models_dir().join(file);
+            if !path.exists() {
+                continue;
+            }
+            let mut cparams = WhisperContextParameters::default();
+            cparams.use_gpu(true);
+            cparams.flash_attn(true);
+            let ctx = WhisperContext::new_with_params(&path, cparams).expect("load model");
+            let mut state = ctx.create_state().expect("create state");
+
+            // Warmup
+            let mut wp = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            wp.set_n_threads(4);
+            wp.set_language(Some("en"));
+            wp.set_temperature(0.0);
+            wp.set_temperature_inc(0.0);
+            wp.set_no_context(true);
+            wp.set_print_special(false);
+            wp.set_print_progress(false);
+            wp.set_print_realtime(false);
+            wp.set_print_timestamps(false);
+            let _ = state.full(wp, &clip[..32_000.min(clip.len())]);
+
+            for load_mode in ["idle", "cpu_load_16"] {
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut hogs = Vec::new();
+                if load_mode == "cpu_load_16" {
+                    for _ in 0..16 {
+                        let s = stop.clone();
+                        hogs.push(std::thread::spawn(move || {
+                            let mut acc: u64 = 1;
+                            while !s.load(Ordering::Relaxed) {
+                                acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                std::hint::black_box(acc);
+                            }
+                        }));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+
+                for (use_qos, n_threads) in [
+                    (false, 4),
+                    (true, 4),
+                    (true, 2),
+                    (true, 1),
+                    (false, 1),
+                ] {
+                    let _qos_guard = if use_qos {
+                        Some(crate::qos::InteractiveQosGuard::enter())
+                    } else {
+                        None
+                    };
+                    let mut times = Vec::new();
+                    for _ in 0..3 {
+                        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+                        params.set_n_threads(n_threads);
+                        params.set_language(Some("en"));
+                        params.set_temperature(0.0);
+                        params.set_temperature_inc(0.0);
+                        params.set_no_context(true);
+                        params.set_print_special(false);
+                        params.set_print_progress(false);
+                        params.set_print_realtime(false);
+                        params.set_print_timestamps(false);
+                        let t0 = Instant::now();
+                        state.full(params, clip).expect("full");
+                        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    times.sort_by(|a, b| a.total_cmp(b));
+                    println!(
+                        "[CONTENTION] model={name:20} load={load_mode:11} qos={use_qos:<5} n_threads={n_threads} | med={:6.1}ms all={:?}",
+                        times[1],
+                        times.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>()
+                    );
+                }
+
+                stop.store(true, Ordering::Relaxed);
+                for h in hogs {
+                    let _ = h.join();
+                }
             }
         }
     }

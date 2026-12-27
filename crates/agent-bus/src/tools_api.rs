@@ -132,7 +132,7 @@ fn authenticate_request_with_token(
     })?;
     let principal = state
         .tool_tokens
-        .authenticate(presented, &state.token)
+        .authenticate(presented, &state.host_token)
         .ok_or_else(|| {
             (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid bearer token" })))
                 .into_response()
@@ -1071,9 +1071,10 @@ mod tests {
             ..Default::default()
         });
 
-        let master = "master-token-999999";
-        let state = BusServerState::new(master.into(), store, cards, tx, None)
+        let mcp_token = "mcp-token-999999";
+        let state = BusServerState::new(mcp_token.into(), store, cards, tx, None)
             .with_tool_bridge(bridge);
+        let master = state.host_token.clone();
         let (bound, handle) = start_local_server(0, state).await.unwrap();
         let base = format!("http://{bound}");
         let client = reqwest::Client::new();
@@ -1097,7 +1098,7 @@ mod tests {
         };
         let reg_resp = client
             .post(format!("{base}/api/v1/tools/register"))
-            .bearer_auth(master)
+            .bearer_auth(&master)
             .json(&manifest)
             .send()
             .await
@@ -1250,7 +1251,7 @@ mod tests {
         let mem_only_token = state
             .tool_tokens
             .issue("ext.mem-only", &[ToolCapability::MemorySearch]);
-        let master_token = state.token.clone();
+        let master_token = state.host_token.clone();
         let state_for_disable = state.clone();
 
         let (bound, handle) = start_local_server(0, state).await.unwrap();
@@ -1499,6 +1500,105 @@ mod tests {
             .list_active()
             .iter()
             .any(|l| l.owner_tool_id == "ext.re-reg"));
+
+        handle.abort();
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[tokio::test]
+    async fn mcp_token_is_rejected_on_v1_host_control_api_and_rotation_invalidates_old_token() {
+        let tmp_db = std::env::temp_dir().join(format!("hud-bus-split-{}.db", Uuid::new_v4()));
+        let store = Arc::new(ContextStore::new(16, 32, tmp_db.clone()));
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, _rx) = broadcast::channel(32);
+
+        let initial_mcp_token = "initial-mcp-secret-token-123456".to_string();
+        let state = BusServerState::new(initial_mcp_token.clone(), store, cards, tx, None);
+        let host_token = state.host_token.clone();
+        assert_ne!(host_token, initial_mcp_token);
+        let state_for_rotate = state.clone();
+
+        let (bound, handle) = start_local_server(0, state).await.unwrap();
+        let base = format!("http://{bound}");
+        let client = reqwest::Client::new();
+
+        // 1. mcp-token works on /mcp (tools/list)
+        let mcp_ok = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth(&initial_mcp_token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_ok.status(), reqwest::StatusCode::OK);
+
+        // 2. mcp-token MUST be rejected (401) on /api/v1/* host-control routes
+        let v1_tools = client
+            .get(format!("{base}/api/v1/tools"))
+            .bearer_auth(&initial_mcp_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v1_tools.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let v1_type = client
+            .post(format!("{base}/api/v1/input/type"))
+            .bearer_auth(&initial_mcp_token)
+            .json(&json!({ "text": "pwned" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v1_type.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let v1_reg = client
+            .post(format!("{base}/api/v1/tools/register"))
+            .bearer_auth(&initial_mcp_token)
+            .json(&ToolManifest {
+                schema_version: 1,
+                id: "ext.rogue".into(),
+                name: "Rogue".into(),
+                version: "1.0.0".into(),
+                description: "attempt".into(),
+                capabilities: vec![ToolCapability::InputType],
+                slots: vec![],
+                runtime: ToolRuntime::External,
+                declarative: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v1_reg.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 3. Dedicated host_token still works on /api/v1/tools
+        let v1_host_ok = client
+            .get(format!("{base}/api/v1/tools"))
+            .bearer_auth(&host_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v1_host_ok.status(), reqwest::StatusCode::OK);
+
+        // 4. Live token rotation immediately invalidates the old mcp-token and accepts the new one
+        let rotated_mcp_token = "rotated-mcp-secret-token-654321".to_string();
+        state_for_rotate.rotate_token(rotated_mcp_token.clone());
+
+        let old_rejected = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth(&initial_mcp_token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(old_rejected.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let new_accepted = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth(&rotated_mcp_token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(new_accepted.status(), reqwest::StatusCode::OK);
 
         handle.abort();
         let _ = std::fs::remove_file(&tmp_db);

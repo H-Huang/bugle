@@ -1,8 +1,9 @@
 {
-  "name": "Computer HUD",
+  "name": "Bugle",
+  "productName": "Computer HUD",
   "slug": "computer-hud",
   "identifier": "com.computerhud.desktop",
-  "anchorWindowTitle": "Computer HUD Anchor",
+  "anchorWindowTitle": "Bugle Anchor",
   "clipsFolderName": "Computer HUD",
   "mcpServerName": "computer-hud",
   "mcpBinaryName": "computer-hud-mcp",

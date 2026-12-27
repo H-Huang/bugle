@@ -579,6 +579,17 @@ pub(crate) fn should_voice_dictate_to_focused_app_for_window(
     state: &AppState,
     window_override: Option<&shared_types::ActiveWindowInfo>,
 ) -> bool {
+    if perception::is_secure_event_input_enabled()
+        || state.focused_window_redaction.read().is_some()
+    {
+        return false;
+    }
+    let privacy = state.settings.read().privacy.clone();
+    if let Some(win) = window_override {
+        if context_engine::PrivacyGuard::check(win, &privacy).is_some() {
+            return false;
+        }
+    }
     let self_pid = std::process::id();
     if let Some(win) = window_override {
         if is_self_hud_window(win, self_pid) {
@@ -1147,7 +1158,7 @@ pub(crate) fn maybe_start_live_dictation(
                                 tracing::info!(
                                     score = format!("{:.2}", fired.score),
                                     smart_turn = fired.used_smart_turn,
-                                    prompt = %fired.prompt,
+                                    prompt_len = fired.prompt.len(),
                                     "accelerating Ask Smart Auto-Send on context switch"
                                 );
                                 let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
@@ -1219,32 +1230,47 @@ pub(crate) fn maybe_start_live_dictation(
                             })
                         });
                         if let Some(cd) = switch_cd {
+                            let resolved_prev = st.adapter_registry.resolve(&current_win);
+                            let has_adapter_custom = resolved_prev.submit.submit_key
+                                == hud_sdk::AdapterSubmitKey::AdapterCustom;
+                            let dispatch = dictation_core::plan_switch_submit_dispatch(
+                                cd.can_accelerate_on_switch,
+                                has_adapter_custom,
+                                cd.target.target_pid,
+                                latest_win.pid,
+                                cd.submit_key,
+                            );
                             if cd.can_accelerate_on_switch {
-                                let use_cmd_enter =
-                                    cd.submit_key == dictation_core::SubmitKeyKind::CmdReturn;
-                                let delivered = if let Some(adapter_delivered) =
-                                    dispatch_submit_via_adapter(
-                                        &st.adapter_registry,
-                                        &current_win,
-                                        cd.target
-                                            .orca_pane
-                                            .as_ref()
-                                            .map(|(wt, pk)| (wt.as_str(), pk.as_deref())),
-                                    )
-                                    .await
-                                {
-                                    adapter_delivered
-                                } else if cd.target.target_pid.is_some()
-                                    && cd.target.target_pid != latest_win.pid
-                                {
-                                    let pid = cd.target.target_pid;
-                                    tokio::task::spawn_blocking(move || {
-                                        press_submit_key_in_app(pid, use_cmd_enter, true)
-                                    })
-                                    .await
-                                    .unwrap_or(false)
-                                } else {
-                                    false
+                                let delivered = match dispatch {
+                                    dictation_core::SwitchSubmitDispatch::AdapterCustom => {
+                                        dispatch_submit_via_adapter(
+                                            &st.adapter_registry,
+                                            &current_win,
+                                            cd.target
+                                                .orca_pane
+                                                .as_ref()
+                                                .map(|(wt, pk)| (wt.as_str(), pk.as_deref())),
+                                        )
+                                        .await
+                                        .unwrap_or(false)
+                                    }
+                                    dictation_core::SwitchSubmitDispatch::BackgroundPidKey {
+                                        target_pid,
+                                        submit_key,
+                                    } => {
+                                        let use_cmd_enter =
+                                            submit_key == dictation_core::SubmitKeyKind::CmdReturn;
+                                        tokio::task::spawn_blocking(move || {
+                                            press_submit_key_in_app(
+                                                Some(target_pid),
+                                                use_cmd_enter,
+                                                true,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or(false)
+                                    }
+                                    dictation_core::SwitchSubmitDispatch::KeepDraft => false,
                                 };
                                 tracing::info!(
                                     target = %cd.target.target_display,
@@ -1864,7 +1890,7 @@ pub(crate) fn maybe_start_live_dictation(
                         }
                         if let Some(prev_sent) = amend_win {
                             tracing::info!(
-                                prev_prompt = %prev_sent.prompt,
+                                prev_prompt_len = prev_sent.prompt.len(),
                                 "continuous Ask Continue-to-Amend triggered — aborting partial stream"
                             );
                             abort_recent_auto_sent_ask(&st, &prev_sent.meta);
@@ -1949,7 +1975,7 @@ pub(crate) fn maybe_start_live_dictation(
                     tracing::info!(
                         score = format!("{:.2}", fired.score),
                         smart_turn = fired.used_smart_turn,
-                        prompt = %fired.prompt,
+                        prompt_len = fired.prompt.len(),
                         "continuous Ask Smart Auto-Send firing"
                     );
                     let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
@@ -2180,6 +2206,90 @@ pub(crate) fn maybe_start_live_dictation(
                         cancel_pending_turn_eval(&mut pending_turn_eval);
                         if auto_fsm.on_external_user_interaction(now) {
                             set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
+                        }
+                    }
+                }
+
+                // Check spoken voice-flag phrase on quiet ticks BEFORE keyword confirm or Smart
+                // Turn auto-submit. In single-model mode `slice_window` sleeps after 250ms of
+                // silence so post-pass alone would miss the 400ms quiet-tail gate and allow Smart
+                // Auto-Submit to send "flag bug ..." to the target app.
+                let dev_rec_cfg = st.settings.read().dev_recorder.clone();
+                if !recent_is_speech
+                    && !engine.typed_text.is_empty()
+                    && effective_dev_recorder_enabled(&dev_rec_cfg)
+                    && !dev_rec_cfg.voice_flag_phrases.trim().is_empty()
+                    && pcm_slice.len() >= 6_400
+                {
+                    let tail_6400_rms = dictation_core::compute_rms(
+                        &pcm_slice[pcm_slice.len() - 6_400..],
+                    );
+                    if tail_6400_rms < speech_gate {
+                        if let Some(flag_match) = dictation_core::detect_voice_flag_phrase(
+                            &engine.typed_text,
+                            &dev_rec_cfg.voice_flag_phrases,
+                        ) {
+                            cancel_pending_turn_eval(&mut pending_turn_eval);
+                            auto_fsm.pending_external_keyword = None;
+                            if auto_fsm.external_countdown.take().is_some() {
+                                set_card_auto_send_countdown_metadata(
+                                    &st,
+                                    &current_card_id,
+                                    None,
+                                );
+                            }
+                            if flag_match.backspaces > 0 || !flag_match.suffix.is_empty() {
+                                let bs = flag_match.backspaces;
+                                let sfx = flag_match.suffix.clone();
+                                let pid = current_pid;
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    replace_tail_in_focused_app(pid, bs, &sfx)
+                                })
+                                .await;
+                                last_injected_at = Some(std::time::Instant::now());
+                            }
+                            engine.typed_text = flag_match.cleaned_prefix.clone();
+                            *typed_clone.lock() = engine.typed_text.clone();
+                            *engine_snapshot_clone.lock() = engine.clone();
+                            let st_flag = st.clone();
+                            let spoken_note = flag_match.spoken_note.clone();
+                            if spoken_note.is_empty() {
+                                stop_clone.store(true, Ordering::Relaxed);
+                                disarm_ask_hotkey.preserve_slot_for_handoff();
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = crate::voice_flag::toggle_voice_flag_capture(
+                                        st_flag,
+                                        "voice_phrase",
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                });
+                                break;
+                            } else {
+                                engine.reset_for_context_switch(sample_count);
+                                episode_start_sample = sample_count;
+                                *typed_clone.lock() = String::new();
+                                *engine_snapshot_clone.lock() = engine.clone();
+                                auto_fsm.reset_external_episode();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(err) =
+                                        crate::voice_flag::save_spoken_phrase_flag(
+                                            st_flag,
+                                            spoken_note,
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            %err,
+                                            "failed to save spoken voice-phrase flag"
+                                        );
+                                    }
+                                });
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -3613,12 +3723,11 @@ pub(crate) fn maybe_start_live_dictation(
                                     if tail_is_quiet {
                                         auto_submit_prompt = Some(m.stripped_prompt);
                                     } else {
-                                        auto_fsm.pending_ask_keyword =
-                                            Some(dictation_core::PendingAskKeywordConfirm {
-                                                seen_at_samples: sample_count,
-                                                matched_keyword: m.matched_keyword,
-                                                prompt: m.stripped_prompt,
-                                            });
+                                        auto_fsm.arm_pending_ask_keyword(
+                                            sample_count,
+                                            m.matched_keyword,
+                                            m.stripped_prompt,
+                                        );
                                     }
                                 }
                             } else {
@@ -3697,6 +3806,8 @@ pub(crate) fn maybe_start_live_dictation(
                                     &engine.typed_text,
                                     &dev_rec_cfg.voice_flag_phrases,
                                 ) {
+                                    cancel_pending_turn_eval(&mut pending_turn_eval);
+                                    auto_fsm.pending_external_keyword = None;
                                     if auto_fsm.external_countdown.take().is_some() {
                                         set_card_auto_send_countdown_metadata(
                                             &st,
@@ -3848,14 +3959,13 @@ pub(crate) fn maybe_start_live_dictation(
                                             episode_start_sample = sample_count;
                                         }
                                     } else {
-                                        auto_fsm.pending_external_keyword =
-                                            Some(dictation_core::PendingExternalKeywordConfirm {
-                                                seen_at_samples: sample_count,
-                                                backspaces: bs,
-                                                suffix_insert: suffix,
-                                                cleaned_text: cleaned,
-                                                submit_key: submit_res.submit_key,
-                                            });
+                                        auto_fsm.arm_pending_external_keyword(
+                                            sample_count,
+                                            bs,
+                                            suffix,
+                                            cleaned,
+                                            submit_res.submit_key,
+                                        );
                                     }
                                 } else {
                                     auto_fsm.pending_external_keyword = None;
@@ -4198,6 +4308,12 @@ fn cache_recent_dictation_repro(
     utterance_pcm: Option<&[f32]>,
     reason: &str,
 ) {
+    if state.audio.is_dev_ring_privacy_paused()
+        || state.focused_window_redaction.read().is_some()
+        || perception::is_secure_event_input_enabled()
+    {
+        return;
+    }
     let Some(pcm) = utterance_pcm.filter(|p| !p.is_empty()) else {
         return;
     };
@@ -4931,7 +5047,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                 // and keep listening for the continuation!
                 if let Some(prev_sent) = pending_amend_window.take() {
                     tracing::info!(
-                        prev_prompt = %prev_sent.prompt,
+                        prev_prompt_len = prev_sent.prompt.len(),
                         "standalone Ask Continue-to-Amend triggered — aborting partial stream"
                     );
                     abort_recent_auto_sent_ask(&st, &prev_sent.meta);
@@ -5032,7 +5148,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                         score = format!("{:.2}", fired.score),
                         smart_turn = fired.used_smart_turn,
                         accelerated_by_switch = context_switched,
-                        prompt = %fired.prompt,
+                        prompt_len = fired.prompt.len(),
                         "standalone Ask Smart Auto-Send firing"
                     );
                     let _ = st.events_tx.send(HudEvent::VoiceTranscribed(
@@ -7276,7 +7392,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
 
                     tracing::info!(
                         app = %app_name,
-                        text = %display_text,
+                        text_len = display_text.len(),
                         "live dictation finished"
                     );
 

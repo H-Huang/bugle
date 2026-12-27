@@ -7,11 +7,13 @@ pub use providers::{
     complete_once, is_local_endpoint, probe_local_open_source_model, resolve_best_local_model,
     stream_completion, validate_local_open_source_model, VisionMessage,
 };
-pub use secrets::{load_or_create_mcp_token, SecretStore};
+pub use secrets::{generate_random_hex_token, load_or_create_mcp_token, rotate_mcp_token, SecretStore};
 pub use server::{
     build_router, capture_window_with_privacy, fire_webhook, list_visible_windows_with_privacy,
-    serve_local_server, start_local_server, BusServerState, CaptureCallback,
-    CaptureWindowCallback, ListWindowsCallback, TargetedWindowCaptureResult,
+    serve_local_server, start_local_server, BusServerState, CaptureActiveOptionsCallback,
+    CaptureCallback, CaptureWindowCallback, ListWindowsCallback, McpSlowCall,
+    McpToolLatencyStats, McpUsageStats, PipelinePerfReport, TargetedWindowCaptureResult,
+    VisibleSummaryCallback,
 };
 pub use tools_api::{
     InvokeToolActionCallback, LlmCompleteCallback, ToolBusBridge, TranscriptionTransitionCallback,

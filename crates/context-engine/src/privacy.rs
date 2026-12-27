@@ -1,5 +1,21 @@
 use shared_types::{ActiveWindowInfo, PrivacyConfig};
 
+const SENSITIVE_CHILD_PROCESSES: &[&str] = &[
+    "sudo",
+    "su",
+    "passwd",
+    "ssh",
+    "ssh-add",
+    "ssh-keygen",
+    "gpg",
+    "gpg-agent",
+    "op",
+    "vault",
+    "aws-vault",
+    "kinit",
+    "security",
+];
+
 pub struct PrivacyGuard;
 
 impl PrivacyGuard {
@@ -27,8 +43,16 @@ impl PrivacyGuard {
             }
         }
 
+        if let Some(child) = window.active_child_process.as_deref() {
+            let proc_lower = child.trim().to_lowercase();
+            if SENSITIVE_CHILD_PROCESSES.contains(&proc_lower.as_str()) {
+                return Some(format!("Sensitive terminal command: {}", child.trim()));
+            }
+        }
+
         if config.pause_on_incognito
-            && (title_lower.contains("incognito")
+            && (window.is_private
+                || title_lower.contains("incognito")
                 || title_lower.contains("inprivate")
                 || title_lower.contains("private browsing")
                 || title_lower.contains("— private")
@@ -112,5 +136,49 @@ mod tests {
             ..Default::default()
         };
         assert!(PrivacyGuard::check(&firefox_private, &PrivacyConfig::default()).is_some());
+    }
+
+    #[test]
+    fn blocks_browser_is_private_flag_and_sensitive_terminal_child_processes() {
+        let chrome_incognito_no_title_hint = ActiveWindowInfo {
+            app_name: "Google Chrome".to_string(),
+            window_title: "Example Docs".to_string(),
+            url: Some("https://example.com".to_string()),
+            is_private: true,
+            ..Default::default()
+        };
+        assert!(
+            PrivacyGuard::check(&chrome_incognito_no_title_hint, &PrivacyConfig::default())
+                .is_some()
+        );
+
+        let sudo_terminal = ActiveWindowInfo {
+            app_name: "Terminal".to_string(),
+            window_title: "zsh".to_string(),
+            active_child_process: Some("sudo".to_string()),
+            ..Default::default()
+        };
+        assert!(PrivacyGuard::check(&sudo_terminal, &PrivacyConfig::default()).is_some());
+
+        let normal_terminal = ActiveWindowInfo {
+            app_name: "Terminal".to_string(),
+            window_title: "zsh".to_string(),
+            active_child_process: Some("cargo".to_string()),
+            ..Default::default()
+        };
+        assert!(PrivacyGuard::check(&normal_terminal, &PrivacyConfig::default()).is_none());
+
+        let expanded_app = ActiveWindowInfo {
+            app_name: "SecurityAgent".to_string(),
+            ..Default::default()
+        };
+        assert!(PrivacyGuard::check(&expanded_app, &PrivacyConfig::default()).is_some());
+
+        let banking_url = ActiveWindowInfo {
+            app_name: "Google Chrome".to_string(),
+            url: Some("https://online.chase.com/dashboard".to_string()),
+            ..Default::default()
+        };
+        assert!(PrivacyGuard::check(&banking_url, &PrivacyConfig::default()).is_some());
     }
 }
