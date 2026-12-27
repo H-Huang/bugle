@@ -2345,7 +2345,8 @@ async fn transcribe_local_whisper_cli(config: &SttConfig, wav_bytes: &[u8]) -> R
         .or_else(find_default_whisper_model)
         .ok_or_else(|| {
             anyhow!(
-                "local Whisper GGML model not found (place ggml-base.en.bin in ~/.cache/computer-hud/models/ or set path in Settings)"
+                "local Whisper GGML model not found (place ggml-base.en.bin in ~/.cache/{}/models/ or set path in Settings)",
+                shared_types::brand::APP_SLUG
             )
         })?;
 
@@ -2532,7 +2533,7 @@ fn find_whisper_binary() -> Option<String> {
 fn find_default_whisper_model() -> Option<String> {
     let cache = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("models");
     for name in [
         "ggml-base.en.bin",

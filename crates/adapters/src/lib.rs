@@ -315,7 +315,7 @@ pub fn format_agent_prompt(
             }
             if !meta.is_empty() {
                 lines.push(String::new());
-                lines.push(format!("[Computer HUD Context | {}]", meta.join(" | ")));
+                lines.push(format!("[{} Context | {}]", shared_types::brand::APP_NAME, meta.join(" | ")));
             }
             let snippet = snap.combined_text.trim();
             if !snippet.is_empty() {

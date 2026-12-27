@@ -1,30 +1,34 @@
 ---
 title: Quick Start
-description: Get local-first hands-free voice typing running in under two minutes.
+description: Get local-first hands-free voice typing running in two minutes.
 ---
 
 import { Aside, Steps } from "@astrojs/starlight/components";
 
-Computer HUD runs **100% locally** by default — no API key is required for voice typing, Silero speech detection, or Smart Auto-Submit.
+**TL;DR:** Everything runs **100% locally** out of the box — no API key needed for voice typing or Smart Auto-Submit.
 
 <Steps>
 
-1. **Install & launch Computer HUD**
-   Download the latest release from the [Computer HUD landing page](/computer-hud/) or GitHub Releases and launch the app.
+1. **Install & open Computer HUD**
+   Download the installer from the [landing page](/computer-hud/) and launch the app.
 
-2. **Grant Microphone & Accessibility permissions**
-   - **Microphone** lets local Whisper transcribe your speech on-device.
-   - **Accessibility** lets Focus-Armed Always-On verify that your cursor is inside a real, non-password text field before waking.
+2. **Allow Microphone & Accessibility**
+   - **Microphone** — transcribes your voice locally.
+   - **Accessibility** — checks that your cursor is inside a real text field (never passwords) before waking.
 
-3. **Click any text input and start speaking**
-   Focus Orca, Claude, Cursor, Slack, or the HUD's own chat bar and speak naturally. Live partials appear immediately and self-correct smoothly when you pause.
-
-4. **Mute or toggle anytime with `⌥Space`**
-   - When **Always-On Voice Type** is enabled, tapping `⌥Space` mutes/unmutes standby listening (and releases your microphone completely when muted).
-   - When Always-On is turned off, `⌥Space` acts as classic Push-to-Talk.
+3. **Click any text box and talk**
+   Click into Orca, Claude, Cursor, Slack, or the HUD chat bar and speak naturally. Words stream in live and polish when you pause.
 
 </Steps>
 
+## The Only 3 Shortcuts You Need
+
+| Shortcut | What it does |
+| --- | --- |
+| `⌥Space` | Mute / unmute Always-On *(or Push-to-Talk if Always-On is off)* |
+| `⌥↩` | Send the current dictated message right now |
+| `Esc` | Cancel an active auto-submit countdown |
+
 <Aside type="tip">
-  Using Bluetooth headphones like AirPods? See [Environments & Mic Recipes](/computer-hud/guide/guides/environments-and-mics/) to keep stereo music quality crisp while keeping Always-On instant.
+  **Using AirPods?** Pin your MacBook or USB mic in **Settings → Voice** so Bluetooth headphones stay in full-quality stereo. See [Environments & Mic Recipes](/computer-hud/guide/guides/environments-and-mics/).
 </Aside>

@@ -37,8 +37,8 @@ const CAMPLUSPLUS_FILES: &[&str] = &[
 
 fn default_models_cache_dir() -> PathBuf {
     dirs::home_dir()
-        .map(|h| h.join(".cache").join("computer-hud").join("models"))
-        .unwrap_or_else(|| std::env::temp_dir().join("computer-hud").join("models"))
+        .map(|h| h.join(".cache").join(shared_types::brand::APP_SLUG).join("models"))
+        .unwrap_or_else(|| std::env::temp_dir().join(shared_types::brand::APP_SLUG).join("models"))
 }
 
 /// Searches for a locally cached CoreML speaker-embedding model (`.mlmodelc` or `.mlpackage`)
@@ -61,10 +61,10 @@ pub fn find_cached_coreml_speaker_model() -> Option<PathBuf> {
 
     let mut dirs_to_check: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        dirs_to_check.push(home.join(".cache").join("computer-hud").join("models"));
+        dirs_to_check.push(home.join(".cache").join(shared_types::brand::APP_SLUG).join("models"));
     }
     if let Some(data_dir) = dirs::data_local_dir() {
-        dirs_to_check.push(data_dir.join("computer-hud").join("models"));
+        dirs_to_check.push(data_dir.join(shared_types::brand::APP_SLUG).join("models"));
     }
 
     const CANDIDATE_NAMES: &[&str] = &[
@@ -138,7 +138,7 @@ pub async fn ensure_coreml_speaker_model() -> anyhow::Result<PathBuf> {
     let download_res: anyhow::Result<()> = async {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(90))
-            .user_agent("computer-hud/0.1")
+            .user_agent(shared_types::brand::USER_AGENT)
             .build()?;
 
         info!(
@@ -1120,7 +1120,7 @@ mod tests {
 
         let synth_cache_dir = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("computer-hud")
+            .join(shared_types::brand::APP_SLUG)
             .join("test-fixtures")
             .join("synth");
         let _ = std::fs::create_dir_all(&synth_cache_dir);

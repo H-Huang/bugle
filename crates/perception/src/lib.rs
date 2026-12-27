@@ -31,8 +31,8 @@ pub use audio::{
 };
 pub use capture::{
     capture_fast_preview, capture_screen_png, compute_dhash, compute_dhash_pixels,
-    downsample_pixels_to_rgb, hamming_distance, CaptureProbe, CapturedFrame,
-    DefaultScreenCapturer, ScreenCapturer,
+    downsample_pixels_to_rgb, hamming_distance, list_visible_windows, select_best_window_index,
+    CaptureProbe, CapturedFrame, DefaultScreenCapturer, ScreenCapturer, WindowCaptureOutcome,
 };
 pub use diarization::{
     ensure_coreml_speaker_model, find_cached_coreml_speaker_model, HybridSpeakerEmbedder,
@@ -85,16 +85,19 @@ pub use voice_dataset::{
 };
 pub use voice_prompt::{
     build_whisper_initial_prompt, classify_app_category, extract_correction_new_terms,
-    extract_rare_spoken_terms, extract_screen_terms, extract_window_terms,
+    extract_rare_spoken_terms, extract_removed_misheard_terms, extract_screen_terms,
+    extract_window_terms, is_noise_learned_term,
 };
 pub use whisper::{
     clear_whisper_cache, delete_whisper_model, download_whisper_model,
-    evict_idle_whisper_engines, is_dual_model_active, list_whisper_models,
-    prewarm_primary_whisper_model, prewarm_streaming_whisper_model, prewarm_whisper_model,
-    resolve_streaming_whisper_model_target, resolve_whisper_model_target,
-    transcribe_embedded_whisper_pcm, transcribe_embedded_whisper_pcm_detailed,
+    evict_idle_whisper_engines, is_dual_model_active, is_primary_whisper_model_cached,
+    list_whisper_models, prewarm_primary_whisper_model, prewarm_streaming_whisper_model,
+    prewarm_whisper_model, resolve_streaming_whisper_model_target, resolve_whisper_model_target,
+    streaming_max_tokens_for_samples, transcribe_embedded_whisper_pcm,
+    transcribe_embedded_whisper_pcm_configured, transcribe_embedded_whisper_pcm_detailed,
     transcribe_embedded_whisper_pcm_with_options, transcribe_embedded_whisper_pcm_with_prompt,
-    DownloadProgress, WhisperTimedSegment, WhisperTranscriptionResult, DEFAULT_WHISPER_MODEL_ID,
+    DownloadProgress, WhisperStageTimings, WhisperTimedSegment, WhisperTranscribeOptions,
+    WhisperTranscriptionResult, DEFAULT_WHISPER_MODEL_ID, SLOW_WHISPER_PASS_THRESHOLD_MS,
 };
 pub use window::{
     enrich_granular_context, extract_window_ax_text, inspect_clicked_element,

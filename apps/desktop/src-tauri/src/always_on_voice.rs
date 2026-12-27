@@ -55,6 +55,16 @@ pub fn should_keep_mic_vad_open(
     call_mic_active || enable_vad || (always_on_voice_type && !always_on_muted)
 }
 
+/// Returns `true` when startup should defer opening the CoreAudio microphone stream during
+/// first-run onboarding so macOS does not display a surprise Microphone permission dialog before
+/// the user reads the welcome screen and chooses to grant microphone access.
+pub fn should_defer_mic_during_onboarding(
+    onboarding_completed: bool,
+    mic_granted: bool,
+) -> bool {
+    !onboarding_completed && !mic_granted
+}
+
 /// Pure classifier for `AlwaysOnVoiceScope::AiAndCodingAppsOnly`.
 pub fn is_ai_or_coding_app(
     app_name: &str,
@@ -815,6 +825,12 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             if check_owner_vp {
                 if let Some(outcome) = owner_outcome {
                     if !outcome.is_accepted() {
+                        let strong_rival = outcome.rival_similarity().is_some_and(|r| r >= 0.42);
+                        if !strong_rival && snap_len < 24_000 {
+                            // Short opening (< 1.5s) may be dominated by a soft start or breath:
+                            // wait for more speech in the VAD ring before blacklisting this epoch.
+                            continue;
+                        }
                         tracing::info!(
                             similarity = format!("{:.3}", outcome.similarity()),
                             rival = ?outcome.rival_similarity(),
@@ -1129,5 +1145,16 @@ mod tests {
         assert!(should_keep_mic_vad_open(false, true, true, true));
         // Everything off -> mic stream closed
         assert!(!should_keep_mic_vad_open(false, false, false, false));
+    }
+
+    #[test]
+    fn defers_mic_stream_on_startup_only_during_ungranted_onboarding() {
+        // First launch (onboarding not completed, mic not granted yet) -> defer mic open
+        assert!(should_defer_mic_during_onboarding(false, false));
+        // Once mic permission is granted during onboarding -> safe to open immediately
+        assert!(!should_defer_mic_during_onboarding(false, true));
+        // Returning user (onboarding completed) -> never defer
+        assert!(!should_defer_mic_during_onboarding(true, false));
+        assert!(!should_defer_mic_during_onboarding(true, true));
     }
 }

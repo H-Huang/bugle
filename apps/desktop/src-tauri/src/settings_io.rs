@@ -125,7 +125,7 @@ pub(crate) fn build_card_context_metadata(
 pub(crate) fn activity_log_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("activity-log.jsonl")
 }
 
@@ -272,7 +272,7 @@ pub(crate) fn write_activity_log_entry(
 pub(crate) fn settings_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("settings.json")
 }
 

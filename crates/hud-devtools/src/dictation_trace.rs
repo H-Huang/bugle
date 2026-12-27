@@ -9,30 +9,179 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MAX_DICTATION_TRACE_BYTES: u64 = 4 * 1024 * 1024; // 4 MB cap with single .jsonl.1 rotation
+const MAX_SLOW_PASS_LOG_BYTES: u64 = 1024 * 1024; // 1 MB cap with single .jsonl.1 rotation
 const MAX_PASSES_PER_RECORD: usize = 240;
 const MAX_RECENT_REPRO_PASSES: usize = 80;
 const MAX_TURN_EVALS_PER_RECORD: usize = 32;
+/// Latency threshold (milliseconds) above which a live dictation pass or active inter-pass gap
+/// is flagged as a slow-pass anomaly and logged with its per-stage breakdown.
+pub const SLOW_DICTATION_PASS_THRESHOLD_MS: f64 = 1_000.0;
 /// Maximum raw 16kHz audio captured in a user-flagged drop repro bundle (30 seconds so
 /// typing a comment in the Flag composer never pushes the flagged utterance out of the WAV).
 pub const MAX_REPRO_PCM_SAMPLES: usize = 16_000 * 30;
 
+fn round_ms_1(ms: f64) -> f64 {
+    if ms.is_finite() && ms > 0.0 {
+        (ms * 10.0).round() / 10.0
+    } else {
+        0.0
+    }
+}
+
 pub fn dictation_trace_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("dictation-traces.jsonl")
+}
+
+pub fn slow_dictation_passes_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(shared_types::brand::APP_SLUG)
+        .join("slow-dictation-passes.jsonl")
 }
 
 pub fn dictation_repros_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("dictation-repros")
 }
 
 pub fn tail_repro_pcm(pcm: &[f32]) -> Vec<f32> {
     let start = pcm.len().saturating_sub(MAX_REPRO_PCM_SAMPLES);
     pcm[start..].to_vec()
+}
+
+/// Per-stage latency breakdown (milliseconds) for a single live dictation pipeline pass.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassStageTimings {
+    /// Pass kind (`"streaming"`, `"pause_polish"`, `"final"`, `"uncommitted"`, `"polish_aborted"`).
+    pub kind: String,
+    /// Active inter-pass gap since the previous pass finished while speech remained continuous
+    /// (`0.0` on the first pass of an utterance or immediately after idle silence).
+    pub active_gap_ms: f64,
+    /// Audio ring snapshot + DSP (`snapshot_pcm_16khz_window_if_ready` + `slice_window_from`).
+    pub snapshot_dsp_ms: f64,
+    /// Owner Voice Lock ANE verification duration (`0.0` when skipped/cached).
+    pub voice_lock_ms: f64,
+    /// Tokio `spawn_blocking` queue wait before the Whisper worker began executing.
+    pub queue_ms: f64,
+    /// `load_or_get_engine` duration (cold Metal model load / post-eviction reload).
+    pub model_load_ms: f64,
+    /// Eager CPU Silero VAD duration inside Whisper (`0.0` when `skip_eager_vad = true`).
+    pub vad_ms: f64,
+    /// `engine.state.lock()` contention wait against concurrent call/polish/prewarm passes.
+    pub lock_wait_ms: f64,
+    /// `run_whisper_pass_locked` duration (Metal GPU encode+decode + post-filters).
+    pub decode_ms: f64,
+    /// OS keystroke injection (`replace_tail_in_focused_app`) duration.
+    pub inject_ms: f64,
+    /// End-to-end pass wall time from loop tick start through post-inject commit.
+    pub total_pass_ms: f64,
+    /// Classified dominant bottleneck when `total_pass_ms >= 1000ms` or `active_gap_ms >= 1000ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottleneck: Option<String>,
+}
+
+impl PassStageTimings {
+    pub fn is_slow(&self) -> bool {
+        self.total_pass_ms >= SLOW_DICTATION_PASS_THRESHOLD_MS
+            || self.active_gap_ms >= SLOW_DICTATION_PASS_THRESHOLD_MS
+    }
+
+    pub fn effective_delay_ms(&self) -> f64 {
+        self.total_pass_ms.max(self.active_gap_ms)
+    }
+
+    /// Identifies the single stage contributing the largest share of latency on this pass.
+    pub fn classify_bottleneck(&self) -> &'static str {
+        if self.active_gap_ms >= SLOW_DICTATION_PASS_THRESHOLD_MS
+            && self.active_gap_ms > self.total_pass_ms
+        {
+            return "inter_pass_gap";
+        }
+        let accounted = self.snapshot_dsp_ms
+            + self.voice_lock_ms
+            + self.queue_ms
+            + self.model_load_ms
+            + self.vad_ms
+            + self.lock_wait_ms
+            + self.decode_ms
+            + self.inject_ms;
+        let other_overhead = (self.total_pass_ms - accounted).max(0.0);
+        let candidates = [
+            ("whisper_decode", self.decode_ms),
+            ("model_load", self.model_load_ms),
+            ("whisper_lock_wait", self.lock_wait_ms),
+            ("spawn_blocking_queue", self.queue_ms),
+            ("silero_vad", self.vad_ms),
+            ("audio_snapshot_dsp", self.snapshot_dsp_ms),
+            ("voice_lock_ane", self.voice_lock_ms),
+            ("os_keystroke_inject", self.inject_ms),
+            ("other_overhead", other_overhead),
+        ];
+        candidates
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(name, ms)| if ms > 0.0 { name } else { "other_overhead" })
+            .unwrap_or("other_overhead")
+    }
+
+    /// Rounds all stage timings to 0.1 ms and populates `bottleneck` when the pass is slow (`>= 1s`).
+    pub fn finalized(mut self) -> Self {
+        self.active_gap_ms = round_ms_1(self.active_gap_ms);
+        self.snapshot_dsp_ms = round_ms_1(self.snapshot_dsp_ms);
+        self.voice_lock_ms = round_ms_1(self.voice_lock_ms);
+        self.queue_ms = round_ms_1(self.queue_ms);
+        self.model_load_ms = round_ms_1(self.model_load_ms);
+        self.vad_ms = round_ms_1(self.vad_ms);
+        self.lock_wait_ms = round_ms_1(self.lock_wait_ms);
+        self.decode_ms = round_ms_1(self.decode_ms);
+        self.inject_ms = round_ms_1(self.inject_ms);
+        self.total_pass_ms = round_ms_1(self.total_pass_ms);
+        self.bottleneck = if self.is_slow() {
+            Some(self.classify_bottleneck().to_string())
+        } else {
+            None
+        };
+        self
+    }
+}
+
+/// Utterance-level latency rollup persisted on every `DictationTraceRecord`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictationLatencySummary {
+    pub max_pass_ms: f64,
+    pub p95_pass_ms: f64,
+    pub slow_pass_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slow_bottleneck: Option<String>,
+    pub max_decode_ms: f64,
+    pub max_model_load_ms: f64,
+    pub max_lock_wait_ms: f64,
+    pub max_queue_ms: f64,
+    pub max_inject_ms: f64,
+    pub max_active_gap_ms: f64,
+}
+
+/// Dedicated compact JSONL record written to `slow-dictation-passes.jsonl` whenever any pass
+/// exceeds `SLOW_DICTATION_PASS_THRESHOLD_MS` (`>= 1000 ms`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlowDictationPassEvent {
+    pub timestamp: String,
+    pub session_id: String,
+    pub app_name: String,
+    pub model: String,
+    pub audio_slice_secs: f64,
+    pub infer_ms: f64,
+    pub stages: PassStageTimings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,6 +204,8 @@ pub struct DictationPassTrace {
     pub strategy: Option<String>,
     pub typed_ok: bool,
     pub typed_len: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stages: Option<PassStageTimings>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +271,8 @@ pub struct DictationTraceRecord {
     pub display_text: Option<String>,
     pub dropped_words: Vec<String>,
     pub anomalies: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_summary: Option<DictationLatencySummary>,
     pub rollovers: Vec<RolloverTrace>,
     pub passes: Vec<DictationPassTrace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -141,6 +294,9 @@ pub struct DictationTraceRecorder {
     turn_evals: Vec<TurnEvalTrace>,
     total_passes_in_segment: usize,
     failed_injections: usize,
+    slow_passes_in_segment: usize,
+    max_slow_pass_ms: f64,
+    worst_slow_bottleneck: Option<String>,
     flushed_rollovers: usize,
     flushed_anchor_fallbacks: usize,
 }
@@ -158,6 +314,9 @@ impl DictationTraceRecorder {
             turn_evals: Vec::new(),
             total_passes_in_segment: 0,
             failed_injections: 0,
+            slow_passes_in_segment: 0,
+            max_slow_pass_ms: 0.0,
+            worst_slow_bottleneck: None,
             flushed_rollovers: 0,
             flushed_anchor_fallbacks: 0,
         }
@@ -175,6 +334,36 @@ impl DictationTraceRecorder {
         typed_ok: bool,
         typed_len: usize,
     ) {
+        let _ = self.record_pass_with_stages(
+            sample_count,
+            window_start_sample,
+            model,
+            infer_ms,
+            raw,
+            plan,
+            typed_ok,
+            typed_len,
+            None,
+        );
+    }
+
+    /// Records a live dictation pass along with optional per-stage latency timings.
+    /// Returns `Some(SlowDictationPassEvent)` whenever the pass or its active inter-pass gap
+    /// exceeds `SLOW_DICTATION_PASS_THRESHOLD_MS` (`>= 1000 ms`) so callers can persist it
+    /// to `slow-dictation-passes.jsonl` outside the recorder lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_pass_with_stages(
+        &mut self,
+        sample_count: usize,
+        window_start_sample: usize,
+        model: &str,
+        infer_ms: f64,
+        raw: &str,
+        plan: &LivePassPlan,
+        typed_ok: bool,
+        typed_len: usize,
+        stages: Option<PassStageTimings>,
+    ) -> Option<SlowDictationPassEvent> {
         self.total_passes_in_segment += 1;
         if plan.delta.is_some() && !typed_ok {
             self.failed_injections += 1;
@@ -182,12 +371,22 @@ impl DictationTraceRecorder {
         if self.passes.len() >= MAX_PASSES_PER_RECORD {
             self.passes.remove(0);
         }
+        let rounded_infer = round_ms_1(infer_ms);
+        let finalized_stages = stages.map(PassStageTimings::finalized);
+        let slow_event = self.maybe_register_slow_pass(
+            sample_count,
+            window_start_sample,
+            model,
+            rounded_infer,
+            finalized_stages.as_ref(),
+            None,
+        );
         let pass = DictationPassTrace {
             ts_ms: self.started_instant.elapsed().as_millis() as u64,
             samples: sample_count,
             win_start: window_start_sample,
             model: model.to_string(),
-            infer_ms: (infer_ms * 10.0).round() / 10.0,
+            infer_ms: rounded_infer,
             raw: raw.trim().to_string(),
             merged: plan.merged_transcript.clone(),
             desired: plan.desired.clone(),
@@ -196,12 +395,125 @@ impl DictationTraceRecorder {
             strategy: plan.strategy.map(|s| s.as_str().to_string()),
             typed_ok,
             typed_len,
+            stages: finalized_stages,
         };
         if self.recent_passes.len() >= MAX_RECENT_REPRO_PASSES {
             self.recent_passes.pop_front();
         }
         self.recent_passes.push_back(pass.clone());
         self.passes.push(pass);
+        slow_event
+    }
+
+    /// Records a slow (`>= 1000 ms`) pass that did not commit a `LivePassPlan` (for example:
+    /// empty transcript, `active_user_input` skip, aborted pause-polish, or Whisper error) so
+    /// stalls never vanish silently between committed passes. No-op when under 1000 ms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_uncommitted_slow_pass(
+        &mut self,
+        sample_count: usize,
+        window_start_sample: usize,
+        model: &str,
+        infer_ms: f64,
+        raw: &str,
+        typed_len: usize,
+        stages: PassStageTimings,
+        note: &str,
+    ) -> Option<SlowDictationPassEvent> {
+        let finalized = stages.finalized();
+        let rounded_infer = round_ms_1(infer_ms);
+        if !finalized.is_slow() && rounded_infer < SLOW_DICTATION_PASS_THRESHOLD_MS {
+            return None;
+        }
+        let slow_event = self.maybe_register_slow_pass(
+            sample_count,
+            window_start_sample,
+            model,
+            rounded_infer,
+            Some(&finalized),
+            Some(note.to_string()),
+        );
+        if self.passes.len() >= MAX_PASSES_PER_RECORD {
+            self.passes.remove(0);
+        }
+        let pass = DictationPassTrace {
+            ts_ms: self.started_instant.elapsed().as_millis() as u64,
+            samples: sample_count,
+            win_start: window_start_sample,
+            model: model.to_string(),
+            infer_ms: rounded_infer,
+            raw: raw.trim().to_string(),
+            merged: String::new(),
+            desired: None,
+            backspaces: None,
+            insert: None,
+            strategy: Some(note.to_string()),
+            typed_ok: false,
+            typed_len,
+            stages: Some(finalized),
+        };
+        if self.recent_passes.len() >= MAX_RECENT_REPRO_PASSES {
+            self.recent_passes.pop_front();
+        }
+        self.recent_passes.push_back(pass.clone());
+        self.passes.push(pass);
+        slow_event
+    }
+
+    fn maybe_register_slow_pass(
+        &mut self,
+        sample_count: usize,
+        window_start_sample: usize,
+        model: &str,
+        rounded_infer_ms: f64,
+        stages: Option<&PassStageTimings>,
+        note: Option<String>,
+    ) -> Option<SlowDictationPassEvent> {
+        let is_slow = stages
+            .map(PassStageTimings::is_slow)
+            .unwrap_or(false)
+            || rounded_infer_ms >= SLOW_DICTATION_PASS_THRESHOLD_MS;
+        if !is_slow {
+            return None;
+        }
+        let delay_ms = stages
+            .map(PassStageTimings::effective_delay_ms)
+            .unwrap_or(rounded_infer_ms)
+            .max(rounded_infer_ms);
+        let bottleneck = stages
+            .and_then(|s| s.bottleneck.clone())
+            .or_else(|| stages.map(|s| s.classify_bottleneck().to_string()))
+            .unwrap_or_else(|| "whisper_decode".to_string());
+
+        self.slow_passes_in_segment += 1;
+        if delay_ms >= self.max_slow_pass_ms {
+            self.max_slow_pass_ms = delay_ms;
+            self.worst_slow_bottleneck = Some(bottleneck.clone());
+        }
+
+        let slice_secs =
+            ((sample_count.saturating_sub(window_start_sample) as f64 / 16_000.0) * 100.0).round()
+                / 100.0;
+        let event_stages = stages.cloned().unwrap_or_else(|| {
+            PassStageTimings {
+                kind: "streaming".to_string(),
+                decode_ms: rounded_infer_ms,
+                total_pass_ms: rounded_infer_ms,
+                bottleneck: Some(bottleneck),
+                ..Default::default()
+            }
+            .finalized()
+        });
+        Some(SlowDictationPassEvent {
+            timestamp: Utc::now().to_rfc3339(),
+            session_id: self.session_id.clone(),
+            app_name: self.app_name.clone(),
+            model: model.to_string(),
+            audio_slice_secs: slice_secs,
+            infer_ms: rounded_infer_ms,
+            stages: event_stages,
+            note,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -272,6 +584,16 @@ impl DictationTraceRecorder {
         if self.failed_injections > 0 {
             anomalies.push(format!("failed_injections:{}", self.failed_injections));
         }
+        if self.slow_passes_in_segment > 0 {
+            let bottleneck = self
+                .worst_slow_bottleneck
+                .as_deref()
+                .unwrap_or("whisper_decode");
+            anomalies.push(format!(
+                "slow_passes:{}:max={:.0}ms:{bottleneck}",
+                self.slow_passes_in_segment, self.max_slow_pass_ms
+            ));
+        }
         anomalies
     }
 
@@ -313,6 +635,7 @@ impl DictationTraceRecorder {
         } else {
             self.passes.clone()
         };
+        let latency_summary = compute_latency_summary(&passes);
 
         DictationTraceRecord {
             timestamp: Utc::now().to_rfc3339(),
@@ -330,6 +653,7 @@ impl DictationTraceRecorder {
             display_text: display_text.map(str::to_string),
             dropped_words,
             anomalies,
+            latency_summary,
             rollovers,
             passes,
             turn_evals: self.turn_evals.clone(),
@@ -390,6 +714,19 @@ impl DictationTraceRecorder {
         if self.failed_injections > 0 {
             anomalies.push(format!("failed_injections:{}", self.failed_injections));
         }
+        if self.slow_passes_in_segment > 0 {
+            let bottleneck = self
+                .worst_slow_bottleneck
+                .as_deref()
+                .unwrap_or("whisper_decode");
+            anomalies.push(format!(
+                "slow_passes:{}:max={:.0}ms:{bottleneck}",
+                self.slow_passes_in_segment, self.max_slow_pass_ms
+            ));
+        }
+
+        let passes = std::mem::take(&mut self.passes);
+        let latency_summary = compute_latency_summary(&passes);
 
         let record = DictationTraceRecord {
             timestamp: Utc::now().to_rfc3339(),
@@ -407,13 +744,17 @@ impl DictationTraceRecorder {
             display_text: display_text.map(str::to_string),
             dropped_words,
             anomalies,
+            latency_summary,
             rollovers: new_rollovers,
-            passes: std::mem::take(&mut self.passes),
+            passes,
             turn_evals: std::mem::take(&mut self.turn_evals),
         };
 
         self.total_passes_in_segment = 0;
         self.failed_injections = 0;
+        self.slow_passes_in_segment = 0;
+        self.max_slow_pass_ms = 0.0;
+        self.worst_slow_bottleneck = None;
         self.flushed_rollovers = engine.rollover_events.len();
         self.flushed_anchor_fallbacks = engine.locked_anchor_fallbacks;
         Some(record)
@@ -474,6 +815,9 @@ impl DictationTraceRecorder {
         self.turn_evals.clear();
         self.total_passes_in_segment = 0;
         self.failed_injections = 0;
+        self.slow_passes_in_segment = 0;
+        self.max_slow_pass_ms = 0.0;
+        self.worst_slow_bottleneck = None;
         self.flushed_rollovers = engine.rollover_events.len();
         self.flushed_anchor_fallbacks = engine.locked_anchor_fallbacks;
         flushed
@@ -484,11 +828,80 @@ impl DictationTraceRecorder {
     }
 }
 
-pub fn append_trace_record(
-    path: &Path,
-    record: &DictationTraceRecord,
-    max_bytes: u64,
-) -> std::io::Result<()> {
+/// Computes an utterance-level latency summary (`max_pass_ms`, `p95_pass_ms`, `slow_pass_count`,
+/// dominant bottleneck, and per-stage maxima) across recorded passes.
+pub fn compute_latency_summary(passes: &[DictationPassTrace]) -> Option<DictationLatencySummary> {
+    if passes.is_empty() {
+        return None;
+    }
+    let mut delays: Vec<f64> = Vec::with_capacity(passes.len());
+    let mut slow_pass_count = 0usize;
+    let mut worst_slow_ms = 0.0f64;
+    let mut slow_bottleneck: Option<String> = None;
+    let mut max_decode_ms = 0.0f64;
+    let mut max_model_load_ms = 0.0f64;
+    let mut max_lock_wait_ms = 0.0f64;
+    let mut max_queue_ms = 0.0f64;
+    let mut max_inject_ms = 0.0f64;
+    let mut max_active_gap_ms = 0.0f64;
+
+    for pass in passes {
+        let delay = pass
+            .stages
+            .as_ref()
+            .map(PassStageTimings::effective_delay_ms)
+            .unwrap_or(pass.infer_ms)
+            .max(pass.infer_ms);
+        delays.push(delay);
+        if let Some(st) = pass.stages.as_ref() {
+            max_decode_ms = max_decode_ms.max(st.decode_ms);
+            max_model_load_ms = max_model_load_ms.max(st.model_load_ms);
+            max_lock_wait_ms = max_lock_wait_ms.max(st.lock_wait_ms);
+            max_queue_ms = max_queue_ms.max(st.queue_ms);
+            max_inject_ms = max_inject_ms.max(st.inject_ms);
+            max_active_gap_ms = max_active_gap_ms.max(st.active_gap_ms);
+            if st.is_slow() || pass.infer_ms >= SLOW_DICTATION_PASS_THRESHOLD_MS {
+                slow_pass_count += 1;
+                if delay >= worst_slow_ms {
+                    worst_slow_ms = delay;
+                    slow_bottleneck = st
+                        .bottleneck
+                        .clone()
+                        .or_else(|| Some(st.classify_bottleneck().to_string()));
+                }
+            }
+        } else {
+            max_decode_ms = max_decode_ms.max(pass.infer_ms);
+            if pass.infer_ms >= SLOW_DICTATION_PASS_THRESHOLD_MS {
+                slow_pass_count += 1;
+                if delay >= worst_slow_ms {
+                    worst_slow_ms = delay;
+                    slow_bottleneck = Some("whisper_decode".to_string());
+                }
+            }
+        }
+    }
+
+    delays.sort_by(|a, b| a.total_cmp(b));
+    let max_pass_ms = round_ms_1(*delays.last().unwrap_or(&0.0));
+    let p95_idx = ((delays.len() as f64) * 0.95).ceil().max(1.0) as usize - 1;
+    let p95_pass_ms = round_ms_1(delays[p95_idx.min(delays.len() - 1)]);
+
+    Some(DictationLatencySummary {
+        max_pass_ms,
+        p95_pass_ms,
+        slow_pass_count,
+        slow_bottleneck,
+        max_decode_ms: round_ms_1(max_decode_ms),
+        max_model_load_ms: round_ms_1(max_model_load_ms),
+        max_lock_wait_ms: round_ms_1(max_lock_wait_ms),
+        max_queue_ms: round_ms_1(max_queue_ms),
+        max_inject_ms: round_ms_1(max_inject_ms),
+        max_active_gap_ms: round_ms_1(max_active_gap_ms),
+    })
+}
+
+fn append_jsonl_line<T: Serialize>(path: &Path, value: &T, max_bytes: u64) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -499,7 +912,7 @@ pub fn append_trace_record(
             let _ = std::fs::rename(path, rotated);
         }
     }
-    let mut line = serde_json::to_string(record)
+    let mut line = serde_json::to_string(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push('\n');
 
@@ -512,6 +925,52 @@ pub fn append_trace_record(
     }
     let mut file = opts.open(path)?;
     file.write_all(line.as_bytes())
+}
+
+pub fn append_trace_record(
+    path: &Path,
+    record: &DictationTraceRecord,
+    max_bytes: u64,
+) -> std::io::Result<()> {
+    append_jsonl_line(path, record, max_bytes)
+}
+
+/// Appends a single slow (`>= 1s`) dictation pass event to a bounded JSONL file
+/// (default `slow_dictation_passes_path()`, 1 MB cap with `.jsonl.1` rotation).
+pub fn append_slow_pass_event(
+    path: &Path,
+    event: &SlowDictationPassEvent,
+    max_bytes: u64,
+) -> std::io::Result<()> {
+    append_jsonl_line(path, event, max_bytes)
+}
+
+/// Convenience helper that emits a structured `tracing::warn!` and appends the event to
+/// `slow_dictation_passes_path()`. Safe to call from a blocking background task.
+pub fn emit_and_persist_slow_pass_event(event: &SlowDictationPassEvent) {
+    let st = &event.stages;
+    tracing::warn!(
+        session_id = %event.session_id,
+        app = %event.app_name,
+        model = %event.model,
+        kind = %st.kind,
+        audio_slice_secs = event.audio_slice_secs,
+        total_pass_ms = st.total_pass_ms,
+        active_gap_ms = st.active_gap_ms,
+        bottleneck = st.bottleneck.as_deref().unwrap_or("unknown"),
+        snapshot_dsp_ms = st.snapshot_dsp_ms,
+        voice_lock_ms = st.voice_lock_ms,
+        queue_ms = st.queue_ms,
+        model_load_ms = st.model_load_ms,
+        vad_ms = st.vad_ms,
+        lock_wait_ms = st.lock_wait_ms,
+        decode_ms = st.decode_ms,
+        inject_ms = st.inject_ms,
+        note = event.note.as_deref().unwrap_or(""),
+        "slow dictation pipeline pass (>1s)"
+    );
+    let path = slow_dictation_passes_path();
+    let _ = append_slow_pass_event(&path, event, MAX_SLOW_PASS_LOG_BYTES);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1220,5 +1679,198 @@ mod tests {
         let _ = rec.start_new_episode("auto_submit", "ep-2", "Orca", &engine);
         let snap2 = rec.snapshot_record("stop", &engine, None, None);
         assert!(snap2.turn_evals.is_empty());
+    }
+
+    #[test]
+    fn pass_stage_timings_classifies_every_bottleneck_and_threshold() {
+        let fast = PassStageTimings {
+            kind: "streaming".into(),
+            decode_ms: 140.0,
+            total_pass_ms: 165.0,
+            ..Default::default()
+        }
+        .finalized();
+        assert!(!fast.is_slow());
+        assert_eq!(fast.bottleneck, None);
+
+        let decode_slow = PassStageTimings {
+            kind: "streaming".into(),
+            snapshot_dsp_ms: 5.0,
+            decode_ms: 1240.0,
+            inject_ms: 12.0,
+            total_pass_ms: 1260.0,
+            ..Default::default()
+        }
+        .finalized();
+        assert!(decode_slow.is_slow());
+        assert_eq!(decode_slow.bottleneck.as_deref(), Some("whisper_decode"));
+
+        let load_slow = PassStageTimings {
+            kind: "pause_polish".into(),
+            model_load_ms: 1680.0,
+            decode_ms: 210.0,
+            total_pass_ms: 1900.0,
+            ..Default::default()
+        }
+        .finalized();
+        assert_eq!(load_slow.bottleneck.as_deref(), Some("model_load"));
+
+        let lock_slow = PassStageTimings {
+            kind: "streaming".into(),
+            lock_wait_ms: 1150.0,
+            decode_ms: 120.0,
+            total_pass_ms: 1280.0,
+            ..Default::default()
+        }
+        .finalized();
+        assert_eq!(lock_slow.bottleneck.as_deref(), Some("whisper_lock_wait"));
+
+        let inject_slow = PassStageTimings {
+            kind: "streaming".into(),
+            decode_ms: 110.0,
+            inject_ms: 1050.0,
+            total_pass_ms: 1170.0,
+            ..Default::default()
+        }
+        .finalized();
+        assert_eq!(inject_slow.bottleneck.as_deref(), Some("os_keystroke_inject"));
+
+        let gap_slow = PassStageTimings {
+            kind: "streaming".into(),
+            active_gap_ms: 1450.0,
+            decode_ms: 140.0,
+            total_pass_ms: 160.0,
+            ..Default::default()
+        }
+        .finalized();
+        assert!(gap_slow.is_slow());
+        assert_eq!(gap_slow.bottleneck.as_deref(), Some("inter_pass_gap"));
+    }
+
+    #[test]
+    fn trace_recorder_flags_slow_passes_in_anomalies_summary_and_jsonl() {
+        let mut rec = DictationTraceRecorder::new("lat-1", "Orca", true);
+        let engine = LiveDictationEngine::new(true);
+        let plan = LivePassPlan {
+            merged_transcript: "check latency".into(),
+            desired: Some("check latency".into()),
+            delta: Some((0, "check latency".into())),
+            strategy: None,
+        };
+
+        // Normal fast pass -> no slow event, no anomaly.
+        let ev_fast = rec.record_pass_with_stages(
+            16_000,
+            0,
+            "small.en-q5_1",
+            120.0,
+            "check",
+            &plan,
+            true,
+            5,
+            Some(PassStageTimings {
+                kind: "streaming".into(),
+                snapshot_dsp_ms: 4.0,
+                decode_ms: 118.0,
+                inject_ms: 8.0,
+                total_pass_ms: 132.0,
+                ..Default::default()
+            }),
+        );
+        assert!(ev_fast.is_none());
+        assert!(rec.live_anomalies(&engine).is_empty());
+
+        // Slow pass >= 1000ms -> returns SlowDictationPassEvent & surfaces anomaly.
+        let ev_slow = rec
+            .record_pass_with_stages(
+                48_000,
+                0,
+                "small.en-q5_1",
+                1380.0,
+                "check latency",
+                &plan,
+                true,
+                13,
+                Some(PassStageTimings {
+                    kind: "streaming".into(),
+                    snapshot_dsp_ms: 6.0,
+                    lock_wait_ms: 1120.0,
+                    decode_ms: 260.0,
+                    inject_ms: 10.0,
+                    total_pass_ms: 1400.0,
+                    ..Default::default()
+                }),
+            )
+            .expect("slow pass event");
+        assert_eq!(
+            ev_slow.stages.bottleneck.as_deref(),
+            Some("whisper_lock_wait")
+        );
+        assert_eq!(ev_slow.audio_slice_secs, 3.0);
+
+        // Uncommitted slow pass (e.g. aborted pause-polish) is also captured; fast one is ignored.
+        assert!(rec
+            .record_uncommitted_slow_pass(
+                64_000,
+                0,
+                "large-v3-turbo-q8_0",
+                220.0,
+                "",
+                13,
+                PassStageTimings {
+                    kind: "polish_aborted".into(),
+                    decode_ms: 210.0,
+                    total_pass_ms: 230.0,
+                    ..Default::default()
+                },
+                "aborted"
+            )
+            .is_none());
+        let ev_uncommitted = rec
+            .record_uncommitted_slow_pass(
+                64_000,
+                0,
+                "large-v3-turbo-q8_0",
+                1510.0,
+                "",
+                13,
+                PassStageTimings {
+                    kind: "polish_aborted".into(),
+                    model_load_ms: 1200.0,
+                    decode_ms: 310.0,
+                    total_pass_ms: 1525.0,
+                    ..Default::default()
+                },
+                "aborted"
+            )
+            .expect("uncommitted slow pass event");
+        assert_eq!(ev_uncommitted.stages.bottleneck.as_deref(), Some("model_load"));
+
+        let anomalies = rec.live_anomalies(&engine);
+        assert_eq!(
+            anomalies,
+            vec!["slow_passes:2:max=1525ms:model_load".to_string()]
+        );
+
+        let record = rec.build_record("stop", &engine, None, None).expect("record");
+        let summary = record.latency_summary.expect("latency summary");
+        assert_eq!(summary.slow_pass_count, 2);
+        assert_eq!(summary.max_pass_ms, 1525.0);
+        assert_eq!(summary.slow_bottleneck.as_deref(), Some("model_load"));
+        assert_eq!(summary.max_lock_wait_ms, 1120.0);
+        assert_eq!(summary.max_model_load_ms, 1200.0);
+
+        // Slow pass JSONL helper writes valid JSON.
+        let path = std::env::temp_dir().join(format!(
+            "hud-slow-pass-test-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        append_slow_pass_event(&path, &ev_slow, 1024 * 1024).expect("append slow pass");
+        let parsed: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+        assert_eq!(parsed["stages"]["bottleneck"], "whisper_lock_wait");
+        assert_eq!(parsed["stages"]["lockWaitMs"], 1120.0);
+        let _ = std::fs::remove_file(&path);
     }
 }

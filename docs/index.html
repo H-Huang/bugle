@@ -3,15 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Computer HUD — Local-First Floating AI &amp; Voice HUD</title>
+    <title>Computer HUD — Talk to Your Computer, With All the Context</title>
     <meta
       name="description"
-      content="Download Computer HUD — an open-source, local-first floating desktop HUD for macOS, Windows, and Linux. Always-on Dashcam memory, hands-free Whisper voice typing, instant on-device highlight explanations, live call copilot, and two-way MCP for coding agents."
+      content="Download Computer HUD — a free, open-source, local-first desktop app for macOS, Windows, and Linux. Voice typing, private local screen and call memory, instant explanations, and live context for your apps and coding agents."
     />
-    <meta property="og:title" content="Computer HUD — Local-First Floating AI &amp; Voice HUD" />
+    <meta property="og:title" content="Computer HUD — Talk to Your Computer, With All the Context" />
     <meta
       property="og:description"
-      content="Always-on screen memory, hands-free voice typing, instant on-device explanations, and a live MCP bridge to your coding agents—MIT licensed and 100% local-first."
+      content="Talk to your computer with all the context: on-device voice typing, private local memory of your screen and calls, and seamless routing to any app."
     />
     <meta property="og:type" content="website" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -32,12 +32,9 @@
           <span>Computer HUD</span>
         </a>
         <nav class="nav-links" aria-label="Primary">
-          <a href="#workflow">Live Flow</a>
-          <a href="#why">Why</a>
           <a href="#features">Features</a>
-          <a href="#sdk">Tools &amp; MCP</a>
+          <a href="#sdk">SDK</a>
           <a href="./guide/">Docs</a>
-          <a href="#download">Download</a>
         </nav>
         <div class="nav-actions">
           <a
@@ -57,18 +54,16 @@
           <div>
             <div class="eyebrow">
               <span class="eyebrow-dot" aria-hidden="true"></span>
-              <span>MIT Open Source · 100% Local-First · Rust + Tauri v2</span>
+              <span>Open Source · 100% On-Device</span>
             </div>
             <h1>
-              <span class="gradient-text">A heads-up display</span><br />
-              for everything you see, say, and build.
+              <span class="gradient-text">Talk to your computer,</span><br />
+              with all the context.
             </h1>
             <p class="hero-lead">
-              Computer HUD is a fast, native floating overlay that remembers
-              your screen and calls in a local Dashcam, types effortlessly into
-              any app with on-device Whisper, explains anything you highlight on
-              your own GPU, and feeds live context straight into Claude Code,
-              Codex, Cursor, and Antigravity via MCP.
+              Speak naturally into any app, keep private local memory of your
+              screen and calls, and route the right context straight where
+              you’re working.
             </p>
 
             <div class="hero-ctas">
@@ -85,90 +80,101 @@
 
             <div class="hero-dl-note">
               <span class="version-pill" id="release-version-pill">Latest Release</span>
-              <span id="hero-download-sub">Apple Silicon · Free &amp; Open Source (MIT)</span>
-              <span>·</span>
-              <a href="https://github.com/H-Huang/computer-hud">View source on GitHub</a>
-            </div>
-
-            <div class="hero-trust-row">
-              <span class="trust-chip"><strong>Zero telemetry</strong> · local SQLite</span>
-              <span class="trust-chip"><strong>Zero API key</strong> to start</span>
-              <span class="trust-chip"><strong>macOS · Windows · Linux</strong></span>
+              <span id="hero-download-sub">macOS · Windows · Linux · Free &amp; Open Source</span>
             </div>
           </div>
 
-          <div class="demo-shell" aria-label="Interactive Computer HUD preview">
-            <div class="demo-tabs" role="tablist">
-              <button
-                type="button"
-                class="demo-tab active auto-cycling"
-                role="tab"
-                aria-selected="true"
-                data-scene="voice"
-              >
-                <span>Voice Type</span>
-                <span class="tab-progress" aria-hidden="true"></span>
+          <div class="flow-shell" aria-label="How voice and local memory connect to your apps">
+            <!-- Stage 1: Inputs (Voice + Screen/Calls) -->
+            <div class="flow-tier-label">
+              <span>Voice → Memory → Apps</span>
+              <span class="flow-hint">Click any app below to trace</span>
+            </div>
+            <div class="flow-inputs">
+              <div class="flow-input-card" id="flow-voice-card">
+                <div class="flow-card-head">
+                  <span class="flow-badge sky">🎤 Voice</span>
+                  <div class="flow-mini-wave" aria-hidden="true">
+                    <span></span><span></span><span></span><span></span>
+                  </div>
+                </div>
+                <p class="flow-card-val" id="flow-voice-text">“Fix the 401 login error”</p>
+              </div>
+              <div class="flow-input-card" id="flow-screen-card">
+                <div class="flow-card-head">
+                  <span class="flow-badge purple" id="flow-screen-badge">🖥️ Screen</span>
+                </div>
+                <p class="flow-card-val" id="flow-screen-text">Chrome · 401 on /api/auth</p>
+              </div>
+            </div>
+
+            <!-- Converging Connector: Inputs -> Local Memory -->
+            <svg class="flow-connector flow-connector-top" viewBox="0 0 400 34" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M 100 0 C 100 18, 200 14, 200 34" class="flow-line active-sky" />
+              <path d="M 300 0 C 300 18, 200 14, 200 34" class="flow-line active-purple" />
+              <circle r="3" fill="#38bdf8">
+                <animateMotion dur="1.8s" repeatCount="indefinite" path="M 100 0 C 100 18, 200 14, 200 34" />
+              </circle>
+              <circle r="3" fill="#a78bfa">
+                <animateMotion dur="2.1s" repeatCount="indefinite" path="M 300 0 C 300 18, 200 14, 200 34" />
+              </circle>
+            </svg>
+
+            <!-- Stage 2: Local Memory State Hub -->
+            <div class="flow-memory-hub">
+              <div class="flow-memory-top">
+                <div class="flow-memory-title">
+                  <span class="flow-hub-dot" aria-hidden="true"></span>
+                  <strong>Local Memory &amp; Context</strong>
+                </div>
+                <span class="flow-local-pill">On-device · Private</span>
+              </div>
+              <div class="flow-state-pills">
+                <span class="flow-state-pill" data-mem="screen">Recent Screen</span>
+                <span class="flow-state-pill" data-mem="call">Call Transcript</span>
+                <span class="flow-state-pill" data-mem="window">Active Window</span>
+              </div>
+              <div class="flow-memory-status" id="flow-memory-status">
+                Matched Chrome 401 stack trace from 3m ago
+              </div>
+            </div>
+
+            <!-- Branching Connector: Local Memory -> 4 Target Apps -->
+            <svg class="flow-connector flow-connector-bot" viewBox="0 0 400 38" preserveAspectRatio="none" aria-hidden="true">
+              <path id="flow-branch-agents" d="M 200 0 C 200 20, 50 14, 50 38" class="flow-line" />
+              <path id="flow-branch-chat" d="M 200 0 C 200 20, 150 14, 150 38" class="flow-line" />
+              <path id="flow-branch-calls" d="M 200 0 C 200 20, 250 14, 250 38" class="flow-line" />
+              <path id="flow-branch-browser" d="M 200 0 C 200 20, 350 14, 350 38" class="flow-line" />
+            </svg>
+
+            <!-- Stage 3: Destination Apps -->
+            <div class="flow-apps" role="tablist" aria-label="Target apps">
+              <button type="button" class="flow-app-btn active" role="tab" aria-selected="true" data-flow="agents">
+                <span class="flow-app-icon">⚡</span>
+                <strong>Coding Agents</strong>
+                <span>Cursor, Claude</span>
               </button>
-              <button
-                type="button"
-                class="demo-tab"
-                role="tab"
-                aria-selected="false"
-                data-scene="explain"
-              >
-                <span>Explain Pill</span>
-                <span class="tab-progress" aria-hidden="true"></span>
+              <button type="button" class="flow-app-btn" role="tab" aria-selected="false" data-flow="chat">
+                <span class="flow-app-icon">💬</span>
+                <strong>Chat &amp; Docs</strong>
+                <span>Slack, Mail</span>
               </button>
-              <button
-                type="button"
-                class="demo-tab"
-                role="tab"
-                aria-selected="false"
-                data-scene="call"
-              >
-                <span>Live Calls</span>
-                <span class="tab-progress" aria-hidden="true"></span>
+              <button type="button" class="flow-app-btn" role="tab" aria-selected="false" data-flow="calls">
+                <span class="flow-app-icon">🎧</span>
+                <strong>Live Calls</strong>
+                <span>Meet, Zoom</span>
               </button>
-              <button
-                type="button"
-                class="demo-tab"
-                role="tab"
-                aria-selected="false"
-                data-scene="mcp"
-              >
-                <span>Agent MCP</span>
-                <span class="tab-progress" aria-hidden="true"></span>
+              <button type="button" class="flow-app-btn" role="tab" aria-selected="false" data-flow="browser">
+                <span class="flow-app-icon">🌐</span>
+                <strong>Browser</strong>
+                <span>Any webpage</span>
               </button>
             </div>
 
-            <div class="hud-stage">
-              <aside class="hud-rail" aria-hidden="true">
-                <div class="rail-hero" id="demo-rail-hero">
-                  <div class="wave-bars">
-                    <span></span><span></span><span></span><span></span><span></span>
-                  </div>
-                  <span class="rail-label" id="demo-rail-label">Listening</span>
-                  <span class="rail-sub" id="demo-rail-sub">LIVE</span>
-                </div>
-                <div class="rail-tile" id="demo-rail-transcript">Transcript</div>
-                <div class="rail-tile">Save</div>
-              </aside>
-
-              <div class="hud-frame">
-                <div class="hud-window">
-                  <div class="hud-topbar">
-                    <span>⋮⋮ &nbsp;⏸</span>
-                    <span class="hud-pill-ghost">👻 Ghost</span>
-                  </div>
-                  <div class="hud-focusbar" id="demo-focus-bar">
-                    <span class="focus-chip" id="demo-focus-chip">⌨ Typing into</span>
-                    <span class="focus-app" id="demo-focus-app">Orca</span>
-                    <span style="color:#475569">·</span>
-                    <span class="focus-sub" id="demo-focus-sub">computer-hud / main</span>
-                  </div>
-                  <div class="hud-body" id="demo-hud-body"></div>
-                </div>
-              </div>
+            <!-- Live Outcome Strip -->
+            <div class="flow-result-bar">
+              <span class="flow-result-tag" id="flow-result-tag">Sent to Cursor</span>
+              <span class="flow-result-text" id="flow-result-text">Prompt + 401 error delivered hands-free</span>
             </div>
           </div>
         </div>
@@ -178,13 +184,11 @@
       <section class="section workflow-section" id="workflow">
         <div class="container">
           <div class="section-head" data-reveal>
-            <div class="section-kicker">Lightning-Fast Dictation → Action</div>
-            <h2>Say it once. Watch your agent ship it.</h2>
+            <div class="section-kicker">Dictation → Action</div>
+            <h2>Say it once. Ship it hands-free.</h2>
             <p class="section-sub">
-              On-device Metal <code>whisper.cpp</code> streams words into your
-              active agent in ~130 ms, Smart Turn hits Enter hands-free, and
-              your workspace updates immediately. Pick a workflow below to watch
-              the full loop end to end.
+              On-device Metal Whisper streams into your active agent in ~130 ms
+              and presses Enter when you finish speaking.
             </p>
           </div>
 
@@ -322,51 +326,65 @@
         </div>
       </section>
 
-      <!-- The Pitch -->
+      <!-- Open Source, Local-First & Privacy-First Pillars -->
       <section class="section" id="why">
         <div class="container">
           <div class="section-head" data-reveal>
-            <div class="section-kicker">The Pitch</div>
-            <h2>Stop juggling five cloud subscriptions for basic computer context.</h2>
+            <div class="section-kicker">Privacy &amp; Open Source</div>
+            <h2>Private by default. Open by design.</h2>
             <p class="section-sub">
-              Voice dictation apps, meeting bots, screen recorders, and AI chat
-              sidebars all fight over the same screen and audio signals—and
-              charge monthly to upload them to someone else’s cloud. Computer
-              HUD unifies them into one open-source, local-first Rust core.
+              Zero accounts, zero cloud uploads, and zero telemetry—MIT Rust
+              running entirely on your hardware.
             </p>
           </div>
           <div class="pitch-grid">
             <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">🧠</div>
-              <h3>Local-First ML, Zero Lock-In</h3>
+              <div class="card-icon" aria-hidden="true">🔓</div>
+              <h3>Open Source (MIT)</h3>
               <p>
-                Whisper, Silero VAD, CAM++ speaker diarization, Smart Turn,
-                Apple Vision OCR, and quantized Qwen2.5 GGUF all run
-                locally on your device. Plug in OpenAI, Anthropic, Gemini,
-                Ollama, or any OpenAI-compatible endpoint whenever you want a
-                larger cloud brain.
+                Auditable Rust across 12 modular crates. Inspect every boundary,
+                extend with JSON, or fork freely.
+              </p>
+            </article>
+            <article class="card" data-reveal data-spotlight>
+              <div class="card-icon" aria-hidden="true">💻</div>
+              <h3>Works Offline</h3>
+              <p>
+                <code>whisper.cpp</code>, Silero VAD, Smart Turn, OCR, and
+                <code>Qwen2.5</code> run locally on your GPU/CPU. Cloud LLMs are opt-in.
               </p>
             </article>
             <article class="card" data-reveal data-spotlight>
               <div class="card-icon" aria-hidden="true">🛡️</div>
-              <h3>Private &amp; Stealth by Design</h3>
+              <h3>Privacy Guard Built In</h3>
               <p>
-                No bots join your meetings—system audio is captured silently on
-                your machine. Privacy Guard automatically pauses capture on
-                1Password, banking URLs, and Incognito windows, while 1-click
-                <strong>Ghost mode</strong> hides the HUD from screen shares.
+                No meeting bots. Auto-pauses on password managers and Incognito,
+                with <strong>Ghost mode</strong> for screen shares.
               </p>
             </article>
-            <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">🔌</div>
-              <h3>Built for Coding Agents</h3>
-              <p>
-                Your AI coding agents shouldn’t be blind to the browser error,
-                Slack thread, or call you just had. Computer HUD ships a local
-                token-authenticated MCP server and 1-click installer for
-                Antigravity, Claude Code, Codex, and Cursor.
-              </p>
-            </article>
+          </div>
+
+          <div class="privacy-proof-strip" data-reveal>
+            <div class="proof-cell">
+              <div class="proof-kicker">Cloud Uploads by Default</div>
+              <div class="proof-val">0 bytes</div>
+              <div class="proof-sub">Offline speech, OCR, memory &amp; local LLM</div>
+            </div>
+            <div class="proof-cell">
+              <div class="proof-kicker">Where Your Data Lives</div>
+              <div class="proof-val">Local SQLite</div>
+              <div class="proof-sub">Auto-pruned ring buffer · 1-click wipe</div>
+            </div>
+            <div class="proof-cell">
+              <div class="proof-kicker">Agent MCP Boundary</div>
+              <div class="proof-val">127.0.0.1 only</div>
+              <div class="proof-sub">Loopback bound · per-install 0600 token</div>
+            </div>
+            <div class="proof-cell">
+              <div class="proof-kicker">License &amp; Telemetry</div>
+              <div class="proof-val">MIT · Zero</div>
+              <div class="proof-sub">No accounts, analytics, or phone-home</div>
+            </div>
           </div>
         </div>
       </section>
@@ -375,74 +393,57 @@
       <section class="section" id="features">
         <div class="container">
           <div class="section-head" data-reveal>
-            <div class="section-kicker">Capabilities</div>
-            <h2>Six integrated tools on one shared perception engine.</h2>
+            <div class="section-kicker">Features</div>
+            <h2>Six tools. One local engine.</h2>
             <p class="section-sub">
-              Every feature shares the same lightweight native capture, audio
-              DSP, and privacy layer—so CPU, RAM, and battery stay low.
+              Shared native capture, audio DSP, and privacy layer keep CPU and battery low.
             </p>
           </div>
 
           <div class="bento-grid">
             <article class="card" data-reveal data-spotlight>
               <div class="card-icon" aria-hidden="true">🎥</div>
-              <h3>Always-On Dashcam Memory</h3>
+              <h3>Dashcam Memory</h3>
               <p>
-                Continuously indexes screen changes (deduplicated with 64-bit
-                perceptual dHash) and speech-gated system audio into a bounded
-                local SQLite FTS5 ring buffer. Save retroactive clips or full
-                named sessions in one click.
+                Indexes screen changes and audio into a bounded local SQLite ring buffer. Save retroactive clips in one click.
               </p>
               <div class="tag-row">
                 <span class="tag">SQLite FTS5</span>
-                <span class="tag">64-bit dHash</span>
                 <span class="tag">Auto-pruned</span>
               </div>
             </article>
 
             <article class="card" data-reveal data-spotlight>
               <div class="card-icon" aria-hidden="true">🎙️</div>
-              <h3>Focus-Armed Voice Type</h3>
+              <h3>Always-On Voice Type</h3>
               <p>
-                Speak straight into any focused text field with zero hotkey.
-                Combines instant live streaming + high-accuracy local Whisper, Smart Turn
-                auto-submit, per-app Type vs. Ask HUD routing, and optional
-                <strong>My Voiceprint</strong> lock to ignore background speech.
+                Speak straight into any focused text box with local Whisper, Smart Auto-Submit, and optional Owner Voice Lock.
               </p>
               <div class="tag-row">
                 <span class="tag">whisper.cpp</span>
-                <span class="tag">Silero VAD</span>
                 <span class="tag">Smart Turn</span>
               </div>
             </article>
 
             <article class="card" data-reveal data-spotlight>
               <div class="card-icon" aria-hidden="true">✨</div>
-              <h3>On-Page Highlight-to-Explain</h3>
+              <h3>Highlight-to-Explain</h3>
               <p>
-                Highlight any term or paragraph in any app to float a minimal
-                <code>✨ Explain</code> pill powered by a bundled on-device
-                Metal/CPU GGUF model (<code>Qwen2.5</code> via Candle)—with
-                instant streaming and automatic history archiving to the HUD.
+                Highlight text anywhere for an instant on-device <code>✨ Explain</code> pill powered by bundled <code>Qwen2.5</code>.
               </p>
               <div class="tag-row">
                 <span class="tag">Candle Metal</span>
-                <span class="tag">Qwen2.5 GGUF</span>
                 <span class="tag">0 setup</span>
               </div>
             </article>
 
             <article class="card" data-reveal data-spotlight>
               <div class="card-icon" aria-hidden="true">🎧</div>
-              <h3>Live Call &amp; Meeting Copilot</h3>
+              <h3>Live Call Copilot</h3>
               <p>
-                Captures dual-stream mic + system audio with on-device CoreML
-                CAM++ speaker diarization. Click any transcript excerpt for
-                inline Explain, Critique, Suggested Reply, or What-to-Ask
-                lenses—quiet until you ask.
+                Dual-stream mic and system audio with on-device speaker labels and one-click Explain, Critique, or Reply lenses.
               </p>
               <div class="tag-row">
-                <span class="tag">CAM++ CoreML</span>
                 <span class="tag">No bot</span>
                 <span class="tag">Click-to-act</span>
               </div>
@@ -450,33 +451,25 @@
 
             <article class="card" data-reveal data-spotlight>
               <div class="card-icon" aria-hidden="true">⚡</div>
-              <h3>Agent Bridge &amp; MCP Server</h3>
+              <h3>Agent Bridge &amp; MCP</h3>
               <p>
-                Auto-discovers live Orca agent terminals and <code>tmux</code>
-                panes so voice prompts route straight into your active coding
-                session, while exposing Dashcam search, OCR, and HUD cards over
-                local MCP.
+                Routes voice prompts into Orca and <code>tmux</code> panes while exposing Dashcam search and OCR over local MCP.
               </p>
               <div class="tag-row">
                 <span class="tag">MCP stdio + HTTP</span>
-                <span class="tag">Orca / tmux</span>
-                <span class="tag">0600 token</span>
+                <span class="tag">127.0.0.1</span>
               </div>
             </article>
 
             <article class="card" data-reveal data-spotlight>
               <div class="card-icon" aria-hidden="true">🧬</div>
-              <h3>Personalize Your Voice Locally</h3>
+              <h3>Local Voice Personalization</h3>
               <p>
-                Edit any dictation card to save custom vocabulary, heard-as
-                aliases, and 16 kHz local training clips—with an optional
-                on-device Whisper LoRA pipeline (<code>tools/whisper-lora</code>)
-                and full My Data storage controls.
+                Save custom vocabulary, phonetic aliases, and local clips—with optional on-device Whisper LoRA fine-tuning.
               </p>
               <div class="tag-row">
                 <span class="tag">Personal Dict</span>
                 <span class="tag">Whisper LoRA</span>
-                <span class="tag">100% Local</span>
               </div>
             </article>
           </div>
@@ -511,38 +504,30 @@
         <div class="container">
           <div class="section-head" data-reveal>
             <div class="section-kicker">Open Platform</div>
-            <h2>Build your own HUD tools in 15 lines of JSON—or full Rust.</h2>
+            <h2>Extend with JSON or Rust.</h2>
             <p class="section-sub">
-              Computer HUD decouples its MIT perception/ML engine from pluggable
-              Tools and App Adapters with scoped capabilities and ref-counted
-              live transcription leases.
+              Add custom transcript actions, background tools, or native integrations.
             </p>
           </div>
 
           <div class="split-grid">
             <div class="tier-list" data-reveal>
               <div class="tier-item">
-                <strong>Tier 1 · Zero-Code Declarative Tools (<code>tool.json</code>)</strong>
+                <strong>Tier 1 · Declarative JSON (<code>tool.json</code>)</strong>
                 <p>
-                  Drop a JSON file in your tools folder to add custom transcript
-                  actions, rail buttons, hotkeys, or context rules using
-                  <code>{{selectedText}}</code>, <code>{{transcriptWindow}}</code>,
-                  and <code>{{screenOcr}}</code>.
+                  Add custom actions, rail buttons, or hotkeys in 15 lines of JSON using live screen and transcript variables.
                 </p>
               </div>
               <div class="tier-item">
-                <strong>Tier 2 · Process &amp; External Tools (HTTP + WebSocket SDK)</strong>
+                <strong>Tier 2 · HTTP + WebSocket SDK</strong>
                 <p>
-                  Spawn Node, Python, or Go background tools with ephemeral
-                  scoped tokens, ref-counted live audio transcription leases,
-                  and real-time <code>HudEvent</code> streams.
+                  Run Node, Python, or Go tools with scoped tokens and real-time <code>HudEvent</code> streams.
                 </p>
               </div>
               <div class="tier-item">
-                <strong>Tier 3 · Native In-Process Rust Tools (<code>crates/hud-sdk</code>)</strong>
+                <strong>Tier 3 · Native Rust (<code>crates/hud-sdk</code>)</strong>
                 <p>
-                  Implement the <code>HudTool</code> trait against
-                  <code>HudHostApi</code> for zero-overhead native integrations.
+                  Implement <code>HudTool</code> in-process for zero-overhead native integrations.
                 </p>
               </div>
             </div>
@@ -587,8 +572,8 @@
             <div class="section-kicker">Download</div>
             <h2>Install Computer HUD in seconds.</h2>
             <p class="section-sub">
-              Prebuilt native installers for macOS, Windows, and Linux—no
-              terminal, Python setup, or cloud account required.
+              Prebuilt MIT-licensed installers for macOS, Windows, and Linux—no
+              account, no API key, and no cloud telemetry required.
             </p>
           </div>
 
@@ -724,19 +709,17 @@
         <div class="container">
           <div class="cta-banner" data-reveal>
             <div>
-              <h2>Built in the open. Ready for your workflow.</h2>
+              <h2>Own your context.</h2>
               <p>
-                MIT licensed, zero telemetry, and modular across 12 Rust crates.
-                Download the app, build a 15-line tool, or help push local-first
-                desktop AI forward.
+                Free, MIT-licensed, and 100% local-first.
               </p>
             </div>
             <div class="hero-ctas" style="margin: 0;">
-              <a class="btn btn-lg btn-primary" href="#download">Download Now</a>
+              <a class="btn btn-lg btn-primary" href="#download">Download</a>
               <a
                 class="btn btn-lg btn-ghost"
-                href="https://github.com/H-Huang/computer-hud/blob/main/CONTRIBUTING.md"
-                >Contribute</a
+                href="https://github.com/H-Huang/computer-hud"
+                >GitHub ↗</a
               >
             </div>
           </div>

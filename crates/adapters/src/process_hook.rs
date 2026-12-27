@@ -102,6 +102,21 @@ const HOST_SECRET_ENV_VARS: &[&str] = &[
     "ANTIGRAVITY_CSRF_TOKEN",
 ];
 
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        // SAFETY: Sending SIGKILL to the dedicated process group created via `process_group(0)`
+        // before reaping the leader PID prevents orphan shell grandchildren (e.g. `dash -c`).
+        unsafe {
+            let _ = kill(-(pid as i32), SIGKILL);
+        }
+    }
+}
+
 pub async fn run_process_hook_async(
     cfg: &ProcessExecConfig,
     req: &ProcessHookRequest<'_>,
@@ -118,6 +133,10 @@ pub async fn run_process_hook_async(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
     if let Some(dir) = &cfg.source_dir {
         cmd.current_dir(dir);
     }
@@ -125,6 +144,8 @@ pub async fn run_process_hook_async(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn adapter process `{}`", cfg.command))?;
+    #[cfg(unix)]
+    let child_pid = child.id();
 
     let timeout = Duration::from_millis(cfg.timeout_ms);
     let mut stdin_pipe = child.stdin.take();
@@ -161,6 +182,10 @@ pub async fn run_process_hook_async(
     let (status, stdout, stderr) = tokio::time::timeout(timeout, run_fut)
         .await
         .map_err(|_| {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                kill_process_group(pid);
+            }
             anyhow!(
                 "adapter process `{}` timed out after {}ms",
                 cfg.command,
@@ -189,6 +214,11 @@ pub fn run_process_hook_blocking(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     if let Some(dir) = &cfg.source_dir {
         cmd.current_dir(dir);
     }
@@ -228,11 +258,11 @@ pub fn run_process_hook_blocking(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    kill_process_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdin_writer.join();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    drop((stdin_writer, stdout_reader, stderr_reader));
                     return Err(anyhow!(
                         "adapter process `{}` timed out after {}ms",
                         cfg.command,
@@ -242,11 +272,11 @@ pub fn run_process_hook_blocking(
                 std::thread::sleep(Duration::from_millis(12));
             }
             Err(e) => {
+                #[cfg(unix)]
+                kill_process_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdin_writer.join();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                drop((stdin_writer, stdout_reader, stderr_reader));
                 return Err(anyhow!("adapter process `{}` wait failed: {e}", cfg.command));
             }
         }

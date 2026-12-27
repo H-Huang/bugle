@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { BRAND } from "./lib/brand";
 import {
   AlertTriangle,
   AppWindow,
@@ -50,6 +51,7 @@ import {
 import {
   cardMatchesFocusedContext,
   computeCompactHudMetrics,
+  formatContextChipParts,
   isReadingAppName,
   mergeFocusedWindowUpdate,
   resolveDistinctSubContext,
@@ -2769,6 +2771,11 @@ export default function App() {
   );
   const focusedSubContext = focusedSubContextInfo.label;
   const focusedSubContextIsStructured = focusedSubContextInfo.isStructured;
+  const focusedSubContextChip = focusedSubContext
+    ? formatContextChipParts(focusedAppName, focusedSubContext, {
+        includeApp: false,
+      })
+    : null;
   const showContextSwitchesInActivityLog = Boolean(
     settings?.showContextSwitchesInActivityLog
   );
@@ -3308,11 +3315,11 @@ export default function App() {
               {focusedAppName || "No app detected"}
             </span>
 
-            {focusedSubContext && (
+            {focusedSubContext && focusedSubContextChip && (
               <>
                 <span className="shrink-0 text-slate-600">·</span>
                 <span
-                  className={`inline-flex min-w-0 flex-1 items-center gap-1 truncate rounded px-1.5 py-[1px] text-[10.5px] font-medium ${
+                  className={`inline-flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden rounded px-1.5 py-[1px] text-[10.5px] font-medium ${
                     focusedSubContextIsStructured
                       ? `border ${focusedContextPalette.pill}`
                       : "text-slate-300"
@@ -3324,7 +3331,14 @@ export default function App() {
                       aria-hidden="true"
                     />
                   )}
-                  <span className="truncate">{focusedSubContext}</span>
+                  <span className="min-w-0 truncate">
+                    {focusedSubContextChip.primary}
+                  </span>
+                  {focusedSubContextChip.secondary && (
+                    <span className="shrink-0 max-w-[34%] truncate text-[9.5px] opacity-60">
+                      {focusedSubContextChip.secondary}
+                    </span>
+                  )}
                 </span>
               </>
             )}
@@ -4034,7 +4048,7 @@ export default function App() {
                     <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-300" />
                     <span className="truncate">
                       {mcpSuggestion.kind === "update"
-                        ? `Update Computer HUD MCP for ${mcpSuggestion.client.name}`
+                        ? `Update ${BRAND.name} MCP for ${mcpSuggestion.client.name}`
                         : "Connect your coding agents via MCP"}
                     </span>
                   </div>
@@ -4244,11 +4258,12 @@ export default function App() {
                         <div className="w-full rounded-2xl border border-white/10 bg-[#141923] p-4 text-left">
                           <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
                             <Sparkles className="h-4 w-4 text-sky-400" />
-                            <span>Connect an AI model or agent</span>
+                            <span>Built-in local AI ready</span>
                           </div>
                           <p className="mt-1.5 text-[12px] leading-relaxed text-slate-300">
-                            Add an API key for direct answers, or use Input mode
-                            for local dictation &amp; screenshots.
+                            Ask anything about your screen below using on-device
+                            AI, or connect a cloud API key anytime for deeper
+                            vision answers.
                           </p>
                           <div className="mt-3 flex flex-col gap-1.5">
                             {!callActive && orcaSessions.length > 0 && (
@@ -4274,7 +4289,7 @@ export default function App() {
                               className="flex items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/5 px-3 py-1.5 text-[11.5px] font-medium text-slate-200 hover:bg-white/10"
                             >
                               <KeyRound className="h-3.5 w-3.5 text-sky-300" />
-                              <span>Add API Key</span>
+                              <span>Add Cloud API Key (Optional)</span>
                             </button>
                           </div>
                         </div>
@@ -4572,7 +4587,7 @@ export default function App() {
                   activePresetId={settings?.activePresetId}
                   placeholderOverride={
                     onboardingActive
-                      ? "Reply or ask what Computer HUD can do..."
+                      ? `Reply or ask what ${BRAND.name} can do...`
                       : undefined
                   }
                   onToggleVoice={handleToggleVoice}

@@ -200,7 +200,8 @@ fn ensure_session_loaded(path: &Path) -> bool {
             return true;
         }
     }
-    let env = match ort::init().with_name("computer-hud-smart-turn").build() {
+    let ort_name = format!("{}-smart-turn", shared_types::brand::APP_SLUG);
+    let env = match ort::init().with_name(&ort_name).build() {
         Ok(env) => env,
         Err(err) => {
             tracing::warn!(?err, "failed to initialize ONNX Runtime environment");

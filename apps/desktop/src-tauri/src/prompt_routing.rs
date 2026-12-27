@@ -287,7 +287,7 @@ pub(crate) async fn assemble_routed_agent_brief(
     let mut chosen_win: Option<shared_types::ActiveWindowInfo> = match &decision.window {
         ContextWindowChoice::None => None,
         ContextWindowChoice::Hud => Some(shared_types::ActiveWindowInfo {
-            app_name: "Computer HUD".to_string(),
+            app_name: shared_types::brand::APP_NAME.to_string(),
             window_title: if state.settings.read().active_target.kind == AgentTargetKind::FocusedAppPaste {
                 "Input Mode".to_string()
             } else if state.call_mode_active.load(Ordering::Relaxed)
@@ -491,7 +491,7 @@ pub(crate) async fn assemble_routed_agent_brief(
 
     if let Some(win) = chosen_win.as_ref() {
         let win_key = if matches!(decision.window, ContextWindowChoice::Hud) {
-            "computer-hud::self".to_string()
+            shared_types::brand::SELF_WINDOW_KEY.to_string()
         } else {
             window_context_key(win)
         };
@@ -1073,20 +1073,10 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 let api_key = state
                     .secrets
                     .get_for_provider(&settings.primary_model.provider);
-                let requires_key = matches!(
-                    settings.primary_model.provider,
-                    shared_types::ProviderKind::OpenAi
-                        | shared_types::ProviderKind::Anthropic
-                        | shared_types::ProviderKind::Gemini
+                let use_local_embedded = should_use_embedded_local_fallback(
+                    &settings.primary_model.provider,
+                    api_key.as_deref(),
                 );
-                if requires_key && api_key.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                    let msg = format!(
-                        "No API key configured for **{:?}** (`{}`).\n\n**Two ways to use Computer HUD right now:**\n1. **Zero API Keys (Recommended):** Click the **Target pill** in the top-left and pick a live **Orca Antigravity / Claude / Codex** session to send your voice & screen straight to your coding agent.\n2. **Direct HUD Answers:** Open **Settings → Models** and add an OpenAI, Anthropic, or Gemini key (or switch to local **Ollama**).",
-                        settings.primary_model.provider, settings.primary_model.model
-                    );
-                    state.finish_card(&card_id, HudCardStatus::Info, Some(msg));
-                    return;
-                }
 
                 let state_delta = state.clone();
                 let cid_delta = card_id.clone();
@@ -1096,27 +1086,109 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 let tts_started_delta = tts_started.clone();
                 let tts_cfg_delta = tts_cfg.clone();
 
-                match stream_completion(
-                    &settings.primary_model,
-                    api_key.as_deref(),
-                    &msg,
-                    move |delta| {
-                        state_delta.append_card_delta(&cid_delta, delta);
-                        if should_speak {
-                            let chunks = tts_chunker_delta.lock().push_delta(delta);
-                            for chunk in chunks {
-                                if perception::speak_tts_chunk_with_config(&chunk, &tts_cfg_delta)
-                                    && !tts_started_delta.swap(true, Ordering::SeqCst)
-                                {
-                                    state_delta.notify_tts_started(Some(cid_delta.clone()));
+                let stream_res = if use_local_embedded {
+                    let preferred_model =
+                        if settings.primary_model.provider == shared_types::ProviderKind::Embedded {
+                            settings.primary_model.model.as_str()
+                        } else {
+                            settings.anchor_pill.local_model.model.as_str()
+                        };
+                    match ensure_embedded_local_model_ready(&state, preferred_model, &card_id).await
+                    {
+                        Ok(local_model_id) => {
+                            state.set_card_subtitle(&card_id, "Built-in Local AI");
+                            let (local_sys, local_user) = build_embedded_local_prompt(
+                                &msg.system_prompt,
+                                &msg.user_text,
+                                4_800,
+                            );
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            let _cancel_guard = CancelFlagOnDrop(cancel_flag.clone());
+                            let think_filter =
+                                Arc::new(Mutex::new(crate::anchor_pill::ThinkStreamFilter::new()));
+                            let filter_delta = think_filter.clone();
+                            let res = embedded_llm::stream_embedded_completion(
+                                &local_model_id,
+                                &local_sys,
+                                &local_user,
+                                0.3,
+                                640,
+                                cancel_flag,
+                                move |delta| {
+                                    let visible = filter_delta.lock().push(delta);
+                                    if !visible.is_empty() {
+                                        state_delta.append_card_delta(&cid_delta, &visible);
+                                        if should_speak {
+                                            let chunks =
+                                                tts_chunker_delta.lock().push_delta(&visible);
+                                            for chunk in chunks {
+                                                if perception::speak_tts_chunk_with_config(
+                                                    &chunk,
+                                                    &tts_cfg_delta,
+                                                ) && !tts_started_delta
+                                                    .swap(true, Ordering::SeqCst)
+                                                {
+                                                    state_delta.notify_tts_started(Some(
+                                                        cid_delta.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            .await;
+                            let tail = think_filter.lock().finish();
+                            if !tail.is_empty() {
+                                state.append_card_delta(&card_id, &tail);
+                                if should_speak {
+                                    let chunks = tts_chunker.lock().push_delta(&tail);
+                                    for chunk in chunks {
+                                        if perception::speak_tts_chunk_with_config(&chunk, &tts_cfg)
+                                            && !tts_started.swap(true, Ordering::SeqCst)
+                                        {
+                                            state.notify_tts_started(Some(card_id.clone()));
+                                        }
+                                    }
                                 }
                             }
+                            res.map(|_| ())
                         }
-                    },
-                )
-                .await
-                {
-                    Ok(_) => {
+                        Err(err) => {
+                            let msg = format!(
+                                "Couldn't load the built-in local AI model ({err}).\n\n**You can also:**\n1. **Use a coding agent:** Click the **Target pill** in the top-left and pick a live **Orca** session.\n2. **Add a cloud API key:** Open **Settings → Models** and add an OpenAI, Anthropic, or Gemini key (or switch to **Ollama**)."
+                            );
+                            state.finish_card(&card_id, HudCardStatus::Info, Some(msg));
+                            return;
+                        }
+                    }
+                } else {
+                    stream_completion(
+                        &settings.primary_model,
+                        api_key.as_deref(),
+                        &msg,
+                        move |delta| {
+                            state_delta.append_card_delta(&cid_delta, delta);
+                            if should_speak {
+                                let chunks = tts_chunker_delta.lock().push_delta(delta);
+                                for chunk in chunks {
+                                    if perception::speak_tts_chunk_with_config(
+                                        &chunk,
+                                        &tts_cfg_delta,
+                                    ) && !tts_started_delta.swap(true, Ordering::SeqCst)
+                                    {
+                                        state_delta.notify_tts_started(Some(cid_delta.clone()));
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                };
+
+                match stream_res {
+                    Ok(()) => {
                         if should_speak {
                             let tail_chunks = tts_chunker.lock().finish();
                             for chunk in tail_chunks {
@@ -1169,41 +1241,87 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 let api_key = state
                     .secrets
                     .get_for_provider(&settings.primary_model.provider);
-                let requires_key = matches!(
-                    settings.primary_model.provider,
-                    shared_types::ProviderKind::OpenAi
-                        | shared_types::ProviderKind::Anthropic
-                        | shared_types::ProviderKind::Gemini
+                let use_local_embedded = should_use_embedded_local_fallback(
+                    &settings.primary_model.provider,
+                    api_key.as_deref(),
                 );
-                if requires_key && api_key.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                    state.finish_card(
-                        &card_id,
-                        HudCardStatus::Info,
-                        Some(format!(
-                            "No API key configured for **{:?}** (`{}`). Add a key in **Settings → Models**, or switch target to **Focused Input (Voice + Screen)** for zero-API-key pasting.",
-                            settings.primary_model.provider, settings.primary_model.model
-                        )),
-                    );
-                    return;
-                }
 
                 let state_delta = state.clone();
                 let cid_delta = card_id.clone();
                 let draft_buf = Arc::new(Mutex::new(String::new()));
                 let draft_collector = draft_buf.clone();
 
-                match stream_completion(
-                    &settings.primary_model,
-                    api_key.as_deref(),
-                    &msg,
-                    move |delta| {
-                        draft_collector.lock().push_str(delta);
-                        state_delta.append_card_delta(&cid_delta, delta);
-                    },
-                )
-                .await
-                {
-                    Ok(_) => {
+                let draft_res = if use_local_embedded {
+                    let preferred_model =
+                        if settings.primary_model.provider == shared_types::ProviderKind::Embedded {
+                            settings.primary_model.model.as_str()
+                        } else {
+                            settings.anchor_pill.local_model.model.as_str()
+                        };
+                    match ensure_embedded_local_model_ready(&state, preferred_model, &card_id).await
+                    {
+                        Ok(local_model_id) => {
+                            state.set_card_subtitle(&card_id, "Built-in Local AI");
+                            let (local_sys, local_user) = build_embedded_local_prompt(
+                                &msg.system_prompt,
+                                &msg.user_text,
+                                4_800,
+                            );
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            let _cancel_guard = CancelFlagOnDrop(cancel_flag.clone());
+                            let think_filter =
+                                Arc::new(Mutex::new(crate::anchor_pill::ThinkStreamFilter::new()));
+                            let filter_delta = think_filter.clone();
+                            let res = embedded_llm::stream_embedded_completion(
+                                &local_model_id,
+                                &local_sys,
+                                &local_user,
+                                0.3,
+                                640,
+                                cancel_flag,
+                                move |delta| {
+                                    let visible = filter_delta.lock().push(delta);
+                                    if !visible.is_empty() {
+                                        draft_collector.lock().push_str(&visible);
+                                        state_delta.append_card_delta(&cid_delta, &visible);
+                                    }
+                                },
+                            )
+                            .await;
+                            let tail = think_filter.lock().finish();
+                            if !tail.is_empty() {
+                                draft_buf.lock().push_str(&tail);
+                                state.append_card_delta(&card_id, &tail);
+                            }
+                            res.map(|_| ())
+                        }
+                        Err(err) => {
+                            state.finish_card(
+                                &card_id,
+                                HudCardStatus::Info,
+                                Some(format!(
+                                    "Couldn't load the built-in local AI model ({err}). Add a key in **Settings → Models**, or switch target to **Focused Input (Voice + Screen)** for zero-API-key pasting."
+                                )),
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    stream_completion(
+                        &settings.primary_model,
+                        api_key.as_deref(),
+                        &msg,
+                        move |delta| {
+                            draft_collector.lock().push_str(delta);
+                            state_delta.append_card_delta(&cid_delta, delta);
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                };
+
+                match draft_res {
+                    Ok(()) => {
                         let final_draft = draft_buf.lock().trim().to_string();
                         let app_name = if snapshot.window.app_name.trim().is_empty() {
                             "focused app".to_string()
@@ -1765,4 +1883,138 @@ pub(crate) fn spawn_paste_screenshot(state: AppState, source_label: String) {
             }
         }
     });
+}
+
+struct CancelFlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelFlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Returns `true` when direct Ask HUD / AI-draft requests should route to the built-in
+/// on-device `embedded-llm` engine: either the user explicitly selected `ProviderKind::Embedded`,
+/// or a cloud provider (`OpenAi` / `Anthropic` / `Gemini`) has no API key configured yet.
+pub(crate) fn should_use_embedded_local_fallback(
+    provider: &shared_types::ProviderKind,
+    api_key: Option<&str>,
+) -> bool {
+    match provider {
+        shared_types::ProviderKind::Embedded => true,
+        shared_types::ProviderKind::OpenAi
+        | shared_types::ProviderKind::Anthropic
+        | shared_types::ProviderKind::Gemini => api_key.map(str::trim).unwrap_or("").is_empty(),
+        shared_types::ProviderKind::Ollama | shared_types::ProviderKind::OpenAiCompatible => false,
+    }
+}
+
+/// Builds a concise text-only `(system_prompt, user_text)` pair suitable for the built-in local
+/// GGUF model (which uses extracted OCR/AX/URL screen text rather than raw screenshot pixels).
+pub(crate) fn build_embedded_local_prompt(
+    base_system_prompt: &str,
+    user_text: &str,
+    max_user_chars: usize,
+) -> (String, String) {
+    let system = format!(
+        "{base_system_prompt}\n\nNote: You are running locally on-device using extracted screen text (OCR, accessibility tree, active app, and URL) rather than raw screenshot pixels. Answer directly from the observed screen text and user question, and stay concise."
+    );
+    let trimmed = user_text.trim();
+    if trimmed.chars().count() <= max_user_chars {
+        return (system, trimmed.to_string());
+    }
+    let mut out: String = trimmed.chars().take(max_user_chars).collect();
+    out.push_str("\n…[truncated for local model context]");
+    (system, out)
+}
+
+async fn ensure_embedded_local_model_ready(
+    state: &AppState,
+    preferred_model: &str,
+    card_id: &str,
+) -> Result<String> {
+    if let Some(ready_id) = embedded_llm::resolve_downloaded_model_id(preferred_model) {
+        return Ok(ready_id.to_string());
+    }
+    let model_id = embedded_llm::resolve_embedded_llm_id(preferred_model).to_string();
+    state.set_card_subtitle(card_id, "Built-in Local AI · Downloading model…");
+    let tx_prog = state.events_tx.clone();
+    let mid_prog = model_id.clone();
+    match embedded_llm::download_embedded_llm_model(&model_id, move |p| {
+        let _ = tx_prog.send(HudEvent::EmbeddedLlmDownloadProgress {
+            model_id: mid_prog.clone(),
+            downloaded_bytes: p.downloaded_bytes,
+            total_bytes: p.total_bytes,
+            done: false,
+            error: None,
+        });
+    })
+    .await
+    {
+        Ok(info) => {
+            let bytes = std::fs::metadata(&info.path).map(|m| m.len()).unwrap_or(0);
+            let _ = state.events_tx.send(HudEvent::EmbeddedLlmDownloadProgress {
+                model_id: info.id.clone(),
+                downloaded_bytes: bytes,
+                total_bytes: Some(bytes),
+                done: true,
+                error: None,
+            });
+            state.anchor_pill.lock().local_probe_cache = None;
+            Ok(info.id)
+        }
+        Err(err) => {
+            let _ = state.events_tx.send(HudEvent::EmbeddedLlmDownloadProgress {
+                model_id: model_id.clone(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                done: true,
+                error: Some(err.to_string()),
+            });
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_fallback_tests {
+    use super::*;
+    use shared_types::ProviderKind;
+
+    #[test]
+    fn falls_back_to_embedded_local_ai_when_cloud_key_missing_or_embedded_selected() {
+        assert!(should_use_embedded_local_fallback(&ProviderKind::Embedded, None));
+        assert!(should_use_embedded_local_fallback(&ProviderKind::OpenAi, None));
+        assert!(should_use_embedded_local_fallback(&ProviderKind::Anthropic, Some("   ")));
+        assert!(should_use_embedded_local_fallback(&ProviderKind::Gemini, Some("")));
+
+        // Cloud providers with a configured key use the cloud provider directly
+        assert!(!should_use_embedded_local_fallback(
+            &ProviderKind::OpenAi,
+            Some("sk-live-123")
+        ));
+        assert!(!should_use_embedded_local_fallback(
+            &ProviderKind::Anthropic,
+            Some("sk-ant-123")
+        ));
+        // Ollama & OpenAI-compatible local endpoints do not require an API key
+        assert!(!should_use_embedded_local_fallback(&ProviderKind::Ollama, None));
+        assert!(!should_use_embedded_local_fallback(
+            &ProviderKind::OpenAiCompatible,
+            None
+        ));
+    }
+
+    #[test]
+    fn builds_bounded_text_only_prompt_for_embedded_local_model() {
+        let (sys, short_user) =
+            build_embedded_local_prompt("Be helpful.", "  What is on screen?  ", 100);
+        assert!(sys.contains("extracted screen text"));
+        assert_eq!(short_user, "What is on screen?");
+
+        let long_input = "a".repeat(250);
+        let (_, truncated) = build_embedded_local_prompt("Be helpful.", &long_input, 80);
+        assert!(truncated.ends_with("…[truncated for local model context]"));
+        assert!(truncated.chars().count() < 130);
+    }
 }

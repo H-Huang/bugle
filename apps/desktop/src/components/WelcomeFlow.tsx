@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  Download,
   Headphones,
   KeyRound,
   Mic,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import type { OwnerVoiceprintStatus, PermissionStatus, VoiceState } from "../types";
 import { api } from "../lib/ipc";
+import { BRAND } from "../lib/brand";
 import { OwnerVoiceEnrollment } from "./OwnerVoiceEnrollment";
 
 export type WelcomeGoal = "voiceprint" | "voice" | "screen" | "calls";
@@ -197,6 +199,18 @@ const PermissionChip = memo(function PermissionChip({
   );
 });
 
+interface ModelDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  done: boolean;
+  error: string | null;
+}
+
+function formatDownloadMb(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  return mb >= 100 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`;
+}
+
 export const WelcomeFlow = memo(
   forwardRef<WelcomeFlowHandle, WelcomeFlowProps>(function WelcomeFlow(
     {
@@ -229,6 +243,10 @@ export const WelcomeFlow = memo(
     const [ownerVoiceStatus, setOwnerVoiceStatus] =
       useState<OwnerVoiceprintStatus | null>(null);
     const [showWrapupVoiceEnroll, setShowWrapupVoiceEnroll] = useState(false);
+    const [whisperDownload, setWhisperDownload] =
+      useState<ModelDownloadProgress | null>(null);
+    const [localAiDownload, setLocalAiDownload] =
+      useState<ModelDownloadProgress | null>(null);
     const bottomRef = useRef<HTMLDivElement | null>(null);
     const prevVoiceStateRef = useRef<VoiceState>(voiceState);
 
@@ -243,6 +261,44 @@ export const WelcomeFlow = memo(
       }
       return () => {
         disposed = true;
+      };
+    }, []);
+
+    useEffect(() => {
+      if (typeof api.onHudEvent !== "function") return;
+      let disposed = false;
+      let unlistenFn: (() => void) | null = null;
+      Promise.resolve(
+        api.onHudEvent((evt) => {
+          if (disposed) return;
+          if (evt.type === "whisperDownloadProgress") {
+            setWhisperDownload({
+              downloadedBytes: evt.data.downloadedBytes,
+              totalBytes: evt.data.totalBytes ?? null,
+              done: evt.data.done,
+              error: evt.data.error ?? null,
+            });
+          } else if (evt.type === "embeddedLlmDownloadProgress") {
+            setLocalAiDownload({
+              downloadedBytes: evt.data.downloadedBytes,
+              totalBytes: evt.data.totalBytes ?? null,
+              done: evt.data.done,
+              error: evt.data.error ?? null,
+            });
+          }
+        })
+      )
+        .then((fn) => {
+          if (disposed) {
+            fn?.();
+          } else {
+            unlistenFn = fn ?? null;
+          }
+        })
+        .catch(() => {});
+      return () => {
+        disposed = true;
+        unlistenFn?.();
       };
     }, []);
 
@@ -290,17 +346,10 @@ export const WelcomeFlow = memo(
 
     const handleTryScreenAction = useCallback(
       (promptText = "What am I looking at right now?") => {
-        if (primaryNeedsApiKey) {
-          handleShowWrapup(
-            "Screen Q&A needs either a local model or a cloud API key first. Choose how you'd like to run it:",
-            `Try: "${promptText}"`
-          );
-          return;
-        }
         onComplete();
         onTryScreenAsk(promptText);
       },
-      [primaryNeedsApiKey, handleShowWrapup, onComplete, onTryScreenAsk]
+      [onComplete, onTryScreenAsk]
     );
 
     const handleTryVoiceAction = useCallback(() => {
@@ -386,10 +435,10 @@ export const WelcomeFlow = memo(
             id: nextId("r"),
             kind: "reply",
             body: primaryNeedsApiKey
-              ? "I can answer open-ended questions about your screen once a model is connected, or we can jump straight into local Voice Type or Call Transcription right now."
+              ? "Want me to answer that right now using built-in local AI and your current screen context, or keep exploring setup?"
               : "Want me to answer that live using your current screen context, or keep exploring setup?",
-            suggestGoals: primaryNeedsApiKey,
-            runPromptText: primaryNeedsApiKey ? undefined : text,
+            suggestGoals: false,
+            runPromptText: text,
           },
         ]);
       },
@@ -417,11 +466,71 @@ export const WelcomeFlow = memo(
     const axGranted = Boolean(permissions?.accessibility);
     const screenGranted = Boolean(permissions?.screenRecording);
 
+    const downloadRows = [
+      whisperDownload ? { key: "speech", label: "Local speech model", state: whisperDownload } : null,
+      localAiDownload ? { key: "local-ai", label: "Local AI model", state: localAiDownload } : null,
+    ].filter(
+      (item): item is { key: string; label: string; state: ModelDownloadProgress } =>
+        item !== null
+    );
+    const showDownloadBanner = downloadRows.some(
+      (item) => !item.state.done || Boolean(item.state.error)
+    );
+
     return (
       <div
         data-testid="welcome-flow"
         className="mx-auto flex w-full max-w-[380px] flex-col gap-2.5 pb-2"
       >
+        {showDownloadBanner && (
+          <div
+            data-testid="welcome-model-downloads"
+            className="rounded-2xl border border-sky-400/20 bg-sky-500/[0.08] px-3 py-2.5 text-left"
+          >
+            <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-sky-200">
+              <Download className="h-3 w-3 shrink-0 animate-pulse text-sky-300" />
+              <span>Preparing local models for first run</span>
+            </div>
+            <div className="mt-2 flex flex-col gap-2">
+              {downloadRows.map(({ key, label, state }) => {
+                const total = state.totalBytes ?? 0;
+                const pct =
+                  total > 0
+                    ? Math.min(100, Math.round((state.downloadedBytes / total) * 100))
+                    : null;
+                return (
+                  <div key={key} className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                      <span className="inline-flex items-center gap-1 font-medium text-slate-200">
+                        {state.done && !state.error && (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        )}
+                        <span>{label}</span>
+                      </span>
+                      <span className="tabular-nums text-[10px] text-slate-300">
+                        {state.error
+                          ? "Download paused — will retry"
+                          : state.done
+                            ? "Ready"
+                            : pct !== null
+                              ? `${pct}% · ${formatDownloadMb(state.downloadedBytes)} / ${formatDownloadMb(total)}`
+                              : `${formatDownloadMb(state.downloadedBytes)}`}
+                      </span>
+                    </div>
+                    {!state.done && !state.error && (
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
+                        <div
+                          className="h-full rounded-full bg-sky-400 transition-all duration-200"
+                          style={{ width: `${pct ?? 18}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
         {messages.map((msg) => {
           if (msg.kind === "welcome") {
             return (
@@ -432,7 +541,7 @@ export const WelcomeFlow = memo(
                 <div className="flex items-center justify-between gap-2">
                   <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-sky-300">
                     <Sparkles className="h-3.5 w-3.5" />
-                    <span>Computer HUD</span>
+                    <span>{BRAND.name}</span>
                   </div>
                   <button
                     type="button"
@@ -744,6 +853,12 @@ export const WelcomeFlow = memo(
                     </kbd>{" "}
                     or type below anytime. I read the active window and answer concisely without
                     leaving your app.
+                    {primaryNeedsApiKey && (
+                      <span className="mt-1 block text-[10.5px] text-slate-400">
+                        Runs privately with built-in local AI by default — add a cloud API key
+                        anytime for deeper vision answers.
+                      </span>
+                    )}
                   </p>
 
                   {permissions && isMac && (

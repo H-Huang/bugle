@@ -244,8 +244,7 @@ pub fn is_self_hud_window(win: &ActiveWindowInfo, self_pid: u32) -> bool {
     if win.pid == Some(self_pid) {
         return true;
     }
-    let app = win.app_name.trim();
-    app.eq_ignore_ascii_case("Computer HUD") || app.eq_ignore_ascii_case("computer-hud-desktop")
+    shared_types::brand::is_self_app_name(&win.app_name)
 }
 
 pub fn resolve_voice_start_target(
@@ -878,10 +877,7 @@ fn clean_media_label(raw: &str) -> Option<String> {
 pub fn extract_media_source_scope(win: &ActiveWindowInfo) -> Option<MediaSourceScope> {
     let app = win.app_name.trim();
     let app_lower = app.to_ascii_lowercase();
-    if app_lower.is_empty()
-        || app_lower.contains("computer hud")
-        || app_lower.contains("computer-hud")
-    {
+    if app_lower.is_empty() || shared_types::brand::contains_self_app_name(app) {
         return None;
     }
 

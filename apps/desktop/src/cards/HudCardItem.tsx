@@ -22,6 +22,7 @@ import { Keycap } from "../components/Keycap";
 import { getContextPalette } from "../lib/contextColor";
 import { formatShortTime, useTransientFlag } from "../lib/hooks";
 import {
+  formatContextChipParts,
   isRedundantAppSubContext,
   resolveDistinctSubContext,
 } from "../lib/hudSurface";
@@ -459,11 +460,10 @@ export const HudCardItem = memo(function HudCardItem({
 
   const showContextPill =
     !isRecordCard && !hideContextBadge && Boolean(appBadge || contextLabel);
-  const contextPillText = contextLabel
-    ? appBadge
-      ? `${appBadge} · ${contextLabel}`
-      : contextLabel
-    : appBadge || "";
+  const contextChip = formatContextChipParts(appBadge, contextLabel, {
+    includeApp: true,
+  });
+  const contextPillText = contextChip.full;
   const showAutoSendStatusPill =
     !hasTimedAutoSend &&
     !autoSendArmedOnly &&
@@ -683,7 +683,12 @@ export const HudCardItem = memo(function HudCardItem({
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${contextPalette.dot}`}
                 />
               )}
-              <span className="min-w-0 truncate">{contextPillText}</span>
+              <span className="min-w-0 truncate">{contextChip.primary}</span>
+              {contextChip.secondary && (
+                <span className="shrink-0 max-w-[36%] truncate text-[9.5px] opacity-60">
+                  {contextChip.secondary}
+                </span>
+              )}
             </span>
           )}
           {ctxMeta?.corrected && (

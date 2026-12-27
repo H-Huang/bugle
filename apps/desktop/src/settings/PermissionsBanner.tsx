@@ -1,6 +1,7 @@
 import { memo } from "react";
 import { RotateCcw, ShieldAlert, X } from "lucide-react";
 import type { PermissionStatus } from "../types";
+import { BRAND } from "../lib/brand";
 
 interface Props {
   permissions: PermissionStatus;
@@ -45,7 +46,7 @@ export const PermissionsBanner = memo(function PermissionsBanner({
         </button>
       </div>
       <p className="mt-1 text-[10px] text-amber-200/80">
-        Allow Computer HUD in System Settings, then click Restart once (macOS requirement).
+        Allow {BRAND.name} in System Settings, then click Restart once (macOS requirement).
       </p>
       <div className="mt-1.5 flex items-center gap-1.5">
         <button

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use image::{DynamicImage, GenericImageView};
-use shared_types::ActiveWindowInfo;
+use shared_types::{ActiveWindowInfo, VisibleWindowInfo, WindowCaptureSelector};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +41,220 @@ pub enum CaptureProbe {
     Captured(CapturedFrame),
 }
 
+/// Outcome of a privacy-guarded targeted window capture across all displays.
+#[derive(Debug, Clone)]
+pub enum WindowCaptureOutcome {
+    Captured {
+        window: VisibleWindowInfo,
+        frame: CapturedFrame,
+    },
+    Blocked {
+        window: VisibleWindowInfo,
+        reason: String,
+    },
+}
+
+fn is_system_chrome_or_self(app_name: &str, pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    let lower = app_name.trim().to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if shared_types::brand::is_self_app_name(&lower) {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "window server"
+            | "windowserver"
+            | "dock"
+            | "control center"
+            | "controlcenter"
+            | "notification center"
+            | "notificationcenter"
+            | "spotlight"
+            | "systemuiserver"
+            | "loginwindow"
+    )
+}
+
+fn monitor_for_rect(
+    monitors: &[xcap::Monitor],
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> (Option<String>, bool) {
+    if monitors.is_empty() {
+        return (None, false);
+    }
+    let cx = x + (w as i32 / 2);
+    let cy = y + (h as i32 / 2);
+    let matched = monitors
+        .iter()
+        .find(|m| {
+            let mx = m.x().unwrap_or(0);
+            let my = m.y().unwrap_or(0);
+            let mw = m.width().unwrap_or(0) as i32;
+            let mh = m.height().unwrap_or(0) as i32;
+            cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
+        })
+        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
+        .unwrap_or(&monitors[0]);
+    let name = matched
+        .name()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let is_primary = matched.is_primary().unwrap_or(false);
+    (name, is_primary)
+}
+
+fn visible_window_from_xcap(
+    win: &xcap::Window,
+    monitors: &[xcap::Monitor],
+    active_window: Option<&ActiveWindowInfo>,
+) -> Option<VisibleWindowInfo> {
+    if win.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let width = win.width().unwrap_or(0);
+    let height = win.height().unwrap_or(0);
+    if width < 120 || height < 80 {
+        return None;
+    }
+    let pid = win.pid().unwrap_or(0);
+    let app_name = win.app_name().unwrap_or_default().trim().to_string();
+    if is_system_chrome_or_self(&app_name, pid) {
+        return None;
+    }
+    let window_title = win.title().unwrap_or_default().trim().to_string();
+    let x = win.x().unwrap_or(0);
+    let y = win.y().unwrap_or(0);
+    let window_id = win.id().unwrap_or(0);
+    let (display_name, is_primary_display) = monitor_for_rect(monitors, x, y, width, height);
+    let is_focused = if let Some(aw) = active_window {
+        let pid_matches = aw.pid.is_some_and(|p| p == pid);
+        let app_matches = !aw.app_name.is_empty() && aw.app_name.eq_ignore_ascii_case(&app_name);
+        let title_matches = aw.window_title.is_empty()
+            || window_title.eq_ignore_ascii_case(&aw.window_title);
+        (pid_matches || app_matches) && title_matches
+    } else {
+        win.is_focused().unwrap_or(false)
+    };
+
+    Some(VisibleWindowInfo {
+        window_id,
+        pid,
+        app_name,
+        window_title,
+        x,
+        y,
+        width,
+        height,
+        display_name,
+        is_primary_display,
+        is_focused,
+    })
+}
+
+/// Lists non-minimized, non-self visible application windows across all connected displays
+/// in front-to-back Z-order. Callers MUST filter through `PrivacyGuard` before exposing
+/// results to external agents.
+pub fn list_visible_windows(
+    active_window: Option<&ActiveWindowInfo>,
+) -> Result<Vec<VisibleWindowInfo>> {
+    let windows = xcap::Window::all().context("failed to enumerate windows via xcap")?;
+    let monitors = xcap::Monitor::all().unwrap_or_default();
+    let mut out = Vec::new();
+    let mut marked_focused = false;
+    for win in &windows {
+        if let Some(mut info) = visible_window_from_xcap(win, &monitors, active_window) {
+            if info.is_focused {
+                if marked_focused {
+                    info.is_focused = false;
+                } else {
+                    marked_focused = true;
+                }
+            }
+            out.push(info);
+        }
+    }
+    Ok(out)
+}
+
+/// Selects the best matching window index for a `WindowCaptureSelector`.
+/// - When `window_id` is provided, requires an exact match on `window_id`.
+/// - Otherwise, every non-empty filter (`app_name`, `title`) must match case-insensitively,
+///   and ties prefer exact matches, non-empty titles, and larger window area.
+pub fn select_best_window_index(
+    windows: &[VisibleWindowInfo],
+    selector: &WindowCaptureSelector,
+) -> Option<usize> {
+    if let Some(target_id) = selector.window_id {
+        return windows.iter().position(|w| w.window_id == target_id);
+    }
+
+    let app_needle = selector
+        .app_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let title_needle = selector
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    if app_needle.is_none() && title_needle.is_none() {
+        return None;
+    }
+
+    let mut best: Option<(i64, usize)> = None;
+    for (idx, win) in windows.iter().enumerate() {
+        let app_lower = win.app_name.to_lowercase();
+        let title_lower = win.window_title.to_lowercase();
+
+        let mut score: i64 = 0;
+        if let Some(ref an) = app_needle {
+            if app_lower == *an {
+                score += 600_000;
+            } else if app_lower.contains(an.as_str()) {
+                score += 400_000;
+            } else {
+                continue;
+            }
+        }
+        if let Some(ref tn) = title_needle {
+            if title_lower == *tn {
+                score += 500_000;
+            } else if title_lower.contains(tn.as_str()) {
+                score += 300_000;
+            } else {
+                continue;
+            }
+        }
+
+        if !win.window_title.is_empty() {
+            score += 25_000;
+        }
+        let area = ((win.width as i64).saturating_mul(win.height as i64) / 64).min(200_000);
+        score += area;
+        // Slight front-to-back Z-order preference when areas are similar
+        score -= (idx as i64).min(100) * 50;
+
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, idx));
+        }
+    }
+
+    best.map(|(_, idx)| idx)
+}
+
 pub trait ScreenCapturer: Send + Sync {
     fn capture_active(&self, active_window: Option<&ActiveWindowInfo>) -> Result<CapturedFrame>;
 
@@ -67,7 +281,7 @@ impl Default for DefaultScreenCapturer {
     fn default() -> Self {
         let base = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("computer-hud")
+            .join(shared_types::brand::APP_SLUG)
             .join("snapshots");
         Self {
             max_dimension: 2048,
@@ -236,6 +450,93 @@ impl DefaultScreenCapturer {
 
         best.map(|(_, chosen)| chosen)
             .ok_or_else(|| anyhow!("target window not found for capture"))
+    }
+
+    fn save_window_snapshot(&self, bytes: &[u8]) -> Option<String> {
+        if let Err(err) = std::fs::create_dir_all(&self.snapshot_dir) {
+            tracing::warn!(%err, "failed to create snapshot directory");
+            return None;
+        }
+        let filename = format!("win-{}.jpg", chrono::Utc::now().timestamp_millis());
+        let path = self.snapshot_dir.join(filename);
+        if let Err(err) = std::fs::write(&path, bytes) {
+            tracing::warn!(%err, "failed to persist targeted window screenshot");
+            return None;
+        }
+        Some(path.to_string_lossy().into_owned())
+    }
+
+    /// Captures a specific visible window across any connected display using `selector`
+    /// (`windowId`, `appName`, and/or `title`), evaluating `privacy_check(&window_info)`
+    /// **before** reading a single pixel. Does not steal keyboard focus or overwrite `latest.jpg`.
+    pub fn capture_window_by_selector_guarded<F>(
+        &self,
+        selector: &WindowCaptureSelector,
+        active_window: Option<&ActiveWindowInfo>,
+        privacy_check: F,
+    ) -> Result<WindowCaptureOutcome>
+    where
+        F: FnOnce(&VisibleWindowInfo) -> Option<String>,
+    {
+        let raw_windows = xcap::Window::all().context("failed to enumerate windows via xcap")?;
+        let monitors = xcap::Monitor::all().unwrap_or_default();
+        let mut candidates: Vec<(VisibleWindowInfo, xcap::Window)> = Vec::new();
+        for win in raw_windows {
+            if let Some(info) = visible_window_from_xcap(&win, &monitors, active_window) {
+                candidates.push((info, win));
+            }
+        }
+
+        let infos: Vec<VisibleWindowInfo> = candidates.iter().map(|(i, _)| i.clone()).collect();
+        let Some(best_idx) = select_best_window_index(&infos, selector) else {
+            return Err(anyhow!(
+                "no visible window matched selector (windowId={:?}, appName={:?}, title={:?})",
+                selector.window_id,
+                selector.app_name,
+                selector.title
+            ));
+        };
+
+        let (window_info, chosen) = candidates.swap_remove(best_idx);
+        if let Some(reason) = privacy_check(&window_info) {
+            return Ok(WindowCaptureOutcome::Blocked {
+                window: window_info,
+                reason,
+            });
+        }
+
+        let rgba = chosen
+            .capture_image()
+            .context("failed to capture selected window image")?;
+        let (orig_w, orig_h) = rgba.dimensions();
+        let raw = rgba.as_raw();
+        let stride = orig_w as usize * 4;
+        let image_hash = compute_dhash_strided_pixels(raw, orig_w, orig_h, 4, stride, false);
+        let (rgb, width, height) = downsample_strided_pixels_to_rgb(
+            raw,
+            orig_w,
+            orig_h,
+            4,
+            stride,
+            false,
+            self.max_dimension,
+        );
+        let thumb_base64 = encode_thumbnail_base64_from_rgb(&rgb, width, height, 380, 68);
+        let bytes = encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality)?;
+        let saved_path = self.save_window_snapshot(&bytes);
+
+        Ok(WindowCaptureOutcome::Captured {
+            window: window_info,
+            frame: CapturedFrame {
+                width,
+                height,
+                mime_type: "image/jpeg".to_string(),
+                bytes,
+                thumb_base64,
+                image_hash,
+                saved_path,
+            },
+        })
     }
 
     /// Capture a single specific window cropped to its bounds (works for focused apps,
@@ -584,7 +885,7 @@ pub fn capture_screen_png(
 
     let snapshot_dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("snapshots");
     let saved_path = if std::fs::create_dir_all(&snapshot_dir).is_ok() {
         let latest = snapshot_dir.join("latest.png");
@@ -1058,6 +1359,85 @@ mod tests {
             downsample_strided_pixels_to_rgb(&bgra, w, h, 4, stride, true, 0);
         assert_eq!((wfa, hfa), (wfb, hfb));
         assert_eq!(rgb_full_a, rgb_full_b);
+    }
+
+    #[test]
+    fn select_best_window_matches_by_id_app_and_title() {
+        let windows = vec![
+            VisibleWindowInfo {
+                window_id: 101,
+                pid: 10,
+                app_name: "Orca".into(),
+                window_title: "computer-hud".into(),
+                width: 1920,
+                height: 1000,
+                is_focused: true,
+                ..Default::default()
+            },
+            VisibleWindowInfo {
+                window_id: 202,
+                pid: 20,
+                app_name: "Google Chrome".into(),
+                window_title: "Docs — Astro".into(),
+                width: 900,
+                height: 700,
+                ..Default::default()
+            },
+            VisibleWindowInfo {
+                window_id: 203,
+                pid: 20,
+                app_name: "Google Chrome".into(),
+                window_title: "Computer HUD — Open-Source Landing Page".into(),
+                width: 1440,
+                height: 900,
+                ..Default::default()
+            },
+        ];
+
+        // Exact windowId match
+        let by_id = WindowCaptureSelector {
+            window_id: Some(202),
+            ..Default::default()
+        };
+        assert_eq!(select_best_window_index(&windows, &by_id), Some(1));
+
+        // Unknown windowId never falls back to another window
+        let missing_id = WindowCaptureSelector {
+            window_id: Some(999),
+            app_name: Some("Google Chrome".into()),
+            ..Default::default()
+        };
+        assert_eq!(select_best_window_index(&windows, &missing_id), None);
+
+        // App-only match picks largest main Chrome window
+        let by_app = WindowCaptureSelector {
+            app_name: Some("chrome".into()),
+            ..Default::default()
+        };
+        assert_eq!(select_best_window_index(&windows, &by_app), Some(2));
+
+        // Combined app + title match narrows to the exact tab/window
+        let by_both = WindowCaptureSelector {
+            app_name: Some("chrome".into()),
+            title: Some("astro".into()),
+            ..Default::default()
+        };
+        assert_eq!(select_best_window_index(&windows, &by_both), Some(1));
+
+        // Title-only match works across apps
+        let by_title = WindowCaptureSelector {
+            title: Some("landing page".into()),
+            ..Default::default()
+        };
+        assert_eq!(select_best_window_index(&windows, &by_title), Some(2));
+
+        // Non-matching combined filter returns None
+        let no_match = WindowCaptureSelector {
+            app_name: Some("Safari".into()),
+            title: Some("landing page".into()),
+            ..Default::default()
+        };
+        assert_eq!(select_best_window_index(&windows, &no_match), None);
     }
 
     #[test]

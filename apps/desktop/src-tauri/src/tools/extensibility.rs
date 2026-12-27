@@ -24,7 +24,7 @@ use uuid::Uuid;
 pub fn default_tools_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("tools")
 }
 
@@ -222,7 +222,7 @@ impl ToolProcessSupervisor {
                         .lock()
                         .insert(id.clone(), SupervisedChild { child, fingerprint });
                     state.tool_registry.set_runtime_status(&id, true, None);
-                    tracing::info!(tool_id = %id, command, "started Computer HUD process tool");
+                    tracing::info!(tool_id = %id, command, app = shared_types::brand::APP_NAME, "started process tool");
                 }
                 Err(err) => {
                     state.tool_tokens.revoke(&id);
@@ -608,7 +608,7 @@ pub fn init_tools_on_startup(state: &AppState) {
         .cloned()
         .collect();
     if let Err(err) = state.tool_registry.reload_from_disk(&enabled) {
-        tracing::warn!(%err, "failed to load Computer HUD tools on startup");
+        tracing::warn!(%err, app = shared_types::brand::APP_NAME, "failed to load tools on startup");
     }
     state.tool_supervisor.sync_with_registry(state);
 }

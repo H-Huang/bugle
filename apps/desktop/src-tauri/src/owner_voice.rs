@@ -22,8 +22,7 @@ use shared_types::{
 use tauri::State;
 
 use crate::{
-    save_latest_settings, spawn_speaker_model_ensure, sync_diarizer_backend, AppState,
-    VOICEPRINT_IO_LOCK,
+    save_latest_settings, spawn_speaker_model_ensure, AppState, VOICEPRINT_IO_LOCK,
 };
 
 /// Refreshes the in-RAM cached owner voiceprint for the currently active speaker backend.
@@ -114,7 +113,20 @@ pub fn verify_owner_pcm(
         return None;
     }
 
-    let candidate_emb = state.call_embedder.embed(pcm_16k)?;
+    // Strip non-speech inhales, sighs, keyboard clicks, and leading preroll silence via Silero VAD
+    // before computing the speaker embedding so a pre-speech breath can never drag an owner's
+    // cosine similarity below threshold and chop the opening of their sentence.
+    let speech_only_owned = perception::silero_vad::extract_human_speech_pcm(
+        pcm_16k,
+        perception::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
+    );
+    let embed_pcm: &[f32] = match speech_only_owned.as_deref() {
+        Some(voiced) if voiced.len() < OWNER_VERIFY_MIN_SAMPLES => return None,
+        Some(voiced) => voiced,
+        None => pcm_16k,
+    };
+
+    let candidate_emb = state.call_embedder.embed(embed_pcm)?;
     if candidate_emb.len() != owner_vp.embedding.len() {
         return None;
     }
@@ -303,7 +315,8 @@ pub async fn finish_owner_voice_sample(
         .unwrap_or(false);
         if upgraded {
             let st_sync = st.clone();
-            let _ = tokio::task::spawn_blocking(move || sync_diarizer_backend(&st_sync)).await;
+            let _ =
+                tokio::task::spawn_blocking(move || crate::sync_diarizer_backend(&st_sync)).await;
         }
     }
 

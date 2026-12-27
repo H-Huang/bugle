@@ -304,13 +304,13 @@ pub fn default_work_dir() -> PathBuf {
             return home
                 .join("Library")
                 .join("Caches")
-                .join("computer-hud")
+                .join(shared_types::brand::APP_SLUG)
                 .join("whisper-lora");
         }
     }
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("whisper-lora")
 }
 
@@ -320,7 +320,7 @@ pub fn launchd_plist_path() -> Option<PathBuf> {
         dirs::home_dir().map(|h| {
             h.join("Library")
                 .join("LaunchAgents")
-                .join("com.computer-hud.whisper-lora.plist")
+                .join(format!("com.{}.whisper-lora.plist", shared_types::brand::APP_SLUG))
         })
     }
     #[cfg(not(target_os = "macos"))]

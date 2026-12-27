@@ -160,11 +160,57 @@ pub struct DownloadProgress {
 
 pub use call_core::TimedTextSegment as WhisperTimedSegment;
 
+/// Threshold above which a Whisper transcription call emits a structured slow-pass warning
+/// with per-stage timing breakdown (`queue_ms`, `model_load_ms`, `vad_ms`, `lock_wait_ms`,
+/// `decode_ms`, `total_ms`).
+pub const SLOW_WHISPER_PASS_THRESHOLD_MS: f64 = 1_000.0;
+
+fn round_ms_1(ms: f64) -> f64 {
+    (ms * 10.0).round() / 10.0
+}
+
+/// Per-stage latency breakdown (milliseconds) for a single embedded Whisper transcription call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhisperStageTimings {
+    /// Time waiting in `tokio::task::spawn_blocking` before the worker thread began executing.
+    pub queue_ms: f64,
+    /// Time inside `load_or_get_engine` (near-zero when cached; hundreds/thousands of ms on cold load).
+    pub model_load_ms: f64,
+    /// Time inside eager CPU Silero VAD (`analyze_speech`) prior to locking Whisper state.
+    pub vad_ms: f64,
+    /// Time waiting on `engine.state.lock()` (contention with concurrent call/polish/prewarm passes).
+    pub lock_wait_ms: f64,
+    /// Time inside `run_whisper_pass_locked` (Metal GPU encode+decode + segment post-filters).
+    pub decode_ms: f64,
+    /// End-to-end wall time of `transcribe_embedded_whisper_pcm_configured`.
+    pub total_ms: f64,
+}
+
+impl WhisperStageTimings {
+    /// Classifies the single largest contributor inside this Whisper call.
+    pub fn dominant_stage(&self) -> &'static str {
+        let candidates = [
+            ("whisper_decode", self.decode_ms),
+            ("model_load", self.model_load_ms),
+            ("whisper_lock_wait", self.lock_wait_ms),
+            ("spawn_blocking_queue", self.queue_ms),
+            ("silero_vad", self.vad_ms),
+        ];
+        candidates
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(name, ms)| if ms > 0.0 { name } else { "whisper_other" })
+            .unwrap_or("whisper_other")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WhisperTranscriptionResult {
     pub text: String,
     pub segments: Vec<WhisperTimedSegment>,
     pub inference_ms: f64,
+    pub timings: WhisperStageTimings,
     pub model_id: String,
     pub avg_token_prob: Option<f32>,
     pub min_token_prob: Option<f32>,
@@ -181,6 +227,9 @@ struct WhisperInferenceOutput {
     text: String,
     segments: Vec<WhisperTimedSegment>,
     elapsed_ms: f64,
+    vad_ms: f64,
+    lock_wait_ms: f64,
+    decode_ms: f64,
     avg_prob: Option<f32>,
     min_prob: Option<f32>,
 }
@@ -319,7 +368,7 @@ fn download_lock() -> &'static tokio::sync::Mutex<()> {
 pub fn whisper_models_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("models")
 }
 
@@ -600,6 +649,39 @@ pub fn is_dual_model_active(config: &SttConfig) -> bool {
     let (primary_path, _) = resolve_whisper_model_path_only(config);
     let (streaming_path, _) = resolve_streaming_whisper_model_path_only(config);
     primary_path != streaming_path
+}
+
+/// Returns `true` when the configured primary (high-accuracy) Whisper model is already resident
+/// in the in-memory Metal/GGML cache (`CONTEXT_CACHE`), with zero disk I/O.
+/// Used by mid-utterance pause-polish to avoid triggering a multi-second cold disk/Metal reload
+/// while the user is actively dictating after an idle eviction.
+pub fn is_primary_whisper_model_cached(config: &SttConfig) -> bool {
+    let (primary_path, _) = resolve_whisper_model_path_only(config);
+    is_engine_cached(&primary_path)
+}
+
+/// Duration-scaled `max_tokens` cap for live streaming passes (`10 tokens/s + 24`, clamped to
+/// `48..=224`). Provides >2.2x headroom over rapid human speech (~4.5 tokens/s) while bounding
+/// worst-case Whisper decode loops on short/noisy windows so a single pass never stalls for 3–6s.
+pub fn streaming_max_tokens_for_samples(sample_count: usize) -> i32 {
+    let secs = (sample_count as f32) / 16_000.0;
+    ((secs * 10.0).ceil() as i32 + 24).clamp(48, 224)
+}
+
+/// Fine-grained execution options for `transcribe_embedded_whisper_pcm_configured`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WhisperTranscribeOptions {
+    /// Use the fast live-streaming model (Dual-Model mode) instead of the primary model.
+    pub use_streaming_model: bool,
+    /// Enable streaming decoding mode (greedy beam=1 + duration-scaled `max_tokens` cap).
+    pub streaming_mode: bool,
+    /// Optional explicit beam-size override for non-streaming passes (e.g. `Some(1)` for fast
+    /// mid-utterance pause-polish while preserving `config.final_pass_beam_size` on final stop).
+    pub beam_size_override: Option<u8>,
+    /// Skip the eager full-window Silero VAD CPU scan before Whisper when the caller
+    /// (`LiveDictationEngine`) has already run incremental Silero VAD and trimmed silence.
+    /// Per-segment energy + lazy Silero fallback + confidence/outro filters remain active.
+    pub skip_eager_vad: bool,
 }
 
 /// Download a curated Whisper GGML model from Hugging Face if it isn't already cached on disk.
@@ -1087,10 +1169,10 @@ fn run_whisper_pass_locked(
     // mic clips, and `no_timestamps(true)` causes whisper.cpp to skip speech after natural pauses.
 
     if streaming_mode {
-        // Generous token cap prevents runaway infinite loops without ever slicing words mid-token
-        // (e.g. "tast" / "t") on short clips.
+        // Duration-scaled token cap prevents multi-second runaway decode loops on short/mid clips
+        // while keeping >2.2x headroom over fast speech so words are never sliced mid-token.
         // Do NOT force `single_segment(true)` or `no_timestamps(true)`.
-        params.set_max_tokens(256);
+        params.set_max_tokens(streaming_max_tokens_for_samples(pcm.len()));
     }
 
     // ALWAYS set `no_context(true)` because `CachedWhisperEngine` reuses the same `WhisperState`
@@ -1244,7 +1326,17 @@ fn run_whisper_pass_locked(
                     let seg_slice = &pcm[start_sample..end_sample];
                     let (seg_frames, seg_max_run) = active_speech_frame_stats(seg_slice);
                     if seg_max_run < 2 {
-                        continue;
+                        // Lazy Silero fallback ONLY when energy frames fail (e.g. ultra-quiet USB
+                        // mics) so fast streaming passes skip 20-65ms full-clip CPU VAD while
+                        // still preserving quiet speech and dropping silent hallucinations.
+                        let lazy_silero_speech = crate::silero_vad::has_human_speech(
+                            seg_slice,
+                            crate::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
+                            2,
+                        );
+                        if lazy_silero_speech != Some(true) {
+                            continue;
+                        }
                     }
                     if is_short_noise_filler_hallucination(cleaned) {
                         let (_, seg_rms) = slice_peak_rms(seg_slice);
@@ -1487,6 +1579,9 @@ fn run_whisper_inference_inner(
             text: String::new(),
             segments: Vec::new(),
             elapsed_ms: 0.0,
+            vad_ms: 0.0,
+            lock_wait_ms: 0.0,
+            decode_ms: 0.0,
             avg_prob: None,
             min_prob: None,
         });
@@ -1495,10 +1590,16 @@ fn run_whisper_inference_inner(
     // Run neural Silero VAD on CPU BEFORE locking/invoking Whisper Metal GPU.
     // When Silero detects zero sustained human speech (e.g. pure keyboard typing, mouse clicks,
     // fan hum, silence), skip Whisper completely in ~1ms with zero GPU work and zero hallucinations.
+    let vad_t0 = Instant::now();
     let vad_analysis = if use_vad {
         crate::silero_vad::analyze_speech(pcm)
     } else {
         None
+    };
+    let vad_ms = if use_vad {
+        vad_t0.elapsed().as_secs_f64() * 1000.0
+    } else {
+        0.0
     };
     if let Some(ref vad) = vad_analysis {
         if !vad.has_speech(crate::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD, 2) {
@@ -1513,13 +1614,18 @@ fn run_whisper_inference_inner(
                 text: String::new(),
                 segments: Vec::new(),
                 elapsed_ms,
+                vad_ms,
+                lock_wait_ms: 0.0,
+                decode_ms: 0.0,
                 avg_prob: None,
                 min_prob: None,
             });
         }
     }
 
+    let lock_t0 = Instant::now();
     let mut state = engine.state.lock();
+    let lock_wait_ms = lock_t0.elapsed().as_secs_f64() * 1000.0;
     engine.touch();
     if SHUTTING_DOWN.load(Ordering::SeqCst)
         || abort_flag
@@ -1529,12 +1635,16 @@ fn run_whisper_inference_inner(
         return Ok(WhisperInferenceOutput {
             text: String::new(),
             segments: Vec::new(),
-            elapsed_ms: 0.0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            vad_ms,
+            lock_wait_ms,
+            decode_ms: 0.0,
             avg_prob: None,
             min_prob: None,
         });
     }
 
+    let decode_t0 = Instant::now();
     let final_pass = run_whisper_pass_locked(
         engine,
         &mut state,
@@ -1546,6 +1656,7 @@ fn run_whisper_inference_inner(
         abort_flag,
         vad_analysis.as_ref(),
     )?;
+    let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
     engine.touch();
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1553,25 +1664,32 @@ fn run_whisper_inference_inner(
         text: final_pass.text,
         segments: final_pass.segments,
         elapsed_ms,
+        vad_ms,
+        lock_wait_ms,
+        decode_ms,
         avg_prob: final_pass.avg_prob,
         min_prob: final_pass.min_prob,
     })
 }
 
-/// Full-featured low-latency direct-PCM transcription returning transcript, latency, model ID,
-/// and per-token confidence statistics (`avg_token_prob`, `min_token_prob`).
-pub async fn transcribe_embedded_whisper_pcm_detailed<F>(
+/// Full-featured low-latency direct-PCM transcription with explicit `WhisperTranscribeOptions`
+/// (allowing pre-VAD'd live streaming passes to skip redundant full-window Silero CPU rescans and
+/// mid-utterance pause-polish to override beam size without changing explicit stop finalization).
+pub async fn transcribe_embedded_whisper_pcm_configured<F>(
     config: &SttConfig,
     pcm_16k: Vec<f32>,
     initial_prompt: Option<&str>,
-    use_streaming_model: bool,
-    streaming_mode: bool,
+    options: WhisperTranscribeOptions,
     abort_flag: Option<Arc<AtomicBool>>,
     on_download_progress: F,
 ) -> Result<WhisperTranscriptionResult>
 where
     F: FnMut(DownloadProgress) + Send,
 {
+    let call_started_at = Instant::now();
+    let audio_secs = pcm_16k.len() as f64 / 16_000.0;
+    let use_streaming_model = options.use_streaming_model;
+    let streaming_mode = options.streaming_mode;
     // Resolve target path purely in memory (zero filesystem syscalls on hot streaming paths).
     let (model_path, model_id) = if use_streaming_model {
         resolve_streaming_whisper_model_path_only(config)
@@ -1589,6 +1707,7 @@ where
             text: String::new(),
             segments: Vec::new(),
             inference_ms: 0.0,
+            timings: WhisperStageTimings::default(),
             model_id,
             avg_token_prob: None,
             min_token_prob: None,
@@ -1620,8 +1739,12 @@ where
     let beam_size = if streaming_mode {
         1
     } else {
-        config.final_pass_beam_size.clamp(1, 5)
+        options
+            .beam_size_override
+            .unwrap_or(config.final_pass_beam_size)
+            .clamp(1, 5)
     };
+    let use_eager_vad = !options.skip_eager_vad;
     let prompt_owned = initial_prompt
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1655,15 +1778,21 @@ where
             text: String::new(),
             segments: Vec::new(),
             inference_ms: 0.0,
+            timings: WhisperStageTimings::default(),
             model_id,
             avg_token_prob: None,
             min_token_prob: None,
         });
     }
 
-    let out = tokio::task::spawn_blocking(move || {
+    let enqueued_at = Instant::now();
+    let abort_flag_for_log = abort_flag.clone();
+    let (out, queue_ms, model_load_ms) = tokio::task::spawn_blocking(move || {
+        let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
+        let load_t0 = Instant::now();
         let engine = load_or_get_engine(&model_path)?;
-        run_whisper_inference(
+        let model_load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
+        let out = run_whisper_inference_inner(
             &engine,
             &pcm_16k,
             &lang_cfg,
@@ -1671,19 +1800,83 @@ where
             streaming_mode,
             beam_size,
             abort_flag.as_deref(),
-        )
+            use_eager_vad,
+        )?;
+        Ok::<_, anyhow::Error>((out, queue_ms, model_load_ms))
     })
     .await
     .map_err(|e| anyhow!("Whisper transcription task panicked: {e}"))??;
+
+    let total_ms = call_started_at.elapsed().as_secs_f64() * 1000.0;
+    let timings = WhisperStageTimings {
+        queue_ms: round_ms_1(queue_ms),
+        model_load_ms: round_ms_1(model_load_ms),
+        vad_ms: round_ms_1(out.vad_ms),
+        lock_wait_ms: round_ms_1(out.lock_wait_ms),
+        decode_ms: round_ms_1(out.decode_ms),
+        total_ms: round_ms_1(total_ms),
+    };
+    if timings.total_ms >= SLOW_WHISPER_PASS_THRESHOLD_MS {
+        let aborted = abort_flag_for_log
+            .as_deref()
+            .is_some_and(|f| f.load(Ordering::Relaxed));
+        tracing::warn!(
+            model = %model_id,
+            streaming_mode,
+            beam_size,
+            skip_eager_vad = options.skip_eager_vad,
+            audio_secs = format_args!("{audio_secs:.2}"),
+            total_ms = timings.total_ms,
+            dominant_stage = timings.dominant_stage(),
+            queue_ms = timings.queue_ms,
+            model_load_ms = timings.model_load_ms,
+            vad_ms = timings.vad_ms,
+            lock_wait_ms = timings.lock_wait_ms,
+            decode_ms = timings.decode_ms,
+            aborted,
+            "slow Whisper transcription pass (>1s)"
+        );
+    }
 
     Ok(WhisperTranscriptionResult {
         text: out.text,
         segments: out.segments,
         inference_ms: out.elapsed_ms,
+        timings,
         model_id,
         avg_token_prob: out.avg_prob,
         min_token_prob: out.min_prob,
     })
+}
+
+/// Full-featured low-latency direct-PCM transcription returning transcript, latency, model ID,
+/// and per-token confidence statistics (`avg_token_prob`, `min_token_prob`).
+pub async fn transcribe_embedded_whisper_pcm_detailed<F>(
+    config: &SttConfig,
+    pcm_16k: Vec<f32>,
+    initial_prompt: Option<&str>,
+    use_streaming_model: bool,
+    streaming_mode: bool,
+    abort_flag: Option<Arc<AtomicBool>>,
+    on_download_progress: F,
+) -> Result<WhisperTranscriptionResult>
+where
+    F: FnMut(DownloadProgress) + Send,
+{
+    transcribe_embedded_whisper_pcm_configured(
+        config,
+        pcm_16k,
+        initial_prompt,
+        WhisperTranscribeOptions {
+            use_streaming_model,
+            streaming_mode,
+            beam_size_override: None,
+            skip_eager_vad: false,
+        },
+        abort_flag,
+        on_download_progress,
+    )
+    .await
 }
 
 /// Full-featured low-latency direct-PCM transcription supporting Dual-Model selection,
@@ -2228,7 +2421,7 @@ mod tests {
     fn profile_whisper_m4_max_latency() {
         let fixtures = dirs::cache_dir()
             .unwrap()
-            .join("computer-hud")
+            .join(shared_types::brand::APP_SLUG)
             .join("test-fixtures");
         let wav_path = fixtures.join("librispeech_0.wav");
         let wav_bytes = std::fs::read(&wav_path).expect("read librispeech_0.wav");
@@ -2243,11 +2436,7 @@ mod tests {
         ];
 
         for (name, file) in models {
-            let path = dirs::cache_dir()
-                .unwrap()
-                .join("computer-hud")
-                .join("models")
-                .join(file);
+            let path = whisper_models_dir().join(file);
             if !path.exists() {
                 continue;
             }
@@ -2350,5 +2539,70 @@ mod tests {
             cleaned.len() <= 2,
             "duplicate repeated segments must not leak through, got {cleaned:?}"
         );
+    }
+
+    #[test]
+    fn streaming_max_tokens_scales_with_audio_duration_and_clamps() {
+        assert_eq!(streaming_max_tokens_for_samples(0), 48);
+        assert_eq!(streaming_max_tokens_for_samples(16_000), 48);
+        assert_eq!(streaming_max_tokens_for_samples(16_000 * 4), 64);
+        assert_eq!(streaming_max_tokens_for_samples(16_000 * 10), 124);
+        assert_eq!(streaming_max_tokens_for_samples(16_000 * 16), 184);
+        assert_eq!(streaming_max_tokens_for_samples(16_000 * 30), 224);
+    }
+
+    #[test]
+    fn is_primary_whisper_model_cached_returns_false_when_not_loaded() {
+        let cfg = SttConfig {
+            model: "nonexistent-test-model-id".to_string(),
+            ..Default::default()
+        };
+        assert!(!is_primary_whisper_model_cached(&cfg));
+    }
+
+    #[test]
+    fn whisper_stage_timings_classifies_dominant_stage() {
+        let decode_heavy = WhisperStageTimings {
+            queue_ms: 1.2,
+            model_load_ms: 0.1,
+            vad_ms: 0.0,
+            lock_wait_ms: 4.0,
+            decode_ms: 1420.5,
+            total_ms: 1426.0,
+        };
+        assert_eq!(decode_heavy.dominant_stage(), "whisper_decode");
+
+        let cold_load = WhisperStageTimings {
+            queue_ms: 2.0,
+            model_load_ms: 1850.0,
+            vad_ms: 12.0,
+            lock_wait_ms: 0.1,
+            decode_ms: 190.0,
+            total_ms: 2054.1,
+        };
+        assert_eq!(cold_load.dominant_stage(), "model_load");
+
+        let contended = WhisperStageTimings {
+            queue_ms: 1.0,
+            model_load_ms: 0.1,
+            vad_ms: 5.0,
+            lock_wait_ms: 1120.0,
+            decode_ms: 140.0,
+            total_ms: 1266.1,
+        };
+        assert_eq!(contended.dominant_stage(), "whisper_lock_wait");
+
+        let queued = WhisperStageTimings {
+            queue_ms: 1050.0,
+            model_load_ms: 0.1,
+            vad_ms: 0.0,
+            lock_wait_ms: 0.1,
+            decode_ms: 110.0,
+            total_ms: 1160.2,
+        };
+        assert_eq!(queued.dominant_stage(), "spawn_blocking_queue");
+
+        let zero = WhisperStageTimings::default();
+        assert_eq!(zero.dominant_stage(), "whisper_other");
     }
 }

@@ -1,44 +1,38 @@
 ---
 title: Voice Typing & Always-On
-description: How Focus-Armed Always-On Voice Type, HUD PromptBar dictation, and safety guards work.
+description: When Always-On wakes up, when it stays quiet, and where your words go.
 ---
 
-import { Aside, Card, CardGrid } from "@astrojs/starlight/components";
+import { Aside } from "@astrojs/starlight/components";
 
-## Focus-Armed Always-On Voice Type
+**TL;DR:** Computer HUD listens in lightweight standby (~1% CPU, 0% GPU) and only starts typing when your cursor is in a real text box and you are actively at your desk.
 
-Instead of leaving transcription running blindly, Computer HUD stays in a lightweight **Silero VAD standby** (~1% CPU, 0% GPU) and only promotes to live Whisper dictation when **every safety guard passes**:
+## When Does Always-On Wake?
 
-- **Real text field check:** A fresh `<2 ms` Accessibility check at speech onset confirms your cursor is inside an editable input. Reading a webpage or scrolling never wakes dictation.
-- **Password & privacy protection:** Password fields (`AXSecureTextField`) and Privacy-Guarded windows (e.g. 1Password) are never armed.
-- **Away-from-keyboard (AFK) disarm:** After **90 seconds** of zero keyboard, mouse, or scroll activity, Always-On automatically disarms until you return.
-- **Active call & TTS guards:** Pauses automatically during active meetings and for 500 ms after spoken HUD replies so speakers never trigger feedback loops.
+All **four** must be true — if any one fails, Whisper stays asleep:
 
-## Where Your Voice Can Go
+| Guard | What it checks | Why it matters |
+| --- | --- | --- |
+| **Real text box** | Cursor is inside an editable input | Reading a webpage or scrolling never wakes dictation |
+| **Not sensitive** | Not a password field or 1Password | Passwords and private windows are never armed |
+| **At your desk** | Mouse/keyboard moved in the last 90 s | Walking away automatically disarms the mic |
+| **Close & clear** | Voice is close to the mic, not in a call | Ignores active meetings, HUD TTS, and distant chatter |
 
-<CardGrid>
-  <Card title="Any External App" icon="laptop">
-    Click into Orca, Claude, Cursor, Slack, terminals, or browser inputs and speak. Text streams in live and polishes on pauses.
-  </Card>
-  <Card title="HUD Chat Bar (PromptBar)" icon="comment">
-    Click the bottom Ask HUD chat box and speak — partials stream directly into the box over local IPC without stealing window focus.
-  </Card>
-  <Card title="Anchor Pill Follow-Ups" icon="sparkle">
-    When explaining highlighted text in the floating Anchor Pill, click the inline mic or press `⌥Space` to dictate follow-up questions.
-  </Card>
-  <Card title="Ask HUD Voice" icon="magnifier">
-    Trigger `⌥Space` while reading a non-editable page or document to ask questions about what's on your screen.
-  </Card>
-</CardGrid>
+## Where Your Words Go
 
-## Controlling Scope & Standby
+| You are focused on… | What happens |
+| --- | --- |
+| **Any editable app** *(Orca, Cursor, Claude, Slack, browser)* | Types directly where your cursor is |
+| **HUD Chat Bar** | Streams straight into the HUD without stealing window focus |
+| **Highlight Explain Pill** | Dictates follow-up questions about highlighted text |
+| **Non-editable page** *(press `⌥Space`)* | Opens Ask HUD so you can ask about what’s on your screen |
 
-In **Settings → Voice**, you can tailor how aggressively Always-On arms:
+## 3 Settings Worth Knowing
 
-- **Scope (`allEditableInputs` vs `aiAndCodingAppsOnly`):** Narrow Always-On to AI/agent and coding apps if you prefer manual `⌥Space` inside emails or documents.
-- **Idle Return (`alwaysOnIdleStandbySecs`, default `5 s`):** After you stop speaking, live dictation automatically releases the GPU and drops back to silent standby.
-- **Instant Mute (`⌥Space`):** Closes the OS microphone stream completely — the macOS orange mic indicator turns off and Bluetooth headphones switch back to full-quality stereo A2DP.
+- **Limit which apps arm Always-On:** Set **Scope** to `aiAndCodingAppsOnly` if you only want hands-free typing in coding/AI tools.
+- **Change standby timeout:** `alwaysOnIdleStandbySecs` (default `5 s`) controls how fast the GPU goes back to sleep after you stop talking.
+- **Full hardware mute (`⌥Space`):** Closes the OS mic stream completely — the macOS orange mic dot turns off and AirPods switch back to stereo.
 
 <Aside type="note">
-  Want to understand the acoustic layers behind Always-On? Explore the [Interactive 3D Voice Pipeline](/computer-hud/guide/architecture/voice-pipeline/).
+  Want to see how each guard works on real examples? Try the [Visual Pipeline Explorer](/computer-hud/guide/architecture/voice-pipeline/).
 </Aside>

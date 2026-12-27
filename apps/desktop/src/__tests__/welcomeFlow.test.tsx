@@ -7,7 +7,7 @@ import {
   type WelcomeFlowHandle,
 } from "../components/WelcomeFlow";
 import { api } from "../lib/ipc";
-import type { OwnerVoiceprintStatus, PermissionStatus } from "../types";
+import type { HudEvent, OwnerVoiceprintStatus, PermissionStatus } from "../types";
 
 const BASE_PERMS: PermissionStatus = {
   screenRecording: false,
@@ -176,31 +176,30 @@ describe("WelcomeFlow", () => {
     expect(screen.getByText(/Voice Type is ready/i)).toBeInTheDocument();
   });
 
-  it("guides to model choice when trying Screen Q&A without an API key, and runs directly when ready", () => {
+  it("runs Screen Q&A immediately with local AI even without an API key, and offers API key upgrade in wrap-up", () => {
     const noKeyProps = makeProps({ primaryNeedsApiKey: true });
     const { unmount } = render(<WelcomeFlow {...noKeyProps} />);
 
     fireEvent.click(screen.getByTestId("welcome-goal-screen"));
+    expect(screen.getByText(/built-in local AI by default/i)).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("welcome-try-screen"));
 
-    expect(screen.getByTestId("welcome-wrapup")).toBeInTheDocument();
-    expect(noKeyProps.onTryScreenAsk).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByTestId("welcome-add-api-key"));
     expect(noKeyProps.onComplete).toHaveBeenCalledTimes(1);
-    expect(noKeyProps.onOpenModelSettings).toHaveBeenCalledTimes(1);
+    expect(noKeyProps.onTryScreenAsk).toHaveBeenCalledWith(
+      "What am I looking at right now?"
+    );
 
     unmount();
 
-    const readyProps = makeProps({ primaryNeedsApiKey: false });
-    render(<WelcomeFlow {...readyProps} />);
+    const wrapupProps = makeProps({ primaryNeedsApiKey: true });
+    render(<WelcomeFlow {...wrapupProps} />);
     fireEvent.click(screen.getByTestId("welcome-goal-screen"));
-    fireEvent.click(screen.getByTestId("welcome-try-screen"));
+    fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
+    expect(screen.getByTestId("welcome-wrapup")).toBeInTheDocument();
 
-    expect(readyProps.onComplete).toHaveBeenCalledTimes(1);
-    expect(readyProps.onTryScreenAsk).toHaveBeenCalledWith(
-      "What am I looking at right now?"
-    );
+    fireEvent.click(screen.getByTestId("welcome-add-api-key"));
+    expect(wrapupProps.onComplete).toHaveBeenCalledTimes(1);
+    expect(wrapupProps.onOpenModelSettings).toHaveBeenCalledTimes(1);
   });
 
   it("handles Calls goal and wrap-up local completion", () => {
@@ -301,5 +300,86 @@ describe("WelcomeFlow", () => {
 
     fireEvent.click(screen.getByTestId("welcome-wrapup-enroll-voice"));
     expect(screen.getByTestId("owner-voice-enrollment")).toBeInTheDocument();
+  });
+
+  it("shows live first-run speech and local AI model download progress and clears when done", async () => {
+    let listener: ((evt: HudEvent) => void) | null = null;
+    vi.spyOn(api, "onHudEvent").mockImplementation(async (cb) => {
+      listener = cb;
+      return () => {
+        listener = null;
+      };
+    });
+
+    const props = makeProps();
+    render(<WelcomeFlow {...props} />);
+
+    expect(screen.queryByTestId("welcome-model-downloads")).not.toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(listener).not.toBeNull();
+    });
+
+    act(() => {
+      listener?.({
+        type: "whisperDownloadProgress",
+        data: {
+          modelId: "ggml-base.en.bin",
+          downloadedBytes: 50 * 1024 * 1024,
+          totalBytes: 100 * 1024 * 1024,
+          done: false,
+          error: null,
+        },
+      });
+      listener?.({
+        type: "embeddedLlmDownloadProgress",
+        data: {
+          modelId: "qwen2.5-1.5b-instruct-q4_k_m",
+          downloadedBytes: 250 * 1024 * 1024,
+          totalBytes: 1000 * 1024 * 1024,
+          done: false,
+          error: null,
+        },
+      });
+    });
+
+    expect(screen.getByTestId("welcome-model-downloads")).toBeInTheDocument();
+    expect(screen.getByText(/Local speech model/i)).toBeInTheDocument();
+    expect(screen.getByText(/50%/)).toBeInTheDocument();
+    expect(screen.getByText(/Local AI model/i)).toBeInTheDocument();
+    expect(screen.getByText(/25%/)).toBeInTheDocument();
+
+    // Completing one download keeps the banner visible while the other finishes
+    act(() => {
+      listener?.({
+        type: "whisperDownloadProgress",
+        data: {
+          modelId: "ggml-base.en.bin",
+          downloadedBytes: 100 * 1024 * 1024,
+          totalBytes: 100 * 1024 * 1024,
+          done: true,
+          error: null,
+        },
+      });
+    });
+
+    expect(screen.getByTestId("welcome-model-downloads")).toBeInTheDocument();
+    expect(screen.getByText("Ready")).toBeInTheDocument();
+
+    // Completing all downloads cleanly dismisses the progress banner
+    act(() => {
+      listener?.({
+        type: "embeddedLlmDownloadProgress",
+        data: {
+          modelId: "qwen2.5-1.5b-instruct-q4_k_m",
+          downloadedBytes: 1000 * 1024 * 1024,
+          totalBytes: 1000 * 1024 * 1024,
+          done: true,
+          error: null,
+        },
+      });
+    });
+
+    expect(screen.queryByTestId("welcome-model-downloads")).not.toBeInTheDocument();
   });
 });

@@ -9,8 +9,9 @@ pub use providers::{
 };
 pub use secrets::{load_or_create_mcp_token, SecretStore};
 pub use server::{
-    build_router, fire_webhook, serve_local_server, start_local_server, BusServerState,
-    CaptureCallback,
+    build_router, capture_window_with_privacy, fire_webhook, list_visible_windows_with_privacy,
+    serve_local_server, start_local_server, BusServerState, CaptureCallback,
+    CaptureWindowCallback, ListWindowsCallback, TargetedWindowCaptureResult,
 };
 pub use tools_api::{
     InvokeToolActionCallback, LlmCompleteCallback, ToolBusBridge, TranscriptionTransitionCallback,

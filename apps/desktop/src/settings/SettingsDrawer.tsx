@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BRAND, isSelfAppName } from "../lib/brand";
 import {
   Check,
   Copy,
@@ -194,7 +195,7 @@ const SHORTCUT_DEFINITIONS: Array<{
   {
     key: "toggleHud",
     label: "Toggle HUD",
-    description: "Show or hide the floating Computer HUD window",
+    description: `Show or hide the floating ${BRAND.name} window`,
     defaultValue: "CommandOrControl+Shift+Space",
   },
   {
@@ -597,7 +598,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
               .map((w) => w.window?.appName?.trim())
               .filter(
                 (name): name is string =>
-                  Boolean(name) && name !== "Computer HUD"
+                  Boolean(name) && !isSelfAppName(name)
               )
           )
         );
@@ -2538,7 +2539,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   highlighted={highlightedSettingId === "dashcam-clips-dir"}
                   htmlFor="dashcam-clips-dir"
                   title="Saved clips folder"
-                  description="Leave blank for default: ~/Documents/Computer HUD/Clips"
+                  description={`Leave blank for default: ~/Documents/${BRAND.clipsFolderName}/Clips`}
                   vertical
                 >
                   <PathPickerRow
@@ -2546,7 +2547,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     kind="directory"
                     prompt="Choose folder for exported Dashcam clips"
                     value={draft.dashcam?.clipsDir ?? ""}
-                    placeholder="~/Documents/Computer HUD/Clips (default)"
+                    placeholder={`~/Documents/${BRAND.clipsFolderName}/Clips (default)`}
                     onChange={(nextPath) =>
                       commitDraft(
                         (prev) => ({
@@ -2999,7 +3000,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             kind="file"
                             prompt="Select model file"
                             value={draft.stt.whisperModelPath || ""}
-                            placeholder="~/.cache/computer-hud/models/ggml-base.en.bin"
+                            placeholder={`~/.cache/${BRAND.slug}/models/ggml-base.en.bin`}
                             onChange={(nextPath) =>
                               commitDraft((prev) => ({
                                 ...prev,
@@ -4359,7 +4360,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
             <>
               <SettingCard
                 title="Coding Agent Integrations (MCP + Auto-Rule)"
-                description="Enable MCP to wire Computer HUD’s live screen & memory tools into an agent, and Auto-Rule so it proactively checks what you’re seeing."
+                description={`Enable MCP to wire ${BRAND.name}’s live screen & memory tools into an agent, and Auto-Rule so it proactively checks what you’re seeing.`}
                 icon={<Terminal className="h-3.5 w-3.5 text-sky-400" />}
               >
                 <div

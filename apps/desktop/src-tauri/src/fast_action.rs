@@ -184,8 +184,8 @@ pub(crate) async fn try_auto_route_fast_action(state: &AppState, raw_prompt: &st
             format!("Fast Action · Click failed for \"{}\"", hit.label),
             HudCardStatus::Error,
             format!(
-                "Matched **\"{}\"**{role_suffix} at `({:.0}, {:.0})` via **AX Tree**, but OS click injection failed. Verify **Accessibility** permission is enabled for Computer HUD.",
-                hit.label, hit.center_x, hit.center_y
+                "Matched **\"{}\"**{role_suffix} at `({:.0}, {:.0})` via **AX Tree**, but OS click injection failed. Verify **Accessibility** permission is enabled for {}.",
+                hit.label, hit.center_x, hit.center_y, shared_types::brand::APP_NAME
             ),
         )
     } else {
@@ -284,7 +284,7 @@ pub(crate) async fn handle_fast_action_prompt(
                     "Would scroll **{dir_label} {lines_abs} lines** in **{app_name}** at `({cx:.0}, {cy:.0})`."
                 )
             } else {
-                "Could not post scroll event — verify **Accessibility** permission is granted for Computer HUD.".to_string()
+                format!("Could not post scroll event — verify **Accessibility** permission is granted for {}.", shared_types::brand::APP_NAME)
             };
             let mut card = HudCard::new(
                 title,
@@ -448,8 +448,8 @@ pub(crate) async fn handle_fast_action_prompt(
                     format!("Fast Action · Click failed for \"{}\"", hit.label),
                     HudCardStatus::Error,
                     format!(
-                        "Found **\"{}\"**{role_suffix} at `({:.0}, {:.0})` via **{tier_name}**, but OS click injection failed. Verify **Accessibility** permission is enabled for Computer HUD.",
-                        hit.label, hit.center_x, hit.center_y
+                        "Found **\"{}\"**{role_suffix} at `({:.0}, {:.0})` via **{tier_name}**, but OS click injection failed. Verify **Accessibility** permission is enabled for {}.",
+                        hit.label, hit.center_x, hit.center_y, shared_types::brand::APP_NAME
                     ),
                 )
             } else {

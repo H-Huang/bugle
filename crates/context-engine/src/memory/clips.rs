@@ -20,7 +20,7 @@ pub fn default_clips_dir(custom_dir: Option<&str>) -> PathBuf {
     dirs::document_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(std::env::temp_dir)
-        .join("Computer HUD")
+        .join(shared_types::brand::CLIPS_FOLDER_NAME)
         .join("Clips")
 }
 

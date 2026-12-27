@@ -107,22 +107,22 @@ pub(crate) use perception::{
     extract_screen_terms, extract_window_terms, inspect_clicked_element,
     inspect_focused_element_editable, inspect_focused_window_basic,
     inspect_focused_window_for_privacy, inspect_selected_text, invalidate_context_enricher_for,
-    is_dual_model_active, is_record_stt_noise, is_smart_turn_available,
-    list_input_devices as perception_list_input_devices,
+    is_dual_model_active, is_primary_whisper_model_cached, is_record_stt_noise,
+    is_smart_turn_available, list_input_devices as perception_list_input_devices,
     list_whisper_models as perception_list_whisper_models, matched_context_enricher_id,
     paste_into_focused_app, predict_smart_turn_eou, press_submit_key_in_app,
     prewarm_primary_whisper_model, prewarm_streaming_whisper_model, prewarm_whisper_model,
     replace_tail_in_focused_app, request_permission,
     resolve_streaming_whisper_model_target, resolve_whisper_model_target,
     seconds_since_last_user_input,
-    start_interaction_monitor, transcribe_embedded_whisper_pcm_detailed,
-    transcribe_embedded_whisper_pcm_with_options, transcribe_wav_with_context,
-    transcribe_wav_with_progress, verify_hud_stealth, AudioRecorderHandle, CallSessionTracker,
-    CapturedFrame,
-    DefaultOcrEngine, DefaultScreenCapturer, DefaultSystemAudioCapturer, DefaultWindowInspector,
-    DownloadProgress, EchoDeduplicator, HybridSpeakerEmbedder, InteractionKind, NewVoiceClipInput,
+    start_interaction_monitor, transcribe_embedded_whisper_pcm_configured,
+    transcribe_embedded_whisper_pcm_detailed, transcribe_embedded_whisper_pcm_with_options,
+    transcribe_wav_with_context, transcribe_wav_with_progress, verify_hud_stealth,
+    AudioRecorderHandle, CallSessionTracker, CapturedFrame, DefaultOcrEngine,
+    DefaultScreenCapturer, DefaultSystemAudioCapturer, DefaultWindowInspector, DownloadProgress,
+    EchoDeduplicator, HybridSpeakerEmbedder, InteractionKind, NewVoiceClipInput,
     SegmentDisposition, SystemAudioCapturer, SystemAudioHandle, VoiceDatasetStore,
-    VoiceprintStore, WhisperTimedSegment, DEFAULT_WHISPER_MODEL_ID,
+    VoiceprintStore, WhisperTimedSegment, WhisperTranscribeOptions, DEFAULT_WHISPER_MODEL_ID,
 };
 pub(crate) use serde::{Deserialize, Serialize};
 pub(crate) use serde_json::json;
@@ -161,6 +161,9 @@ pub struct AppState {
     pub call_mic_active: Arc<AtomicBool>,
     pub call_auto_answer: Arc<AtomicBool>,
     pub always_on_voice_muted: Arc<AtomicBool>,
+    /// True when first-run onboarding deferred opening the CoreAudio mic stream until mic
+    /// permission is granted or onboarding completes.
+    pub mic_startup_deferred: Arc<AtomicBool>,
     call_mic_draining_until_epoch: Arc<AtomicU64>,
     call_session: Arc<Mutex<CallSessionTracker>>,
     call_echo_dedup: Arc<Mutex<EchoDeduplicator>>,
@@ -602,6 +605,23 @@ impl AppState {
         }
     }
 
+    pub(crate) fn set_card_subtitle(&self, card_id: &str, subtitle: impl Into<String>) {
+        let sub = subtitle.into();
+        let updated = {
+            let mut guard = self.cards.write();
+            if let Some(card) = guard.iter_mut().find(|c| c.id == card_id) {
+                card.subtitle = Some(sub);
+                card.updated_at = Utc::now();
+                Some(card.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(card) = updated {
+            let _ = self.events_tx.send(HudEvent::CardUpserted(Box::new(card)));
+        }
+    }
+
     fn merge_card_metadata_fields(&self, card_id: &str, patch: serde_json::Value) {
         let Some(patch_obj) = patch.as_object() else {
             return;
@@ -771,6 +791,9 @@ pub fn run() {
         .with(LogRingLayer)
         .try_init();
 
+    // One-time migration of legacy config/data/cache directories if brand.json slug changed.
+    shared_types::brand::migrate_legacy_app_dirs();
+
     let secrets = SecretStore;
     let settings = load_settings(&secrets);
     let adapter_registry = init_adapter_registry(
@@ -797,7 +820,7 @@ pub fn run() {
     let (events_tx, _) = broadcast::channel::<HudEvent>(512);
     let voiceprints_dir = dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud");
+        .join(shared_types::brand::APP_SLUG);
     let voiceprints = Arc::new(VoiceprintStore::new(&voiceprints_dir));
     // Start with the 0ms pure-Rust acoustic embedder so CoreML ANE model loading never blocks
     // main-thread app startup; `spawn_speaker_model_ensure` hot-upgrades to CoreML asynchronously
@@ -832,6 +855,7 @@ pub fn run() {
         call_mic_active: Arc::new(AtomicBool::new(false)),
         call_auto_answer: Arc::new(AtomicBool::new(false)),
         always_on_voice_muted: Arc::new(AtomicBool::new(false)),
+        mic_startup_deferred: Arc::new(AtomicBool::new(false)),
         call_mic_draining_until_epoch: Arc::new(AtomicU64::new(0)),
         call_session: Arc::new(Mutex::new(CallSessionTracker::new())),
         call_echo_dedup: Arc::new(Mutex::new(EchoDeduplicator::new(6_000, 24))),
@@ -949,7 +973,14 @@ pub fn run() {
             crate::adapters_ext::init_adapters_on_startup(&setup_state);
 
             // Start background watcher, audio level poller, VAD consumer, tray, and global shortcuts
-            let (input_device, enable_vad, always_on_voice, vad_threshold, enable_dev_ring) = {
+            let (
+                input_device,
+                enable_vad,
+                always_on_voice,
+                vad_threshold,
+                enable_dev_ring,
+                onboarding_completed,
+            ) = {
                 let s = setup_state.settings.read();
                 (
                     s.stt.input_device.clone(),
@@ -957,14 +988,9 @@ pub fn run() {
                     s.stt.always_on_voice_type,
                     s.stt.vad_threshold,
                     effective_dev_recorder_enabled(&s.dev_recorder),
+                    s.onboarding_completed,
                 )
             };
-            let initial_vad_open = crate::always_on_voice::should_keep_mic_vad_open(
-                enable_vad,
-                always_on_voice,
-                false,
-                false,
-            );
             let _ = setup_state.audio.set_input_device(input_device);
             spawn_background_watcher(setup_state.clone());
             crate::dashcam::spawn_dashcam_pruner(setup_state.clone());
@@ -984,18 +1010,38 @@ pub fn run() {
 
             // Always apply saved `vad_threshold` to the audio worker so the mic noise gate
             // uses the user's sensitivity setting even when Hands-Free VAD is disabled,
-            // and start hybrid Dashcam system audio (mic OFF by default) when enabled.
+            // deferring opening the mic stream during first-run onboarding until mic permission
+            // is granted or onboarding finishes, and start hybrid Dashcam system audio when ready.
             let vad_audio = setup_state.audio.clone();
             let restore_state = setup_state.clone();
             tauri::async_runtime::spawn(async move {
+                let perms = tokio::task::spawn_blocking(check_permissions)
+                    .await
+                    .unwrap_or_else(|_| check_permissions());
+                let defer_mic = crate::always_on_voice::should_defer_mic_during_onboarding(
+                    onboarding_completed,
+                    perms.microphone,
+                );
+                if defer_mic {
+                    restore_state
+                        .mic_startup_deferred
+                        .store(true, Ordering::SeqCst);
+                }
+                let initial_vad_open = !defer_mic
+                    && crate::always_on_voice::should_keep_mic_vad_open(
+                        enable_vad,
+                        always_on_voice,
+                        false,
+                        false,
+                    );
+                let initial_dev_ring = !defer_mic && enable_dev_ring;
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = vad_audio.configure_vad(initial_vad_open, vad_threshold);
-                    if enable_dev_ring {
+                    if initial_dev_ring {
                         let _ = vad_audio.configure_dev_ring(true);
                     }
                 })
                 .await;
-                let perms = check_permissions();
                 if perms.screen_recording {
                     if let Err(err) = ensure_dashcam_system_audio(&restore_state).await {
                         tracing::debug!(%err, "dashcam auto system audio deferred");
@@ -1165,7 +1211,7 @@ pub fn run() {
             fast_action::execute_fast_action_click,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Computer HUD")
+        .unwrap_or_else(|e| panic!("error while building {}: {e}", shared_types::brand::APP_NAME))
         .run(move |app_handle, event| {
             #[cfg(not(target_os = "macos"))]
             let _ = &app_handle;

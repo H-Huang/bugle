@@ -8,4 +8,5 @@ description = "MCP client discovery, config installation, and auto-context rule 
 dirs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+shared-types = { path = "../shared-types" }
 uuid = { workspace = true }

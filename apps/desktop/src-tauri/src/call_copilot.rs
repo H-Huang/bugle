@@ -2170,6 +2170,24 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
             let (snap, frame, _) = collect_now(&st_for_cap, true)?;
             Ok((snap, frame))
         });
+        let st_for_list = state.clone();
+        let list_windows_cb = Arc::new(move || {
+            let privacy = st_for_list.settings.read().privacy.clone();
+            agent_bus::list_visible_windows_with_privacy(&privacy)
+        });
+        let st_for_win_cap = state.clone();
+        let capture_window_cb = Arc::new(move |selector| {
+            let (privacy, enable_ocr) = {
+                let s = st_for_win_cap.settings.read();
+                (s.privacy.clone(), s.enable_ocr)
+            };
+            agent_bus::capture_window_with_privacy(
+                &selector,
+                &privacy,
+                enable_ocr,
+                st_for_win_cap.store.frames_dir().to_path_buf(),
+            )
+        });
         let bus_state = BusServerState::new(
             state.mcp_token.clone(),
             state.store.clone(),
@@ -2177,6 +2195,7 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
             state.events_tx.clone(),
             Some(capture_cb),
         )
+        .with_window_capture_callbacks(list_windows_cb, capture_window_cb)
         .with_clips_dir(state.mcp_clips_dir.clone())
         .with_tool_runtime(
             state.tool_registry.clone(),

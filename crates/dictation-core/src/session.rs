@@ -1,4 +1,4 @@
-//! Pure-Rust dictation session traits and `AutoSubmitStateMachine`.
+//! Pure-Rust `AutoSubmitStateMachine` for hands-free dictation sessions.
 //!
 //! Isolates hands-free auto-submit lifecycle state (countdown timers, hold-retry backoff,
 //! Switch-to-Submit grace recovery, Continue-to-Amend window, and 250ms quiet-tail keyword
@@ -20,35 +20,6 @@ pub const ASK_AUTO_SEND_AMEND_WINDOW_MS: u64 = 1_800;
 
 /// Required quiet tail duration (250 ms at 16 kHz) before confirming a spoken trailing send keyword.
 pub const KEYWORD_QUIET_TAIL_SAMPLES: usize = 4_000;
-
-/// Result of a single STT transcription pass returned by an [`SttTranscriber`] backend.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TranscriptionPass {
-    pub text: String,
-    pub avg_token_prob: Option<f32>,
-    pub min_token_prob: Option<f32>,
-}
-
-/// Pure trait boundary for speech-to-text backends (Whisper, remote STT, or deterministic mocks).
-pub trait SttTranscriber {
-    fn transcribe(
-        &mut self,
-        pcm_16k: &[f32],
-        streaming_mode: bool,
-        initial_prompt: Option<&str>,
-    ) -> Option<TranscriptionPass>;
-}
-
-/// Pure trait boundary for acoustic end-of-utterance predictors (e.g. Smart Turn ONNX).
-pub trait TurnEndpointPredictor {
-    fn predict_eou_prob(&mut self, pcm_16k: &[f32]) -> Option<f32>;
-}
-
-/// Pure trait boundary for injecting live typing diffs and submit keystrokes into a target surface.
-pub trait TextSink {
-    fn apply_tail_edit(&mut self, backspaces: usize, insert: &str) -> bool;
-    fn send_submit_key(&mut self, key: SubmitKeyKind) -> bool;
-}
 
 /// Active Smart Auto-Send countdown state for Ask HUD prompts.
 #[derive(Debug, Clone)]

@@ -1,19 +1,24 @@
+import fs from "node:fs";
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 import react from "@astrojs/react";
 
+const brand = JSON.parse(
+  fs.readFileSync(new URL("../../brand.json", import.meta.url), "utf8")
+);
+
 export default defineConfig({
-  site: "https://h-huang.github.io",
-  base: "/computer-hud/guide",
+  site: brand.docsSite,
+  base: brand.docsBasePath,
   integrations: [
     starlight({
-      title: "Computer HUD",
+      title: brand.name,
       description:
         "Local-first floating desktop HUD for hands-free voice typing, screen memory, and coding agent workflows.",
       favicon: "/favicon.svg",
       logo: {
         src: "./src/assets/logo.svg",
-        alt: "Computer HUD",
+        alt: brand.name,
       },
       customCss: ["./src/styles/custom.css"],
       components: {
@@ -23,7 +28,7 @@ export default defineConfig({
         {
           icon: "github",
           label: "GitHub",
-          href: "https://github.com/H-Huang/computer-hud",
+          href: brand.repoUrl,
         },
       ],
       head: [
@@ -53,7 +58,7 @@ export default defineConfig({
           tag: "meta",
           attrs: {
             property: "og:title",
-            content: "Computer HUD Documentation",
+            content: `${brand.name} Documentation`,
           },
         },
       ],
@@ -61,6 +66,7 @@ export default defineConfig({
         {
           label: "User Guide",
           items: [
+            { label: "Overview", link: "/" },
             { label: "Quick Start", slug: "guides/quick-start" },
             { label: "Voice Typing & Always-On", slug: "guides/voice-typing" },
             {

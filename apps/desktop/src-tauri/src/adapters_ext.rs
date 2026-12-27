@@ -104,7 +104,7 @@ pub fn adapter_app_category(resolved: &ResolvedAdapter) -> &'static str {
 pub fn default_adapters_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join(shared_types::brand::APP_SLUG)
         .join("adapters")
 }
 
@@ -118,7 +118,7 @@ pub fn init_adapters_on_startup(state: &AppState) {
         )
     };
     if let Err(err) = state.adapter_registry.reload_from_disk(&enabled, &disabled) {
-        tracing::warn!(%err, "failed to load Computer HUD adapters on startup");
+        tracing::warn!(%err, app = shared_types::brand::APP_NAME, "failed to load adapters on startup");
     }
     adapters::register_adapter_enrichers(state.adapter_registry.clone());
 }

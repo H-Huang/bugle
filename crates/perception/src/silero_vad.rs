@@ -148,6 +148,64 @@ impl SileroVadAnalysis {
         self.speech_sample_bounds_from(0, threshold, min_consecutive_frames)
     }
 
+    /// Extracts only Silero-confirmed sustained human speech frames (`>= 2` consecutive frames at
+    /// or above `threshold`, padded by 1 frame / 32ms on each side) from `pcm_16k`.
+    ///
+    /// Strips inhales, sighs, desk bumps, keyboard clicks, and dead silence so downstream
+    /// speaker-verification embeddings (`CamPlusPlus`) only see clean voiced speech.
+    pub fn extract_speech_pcm(&self, pcm_16k: &[f32], threshold: f32) -> Vec<f32> {
+        if self.probs.is_empty() || pcm_16k.is_empty() {
+            return Vec::new();
+        }
+        let n_frames = self.probs.len();
+        let mut keep = vec![false; n_frames];
+        let mut run_start: Option<usize> = None;
+        let mut run_len = 0usize;
+
+        for (i, &p) in self.probs.iter().enumerate() {
+            if p >= threshold {
+                if run_start.is_none() {
+                    run_start = Some(i);
+                }
+                run_len += 1;
+            } else {
+                if let Some(start) = run_start.take() {
+                    if run_len >= 2 {
+                        let pad_start = start.saturating_sub(1);
+                        let pad_end = (start + run_len + 1).min(n_frames);
+                        for slot in &mut keep[pad_start..pad_end] {
+                            *slot = true;
+                        }
+                    }
+                }
+                run_len = 0;
+            }
+        }
+        if let Some(start) = run_start {
+            if run_len >= 2 {
+                let pad_start = start.saturating_sub(1);
+                let pad_end = (start + run_len + 1).min(n_frames);
+                for slot in &mut keep[pad_start..pad_end] {
+                    *slot = true;
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(pcm_16k.len());
+        for (i, &is_speech) in keep.iter().enumerate() {
+            if !is_speech {
+                continue;
+            }
+            let s = i * SILERO_VAD_FRAME_SAMPLES;
+            if s >= pcm_16k.len() {
+                break;
+            }
+            let e = ((i + 1) * SILERO_VAD_FRAME_SAMPLES).min(pcm_16k.len());
+            out.extend_from_slice(&pcm_16k[s..e]);
+        }
+        out
+    }
+
     /// Returns `(first_speech_sample, last_speech_sample)` for sustained speech frames starting at
     /// or after `min_sample` (letting callers prepend ~256ms of leading context purely to warm up
     /// Silero's LSTM without attributing earlier speech to the new audio tail).
@@ -352,6 +410,11 @@ pub async fn ensure_silero_vad_model() -> Result<PathBuf> {
     Err(last_err)
 }
 
+/// Always run Silero VAD on 1 CPU thread: Silero is a tiny 1.8 MB sequential LSTM over 512-sample
+/// (32 ms) frames, so 2+ GGML threads pay hundreds of cross-thread barrier syncs per clip and can
+/// stall for 500–1,900 ms under CPU load (builds/Electron/agents).
+pub(crate) const SILERO_VAD_CPU_THREADS: i32 = 1;
+
 fn ensure_vad_context_loaded(path: &Path) -> bool {
     if VAD_SHUTTING_DOWN.load(Ordering::Relaxed) {
         return false;
@@ -367,9 +430,9 @@ fn ensure_vad_context_loaded(path: &Path) -> bool {
     };
     crate::whisper::ensure_whisper_logging_initialized();
     let mut params = WhisperVadContextParams::new();
-    // Always keep Silero VAD on CPU: zero Metal GPU contention with Whisper and < 1ms latency.
+    // Always keep Silero VAD on 1 CPU thread: zero Metal GPU contention and zero GGML barrier stalls.
     params.set_use_gpu(false);
-    params.set_n_threads(2);
+    params.set_n_threads(SILERO_VAD_CPU_THREADS);
     match WhisperVadContext::new(path_str, params) {
         Ok(ctx) => {
             *guard = Some(CachedVad {
@@ -401,7 +464,7 @@ pub fn analyze_speech(pcm_16k: &[f32]) -> Option<SileroVadAnalysis> {
         crate::whisper::ensure_whisper_logging_initialized();
         let mut params = WhisperVadContextParams::new();
         params.set_use_gpu(false);
-        params.set_n_threads(2);
+        params.set_n_threads(SILERO_VAD_CPU_THREADS);
         match WhisperVadContext::new(path_str, params) {
             Ok(ctx) => {
                 *guard = Some(CachedVad {
@@ -443,6 +506,13 @@ pub fn has_human_speech(
 ) -> Option<bool> {
     let analysis = analyze_speech(pcm_16k)?;
     Some(analysis.has_speech(threshold, min_consecutive_frames))
+}
+
+/// Extracts only Silero-confirmed sustained human speech PCM frames (`>= 2` consecutive frames at
+/// or above `threshold`, padded by ±1 frame) — returning `None` if Silero VAD isn't loaded yet.
+pub fn extract_human_speech_pcm(pcm_16k: &[f32], threshold: f32) -> Option<Vec<f32>> {
+    let analysis = analyze_speech(pcm_16k)?;
+    Some(analysis.extract_speech_pcm(pcm_16k, threshold))
 }
 
 /// Releases the cached CPU Silero VAD context cleanly before process exit.
@@ -493,5 +563,20 @@ mod tests {
             analysis.speech_sample_bounds_from(5 * SILERO_VAD_FRAME_SAMPLES, 0.35, 2),
             Some((5 * SILERO_VAD_FRAME_SAMPLES, 7 * SILERO_VAD_FRAME_SAMPLES))
         );
+
+        // extract_speech_pcm strips isolated clicks/breath (frames 0..2) and trailing silence (8..10),
+        // keeping only the sustained speech burst (4..7) with ±1 frame padding (3..8 => 5 frames).
+        let pcm: Vec<f32> = (0..(10 * SILERO_VAD_FRAME_SAMPLES))
+            .map(|i| (i / SILERO_VAD_FRAME_SAMPLES) as f32)
+            .collect();
+        let extracted = analysis.extract_speech_pcm(&pcm, 0.35);
+        assert_eq!(extracted.len(), 5 * SILERO_VAD_FRAME_SAMPLES);
+        assert_eq!(extracted[0], 3.0);
+        assert_eq!(*extracted.last().unwrap(), 7.0);
+    }
+
+    #[test]
+    fn silero_vad_uses_single_cpu_thread_to_avoid_ggml_barrier_stalls() {
+        assert_eq!(SILERO_VAD_CPU_THREADS, 1);
     }
 }
