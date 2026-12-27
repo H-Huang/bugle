@@ -1096,32 +1096,55 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
   onFlagPhraseText: (seg: TranscriptSegment, phrase: string) => void;
   onEditSpeaker: (speaker: RemoteSpeakerSummary) => void;
 }) {
+  const sectionCachedLenses = useMemo(() => {
+    const map = new Map<string, Set<CallInspectLens>>();
+    if (!cachedLensesBySegment || cachedLensesBySegment.size === 0) return map;
+    for (const section of sections) {
+      let merged: Set<CallInspectLens> | undefined;
+      for (const segId of section.segmentIds) {
+        const lensesForSeg = cachedLensesBySegment.get(segId);
+        if (lensesForSeg && lensesForSeg.size > 0) {
+          if (!merged) {
+            merged = new Set(lensesForSeg);
+          } else {
+            for (const l of lensesForSeg) merged.add(l);
+          }
+        }
+      }
+      if (merged) map.set(section.id, merged);
+    }
+    return map;
+  }, [sections, cachedLensesBySegment]);
+
+  const sectionFlaggedPhrases = useMemo(() => {
+    const map = new Map<string, string[]>();
+    if (flaggedPhrasesBySegment.size === 0) return map;
+    for (const section of sections) {
+      let phrases: string[] | undefined;
+      for (const segId of section.segmentIds) {
+        const segPhrases = flaggedPhrasesBySegment.get(segId);
+        if (segPhrases && segPhrases.length > 0) {
+          if (!phrases) phrases = [];
+          for (const p of segPhrases) phrases.push(p);
+        }
+      }
+      if (phrases) map.set(section.id, phrases);
+    }
+    return map;
+  }, [sections, flaggedPhrasesBySegment]);
+
   return (
     <>
       {sections.map((section, idx) => {
         const isLast = idx === sections.length - 1;
-        const phrases: string[] = [];
         let isLineFlagged = false;
         let isOpen = false;
         let isExplored = false;
-        let cachedLenses: Set<CallInspectLens> | undefined;
 
         for (const segId of section.segmentIds) {
           if (flaggedLineIds.has(segId)) isLineFlagged = true;
           if (activeInspectSegmentId === segId) isOpen = true;
           if (exploredSegmentIds.has(segId)) isExplored = true;
-          const lensesForSeg = cachedLensesBySegment?.get(segId);
-          if (lensesForSeg && lensesForSeg.size > 0) {
-            if (!cachedLenses) {
-              cachedLenses = new Set(lensesForSeg);
-            } else {
-              for (const l of lensesForSeg) cachedLenses.add(l);
-            }
-          }
-          const segPhrases = flaggedPhrasesBySegment.get(segId);
-          if (segPhrases) {
-            for (const p of segPhrases) phrases.push(p);
-          }
         }
 
         return (
@@ -1131,10 +1154,12 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
             isOpen={isOpen}
             isExpanded={expandedRowKey === section.id}
             isExplored={isExplored}
-            cachedLenses={cachedLenses}
+            cachedLenses={sectionCachedLenses.get(section.id)}
             cachedLensesBySegment={cachedLensesBySegment}
             isLineFlagged={isLineFlagged}
-            flaggedPhrases={phrases.length > 0 ? phrases : EMPTY_PHRASES}
+            flaggedPhrases={
+              sectionFlaggedPhrases.get(section.id) ?? EMPTY_PHRASES
+            }
             inlineInterim={isLast ? inlineInterimForLast : undefined}
             onRowClick={onRowClick}
             onSelectAction={onSelectAction}
@@ -1222,6 +1247,11 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const [installedTools, setInstalledTools] = useState<InstalledTool[]>([]);
   const activeRef = useRef(active);
   activeRef.current = active;
+  useEffect(() => {
+    return () => {
+      activeRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -2249,6 +2279,43 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     setMishearExcerpt(excerpt);
     setReportingMishear(true);
   }, []);
+
+  const handleQuickFlagMishear = useCallback(
+    (sec: TranscriptSection, phrase: string) => {
+      handleOpenWordFix(
+        {
+          sectionId: sec.id,
+          segmentIds: sec.segmentIds,
+          speaker: sec.speaker,
+          speakerId: sec.speakerId ?? null,
+          speakerLabel: sec.speakerLabel ?? null,
+          speakerColor: sec.speakerColor ?? null,
+          timestamp: sec.timestamp,
+          excerpt: phrase,
+          fullSegmentText: sec.text,
+        },
+        "flag"
+      );
+    },
+    [handleOpenWordFix]
+  );
+
+  const handleStartWordFix = useCallback(
+    (sec: TranscriptSection, phrase: string) => {
+      handleOpenWordFix({
+        sectionId: sec.id,
+        segmentIds: sec.segmentIds,
+        speaker: sec.speaker,
+        speakerId: sec.speakerId ?? null,
+        speakerLabel: sec.speakerLabel ?? null,
+        speakerColor: sec.speakerColor ?? null,
+        timestamp: sec.timestamp,
+        excerpt: phrase,
+        fullSegmentText: sec.text,
+      });
+    },
+    [handleOpenWordFix]
+  );
 
   const handleCloseExpandedActions = useCallback(() => {
     setExpandedRowKey(null);
@@ -3440,35 +3507,8 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
               onSelectAction={handleSelectRowAction}
               onSelectPhraseAction={handleSelectPhraseAction}
               onReportMishear={handleReportExcerptMishear}
-              onQuickFlagMishear={(sec, phrase) =>
-                handleOpenWordFix(
-                  {
-                    sectionId: sec.id,
-                    segmentIds: sec.segmentIds,
-                    speaker: sec.speaker,
-                    speakerId: sec.speakerId ?? null,
-                    speakerLabel: sec.speakerLabel ?? null,
-                    speakerColor: sec.speakerColor ?? null,
-                    timestamp: sec.timestamp,
-                    excerpt: phrase,
-                    fullSegmentText: sec.text,
-                  },
-                  "flag"
-                )
-              }
-              onStartWordFix={(sec, phrase) =>
-                handleOpenWordFix({
-                  sectionId: sec.id,
-                  segmentIds: sec.segmentIds,
-                  speaker: sec.speaker,
-                  speakerId: sec.speakerId ?? null,
-                  speakerLabel: sec.speakerLabel ?? null,
-                  speakerColor: sec.speakerColor ?? null,
-                  timestamp: sec.timestamp,
-                  excerpt: phrase,
-                  fullSegmentText: sec.text,
-                })
-              }
+              onQuickFlagMishear={handleQuickFlagMishear}
+              onStartWordFix={handleStartWordFix}
               onCloseActions={handleCloseExpandedActions}
               onToggleFlag={onToggleFlagSegment}
               onFlagPhraseText={handleFlagPhraseText}
