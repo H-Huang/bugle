@@ -957,6 +957,7 @@ fn audio_thread_loop(
     let mut vad_chunk_16k: Vec<f32> = Vec::with_capacity(2048);
     let mut vad_hpf_scratch: Vec<f32> = Vec::with_capacity(2048);
     let mut mic_recovery = StreamRecoveryPolicy::default();
+    let mut mic_recovery_exhausted = false;
     let mut mic_retry_at: Option<std::time::Instant> = None;
     let mut last_default_device_probe = std::time::Instant::now();
     let boot_instant = std::time::Instant::now();
@@ -1025,7 +1026,10 @@ fn audio_thread_loop(
             Ordering::Relaxed,
         );
 
-        let cmd_res = if vad_enabled || dev_ring_active || manual_ptt_active {
+        let cmd_res = if vad_enabled
+            || dev_ring_active
+            || (manual_ptt_active && !mic_recovery_exhausted)
+        {
             let wait = next_vad_tick.saturating_duration_since(std::time::Instant::now());
             rx.recv_timeout(wait)
         } else {
@@ -1062,6 +1066,7 @@ fn audio_thread_loop(
                 last_tracker_update_sample = 0;
                 buffer.lock().clear();
                 mic_recovery.reset();
+                mic_recovery_exhausted = false;
                 mic_retry_at = None;
                 if active_stream.as_ref().is_some_and(|s| !s.is_alive()) {
                     active_stream = None;
@@ -1126,6 +1131,7 @@ fn audio_thread_loop(
                 ptt_hpf_cache.reset();
                 last_tracker_update_sample = 0;
                 mic_recovery.reset();
+                mic_recovery_exhausted = false;
                 mic_retry_at = None;
                 if active_stream.as_ref().is_some_and(|s| !s.is_alive()) {
                     active_stream = None;
@@ -1530,6 +1536,7 @@ fn audio_thread_loop(
                 vad_epoch = next_epoch(vad_epoch);
                 if vad_enabled || !dev_ring_active || active_stream.is_some() {
                     mic_recovery.reset();
+                mic_recovery_exhausted = false;
                     mic_retry_at = None;
                 }
                 next_vad_tick = std::time::Instant::now() + vad_tick;
@@ -1738,6 +1745,7 @@ fn audio_thread_loop(
                         ptt_hpf_cache.reset();
                         buffer.lock().clear();
                         mic_recovery.reset();
+                mic_recovery_exhausted = false;
                         mic_retry_at = None;
                         rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                         match start_input_stream(
@@ -1775,7 +1783,10 @@ fn audio_thread_loop(
                 // HFP<->A2DP profile switch (e.g. AirPods joining a Zoom/Meet call), including
                 // during active `manual_ptt_active` sessions so live dictation never wedges deaf.
                 let stream_dead = active_stream.as_ref().map(|s| !s.is_alive()).unwrap_or(true);
-                if (vad_enabled || dev_ring_active || manual_ptt_active) && stream_dead {
+                if (vad_enabled || dev_ring_active || manual_ptt_active)
+                    && stream_dead
+                    && !mic_recovery_exhausted
+                {
                     if active_stream.is_some() {
                         tracing::warn!("microphone input stream stopped unexpectedly; scheduling recovery");
                         if manual_ptt_active {
@@ -1840,6 +1851,7 @@ fn audio_thread_loop(
                                 dev_ring.set_enabled(false);
                                 dev_ring_len_samples.store(0, Ordering::Relaxed);
                                 mic_retry_at = None;
+                                mic_recovery_exhausted = true;
                             }
                         }
                     } else if let Some(retry_at) = mic_retry_at {
@@ -1858,6 +1870,7 @@ fn audio_thread_loop(
                                     active_stream = Some(stream);
                                     mic_retry_at = None;
                                     mic_recovery.on_recovered(now_ms);
+                                    mic_recovery_exhausted = false;
                                 }
                                 Err(err) => {
                                     tracing::warn!(%err, "microphone reconnect attempt failed");
@@ -1879,6 +1892,7 @@ fn audio_thread_loop(
                                             dev_ring.set_enabled(false);
                                             dev_ring_len_samples.store(0, Ordering::Relaxed);
                                             mic_retry_at = None;
+                                            mic_recovery_exhausted = true;
                                         }
                                     }
                                 }
@@ -1916,6 +1930,7 @@ fn audio_thread_loop(
                                 dev_ring.set_enabled(false);
                                 dev_ring_len_samples.store(0, Ordering::Relaxed);
                                 mic_retry_at = None;
+                                mic_recovery_exhausted = true;
                             }
                         }
                     }
@@ -1981,6 +1996,7 @@ fn audio_thread_loop(
                                 sample_rate = sr;
                                 channels = ch;
                                 mic_recovery.reset();
+                mic_recovery_exhausted = false;
                                 mic_retry_at = None;
                                 tracing::info!(
                                     from = %prev_label,

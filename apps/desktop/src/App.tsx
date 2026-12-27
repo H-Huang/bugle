@@ -1806,11 +1806,18 @@ export default function App() {
 
   // Keep flagged excerpts pruned to transcripts still present in the rolling 200-item window
   // (pure effect outside setTranscripts updater so React StrictMode stays side-effect free).
+  // Preserve synthetic live-interim / phrase IDs ("interim-system", "interim-user", "phrase-*")
+  // which never appear in `transcripts` until explicitly cleared.
   useEffect(() => {
     setFlaggedExcerpts((prevFlags) => {
       if (prevFlags.length === 0) return prevFlags;
       const keptIds = new Set(transcripts.map((s) => s.id));
-      const nextFlags = prevFlags.filter((f) => keptIds.has(f.segmentId));
+      const nextFlags = prevFlags.filter(
+        (f) =>
+          f.segmentId.startsWith("interim-") ||
+          f.segmentId.startsWith("phrase-") ||
+          keptIds.has(f.segmentId)
+      );
       return nextFlags.length === prevFlags.length ? prevFlags : nextFlags;
     });
   }, [transcripts]);

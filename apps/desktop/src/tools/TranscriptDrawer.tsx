@@ -1248,10 +1248,11 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const activeRef = useRef(active);
   activeRef.current = active;
   useEffect(() => {
+    activeRef.current = active;
     return () => {
       activeRef.current = false;
     };
-  }, []);
+  }, [active]);
 
   useEffect(() => {
     let disposed = false;

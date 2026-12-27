@@ -433,10 +433,11 @@ pub(crate) async fn assemble_routed_agent_brief(
                             blocked_by_guard = true;
                             return false;
                         }
-                        // For background recent browser windows, we cannot query live tab URL;
-                        // if URL blocking is configured and the window title drifted, fail closed.
+                        // For background recent browser windows, we cannot query live tab URL or
+                        // private-browsing flag; if URL blocking or pause-on-incognito is enabled
+                        // and the window title drifted, fail closed.
                         if is_recent
-                            && !privacy_for_cap.blocked_url_patterns.is_empty()
+                            && crate::settings_io::privacy_needs_browser_metadata(&privacy_for_cap)
                             && !target_win.window_title.trim().is_empty()
                             && live_title.trim() != target_win.window_title.trim()
                         {

@@ -138,6 +138,19 @@ export function MyDataTab({
     };
   }, []);
 
+  // Ensure Settings Search / Ask HUD Quick-Jump scrolls to sections inside this
+  // lazy-loaded tab even on the very first open when Suspense resolves after rAF.
+  useEffect(() => {
+    if (!highlightedSettingId) return;
+    const raf = window.requestAnimationFrame(() => {
+      const target = document.querySelector<HTMLElement>(
+        `[data-setting-id="${CSS.escape ? CSS.escape(highlightedSettingId) : highlightedSettingId}"]`
+      );
+      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [highlightedSettingId]);
+
   const loadOverview = useCallback(async () => {
     if (typeof api.getMyDataOverview !== "function") {
       setOverviewLoading(false);
