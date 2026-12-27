@@ -509,7 +509,9 @@ pub fn spawn_return_auto_armed_to_standby(
     let expected_gen = state.voice_session_gen.load(Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
-        if state.voice_session_gen.load(Ordering::SeqCst) != expected_gen {
+        if state.voice_session_gen.load(Ordering::SeqCst) != expected_gen
+            || crate::dictation::any_mic_consumer_active(&state)
+        {
             return;
         }
         if state.audio.is_recording() {

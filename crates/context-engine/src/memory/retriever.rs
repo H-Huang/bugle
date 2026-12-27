@@ -158,7 +158,7 @@ pub fn retrieve_dashcam_context(
         return RetrievedMemoryContext::default();
     }
 
-    let mut hits: Vec<MemorySearchHit> = if !parsed.search_terms.is_empty() {
+    let hits: Vec<MemorySearchHit> = if !parsed.search_terms.is_empty() {
         let mut primary = store.search_memory(
             &parsed.search_terms,
             None,
@@ -180,8 +180,10 @@ pub fn retrieve_dashcam_context(
     let mut seen_snippets: Vec<String> = Vec::new();
 
     if !hits.is_empty() {
-        hits.truncate(8);
         for h in &hits {
+            if deduped_lines.len() >= 8 {
+                break;
+            }
             let clean = h.snippet.trim().replace('\n', " ");
             if clean.is_empty() {
                 continue;
@@ -391,5 +393,37 @@ mod tests {
 
         let q3 = parse_memory_query("Check what I saw in VS Code earlier");
         assert_eq!(q3.app_hint.as_deref(), Some("Code"));
+    }
+
+    #[test]
+    fn retriever_deduplicates_before_capping_at_eight_unique_hits() {
+        let tmp = std::env::temp_dir().join(format!("hud-ret-dedup-{}.json", Uuid::new_v4()));
+        let store = ContextStore::new(32, 32, tmp.clone());
+        // Push 6 near-duplicate Redis error transcripts followed by 4 distinct Redis error transcripts.
+        for _ in 0..6 {
+            store.push_transcript(TranscriptSegment::new(
+                TranscriptSpeaker::System,
+                TranscriptSource::SystemAudio,
+                "Redis cluster shard alpha threw timeout error during checkout retry",
+            ));
+        }
+        for topic in [
+            "Redis billing cache failover finished cleanly on eu-west",
+            "Redis session eviction policy switched to volatile-lru for auth",
+            "Redis pubsub fanout latency dropped after pipelining notifications",
+            "Redis snapshot persistence moved off primary analytics replica",
+        ] {
+            store.push_transcript(TranscriptSegment::new(
+                TranscriptSpeaker::System,
+                TranscriptSource::SystemAudio,
+                topic,
+            ));
+        }
+        let res = retrieve_dashcam_context(&store, "What happened with Redis earlier?", 4000);
+        assert_eq!(
+            res.hit_count, 5,
+            "dedup before cap must retain all 5 unique Redis hits instead of truncating to duplicates"
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }

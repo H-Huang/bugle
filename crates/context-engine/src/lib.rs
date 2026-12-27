@@ -281,6 +281,23 @@ pub fn collect_context_snapshot(
         });
     }
 
+    // Scrub secrets, tokens, private keys, and sensitive PII from window metadata and AX text
+    // BEFORE Tier-0 dHash skip, ChangeDetector comparison, and OCR cooldown keys so URLs with
+    // redacted query parameters (`?token=...`) compare identically across ticks instead of
+    // thrashing capture & OCR every poll cycle.
+    let redact_start = std::time::Instant::now();
+    if !win_ctx.info.window_title.is_empty() {
+        win_ctx.info.window_title =
+            shared_types::redact::redact_secrets_and_pii(&win_ctx.info.window_title);
+    }
+    if let Some(url) = win_ctx.info.url.as_deref() {
+        win_ctx.info.url = Some(shared_types::redact::redact_url(url));
+    }
+    if let Some(ax) = win_ctx.ax_text.as_deref() {
+        win_ctx.ax_text = Some(shared_types::redact::redact_secrets_and_pii(ax));
+    }
+    let pre_redact_ms = redact_start.elapsed().as_secs_f64() * 1000.0;
+
     let prev = store.latest_snapshot();
 
     // Fast Tier-0 shortcut: when background watching (force_capture == false) and window metadata
@@ -414,30 +431,21 @@ pub fn collect_context_snapshot(
         }
     }
 
-    // Scrub secrets, tokens, private keys, and sensitive PII before storing or returning.
-    let redact_start = std::time::Instant::now();
-    if !snapshot.window.window_title.is_empty() {
-        snapshot.window.window_title =
-            shared_types::redact::redact_secrets_and_pii(&snapshot.window.window_title);
-    }
-    if let Some(url) = snapshot.window.url.as_deref() {
-        snapshot.window.url = Some(shared_types::redact::redact_url(url));
-    }
-    if let Some(ax) = snapshot.ax_text.as_deref() {
-        snapshot.ax_text = Some(shared_types::redact::redact_secrets_and_pii(ax));
-    }
+    // Scrub OCR text (window_title, url, and ax_text were already scrubbed above before
+    // Tier-0 / ChangeDetector / OCR-cooldown checks).
+    let post_redact_start = std::time::Instant::now();
     if let Some(ocr_t) = snapshot.ocr_text.as_deref() {
         snapshot.ocr_text = Some(shared_types::redact::redact_secrets_and_pii(ocr_t));
     }
 
-    snapshot.combined_text = shared_types::redact::redact_secrets_and_pii(&merge_text_sources(
+    snapshot.combined_text = merge_text_sources(
         &snapshot.window.app_name,
         &snapshot.window.window_title,
         snapshot.window.url.as_deref(),
         snapshot.ax_text.as_deref(),
         snapshot.ocr_text.as_deref(),
-    ));
-    let redact_ms = redact_start.elapsed().as_secs_f64() * 1000.0;
+    );
+    let redact_ms = pre_redact_ms + post_redact_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut store_ms = 0.0;
     if changed {

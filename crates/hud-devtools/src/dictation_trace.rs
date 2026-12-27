@@ -855,16 +855,14 @@ impl DictationTraceRecorder {
         flushed
     }
 
-    /// Flushes the current episode and resets all per-episode trace buffers (`session_id`,
-    /// `passes`, `recent_passes`, timers) so subsequent dictation & flags start completely fresh.
-    pub fn start_new_episode(
+    /// Resets per-episode trace buffers (`session_id`, `passes`, `recent_passes`, timers) without
+    /// writing any trace record to disk (used when privacy pause / Secure Input is active).
+    pub fn reset_episode_without_flush(
         &mut self,
-        reason: &str,
         next_session_id: impl Into<String>,
         next_app_name: impl Into<String>,
         engine: &LiveDictationEngine,
-    ) -> Option<DictationTraceRecord> {
-        let flushed = self.flush_to_disk(reason, engine, None, None);
+    ) {
         self.session_id = next_session_id.into();
         self.started_at = Utc::now();
         self.started_instant = Instant::now();
@@ -879,6 +877,19 @@ impl DictationTraceRecorder {
         self.worst_slow_bottleneck = None;
         self.flushed_rollovers = engine.rollover_events.len();
         self.flushed_anchor_fallbacks = engine.locked_anchor_fallbacks;
+    }
+
+    /// Flushes the current episode and resets all per-episode trace buffers (`session_id`,
+    /// `passes`, `recent_passes`, timers) so subsequent dictation & flags start completely fresh.
+    pub fn start_new_episode(
+        &mut self,
+        reason: &str,
+        next_session_id: impl Into<String>,
+        next_app_name: impl Into<String>,
+        engine: &LiveDictationEngine,
+    ) -> Option<DictationTraceRecord> {
+        let flushed = self.flush_to_disk(reason, engine, None, None);
+        self.reset_episode_without_flush(next_session_id, next_app_name, engine);
         flushed
     }
 
@@ -1192,6 +1203,69 @@ pub struct DictationReproSummary {
     pub pass_count: usize,
     pub repros_dir: String,
     pub edited: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feedback_tags: Vec<String>,
+}
+
+/// Normalizes user feedback tags (e.g. `"Too fast"` / `"too-fast"` -> `"too_fast"`),
+/// deduplicates in insertion order, and caps length/count so repro bundles stay clean.
+pub fn sanitize_feedback_tags(tags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in tags {
+        if out.len() >= 8 {
+            break;
+        }
+        let mut normalized = String::new();
+        let mut prev_underscore = false;
+        for ch in raw.trim().chars() {
+            if normalized.len() >= 40 {
+                break;
+            }
+            if ch.is_ascii_alphanumeric() {
+                normalized.push(ch.to_ascii_lowercase());
+                prev_underscore = false;
+            } else if (ch == '_' || ch == '-' || ch.is_whitespace())
+                && !normalized.is_empty()
+                && !prev_underscore
+            {
+                normalized.push('_');
+                prev_underscore = true;
+            }
+        }
+        while normalized.ends_with('_') {
+            normalized.pop();
+        }
+        if !normalized.is_empty() && !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+/// Returns `true` when the submission is purely positive thumbs-up feedback (`["good"]`)
+/// with no transcript edit and no free-text issue note.
+pub fn is_positive_feedback(
+    tags: &[String],
+    corrected_text: Option<&str>,
+    expected_note: Option<&str>,
+) -> bool {
+    let has_edit = corrected_text.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_note = expected_note.map(str::trim).is_some_and(|s| !s.is_empty());
+    !has_edit && !has_note && tags.len() == 1 && tags[0] == "good"
+}
+
+/// Combines structured feedback tags and an optional free-text note into a single searchable
+/// summary line for `dev-recorder` flags and work events.
+pub fn format_feedback_note(tags: &[String], note: Option<&str>) -> Option<String> {
+    let clean_note = note.map(str::trim).filter(|s| !s.is_empty());
+    if tags.is_empty() {
+        return clean_note.map(str::to_string);
+    }
+    let tag_prefix = format!("[{}]", tags.join(", "));
+    match clean_note {
+        Some(n) => Some(format!("{tag_prefix} {n}")),
+        None => Some(tag_prefix),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1204,6 +1278,8 @@ struct DictationReproBundle<'a> {
     corrected_text: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     edit_diff: Option<&'a TranscriptEditDiff>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    feedback_tags: &'a Vec<String>,
     expected_note: Option<&'a str>,
     wav_path: Option<&'a str>,
     audio_seconds: f32,
@@ -1220,6 +1296,7 @@ pub fn save_drop_repro_bundle(
     card_text: &str,
     corrected_text: Option<&str>,
     edit_diff: Option<&TranscriptEditDiff>,
+    feedback_tags: &[String],
     expected_note: Option<&str>,
     trace: Option<&DictationTraceRecord>,
     pcm_16k: Option<&[f32]>,
@@ -1232,10 +1309,18 @@ pub fn save_drop_repro_bundle(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(12)
         .collect();
-    let stem = if id_slug.is_empty() {
-        format!("drop-{ts_slug}")
+    let cleaned_note = expected_note.map(str::trim).filter(|s| !s.is_empty());
+    let cleaned_corrected = corrected_text.map(str::trim).filter(|s| !s.is_empty());
+    let cleaned_tags = sanitize_feedback_tags(feedback_tags);
+    let prefix = if is_positive_feedback(&cleaned_tags, cleaned_corrected, cleaned_note) {
+        "good"
     } else {
-        format!("drop-{ts_slug}-{id_slug}")
+        "drop"
+    };
+    let stem = if id_slug.is_empty() {
+        format!("{prefix}-{ts_slug}")
+    } else {
+        format!("{prefix}-{ts_slug}-{id_slug}")
     };
 
     let (wav_path_str, audio_seconds) = if let Some(pcm) = pcm_16k.filter(|p| !p.is_empty()) {
@@ -1250,14 +1335,13 @@ pub fn save_drop_repro_bundle(
         (None, 0.0)
     };
 
-    let cleaned_note = expected_note.map(str::trim).filter(|s| !s.is_empty());
-    let cleaned_corrected = corrected_text.map(str::trim).filter(|s| !s.is_empty());
     let bundle = DictationReproBundle {
         timestamp: now.to_rfc3339(),
         card_id,
         card_text,
         corrected_text: cleaned_corrected,
         edit_diff,
+        feedback_tags: &cleaned_tags,
         expected_note: cleaned_note,
         wav_path: wav_path_str.as_deref(),
         audio_seconds,
@@ -1275,6 +1359,7 @@ pub fn save_drop_repro_bundle(
         pass_count: trace.map(|t| t.passes.len()).unwrap_or(0),
         repros_dir: repros_dir.to_string_lossy().to_string(),
         edited: edit_diff.is_some(),
+        feedback_tags: cleaned_tags,
     })
 }
 
@@ -1418,6 +1503,7 @@ pub fn save_record_repro_bundle(
         pass_count: input.transcripts.len(),
         repros_dir: repros_dir.to_string_lossy().to_string(),
         edited: false,
+        feedback_tags: Vec::new(),
     })
 }
 
@@ -1538,6 +1624,7 @@ mod tests {
             "I just tried to say and it did not",
             Some("I just tried to say capture and it did not"),
             Some(&diff),
+            &["Too fast".to_string(), "wrong_words".to_string(), "too-fast".to_string()],
             Some("dropped the word capture"),
             None,
             Some(&pcm),
@@ -1545,6 +1632,7 @@ mod tests {
         .expect("save repro bundle");
 
         assert!(summary.edited);
+        assert_eq!(summary.feedback_tags, vec!["too_fast", "wrong_words"]);
         assert!((summary.audio_seconds - 30.0).abs() < 0.05);
         let wav_path = PathBuf::from(summary.wav_path.expect("wav path"));
         let json_path = PathBuf::from(&summary.json_path);
@@ -1555,8 +1643,65 @@ mod tests {
         let json_text = std::fs::read_to_string(&json_path).expect("read json");
         assert!(json_text.contains("I just tried to say capture and it did not"));
         assert!(json_text.contains("\"insertedPhrases\""));
+        assert!(json_text.contains("\"feedbackTags\""));
+        assert!(json_text.contains("\"too_fast\""));
         assert!(json_text.contains("dropped the word capture"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_feedback_tags_and_format_note_behave_cleanly() {
+        let tags = sanitize_feedback_tags(&[
+            " Too Fast ".to_string(),
+            "too-fast".to_string(),
+            "Didn't Submit".to_string(),
+            "   ".to_string(),
+            "wrong_words".to_string(),
+        ]);
+        assert_eq!(tags, vec!["too_fast", "didnt_submit", "wrong_words"]);
+        assert_eq!(
+            format_feedback_note(&tags, Some("cut me off")),
+            Some("[too_fast, didnt_submit, wrong_words] cut me off".to_string())
+        );
+        assert_eq!(
+            format_feedback_note(&tags, None),
+            Some("[too_fast, didnt_submit, wrong_words]".to_string())
+        );
+        assert_eq!(format_feedback_note(&[], Some("  only note ")), Some("only note".to_string()));
+        assert_eq!(format_feedback_note(&[], Some("   ")), None);
+
+        // Positive thumbs-up bundles use `good-*.json` prefix so issue watchers (`drop-*.json`)
+        // never false-fire on positive examples.
+        assert!(is_positive_feedback(&["good".to_string()], None, None));
+        assert!(!is_positive_feedback(&["good".to_string()], None, Some("actually too slow")));
+        assert!(!is_positive_feedback(&["too_fast".to_string()], None, None));
+
+        let dir = std::env::temp_dir().join(format!(
+            "computer-hud-good-repro-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let good = save_drop_repro_bundle(
+            &dir,
+            "card-good-1",
+            "Ship it now.",
+            None,
+            None,
+            &["good".to_string()],
+            None,
+            None,
+            None,
+        )
+        .expect("save positive bundle");
+        let file_name = Path::new(&good.json_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        assert!(
+            file_name.starts_with("good-"),
+            "positive feedback bundle must use good-* prefix, got {file_name}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

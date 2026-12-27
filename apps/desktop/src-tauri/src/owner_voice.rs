@@ -224,8 +224,13 @@ pub async fn start_owner_voice_capture(state: State<'_, AppState>) -> Result<(),
         spawn_speaker_model_ensure(st.clone());
     }
     // Pause Always-On Voice watcher & abort any active live dictation before opening enrollment mic.
-    st.owner_enroll_capture_active
-        .store(true, Ordering::SeqCst);
+    if st
+        .owner_enroll_capture_active
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Voice enrollment capture is already in progress.".to_string());
+    }
     // RAII guard ensures `owner_enroll_capture_active` is cleared on ANY error path (including
     // `spawn_blocking` JoinError or cancellation) unless `audio.start()` succeeds.
     struct StartEnrollmentGuard<'a>(&'a AppState, bool);
