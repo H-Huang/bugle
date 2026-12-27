@@ -937,3 +937,244 @@ pub fn macos_scroll_at_point(target_pid: Option<u32>, x: f64, y: f64, delta_y: i
     let pid = target_pid.unwrap_or(0) as i32;
     unsafe { hud_macos_scroll_at_point(pid, x, y, delta_y) }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    extern "C" {
+        fn hud_ax_should_cache_manual_ax_result(
+            probe_err: i32,
+            settable: i32,
+            set_err: i32,
+        ) -> i32;
+        fn hud_ax_classify_editable_snapshot(
+            role: *const c_char,
+            subrole: *const c_char,
+            ax_editable_attr: i32,
+            ax_value_settable: i32,
+            has_editable_ancestor: i32,
+            editable_ancestor_role: *const c_char,
+            editable_ancestor_subrole: *const c_char,
+        ) -> i32;
+    }
+
+    const K_AX_ERROR_SUCCESS: i32 = 0;
+    const K_AX_ERROR_FAILURE: i32 = -25200;
+    const K_AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
+    const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+    const K_AX_ERROR_API_DISABLED: i32 = -25211;
+
+    fn classify(
+        role: Option<&str>,
+        subrole: Option<&str>,
+        ax_editable_attr: Option<bool>,
+        ax_value_settable: Option<bool>,
+        editable_ancestor: Option<(Option<&str>, Option<&str>)>,
+    ) -> i32 {
+        let c_role = role.map(|s| CString::new(s).unwrap());
+        let c_subrole = subrole.map(|s| CString::new(s).unwrap());
+        let (has_anc, c_anc_role, c_anc_subrole) = match editable_ancestor {
+            Some((r, sr)) => (
+                1,
+                r.map(|s| CString::new(s).unwrap()),
+                sr.map(|s| CString::new(s).unwrap()),
+            ),
+            None => (0, None, None),
+        };
+        unsafe {
+            hud_ax_classify_editable_snapshot(
+                c_role.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                c_subrole.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                match ax_editable_attr {
+                    Some(true) => 1,
+                    Some(false) => 0,
+                    None => -1,
+                },
+                match ax_value_settable {
+                    Some(true) => 1,
+                    Some(false) => 0,
+                    None => -1,
+                },
+                has_anc,
+                c_anc_role.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                c_anc_subrole.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            )
+        }
+    }
+
+    #[test]
+    fn manual_ax_cache_decision_caches_final_outcomes_and_retries_transient_failures() {
+        unsafe {
+            // Native AppKit / pure Chromium: attribute unsupported -> cache as no-op.
+            assert_eq!(
+                hud_ax_should_cache_manual_ax_result(
+                    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED,
+                    0,
+                    K_AX_ERROR_FAILURE
+                ),
+                1
+            );
+            // Electron app where AXManualAccessibility was settable and succeeded -> cache.
+            assert_eq!(
+                hud_ax_should_cache_manual_ax_result(
+                    K_AX_ERROR_SUCCESS,
+                    1,
+                    K_AX_ERROR_SUCCESS
+                ),
+                1
+            );
+            // Attribute exists but is read-only/not settable -> cache.
+            assert_eq!(
+                hud_ax_should_cache_manual_ax_result(
+                    K_AX_ERROR_SUCCESS,
+                    0,
+                    K_AX_ERROR_FAILURE
+                ),
+                1
+            );
+            // Electron app mid-launch: probe succeeded & settable, but set timed out -> MUST retry!
+            assert_eq!(
+                hud_ax_should_cache_manual_ax_result(
+                    K_AX_ERROR_SUCCESS,
+                    1,
+                    K_AX_ERROR_CANNOT_COMPLETE
+                ),
+                0
+            );
+            // Probe itself timed out or Accessibility was temporarily disabled -> MUST retry!
+            assert_eq!(
+                hud_ax_should_cache_manual_ax_result(
+                    K_AX_ERROR_CANNOT_COMPLETE,
+                    0,
+                    K_AX_ERROR_FAILURE
+                ),
+                0
+            );
+            assert_eq!(
+                hud_ax_should_cache_manual_ax_result(
+                    K_AX_ERROR_API_DISABLED,
+                    0,
+                    K_AX_ERROR_FAILURE
+                ),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn editable_classifier_handles_electron_and_web_contenteditable_ancestors() {
+        // Deeply nested AXStaticText / AXGroup inside a ProseMirror / Lexical / TipTap
+        // contenteditable composer (Claude Desktop, Antigravity, ChatGPT web, Slack, Notion).
+        assert_eq!(
+            classify(
+                Some("AXGroup"),
+                None,
+                None,
+                None,
+                Some((Some("AXTextArea"), None)),
+            ),
+            1
+        );
+        assert_eq!(
+            classify(
+                Some("AXStaticText"),
+                None,
+                None,
+                None,
+                Some((Some("AXGroup"), None)),
+            ),
+            1
+        );
+        // Explicit AXEditable attribute exposed by Chromium/WebKit.
+        assert_eq!(
+            classify(Some("AXGroup"), None, Some(true), None, None),
+            1
+        );
+        assert_eq!(
+            classify(Some("AXGroup"), None, Some(false), None, Some((Some("AXTextArea"), None))),
+            0
+        );
+    }
+
+    #[test]
+    fn editable_classifier_rejects_password_fields_and_non_text_controls() {
+        // Password / secure fields must never arm voice typing, even if AXEditable is set.
+        assert_eq!(
+            classify(Some("AXSecureTextField"), None, Some(true), Some(true), None),
+            0
+        );
+        assert_eq!(
+            classify(Some("AXPasswordField"), None, Some(true), Some(true), None),
+            0
+        );
+        assert_eq!(
+            classify(
+                Some("AXTextField"),
+                Some("AXSecureTextField"),
+                Some(true),
+                Some(true),
+                None,
+            ),
+            0
+        );
+        // Nested node whose AXEditableAncestor is a secure field must also be rejected.
+        assert_eq!(
+            classify(
+                Some("AXStaticText"),
+                None,
+                None,
+                None,
+                Some((Some("AXTextField"), Some("AXSecureTextField"))),
+            ),
+            0
+        );
+        // Non-text controls must return 0 even inside a contenteditable host.
+        for non_text in [
+            "AXButton",
+            "AXMenuItem",
+            "AXPopUpButton",
+            "AXSheet",
+            "AXWindow",
+            "AXApplication",
+        ] {
+            assert_eq!(
+                classify(
+                    Some(non_text),
+                    None,
+                    Some(true),
+                    None,
+                    Some((Some("AXTextArea"), None)),
+                ),
+                0,
+                "non-text role {non_text} should never classify as editable"
+            );
+        }
+    }
+
+    #[test]
+    fn editable_classifier_handles_readonly_vs_settable_text_roles_and_parent_walk_fallback() {
+        // Native / Electron text area (e.g. Antigravity Message input after AXManualAccessibility=true).
+        assert_eq!(
+            classify(Some("AXTextArea"), None, None, Some(true), None),
+            1
+        );
+        // Read-only AXTextArea (e.g. transcript viewer / disabled field) must return 0.
+        assert_eq!(
+            classify(Some("AXTextArea"), None, None, Some(false), None),
+            0
+        );
+        // Unknown settable status on AXTextField defaults to editable (1).
+        assert_eq!(
+            classify(Some("AXTextField"), None, None, None, None),
+            1
+        );
+        // Plain AXStaticText with no AXEditable and no AXEditableAncestor returns -1 so the
+        // caller can run its bounded 3-hop parent walk.
+        assert_eq!(
+            classify(Some("AXStaticText"), None, None, None, None),
+            -1
+        );
+    }
+}

@@ -525,6 +525,7 @@ pub fn ai_chat_agent_manifest() -> AdapterManifest {
             url_patterns: vec_s(&[
                 "claude.ai/*",
                 "chatgpt.com/*",
+                "chat.openai.com/*",
                 "perplexity.ai/*",
                 "gemini.google.com/*",
             ]),
