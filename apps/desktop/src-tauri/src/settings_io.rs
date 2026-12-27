@@ -643,27 +643,23 @@ mod tests {
 
     #[test]
     fn resolve_debug_sandbox_home_matches_only_debug_bundle_and_absolute_paths() {
+        let sandbox = std::env::temp_dir().join("computer-hud-cold-first-run");
+        let sandbox_str = sandbox.to_string_lossy().into_owned();
         let debug_exe = PathBuf::from(
             "/Users/dev/repo/target/debug/bundle/macos/Computer HUD Debug.app/Contents/MacOS/computer-hud-desktop",
         );
         assert_eq!(
-            resolve_debug_sandbox_home(&debug_exe, "/tmp/computer-hud-cold-first-run\n"),
-            Some(PathBuf::from("/tmp/computer-hud-cold-first-run"))
+            resolve_debug_sandbox_home(&debug_exe, &format!("{sandbox_str}\n")),
+            Some(sandbox)
         );
 
         // Must ignore release bundle and unbundled `pnpm dev` binary.
         let release_exe = PathBuf::from(
             "/Applications/Computer HUD.app/Contents/MacOS/computer-hud-desktop",
         );
-        assert_eq!(
-            resolve_debug_sandbox_home(&release_exe, "/tmp/computer-hud-cold-first-run"),
-            None
-        );
+        assert_eq!(resolve_debug_sandbox_home(&release_exe, &sandbox_str), None);
         let dev_exe = PathBuf::from("/Users/dev/repo/target/debug/computer-hud-desktop");
-        assert_eq!(
-            resolve_debug_sandbox_home(&dev_exe, "/tmp/computer-hud-cold-first-run"),
-            None
-        );
+        assert_eq!(resolve_debug_sandbox_home(&dev_exe, &sandbox_str), None);
 
         // Reject empty or relative marker contents.
         assert_eq!(resolve_debug_sandbox_home(&debug_exe, "   \n"), None);
