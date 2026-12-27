@@ -81,15 +81,6 @@ importers:
 
   apps/docs:
     dependencies:
-      '@astrojs/react':
-        specifier: ^4.2.4
-        version: 4.4.2(@types/node@26.6.12)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(jiti@2.7.0)(lightningcss@1.33.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(yaml@2.9.1)
-      '@astrojs/starlight':
-        specifier: ^0.34.3
-        version: 0.34.8(astro@5.18.2(@types/node@26.6.12)(jiti@2.7.0)(lightningcss@1.33.0)(rollup@4.71.0)(typescript@5.9.3)(yaml@2.9.1))
-      astro:
-        specifier: ^5.7.12
-        version: 5.18.2(@types/node@26.6.12)(jiti@2.7.0)(lightningcss@1.33.0)(rollup@4.71.0)(typescript@5.9.3)(yaml@2.9.1)
       lucide-react:
         specifier: ^0.511.0
         version: 0.511.0(react@19.3.1)
@@ -106,6 +97,12 @@ importers:
       '@astrojs/check':
         specifier: ^0.9.4
         version: 0.9.12(prettier@3.10.3)(typescript@5.9.3)
+      '@astrojs/react':
+        specifier: ^4.2.4
+        version: 4.4.2(@types/node@26.6.12)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(jiti@2.7.0)(lightningcss@1.33.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(yaml@2.9.1)
+      '@astrojs/starlight':
+        specifier: ^0.34.3
+        version: 0.34.8(astro@5.18.2(@types/node@26.6.12)(jiti@2.7.0)(lightningcss@1.33.0)(rollup@4.71.0)(typescript@5.9.3)(yaml@2.9.1))
       '@types/react':
         specifier: ^19.1.0
         version: 19.3.3
@@ -115,6 +112,9 @@ importers:
       '@types/three':
         specifier: ^0.176.0
         version: 0.176.0
+      astro:
+        specifier: ^5.7.12
+        version: 5.18.2(@types/node@26.6.12)(jiti@2.7.0)(lightningcss@1.33.0)(rollup@4.71.0)(typescript@5.9.3)(yaml@2.9.1)
       typescript:
         specifier: ^5.8.3
         version: 5.9.3

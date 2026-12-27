@@ -1311,15 +1311,11 @@ fn capture_browser_window_ocr(state: &AppState, win: &ActiveWindowInfo) -> Optio
                 }
                 // Fail closed if a browser window navigated to a different tab title while URL
                 // or incognito privacy rules are configured (xcap does not inspect live tab URL/incognito).
-                if is_browser
+                !(is_browser
                     && crate::privacy_needs_browser_metadata(&privacy)
                     && !expected_title.is_empty()
                     && !live_title.trim().is_empty()
-                    && live_title.trim() != expected_title
-                {
-                    return false;
-                }
-                true
+                    && live_title.trim() != expected_title)
             },
         )
         .ok()??;

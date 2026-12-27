@@ -1,0 +1,5 @@
+# Documented false-positive Gitleaks fingerprints (never add real credentials here).
+# Synthetic test JWT string used to unit-test PII/secret redaction in redact.rs:
+accb4b711336708d9a026dc222c5ea1657049fd5:crates/shared-types/src/redact.rs:jwt:352
+# Prose phrase "Password managers, Private/Incognito browser windows" in docs:
+7f4d48a2cde8d88822036dce31e57d2cd0daf26b:apps/docs/src/content/docs/surfaces/record-and-dashcam.mdx:generic-api-key:34
