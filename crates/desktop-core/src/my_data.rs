@@ -217,17 +217,23 @@ pub fn validate_path_inside_hud_roots(
     if raw_path.trim().is_empty() {
         return Err("path cannot be empty".to_string());
     }
-    let resolved_target = if target.exists() {
-        std::fs::canonicalize(&target).map_err(|e| format!("invalid path: {e}"))?
-    } else if let Some(parent) = target.parent() {
-        let canon_parent = std::fs::canonicalize(parent)
-            .map_err(|e| format!("parent directory does not exist: {e}"))?;
-        let name = target
-            .file_name()
-            .ok_or_else(|| "invalid target filename".to_string())?;
-        canon_parent.join(name)
-    } else {
-        return Err("invalid path".to_string());
+    let resolved_target = match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(&target)
+            .map_err(|e| format!("invalid symlink target: {e}"))?,
+        Ok(_) => std::fs::canonicalize(&target).map_err(|e| format!("invalid path: {e}"))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = target.parent() {
+                let canon_parent = std::fs::canonicalize(parent)
+                    .map_err(|e| format!("parent directory does not exist: {e}"))?;
+                let name = target
+                    .file_name()
+                    .ok_or_else(|| "invalid target filename".to_string())?;
+                canon_parent.join(name)
+            } else {
+                return Err("invalid path".to_string());
+            }
+        }
+        Err(err) => return Err(format!("invalid path: {err}")),
     };
 
     for root in allowed_roots {
@@ -291,6 +297,20 @@ mod tests {
         assert!(
             validate_path_inside_hud_roots("/etc/passwd", std::slice::from_ref(&dir)).is_err()
         );
+
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("dangling-link");
+            std::os::unix::fs::symlink("/nonexistent/outside/secret.txt", &dangling).unwrap();
+            assert!(
+                validate_path_inside_hud_roots(
+                    dangling.to_str().unwrap(),
+                    std::slice::from_ref(&dir),
+                )
+                .is_err(),
+                "dangling symlink inside allowed root must be rejected"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

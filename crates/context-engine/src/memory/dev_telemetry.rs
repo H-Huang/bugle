@@ -296,6 +296,18 @@ pub(crate) fn insert_dev_flag(conn: &Connection, row: &DevFlagRow) -> rusqlite::
     } else {
         row.status.as_str()
     };
+    let scrubbed_typed = row
+        .typed_text
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_corrected = row
+        .corrected_text
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_note = row
+        .note
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
     conn.execute(
         "INSERT OR REPLACE INTO dev_flags (
             id, ts_ms, trigger, app_name, context_label, card_id,
@@ -313,9 +325,9 @@ pub(crate) fn insert_dev_flag(conn: &Connection, row: &DevFlagRow) -> rusqlite::
             row.app_name,
             row.context_label,
             row.card_id,
-            row.typed_text,
-            row.corrected_text,
-            row.note,
+            scrubbed_typed,
+            scrubbed_corrected,
+            scrubbed_note,
             row.stt_model,
             f64::from(row.vad_threshold),
             row.raw_rms.map(f64::from),
@@ -408,7 +420,7 @@ pub(crate) fn query_dev_friction_analytics(
 
     let total_signals: usize = conn
         .query_row(
-            "SELECT COUNT(*) FROM dev_friction_signals WHERE ts_ms >= ?1",
+            "SELECT COUNT(*) FROM dev_friction_signals WHERE ts_ms >= ?1 AND status != 'ignored'",
             params![since_ts_ms],
             |r| r.get::<_, i64>(0),
         )
@@ -417,7 +429,7 @@ pub(crate) fn query_dev_friction_analytics(
 
     let total_flags: usize = conn
         .query_row(
-            "SELECT COUNT(*) FROM dev_flags WHERE ts_ms >= ?1",
+            "SELECT COUNT(*) FROM dev_flags WHERE ts_ms >= ?1 AND status != 'positive' AND trigger != 'card_feedback_good'",
             params![since_ts_ms],
             |r| r.get::<_, i64>(0),
         )
@@ -445,7 +457,7 @@ pub(crate) fn query_dev_friction_analytics(
                     SUM(CASE WHEN trigger = 'auto_heavy_backspace' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN trigger = 'auto_missed_submit' THEN 1 ELSE 0 END)
              FROM dev_friction_signals
-             WHERE ts_ms >= ?1
+             WHERE ts_ms >= ?1 AND status != 'ignored'
              GROUP BY app_name",
         )?;
         let rows = stmt.query_map(params![since_ts_ms], |r| {
@@ -487,7 +499,7 @@ pub(crate) fn query_dev_friction_analytics(
                     SUM(CASE WHEN trigger = 'auto_heavy_backspace' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN trigger = 'auto_missed_submit' THEN 1 ELSE 0 END)
              FROM dev_friction_signals
-             WHERE ts_ms >= ?1
+             WHERE ts_ms >= ?1 AND status != 'ignored'
              GROUP BY COALESCE(git_head, 'unknown')",
         )?;
         let rows = stmt.query_map(params![since_ts_ms], |r| {

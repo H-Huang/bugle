@@ -6,7 +6,7 @@ fn pem_private_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:\r?\n[A-Za-z0-9+/=]{16,})+)",
         )
         .expect("valid PEM regex")
     })
@@ -15,7 +15,7 @@ fn pem_private_key_re() -> &'static Regex {
 fn auth_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+)[^\s"']{6,}"#)
+        Regex::new(r#"(?i)(["']?\bAuthorization["']?\s*:\s*["']?(?:Bearer|Basic|Token)\s+)[^\s"',}]{6,}"#)
             .expect("valid auth header regex")
     })
 }
@@ -75,7 +75,7 @@ fn env_secret_assignment_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?im)^([ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_TOKEN|CLIENT_SECRET)[A-Z0-9_]*[ \t]*[:=][ \t]*["']?)([^\s"'\r\n#]{6,})(["']?)"#,
+            r#"(?im)((?:^|[\s,{])(?:export[ \t]+)?["']?[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_TOKEN|CLIENT_SECRET)[A-Z0-9_]*["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([^\s"',}\r\n#]{6,}))"#,
         )
         .expect("valid env assignment regex")
     })
@@ -174,16 +174,25 @@ pub fn redact_secrets_and_pii(input: &str) -> String {
 
     if text.contains('=') || text.contains(':') {
         if let Cow::Owned(s) = env_secret_assignment_re().replace_all(&text, |caps: &Captures| {
-            let val = &caps[2];
-            if val.starts_with("[REDACTED")
-                || val.eq_ignore_ascii_case("true")
-                || val.eq_ignore_ascii_case("false")
-                || val.eq_ignore_ascii_case("null")
-                || val.eq_ignore_ascii_case("none")
+            let (val, quote) = if let Some(m) = caps.get(2) {
+                (m.as_str(), "\"")
+            } else if let Some(m) = caps.get(3) {
+                (m.as_str(), "'")
+            } else if let Some(m) = caps.get(4) {
+                (m.as_str(), "")
+            } else {
+                return caps[0].to_string();
+            };
+            let trimmed = val.trim();
+            if trimmed.starts_with("[REDACTED")
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("null")
+                || trimmed.eq_ignore_ascii_case("none")
             {
                 caps[0].to_string()
             } else {
-                format!("{}[REDACTED]{}", &caps[1], &caps[3])
+                format!("{}{}[REDACTED]{}", &caps[1], quote, quote)
             }
         }) {
             text = Cow::Owned(s);
@@ -353,5 +362,27 @@ mod tests {
         let scrubbed_jwt = redact_url(jwt_url);
         assert!(!scrubbed_jwt.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
         assert!(scrubbed_jwt.contains("[REDACTED_JWT]"));
+    }
+
+    #[test]
+    fn redacts_json_secrets_quoted_passphrases_and_truncated_pem_keys() {
+        let sample = concat!(
+            r#"{"password": "CorrectHorseBattery", "api_key": "super_secret_val_99", "enabled": "false"}"#,
+            "\n",
+            r#"{"Authorization": "Bearer json_bearer_secret_123456"}"#,
+            "\n",
+            "PASSWORD=\"my multi word passphrase\"\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n",
+            "QyNTUxOQAAACBExampleTruncatedKeyMaterialWithoutEndTrailer1234567890\n",
+        );
+        let out = redact_secrets_and_pii(sample);
+        assert!(!out.contains("CorrectHorseBattery"));
+        assert!(!out.contains("super_secret_val_99"));
+        assert!(!out.contains("json_bearer_secret_123456"));
+        assert!(!out.contains("my multi word passphrase"));
+        assert!(!out.contains("b3BlbnNzaC1rZXktdjE"));
+        assert!(out.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(out.contains(r#""enabled": "false""#));
     }
 }

@@ -2860,6 +2860,118 @@ mod tests {
                 .len(),
             0
         );
+
+        // Ignored signals and positive thumbs-up flags must be excluded from friction analytics,
+        // and dev_flags must scrub secrets/PII on insert.
+        store
+            .record_dev_friction_signal_row(&DevFrictionSignalRow {
+                id: "sig_ignored".into(),
+                ts_ms: now_ms - 1_500,
+                trigger: "auto_heavy_backspace".into(),
+                utterance_id: Some("u2".into()),
+                app_name: "Antigravity".into(),
+                context_label: None,
+                source: Some("live_dictation".into()),
+                typed_text: "false positive".into(),
+                typed_chars: 14,
+                delay_ms: 900,
+                backspaces: 5,
+                word_deletes: 0,
+                undos: 0,
+                stt_model: "small.en".into(),
+                vad_threshold: 0.015,
+                raw_rms: None,
+                processed_rms: None,
+                audio_secs: 2.0,
+                signal_dir: None,
+                note: None,
+                git_head: Some("abc1234".into()),
+                status: "ignored".into(),
+            })
+            .expect("insert ignored signal");
+
+        store
+            .record_dev_flag_row(&DevFlagRow {
+                id: "flag_positive".into(),
+                ts_ms: now_ms - 1_200,
+                trigger: "card_feedback_good".into(),
+                app_name: Some("Antigravity".into()),
+                context_label: None,
+                card_id: Some("c1".into()),
+                typed_text: Some("great transcript".into()),
+                corrected_text: None,
+                note: Some("[good]".into()),
+                stt_model: "small.en".into(),
+                vad_threshold: 0.015,
+                raw_rms: None,
+                processed_rms: None,
+                audio_secs: 1.5,
+                flag_dir: "flags/flag_positive".into(),
+                git_head: Some("abc1234".into()),
+                status: "positive".into(),
+            })
+            .expect("insert positive flag");
+
+        let secret = "sk-proj-1234567890abcdefghijklmnop";
+        store
+            .record_dev_flag_row(&DevFlagRow {
+                id: "flag_secret".into(),
+                ts_ms: now_ms - 1_000,
+                trigger: "hotkey".into(),
+                app_name: Some("Cursor".into()),
+                context_label: None,
+                card_id: None,
+                typed_text: Some(format!("my key is {secret}")),
+                corrected_text: Some(format!("fixed key {secret}")),
+                note: Some(format!("note with {secret}")),
+                stt_model: "small.en".into(),
+                vad_threshold: 0.015,
+                raw_rms: None,
+                processed_rms: None,
+                audio_secs: 2.0,
+                flag_dir: "flags/flag_secret".into(),
+                git_head: Some("abc1234".into()),
+                status: "open".into(),
+            })
+            .expect("insert secret flag");
+
+        let updated_summary = store
+            .query_dev_friction_analytics(365, 10)
+            .expect("query updated analytics");
+        assert_eq!(
+            updated_summary.total_signals, 1,
+            "ignored friction signals must not inflate total_signals"
+        );
+        let agy_after = updated_summary
+            .by_app
+            .iter()
+            .find(|b| b.key == "Antigravity")
+            .unwrap();
+        assert_eq!(agy_after.total_signals, 1);
+        assert_eq!(agy_after.heavy_backspaces, 0);
+        let commit_after = updated_summary
+            .by_commit
+            .iter()
+            .find(|b| b.key == "abc1234")
+            .unwrap();
+        assert_eq!(commit_after.total_signals, 1);
+        assert_eq!(
+            updated_summary.total_flags, 2,
+            "positive thumbs-up feedback must not increment total_flags"
+        );
+
+        let flags = store
+            .list_dev_flags(Some("Cursor"), 10)
+            .expect("list Cursor flags");
+        assert_eq!(flags.len(), 1);
+        assert!(!flags[0].typed_text.as_deref().unwrap_or("").contains(secret));
+        assert!(!flags[0].corrected_text.as_deref().unwrap_or("").contains(secret));
+        assert!(!flags[0].note.as_deref().unwrap_or("").contains(secret));
+        assert!(flags[0]
+            .typed_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("[REDACTED_API_KEY]"));
     }
 
     #[test]

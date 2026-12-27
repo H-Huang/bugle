@@ -22,6 +22,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+function parseBoundedInt(raw, fallback, min, max = Number.POSITIVE_INFINITY) {
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isInteger(n) || Number.isNaN(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
 function parseArgs(argv) {
   const opts = {
     fetch: false,
@@ -29,6 +35,7 @@ function parseArgs(argv) {
     minUtterances: 15,
     baselineDays: 30,
     dbPath: null,
+    ref: "HEAD",
     json: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -38,16 +45,18 @@ function parseArgs(argv) {
     } else if (arg === "--json") {
       opts.json = true;
     } else if (arg === "--limit" && argv[i + 1]) {
-      opts.limit = Math.max(1, Math.min(100, Number.parseInt(argv[++i], 10) || 20));
+      opts.limit = parseBoundedInt(argv[++i], 20, 1, 100);
     } else if (arg === "--min-utterances" && argv[i + 1]) {
-      opts.minUtterances = Math.max(1, Number.parseInt(argv[++i], 10) || 15);
+      opts.minUtterances = parseBoundedInt(argv[++i], 15, 0);
     } else if (arg === "--baseline-days" && argv[i + 1]) {
-      opts.baselineDays = Math.max(1, Number.parseInt(argv[++i], 10) || 30);
+      opts.baselineDays = parseBoundedInt(argv[++i], 30, 1);
+    } else if (arg === "--ref" && argv[i + 1]) {
+      opts.ref = argv[++i];
     } else if (arg === "--db" && argv[i + 1]) {
       opts.dbPath = argv[++i];
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: pnpm rc:check [--fetch] [--limit 20] [--min-utterances 15] [--baseline-days 30] [--db <memory.db>] [--json]"
+        "Usage: pnpm rc:check [--fetch] [--ref HEAD] [--limit 20] [--min-utterances 15] [--baseline-days 30] [--db <memory.db>] [--json]"
       );
       process.exit(0);
     }
@@ -85,10 +94,14 @@ function git(args) {
 function querySqliteJson(dbPath, sql) {
   if (!fs.existsSync(dbPath)) return null;
   try {
-    const raw = execFileSync("sqlite3", ["-readonly", "-json", dbPath, sql], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
+    const raw = execFileSync(
+      "sqlite3",
+      ["-readonly", "-json", "-cmd", ".timeout 5000", dbPath, sql],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    ).trim();
     if (!raw) return [];
     return JSON.parse(raw);
   } catch {
@@ -127,12 +140,12 @@ function loadLkgTags() {
   return { byFullSha, lkgMainSha };
 }
 
-function loadRecentCommits(limit) {
+function loadRecentCommits(limit, ref = "HEAD") {
   const raw = git([
     "log",
     `-${limit}`,
     "--format=%H\t%h\t%cs\t%s",
-    "HEAD",
+    ref,
   ]);
   return raw
     .split(/\r?\n/)
@@ -164,35 +177,44 @@ function loadTelemetryByCommit(dbPath, baselineDays) {
   const baseSig = Number(baselineRows[0]?.signals || 0);
   const baselineRate = baseUtt > 0 ? baseSig / baseUtt : 0;
 
-  const uttRows =
-    querySqliteJson(
-      dbPath,
-      `SELECT LOWER(SUBSTR(TRIM(git_head), 1, 7)) AS sha7, COUNT(*) AS utterances
-       FROM dev_utterances
-       WHERE git_head IS NOT NULL AND TRIM(git_head) != ''
-       GROUP BY sha7;`
-    ) || [];
+  const uttRows = querySqliteJson(
+    dbPath,
+    `SELECT LOWER(SUBSTR(TRIM(git_head), 1, 7)) AS sha7, COUNT(*) AS utterances
+     FROM dev_utterances
+     WHERE git_head IS NOT NULL AND TRIM(git_head) != ''
+     GROUP BY sha7;`
+  );
 
-  const sigRows =
-    querySqliteJson(
-      dbPath,
-      `SELECT LOWER(SUBSTR(TRIM(git_head), 1, 7)) AS sha7,
-              COUNT(*) AS signals,
-              SUM(CASE WHEN trigger = 'auto_heavy_backspace' THEN 1 ELSE 0 END) AS heavy_backspaces,
-              SUM(CASE WHEN trigger = 'auto_missed_submit' THEN 1 ELSE 0 END) AS missed_submits
-       FROM dev_friction_signals
-       WHERE git_head IS NOT NULL AND TRIM(git_head) != '' AND status != 'ignored'
-       GROUP BY sha7;`
-    ) || [];
+  const sigRows = querySqliteJson(
+    dbPath,
+    `SELECT LOWER(SUBSTR(TRIM(git_head), 1, 7)) AS sha7,
+            COUNT(*) AS signals,
+            SUM(CASE WHEN trigger = 'auto_heavy_backspace' THEN 1 ELSE 0 END) AS heavy_backspaces,
+            SUM(CASE WHEN trigger = 'auto_missed_submit' THEN 1 ELSE 0 END) AS missed_submits
+     FROM dev_friction_signals
+     WHERE git_head IS NOT NULL AND TRIM(git_head) != '' AND status != 'ignored'
+     GROUP BY sha7;`
+  );
 
-  const flagRows =
-    querySqliteJson(
-      dbPath,
-      `SELECT LOWER(SUBSTR(TRIM(git_head), 1, 7)) AS sha7, COUNT(*) AS flags
-       FROM dev_flags
-       WHERE git_head IS NOT NULL AND TRIM(git_head) != ''
-       GROUP BY sha7;`
-    ) || [];
+  const flagRows = querySqliteJson(
+    dbPath,
+    `SELECT LOWER(SUBSTR(TRIM(git_head), 1, 7)) AS sha7, COUNT(*) AS flags
+     FROM dev_flags
+     WHERE git_head IS NOT NULL
+       AND TRIM(git_head) != ''
+       AND status NOT IN ('positive', 'ignored', 'resolved')
+       AND trigger != 'card_feedback_good'
+     GROUP BY sha7;`
+  );
+
+  // Fail closed on any partial SQLite read error (e.g. SQLITE_BUSY) so flagged or regressed
+  // commits are never silently promoted as RC_READY with zeroed flags/signals.
+  if (!uttRows || !sigRows || !flagRows) {
+    console.error(
+      `[rc:check] Warning: partial SQLite telemetry read failure at ${dbPath}; withholding local telemetry verdict.`
+    );
+    return { available: false, baselineRate: 0, baselineUtterances: 0, byShortSha: new Map() };
+  }
 
   const byShortSha = new Map();
   const ensure = (sha7) => {
@@ -267,6 +289,8 @@ function evaluateCommit(commit, lkgTags, telemetry, opts) {
     tags,
     utterances: stats.utterances,
     signals: stats.signals,
+    heavyBackspaces: stats.heavyBackspaces,
+    missedSubmits: stats.missedSubmits,
     frictionRate,
     manualFlags: stats.manualFlags,
     status,
@@ -294,7 +318,7 @@ function main() {
 
   const dbPath = opts.dbPath || defaultMemoryDbPath();
   const lkgTags = loadLkgTags();
-  const commits = loadRecentCommits(opts.limit);
+  const commits = loadRecentCommits(opts.limit, opts.ref);
   const telemetry = loadTelemetryByCommit(dbPath, opts.baselineDays);
   const evaluated = commits.map((c) => evaluateCommit(c, lkgTags, telemetry, opts));
 
@@ -363,6 +387,10 @@ function main() {
   } else if (bestCiGreen) {
     console.log(
       `Latest CI-green candidate (needs >= ${opts.minUtterances} local utterances for full soak): ${bestCiGreen.shortSha} (${bestCiGreen.tags.join(", ")})`
+    );
+  } else if (lkgTags.lkgMainSha) {
+    console.log(
+      `Rolling lkg-main (${lkgTags.lkgMainSha.slice(0, 7)}) is older than the last ${opts.limit} commits on ${opts.ref}. Re-run with a larger --limit or inspect \`git show lkg-main\`.`
     );
   } else {
     console.log(
