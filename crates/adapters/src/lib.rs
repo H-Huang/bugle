@@ -676,4 +676,55 @@ mod tests {
         });
         assert_eq!(other.adapter_id, "generic");
     }
+
+    #[test]
+    fn claude_and_chatgpt_desktop_and_web_resolve_to_ai_chat_agent() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hud-adapters-ai-chat-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let reg = init_adapter_registry(tmp.clone(), &[], &[]);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cases = [
+            ActiveWindowInfo {
+                app_name: "Claude".to_string(),
+                bundle_id: Some("com.anthropic.claudefordesktop".to_string()),
+                ..Default::default()
+            },
+            ActiveWindowInfo {
+                app_name: "ChatGPT".to_string(),
+                bundle_id: Some("com.openai.chat".to_string()),
+                ..Default::default()
+            },
+            ActiveWindowInfo {
+                app_name: "Google Chrome".to_string(),
+                url: Some("https://claude.ai/new".to_string()),
+                ..Default::default()
+            },
+            ActiveWindowInfo {
+                app_name: "Google Chrome".to_string(),
+                url: Some("https://chatgpt.com/c/abc123".to_string()),
+                ..Default::default()
+            },
+            ActiveWindowInfo {
+                app_name: "Safari".to_string(),
+                url: Some("https://chat.openai.com/chat".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        for win in &cases {
+            let resolved = reg.resolve(win);
+            assert_eq!(
+                resolved.adapter_id, "ai-chat-agent",
+                "expected ai-chat-agent for app={} url={:?}",
+                win.app_name, win.url
+            );
+            assert!(resolved.voice.always_on_eligible);
+            assert!(resolved.submit.auto_submit_allowed);
+            assert_eq!(resolved.submit.submit_key, AdapterSubmitKey::Enter);
+            assert!(resolved.submit.accelerate_on_switch);
+        }
+    }
 }

@@ -2058,6 +2058,78 @@ static void walkAXElement(
     CFRelease(values);
 }
 
+// Pure decision helper (also exercised directly by Rust unit tests over FFI):
+// Returns 1 when a PID's `AXManualAccessibility` probe outcome is final and safe to cache,
+// or 0 when a transient error occurred (e.g. Electron app mid-launch timeout) so future calls retry.
+int32_t hud_ax_should_cache_manual_ax_result(
+    int32_t probe_err,
+    int32_t settable,
+    int32_t set_err
+) {
+    if (probe_err == kAXErrorAttributeUnsupported) {
+        return 1;
+    }
+    if (probe_err == kAXErrorSuccess) {
+        if (!settable) {
+            return 1;
+        }
+        return (set_err == kAXErrorSuccess) ? 1 : 0;
+    }
+    return 0;
+}
+
+// Electron apps (Antigravity, VS Code, Cursor, Claude Desktop, Slack, Windsurf, Notion, etc.)
+// keep their Chromium DOM accessibility tree disabled until an AX client sets
+// `AXManualAccessibility = true` on the application element. Unlike `AXEnhancedUserInterface`,
+// `AXManualAccessibility` is Electron's official opt-in for non-screen-reader utilities and
+// returns `kAXErrorAttributeUnsupported` on native AppKit apps. Cached once per PID once final.
+static BOOL hud_ax_ensure_manual_accessibility_for_pid(AXUIElementRef app, int32_t pid) {
+    if (!app || pid <= 0) {
+        return NO;
+    }
+    static NSMutableSet<NSNumber *> *s_probedPids = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_probedPids = [NSMutableSet setWithCapacity:64];
+    });
+    NSNumber *pidKey = @(pid);
+    @synchronized(s_probedPids) {
+        if ([s_probedPids containsObject:pidKey]) {
+            return NO;
+        }
+    }
+
+    Boolean settable = false;
+    AXError probeErr = AXUIElementIsAttributeSettable(app, CFSTR("AXManualAccessibility"), &settable);
+    AXError setErr = kAXErrorFailure;
+    BOOL enabledNow = NO;
+    if (probeErr == kAXErrorSuccess && settable) {
+        setErr = AXUIElementSetAttributeValue(
+            app,
+            CFSTR("AXManualAccessibility"),
+            kCFBooleanTrue
+        );
+        enabledNow = (setErr == kAXErrorSuccess);
+    }
+
+    if (hud_ax_should_cache_manual_ax_result((int32_t)probeErr, settable ? 1 : 0, (int32_t)setErr)) {
+        @synchronized(s_probedPids) {
+            if (s_probedPids.count >= 256) {
+                [s_probedPids removeAllObjects];
+            }
+            [s_probedPids addObject:pidKey];
+        }
+    }
+
+    // The very first time we wake a freshly launched Electron process's Chromium DOM AX tree,
+    // give renderer IPC ~25ms to materialize the focused node so one-shot callers don't miss.
+    // Because `s_probedPids` caches the PID on success, this wait happens at most once per launch.
+    if (enabledNow) {
+        usleep(25000);
+    }
+    return enabledNow;
+}
+
 char *hud_ax_extract_focused_window(int32_t pid, int max_nodes, int max_chars) {
     // Never inspect our own process via AXUIElement on a background thread:
     // macOS dispatches in-process AX queries synchronously into WKWebView, which asserts main-thread-only.
@@ -2072,6 +2144,7 @@ char *hud_ax_extract_focused_window(int32_t pid, int max_nodes, int max_chars) {
         }
         // Bound every Mach AX IPC to 250ms so a hung Electron/IDE app can never stall workers for minutes.
         AXUIElementSetMessagingTimeout(app, 0.25f);
+        hud_ax_ensure_manual_accessibility_for_pid(app, pid);
 
         CFTypeRef windowRef = NULL;
         AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &windowRef);
@@ -2160,6 +2233,7 @@ char *hud_ax_extract_app_windows(int32_t pid, int max_nodes_per_window, int max_
             return NULL;
         }
         AXUIElementSetMessagingTimeout(app, 0.20f);
+        hud_ax_ensure_manual_accessibility_for_pid(app, pid);
 
         CFTypeRef winsRef = NULL;
         AXError err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef);
@@ -2398,6 +2472,7 @@ char *hud_ax_list_interactive_elements(int32_t pid, int max_nodes) {
             return NULL;
         }
         AXUIElementSetMessagingTimeout(app, 0.20f);
+        hud_ax_ensure_manual_accessibility_for_pid(app, pid);
 
         CFTypeRef windowRef = NULL;
         AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &windowRef);
@@ -2524,39 +2599,125 @@ static BOOL hud_ax_bool_attr(AXUIElementRef el, CFStringRef attr, BOOL *out_has_
     return result;
 }
 
+static BOOL hud_cstr_eq(const char *a, const char *b) {
+    return a != NULL && b != NULL && strcmp(a, b) == 0;
+}
+
+static BOOL hud_ax_role_is_secure(const char *role, const char *subrole) {
+    return hud_cstr_eq(role, "AXSecureTextField") ||
+           hud_cstr_eq(role, "AXPasswordField") ||
+           hud_cstr_eq(subrole, "AXSecureTextField");
+}
+
+static BOOL hud_ax_role_is_text_entry(const char *role) {
+    return hud_cstr_eq(role, "AXTextField") ||
+           hud_cstr_eq(role, "AXTextArea") ||
+           hud_cstr_eq(role, "AXSearchField") ||
+           hud_cstr_eq(role, "AXComboBox");
+}
+
+static BOOL hud_ax_role_is_non_text_control(const char *role) {
+    return hud_cstr_eq(role, "AXButton") ||
+           hud_cstr_eq(role, "AXMenuItem") ||
+           hud_cstr_eq(role, "AXPopUpButton") ||
+           hud_cstr_eq(role, "AXSheet") ||
+           hud_cstr_eq(role, "AXWindow") ||
+           hud_cstr_eq(role, "AXApplication");
+}
+
+// Pure editability classifier shared by `hud_ax_element_editable_state` and Rust FFI unit tests.
+// Inputs:
+// - `ax_editable_attr`: -1 = absent, 0 = false, 1 = true
+// - `ax_value_settable`: -1 = unknown/error, 0 = false, 1 = true
+// - `has_editable_ancestor`: 0 = absent, 1 = present
+// Returns:
+// -  1 = editable
+// -  0 = non-editable (including password/secure fields and non-text controls)
+// - -1 = inconclusive (caller should fall back to 3-hop parent walk for AXStaticText/AXGroup/AXGenericElement)
+int32_t hud_ax_classify_editable_snapshot(
+    const char *role,
+    const char *subrole,
+    int32_t ax_editable_attr,
+    int32_t ax_value_settable,
+    int32_t has_editable_ancestor,
+    const char *editable_ancestor_role,
+    const char *editable_ancestor_subrole
+) {
+    if (hud_ax_role_is_secure(role, subrole)) {
+        return 0;
+    }
+    if (hud_ax_role_is_non_text_control(role)) {
+        return 0;
+    }
+    if (ax_editable_attr >= 0) {
+        return ax_editable_attr ? 1 : 0;
+    }
+    if (hud_ax_role_is_text_entry(role)) {
+        return (ax_value_settable == 0) ? 0 : 1;
+    }
+    if (has_editable_ancestor) {
+        return hud_ax_role_is_secure(editable_ancestor_role, editable_ancestor_subrole) ? 0 : 1;
+    }
+    return -1;
+}
+
 // Determines whether an AXUIElement is an editable text input (returns 1 = editable, 0 = non-editable).
 // Password / secure fields intentionally return 0 so voice typing never injects into credentials.
 static int32_t hud_ax_element_editable_state(AXUIElementRef el, NSString *roleOpt) {
     if (!el) return -1;
     NSString *role = roleOpt ?: copyAXStringAttr(el, kAXRoleAttribute);
-    if (role && ([role isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXPasswordField"])) {
-        return 0;
-    }
+    const char *roleUtf8 = role ? [role UTF8String] : NULL;
     NSString *subrole = copyAXStringAttr(el, kAXSubroleAttribute);
-    if (subrole && [subrole isEqualToString:@"AXSecureTextField"]) {
-        return 0;
+    const char *subroleUtf8 = subrole ? [subrole UTF8String] : NULL;
+
+    // Fast reject secure fields and non-text controls before issuing additional Mach AX queries.
+    if (hud_ax_role_is_secure(roleUtf8, subroleUtf8) || hud_ax_role_is_non_text_control(roleUtf8)) {
+        return hud_ax_classify_editable_snapshot(roleUtf8, subroleUtf8, -1, -1, 0, NULL, NULL);
     }
 
     // Explicit AXEditable attribute (exposed by Chromium/WebKit contenteditable elements and native inputs).
     BOOL hasEditable = NO;
     BOOL editableVal = hud_ax_bool_attr(el, CFSTR("AXEditable"), &hasEditable);
     if (hasEditable) {
-        return editableVal ? 1 : 0;
+        return hud_ax_classify_editable_snapshot(roleUtf8, subroleUtf8, editableVal ? 1 : 0, -1, 0, NULL, NULL);
     }
 
     // Standard text-entry roles: confirm AXValue is actually settable (read-only text fields return false).
-    BOOL isTextRole = role && (
-        [role isEqualToString:@"AXTextField"] ||
-        [role isEqualToString:@"AXTextArea"] ||
-        [role isEqualToString:@"AXSearchField"] ||
-        [role isEqualToString:@"AXComboBox"]
-    );
-    if (isTextRole) {
+    if (hud_ax_role_is_text_entry(roleUtf8)) {
         Boolean settable = false;
+        int32_t settableState = -1;
         if (AXUIElementIsAttributeSettable(el, kAXValueAttribute, &settable) == kAXErrorSuccess) {
-            return settable ? 1 : 0;
+            settableState = settable ? 1 : 0;
         }
-        return 1;
+        return hud_ax_classify_editable_snapshot(roleUtf8, subroleUtf8, -1, settableState, 0, NULL, NULL);
+    }
+
+    // Chromium / Electron / WebKit expose `AXEditableAncestor` on every element inside a
+    // `contenteditable` editor or rich text box regardless of DOM nesting depth (e.g.
+    // Antigravity, ProseMirror, Lexical, TipTap, CodeMirror, Notion, Slack, Claude).
+    CFTypeRef editableAncestorRef = NULL;
+    if (AXUIElementCopyAttributeValue(el, CFSTR("AXEditableAncestor"), &editableAncestorRef) == kAXErrorSuccess &&
+        editableAncestorRef != NULL) {
+        int32_t ancState = -1;
+        if (CFGetTypeID(editableAncestorRef) == AXUIElementGetTypeID()) {
+            AXUIElementRef anc = (AXUIElementRef)editableAncestorRef;
+            AXUIElementSetMessagingTimeout(anc, 0.025f);
+            NSString *ancRole = copyAXStringAttr(anc, kAXRoleAttribute);
+            NSString *ancSubrole = copyAXStringAttr(anc, kAXSubroleAttribute);
+            ancState = hud_ax_classify_editable_snapshot(
+                roleUtf8,
+                subroleUtf8,
+                -1,
+                -1,
+                1,
+                ancRole ? [ancRole UTF8String] : NULL,
+                ancSubrole ? [ancSubrole UTF8String] : NULL
+            );
+        }
+        CFRelease(editableAncestorRef);
+        if (ancState >= 0) {
+            return ancState;
+        }
     }
 
     // Rich web & Electron editors (Orca, Claude, ChatGPT, Notion, Slack, Gmail, CodeMirror,
@@ -2641,6 +2802,7 @@ int32_t hud_ax_is_focused_element_editable(int32_t pid) {
             return -1;
         }
         AXUIElementSetMessagingTimeout(app, 0.05f);
+        hud_ax_ensure_manual_accessibility_for_pid(app, pid);
         CFTypeRef focusedRef = NULL;
         if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef) != kAXErrorSuccess || focusedRef == NULL) {
             CFRelease(app);
@@ -2683,6 +2845,7 @@ char *hud_ax_focused_context(int32_t pid) {
             return NULL;
         }
         AXUIElementSetMessagingTimeout(app, 0.08f);
+        hud_ax_ensure_manual_accessibility_for_pid(app, pid);
 
         NSMutableDictionary *payload = [NSMutableDictionary dictionary];
 
@@ -2852,6 +3015,7 @@ char *hud_ax_selected_text(int32_t pid) {
             return NULL;
         }
         AXUIElementSetMessagingTimeout(app, 0.06f);
+        hud_ax_ensure_manual_accessibility_for_pid(app, pid);
 
         CFTypeRef focusedRef = NULL;
         if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef) != kAXErrorSuccess || focusedRef == NULL) {
