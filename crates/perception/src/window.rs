@@ -165,7 +165,7 @@ pub fn inspect_computer_activity() -> shared_types::ComputerActivitySnapshot {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 fn run_command_stdout_bounded(
     program: &str,
     args: &[&str],
