@@ -196,7 +196,7 @@ jobs:
       - name: Ensure cached ort-sys matches present ONNX Runtime libs
         run: |
           if ! find "${HOME}/Library/Caches/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
-            rm -rf target/debug/build/ort-sys-* target/debug/.fingerprint/ort-sys-* target/debug/deps/libort_sys*
+            find target -maxdepth 5 \( -name '*ort-sys*' -o -name '*ort_sys*' \) -exec rm -rf {} + 2>/dev/null || true
           fi
       - name: Workspace Clippy (-D warnings)
         run: cargo cl-all
@@ -219,8 +219,6 @@ jobs:
     env:
       # Disable incremental compilation in CI: faster non-incremental codegen & smaller rust-cache.
       CARGO_INCREMENTAL: 0
-      # Keep ort-sys ONNX Runtime cache inside the workspace so container HOME differences never split caches.
-      XDG_CACHE_HOME: ${{ github.workspace }}/.cache
       # Use lld (~5x faster & lower peak RAM than GNU ld when linking workspace test binaries).
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
@@ -232,12 +230,15 @@ jobs:
       - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
         uses: actions/cache@v4
         with:
-          path: ${{ github.workspace }}/.cache/ort.pyke.io
-          key: ort-sys-linux-v2-${{ hashFiles('Cargo.lock') }}
-      - name: Ensure cached ort-sys matches present ONNX Runtime libs
+          path: .cache/ort.pyke.io
+          key: ort-sys-linux-v3-${{ hashFiles('Cargo.lock') }}
+      - name: Configure container XDG_CACHE_HOME and validate ort-sys cache
         run: |
-          if ! find "${XDG_CACHE_HOME}/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
-            rm -rf target/debug/build/ort-sys-* target/debug/.fingerprint/ort-sys-* target/debug/deps/libort_sys*
+          echo "XDG_CACHE_HOME=${PWD}/.cache" >> "$GITHUB_ENV"
+          mkdir -p "${PWD}/.cache"
+          if ! find "${PWD}/.cache/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
+            echo "ONNX Runtime cache miss — clearing cached ort-sys build artifacts so build.rs downloads binaries."
+            find target -maxdepth 5 \( -name '*ort-sys*' -o -name '*ort_sys*' \) -exec rm -rf {} + 2>/dev/null || true
           fi
       # Match `cargo t` (`--lib --tests`) on Linux/Windows so Clippy and Test share the exact
       # dependency/feature graph without recompiling unused bins/examples (`hud-llm-worker` llama.cpp CMake).
@@ -286,8 +287,8 @@ jobs:
         run: |
           $ortDir = Join-Path $env:LOCALAPPDATA "ort.pyke.io"
           $found = if (Test-Path $ortDir) { Get-ChildItem -Path $ortDir -Recurse -Filter "*onnxruntime*" -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
-          if (-not $found) {
-            Get-ChildItem -Path "target/debug/build/ort-sys-*", "target/debug/.fingerprint/ort-sys-*", "target/debug/deps/libort_sys*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+          if (-not $found -and (Test-Path "target")) {
+            Get-ChildItem -Path "target" -Recurse -Depth 4 -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*ort-sys*" -or $_.Name -like "*ort_sys*" } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           }
       - name: Workspace Clippy (--lib --tests, -D warnings)
         run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
