@@ -1,4 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   ArrowRight,
   Brain,
@@ -32,6 +40,19 @@ const LazyMemoryDbInspector = lazy(() =>
 const LazyWorkTracesViewer = lazy(() =>
   import("./WorkTracesViewer").then((m) => ({ default: m.WorkTracesViewer }))
 );
+
+function LazySettled({
+  onSettled,
+  children,
+}: {
+  onSettled: () => void;
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    onSettled();
+  }, [onSettled]);
+  return <>{children}</>;
+}
 
 type TimelineFilter = "all" | "voice" | "training" | "screen" | "activity";
 
@@ -150,10 +171,16 @@ export function MyDataTab({
   }, []);
 
   // Ensure Settings Search / Ask HUD Quick-Jump scrolls to sections inside this
-  // lazy-loaded tab even on the very first open when Suspense resolves after rAF.
-  useEffect(() => {
+  // lazy-loaded tab even on the very first open when Suspense resolves after rAF
+  // (including when lazy sub-viewers above `data-timeline` mount afterward).
+  const scrollRafRef = useRef<number | null>(null);
+  const scrollToHighlightedSetting = useCallback(() => {
     if (!highlightedSettingId) return;
-    const raf = window.requestAnimationFrame(() => {
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+    }
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
       const escaped =
         typeof CSS !== "undefined" && typeof CSS.escape === "function"
           ? CSS.escape(highlightedSettingId)
@@ -165,8 +192,17 @@ export function MyDataTab({
         target.scrollIntoView({ behavior: "smooth", block: "center" });
       }
     });
-    return () => window.cancelAnimationFrame(raf);
   }, [highlightedSettingId]);
+
+  useEffect(() => {
+    scrollToHighlightedSetting();
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, [scrollToHighlightedSetting]);
 
   const loadOverview = useCallback(async () => {
     const reqId = ++overviewReqIdRef.current;
@@ -272,6 +308,7 @@ export function MyDataTab({
         if (!mountedRef.current) return;
         overviewReqIdRef.current += 1;
         setOverview(updated);
+        setOverviewLoading(false);
         setActionBanner(`Cleared ${label}.`);
         setRefreshTick((n) => n + 1);
         setAccountPreviewTick((n) => n + 1);
@@ -696,28 +733,34 @@ export function MyDataTab({
 
       {/* Account-Gated Opt-In Trace Sharing & Scrubbed Export */}
       <Suspense fallback={null}>
-        <LazyAccountOptInCard
-          draft={draft}
-          commitDraft={commitDraft}
-          onOpenPath={(p) => void handleOpenPath(p)}
-          refreshSignal={refreshTick + accountPreviewTick}
-        />
+        <LazySettled onSettled={scrollToHighlightedSetting}>
+          <LazyAccountOptInCard
+            draft={draft}
+            commitDraft={commitDraft}
+            onOpenPath={(p) => void handleOpenPath(p)}
+            refreshSignal={refreshTick + accountPreviewTick}
+          />
+        </LazySettled>
       </Suspense>
 
       {/* Structured Work Episodes & Ordered Event Traces */}
       <Suspense fallback={null}>
-        <LazyWorkTracesViewer
-          refreshSignal={refreshTick}
-          onShareStateChanged={() => setAccountPreviewTick((t) => t + 1)}
-        />
+        <LazySettled onSettled={scrollToHighlightedSetting}>
+          <LazyWorkTracesViewer
+            refreshSignal={refreshTick}
+            onShareStateChanged={() => setAccountPreviewTick((t) => t + 1)}
+          />
+        </LazySettled>
       </Suspense>
 
       {/* Unified memory.db Friction Analytics & Table Explorer */}
       <Suspense fallback={null}>
-        <LazyMemoryDbInspector
-          onOpenPath={(p) => void handleOpenPath(p)}
-          refreshSignal={refreshTick}
-        />
+        <LazySettled onSettled={scrollToHighlightedSetting}>
+          <LazyMemoryDbInspector
+            onOpenPath={(p) => void handleOpenPath(p)}
+            refreshSignal={refreshTick}
+          />
+        </LazySettled>
       </Suspense>
 
       {/* Searchable Interaction & Data Timeline */}

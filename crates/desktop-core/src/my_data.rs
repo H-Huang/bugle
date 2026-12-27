@@ -259,7 +259,16 @@ pub fn validate_path_inside_hud_roots(
                 let name = target
                     .file_name()
                     .ok_or_else(|| "invalid target filename".to_string())?;
-                canon_parent.join(name)
+                let candidate = canon_parent.join(name);
+                // Guard against trailing path separators (e.g. `/allowed/dangling/`): on Unix,
+                // `lstat("/allowed/dangling/")` follows the symlink and yields `NotFound`,
+                // whereas `lstat(&candidate)` without trailing `/` detects the dangling symlink.
+                if std::fs::symlink_metadata(&candidate)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err("invalid symlink target: dangling symlink".to_string());
+                }
+                candidate
             } else {
                 return Err("invalid path".to_string());
             }
@@ -340,6 +349,14 @@ mod tests {
                 )
                 .is_err(),
                 "dangling symlink inside allowed root must be rejected"
+            );
+            assert!(
+                validate_path_inside_hud_roots(
+                    &format!("{}/", dangling.display()),
+                    std::slice::from_ref(&dir),
+                )
+                .is_err(),
+                "dangling symlink with trailing slash must also be rejected"
             );
         }
 

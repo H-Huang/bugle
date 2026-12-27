@@ -228,4 +228,28 @@ describe("UpdatesPanel", () => {
     });
     expect(screen.getByText(/0\.3\.0-nightly\.1/)).toBeInTheDocument();
   });
+
+  it("preserves installed version and configured status when autoCheckOnMount fails concurrently with loadStatus", async () => {
+    mockApi.getUpdaterStatus.mockResolvedValue({
+      currentVersion: "0.3.2",
+      channel: "stable",
+      configured: true,
+      restartRequired: true,
+      lastCheck: null,
+    });
+    mockApi.checkForUpdates.mockRejectedValue(new Error("offline"));
+
+    render(
+      <UpdatesPanel
+        settings={createDefaultSettings()}
+        onUpdateSettings={vi.fn()}
+        autoCheckOnMount
+      />
+    );
+
+    await screen.findByText(/Installed Version: v0\.3\.2/);
+    expect(screen.queryByText(/Key Unset/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Restart Now/i)).toBeInTheDocument();
+    expect(screen.getByText(/offline/i)).toBeInTheDocument();
+  });
 });

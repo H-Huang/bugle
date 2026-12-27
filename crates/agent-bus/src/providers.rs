@@ -619,19 +619,13 @@ fn parse_anthropic_sse_line(line: &str) -> Result<Option<String>> {
     }
 
     #[derive(serde::Deserialize)]
-    struct AnthropicError<'a> {
-        #[serde(default, borrow)]
-        message: Option<Cow<'a, str>>,
-    }
-
-    #[derive(serde::Deserialize)]
     struct AnthropicStreamEvent<'a> {
         #[serde(default, rename = "type", borrow)]
         event_type: Option<Cow<'a, str>>,
         #[serde(default, borrow)]
         delta: Option<AnthropicDelta<'a>>,
-        #[serde(default, borrow)]
-        error: Option<AnthropicError<'a>>,
+        #[serde(default)]
+        error: Option<serde_json::Value>,
     }
 
     if !line.starts_with("data:") {
@@ -648,8 +642,10 @@ fn parse_anthropic_sse_line(line: &str) -> Result<Option<String>> {
         Some("error") => {
             let msg = event
                 .error
-                .and_then(|e| e.message)
-                .map(Cow::into_owned)
+                .as_ref()
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
                 .unwrap_or_else(|| {
                     serde_json::from_str::<serde_json::Value>(payload)
                         .map(|v| v.to_string())
@@ -685,7 +681,7 @@ where
     #[derive(serde::Deserialize)]
     struct GeminiContent<'a> {
         #[serde(default, borrow)]
-        parts: Vec<GeminiStreamPart<'a>>,
+        parts: Option<Vec<GeminiStreamPart<'a>>>,
     }
 
     #[derive(serde::Deserialize)]
@@ -718,7 +714,7 @@ where
             let first = seq
                 .next_element::<GeminiCandidate<'de>>()?
                 .and_then(|c| c.content)
-                .map(|c| c.parts)
+                .and_then(|c| c.parts)
                 .unwrap_or_default();
             while seq.next_element::<IgnoredAny>()?.is_some() {}
             Ok(first)
@@ -1912,8 +1908,20 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("overloaded"));
+        assert!(
+            parse_anthropic_sse_line(r#"data: {"type":"error","error":"overloaded"}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("overloaded")
+        );
+        assert!(
+            parse_anthropic_sse_line(r#"data: {"type":"error","error":{"message":500}}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("500")
+        );
 
-        // Gemini: skips thought parts, emits answer parts, surfaces blockReason & error
+        // Gemini: skips thought parts, emits answer parts, surfaces blockReason & error (even with null parts)
         assert_eq!(
             parse_gemini_sse_line(
                 r#"data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"secret"},{"text":"visible"}]}}]}"#
@@ -1922,7 +1930,7 @@ mod tests {
             vec!["visible".to_string()]
         );
         assert!(parse_gemini_sse_line(
-            r#"data: {"promptFeedback":{"blockReason":"SAFETY"}}"#
+            r#"data: {"candidates":[{"content":{"parts":null}}],"promptFeedback":{"blockReason":"SAFETY"}}"#
         )
         .unwrap_err()
         .to_string()
