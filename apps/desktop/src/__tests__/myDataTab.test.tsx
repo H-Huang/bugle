@@ -811,4 +811,23 @@ describe("MyDataTab", () => {
     const banner = await screen.findByTestId("export-success-banner");
     expect(banner).toHaveTextContent("usr_a1b2c3d4e5f60718");
   });
+
+  it("handles highlightedSettingId scroll-into-view safely in jsdom when scrollIntoView is absent", async () => {
+    let current = makeSettings();
+    render(
+      <MyDataTab
+        draft={current}
+        commitDraft={(updater) => {
+          current = updater(current);
+        }}
+        highlightedSettingId="data-storage"
+      />
+    );
+    await screen.findByTestId("mydata-total-footprint");
+    // Flush requestAnimationFrame callback to verify guarded scrollIntoView never throws.
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
+    expect(
+      document.querySelector('[data-setting-id="data-storage"]')
+    ).not.toBeNull();
+  });
 });

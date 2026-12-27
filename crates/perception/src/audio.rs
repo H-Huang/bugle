@@ -1419,6 +1419,9 @@ fn audio_thread_loop(
                 ptt_hpf_cache.reset();
                 if !vad_enabled && !dev_ring_active {
                     active_stream = None;
+                    mic_recovery.reset();
+                    mic_recovery_exhausted = false;
+                    mic_retry_at = None;
                     rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                 } else {
                     next_vad_tick = std::time::Instant::now() + vad_tick;
@@ -1458,6 +1461,9 @@ fn audio_thread_loop(
                 ptt_hpf_cache.reset();
                 if !vad_enabled && !dev_ring_active {
                     active_stream = None;
+                    mic_recovery.reset();
+                    mic_recovery_exhausted = false;
+                    mic_retry_at = None;
                     rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                 } else {
                     next_vad_tick = std::time::Instant::now() + vad_tick;
@@ -1498,6 +1504,9 @@ fn audio_thread_loop(
                 ptt_hpf_cache.reset();
                 if !vad_enabled && !dev_ring_active {
                     active_stream = None;
+                    mic_recovery.reset();
+                    mic_recovery_exhausted = false;
+                    mic_retry_at = None;
                     rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                 } else {
                     next_vad_tick = std::time::Instant::now() + vad_tick;
@@ -1638,6 +1647,11 @@ fn audio_thread_loop(
                 dev_ring.set_enabled(enabled);
                 dev_ring_len_samples.store(dev_ring.len() as u32, Ordering::Relaxed);
                 next_vad_tick = std::time::Instant::now() + vad_tick;
+                if enabled {
+                    mic_recovery.reset();
+                    mic_recovery_exhausted = false;
+                    mic_retry_at = None;
+                }
 
                 let stream_missing_or_dead = active_stream
                     .as_ref()
@@ -1673,6 +1687,9 @@ fn audio_thread_loop(
                 } else {
                     if !dev_ring_active && !vad_enabled && !manual_ptt_active {
                         active_stream = None;
+                        mic_recovery.reset();
+                        mic_recovery_exhausted = false;
+                        mic_retry_at = None;
                         recording.store(false, Ordering::Relaxed);
                         rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                     }
@@ -1733,7 +1750,14 @@ fn audio_thread_loop(
                 if normalized != selected_device {
                     selected_device = normalized;
                     mic_level_tracker.reset();
-                    if active_stream.is_some() {
+                    mic_recovery.reset();
+                    mic_recovery_exhausted = false;
+                    mic_retry_at = None;
+                    if active_stream.is_some()
+                        || manual_ptt_active
+                        || vad_enabled
+                        || dev_ring_active
+                    {
                         // Drop current stream before reopening on the newly selected microphone.
                         active_stream = None;
                         vad_chunker.reset();
@@ -1744,9 +1768,7 @@ fn audio_thread_loop(
                         ptt_pcm_16k.clear();
                         ptt_hpf_cache.reset();
                         buffer.lock().clear();
-                        mic_recovery.reset();
-                mic_recovery_exhausted = false;
-                        mic_retry_at = None;
+                        next_vad_tick = std::time::Instant::now() + vad_tick;
                         rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                         match start_input_stream(
                             selected_device.as_deref(),
