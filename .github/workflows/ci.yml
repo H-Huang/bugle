@@ -188,6 +188,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ort.pyke.io
+          key: ort-sys-macos-${{ hashFiles('Cargo.lock') }}
+      - name: Ensure cached ort-sys matches present ONNX Runtime libs
+        run: |
+          if ! find "${HOME}/Library/Caches/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
+            rm -rf target/debug/build/ort-sys-*
+          fi
       - name: Workspace Clippy (-D warnings)
         run: cargo cl-all
       - name: Workspace Unit, E2E & IPC Contract Tests
@@ -217,6 +227,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-sys-linux-${{ hashFiles('Cargo.lock') }}
+      - name: Ensure cached ort-sys matches present ONNX Runtime libs
+        run: |
+          if ! find "${HOME}/.cache/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
+            rm -rf target/debug/build/ort-sys-*
+          fi
       # Match `cargo t` (`--lib --tests`) on Linux/Windows so Clippy and Test share the exact
       # dependency/feature graph without recompiling unused bins/examples (`hud-llm-worker` llama.cpp CMake).
       # Full `--all-targets` Clippy runs on macOS, and full release binaries build in nightly-e2e + release.
@@ -254,6 +274,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/ort.pyke.io
+          key: ort-sys-windows-${{ hashFiles('Cargo.lock') }}
+      - name: Ensure cached ort-sys matches present ONNX Runtime libs
+        shell: pwsh
+        run: |
+          $ortDir = Join-Path $env:LOCALAPPDATA "ort.pyke.io"
+          $found = if (Test-Path $ortDir) { Get-ChildItem -Path $ortDir -Recurse -Filter "*onnxruntime*" -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
+          if (-not $found) {
+            Get-ChildItem -Path "target/debug/build/ort-sys-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+          }
       - name: Workspace Clippy (--lib --tests, -D warnings)
         run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
       - name: Workspace Unit, E2E & IPC Contract Tests

@@ -460,6 +460,7 @@ fn resolve_process_cwd(pid: u32) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[allow(dead_code)]
 fn resolve_process_cwd(_pid: u32) -> Option<String> {
     None
 }
