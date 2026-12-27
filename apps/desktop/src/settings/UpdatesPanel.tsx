@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   ArrowDownCircle,
@@ -93,6 +94,8 @@ export function UpdatesPanel({
   const [releasesError, setReleasesError] = useState<string | null>(null);
   const [includePrereleases, setIncludePrereleases] = useState(true);
   const [confirmTag, setConfirmTag] = useState<string | null>(null);
+  const releasesReqRef = useRef(0);
+  const didMountInitRef = useRef(false);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -126,29 +129,38 @@ export function UpdatesPanel({
     [updaterCfg.channel]
   );
 
-  const loadReleases = useCallback(
-    async (withPrereleases = includePrereleases) => {
-      setLoadingReleases(true);
-      setReleasesError(null);
-      try {
-        const list = await api.listAvailableReleases(withPrereleases);
+  const loadReleases = useCallback(async (withPrereleases: boolean) => {
+    const reqId = ++releasesReqRef.current;
+    setLoadingReleases(true);
+    setReleasesError(null);
+    try {
+      const list = await api.listAvailableReleases(withPrereleases);
+      if (reqId === releasesReqRef.current) {
         setReleases(list);
-      } catch (err) {
+      }
+    } catch (err) {
+      if (reqId === releasesReqRef.current) {
         setReleasesError(err instanceof Error ? err.message : String(err));
-      } finally {
+      }
+    } finally {
+      if (reqId === releasesReqRef.current) {
         setLoadingReleases(false);
       }
-    },
-    [includePrereleases]
-  );
+    }
+  }, []);
 
   useEffect(() => {
+    if (didMountInitRef.current) return;
+    didMountInitRef.current = true;
     void loadStatus();
-    void loadReleases(true);
+    void loadReleases(includePrereleases);
     if (autoCheckOnMount) {
       void handleCheck();
     }
-  }, [autoCheckOnMount, handleCheck, loadReleases, loadStatus]);
+    // Intentionally run once on mount so toggling prereleases or switching channels
+    // does not overwrite the checkbox filter or trigger duplicate update checks.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -514,12 +526,22 @@ export function UpdatesPanel({
                           No signed bundle
                         </span>
                       )}
-                      {rel.htmlUrl && (
+                      {rel.htmlUrl && rel.htmlUrl.startsWith("https://") && (
                         <a
                           href={rel.htmlUrl}
-                          target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           title="View release notes on GitHub"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            try {
+                              const parsed = new URL(rel.htmlUrl!);
+                              if (parsed.protocol === "https:") {
+                                void openUrl(parsed.toString()).catch(() => {});
+                              }
+                            } catch {
+                              // Ignore malformed external URL
+                            }
+                          }}
                           className="rounded p-1 text-slate-400 transition hover:bg-white/10 hover:text-slate-100"
                         >
                           <ExternalLink className="h-3 w-3" />

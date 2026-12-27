@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 export interface WavPlaybackControls {
   /** Key of the clip currently playing, or null when idle. */
@@ -85,5 +85,8 @@ export function useWavPlayback(): WavPlaybackControls {
 
   useEffect(() => stop, [stop]);
 
-  return { playingKey, play, toggle, stop };
+  return useMemo(
+    () => ({ playingKey, play, toggle, stop }),
+    [playingKey, play, toggle, stop]
+  );
 }

@@ -804,20 +804,7 @@ export default function App() {
                     return prev;
                   }
                   const combined = [...prev, evt.data];
-                  if (combined.length > 200) {
-                    const trimmed = combined.slice(-200);
-                    const keptIds = new Set(trimmed.map((s) => s.id));
-                    setFlaggedExcerpts((prevFlags) => {
-                      const nextFlags = prevFlags.filter((f) =>
-                        keptIds.has(f.segmentId)
-                      );
-                      return nextFlags.length === prevFlags.length
-                        ? prevFlags
-                        : nextFlags;
-                    });
-                    return trimmed;
-                  }
-                  return combined;
+                  return combined.length > 200 ? combined.slice(-200) : combined;
                 });
               }
               setCallInterim((prev) =>
@@ -1781,10 +1768,23 @@ export default function App() {
   }, []);
 
   const handleOpenUpdatesSettings = useCallback(() => {
+    markManualCompactOverrideRef.current();
     setCompact(false);
+    void api.setCompactMode(false).catch(() => {});
     setSettingsInitialTab("updates");
     setShowSettings(true);
   }, []);
+
+  // Keep flagged excerpts pruned to transcripts still present in the rolling 200-item window
+  // (pure effect outside setTranscripts updater so React StrictMode stays side-effect free).
+  useEffect(() => {
+    setFlaggedExcerpts((prevFlags) => {
+      if (prevFlags.length === 0) return prevFlags;
+      const keptIds = new Set(transcripts.map((s) => s.id));
+      const nextFlags = prevFlags.filter((f) => keptIds.has(f.segmentId));
+      return nextFlags.length === prevFlags.length ? prevFlags : nextFlags;
+    });
+  }, [transcripts]);
 
   useEffect(() => {
     let active = true;
@@ -2408,11 +2408,15 @@ export default function App() {
           if (!settings) return;
           const spec = getHudQuickToggleSpec(helpAction.settingId);
           if (!spec) return;
-          const updated = spec.apply(settings, helpAction.nextValue);
+          const prevSettings = settings;
+          const updated = spec.apply(prevSettings, helpAction.nextValue);
+          const seq = ++saveSettingsSeqRef.current;
           setSettings(updated);
           try {
             const saved = await api.updateSettings(updated);
-            setSettings(saved);
+            if (seq === saveSettingsSeqRef.current) {
+              setSettings(saved);
+            }
             const matchIds = Array.isArray(card.metadata?.hudHelpMatchIds)
               ? (card.metadata?.hudHelpMatchIds as string[])
               : [helpAction.settingId];
@@ -2452,7 +2456,9 @@ export default function App() {
               `${spec.label} turned ${helpAction.nextValue ? "on" : "off"}`
             );
           } catch (err) {
-            setSettings(settings);
+            if (seq === saveSettingsSeqRef.current) {
+              setSettings(prevSettings);
+            }
             notify(`Failed to update ${spec.label}: ${String(err)}`);
           }
           return;
@@ -2505,20 +2511,28 @@ export default function App() {
 
   const handleToggleSpeakAgentReplies = useCallback(async () => {
     if (!settings) return;
-    const next = !(settings.speakAgentReplies ?? false);
-    const updated: AppSettings = { ...settings, speakAgentReplies: next };
+    const prevSettings = settings;
+    const next = !(prevSettings.speakAgentReplies ?? false);
+    const updated: AppSettings = { ...prevSettings, speakAgentReplies: next };
+    const seq = ++saveSettingsSeqRef.current;
     setSettings(updated);
     if (!next) {
       setTtsSpeakingCardId(null);
     }
     try {
-      await api.updateSettings(updated);
+      const saved = await api.updateSettings(updated);
+      if (seq === saveSettingsSeqRef.current) {
+        setSettings(saved);
+      }
       notify(
         next
           ? "Voice replies ON — Ask HUD answers will be spoken aloud"
           : "Voice replies muted"
       );
     } catch (err) {
+      if (seq === saveSettingsSeqRef.current) {
+        setSettings(prevSettings);
+      }
       notify(`Failed to update voice reply setting: ${String(err)}`);
     }
   }, [settings, notify]);

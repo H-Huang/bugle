@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -68,21 +68,29 @@ export function AccountOptInCard({
   const [showPreviewDrawer, setShowPreviewDrawer] = useState(false);
   const [lastExportResult, setLastExportResult] =
     useState<TraceExportResult | null>(null);
+  const previewReqRef = useRef(0);
 
   const loadPreview = useCallback(async () => {
     if (typeof api.previewMyDataTraceExport !== "function") return;
+    const reqId = ++previewReqRef.current;
     setPreviewLoading(true);
     try {
       const next = await api.previewMyDataTraceExport();
-      setPreview(next);
+      if (reqId === previewReqRef.current) {
+        setPreview(next);
+      }
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : String(err ?? "Failed to preview trace export")
-      );
+      if (reqId === previewReqRef.current) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : String(err ?? "Failed to preview trace export")
+        );
+      }
     } finally {
-      setPreviewLoading(false);
+      if (reqId === previewReqRef.current) {
+        setPreviewLoading(false);
+      }
     }
   }, []);
 

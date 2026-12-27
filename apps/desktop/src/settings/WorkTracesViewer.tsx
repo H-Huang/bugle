@@ -166,11 +166,6 @@ export function WorkTracesViewer({
     []
   );
 
-  useEffect(() => {
-    setDetailsById({});
-    void loadEpisodes(shareFilter, debouncedSearch);
-  }, [loadEpisodes, shareFilter, debouncedSearch, refreshSignal]);
-
   const fetchEpisodeDetail = useCallback(async (episodeId: string) => {
     if (typeof api.getMyDataWorkEpisode !== "function") return;
     setLoadingDetailId(episodeId);
@@ -189,17 +184,19 @@ export function WorkTracesViewer({
     }
   }, []);
 
+  useEffect(() => {
+    void loadEpisodes(shareFilter, debouncedSearch);
+  }, [loadEpisodes, shareFilter, debouncedSearch, refreshSignal]);
+
   const handleToggleEpisode = useCallback(
     (episodeId: string) => {
-      setExpandedId((prev) => {
-        const next = prev === episodeId ? null : episodeId;
-        if (next && !(next in detailsById)) {
-          void fetchEpisodeDetail(next);
-        }
-        return next;
-      });
+      const next = expandedId === episodeId ? null : episodeId;
+      setExpandedId(next);
+      if (next && !(next in detailsById)) {
+        void fetchEpisodeDetail(next);
+      }
     },
-    [detailsById, fetchEpisodeDetail]
+    [detailsById, expandedId, fetchEpisodeDetail]
   );
 
   const handleSetShareState = useCallback(

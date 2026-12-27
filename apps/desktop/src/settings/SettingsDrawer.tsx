@@ -470,6 +470,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   >({});
   const [ownerTestCountdownSecs, setOwnerTestCountdownSecs] = useState(4);
   const ownerWavPlayback = useWavPlayback();
+  const playOwnerWav = ownerWavPlayback.play;
   const handleFinishOwnerVoiceTest = useCallback(async () => {
     if (ownerCaptureModeRef.current !== "test") return;
     ownerCaptureModeRef.current = "saving";
@@ -479,7 +480,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
       const res = await api.testOwnerVoiceMatch();
       setOwnerTestResult(res);
       if (res.playbackWavBase64) {
-        ownerWavPlayback.play(res.playbackWavBase64, "test");
+        playOwnerWav(res.playbackWavBase64, "test");
       }
     } catch (err) {
       setOwnerVoiceFeedback({
@@ -490,7 +491,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
       ownerCaptureModeRef.current = "idle";
       setOwnerCaptureMode("idle");
     }
-  }, [ownerWavPlayback]);
+  }, [playOwnerWav]);
   useEffect(() => {
     if (ownerCaptureMode !== "test") {
       setOwnerTestCountdownSecs(4);
