@@ -108,6 +108,15 @@ extern "C" {
         quality: f32,
         out_len: *mut usize,
     ) -> *mut u8;
+    fn hud_macos_encode_strided_rgba_jpeg(
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+        bytes_per_row: usize,
+        is_bgra: bool,
+        quality: f32,
+        out_len: *mut usize,
+    ) -> *mut u8;
     fn hud_ax_extract_focused_window(pid: i32, max_nodes: c_int, max_chars: c_int) -> *mut c_char;
     fn hud_ax_extract_app_windows(
         pid: i32,
@@ -535,6 +544,44 @@ pub fn macos_encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -
     let q = (quality as f32 / 100.0).clamp(0.1, 1.0);
     unsafe {
         let ptr = hud_macos_encode_rgb_jpeg(rgb.as_ptr(), width, height, q, &mut out_len);
+        if ptr.is_null() || out_len == 0 {
+            if !ptr.is_null() {
+                hud_free_bytes(ptr);
+            }
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, out_len).to_vec();
+        hud_free_bytes(ptr);
+        Some(bytes)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_encode_strided_rgba_jpeg(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_row: usize,
+    is_bgra: bool,
+    quality: u8,
+) -> Option<Vec<u8>> {
+    let min_row = (width as usize).checked_mul(4)?;
+    let expected = bytes_per_row.checked_mul(height as usize)?;
+    if width == 0 || height == 0 || bytes_per_row < min_row || pixels.len() < expected {
+        return None;
+    }
+    let mut out_len: usize = 0;
+    let q = (quality as f32 / 100.0).clamp(0.1, 1.0);
+    unsafe {
+        let ptr = hud_macos_encode_strided_rgba_jpeg(
+            pixels.as_ptr(),
+            width,
+            height,
+            bytes_per_row,
+            is_bgra,
+            q,
+            &mut out_len,
+        );
         if ptr.is_null() || out_len == 0 {
             if !ptr.is_null() {
                 hud_free_bytes(ptr);

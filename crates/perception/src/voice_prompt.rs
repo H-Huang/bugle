@@ -279,7 +279,10 @@ pub fn extract_rare_spoken_terms(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    for (idx, raw) in text.split_whitespace().enumerate() {
+    let mut prev_ended_sentence = true;
+    for raw in text.split_whitespace() {
+        let is_sentence_start = prev_ended_sentence;
+        prev_ended_sentence = raw.ends_with(['.', '?', '!']);
         let Some(tok) = clean_candidate_token(raw) else {
             continue;
         };
@@ -290,12 +293,6 @@ pub fn extract_rare_spoken_terms(text: &str) -> Vec<String> {
         if lower.len() < 3 || is_stopword(&lower) {
             continue;
         }
-
-        let is_sentence_start = idx == 0
-            || text
-                .split_whitespace()
-                .nth(idx.saturating_sub(1))
-                .is_some_and(|prev| prev.ends_with(['.', '?', '!']));
 
         let is_interesting = is_code_identifier(tok)
             || is_acronym(tok)

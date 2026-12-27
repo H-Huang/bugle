@@ -433,31 +433,64 @@ struct HRun {
 /// coverage so tiny green UI icons (like the encryption shield or mic icon) are ignored, while
 /// rounded corners or a name pill overlapping the bottom-left border are tolerated.
 pub fn detect_zoom_green_speaker_tiles(rgb: &[u8], width: u32, height: u32) -> Vec<TileRect> {
+    detect_zoom_green_speaker_tiles_strided(
+        rgb,
+        width,
+        height,
+        3,
+        (width as usize).saturating_mul(3),
+        false,
+    )
+}
+
+/// Single-pass strided variant of `detect_zoom_green_speaker_tiles` operating directly on
+/// packed RGB (`bpp=3`) or strided BGRA/RGBA (`bpp=4`) buffers with zero full-frame RGB copy
+/// and zero intermediate green-mask allocation.
+pub fn detect_zoom_green_speaker_tiles_strided(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bpp: usize,
+    row_stride: usize,
+    is_bgra: bool,
+) -> Vec<TileRect> {
     let w = width as usize;
     let h = height as usize;
-    if w < 100 || h < 50 || rgb.len() < w.saturating_mul(h).saturating_mul(3) {
+    if (bpp != 3 && bpp != 4) || w < 100 || h < 50 {
+        return Vec::new();
+    }
+    let Some(min_row) = w.checked_mul(bpp) else {
+        return Vec::new();
+    };
+    if row_stride < min_row {
+        return Vec::new();
+    }
+    let Some(required) = (h - 1).checked_mul(row_stride).and_then(|v| v.checked_add(min_row)) else {
+        return Vec::new();
+    };
+    if pixels.len() < required {
         return Vec::new();
     }
 
-    // Build a compact 1-byte green mask for fast run & coverage checks.
-    let mut mask = vec![0u8; w * h];
-    let (pixels, _) = rgb.as_chunks::<3>();
-    for (slot, px) in mask.iter_mut().zip(pixels) {
-        if is_zoom_active_green(px[0], px[1], px[2]) {
-            *slot = 1;
-        }
-    }
-
+    let (r_off, g_off, b_off) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
     let min_tile_w = (width / 10).max(90);
     let min_tile_h = (height / 10).max(50);
 
-    // 1. Find horizontal green runs (allowing small 2px gaps for anti-aliasing / rounded corners).
+    #[inline(always)]
+    fn pixel_is_green(row: &[u8], x: usize, bpp: usize, r_off: usize, g_off: usize, b_off: usize) -> bool {
+        let off = x * bpp;
+        is_zoom_active_green(row[off + r_off], row[off + g_off], row[off + b_off])
+    }
+
+    // 1. Find horizontal green runs directly from strided pixels (allowing small 3px gaps
+    //    for anti-aliasing / rounded corners).
     let mut raw_runs: Vec<HRun> = Vec::new();
     for y in 0..height {
-        let row = (y as usize) * w;
+        let row_start = (y as usize) * row_stride;
+        let row = &pixels[row_start..row_start + min_row];
         let mut x = 0u32;
         while x < width {
-            if mask[row + x as usize] == 0 {
+            if !pixel_is_green(row, x as usize, bpp, r_off, g_off, b_off) {
                 x += 1;
                 continue;
             }
@@ -465,7 +498,7 @@ pub fn detect_zoom_green_speaker_tiles(rgb: &[u8], width: u32, height: u32) -> V
             let mut last_green = x;
             let mut gap = 0u32;
             while x < width {
-                if mask[row + x as usize] != 0 {
+                if pixel_is_green(row, x as usize, bpp, r_off, g_off, b_off) {
                     last_green = x;
                     gap = 0;
                 } else {
@@ -517,8 +550,9 @@ pub fn detect_zoom_green_speaker_tiles(rgb: &[u8], width: u32, height: u32) -> V
         let x_hi = (x_center + 6).min(width - 1) as usize;
         let mut hits = 0u32;
         for y in y0..=y1 {
-            let row = (y as usize) * w;
-            if (x_lo..=x_hi).any(|xx| mask[row + xx] != 0) {
+            let row_start = (y as usize) * row_stride;
+            let row = &pixels[row_start..row_start + min_row];
+            if (x_lo..=x_hi).any(|xx| pixel_is_green(row, xx, bpp, r_off, g_off, b_off)) {
                 hits += 1;
             }
         }
@@ -600,9 +634,36 @@ pub fn crop_name_pill_rgb(
     height: u32,
     tile: TileRect,
 ) -> Option<(Vec<u8>, u32, u32)> {
+    crop_name_pill_strided(
+        rgb,
+        width,
+        height,
+        3,
+        (width as usize).checked_mul(3)?,
+        false,
+        tile,
+    )
+}
+
+/// Crops the bottom-left participant name-pill region directly from a strided RGB/BGRA/RGBA frame
+/// into an upscaled RGB24 buffer without converting the full window frame to RGB.
+pub fn crop_name_pill_strided(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bpp: usize,
+    row_stride: usize,
+    is_bgra: bool,
+    tile: TileRect,
+) -> Option<(Vec<u8>, u32, u32)> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || rgb.len() < w.saturating_mul(h).saturating_mul(3) {
+    if (bpp != 3 && bpp != 4) || w == 0 || h == 0 {
+        return None;
+    }
+    let min_row = w.checked_mul(bpp)?;
+    let required = (h - 1).checked_mul(row_stride)?.checked_add(min_row)?;
+    if row_stride < min_row || pixels.len() < required {
         return None;
     }
     // Inset slightly past the green border stroke; take bottom 22% (clamped 28..96px) and left 72%.
@@ -629,17 +690,23 @@ pub fn crop_name_pill_rgb(
         return None;
     }
 
-    let mut crop = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(cw, ch);
-    for cy in 0..ch {
-        let src_row = ((y0 + cy) as usize) * w;
-        for cx in 0..cw {
-            let src = (src_row + (x0 + cx) as usize) * 3;
-            crop.put_pixel(cx, cy, Rgb([rgb[src], rgb[src + 1], rgb[src + 2]]));
+    let (r_off, g_off, b_off) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
+    let mut raw_crop = vec![0u8; (cw as usize) * (ch as usize) * 3];
+    for cy in 0..ch as usize {
+        let src_row_start = ((y0 as usize) + cy) * row_stride + (x0 as usize) * bpp;
+        let dst_row = &mut raw_crop[cy * (cw as usize) * 3..(cy + 1) * (cw as usize) * 3];
+        for cx in 0..cw as usize {
+            let s = src_row_start + cx * bpp;
+            let d = cx * 3;
+            dst_row[d] = pixels[s + r_off];
+            dst_row[d + 1] = pixels[s + g_off];
+            dst_row[d + 2] = pixels[s + b_off];
         }
     }
 
     // Upscale compact crops so small white-on-dark Zoom name tags OCR crisply.
     if ch < 56 {
+        let crop = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(cw, ch, raw_crop)?;
         let scale = if ch < 32 { 3 } else { 2 };
         let resized = imageops::resize(
             &crop,
@@ -652,7 +719,7 @@ pub fn crop_name_pill_rgb(
         return Some((resized.into_raw(), rw, rh));
     }
 
-    Some((crop.into_raw(), cw, ch))
+    Some((raw_crop, cw, ch))
 }
 
 /// Encodes an RGB buffer as PNG bytes for Apple Vision OCR (`vision_ocr` / `DefaultOcrEngine`).
@@ -676,9 +743,41 @@ pub fn extract_speaker_from_visual_frame<F>(
 where
     F: Fn(&[u8]) -> Option<String>,
 {
-    let tiles = detect_zoom_green_speaker_tiles(rgb, width, height);
+    extract_speaker_from_strided_frame(
+        rgb,
+        width,
+        height,
+        3,
+        (width as usize).checked_mul(3)?,
+        false,
+        is_floating_window,
+        local_user_name,
+        ocr_fn,
+    )
+}
+
+/// Strided BGRA/RGBA/RGB version of `extract_speaker_from_visual_frame` that scans green borders
+/// and crops the tiny name pill directly without converting the full window frame to RGB.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_speaker_from_strided_frame<F>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bpp: usize,
+    row_stride: usize,
+    is_bgra: bool,
+    is_floating_window: bool,
+    local_user_name: Option<&str>,
+    ocr_fn: F,
+) -> Option<DetectedActiveSpeaker>
+where
+    F: Fn(&[u8]) -> Option<String>,
+{
+    let tiles =
+        detect_zoom_green_speaker_tiles_strided(pixels, width, height, bpp, row_stride, is_bgra);
     if tiles.len() == 1 {
-        let (pill_rgb, pw, ph) = crop_name_pill_rgb(rgb, width, height, tiles[0])?;
+        let (pill_rgb, pw, ph) =
+            crop_name_pill_strided(pixels, width, height, bpp, row_stride, is_bgra, tiles[0])?;
         let png = encode_rgb_png(&pill_rgb, pw, ph)?;
         let ocr_text = ocr_fn(&png)?;
         // Pick the cleanest non-chrome OCR line inside the bottom-left pill.
@@ -704,7 +803,10 @@ where
 
     // Compact audio-only floating strip ("zoom floating video window") showing "Talking: <Name>".
     if is_floating_window && height <= 140 && width >= 120 {
-        let png = encode_rgb_png(rgb, width, height)?;
+        let (rgb, rw, rh) = crate::capture::downsample_strided_pixels_to_rgb(
+            pixels, width, height, bpp, row_stride, is_bgra, 0,
+        );
+        let png = encode_rgb_png(&rgb, rw, rh)?;
         let ocr_text = ocr_fn(&png)?;
         for line in ocr_text.lines() {
             let lower = line.trim().to_lowercase();
@@ -820,38 +922,6 @@ impl MeetingSpeakerAutoLabeler {
     }
 }
 
-/// Converts a captured macOS BGRA/RGBA frame into a tightly packed RGB buffer.
-#[cfg(target_os = "macos")]
-fn frame_to_rgb(frame: &crate::macos_ffi::MacosRawDisplayFrame) -> Option<(Vec<u8>, u32, u32)> {
-    let w = frame.width() as usize;
-    let h = frame.height() as usize;
-    let bpr = frame.bytes_per_row();
-    let src = frame.as_bytes();
-    if w == 0 || h == 0 || bpr < w * 4 || src.len() < bpr * h {
-        return None;
-    }
-    let is_bgra = frame.is_bgra();
-    let mut rgb = vec![0u8; w * h * 3];
-    for y in 0..h {
-        let row = &src[y * bpr..y * bpr + w * 4];
-        let dst_row = &mut rgb[y * w * 3..(y + 1) * w * 3];
-        for x in 0..w {
-            let s = x * 4;
-            let d = x * 3;
-            if is_bgra {
-                dst_row[d] = row[s + 2];
-                dst_row[d + 1] = row[s + 1];
-                dst_row[d + 2] = row[s];
-            } else {
-                dst_row[d] = row[s];
-                dst_row[d + 1] = row[s + 1];
-                dst_row[d + 2] = row[s + 2];
-            }
-        }
-    }
-    Some((rgb, frame.width(), frame.height()))
-}
-
 /// Probes any active Zoom meeting window on macOS (AX first, per-window visual border + Vision OCR
 /// fallback). Returns `None` immediately when no Zoom meeting window is open.
 #[cfg(target_os = "macos")]
@@ -870,19 +940,19 @@ pub fn probe_zoom_active_speaker(local_user_name: Option<&str>) -> Option<Detect
         }
     }
 
-    // Tier 2: Per-window ScreenCaptureKit capture + green active-speaker border + Apple Vision OCR.
+    // Tier 2: Per-window ScreenCaptureKit capture + direct strided green border + Apple Vision OCR.
     for win in meeting_windows.into_iter().take(2) {
         let Some(frame) = crate::macos_ffi::macos_capture_window_bgra(win.window_id, 1280) else {
             continue;
         };
-        let Some((rgb, w, h)) = frame_to_rgb(&frame) else {
-            continue;
-        };
         let is_floating = is_zoom_floating_window_title(&win.title);
-        if let Some(speaker) = extract_speaker_from_visual_frame(
-            &rgb,
-            w,
-            h,
+        if let Some(speaker) = extract_speaker_from_strided_frame(
+            frame.as_bytes(),
+            frame.width(),
+            frame.height(),
+            4,
+            frame.bytes_per_row(),
+            frame.is_bgra(),
             is_floating,
             local_user_name,
             crate::macos_ffi::vision_ocr,
@@ -922,14 +992,14 @@ pub fn probe_window_visual_speaker(
         let Some(frame) = crate::macos_ffi::macos_capture_window_bgra(win.window_id, 1280) else {
             continue;
         };
-        let Some((rgb, w, h)) = frame_to_rgb(&frame) else {
-            continue;
-        };
         let is_floating = is_zoom_floating_window_title(&win.title);
-        if let Some(speaker) = extract_speaker_from_visual_frame(
-            &rgb,
-            w,
-            h,
+        if let Some(speaker) = extract_speaker_from_strided_frame(
+            frame.as_bytes(),
+            frame.width(),
+            frame.height(),
+            4,
+            frame.bytes_per_row(),
+            frame.is_bgra(),
             is_floating,
             local_user_name,
             crate::macos_ffi::vision_ocr,
@@ -1276,5 +1346,29 @@ mod tests {
         .expect("real Apple Vision OCR should read synthetic Zoom active speaker tile");
         assert_eq!(detected.name.to_uppercase(), "CAROL LEE");
         assert_eq!(detected.source, ActiveSpeakerSource::ZoomVisualBorderOcr);
+    }
+
+    #[test]
+    fn strided_bgra_zoom_tile_detection_and_pill_crop_match_rgb() {
+        let (rgb, w, h) = make_synthetic_zoom_gallery(&[2]);
+        let stride = (w as usize * 4) + 32;
+        let mut bgra = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let s = (y * w as usize + x) * 3;
+                let d = y * stride + x * 4;
+                bgra[d] = rgb[s + 2];
+                bgra[d + 1] = rgb[s + 1];
+                bgra[d + 2] = rgb[s];
+                bgra[d + 3] = 255;
+            }
+        }
+        let tiles_rgb = detect_zoom_green_speaker_tiles(&rgb, w, h);
+        let tiles_bgra = detect_zoom_green_speaker_tiles_strided(&bgra, w, h, 4, stride, true);
+        assert_eq!(tiles_bgra, tiles_rgb);
+        assert_eq!(tiles_bgra.len(), 1);
+        let pill_rgb = crop_name_pill_rgb(&rgb, w, h, tiles_rgb[0]).unwrap();
+        let pill_bgra = crop_name_pill_strided(&bgra, w, h, 4, stride, true, tiles_bgra[0]).unwrap();
+        assert_eq!(pill_bgra, pill_rgb);
     }
 }
