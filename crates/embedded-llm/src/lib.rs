@@ -426,59 +426,65 @@ pub fn evict_idle_embedded_llm_model(idle_after: Duration) -> bool {
     false
 }
 
-/// Resolves the `computer-hud-llm` worker binary path.
+/// Resolves the `bugle-llm` worker binary path (falling back to legacy `computer-hud-llm`).
 pub fn resolve_worker_binary() -> Result<PathBuf> {
-    let bin_name = if cfg!(target_os = "windows") {
-        "computer-hud-llm.exe"
+    let bin_names: &[&str] = if cfg!(target_os = "windows") {
+        &["bugle-llm.exe", "computer-hud-llm.exe"]
     } else {
-        "computer-hud-llm"
+        &["bugle-llm", "computer-hud-llm"]
     };
 
-    if let Ok(explicit) = std::env::var("COMPUTER_HUD_LLM_BIN") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Ok(p);
+    for env_key in ["BUGLE_LLM_BIN", "COMPUTER_HUD_LLM_BIN"] {
+        if let Ok(explicit) = std::env::var(env_key) {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Ok(p);
+                }
             }
         }
     }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
-            // When running inside `target/debug/deps/<test-binary>`, check `target/debug/`.
-            if dir.file_name().is_some_and(|n| n == "deps") {
-                if let Some(parent) = dir.parent() {
-                    let parent_bin = parent.join(bin_name);
-                    if parent_bin.is_file() {
-                        return Ok(parent_bin);
+            for bin_name in bin_names {
+                let sibling = dir.join(bin_name);
+                if sibling.is_file() {
+                    return Ok(sibling);
+                }
+                // When running inside `target/debug/deps/<test-binary>`, check `target/debug/`.
+                if dir.file_name().is_some_and(|n| n == "deps") {
+                    if let Some(parent) = dir.parent() {
+                        let parent_bin = parent.join(bin_name);
+                        if parent_bin.is_file() {
+                            return Ok(parent_bin);
+                        }
                     }
                 }
             }
         }
     }
 
-    // Dev workspace fallback: check target/{release,debug}/computer-hud-llm relative to crate root.
+    // Dev workspace fallback: check target/{release,debug}/bugle-llm relative to crate root.
     if let Some(workspace_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
     {
-        for target_dir in ["target", "target-check"] {
-            for profile in ["release", "debug"] {
-                let candidate = workspace_root.join(target_dir).join(profile).join(bin_name);
-                if candidate.is_file() {
-                    return Ok(candidate);
+        for bin_name in bin_names {
+            for target_dir in ["target", "target-check"] {
+                for profile in ["release", "debug"] {
+                    let candidate = workspace_root.join(target_dir).join(profile).join(bin_name);
+                    if candidate.is_file() {
+                        return Ok(candidate);
+                    }
                 }
             }
         }
     }
 
     // Final fallback: let OS resolve from PATH.
-    Ok(PathBuf::from(bin_name))
+    Ok(PathBuf::from(bin_names[0]))
 }
 
 fn spawn_worker_process() -> Result<WorkerProcess> {

@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug, crash, UI glitch, or dictation issue in Computer HUD
+description: Report a bug, crash, UI glitch, or dictation issue in Bugle
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -26,7 +26,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Open Computer HUD and focus ...
+        1. Open Bugle and focus ...
         2. Trigger ...
         3. Observe ...
     validations:

@@ -1,4 +1,4 @@
-//! Isolated `llama.cpp` inference worker (`computer-hud-llm`) for Computer HUD.
+//! Isolated `llama.cpp` inference worker (`bugle-llm`) for Bugle.
 //!
 //! Runs as a short-lived / idle-evicted child process communicating over newline-delimited
 //! JSON on stdin/stdout so:
@@ -1140,7 +1140,7 @@ fn main() -> Result<()> {
                         }
                     }
                     Err(err) => {
-                        eprintln!("computer-hud-llm: invalid command JSON: {err}");
+                        eprintln!("bugle-llm: invalid command JSON: {err}");
                     }
                 }
             }

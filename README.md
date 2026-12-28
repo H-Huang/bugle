@@ -85,8 +85,8 @@ pnpm install
 **macOS — install to `/Applications`:**
 ```bash
 pnpm build:macos:release
-cp -R "target/release/bundle/macos/Computer HUD.app" /Applications/
-open "/Applications/Computer HUD.app"
+cp -R "target/release/bundle/macos/Bugle.app" /Applications/
+open "/Applications/Bugle.app"
 ```
 
 **Windows / Linux — build an installer:**

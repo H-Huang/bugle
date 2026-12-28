@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Local dev server for the full Computer HUD public web presence:
+ * Local dev server for the full Bugle public web presence:
  *   - Landing page (`docs/`) at http://127.0.0.1:4173/computer-hud/ (with live reload)
  *   - Starlight documentation (`apps/docs/`) proxied at http://127.0.0.1:4173/computer-hud/guide/ (with Vite HMR)
  *
@@ -246,10 +246,10 @@ process.on("SIGTERM", shutdown);
 
 server.listen(PORT, HOST, () => {
   console.log(
-    `Computer HUD landing page: http://${HOST}:${PORT}${SITE_PREFIX}/`
+    `Bugle landing page: http://${HOST}:${PORT}${SITE_PREFIX}/`
   );
   console.log(
-    `Computer HUD docs (Astro): http://${HOST}:${PORT}${GUIDE_PREFIX}/`
+    `Bugle docs (Astro): http://${HOST}:${PORT}${GUIDE_PREFIX}/`
   );
   console.log(`Watching ${DOCS_DIR} + apps/docs/ (Ctrl+C to stop both)`);
 });

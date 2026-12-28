@@ -163,7 +163,27 @@ pub fn migrate_legacy_dir_under(parent: &Path) -> bool {
     false
 }
 
-/// Runs one-time legacy directory migration across config, local data, OS cache, and `~/.cache`.
+/// One-time migration helper for moving an existing legacy clips folder under `~/Documents`
+/// (e.g. `~/Documents/Computer HUD` -> `~/Documents/Bugle`) when `CLIPS_FOLDER_NAME` changes.
+pub fn migrate_legacy_clips_dir_under(parent: &Path) -> bool {
+    let target = parent.join(CLIPS_FOLDER_NAME);
+    if target.exists() {
+        return false;
+    }
+    for legacy in LEGACY_NAMES {
+        if legacy.eq_ignore_ascii_case(CLIPS_FOLDER_NAME) {
+            continue;
+        }
+        let legacy_path = parent.join(legacy);
+        if legacy_path.exists() && std::fs::rename(&legacy_path, &target).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs one-time legacy directory migration across config, local data, OS cache, `~/.cache`,
+/// and `~/Documents/<CLIPS_FOLDER_NAME>`.
 pub fn migrate_legacy_app_dirs() {
     if let Some(cfg) = dirs::config_dir() {
         let _ = migrate_legacy_dir_under(&cfg);
@@ -179,6 +199,9 @@ pub fn migrate_legacy_app_dirs() {
         if dot_cache.exists() {
             let _ = migrate_legacy_dir_under(&dot_cache);
         }
+    }
+    if let Some(docs) = dirs::document_dir() {
+        let _ = migrate_legacy_clips_dir_under(&docs);
     }
 }
 

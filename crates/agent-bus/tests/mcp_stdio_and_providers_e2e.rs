@@ -19,7 +19,7 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, Mutex};
 
 // ---------------------------------------------------------------------------
-// 1. Real `computer-hud-mcp` stdio binary E2E tests
+// 1. Real `bugle-mcp` stdio binary E2E tests
 // ---------------------------------------------------------------------------
 
 async fn read_json_line(
@@ -28,11 +28,11 @@ async fn read_json_line(
     let mut line = String::new();
     let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
         .await
-        .expect("timed out waiting for computer-hud-mcp stdout line")
+        .expect("timed out waiting for bugle-mcp stdout line")
         .expect("read stdout line");
-    assert!(n > 0, "computer-hud-mcp exited unexpectedly before replying");
+    assert!(n > 0, "bugle-mcp exited unexpectedly before replying");
     serde_json::from_str(line.trim())
-        .unwrap_or_else(|e| panic!("invalid JSON from computer-hud-mcp: {e}; raw={line:?}"))
+        .unwrap_or_else(|e| panic!("invalid JSON from bugle-mcp: {e}; raw={line:?}"))
 }
 
 #[tokio::test]
@@ -45,14 +45,14 @@ async fn mcp_stdio_binary_roundtrip_initialize_tools_push_card_and_parse_recover
 
     let (addr, server_handle) = start_local_server(0, state).await.expect("start server");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_computer-hud-mcp"))
-        .env("COMPUTER_HUD_PORT", addr.port().to_string())
-        .env("COMPUTER_HUD_MCP_TOKEN", token)
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bugle-mcp"))
+        .env("BUGLE_PORT", addr.port().to_string())
+        .env("BUGLE_MCP_TOKEN", token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn computer-hud-mcp");
+        .expect("spawn bugle-mcp");
 
     let mut stdin = child.stdin.take().expect("child stdin");
     let stdout = child.stdout.take().expect("child stdout");
@@ -104,7 +104,7 @@ async fn mcp_stdio_binary_roundtrip_initialize_tools_push_card_and_parse_recover
             "arguments": {
                 "id": "stdio-card-1",
                 "title": "Stdio Bridge OK",
-                "markdown": "Delivered via computer-hud-mcp"
+                "markdown": "Delivered via bugle-mcp"
             }
         }
     });
@@ -140,7 +140,7 @@ async fn mcp_stdio_binary_roundtrip_initialize_tools_push_card_and_parse_recover
         .await
         .expect("proxy exit timeout")
         .expect("wait child");
-    assert!(status.success(), "computer-hud-mcp exited with {status}");
+    assert!(status.success(), "bugle-mcp exited with {status}");
     server_handle.abort();
 }
 
@@ -153,14 +153,14 @@ async fn mcp_stdio_binary_surfaces_auth_and_offline_errors_as_jsonrpc() {
     let state = BusServerState::new("real-server-token".to_string(), store, cards, tx, None);
     let (addr, server_handle) = start_local_server(0, state).await.expect("start server");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_computer-hud-mcp"))
-        .env("COMPUTER_HUD_PORT", addr.port().to_string())
-        .env("COMPUTER_HUD_MCP_TOKEN", "wrong-token")
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bugle-mcp"))
+        .env("BUGLE_PORT", addr.port().to_string())
+        .env("BUGLE_MCP_TOKEN", "wrong-token")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn computer-hud-mcp");
+        .expect("spawn bugle-mcp");
 
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap());
@@ -187,9 +187,9 @@ async fn mcp_stdio_binary_surfaces_auth_and_offline_errors_as_jsonrpc() {
     let closed_port = ephemeral.local_addr().unwrap().port();
     drop(ephemeral);
 
-    let mut offline_child = Command::new(env!("CARGO_BIN_EXE_computer-hud-mcp"))
-        .env("COMPUTER_HUD_PORT", closed_port.to_string())
-        .env("COMPUTER_HUD_MCP_TOKEN", "any-token")
+    let mut offline_child = Command::new(env!("CARGO_BIN_EXE_bugle-mcp"))
+        .env("BUGLE_PORT", closed_port.to_string())
+        .env("BUGLE_MCP_TOKEN", "any-token")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

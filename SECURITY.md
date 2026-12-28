@@ -2,7 +2,7 @@
 
 ## Local-First Architecture & Data Handling
 
-Computer HUD is designed to run locally on your machine:
+Bugle is designed to run locally on your machine:
 
 - **Screen & Audio Processing:** Local OCR (Apple Vision / platform OCR), local speech-to-text (`whisper.cpp`), Silero VAD, and CoreML speaker diarization run on-device. Data is only sent to third-party LLM/STT APIs when you explicitly configure and invoke a cloud provider.
 - **Privacy Guard:** Password managers, sensitive windows, and user-defined blocklists are excluded from screen capture, OCR, and memory indexing.
@@ -12,7 +12,7 @@ Computer HUD is designed to run locally on your machine:
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in Computer HUD, please report it privately rather than opening a public issue:
+If you discover a security vulnerability in Bugle, please report it privately rather than opening a public issue:
 
 - Use **GitHub Security Advisories** ("Report a vulnerability") on this repository.
 - Include a clear description of the issue, steps to reproduce, and any relevant platform details (OS version, build mode).
