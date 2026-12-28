@@ -1068,15 +1068,16 @@ mod tests {
     #[test]
     fn single_transient_spike_does_not_crush_agc_speech_gain_while_sustained_loud_speech_stays_capped()
     {
-        // 4s quiet close-mic speech (~0.004 RMS) with 1s quiet room floor (~0.0001 RMS) and one
-        // isolated 20ms click/plosive spike (0.30 amplitude, ~12x louder than speech).
+        // 3.5s quiet close-mic speech (~0.004 RMS) with 1.5s quiet room floor (~0.0001 RMS, >20%
+        // of clip so p20 estimates the room floor) and one isolated 20ms click/plosive spike (0.30
+        // amplitude, ~12x louder than speech).
         // Previously `peak_cap = 0.45 / 0.30 = 1.5x` crushed the whole window to ~0.006 RMS;
         // percentile peak capping must lift speech cleanly while soft-limiting the isolated spike.
         let mut quiet_with_spike = Vec::with_capacity(80_000);
         for i in 0..80_000 {
             let t = i as f32 / 16_000.0;
             let s = (2.0 * std::f32::consts::PI * 360.0 * t).sin();
-            let amp = if i < 16_000 {
+            let amp = if i < 24_000 {
                 0.00015
             } else if (40_000..40_320).contains(&i) {
                 0.30 // single 20ms transient spike
