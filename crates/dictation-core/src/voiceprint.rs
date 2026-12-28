@@ -419,41 +419,28 @@ pub fn compute_kaldi_fbank_80(pcm_16k: &[f32], target_frames: usize) -> Option<V
         return None;
     }
 
-    // 1. Scan 80-sample sub-blocks once (FRAME_LEN = 400 = 5 * 80, HOP_LEN = 160 = 2 * 80)
-    //    so each sample is sanitized and squared once instead of 2.5x across overlapping frames.
-    const SUB_LEN: usize = 80;
-    const SUBS_PER_FRAME: usize = FRAME_LEN / SUB_LEN; // 5
-    const SUBS_PER_HOP: usize = HOP_LEN / SUB_LEN; // 2
-    let num_total_frames = (pcm_16k.len() - FRAME_LEN) / HOP_LEN + 1;
-    let num_subs = (num_total_frames - 1) * SUBS_PER_HOP + SUBS_PER_FRAME;
-    let mut sub_sq = Vec::with_capacity(num_subs);
-    for sub in 0..num_subs {
-        let base = sub * SUB_LEN;
-        let mut s_sq = 0.0f32;
-        for &s in &pcm_16k[base..base + SUB_LEN] {
-            let c = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
-            s_sq += c * c;
-        }
-        sub_sq.push(s_sq);
-    }
-
-    let mut frame_rms: Vec<(usize, f32)> = Vec::with_capacity(num_total_frames);
+    // 1. Scan frames for peak RMS so we keep voiced/active speech and drop dead silence.
+    let mut active_starts: Vec<usize> = Vec::new();
+    let mut frame_rms: Vec<(usize, f32)> = Vec::new();
     let mut max_rms = 0.0f32;
-    let inv_frame_len = 1.0 / (FRAME_LEN as f32);
-    for f in 0..num_total_frames {
-        let sb = f * SUBS_PER_HOP;
-        let sum_sq = sub_sq[sb] + sub_sq[sb + 1] + sub_sq[sb + 2] + sub_sq[sb + 3] + sub_sq[sb + 4];
-        let r = (sum_sq * inv_frame_len).sqrt();
+    let mut pos = 0usize;
+    while pos + FRAME_LEN <= pcm_16k.len() {
+        let mut sum_sq = 0.0f32;
+        for &s in &pcm_16k[pos..pos + FRAME_LEN] {
+            let c = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            sum_sq += c * c;
+        }
+        let r = (sum_sq / FRAME_LEN as f32).sqrt();
         if r > max_rms {
             max_rms = r;
         }
-        frame_rms.push((f * HOP_LEN, r));
+        frame_rms.push((pos, r));
+        pos += HOP_LEN;
     }
     if max_rms < 0.003 || frame_rms.is_empty() {
         return None;
     }
     let gate = (max_rms * 0.10).max(0.002);
-    let mut active_starts: Vec<usize> = Vec::with_capacity(num_total_frames);
     for (start, r) in frame_rms {
         if r >= gate {
             active_starts.push(start);
@@ -474,15 +461,12 @@ pub fn compute_kaldi_fbank_80(pcm_16k: &[f32], target_frames: usize) -> Option<V
         &active_starts
     };
 
-    // 2-3. Cached Povey window (hann^0.85), flat contiguous Kaldi 80-band triangular Mel
-    //      filterbank (20..8000 Hz), and 256-point complex + real-unpack twiddle tables.
+    // 2-3. Cached Povey window (hann^0.85), contiguous Kaldi 80-band triangular Mel filterbank
+    //      (20..8000 Hz), and 256-point complex + real-unpack twiddle tables for 512-pt real FFT.
     const HALF_FFT: usize = FFT_SIZE / 2; // 256
     struct KaldiFbankTables {
         window: [f32; FRAME_LEN],
-        /// `(start_bin, weights_offset, weights_len)` for each of the 80 Mel bands.
-        filter_meta: [(u16, u16, u16); KALDI_FBANK_BINS],
-        /// Single contiguous L1-resident weight buffer (eliminates 80 Vec pointer chases/frame).
-        filter_weights: Vec<f32>,
+        filters: Vec<(usize, Vec<f32>)>,
     }
     static TABLES: OnceLock<KaldiFbankTables> = OnceLock::new();
     let tables = TABLES.get_or_init(|| {
@@ -499,44 +483,34 @@ pub fn compute_kaldi_fbank_80(pcm_16k: &[f32], target_frames: usize) -> Option<V
         let mel_delta = (mel_high - mel_low) / (KALDI_FBANK_BINS as f32 + 1.0);
         let bin_hz = SAMPLE_RATE / (FFT_SIZE as f32);
 
-        let mut filter_meta = [(0u16, 0u16, 0u16); KALDI_FBANK_BINS];
-        let mut filter_weights = Vec::with_capacity(512);
-        for (b, meta_slot) in filter_meta.iter_mut().enumerate() {
-            let left_mel = mel_low + (b as f32) * mel_delta;
-            let center_mel = mel_low + ((b + 1) as f32) * mel_delta;
-            let right_mel = mel_low + ((b + 2) as f32) * mel_delta;
-            let mut start_bin = None;
-            let weights_offset = filter_weights.len();
-            for bin in 0..FFT_BINS {
-                let m = kaldi_mel(bin as f32 * bin_hz);
-                let up = (m - left_mel) / (center_mel - left_mel);
-                let down = (right_mel - m) / (right_mel - center_mel);
-                let w = up.min(down);
-                if w > 0.0 {
-                    if start_bin.is_none() {
-                        start_bin = Some(bin);
+        let filters: Vec<(usize, Vec<f32>)> = (0..KALDI_FBANK_BINS)
+            .map(|b| {
+                let left_mel = mel_low + (b as f32) * mel_delta;
+                let center_mel = mel_low + ((b + 1) as f32) * mel_delta;
+                let right_mel = mel_low + ((b + 2) as f32) * mel_delta;
+                let mut start_bin = None;
+                let mut weights = Vec::new();
+                for bin in 0..FFT_BINS {
+                    let m = kaldi_mel(bin as f32 * bin_hz);
+                    let up = (m - left_mel) / (center_mel - left_mel);
+                    let down = (right_mel - m) / (right_mel - center_mel);
+                    let w = up.min(down);
+                    if w > 0.0 {
+                        if start_bin.is_none() {
+                            start_bin = Some(bin);
+                        }
+                        weights.push(w);
                     }
-                    filter_weights.push(w);
                 }
-            }
-            let weights_len = filter_weights.len() - weights_offset;
-            *meta_slot = (
-                start_bin.unwrap_or(0) as u16,
-                weights_offset as u16,
-                weights_len as u16,
-            );
-        }
+                (start_bin.unwrap_or(0), weights)
+            })
+            .collect();
 
-        KaldiFbankTables {
-            window,
-            filter_meta,
-            filter_weights,
-        }
+        KaldiFbankTables { window, filters }
     });
     let fft_tables = real_fft_512_tables();
     let window = &tables.window;
-    let filter_meta = &tables.filter_meta;
-    let filter_weights = &tables.filter_weights;
+    let filters = &tables.filters;
 
     // 4. Extract log-Mel energies for each active frame (scale utterance to nominal 0.15 RMS so
     //    quiet recordings match VoxCeleb/3D-Speaker training levels and never hit the log floor).
@@ -544,7 +518,6 @@ pub fn compute_kaldi_fbank_80(pcm_16k: &[f32], target_frames: usize) -> Option<V
     let num_frames = active_slice.len();
     let mut raw_feats = vec![0.0f32; num_frames * KALDI_FBANK_BINS];
     let mut bin_means = [0.0f64; KALDI_FBANK_BINS];
-    let mut scaled = [0.0f32; FRAME_LEN];
     let mut framed = [0.0f32; FFT_SIZE];
     let mut fft_re = [0.0f32; HALF_FFT];
     let mut fft_im = [0.0f32; HALF_FFT];
@@ -552,26 +525,27 @@ pub fn compute_kaldi_fbank_80(pcm_16k: &[f32], target_frames: usize) -> Option<V
 
     for (t, &start) in active_slice.iter().enumerate() {
         let slice = &pcm_16k[start..start + FRAME_LEN];
-        // Sanitize + scale once into `scaled` while computing DC offset (Kaldi remove_dc_offset=True).
+        // Remove DC offset (Kaldi remove_dc_offset=True)
         let mut dc = 0.0f32;
-        for (dst, &s) in scaled.iter_mut().zip(slice.iter()) {
-            let v = if s.is_finite() {
+        for &s in slice {
+            dc += if s.is_finite() {
                 s.clamp(-1.0, 1.0) * gain_scale
             } else {
                 0.0
             };
-            *dst = v;
-            dc += v;
         }
-        dc *= inv_frame_len;
+        dc /= FRAME_LEN as f32;
 
         // Pre-emphasis (0.97) + Povey window
-        let first = scaled[0] - dc;
-        framed[0] = (first - 0.97 * first) * window[0];
-        let mut prev = first;
-        for i in 1..FRAME_LEN {
-            let cur = scaled[i] - dc;
-            framed[i] = (cur - 0.97 * prev) * window[i];
+        let mut prev = 0.0f32;
+        for i in 0..FRAME_LEN {
+            let cur = (if slice[i].is_finite() {
+                slice[i].clamp(-1.0, 1.0) * gain_scale
+            } else {
+                0.0
+            }) - dc;
+            let pre = if i == 0 { cur - 0.97 * cur } else { cur - 0.97 * prev };
+            framed[i] = pre * window[i];
             prev = cur;
         }
         framed[FRAME_LEN..FFT_SIZE].fill(0.0);
@@ -585,12 +559,8 @@ pub fn compute_kaldi_fbank_80(pcm_16k: &[f32], target_frames: usize) -> Option<V
         );
 
         let row = &mut raw_feats[t * KALDI_FBANK_BINS..(t + 1) * KALDI_FBANK_BINS];
-        for (b, &(start_bin, w_off, w_len)) in filter_meta.iter().enumerate() {
-            let sb = start_bin as usize;
-            let wo = w_off as usize;
-            let wl = w_len as usize;
-            let spec_slice = &power_spec[sb..sb + wl];
-            let weights = &filter_weights[wo..wo + wl];
+        for (b, (start_bin, weights)) in filters.iter().enumerate() {
+            let spec_slice = &power_spec[*start_bin..*start_bin + weights.len()];
             let mut e = 0.0f32;
             for (&p, &w) in spec_slice.iter().zip(weights.iter()) {
                 e += p * w;
@@ -647,10 +617,7 @@ pub fn compute_kaldi_fbank_80(pcm_16k: &[f32], target_frames: usize) -> Option<V
 
 struct RealFft512Tables {
     bit_rev: [u16; FFT_SIZE / 2],
-    /// Flat contiguous twiddles for stages `len = 8, 16, 32, 64, 128, 256` (`half = 4, 8, 16, 32, 64, 128`).
-    /// Sum of half lengths = 4 + 8 + 16 + 32 + 64 + 128 = 252.
-    twiddle_re: [f32; 252],
-    twiddle_im: [f32; 252],
+    stage_twiddles: Vec<(Vec<f32>, Vec<f32>)>,
     unpack_re: [f32; FFT_SIZE / 2],
     unpack_im: [f32; FFT_SIZE / 2],
 }
@@ -665,19 +632,19 @@ fn real_fft_512_tables() -> &'static RealFft512Tables {
             *slot = (i.reverse_bits() >> (usize::BITS - bits)) as u16;
         }
 
-        let mut twiddle_re = [0.0f32; 252];
-        let mut twiddle_im = [0.0f32; 252];
-        let mut off = 0usize;
-        let mut len = 8usize;
+        let mut stage_twiddles = Vec::new();
+        let mut len = 2usize;
         while len <= HALF_FFT {
             let half = len >> 1;
+            let mut wr = Vec::with_capacity(half);
+            let mut wi = Vec::with_capacity(half);
             let base = -2.0 * PI / (len as f32);
             for k in 0..half {
                 let angle = base * (k as f32);
-                twiddle_re[off + k] = angle.cos();
-                twiddle_im[off + k] = angle.sin();
+                wr.push(angle.cos());
+                wi.push(angle.sin());
             }
-            off += half;
+            stage_twiddles.push((wr, wi));
             len <<= 1;
         }
 
@@ -691,8 +658,7 @@ fn real_fft_512_tables() -> &'static RealFft512Tables {
 
         RealFft512Tables {
             bit_rev,
-            twiddle_re,
-            twiddle_im,
+            stage_twiddles,
             unpack_re,
             unpack_im,
         }
@@ -714,72 +680,27 @@ fn real_fft_512_power_spectrum(
         fft_im[r] = framed[2 * i + 1];
     }
 
-    // Specialized stage 1 (`len = 2`, `half = 1`, `w = (1, 0)`): zero multiplies.
-    let mut blk = 0usize;
-    while blk < HALF_FFT {
-        let u_re = fft_re[blk];
-        let u_im = fft_im[blk];
-        let t_re = fft_re[blk + 1];
-        let t_im = fft_im[blk + 1];
-        fft_re[blk] = u_re + t_re;
-        fft_im[blk] = u_im + t_im;
-        fft_re[blk + 1] = u_re - t_re;
-        fft_im[blk + 1] = u_im - t_im;
-        blk += 2;
-    }
-
-    // Specialized stage 2 (`len = 4`, `half = 2`, `w[0] = (1, 0)`, `w[1] = (0, -1)`): zero multiplies.
-    blk = 0;
-    while blk < HALF_FFT {
-        let u0_re = fft_re[blk];
-        let u0_im = fft_im[blk];
-        let t0_re = fft_re[blk + 2];
-        let t0_im = fft_im[blk + 2];
-        fft_re[blk] = u0_re + t0_re;
-        fft_im[blk] = u0_im + t0_im;
-        fft_re[blk + 2] = u0_re - t0_re;
-        fft_im[blk + 2] = u0_im - t0_im;
-
-        let u1_re = fft_re[blk + 1];
-        let u1_im = fft_im[blk + 1];
-        // Multiply `(re, im)` by `-i` => `(im, -re)`.
-        let t1_re = fft_im[blk + 3];
-        let t1_im = -fft_re[blk + 3];
-        fft_re[blk + 1] = u1_re + t1_re;
-        fft_im[blk + 1] = u1_im + t1_im;
-        fft_re[blk + 3] = u1_re - t1_re;
-        fft_im[blk + 3] = u1_im - t1_im;
-        blk += 4;
-    }
-
-    // Stages `len = 8, 16, 32, 64, 128, 256` with flat contiguous slices (auto-vectorizable NEON).
-    let mut off = 0usize;
-    let mut len = 8usize;
-    while len <= HALF_FFT {
+    let mut len = 2usize;
+    for (wr, wi) in &tables.stage_twiddles {
         let half = len >> 1;
-        let wr = &tables.twiddle_re[off..off + half];
-        let wi = &tables.twiddle_im[off..off + half];
         let mut blk = 0usize;
         while blk < HALF_FFT {
-            let (re_lo, re_hi) = fft_re[blk..blk + len].split_at_mut(half);
-            let (im_lo, im_hi) = fft_im[blk..blk + len].split_at_mut(half);
             for k in 0..half {
+                let i0 = blk + k;
+                let i1 = i0 + half;
                 let w_re = wr[k];
                 let w_im = wi[k];
-                let hi_re = re_hi[k];
-                let hi_im = im_hi[k];
-                let t_re = w_re * hi_re - w_im * hi_im;
-                let t_im = w_re * hi_im + w_im * hi_re;
-                let u_re = re_lo[k];
-                let u_im = im_lo[k];
-                re_lo[k] = u_re + t_re;
-                im_lo[k] = u_im + t_im;
-                re_hi[k] = u_re - t_re;
-                im_hi[k] = u_im - t_im;
+                let t_re = w_re * fft_re[i1] - w_im * fft_im[i1];
+                let t_im = w_re * fft_im[i1] + w_im * fft_re[i1];
+                let u_re = fft_re[i0];
+                let u_im = fft_im[i0];
+                fft_re[i0] = u_re + t_re;
+                fft_im[i0] = u_im + t_im;
+                fft_re[i1] = u_re - t_re;
+                fft_im[i1] = u_im - t_im;
             }
             blk += len;
         }
-        off += half;
         len <<= 1;
     }
 
