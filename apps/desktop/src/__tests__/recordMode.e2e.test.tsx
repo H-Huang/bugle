@@ -810,4 +810,59 @@ describe("Record Mode End-to-End UI Workflows", () => {
       screen.getByText(/1 flagged excerpt attached to your next question/i)
     ).toBeInTheDocument();
   });
+
+  it("auto-focuses lazy MishearReportComposer on open (closing on Escape) and preserves expanded tail row draft when a new section arrives", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("tail-1", 0, "Initial discussion about raft snapshots.", {
+        speakerId: "spk-1",
+        speakerLabel: "Speaker 1",
+        speakerColor: 0,
+      }),
+    });
+    const firstRow = await screen.findByText("Initial discussion about raft snapshots.");
+
+    // Open MishearReportComposer -> auto-focuses excerpt input on mount and closes on Escape
+    const bugBtns = screen.getAllByRole("button", {
+      name: "Report misheard audio to watcher",
+    });
+    await user.click(bugBtns[0]);
+    const excerptInput = await screen.findByLabelText("Misheard word or phrase");
+    await waitFor(() => {
+      expect(excerptInput).toHaveFocus();
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByTestId("record-mishear-composer")).not.toBeInTheDocument();
+    });
+
+    // Click the tail finalized row to expand InlineExcerptActions and type an unsent draft
+    await user.click(firstRow);
+    const draftInput = await screen.findByPlaceholderText(
+      /Ask, critique, or type an instruction/i
+    );
+    await user.type(draftInput, "Compare snapshot compaction costs");
+    expect(draftInput).toHaveValue("Compare snapshot compaction costs");
+
+    // A new finalized section arrives from another speaker (moving tail-1 out of the last slot):
+    // tail-1 MUST stay mounted and keep its local draft intact.
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("tail-2", 6_000, "Follow-up point about WAL replay.", {
+        speaker: "user",
+        source: "vad",
+        speakerId: "you",
+        speakerLabel: "You",
+        speakerColor: null,
+      }),
+    });
+    await screen.findByText("Follow-up point about WAL replay.");
+    expect(
+      screen.getByPlaceholderText(/Ask, critique, or type an instruction/i)
+    ).toHaveValue("Compare snapshot compaction costs");
+  });
 });
