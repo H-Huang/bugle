@@ -5,7 +5,7 @@ pub mod redact;
 pub use attention::{
     is_safe_attention_url, sanitize_attention_request, AttentionAutoResolve, AttentionFocusTarget,
     AttentionItem, AttentionPriority, AttentionQueueSnapshot, AttentionQueueState,
-    AttentionReplyTarget, PushAttentionItemRequest, MAX_ATTENTION_ITEMS,
+    PushAttentionItemRequest, MAX_ATTENTION_ITEMS,
 };
 
 use chrono::{DateTime, Utc};
@@ -939,6 +939,14 @@ fn default_toggle_voice_mute_hotkey() -> String {
     "Alt+Shift+M".to_string()
 }
 
+fn default_next_attention_item_hotkey() -> String {
+    "Alt+Shift+N".to_string()
+}
+
+fn default_toggle_auto_next_hotkey() -> String {
+    "Alt+Shift+A".to_string()
+}
+
 fn default_dev_recorder_enabled() -> bool {
     cfg!(debug_assertions)
 }
@@ -1072,6 +1080,10 @@ pub struct HotkeyConfig {
     pub toggle_stealth: String,
     #[serde(default = "default_toggle_voice_mute_hotkey")]
     pub toggle_voice_mute: String,
+    #[serde(default = "default_next_attention_item_hotkey")]
+    pub next_attention_item: String,
+    #[serde(default = "default_toggle_auto_next_hotkey")]
+    pub toggle_auto_next: String,
 }
 
 impl Default for HotkeyConfig {
@@ -1092,6 +1104,8 @@ impl Default for HotkeyConfig {
             flag_issue: default_flag_issue_hotkey(),
             toggle_stealth: default_toggle_stealth_hotkey(),
             toggle_voice_mute: default_toggle_voice_mute_hotkey(),
+            next_attention_item: default_next_attention_item_hotkey(),
+            toggle_auto_next: default_toggle_auto_next_hotkey(),
         }
     }
 }
@@ -1873,6 +1887,11 @@ pub struct AppSettings {
     /// IDs of built-in or declarative app adapters explicitly disabled by the user.
     #[serde(default)]
     pub disabled_adapters: Vec<String>,
+    /// Canonical app/site scopes (e.g. `"orca"`, `"antigravity"`, `"cursor"`, `"claude.ai"`)
+    /// where within-app Attention Queue `Auto-next` has been turned OFF by the user.
+    /// Empty = default ON for every app (opt-out per app).
+    #[serde(default)]
+    pub attention_auto_next_disabled_apps: Vec<String>,
     /// Whether the conversational first-run welcome flow has been completed or skipped.
     /// Defaults to `true` when deserializing existing settings files that predate this field,
     /// and `false` for brand-new installs (`AppSettings::default()`).
@@ -2288,6 +2307,7 @@ impl Default for AppSettings {
             enabled_adapters: Vec::new(),
             approved_adapter_hashes: HashMap::new(),
             disabled_adapters: Vec::new(),
+            attention_auto_next_disabled_apps: Vec::new(),
             onboarding_completed: false,
             speak_agent_replies: false,
             hud_window_size: HudWindowSizePreset::Standard,

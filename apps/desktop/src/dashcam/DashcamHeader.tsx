@@ -100,6 +100,7 @@ export interface DashcamToolRailProps {
     modeInput: string;
     modeCall: string;
     toggleVoiceMute: string;
+    toggleQueue?: string;
     saveClip: string;
   };
   saveMenuOpen?: boolean;
@@ -509,12 +510,12 @@ export const DashcamToolRail = memo(function DashcamToolRail({
           }
           title={
             attentionCount > 0
-              ? `${attentionCount} item${attentionCount === 1 ? "" : "s"} waiting — click to ${attentionOpen ? "hide" : "open"} Attention Queue`
+              ? `${attentionCount} item${attentionCount === 1 ? "" : "s"} waiting — click to ${attentionOpen ? "hide" : "open"} Attention Queue${hotkeyLabels.toggleQueue ? ` (${hotkeyLabels.toggleQueue})` : ""}`
               : attentionActiveWatches > 0
-                ? `Watching ${attentionActiveWatches} background thread${attentionActiveWatches === 1 ? "" : "s"} — click to open Attention Queue`
+                ? `Watching ${attentionActiveWatches} background thread${attentionActiveWatches === 1 ? "" : "s"} — click to open Attention Queue${hotkeyLabels.toggleQueue ? ` (${hotkeyLabels.toggleQueue})` : ""}`
                 : attentionOpen
-                  ? "Hide Attention Queue backlog"
-                  : "Open Attention Queue backlog"
+                  ? `Hide Attention Queue backlog${hotkeyLabels.toggleQueue ? ` (${hotkeyLabels.toggleQueue})` : ""}`
+                  : `Open Attention Queue backlog${hotkeyLabels.toggleQueue ? ` (${hotkeyLabels.toggleQueue})` : ""}`
           }
           className={`${utilityTileBase} ${
             attentionOpen
@@ -534,6 +535,14 @@ export const DashcamToolRail = memo(function DashcamToolRail({
         >
           <Inbox className="h-3.5 w-3.5 shrink-0" />
           <span className="text-[8px] tracking-tight">Queue</span>
+          {shortcutBadgesVisible && hotkeyLabels.toggleQueue && (
+            <Keycap
+              label={hotkeyLabels.toggleQueue}
+              size="xs"
+              tone={attentionOpen || attentionCount > 0 ? "amber" : "neutral"}
+              className="mt-0.5"
+            />
+          )}
           {attentionCount > 0 ? (
             <span
               data-testid="rail-attention-count-badge"

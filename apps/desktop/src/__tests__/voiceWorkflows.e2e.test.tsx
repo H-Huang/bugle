@@ -618,7 +618,8 @@ describe("Voice, Compact Pill & PromptBar End-to-End UI Workflows", () => {
     const firstRow = firstDraft.closest("[data-segment-id]") as HTMLElement;
     expect(firstRow.getAttribute("data-segment-id")).toBe("interim-system");
     // Standalone interim typography matches finalized cards 1:1 (no height jump on confirm)
-    expect(firstDraft.className).toContain("text-[12.5px]");
+    expect(firstDraft.className).toContain("text-[12px]");
+    expect(firstDraft.className).toContain("leading-[1.45]");
 
     // 2. As the same utterance grows to 10 words (which would lower estimated silence below 3s),
     //    it MUST stay latched in the standalone card instead of teleporting back inline!

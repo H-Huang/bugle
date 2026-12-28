@@ -93,14 +93,142 @@ struct CompiledAlias {
     term: String,
 }
 
+/// Unambiguous modern developer & AI proper nouns that Whisper's pre-2023 tokenizer routinely
+/// splits, lowercases, or voices-assimilates (`"chat gpt"` / `"ChadGBT"` -> `"ChatGPT"`,
+/// `"anti-gravity"` -> `"Antigravity"`, `"gitlab"` -> `"GitLab"`, `"claude"` -> `"Claude"`).
+///
+/// Every entry MUST be a genuine non-common technical identifier (never an everyday English
+/// word like `"whisper"` or `"agent"`) so default normalization carries zero prose-rewrite risk.
+pub const BUILTIN_TECH_VOCABULARY: &[&str] = &[
+    "Anthropic",
+    "Antigravity",
+    "ChatGPT",
+    "Claude",
+    "Codex",
+    "CoreML",
+    "Datadog",
+    "FastAPI",
+    "GitHub",
+    "GitLab",
+    "GraphQL",
+    "iOS",
+    "JavaScript",
+    "Kubernetes",
+    "macOS",
+    "Next.js",
+    "Node.js",
+    "NumPy",
+    "OAuth",
+    "ONNX",
+    "OpenAI",
+    "PostgreSQL",
+    "pytest",
+    "PyTorch",
+    "Qwen",
+    "SciPy",
+    "SQLite",
+    "Tauri",
+    "TypeScript",
+    "VSCode",
+    "WebSocket",
+    "Xcode",
+];
+
+/// Returns `true` when `term` is unmistakably a structural technical identifier — CamelCase /
+/// internal uppercase (`GitLab`, `ChatGPT`, `macOS`), a non-common all-caps acronym (`GPU`,
+/// `ONNX`, `MCP`), or an identifier with digits/code punctuation (`Next.js`, `computer-hud`).
+///
+/// Used to filter noisy window/screen terms so ordinary TitleCase prose words in window titles
+/// (e.g. `"Debugging"`, `"Improving"`, `"Submission"`) never force mid-sentence capitalization.
+pub fn is_structural_tech_identifier(term: &str) -> bool {
+    let trimmed = term.trim();
+    if trimmed.len() < 2 || trimmed.len() > 40 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_all_caps_acronym = trimmed.len() >= 2
+        && trimmed.len() <= 6
+        && trimmed.bytes().all(|b| b.is_ascii_uppercase());
+    if is_all_caps_acronym {
+        return !is_common_english_word(&lower);
+    }
+    let has_internal_upper = trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase());
+    let has_tech_punct_or_digit = trimmed
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    has_internal_upper || has_tech_punct_or_digit
+}
+
+/// Returns `true` when a user-learned term (from explicit corrections in `learned-vocab.json`)
+/// is safe to include in `DictationTextPipeline` without capitalizing common English words.
+pub fn is_safe_auto_pipeline_term(term: &str) -> bool {
+    let trimmed = term.trim();
+    if is_structural_tech_identifier(trimmed) {
+        return true;
+    }
+    if trimmed.len() < 4 || trimmed.len() > 40 {
+        return false;
+    }
+    !is_common_english_word(&trimmed.to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone)]
 struct CompiledNearMissTerm {
     term: String,
     lower: String,
     sound: String,
+    voiced_sound: String,
 }
 
 impl DictationTextPipeline {
+    /// Builds a text pipeline that layers user-pinned vocabulary (`custom_vocabulary`) first,
+    /// followed by safe auto-learned terms, structural screen/window identifiers, and
+    /// [`BUILTIN_TECH_VOCABULARY`], deduplicated case-insensitively so user preferences always win.
+    pub fn with_context_vocabulary(
+        remove_fillers: bool,
+        user_vocabulary: &[String],
+        learned_terms: &[String],
+        screen_terms: &[String],
+    ) -> Self {
+        let mut merged: Vec<String> = Vec::with_capacity(
+            user_vocabulary.len()
+                + learned_terms.len()
+                + screen_terms.len()
+                + BUILTIN_TECH_VOCABULARY.len(),
+        );
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for raw in user_vocabulary {
+            if let Some(parsed) = parse_vocabulary_entry(raw) {
+                seen.insert(parsed.term.to_ascii_lowercase());
+                merged.push(raw.clone());
+            }
+        }
+        for term in learned_terms {
+            let trimmed = term.trim();
+            if is_safe_auto_pipeline_term(trimmed)
+                && seen.insert(trimmed.to_ascii_lowercase())
+            {
+                merged.push(trimmed.to_string());
+            }
+        }
+        for term in screen_terms {
+            let trimmed = term.trim();
+            if is_structural_tech_identifier(trimmed)
+                && seen.insert(trimmed.to_ascii_lowercase())
+            {
+                merged.push(trimmed.to_string());
+            }
+        }
+        for &builtin in BUILTIN_TECH_VOCABULARY {
+            if seen.insert(builtin.to_ascii_lowercase()) {
+                merged.push(builtin.to_string());
+            }
+        }
+
+        Self::new(remove_fillers, &merged)
+    }
+
     pub fn new(remove_fillers: bool, raw_vocabulary: &[String]) -> Self {
         let mut entries = Vec::new();
         let mut aliases = Vec::new();
@@ -133,10 +261,12 @@ impl DictationTextPipeline {
                 let lower = parsed.term.to_ascii_lowercase();
                 if !is_common_english_word(&lower) {
                     let sound = sound_key(&lower);
+                    let voiced_sound = voiced_folded_sound_key(&sound);
                     single_word_terms.push(CompiledNearMissTerm {
                         term: parsed.term.clone(),
                         lower,
                         sound,
+                        voiced_sound,
                     });
                 }
             }
@@ -371,6 +501,7 @@ impl DictationTextPipeline {
         }
 
         let word_sound = sound_key(word_lower);
+        let word_voiced_sound = voiced_folded_sound_key(&word_sound);
         let mut best: Option<(&str, usize)> = None;
 
         for candidate in &self.single_word_terms {
@@ -379,18 +510,26 @@ impl DictationTextPipeline {
                 continue;
             }
             let sound_eq = !word_sound.is_empty() && word_sound == candidate.sound;
-            let can_be_strict_typo = candidate.lower.len() >= 7
-                && len_diff <= 1
-                && word_lower.as_bytes().first() == candidate.lower.as_bytes().first();
-            if !sound_eq && !can_be_strict_typo {
+            let same_first = word_lower.as_bytes().first() == candidate.lower.as_bytes().first();
+            // Long distinctive non-common terms (>=7 letters): also match voiced/unvoiced stop
+            // assimilation in fast speech (t<->d, p<->b, k<->g, e.g. "ChadGBT" -> "ChatGPT").
+            let voiced_stop_eq = candidate.lower.len() >= 7
+                && word_lower.len() >= 7
+                && same_first
+                && !word_voiced_sound.is_empty()
+                && word_voiced_sound == candidate.voiced_sound;
+            let can_be_strict_typo =
+                candidate.lower.len() >= 7 && len_diff <= 1 && same_first;
+            if !sound_eq && !voiced_stop_eq && !can_be_strict_typo {
                 continue;
             }
             let dist = levenshtein_ascii(word_lower, &candidate.lower);
             let max_phonetic_dist = if candidate.lower.len() >= 8 { 3 } else { 2 };
             let phonetic_match = sound_eq && dist <= max_phonetic_dist;
+            let voiced_match = voiced_stop_eq && dist <= 2;
             let strict_typo_match = can_be_strict_typo && dist == 1;
 
-            if phonetic_match || strict_typo_match {
+            if phonetic_match || voiced_match || strict_typo_match {
                 match best {
                     None => best = Some((&candidate.term, dist)),
                     Some((_, prev_dist)) if dist < prev_dist => {
@@ -732,6 +871,27 @@ pub fn sound_key(input: &str) -> String {
             continue;
         }
         let mapped = if is_ascii_vowel_char(cur) { 'a' } else { cur };
+        if prev != Some(mapped) {
+            out.push(mapped);
+            prev = Some(mapped);
+        }
+    }
+    out
+}
+
+/// Folds English voiced/unvoiced stop consonant pairs (`d->t`, `b->p`, `g->k`) on top of
+/// [`sound_key`] so fast-speech stop assimilation on long technical proper nouns (e.g.
+/// `"ChadGBT"` -> `"ChatGPT"`) matches cleanly without hardcoded per-word aliases.
+fn voiced_folded_sound_key(sound: &str) -> String {
+    let mut out = String::with_capacity(sound.len());
+    let mut prev: Option<char> = None;
+    for ch in sound.chars() {
+        let mapped = match ch {
+            'd' => 't',
+            'b' => 'p',
+            'g' => 'k',
+            other => other,
+        };
         if prev != Some(mapped) {
             out.push(mapped);
             prev = Some(mapped);
@@ -1626,5 +1786,44 @@ mod tests {
 
         let pipe = DictationTextPipeline::new(false, &["ǆezva".to_string()]);
         assert_eq!(pipe.apply("ǅezva"), "ǆezva");
+    }
+
+    #[test]
+    fn context_vocabulary_normalizes_builtin_ai_tech_terms_and_protects_common_words() {
+        let learned = vec!["Orca".to_string(), "GPU".to_string()];
+        // Window titles often contain ordinary TitleCase words — even ones outside the small
+        // common-word table ("Debugging", "Improving", "Submission") — they must NOT force
+        // mid-sentence capitalization in prose, while structural identifiers ("computer-hud",
+        // "MyService", "MCP") are preserved.
+        let screen = vec![
+            "Screen".to_string(),
+            "Agent".to_string(),
+            "Widget".to_string(),
+            "Debugging".to_string(),
+            "Improving".to_string(),
+            "Submission".to_string(),
+            "MyService".to_string(),
+            "MCP".to_string(),
+            "computer-hud".to_string(),
+        ];
+        let pipe = DictationTextPipeline::with_context_vocabulary(true, &[], &learned, &screen);
+
+        assert_eq!(
+            pipe.apply(
+                "Does it work on agent workflows like anti-gravity and claude and ChadGBT?"
+            ),
+            "Does it work on agent workflows like Antigravity and Claude and ChatGPT?"
+        );
+        assert_eq!(
+            pipe.apply("Test chatgbt, chat gpt, gitlab, and type script on orca gpu."),
+            "Test ChatGPT, ChatGPT, GitLab, and TypeScript on Orca GPU."
+        );
+        // Plain TitleCase window-title words stay lowercase in prose; structural identifiers normalize.
+        assert_eq!(
+            pipe.apply(
+                "debugging and improving submission in myservice over mcp for computer-hud"
+            ),
+            "debugging and improving submission in MyService over MCP for computer-hud"
+        );
     }
 }

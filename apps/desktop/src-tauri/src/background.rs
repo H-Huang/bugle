@@ -1859,6 +1859,48 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
             }
         }
     });
+
+    register_shortcut(app, &hotkeys.next_attention_item, {
+        let st = state.clone();
+        move |sc_state| {
+            if sc_state == ShortcutState::Pressed {
+                let st_next = st.clone();
+                tauri::async_runtime::spawn(async move {
+                    match crate::attention::focus_next_attention_item_impl(&st_next).await {
+                        Ok(Some(item)) => {
+                            tracing::info!(
+                                item_id = %item.id,
+                                title = %item.title,
+                                "jumped to next attention item via global hotkey"
+                            );
+                        }
+                        Ok(None) => {
+                            tracing::debug!(
+                                "next attention item hotkey pressed with no focusable items queued"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "next attention item hotkey failed");
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    register_shortcut(app, &hotkeys.toggle_auto_next, {
+        let st = state.clone();
+        move |sc_state| {
+            if sc_state == ShortcutState::Pressed {
+                let snap = crate::attention::toggle_flow_auto_advance_for_current_app(&st);
+                tracing::info!(
+                    enabled = snap.flow_auto_advance,
+                    app = snap.flow_auto_advance_app.as_deref().unwrap_or("current"),
+                    "toggled per-app Auto-next via global hotkey"
+                );
+            }
+        }
+    });
 }
 
 pub(crate) fn resolve_ptt_press_action(

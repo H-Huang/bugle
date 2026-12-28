@@ -472,15 +472,6 @@ pub enum OrcaWaitOutcome {
     Unavailable(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OrcaSendOutcome {
-    TurnStarted,
-    InputAccepted,
-    PromptBlocked(String),
-    IncarnationMismatch,
-    Failed(String),
-}
-
 fn parse_orca_terminal_info_list(val: &serde_json::Value) -> Vec<OrcaTerminalInfo> {
     let Some(arr) = val
         .get("result")
@@ -807,111 +798,6 @@ pub async fn switch_to_orca_terminal(handle: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Sends a text prompt + Enter directly to a specific Orca terminal, verifying `incarnation_id`
-/// first so a stale notification can never write into a recycled terminal.
-pub async fn send_text_to_orca_terminal(
-    handle: &str,
-    expected_incarnation_id: Option<&str>,
-    text: &str,
-) -> OrcaSendOutcome {
-    let clean = text.trim();
-    if clean.is_empty() {
-        return OrcaSendOutcome::Failed("reply text is empty".to_string());
-    }
-    let Some(bin) = find_orca_bin() else {
-        return OrcaSendOutcome::Failed("orca CLI binary not found".to_string());
-    };
-
-    if let Some(expected_inc) = expected_incarnation_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let mut show_cmd = tokio::process::Command::new(&bin);
-        show_cmd.args(["terminal", "show", "--terminal", handle, "--json"]);
-        if let Ok(out) =
-            run_cmd_with_timeout(show_cmd, Duration::from_secs(4), "`orca terminal show`").await
-        {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                    return OrcaSendOutcome::IncarnationMismatch;
-                }
-                let actual = val
-                    .get("result")
-                    .and_then(|r| r.get("terminal").unwrap_or(r).get("incarnationId"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim);
-                if let Some(actual) = actual {
-                    if actual != expected_inc {
-                        return OrcaSendOutcome::IncarnationMismatch;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args([
-        "terminal",
-        "send",
-        "--terminal",
-        handle,
-        "--text",
-        clean,
-        "--enter",
-        "--wait-submit",
-        "5",
-        "--json",
-    ]);
-    let output = match run_cmd_with_timeout(cmd, Duration::from_secs(12), "`orca terminal send`")
-        .await
-    {
-        Ok(out) => out,
-        Err(err) => return OrcaSendOutcome::Failed(err.to_string()),
-    };
-
-    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-        let ok = val
-            .get("ok")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(output.status.success());
-        if !ok {
-            let code = val
-                .get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let msg = val
-                .get("error")
-                .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
-                .unwrap_or(code)
-                .to_string();
-            if code == "agent_prompt_blocked" || msg.contains("agent_prompt_blocked") {
-                return OrcaSendOutcome::PromptBlocked(msg);
-            }
-            return OrcaSendOutcome::Failed(msg);
-        }
-        let stage = val
-            .get("result")
-            .and_then(|r| r.get("stage"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if stage == "turn_started" {
-            return OrcaSendOutcome::TurnStarted;
-        }
-        return OrcaSendOutcome::InputAccepted;
-    }
-
-    if output.status.success() {
-        OrcaSendOutcome::InputAccepted
-    } else {
-        OrcaSendOutcome::Failed(
-            String::from_utf8_lossy(&output.stderr)
-                .trim()
-                .to_string(),
-        )
-    }
-}
-
 /// Deterministic classifier for terminal tail output: maps permission prompts -> `Blocked`,
 /// build/test failures -> `Urgent`, clean completions -> `Ready`, and produces a compact 4-line preview.
 pub fn classify_orca_terminal_tail(
@@ -1199,49 +1085,6 @@ pub async fn activate_orca_worktree(worktree_id: &str) -> Result<bool> {
         }
     }
     Ok(true)
-}
-
-/// Sends a message directly to an Orca `chat` agent via `orca agent send`.
-pub async fn send_text_to_orca_chat(orca_session_id: &str, text: &str) -> OrcaSendOutcome {
-    let session = orca_session_id.trim();
-    let clean = text.trim();
-    if session.is_empty() || clean.is_empty() {
-        return OrcaSendOutcome::Failed("missing Orca session ID or reply text".to_string());
-    }
-    let Some(bin) = find_orca_bin() else {
-        return OrcaSendOutcome::Failed("orca CLI binary not found".to_string());
-    };
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args(["agent", "send", session, clean, "--json"]);
-    let output =
-        match run_cmd_with_timeout(cmd, Duration::from_secs(10), "`orca agent send`").await {
-            Ok(out) => out,
-            Err(err) => return OrcaSendOutcome::Failed(err.to_string()),
-        };
-    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-        let ok = val
-            .get("ok")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(output.status.success());
-        if !ok {
-            let msg = val
-                .get("error")
-                .and_then(|e| {
-                    e.get("message")
-                        .and_then(|m| m.as_str())
-                        .or_else(|| e.as_str())
-                })
-                .unwrap_or("orca agent send failed")
-                .to_string();
-            return OrcaSendOutcome::Failed(msg);
-        }
-        return OrcaSendOutcome::TurnStarted;
-    }
-    if output.status.success() {
-        OrcaSendOutcome::InputAccepted
-    } else {
-        OrcaSendOutcome::Failed(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
 }
 
 fn merge_orca_cache_update(

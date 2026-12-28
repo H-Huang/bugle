@@ -13,14 +13,18 @@ import {
   AppWindow,
   Bookmark,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
   FolderOpen,
   Headphones,
   KeyRound,
   Loader2,
+  Maximize2,
   MessageSquare,
   Mic,
+  Minimize2,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -34,7 +38,6 @@ import {
   X,
 } from "lucide-react";
 import { HudCardItem } from "./cards/HudCardItem";
-import { AttentionQueueStrip } from "./components/AttentionQueueStrip";
 import { AutoSendRing } from "./components/AutoSendRing";
 import { AttentionQueueDrawer } from "./tools/AttentionQueueDrawer";
 import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
@@ -201,9 +204,13 @@ export default function App() {
     totalCount: 0,
     snoozedCount: 0,
     activeWatches: 0,
-    flowAutoAdvance: true,
+    flowAutoAdvance: false,
   });
   const [attentionOpen, setAttentionOpen] = useState(false);
+  const attentionOpenRef = useRef(false);
+  useEffect(() => {
+    attentionOpenRef.current = attentionOpen;
+  }, [attentionOpen]);
   const [pausedForPrivacy, setPausedForPrivacy] = useState(false);
 
   const [callActive, setCallActive] = useState(false);
@@ -340,6 +347,7 @@ export default function App() {
     canToggleVoiceAction: boolean;
     onCancelStream: () => void;
     onToggleDashcamPause: () => void;
+    onToggleAttentionQueue: () => void;
     onToggleSaveMenu: () => void;
     onTogglePreview: () => void;
     onToggleCompact: () => void;
@@ -613,6 +621,10 @@ export default function App() {
             case "KeyP":
               e.preventDefault();
               actions.onToggleDashcamPause();
+              return;
+            case "KeyQ":
+              e.preventDefault();
+              actions.onToggleAttentionQueue();
               return;
             case "KeyB":
               e.preventDefault();
@@ -1313,10 +1325,13 @@ export default function App() {
               setCallActive(nextCall);
               setShowSettings(false);
               if (nextCall) {
+                attentionOpenRef.current = false;
+                setAttentionOpen(false);
                 const nextOverrides: ToolOverrides = {
                   ...toolOverridesRef.current,
                   transcriptDrawer: true,
                 };
+                toolOverridesRef.current = nextOverrides;
                 setToolOverrides(nextOverrides);
                 void api.setToolOverrides(nextOverrides).catch(() => {});
                 setShowPreview(false);
@@ -1326,6 +1341,7 @@ export default function App() {
                   dictate: evt.data.mode === "input",
                   transcriptDrawer: false,
                 };
+                toolOverridesRef.current = nextOverrides;
                 setToolOverrides(nextOverrides);
                 void api.setToolOverrides(nextOverrides).catch(() => {});
               }
@@ -1610,12 +1626,18 @@ export default function App() {
         "Alt+Shift+M",
         isMacPlatform
       ),
+      nextAttentionItem: formatHotkey(
+        hk?.nextAttentionItem,
+        "Alt+Shift+N",
+        isMacPlatform
+      ),
       flagIssue: formatHotkey(
         hk?.flagIssue,
         "CommandOrControl+Alt+Shift+F",
         isMacPlatform
       ),
       pauseDashcam: formatHotkey("Alt+P", "Alt+P", isMacPlatform),
+      toggleQueue: formatHotkey("Alt+Q", "Alt+Q", isMacPlatform),
       saveClip: formatHotkey("Alt+B", "Alt+B", isMacPlatform),
       togglePreview: formatHotkey("Alt+V", "Alt+V", isMacPlatform),
       toggleSettings: formatHotkey(
@@ -1891,6 +1913,9 @@ export default function App() {
 
   const handleAskCallCopilot = useCallback(
     (mode: RecordAssistMode) => {
+      setTranscriptFeedMode((prev) =>
+        prev === "collapsed" ? "compact" : prev
+      );
       const flagged = formatFlaggedContext();
       void api.askCallCopilot(mode, flagged).catch((err) => {
         notify(`Ask failed: ${String(err)}`);
@@ -2059,6 +2084,9 @@ export default function App() {
       opts?: { bypassHudHelp?: boolean }
     ) => {
       try {
+        setTranscriptFeedMode((prev) =>
+          prev === "collapsed" ? "compact" : prev
+        );
         if (!opts?.bypassHudHelp && !contextOverride && text?.trim()) {
           const { matchHudFeatureHelp } = await import("./lib/hudFeatureHelp");
           const help = matchHudFeatureHelp(
@@ -2843,6 +2871,10 @@ export default function App() {
   }, [toolOverrides.dictate, toolRoute, callActive, settings?.activeTarget.kind]);
 
   const transcriptOpen = useMemo(() => {
+    // Transcript and Queue panes are mutually exclusive; never report both active.
+    if (attentionOpen) {
+      return false;
+    }
     if (
       toolOverrides.transcriptDrawer !== undefined &&
       toolOverrides.transcriptDrawer !== null
@@ -2856,7 +2888,48 @@ export default function App() {
       return toolRoute.transcriptRecommended;
     }
     return false;
-  }, [toolOverrides.transcriptDrawer, toolRoute, callActive]);
+  }, [attentionOpen, toolOverrides.transcriptDrawer, toolRoute, callActive]);
+
+  // In Transcript and Queue modes, the primary tool owns the full HUD height while
+  // Activity Log / Conversation history stays auto-collapsed at the bottom (expandable on demand).
+  // Actively streaming live dictation is pinned above the collapsed bar so you never lose sight of it.
+  const [transcriptFeedMode, setTranscriptFeedMode] = useState<
+    "compact" | "collapsed" | "expanded"
+  >("collapsed");
+  const [queueFeedMode, setQueueFeedMode] = useState<
+    "compact" | "collapsed" | "expanded"
+  >("collapsed");
+
+  const hasStreamingAnswerCard = useMemo(
+    () =>
+      cards.some(
+        (c) =>
+          c.status === "streaming" &&
+          c.source !== "live-dictation" &&
+          c.source !== "ask-listening"
+      ),
+    [cards]
+  );
+
+  useEffect(() => {
+    if (transcriptOpen && hasStreamingAnswerCard) {
+      setTranscriptFeedMode((prev) =>
+        prev === "collapsed" ? "compact" : prev
+      );
+    }
+  }, [transcriptOpen, hasStreamingAnswerCard]);
+
+  useEffect(() => {
+    if (!transcriptOpen) {
+      setTranscriptFeedMode("collapsed");
+    }
+  }, [transcriptOpen]);
+
+  useEffect(() => {
+    if (!attentionOpen) {
+      setQueueFeedMode("collapsed");
+    }
+  }, [attentionOpen]);
 
   const shortcutBadgesVisible = showShortcutHints || altHeld;
 
@@ -3001,22 +3074,51 @@ export default function App() {
     }
   }, [dictateArmed]);
 
+  const handleSetAttentionOpen = useCallback(
+    (next: boolean) => {
+      if (next) {
+        setShowSettings(false);
+        // Transcript and Queue panes are mutually exclusive: turning Queue on
+        // turns the Transcript pane off so turning Queue off reveals the Activity Log.
+        if (toolOverridesRef.current.transcriptDrawer !== false) {
+          handleCloseInspect();
+          const nextOverrides: ToolOverrides = {
+            ...toolOverridesRef.current,
+            transcriptDrawer: false,
+          };
+          toolOverridesRef.current = nextOverrides;
+          setToolOverrides(nextOverrides);
+          void api
+            .setToolOverrides(nextOverrides)
+            .then((route) => {
+              if (route) updateToolRoute(route);
+            })
+            .catch(() => {});
+        }
+      }
+      attentionOpenRef.current = next;
+      setAttentionOpen(next);
+    },
+    [handleCloseInspect]
+  );
+
   const handleToggleAttentionTool = useCallback(() => {
-    setShowSettings(false);
-    setAttentionOpen((prev) => !prev);
-  }, []);
+    handleSetAttentionOpen(!attentionOpenRef.current);
+  }, [handleSetAttentionOpen]);
 
   const handleToggleTranscriptTool = useCallback(() => {
     const next = !transcriptOpen;
     const reqId = ++callToggleReqIdRef.current;
     setShowSettings(false);
     if (next) {
+      attentionOpenRef.current = false;
       setAttentionOpen(false);
     }
     const nextOverrides: ToolOverrides = {
       ...toolOverridesRef.current,
       transcriptDrawer: next,
     };
+    toolOverridesRef.current = nextOverrides;
     setToolOverrides(nextOverrides);
     void api
       .setToolOverrides(nextOverrides)
@@ -3236,6 +3338,16 @@ export default function App() {
     () =>
       cards.find(
         (c) => c.source === "ask-listening" && c.status === "streaming"
+      ) ?? null,
+    [cards]
+  );
+
+  const activeLiveVoiceCard = useMemo(
+    () =>
+      cards.find(
+        (c) =>
+          c.status === "streaming" &&
+          (c.source === "live-dictation" || c.source === "ask-listening")
       ) ?? null,
     [cards]
   );
@@ -3577,6 +3689,7 @@ export default function App() {
     ),
     onCancelStream: () => void handleCancelStream(),
     onToggleDashcamPause: () => void handleToggleDashcamPause(),
+    onToggleAttentionQueue: () => handleToggleAttentionTool(),
     onToggleSaveMenu: () => setSaveMenuOpen((prev) => !prev),
     onTogglePreview: () => void handleTogglePreview(),
     onToggleCompact: () => void handleToggleCompact(),
@@ -3633,9 +3746,11 @@ export default function App() {
             ? "border-rose-400/55"
             : settings?.excludeFromCapture
               ? "border-purple-400/40"
-              : callActive
+              : transcriptOpen
                 ? "border-emerald-400/35"
-                : "border-white/14"
+                : attentionOpen
+                  ? "border-amber-400/30"
+                  : "border-white/14"
         }`}
       >
         {/* Slim Uncluttered Top Bar (Dashcam status + Ghost mode + Utilities) */}
@@ -3655,8 +3770,7 @@ export default function App() {
           attentionCount={attentionQueue.totalCount}
           attentionTopPriority={attentionQueue.items[0]?.priority ?? null}
           onOpenAttention={() => {
-            setShowSettings(false);
-            setAttentionOpen(true);
+            handleSetAttentionOpen(true);
             if (compact) {
               void handleToggleCompact();
             }
@@ -3847,47 +3961,6 @@ export default function App() {
           </div>
         </div>
         )}
-
-        {/* Universal Attention Queue Strip — slim heads-up banner when items are queued and Queue tab is closed */}
-        {!compact &&
-          !showSettings &&
-          !onboardingActive &&
-          !attentionOpen &&
-          attentionQueue.items.length > 0 && (
-            <AttentionQueueStrip
-              snapshot={attentionQueue}
-              isFocusedOnOrca={Boolean(
-                !focusedWindowRedacted &&
-                  focusedAppName &&
-                  focusedAppName.toLowerCase().includes("orca")
-              )}
-              onToggleFlowAutoAdvance={async (enabled) => {
-                const next = await api.setAttentionFlowMode(enabled);
-                setAttentionQueue(next);
-                notify(
-                  enabled
-                    ? "Flow Mode on — Orca will auto-advance after submit"
-                    : "Flow Mode paused"
-                );
-              }}
-              onWatchOrca={async () => {
-                const next = await api.watchCurrentOrcaThread();
-                setAttentionQueue(next);
-                notify("Watching Orca thread for completion");
-              }}
-              onOpenQueue={() => setAttentionOpen(true)}
-              onFocusItem={async (id) => {
-                await api.focusAttentionItem(id);
-              }}
-              onReplyItem={(id, text) => api.replyAttentionItem(id, text)}
-              onSnoozeItem={async (id) => {
-                await api.snoozeAttentionItem(id, 15 * 60);
-              }}
-              onDismissItem={async (id) => {
-                await api.dismissAttentionItem(id);
-              }}
-            />
-          )}
 
         {/* 1-Click Browser Page Shortcut Bar — always reachable on Chrome / browsers */}
         {!compact &&
@@ -4249,6 +4322,18 @@ export default function App() {
                     hotkey: hotkeyLabels.modeCall,
                     tone: "emerald" as const,
                     onClick: handleToggleTranscriptTool,
+                  },
+                  {
+                    label: "Attention Queue",
+                    hotkey: hotkeyLabels.toggleQueue,
+                    tone: "amber" as const,
+                    onClick: handleToggleAttentionTool,
+                  },
+                  {
+                    label: "Next in Queue",
+                    hotkey: hotkeyLabels.nextAttentionItem,
+                    tone: "emerald" as const,
+                    onClick: () => void api.focusNextAttentionItem(),
                   },
                   {
                     label: "Save Clip",
@@ -4763,39 +4848,219 @@ export default function App() {
                 />
               </Suspense>
             ) : attentionOpen ? (
-              <AttentionQueueDrawer
-                snapshot={attentionQueue}
-                isFocusedOnOrca={Boolean(
-                  !focusedWindowRedacted &&
-                    focusedAppName &&
-                    focusedAppName.toLowerCase().includes("orca")
+              <div className="relative flex min-h-0 flex-1 flex-col">
+                <AttentionQueueDrawer
+                  snapshot={attentionQueue}
+                  isFocusedOnOrca={Boolean(
+                    !focusedWindowRedacted &&
+                      focusedAppName &&
+                      focusedAppName.toLowerCase().includes("orca")
+                  )}
+                  nextHotkeyLabel={hotkeyLabels.nextAttentionItem}
+                  onFocusNext={async () => {
+                    const item = await api.focusNextAttentionItem();
+                    if (!item) {
+                      notify("No focusable items left in queue");
+                    }
+                  }}
+                  onToggleFlowAutoAdvance={async (enabled) => {
+                    const next = await api.setAttentionFlowMode(enabled);
+                    setAttentionQueue(next);
+                    const appLabel = next.flowAutoAdvanceApp ?? "current app";
+                    notify(
+                      enabled
+                        ? `Auto-next on for ${appLabel}`
+                        : `Auto-next off for ${appLabel}`
+                    );
+                  }}
+                  onWatchOrca={async () => {
+                    const next = await api.watchCurrentOrcaThread();
+                    setAttentionQueue(next);
+                    notify("Watching Orca thread for completion");
+                  }}
+                  onFocusItem={async (id) => {
+                    await api.focusAttentionItem(id);
+                  }}
+                  onSnoozeItem={async (id) => {
+                    await api.snoozeAttentionItem(id, 15 * 60);
+                  }}
+                  onDismissItem={async (id) => {
+                    await api.dismissAttentionItem(id);
+                  }}
+                  onClose={() => handleSetAttentionOpen(false)}
+                />
+
+                {/* Always show active live dictation while triaging the Queue */}
+                {queueFeedMode === "collapsed" && activeLiveVoiceCard && (
+                  <div
+                    data-testid="docked-live-dictation-pane"
+                    className="shrink-0 border-t border-white/[0.08] bg-slate-950/65 px-2.5 py-2 select-text"
+                  >
+                    <HudCardItem
+                      card={activeLiveVoiceCard}
+                      activeTargetKind={
+                        callActive ? "directVlm" : settings?.activeTarget.kind
+                      }
+                      hideContextBadge={shouldHideCardContextBadge(
+                        activeLiveVoiceCard,
+                        {
+                          transcriptOpen: false,
+                          feedContextFilter,
+                          focusedWindow,
+                          focusedWindowRedacted,
+                        }
+                      )}
+                      onDismiss={handleDismissCard}
+                      onCopy={handleCopyText}
+                      onAction={handleCardAction}
+                      onFlagDrop={handleFlagDictationDrop}
+                      onOpenReprosFolder={handleOpenDictationReprosFolder}
+                      sendAskHotkeyLabel={hotkeyLabels.sendAsk}
+                      cancelAutoSendHotkeyLabel={hotkeyLabels.cancelAutoSend}
+                      sendKeywords={activeSendKeywords}
+                      onSendAskVoice={handleSendActiveAskVoice}
+                      onCancelAutoSend={handleCancelActiveAutoSend}
+                      onAskDraft={handleAskDraft}
+                      isSpeaking={ttsSpeakingCardId === activeLiveVoiceCard.id}
+                      onSpeak={handleSpeakCard}
+                      onStopSpeaking={handleStopSpeaking}
+                      autoFlag={autoFlagCardId === activeLiveVoiceCard.id}
+                      onAutoFlagConsumed={handleClearAutoFlag}
+                    />
+                  </div>
                 )}
-                onToggleFlowAutoAdvance={async (enabled) => {
-                  const next = await api.setAttentionFlowMode(enabled);
-                  setAttentionQueue(next);
-                  notify(
-                    enabled
-                      ? "Flow Mode on — Orca will auto-advance after submit"
-                      : "Flow Mode paused"
-                  );
-                }}
-                onWatchOrca={async () => {
-                  const next = await api.watchCurrentOrcaThread();
-                  setAttentionQueue(next);
-                  notify("Watching Orca thread for completion");
-                }}
-                onFocusItem={async (id) => {
-                  await api.focusAttentionItem(id);
-                }}
-                onReplyItem={(id, text) => api.replyAttentionItem(id, text)}
-                onSnoozeItem={async (id) => {
-                  await api.snoozeAttentionItem(id, 15 * 60);
-                }}
-                onDismissItem={async (id) => {
-                  await api.dismissAttentionItem(id);
-                }}
-                onClose={() => setAttentionOpen(false)}
-              />
+
+                {/* Auto-collapsed Activity Log history bar in Queue mode */}
+                {(queueFeedMode !== "collapsed" ||
+                  modeCards.some((c) => c.id !== activeLiveVoiceCard?.id)) && (
+                  <div
+                    data-testid="queue-activity-pane"
+                    className={`flex min-h-0 min-w-0 shrink-0 flex-col border-t border-white/[0.06] bg-slate-950/55 ${
+                      queueFeedMode === "collapsed"
+                        ? ""
+                        : queueFeedMode === "expanded"
+                          ? "max-h-[48%]"
+                          : "max-h-[26%]"
+                    }`}
+                  >
+                    <div
+                      data-testid="activity-log-toolbar"
+                      className={`flex min-w-0 shrink-0 items-center justify-between gap-2 px-2.5 py-1.5 ${
+                        queueFeedMode !== "collapsed"
+                          ? "border-b border-white/[0.06]"
+                          : ""
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() =>
+                          setQueueFeedMode((prev) =>
+                            prev === "collapsed" ? "compact" : "collapsed"
+                          )
+                        }
+                        aria-expanded={queueFeedMode !== "collapsed"}
+                        aria-label={
+                          queueFeedMode === "collapsed"
+                            ? "Show activity log"
+                            : "Collapse activity log"
+                        }
+                        title={
+                          queueFeedMode === "collapsed"
+                            ? "Show activity log history"
+                            : "Collapse activity log to maximize queue"
+                        }
+                        className="flex min-w-0 items-center gap-1.5 rounded-md py-0.5 pr-1 text-left transition hover:text-slate-100"
+                      >
+                        {queueFeedMode === "collapsed" ? (
+                          <ChevronUp className="h-3 w-3 shrink-0 text-slate-400" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+                        )}
+                        <span className="shrink-0 whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          Activity Log
+                        </span>
+                        <span className="shrink-0 rounded-full bg-white/[0.07] px-1.5 py-0.5 font-mono text-[9.5px] leading-none text-slate-300">
+                          {modeCards.length}
+                        </span>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        {queueFeedMode !== "collapsed" && (
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() =>
+                              setQueueFeedMode((prev) =>
+                                prev === "expanded" ? "compact" : "expanded"
+                              )
+                            }
+                            aria-label={
+                              queueFeedMode === "expanded"
+                                ? "Compact activity log"
+                                : "Expand activity log"
+                            }
+                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-white/8 hover:text-slate-100"
+                          >
+                            {queueFeedMode === "expanded" ? (
+                              <Minimize2 className="h-3 w-3" />
+                            ) : (
+                              <Maximize2 className="h-3 w-3" />
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleClearCards}
+                          aria-label="Clear log"
+                          title={`Clear feed (${hotkeyLabels.clearLogs}) — hides cards here without deleting saved history`}
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] text-slate-400 transition hover:bg-white/8 hover:text-slate-100"
+                        >
+                          <RotateCcw className="h-3 w-3 shrink-0" />
+                        </button>
+                      </div>
+                    </div>
+                    {queueFeedMode !== "collapsed" && (
+                      <div className="hud-scroll min-h-0 min-w-0 flex-1 space-y-1.5 overflow-x-hidden overflow-y-auto px-2.5 py-2 select-text">
+                        {visibleCards.map((card) => (
+                          <HudCardItem
+                            key={card.id}
+                            card={card}
+                            activeTargetKind={
+                              callActive
+                                ? "directVlm"
+                                : settings?.activeTarget.kind
+                            }
+                            hideContextBadge={shouldHideCardContextBadge(card, {
+                              transcriptOpen: false,
+                              feedContextFilter,
+                              focusedWindow,
+                              focusedWindowRedacted,
+                            })}
+                            onDismiss={handleDismissCard}
+                            onCopy={handleCopyText}
+                            onAction={handleCardAction}
+                            onFlagDrop={handleFlagDictationDrop}
+                            onOpenReprosFolder={handleOpenDictationReprosFolder}
+                            sendAskHotkeyLabel={hotkeyLabels.sendAsk}
+                            cancelAutoSendHotkeyLabel={
+                              hotkeyLabels.cancelAutoSend
+                            }
+                            sendKeywords={activeSendKeywords}
+                            onSendAskVoice={handleSendActiveAskVoice}
+                            onCancelAutoSend={handleCancelActiveAutoSend}
+                            onAskDraft={handleAskDraft}
+                            isSpeaking={ttsSpeakingCardId === card.id}
+                            onSpeak={handleSpeakCard}
+                            onStopSpeaking={handleStopSpeaking}
+                            autoFlag={autoFlagCardId === card.id}
+                            onAutoFlagConsumed={handleClearAutoFlag}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             ) : (
               <div className="relative flex min-h-0 flex-1 flex-col">
                 {/* Optional Slide-Down Live Screen Preview (toggled by Monitor icon) */}
@@ -4821,13 +5086,7 @@ export default function App() {
                   <Suspense fallback={null}>
                     <LazyTranscriptDrawer
                       active={transcriptOpen}
-                      expandToFill={
-                        transcriptOpen &&
-                        !onboardingActive &&
-                        modeCards.length === 0 &&
-                        !primaryNeedsApiKey &&
-                        !showExpandedAmbientInsight
-                      }
+                      expandToFill={transcriptOpen && !onboardingActive}
                       micActive={callMicActive}
                       autoAnswer={callAutoAnswer}
                       message={callMessage}
@@ -4869,14 +5128,315 @@ export default function App() {
                   </Suspense>
                 )}
 
-                {/* Main Activity Log / Answer Feed (collapsed when Transcript expands to fill empty feed) */}
+                {/* Always show active live dictation in Transcript mode even while Conversation history stays collapsed */}
+                {transcriptOpen &&
+                  !onboardingActive &&
+                  transcriptFeedMode === "collapsed" &&
+                  !showExpandedAmbientInsight &&
+                  activeLiveVoiceCard && (
+                    <div
+                      data-testid="docked-live-dictation-pane"
+                      className="shrink-0 border-t border-white/[0.08] bg-slate-950/65 px-2.5 py-2 select-text"
+                    >
+                      <HudCardItem
+                        card={activeLiveVoiceCard}
+                        activeTargetKind={
+                          callActive ? "directVlm" : settings?.activeTarget.kind
+                        }
+                        hideContextBadge={shouldHideCardContextBadge(
+                          activeLiveVoiceCard,
+                          {
+                            transcriptOpen,
+                            feedContextFilter,
+                            focusedWindow,
+                            focusedWindowRedacted,
+                          }
+                        )}
+                        onDismiss={handleDismissCard}
+                        onCopy={handleCopyText}
+                        onAction={handleCardAction}
+                        onFlagDrop={handleFlagDictationDrop}
+                        onOpenReprosFolder={handleOpenDictationReprosFolder}
+                        sendAskHotkeyLabel={hotkeyLabels.sendAsk}
+                        cancelAutoSendHotkeyLabel={hotkeyLabels.cancelAutoSend}
+                        sendKeywords={activeSendKeywords}
+                        onSendAskVoice={handleSendActiveAskVoice}
+                        onCancelAutoSend={handleCancelActiveAutoSend}
+                        onAskDraft={handleAskDraft}
+                        isSpeaking={ttsSpeakingCardId === activeLiveVoiceCard.id}
+                        onSpeak={handleSpeakCard}
+                        onStopSpeaking={handleStopSpeaking}
+                        autoFlag={autoFlagCardId === activeLiveVoiceCard.id}
+                        onAutoFlagConsumed={handleClearAutoFlag}
+                      />
+                    </div>
+                  )}
+
+                {/* Main Activity Log / Answer Feed (auto-collapsed in Transcript mode so Transcript gets full space) */}
                 {!(
                   transcriptOpen &&
                   !onboardingActive &&
-                  modeCards.length === 0 &&
                   !primaryNeedsApiKey &&
-                  !showExpandedAmbientInsight
-                ) && (
+                  !showExpandedAmbientInsight &&
+                  (modeCards.length === 0 ||
+                    (transcriptFeedMode === "collapsed" &&
+                      !modeCards.some((c) => c.id !== activeLiveVoiceCard?.id)))
+                ) &&
+                  (transcriptOpen && !onboardingActive ? (
+                    <div
+                      data-testid="transcript-conversation-pane"
+                      className={`flex min-h-0 min-w-0 shrink-0 flex-col bg-slate-950/55 ${
+                        modeCards.length > 0 &&
+                        !showExpandedAmbientInsight &&
+                        transcriptFeedMode === "collapsed"
+                          ? ""
+                          : transcriptFeedMode === "expanded"
+                            ? "max-h-[48%]"
+                            : "max-h-[26%]"
+                      }`}
+                    >
+                      {modeCards.length > 0 && (
+                        <div
+                          data-testid="activity-log-toolbar"
+                          className={`flex min-w-0 shrink-0 items-center justify-between gap-2 px-2.5 py-1.5 ${
+                            transcriptFeedMode !== "collapsed" ||
+                            showExpandedAmbientInsight
+                              ? "border-b border-white/[0.06]"
+                              : ""
+                          } ${shortcutBadgesVisible ? "flex-wrap gap-y-1" : ""}`}
+                        >
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() =>
+                              setTranscriptFeedMode((prev) =>
+                                prev === "collapsed" ? "compact" : "collapsed"
+                              )
+                            }
+                            aria-expanded={transcriptFeedMode !== "collapsed"}
+                            aria-label={
+                              transcriptFeedMode === "collapsed"
+                                ? "Show conversation pane"
+                                : "Collapse conversation pane"
+                            }
+                            title={
+                              transcriptFeedMode === "collapsed"
+                                ? "Show conversation"
+                                : "Collapse conversation to maximize transcript"
+                            }
+                            className="flex min-w-0 items-center gap-1.5 rounded-md py-0.5 pr-1 text-left transition hover:text-slate-100"
+                          >
+                            {transcriptFeedMode === "collapsed" ? (
+                              <ChevronUp className="h-3 w-3 shrink-0 text-slate-400" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+                            )}
+                            <span className="shrink-0 whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                              Conversation
+                            </span>
+                            <span className="shrink-0 rounded-full bg-white/[0.07] px-1.5 py-0.5 font-mono text-[9.5px] leading-none text-slate-300">
+                              {modeCards.length}
+                            </span>
+                            {transcriptFeedMode === "collapsed" &&
+                              visibleCards[0] && (
+                                <span className="min-w-0 truncate text-[10.5px] font-normal text-slate-400">
+                                  · {visibleCards[0].title}
+                                </span>
+                              )}
+                          </button>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            {ttsSpeakingCardId && (
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={handleStopSpeaking}
+                                aria-label="Stop spoken reply"
+                                title="Stop spoken reply"
+                                className="inline-flex h-5 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-400/40 bg-emerald-500/20 px-1.5 text-[10px] font-medium text-emerald-100 transition hover:bg-emerald-500/35"
+                              >
+                                <Volume2 className="h-3 w-3 shrink-0 animate-pulse text-emerald-300" />
+                                <span>Stop</span>
+                                <Square className="h-2 w-2 shrink-0 fill-current" />
+                              </button>
+                            )}
+                            {transcriptFeedMode !== "collapsed" && (
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() =>
+                                  setTranscriptFeedMode((prev) =>
+                                    prev === "expanded" ? "compact" : "expanded"
+                                  )
+                                }
+                                aria-label={
+                                  transcriptFeedMode === "expanded"
+                                    ? "Compact conversation pane"
+                                    : "Expand conversation pane"
+                                }
+                                title={
+                                  transcriptFeedMode === "expanded"
+                                    ? "Shrink conversation pane"
+                                    : "Expand conversation pane"
+                                }
+                                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-white/8 hover:text-slate-100"
+                              >
+                                {transcriptFeedMode === "expanded" ? (
+                                  <Minimize2 className="h-3 w-3" />
+                                ) : (
+                                  <Maximize2 className="h-3 w-3" />
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleCopyAllLogs}
+                              aria-label="Copy all log entries"
+                              className={`inline-flex h-5 shrink-0 items-center justify-center gap-1 rounded-md text-[10px] transition ${
+                                copiedAll || shortcutBadgesVisible
+                                  ? "px-1.5"
+                                  : "w-5"
+                              } ${
+                                copiedAll
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "text-slate-400 hover:bg-white/8 hover:text-slate-100"
+                              }`}
+                              title={`Copy entire log to clipboard (${hotkeyLabels.copyLogs})`}
+                            >
+                              {copiedAll ? (
+                                <>
+                                  <Check className="h-3 w-3 shrink-0 text-emerald-400" />
+                                  <span className="whitespace-nowrap font-medium">
+                                    Copied
+                                  </span>
+                                </>
+                              ) : (
+                                <Copy className="h-3 w-3 shrink-0" />
+                              )}
+                              {shortcutBadgesVisible && (
+                                <Keycap
+                                  label={hotkeyLabels.copyLogs}
+                                  size="xs"
+                                />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleClearCards}
+                              aria-label="Clear log"
+                              title={`Clear feed (${hotkeyLabels.clearLogs}) — hides cards here without deleting saved history`}
+                              className={`inline-flex h-5 shrink-0 items-center justify-center gap-1 rounded-md text-[10px] text-slate-400 transition hover:bg-white/8 hover:text-slate-100 ${
+                                shortcutBadgesVisible ? "px-1.5" : "w-5"
+                              }`}
+                            >
+                              <RotateCcw className="h-3 w-3 shrink-0" />
+                              {shortcutBadgesVisible && (
+                                <Keycap
+                                  label={hotkeyLabels.clearLogs}
+                                  size="xs"
+                                />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {(transcriptFeedMode !== "collapsed" ||
+                        modeCards.length === 0 ||
+                        showExpandedAmbientInsight) && (
+                        <div className="hud-scroll min-h-0 min-w-0 flex-1 space-y-1.5 overflow-x-hidden overflow-y-auto px-2.5 py-2 select-text">
+                          {showExpandedAmbientInsight && ambientSuggestion && (
+                            <Suspense fallback={null}>
+                              <LazyAmbientInsightCard
+                                payload={ambientSuggestion}
+                                onAsk={handleAskAmbientInsight}
+                                onCollapseToPill={() =>
+                                  void handleCollapseAmbientInsight()
+                                }
+                                onDismiss={handleDismissAmbientInsight}
+                                onSendToHud={handleSendAmbientToHud}
+                                onCopy={(text) => api.copyToClipboard(text)}
+                              />
+                            </Suspense>
+                          )}
+                          {showExpandedAmbientBanner && ambientSuggestion && (
+                            <Suspense fallback={null}>
+                              <LazyAmbientSuggestionStrip
+                                variant="banner"
+                                payload={ambientSuggestion}
+                                onOpen={handleOpenAmbientSuggestion}
+                                onDismiss={handleDismissAmbientInsight}
+                              />
+                            </Suspense>
+                          )}
+                          {modeCards.length === 0 &&
+                          !showExpandedAmbientInsight ? (
+                            primaryNeedsApiKey ? (
+                              <div className="w-full rounded-xl border border-white/10 bg-[#141923] p-3 text-left">
+                                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-100">
+                                  <span className="flex items-center gap-1.5">
+                                    <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                                    <span>Built-in local AI ready</span>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowSettings(true)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2 py-1 text-[10.5px] font-medium text-slate-200 hover:bg-white/10"
+                                  >
+                                    <KeyRound className="h-3 w-3 text-sky-300" />
+                                    <span>API Key</span>
+                                  </button>
+                                </div>
+                                <p className="mt-1 text-[11px] leading-snug text-slate-400">
+                                  Ask anything below using on-device AI, or
+                                  connect a cloud key for deeper vision answers.
+                                </p>
+                              </div>
+                            ) : null
+                          ) : (
+                            visibleCards.map((card) => (
+                              <HudCardItem
+                                key={card.id}
+                                card={card}
+                                activeTargetKind={
+                                  callActive
+                                    ? "directVlm"
+                                    : settings?.activeTarget.kind
+                                }
+                                hideContextBadge={shouldHideCardContextBadge(
+                                  card,
+                                  {
+                                    transcriptOpen,
+                                    feedContextFilter,
+                                    focusedWindow,
+                                    focusedWindowRedacted,
+                                  }
+                                )}
+                                onDismiss={handleDismissCard}
+                                onCopy={handleCopyText}
+                                onAction={handleCardAction}
+                                onFlagDrop={handleFlagDictationDrop}
+                                onOpenReprosFolder={
+                                  handleOpenDictationReprosFolder
+                                }
+                                sendAskHotkeyLabel={hotkeyLabels.sendAsk}
+                                cancelAutoSendHotkeyLabel={
+                                  hotkeyLabels.cancelAutoSend
+                                }
+                                sendKeywords={activeSendKeywords}
+                                onSendAskVoice={handleSendActiveAskVoice}
+                                onCancelAutoSend={handleCancelActiveAutoSend}
+                                onAskDraft={handleAskDraft}
+                                isSpeaking={ttsSpeakingCardId === card.id}
+                                onSpeak={handleSpeakCard}
+                                onStopSpeaking={handleStopSpeaking}
+                                autoFlag={autoFlagCardId === card.id}
+                                onAutoFlagConsumed={handleClearAutoFlag}
+                              />
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
                   <div className="hud-scroll min-h-0 min-w-0 flex-1 space-y-2.5 overflow-x-hidden overflow-y-auto px-3 py-3 select-text">
                   {onboardingActive ? (
                     <Suspense fallback={null}>
@@ -5224,7 +5784,7 @@ export default function App() {
                     </>
                   )}
                 </div>
-                )}
+                  ))}
 
                 {/* Universal Bottom Prompt Bar — hidden during Setup Checklist onboarding */}
                 {!onboardingActive && (

@@ -604,319 +604,310 @@ fn is_wh_word(word: &str) -> bool {
     )
 }
 
+fn is_ascii_consonant(b: u8) -> bool {
+    b.is_ascii_lowercase() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+/// Checks whether a normalized lowercase English word matches a base verb lemma predicate,
+/// handling common irregular past/participle forms and regular inflections (`-s`/`-es`/`-ies`,
+/// `-ed`/`-d`/`-ied`, `-ing`/`-e`, doubled final consonants) without heap allocation.
+fn matches_verb_lemma(word: &str, pred: impl Fn(&str) -> bool) -> bool {
+    if pred(word) {
+        return true;
+    }
+    let irregular = match word {
+        "spoke" | "spoken" => Some("speak"),
+        "thought" => Some("think"),
+        "heard" => Some("hear"),
+        "knew" | "known" => Some("know"),
+        "dealt" => Some("deal"),
+        "came" => Some("come"),
+        "went" | "gone" => Some("go"),
+        "paid" => Some("pay"),
+        "built" => Some("build"),
+        "met" => Some("meet"),
+        "stood" => Some("stand"),
+        "fought" => Some("fight"),
+        "ran" => Some("run"),
+        "sat" => Some("sit"),
+        "stuck" => Some("stick"),
+        "hung" => Some("hang"),
+        "wrote" | "written" => Some("write"),
+        "got" | "gotten" => Some("get"),
+        "led" => Some("lead"),
+        "fell" | "fallen" => Some("fall"),
+        "sent" => Some("send"),
+        "kept" => Some("keep"),
+        "left" => Some("leave"),
+        "held" => Some("hold"),
+        "felt" => Some("feel"),
+        "told" => Some("tell"),
+        "said" => Some("say"),
+        "made" => Some("make"),
+        "chose" | "chosen" => Some("choose"),
+        "forgot" | "forgotten" => Some("forget"),
+        "took" | "taken" => Some("take"),
+        "gave" | "given" => Some("give"),
+        "saw" | "seen" => Some("see"),
+        "found" => Some("find"),
+        "brought" => Some("bring"),
+        "bought" => Some("buy"),
+        "caught" => Some("catch"),
+        "taught" => Some("teach"),
+        "spent" => Some("spend"),
+        "slept" => Some("sleep"),
+        "broke" | "broken" => Some("break"),
+        "drew" | "drawn" => Some("draw"),
+        "drove" | "driven" => Some("drive"),
+        "grew" | "grown" => Some("grow"),
+        "threw" | "thrown" => Some("throw"),
+        "meant" => Some("mean"),
+        "learnt" => Some("learn"),
+        "dreamt" => Some("dream"),
+        "wore" | "worn" => Some("wear"),
+        "stole" | "stolen" => Some("steal"),
+        "woke" | "woken" => Some("wake"),
+        "hid" | "hidden" => Some("hide"),
+        _ => None,
+    };
+    if let Some(base) = irregular {
+        return pred(base);
+    }
+    if !word.is_ascii() || word.len() < 4 {
+        return false;
+    }
+
+    let pred_with_suffix = |stem: &str, suffix: &str| -> bool {
+        let total = stem.len() + suffix.len();
+        if total > 48 {
+            return false;
+        }
+        let mut buf = [0u8; 48];
+        buf[..stem.len()].copy_from_slice(stem.as_bytes());
+        buf[stem.len()..total].copy_from_slice(suffix.as_bytes());
+        std::str::from_utf8(&buf[..total]).is_ok_and(&pred)
+    };
+
+    if let Some(stem) = word.strip_suffix("ies") {
+        if stem.len() >= 2 && pred_with_suffix(stem, "y") {
+            return true;
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ied") {
+        if stem.len() >= 2 && pred_with_suffix(stem, "y") {
+            return true;
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ing") {
+        if stem.len() >= 2 {
+            if pred(stem) || pred_with_suffix(stem, "e") {
+                return true;
+            }
+            let b = stem.as_bytes();
+            if b.len() >= 3
+                && b[b.len() - 1] == b[b.len() - 2]
+                && is_ascii_consonant(b[b.len() - 1])
+                && pred(&stem[..stem.len() - 1])
+            {
+                return true;
+            }
+            if let Some(y_stem) = stem.strip_suffix('y') {
+                if !y_stem.is_empty() && pred_with_suffix(y_stem, "ie") {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ed") {
+        if stem.len() >= 2 {
+            if pred(stem) || pred_with_suffix(stem, "e") {
+                return true;
+            }
+            let b = stem.as_bytes();
+            if b.len() >= 3
+                && b[b.len() - 1] == b[b.len() - 2]
+                && is_ascii_consonant(b[b.len() - 1])
+                && pred(&stem[..stem.len() - 1])
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(stem) = word.strip_suffix("es") {
+        if stem.len() >= 2 && pred(stem) {
+            return true;
+        }
+    }
+    if let Some(stem) = word.strip_suffix('s') {
+        if stem.len() >= 2 && !stem.ends_with('s') && pred(stem) {
+            return true;
+        }
+    }
+    false
+}
+
+const PREP_TO_VERBS: &[&str] = &[
+    "adapt", "adhere", "appeal", "append", "apply", "belong", "cater", "commit", "compare",
+    "conform", "connect", "contribute", "correspond", "default", "deploy", "link", "listen",
+    "migrate", "object", "point", "push", "react", "refer", "relate", "reply", "respond", "revert",
+    "speak", "stick", "subscribe", "switch", "talk", "upgrade",
+];
+
+const PREP_OF_HEADS: &[&str] = &[
+    "afraid", "approve", "aware", "boast", "brag", "capable", "complain", "consist", "dispose",
+    "dream", "fond", "full", "hear", "know", "make", "out", "proud", "remind", "rid", "short",
+    "speak", "sure", "talk", "think", "tired",
+];
+
+const PREP_WITH_VERBS: &[&str] = &[
+    "agree", "align", "build", "chat", "check", "collaborate", "collide", "come", "compare",
+    "comply", "conflict", "connect", "cope", "correspond", "deal", "disagree", "end", "experiment",
+    "fight", "go", "help", "integrate", "interact", "live", "meet", "mess", "negotiate", "overlap",
+    "pair", "partner", "play", "run", "ship", "side", "speak", "start", "stick", "struggle",
+    "sync", "talk", "test", "tinker", "work",
+];
+
+const PREP_ABOUT_VERBS: &[&str] = &[
+    "agree", "argue", "ask", "brag", "care", "chat", "complain", "debate", "disagree", "dream",
+    "email", "forget", "hear", "joke", "know", "learn", "lie", "message", "note", "post", "read",
+    "speak", "talk", "think", "wonder", "worry", "write",
+];
+
+const PREP_FOR_VERBS: &[&str] = &[
+    "account", "aim", "apply", "ask", "build", "call", "care", "check", "come", "design", "fall",
+    "fight", "go", "hope", "look", "optimize", "pay", "plan", "prepare", "register", "root", "run",
+    "search", "settle", "sign", "solve", "stand", "test", "vote", "wait", "watch", "wish", "work",
+];
+
+const PREP_AT_VERBS: &[&str] = &[
+    "aim", "arrive", "eat", "glance", "guess", "hint", "laugh", "live", "look", "point", "shoot",
+    "shop", "smile", "stare", "stay", "stop", "work",
+];
+
+const PREP_FROM_VERBS: &[&str] = &[
+    "benefit", "borrow", "branch", "clone", "come", "copy", "derive", "detach", "differ",
+    "disconnect", "diverge", "escape", "fetch", "fork", "hear", "import", "inherit", "learn",
+    "load", "merge", "migrate", "originate", "pull", "read", "recover", "start", "steal", "stem",
+    "switch", "unsubscribe",
+];
+
+const PREP_ON_VERBS: &[&str] = &[
+    "act", "agree", "align", "bank", "base", "bet", "build", "call", "capitalize", "carry",
+    "check", "click", "comment", "count", "crash", "decide", "depend", "deploy", "draw",
+    "elaborate", "expand", "fail", "feed", "focus", "go", "hang", "hold", "hook", "insist",
+    "iterate", "keep", "land", "live", "log", "move", "operate", "pass", "plan", "reflect", "rely",
+    "run", "settle", "sign", "sit", "sleep", "stand", "stay", "switch", "test", "touch", "train",
+    "turn", "work",
+];
+
+const PREP_IN_VERBS: &[&str] = &[
+    "believe", "belong", "chat", "check", "come", "contain", "deploy", "drop", "embed", "engage",
+    "fill", "fit", "go", "include", "install", "invest", "jump", "land", "live", "log", "meet",
+    "merge", "move", "opt", "participate", "plug", "put", "read", "result", "run", "save", "ship",
+    "sign", "sit", "sleep", "specialize", "stand", "stay", "step", "store", "succeed", "talk",
+    "tap", "test", "tune", "work", "wrap", "write",
+];
+
 fn is_prepositional_to_verb(word: &str) -> bool {
-    matches!(
-        word,
-        "contribute"
-            | "contributed"
-            | "contributing"
-            | "talk"
-            | "talked"
-            | "talking"
-            | "speak"
-            | "spoke"
-            | "speaking"
-            | "listen"
-            | "listened"
-            | "listening"
-            | "refer"
-            | "referred"
-            | "referring"
-            | "relate"
-            | "relates"
-            | "related"
-            | "relating"
-            | "belong"
-            | "belongs"
-            | "belonged"
-            | "belonging"
-            | "reply"
-            | "replied"
-            | "replying"
-            | "respond"
-            | "responded"
-            | "responding"
-            | "connect"
-            | "connects"
-            | "connected"
-            | "connecting"
-            | "subscribe"
-            | "subscribed"
-            | "subscribing"
-            | "migrate"
-            | "migrated"
-            | "migrating"
-            | "deploy"
-            | "deployed"
-            | "deploying"
-            | "adhere"
-            | "adhered"
-            | "adhering"
-            | "conform"
-            | "conforms"
-            | "conformed"
-            | "conforming"
-            | "adapt"
-            | "adapted"
-            | "adapting"
-            | "react"
-            | "reacted"
-            | "reacting"
-            | "object"
-            | "objected"
-            | "objecting"
-            | "default"
-            | "defaults"
-            | "defaulted"
-            | "defaulting"
-            | "point"
-            | "points"
-            | "pointed"
-            | "pointing"
-            | "link"
-            | "links"
-            | "linked"
-            | "linking"
-            | "append"
-            | "appended"
-            | "appending"
-            | "push"
-            | "pushed"
-            | "pushing"
-            | "switch"
-            | "switched"
-            | "switching"
-            | "stick"
-            | "stuck"
-            | "sticking"
-            | "commit"
-            | "committed"
-            | "committing"
-            | "apply"
-            | "applies"
-            | "applied"
-            | "applying"
-            | "compare"
-            | "compared"
-            | "comparing"
-            | "correspond"
-            | "corresponds"
-            | "corresponded"
-            | "corresponding"
-            | "appeal"
-            | "appeals"
-            | "appealed"
-            | "appealing"
-            | "cater"
-            | "caters"
-            | "catered"
-            | "catering"
-    )
+    matches_verb_lemma(word, |w| PREP_TO_VERBS.contains(&w))
+}
+
+fn is_prepositional_of_head(word: &str) -> bool {
+    matches_verb_lemma(word, |w| PREP_OF_HEADS.contains(&w))
 }
 
 fn is_relative_clause_stranded_prep_verb(word: &str, prep: &str) -> bool {
-    match prep {
-        "to" => is_prepositional_to_verb(word),
-        "with" => matches!(
+    let table = match prep {
+        "to" => PREP_TO_VERBS,
+        "of" => PREP_OF_HEADS,
+        "with" => PREP_WITH_VERBS,
+        "about" => PREP_ABOUT_VERBS,
+        "for" => PREP_FOR_VERBS,
+        "at" => PREP_AT_VERBS,
+        "from" => PREP_FROM_VERBS,
+        "on" => PREP_ON_VERBS,
+        "in" => PREP_IN_VERBS,
+        _ => return false,
+    };
+    matches_verb_lemma(word, |w| table.contains(&w))
+}
+
+fn is_subject_copula_contraction(word: &str) -> bool {
+    matches!(
+        word,
+        "i'm" | "im" | "we're" | "you're" | "youre" | "they're" | "theyre" | "it's" | "he's"
+            | "she's" | "that's" | "there's"
+    )
+}
+
+fn is_copula_or_contraction(word: &str) -> bool {
+    is_subject_copula_contraction(word)
+        || matches!(word, "is" | "are" | "was" | "were" | "be" | "been" | "being" | "its")
+}
+
+fn is_determiner(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an" | "the" | "this" | "that" | "these" | "those" | "some" | "any" | "no"
+            | "every" | "each" | "my" | "your" | "our" | "their" | "his" | "her" | "its"
+            | "another" | "other" | "such" | "many" | "few" | "several" | "more" | "most" | "all"
+            | "both"
+    )
+}
+
+fn is_dangling_func_word(word: &str) -> bool {
+    matches!(
+        word,
+        "the" | "a" | "an" | "my" | "your" | "our" | "their" | "his" | "her" | "to" | "and"
+            | "or" | "but" | "if" | "of" | "for" | "with" | "in" | "on" | "at" | "from" | "about"
+            | "can" | "could" | "would" | "should" | "will" | "may" | "might" | "must" | "do"
+            | "does" | "did" | "not" | "just" | "very"
+    )
+}
+
+fn is_relative_subject_starter(word: &str) -> bool {
+    is_subject_copula_contraction(word)
+        || matches!(
             word,
-            "work"
-                | "working"
-                | "worked"
-                | "deal"
-                | "dealing"
-                | "dealt"
-                | "interact"
-                | "interacting"
-                | "integrate"
-                | "integrating"
-                | "collaborate"
-                | "collaborating"
-                | "stick"
-                | "stuck"
-                | "agree"
-                | "agreeing"
-                | "start"
-                | "starting"
-                | "end"
-                | "ending"
-                | "play"
-                | "playing"
-                | "live"
-                | "living"
-                | "comply"
-                | "complying"
-                | "help"
-                | "helping"
-                | "talk"
-                | "talking"
-                | "speak"
-                | "speaking"
-                | "chat"
-                | "chatting"
-                | "pair"
-                | "pairing"
-                | "sync"
-                | "syncing"
-                | "connect"
-                | "connecting"
-                | "compare"
-                | "experiment"
-                | "experimenting"
-                | "mess"
-                | "messing"
-                | "tinker"
-                | "tinkering"
-        ),
-        "about" => matches!(
-            word,
-            "talk"
-                | "talking"
-                | "think"
-                | "thinking"
-                | "care"
-                | "caring"
-                | "worry"
-                | "worrying"
-                | "ask"
-                | "asking"
-                | "read"
-                | "reading"
-                | "hear"
-                | "hearing"
-                | "learn"
-                | "learning"
-                | "know"
-                | "complain"
-                | "complaining"
-        ),
-        "for" => matches!(
-            word,
-            "look"
-                | "looking"
-                | "wait"
-                | "waiting"
-                | "ask"
-                | "asking"
-                | "search"
-                | "searching"
-                | "watch"
-                | "watching"
-                | "pay"
-                | "paying"
-                | "account"
-                | "accounting"
-                | "aim"
-                | "aiming"
-                | "optimize"
-                | "optimizing"
-                | "test"
-                | "testing"
-                | "plan"
-                | "planning"
-                | "prepare"
-                | "preparing"
-                | "build"
-                | "building"
-                | "design"
-                | "designing"
-                | "solve"
-                | "solving"
-        ),
-        "at" => matches!(
-            word,
-            "look"
-                | "looking"
-                | "point"
-                | "pointing"
-                | "aim"
-                | "aiming"
-                | "work"
-                | "working"
-                | "arrive"
-                | "arriving"
-                | "stare"
-                | "staring"
-        ),
-        "from" => matches!(
-            word,
-            "come"
-                | "coming"
-                | "read"
-                | "reading"
-                | "pull"
-                | "pulling"
-                | "fetch"
-                | "fetching"
-                | "load"
-                | "loading"
-                | "import"
-                | "importing"
-                | "inherit"
-                | "inheriting"
-                | "learn"
-                | "learning"
-                | "benefit"
-                | "benefiting"
-                | "recover"
-                | "recovering"
-                | "switch"
-                | "switching"
-                | "migrate"
-                | "migrating"
-                | "start"
-                | "starting"
-        ),
-        _ => false,
+            "i" | "we" | "you" | "they" | "he" | "she" | "it" | "this" | "i've" | "we've"
+                | "you've" | "they've" | "i'd" | "we'd" | "you'd" | "they'd" | "i'll" | "we'll"
+                | "you'll" | "they'll" | "people" | "users" | "others" | "anyone" | "someone"
+                | "everyone" | "nobody" | "devs" | "developers" | "folks" | "teams" | "clients"
+                | "apps" | "agents"
+        )
+}
+
+/// Checks that the tokens between an explicit relativizer (`that`/`which`/`who`) and a trailing
+/// preposition form an object-relative or passive-relative body (e.g. `we're`, `we talked`,
+/// `our app relies`, `was talked`, `other people can work on and contribute`), rather than an
+/// active subject-relative (`crashes`, `logged in`) or demonstrative determiner (`file`).
+fn is_object_or_passive_relative_body(rel_body: &[String]) -> bool {
+    match rel_body {
+        [] => false,
+        [only] => is_subject_copula_contraction(only.as_str()) || only == "were",
+        [first, ..] => {
+            let f = first.as_str();
+            is_relative_subject_starter(f)
+                || is_determiner(f)
+                || matches!(
+                    f,
+                    "is" | "are" | "was" | "were" | "be" | "been" | "being" | "get" | "gets" | "got"
+                )
+        }
     }
 }
 
 fn is_complementizer_trigger(word: &str) -> bool {
-    matches!(
-        word,
-        "sure"
-            | "think"
-            | "thought"
-            | "know"
-            | "knew"
-            | "believe"
-            | "believed"
-            | "hope"
-            | "hoped"
-            | "guess"
-            | "guessed"
-            | "feel"
-            | "felt"
-            | "mean"
-            | "means"
-            | "meant"
-            | "realize"
-            | "realized"
-            | "notice"
-            | "noticed"
-            | "ensure"
-            | "verify"
-            | "guarantee"
-            | "check"
-            | "see"
-            | "clear"
-            | "true"
-            | "possible"
-            | "likely"
-            | "aware"
-            | "certain"
-            | "glad"
-            | "sorry"
-            | "afraid"
-            | "worried"
-            | "so"
-            | "such"
-            | "now"
-            | "given"
-            | "assuming"
-            | "provided"
-            | "except"
-            | "order"
-    )
+    const COMP_ADJS_AND_PARTICLES: &[&str] = &[
+        "sure", "clear", "true", "possible", "likely", "aware", "certain", "glad", "sorry",
+        "afraid", "so", "such", "now", "given", "except", "order",
+    ];
+    const COMP_VERBS: &[&str] = &[
+        "ask", "assume", "believe", "check", "confirm", "ensure", "feel", "guarantee", "guess",
+        "hope", "know", "mean", "notice", "provide", "realize", "say", "see", "tell", "think",
+        "verify", "worry",
+    ];
+    COMP_ADJS_AND_PARTICLES.contains(&word) || matches_verb_lemma(word, |w| COMP_VERBS.contains(&w))
 }
 
 fn is_non_antecedent_word(word: &str) -> bool {
@@ -968,6 +959,11 @@ fn is_non_antecedent_word(word: &str) -> bool {
                 | "his"
                 | "her"
                 | "its"
+                | "me"
+                | "you"
+                | "us"
+                | "him"
+                | "them"
                 | "is"
                 | "are"
                 | "was"
@@ -1008,12 +1004,6 @@ fn is_non_antecedent_word(word: &str) -> bool {
                 | "hard"
                 | "good"
                 | "bad"
-                | "say"
-                | "said"
-                | "tell"
-                | "told"
-                | "ask"
-                | "asked"
                 | "show"
                 | "give"
                 | "let"
@@ -1051,39 +1041,7 @@ fn has_contact_relative_antecedent(final_sentence: &[String], rel_start: usize) 
     let search_start = rel_start.saturating_sub(4);
     final_sentence[search_start..(rel_start - 1)]
         .iter()
-        .any(|w| {
-            matches!(
-                w.as_str(),
-                "a" | "an"
-                    | "the"
-                    | "this"
-                    | "that"
-                    | "these"
-                    | "those"
-                    | "some"
-                    | "any"
-                    | "no"
-                    | "every"
-                    | "each"
-                    | "my"
-                    | "your"
-                    | "our"
-                    | "their"
-                    | "his"
-                    | "her"
-                    | "its"
-                    | "another"
-                    | "other"
-                    | "such"
-                    | "many"
-                    | "few"
-                    | "several"
-                    | "more"
-                    | "most"
-                    | "all"
-                    | "both"
-            )
-        })
+        .any(|w| is_determiner(w.as_str()))
 }
 
 fn is_vp_ellipsis_to_ending(final_sentence: &[String]) -> bool {
@@ -1098,20 +1056,9 @@ fn is_vp_ellipsis_to_ending(final_sentence: &[String]) -> bool {
     }
     let is_vp_head = matches!(
         prev,
-        "want"
-            | "wants"
-            | "wanted"
-            | "need"
-            | "needs"
-            | "needed"
-            | "have"
+        "have"
             | "has"
             | "had"
-            | "like"
-            | "try"
-            | "decide"
-            | "choose"
-            | "plan"
             | "able"
             | "ready"
             | "supposed"
@@ -1119,7 +1066,12 @@ fn is_vp_ellipsis_to_ending(final_sentence: &[String]) -> bool {
             | "meant"
             | "expected"
             | "used"
-    );
+    ) || matches_verb_lemma(prev, |w| {
+        matches!(
+            w,
+            "want" | "need" | "like" | "try" | "decide" | "choose" | "plan"
+        )
+    });
     if !is_vp_head {
         return false;
     }
@@ -1132,27 +1084,21 @@ fn is_vp_ellipsis_to_ending(final_sentence: &[String]) -> bool {
         // an incomplete infinitive awaiting its complement verb, NOT VP-ellipsis.
         if sub == "if"
             && sub_pos > 0
-            && matches!(
-                final_sentence[sub_pos - 1].as_str(),
-                "check"
-                    | "checking"
-                    | "see"
-                    | "seeing"
-                    | "know"
-                    | "knowing"
-                    | "ask"
-                    | "asking"
-                    | "wonder"
-                    | "wondering"
-                    | "verify"
-                    | "verifying"
-                    | "test"
-                    | "testing"
-                    | "confirm"
-                    | "confirming"
-                    | "determine"
-                    | "out"
-            )
+            && (final_sentence[sub_pos - 1] == "out"
+                || matches_verb_lemma(final_sentence[sub_pos - 1].as_str(), |w| {
+                    matches!(
+                        w,
+                        "check"
+                            | "see"
+                            | "know"
+                            | "ask"
+                            | "wonder"
+                            | "verify"
+                            | "test"
+                            | "confirm"
+                            | "determine"
+                    )
+                }))
         {
             return false;
         }
@@ -1243,25 +1189,10 @@ fn is_valid_ambiguous_ending(
                     return true;
                 }
             } else if last == "of" {
-                // "of" is only validly stranded in nominal wh-clauses after specific verb/adj heads
+                // "of" is only validly stranded in nominal wh-clauses after verb/adj heads
                 // ("What are you thinking of?", "What is it made of?"), never after nouns like
                 // "Where is the list of" or "When we deploy a new version of".
-                let valid_of_head = matches!(
-                    prev,
-                    "made"
-                        | "thinking"
-                        | "afraid"
-                        | "sure"
-                        | "aware"
-                        | "capable"
-                        | "tired"
-                        | "heard"
-                        | "talking"
-                        | "speaking"
-                        | "dreaming"
-                        | "proud"
-                );
-                if is_nominal_wh && valid_of_head {
+                if is_nominal_wh && is_prepositional_of_head(prev) {
                     return true;
                 }
             } else if matches!(
@@ -1270,8 +1201,13 @@ fn is_valid_ambiguous_ending(
             ) {
                 // Only nominal wh-words (and "where" with "from"/"at"/"in") can strand prepositions;
                 // adverbial "how"/"why"/"when" cannot ("How do I fix the bug in", "Why is this failing with").
+                // When "who"/"which" follows a noun antecedent ("The user who logged in with"),
+                // defer to the relative-clause validator (1b) so active subject-relatives still Hold.
+                let is_post_np_relativizer = matches!(wh_word, "who" | "which")
+                    && wh_pos > 0
+                    && !is_non_antecedent_word(final_sentence[wh_pos - 1].as_str());
                 let where_ok = wh_word == "where" && matches!(last, "from" | "at" | "in");
-                if is_nominal_wh || where_ok {
+                if !is_post_np_relativizer && (is_nominal_wh || where_ok) {
                     return true;
                 }
             } else if matches!(
@@ -1293,28 +1229,6 @@ fn is_valid_ambiguous_ending(
                     | "would"
                     | "should"
             ) {
-                let prev_is_dangling_func = matches!(
-                    prev,
-                    "the"
-                        | "a"
-                        | "an"
-                        | "my"
-                        | "your"
-                        | "our"
-                        | "their"
-                        | "his"
-                        | "her"
-                        | "to"
-                        | "and"
-                        | "or"
-                        | "but"
-                        | "of"
-                        | "for"
-                        | "with"
-                        | "in"
-                        | "on"
-                        | "at"
-                );
                 let is_copula = matches!(last, "is" | "are" | "was" | "were");
                 // Nominal wh-clauses & "where" + copula ("Tell me where the bug is") close cleanly;
                 // "how"/"why"/"when" only close on short copula clauses ("Tell me how it is"),
@@ -1322,75 +1236,99 @@ fn is_valid_ambiguous_ending(
                 let wh_aux_ok = is_nominal_wh
                     || (wh_word == "where" && is_copula)
                     || (is_copula && span <= 5);
-                if wh_aux_ok && !prev_is_dangling_func {
+                if wh_aux_ok && !is_dangling_func_word(prev) {
                     return true;
                 }
             }
         }
     }
 
-    // 1b. Relative clause with explicit relativizer ("that"/"which"/"who") + stranded preposition:
-    //     e.g. "...only just the current page that we're on", "...a project that people can contribute to".
-    let is_rel_copula_or_ing = matches!(
+    let is_object_pronoun = matches!(
         prev,
-        "i'm" | "im"
-            | "we're"
-            | "were"
-            | "you're"
-            | "youre"
-            | "they're"
-            | "theyre"
-            | "it's"
-            | "its"
-            | "is"
-            | "are"
-            | "was"
-            | "working"
-            | "looking"
-            | "talking"
-            | "running"
-            | "focusing"
-            | "waiting"
-            | "dealing"
-            | "coming"
-            | "going"
-            | "sitting"
-            | "stuck"
+        "it" | "that" | "this" | "them" | "me" | "us" | "him" | "her" | "one" | "ones"
     );
-    let explicit_rel_prep_ok = (matches!(
+
+    // 1b. Relative clause with explicit relativizer ("that"/"which"/"who") + stranded preposition:
+    //     e.g. "...only just the current page that we're on",
+    //     "...some of these things that we talked about?",
+    //     "...a project that people can contribute to",
+    //     "...the file that I put it in",
+    //     "...the issue that we opened a PR for?".
+    //     Requires an object- or passive-relative clause body after a true NP relativizer so
+    //     complementizers ("I think that we should talk about"), demonstratives ("check that file
+    //     for"), active subject-relatives ("a bug that crashes on"), and infinitives of purpose
+    //     ("a tool that people can use to") still Hold.
+    if matches!(
         last,
-        "at" | "for" | "about" | "with" | "from" | "in" | "on" | "of"
-    ) && is_rel_copula_or_ing)
-        || is_relative_clause_stranded_prep_verb(prev, last);
-    if explicit_rel_prep_ok {
+        "to" | "of" | "at" | "for" | "about" | "with" | "from" | "in" | "on"
+    ) {
         if let Some(rel_pos) = final_sentence
             .iter()
             .rposition(|w| matches!(w.as_str(), "that" | "which" | "who"))
         {
             let span = n - rel_pos;
-            let preceded_by_comp_trigger = rel_pos > 0
-                && final_sentence[rel_pos] == "that"
-                && is_complementizer_trigger(final_sentence[rel_pos - 1].as_str());
-            if (3..=10).contains(&span) && !preceded_by_comp_trigger {
-                return true;
+            let rel_body = &final_sentence[(rel_pos + 1)..(n - 1)];
+            let valid_relativizer = if rel_pos == 0 {
+                false
+            } else if final_sentence[rel_pos] == "that" {
+                let ant_head = final_sentence[rel_pos - 1].as_str();
+                let nominalized_by_det = rel_pos >= 2
+                    && is_determiner(final_sentence[rel_pos - 2].as_str())
+                    && !matches!(ant_head, "so" | "now" | "such" | "except");
+                nominalized_by_det || !is_non_antecedent_word(ant_head)
+            } else {
+                true
+            };
+            if (3..=10).contains(&span)
+                && valid_relativizer
+                && is_object_or_passive_relative_body(rel_body)
+            {
+                let stranded_ok = match last {
+                    "to" => is_prepositional_to_verb(prev),
+                    "of" => is_prepositional_of_head(prev),
+                    _ => {
+                        is_relative_clause_stranded_prep_verb(prev, last)
+                            || is_copula_or_contraction(prev)
+                            || (rel_body.len() >= 3 && is_object_pronoun)
+                            || (last == "about"
+                                && rel_body.len() >= 2
+                                && !is_dangling_func_word(prev))
+                            || (ends_terminal_punct
+                                && rel_body.len() >= 2
+                                && !is_dangling_func_word(prev))
+                    }
+                };
+                if stranded_ok {
+                    return true;
+                }
             }
         }
     }
 
-    // 1c. Contact (zero-relative) or infinitival relative clause + stranded prepositional verb:
+    // 1c. Contact (zero-relative) or infinitival relative clause + stranded preposition:
     //     e.g. "...an open source project other people can work on and contribute to",
-    //     "Is there a repo we can push to", "Is there someone I can talk to",
-    //     "We need to find a server to connect to".
+    //     "...some of these things we talked about?", "Is this the page we're on?",
+    //     "Is there a repo we can push to", "We need to find a server to connect to",
+    //     "Is this the file I put it in?".
     //     Requires an antecedent NP before the relative subject/infinitive so direct incomplete
     //     clauses ("I want to contribute to", "How do we migrate to",
     //     "We need to make sure the app can connect to") still Hold.
-    if n >= 6 && is_relative_clause_stranded_prep_verb(prev, last) {
+    if n >= 5
+        && matches!(
+            last,
+            "to" | "of" | "at" | "for" | "about" | "with" | "from" | "in" | "on"
+        )
+    {
         let min_start = n.saturating_sub(9).max(2);
-        let max_start = n - 3;
+        let max_start = n - 2;
         for rel_start in min_start..=max_start {
             let tok = final_sentence[rel_start].as_str();
-            let is_rel_starter = if tok == "to" {
-                rel_start == n - 3
+            let body_len = (n - 1).saturating_sub(rel_start);
+            let is_rel_starter = if rel_start == n - 2 {
+                // Single-token subject+copula contraction before a pure preposition ("the page we're on").
+                !matches!(last, "to" | "of") && is_subject_copula_contraction(tok)
+            } else if tok == "to" {
+                rel_start == n - 3 && is_relative_clause_stranded_prep_verb(prev, last)
             } else if tok == "other" {
                 rel_start + 1 < n - 2
                     && matches!(
@@ -1406,50 +1344,21 @@ fn is_valid_ambiguous_ending(
                             | "ones"
                     )
             } else {
-                matches!(
-                    tok,
-                    "i" | "we"
-                        | "you"
-                        | "they"
-                        | "he"
-                        | "she"
-                        | "it"
-                        | "this"
-                        | "i'm"
-                        | "im"
-                        | "we're"
-                        | "you're"
-                        | "they're"
-                        | "it's"
-                        | "i've"
-                        | "we've"
-                        | "you've"
-                        | "they've"
-                        | "i'd"
-                        | "we'd"
-                        | "you'd"
-                        | "they'd"
-                        | "i'll"
-                        | "we'll"
-                        | "you'll"
-                        | "they'll"
-                        | "people"
-                        | "users"
-                        | "others"
-                        | "anyone"
-                        | "someone"
-                        | "everyone"
-                        | "nobody"
-                        | "devs"
-                        | "developers"
-                        | "folks"
-                        | "teams"
-                        | "clients"
-                        | "apps"
-                        | "agents"
-                )
+                is_relative_subject_starter(tok)
             };
-            if is_rel_starter && has_contact_relative_antecedent(final_sentence, rel_start) {
+            if !is_rel_starter {
+                continue;
+            }
+            let tail_ok = match last {
+                "to" => is_prepositional_to_verb(prev),
+                "of" => is_prepositional_of_head(prev),
+                _ => {
+                    is_relative_clause_stranded_prep_verb(prev, last)
+                        || is_copula_or_contraction(prev)
+                        || (body_len >= 3 && is_object_pronoun)
+                }
+            };
+            if tail_ok && has_contact_relative_antecedent(final_sentence, rel_start) {
                 return true;
             }
         }
@@ -1486,92 +1395,42 @@ fn is_valid_ambiguous_ending(
         return true;
     }
 
-    // 3. Common phrasal verb particles ("Sign in.", "Move on.", "Turn it on.", "What's going on?").
+    // 3. Intransitive & separable phrasal verb particles ("Sign in.", "Move on.", "Turn it on.",
+    //    "What's going on?"). Transitive prepositional verbs ("focus on", "rely on", "depend on")
+    //    require a wh-/relative gap above and intentionally Hold in bare clauses.
     if matches!(last, "in" | "on") {
-        let is_phrasal_stem = matches!(
-            prev,
-            "sign"
-                | "signed"
-                | "signing"
-                | "log"
-                | "logged"
-                | "logging"
-                | "check"
-                | "checked"
-                | "checking"
-                | "zoom"
-                | "zoomed"
-                | "zooming"
-                | "opt"
-                | "opted"
-                | "plug"
-                | "plugged"
-                | "fill"
-                | "filled"
-                | "drop"
-                | "dropped"
-                | "step"
-                | "jump"
-                | "tune"
-                | "tap"
-                | "fit"
-                | "come"
-                | "coming"
-                | "go"
-                | "going"
-                | "went"
-                | "gone"
-                | "move"
-                | "moving"
-                | "moved"
-                | "hold"
-                | "holding"
-                | "carry"
-                | "hang"
-                | "hanging"
-                | "work"
-                | "working"
-                | "keep"
-                | "stay"
-                | "live"
-                | "pass"
-                | "switch"
-                | "turn"
-                | "click"
-                | "focus"
-                | "depend"
-                | "depends"
-                | "rely"
-                | "count"
-                | "build"
-                | "run"
-                | "running"
-        );
-        if is_phrasal_stem {
+        const PHRASAL_IN_VERBS: &[&str] = &[
+            "blend", "cave", "check", "chime", "chip", "come", "dial", "dig", "dive", "drop",
+            "fill", "fit", "give", "go", "jump", "kick", "listen", "lock", "log", "move", "opt",
+            "pitch", "plug", "set", "settle", "sign", "sleep", "stay", "step", "tap", "tune",
+            "walk", "weigh", "zero", "zoom",
+        ];
+        const PHRASAL_ON_VERBS: &[&str] = &[
+            "add", "boot", "carry", "catch", "come", "drag", "go", "hang", "hold", "keep", "live",
+            "log", "move", "pass", "power", "press", "push", "read", "roll", "sign", "stay",
+            "switch", "tag", "turn",
+        ];
+        const SEPARABLE_IN_ON_VERBS: &[&str] = &[
+            "check", "dial", "fill", "keep", "leave", "lock", "log", "pass", "plug", "power",
+            "sign", "switch", "turn",
+        ];
+        let phrasal_table = if last == "in" {
+            PHRASAL_IN_VERBS
+        } else {
+            PHRASAL_ON_VERBS
+        };
+        if matches_verb_lemma(prev, |w| phrasal_table.contains(&w)) {
             return true;
         }
-        // Separable phrasal verb with pronoun object: "turn it on", "switch that on", "log me in".
+        // Separable phrasal verb with pronoun object: "turn it on", "turned that on", "logged me in".
         if n >= 3
             && matches!(
                 prev,
                 "it" | "that" | "this" | "them" | "me" | "us" | "him" | "her"
             )
-            && matches!(
-                final_sentence[n - 3].as_str(),
-                "turn"
-                    | "turned"
-                    | "turning"
-                    | "switch"
-                    | "switched"
-                    | "keep"
-                    | "leave"
-                    | "check"
-                    | "pass"
-                    | "plug"
-                    | "fill"
-                    | "log"
-                    | "sign"
-            )
+            && matches_verb_lemma(final_sentence[n - 3].as_str(), |w| {
+                SEPARABLE_IN_ON_VERBS.contains(&w)
+            })
         {
             return true;
         }
@@ -4018,6 +3877,112 @@ mod tests {
                 "bin {k} mismatch on frame B: single={} pair={}",
                 single_b[k],
                 pair_b[k]
+            );
+        }
+    }
+
+    #[test]
+    fn relative_clause_stranded_prepositions_generalize_across_tenses_and_guard_incomplete_clauses() {
+        let signals = TurnContextSignals {
+            has_selected_text: false,
+            idle_keyboard_secs: 1.0,
+            focused_element_editable: false,
+            in_active_call: false,
+            speech_duration_secs: 6.0,
+        };
+
+        // 1. Exact flag-20261228-184742 repro: explicit relative clause with past-tense verb
+        //    ("things that we talked about?") and low acoustic_eou (0.092) must score as a
+        //    complete question and unblock on the sustained-silence hold retry.
+        let flagged = "Can we double check our changes right now and do they respect some of these things that we talked about?";
+        let eval_early = compute_adaptive_turn_score(Some(0.092), flagged, &signals);
+        assert_eq!(eval_early.suppressed_reason, None);
+        assert!(
+            eval_early.syntactic_score >= 0.90,
+            "expected complete question score >= 0.90, got {}",
+            eval_early.syntactic_score
+        );
+        assert_eq!(eval_early.decision, TurnDecision::Hold);
+        assert!(next_hold_retry_silence_ms(&eval_early, 1_571).is_some());
+        let eval_retry = apply_sustained_silence_override(eval_early, 2_569);
+        assert_eq!(
+            eval_retry.decision,
+            TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS),
+            "sustained-silence override must unblock complete relative-clause question, got {eval_retry:?}"
+        );
+
+        // 2. Generalizable coverage across verb inflections (past, irregular, 3sg, progressive),
+        //    passive relatives, overt-object relatives, contact relatives, and phrasal particles.
+        for complete in [
+            "Can we double check our changes right now and do they respect some of these things that we talked about",
+            "Can we double check the things we talked about?",
+            "Is this the PR that you commented on?",
+            "Is that the branch that we merged from?",
+            "What about the feature that was talked about?",
+            "Can you check the file that I put it in?",
+            "Is that the issue that we opened a PR for?",
+            "Is this the vendor that we negotiated with?",
+            "Is that the idea that you thought of?",
+            "Are these the things that it relies on?",
+            "Is this the repo that they contributed to?",
+            "Can we review the check that we ran on?",
+            "Is this the page we're on?",
+            "Is this the file I put it in?",
+            "Is that the API our code depends on?",
+            "Is this something you thought of?",
+            "Is there a branch we merged from?",
+            "I logged in.",
+            "We turned it on.",
+            "He switched that on.",
+            "She moved on.",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.75), complete, &signals);
+            assert_eq!(
+                eval.suppressed_reason, None,
+                "complete utterance `{complete}` must not be suppressed, got {eval:?}"
+            );
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for `{complete}`, got {eval:?}"
+            );
+        }
+
+        // 3. Negative guards: complementizers, demonstratives, active subject-relatives,
+        //    infinitives of purpose, bare transitive prepositional verbs, and unpunctuated
+        //    dangling adjuncts must all Hold even at high acoustic p_eou.
+        for incomplete in [
+            "I think that we should talk about",
+            "I told you that we should talk about",
+            "He said that we need to look at",
+            "Make sure that the server runs on",
+            "Can we make sure that we can switch to",
+            "Can you check that file for",
+            "Can you fix that bug in",
+            "Can you move that branch to",
+            "There's a bug that crashes on",
+            "Find the function that fails with",
+            "Show me the script that pulls from",
+            "The user who logged in with",
+            "A tool that people can use to",
+            "The script that we run to",
+            "The code that I wrote to",
+            "Let's focus on",
+            "It depends on",
+            "We rely on",
+            "Let's check on",
+            "We should work on",
+            "Can you check the bug that we fixed in",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete utterance `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete}`, got {eval:?}"
             );
         }
     }

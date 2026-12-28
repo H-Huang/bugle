@@ -1424,6 +1424,32 @@ pub fn activate_app_by_pid(target_pid: Option<u32>) -> bool {
     }
 }
 
+/// Raises a specific window inside `target_pid` matching `title_contains` (case-insensitive)
+/// via macOS Accessibility `AXRaise` + `AXMain`, then activates the app so multi-window IDEs
+/// and desktop agent apps (Antigravity, Cursor, VS Code, Claude, ChatGPT) switch directly to
+/// the intended window. Falls back to `activate_app_by_pid` when `title_contains` is empty
+/// or on non-macOS platforms.
+pub fn focus_app_window_by_title(target_pid: Option<u32>, title_contains: Option<&str>) -> bool {
+    let trimmed = title_contains.map(str::trim).filter(|s| !s.is_empty());
+    let Some(needle) = trimmed else {
+        return activate_app_by_pid(target_pid);
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let Some(pid) = target_pid else {
+            return false;
+        };
+        crate::macos_ffi::macos_focus_window_by_title(pid as i32, needle)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = needle;
+        activate_app_by_pid(target_pid)
+    }
+}
+
 /// Replaces the divergent tail of previously dictated text in the focused app by sending
 /// `backspace_count` Backspace events followed by `text` (without touching the clipboard).
 pub fn replace_tail_in_focused_app(

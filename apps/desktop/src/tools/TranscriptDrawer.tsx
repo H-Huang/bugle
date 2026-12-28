@@ -451,7 +451,7 @@ const TranscriptRow = memo(function TranscriptRow({
           ? "Click to hide actions"
           : "Click for options (ask, critique, explain, reply), or highlight a phrase"
       }
-      className={`group cursor-pointer rounded-lg border px-2.5 py-2 transition-colors ${
+      className={`group cursor-pointer rounded-md border px-2 py-1.5 transition-colors ${
         isOpen || isExpanded
           ? "border-sky-400/45 bg-sky-500/12"
           : hasAnyFlag
@@ -459,7 +459,7 @@ const TranscriptRow = memo(function TranscriptRow({
             : "border-transparent hover:border-white/10 hover:bg-white/[0.04]"
       }`}
     >
-      <div className="flex min-h-[18px] select-none items-center justify-between gap-2">
+      <div className="flex select-none items-center justify-between gap-2 leading-none">
         <div className="flex min-w-0 items-center gap-1.5">
           {canRename ? (
             <button
@@ -479,7 +479,7 @@ const TranscriptRow = memo(function TranscriptRow({
                 }
               }}
               title="Click to rename speaker or merge duplicate speaker"
-              className={`inline-flex max-w-[116px] shrink-0 items-center truncate rounded px-1.5 py-[1px] text-[9.5px] font-semibold transition ${remoteBadgeClasses(
+              className={`inline-flex max-w-[116px] shrink-0 items-center truncate rounded px-1.5 py-[1px] text-[9.5px] font-semibold leading-tight transition ${remoteBadgeClasses(
                 seg.speakerColor
               )}`}
             >
@@ -487,7 +487,7 @@ const TranscriptRow = memo(function TranscriptRow({
             </button>
           ) : (
             <span
-              className={`inline-flex max-w-[116px] shrink-0 items-center truncate rounded px-1.5 py-[1px] text-[9.5px] font-semibold ${
+              className={`inline-flex max-w-[116px] shrink-0 items-center truncate rounded px-1.5 py-[1px] text-[9.5px] font-semibold leading-tight ${
                 isThem
                   ? remoteBadgeClasses(seg.speakerColor)
                   : "bg-sky-500/20 text-sky-300"
@@ -497,7 +497,7 @@ const TranscriptRow = memo(function TranscriptRow({
             </span>
           )}
           {timeLabel && (
-            <span className="font-mono text-[9.5px] text-slate-500 tabular-nums">
+            <span className="font-mono text-[9.5px] text-slate-500/85 tabular-nums">
               {timeLabel}
             </span>
           )}
@@ -552,7 +552,7 @@ const TranscriptRow = memo(function TranscriptRow({
         </span>
       </div>
 
-      <p className="mt-1 text-[12.5px] leading-[1.55] text-slate-200 group-hover:text-slate-100">
+      <p className="mt-0.5 text-[12px] leading-[1.45] tracking-[-0.005em] text-slate-200/95 group-hover:text-slate-100">
         {isExpanded && dialTokens ? (
           <span data-testid="dial-in-text">
             {(() => {
@@ -2340,8 +2340,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   return (
     <CustomTranscriptActionsContext.Provider value={customToolsContextValue}>
     <div
-      className={`flex min-h-0 flex-col border-b border-white/10 bg-emerald-950/20 px-3 py-2 ${
-        expandToFill ? "flex-1" : "max-h-[48%] shrink-0"
+      data-testid="transcript-drawer-root"
+      className={`flex min-h-0 flex-col border-b border-white/10 bg-emerald-950/20 px-2.5 py-1.5 ${
+        expandToFill ? "flex-1" : "max-h-[40%] shrink-0"
       }`}
     >
       {/* Compact Live Transcript Header */}
@@ -2768,10 +2769,10 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         </div>
       )}
 
-      {/* Selection / Filter / Hint Strip (fixed h-7 when idle = zero vertical jump; expands cleanly when a phrase is highlighted) */}
+      {/* Selection / Filter / Hint Strip (compact fixed min-h when idle; expands cleanly when a phrase is highlighted) */}
       <div
         ref={phraseBarRef}
-        className={`mt-1.5 flex shrink-0 items-center ${selection ? "" : "h-7"}`}
+        className={`mt-1 flex shrink-0 items-center ${selection ? "" : "min-h-[20px]"}`}
       >
           {selection ? (
             <div className="w-full rounded-lg border border-amber-400/35 bg-slate-900/95 p-1.5">
@@ -2993,17 +2994,21 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         </Suspense>
       )}
 
-      {/* Live Clickable Transcript OR Flagged View (fills available height without ever clipping PromptBar or chat feed below) */}
+      {/* Live Clickable Transcript OR Flagged View (fills dominant HUD height above compact Conversation strip) */}
       <div
-        className={`relative mt-1.5 flex min-h-0 flex-col ${
-          expandToFill ? "flex-1" : "h-[220px] min-h-[100px] flex-1"
+        className={`relative mt-1 flex min-h-0 flex-col ${
+          expandToFill ? "flex-1" : "h-[180px] min-h-[96px] flex-1"
         }`}
       >
       <div
         ref={scrollRef}
         onScroll={handleScroll}
         data-testid="record-transcript-viewport"
-        className="hud-scroll hud-scroll-stable min-h-0 flex-1 space-y-1.5 overflow-y-auto rounded-xl border border-white/8 bg-slate-950/65 px-2.5 py-2 select-text"
+        className={`hud-scroll hud-scroll-stable min-h-0 flex-1 overflow-y-auto rounded-xl border border-white/8 bg-slate-950/70 select-text ${
+          viewFilter === "flagged" && flagCount > 0
+            ? "space-y-1.5 px-2 py-1.5"
+            : "divide-y divide-white/[0.045] px-1.5 py-1"
+        }`}
       >
         {viewFilter === "flagged" && flagCount > 0 ? (
           flaggedExcerpts.map((item) => {
@@ -3186,15 +3191,15 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   }
                 }}
                 title="Live caption — click for options"
-                className={`group cursor-pointer rounded-lg border px-2.5 py-2 transition-colors ${
+                className={`group cursor-pointer rounded-md border px-2 py-1.5 transition-colors ${
                   expandedRowKey === "interim-system"
                     ? "border-sky-400/45 bg-sky-500/12"
                     : "border-transparent hover:border-white/10 hover:bg-white/[0.04]"
                 }`}
               >
-                <div className="flex min-h-[18px] select-none items-center justify-between gap-2">
+                <div className="flex select-none items-center justify-between gap-2 leading-none">
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="inline-flex max-w-[116px] shrink-0 items-center truncate rounded bg-white/[0.08] px-1.5 py-[1px] text-[9.5px] font-semibold text-slate-300">
+                    <span className="inline-flex max-w-[116px] shrink-0 items-center truncate rounded bg-white/[0.08] px-1.5 py-[1px] text-[9.5px] font-semibold leading-tight text-slate-300">
                       Them
                     </span>
                     <span
@@ -3210,7 +3215,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                     }`}
                   />
                 </div>
-                <p className="mt-1 text-[12.5px] leading-[1.55] text-slate-400">
+                <p className="mt-0.5 text-[12px] leading-[1.45] tracking-[-0.005em] text-slate-400">
                   {dedupedSystemInterim}
                 </p>
                 {expandedRowKey === "interim-system" && (
@@ -3250,15 +3255,15 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   }
                 }}
                 title="Live caption — click for options"
-                className={`group cursor-pointer rounded-lg border px-2.5 py-2 transition-colors ${
+                className={`group cursor-pointer rounded-md border px-2 py-1.5 transition-colors ${
                   expandedRowKey === "interim-user"
                     ? "border-sky-400/45 bg-sky-500/12"
                     : "border-transparent hover:border-white/10 hover:bg-white/[0.04]"
                 }`}
               >
-                <div className="flex min-h-[18px] select-none items-center justify-between gap-2">
+                <div className="flex select-none items-center justify-between gap-2 leading-none">
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="inline-flex max-w-[116px] shrink-0 items-center truncate rounded bg-sky-500/20 px-1.5 py-[1px] text-[9.5px] font-semibold text-sky-300">
+                    <span className="inline-flex max-w-[116px] shrink-0 items-center truncate rounded bg-sky-500/20 px-1.5 py-[1px] text-[9.5px] font-semibold leading-tight text-sky-300">
                       You
                     </span>
                     <span
@@ -3274,7 +3279,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                     }`}
                   />
                 </div>
-                <p className="mt-1 text-[12.5px] leading-[1.55] text-slate-400">
+                <p className="mt-0.5 text-[12px] leading-[1.45] tracking-[-0.005em] text-slate-400">
                   {dedupedUserInterim}
                 </p>
                 {expandedRowKey === "interim-user" && (
@@ -3301,7 +3306,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             <div
               ref={liveFloorSpacerRef}
               aria-hidden="true"
-              className="!mt-0 shrink-0"
+              className="!mt-0 !border-t-0 shrink-0"
             />
           </>
         )}
@@ -3325,13 +3330,13 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
 
       {/* Contextual flagged-excerpts breakdown button (only shown when excerpts are flagged) */}
       {flagCount > 0 && (
-        <div className="mt-2 flex shrink-0">
+        <div className="mt-1.5 flex shrink-0">
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => onAsk("flagged")}
             disabled={isStreaming}
-            className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/18 px-2 py-1.5 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/28 disabled:opacity-50"
+            className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/18 px-2 py-1 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/28 disabled:opacity-50"
             title="Break down all flagged lines and phrases in context"
           >
             <Flag className="h-3 w-3 fill-amber-400/35 text-amber-300" />

@@ -29,8 +29,7 @@ pub use orca::{
     activate_orca_worktree, classify_orca_terminal_tail, current_cached_orca_pane_target,
     list_orca_agents, list_orca_terminals, parse_orca_agent_list, read_orca_terminal_tail,
     resolve_active_orca_terminal_info, resolve_orca_terminal_info, send_enter_to_orca_pane,
-    send_text_to_orca_chat, send_text_to_orca_terminal, switch_to_orca_terminal,
-    wait_for_orca_terminal_idle, OrcaAgentSession, OrcaContextEnricher, OrcaSendOutcome,
+    switch_to_orca_terminal, wait_for_orca_terminal_idle, OrcaAgentSession, OrcaContextEnricher,
     OrcaTerminalAdapter, OrcaTerminalInfo, OrcaWaitOutcome,
 };
 pub use process_hook::{

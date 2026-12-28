@@ -5,6 +5,15 @@
 - **NEVER run `git push` unless the user explicitly asks you to push in the current request.**
 - Creating local `git commit`s for verified, logically grouped changes is fine, but always leave them unpushed so the user can review the outstanding commits (`git log origin/main..HEAD`) and decide when to push.
 
+## Engineering Discipline: Structural, Generalizable Fixes
+
+- **Always fix the underlying structural failure mode, not the single reported phrase or edge case.** Before writing code for any flagged bug or dictation miss, identify the class of failures it represents and solve it at the right architectural layer (model lifecycle, DSP/VAD gating, alignment/diff invariants, phonetic/vocabulary pipeline, or state-machine hysteresis).
+- **Avoid accumulating brittle hardcoded rules or special-case patches**, especially in `crates/dictation-core/src/engine.rs`, `crates/dictation-core/src/text_pipeline.rs`, and `apps/desktop/src-tauri/src/dictation.rs`:
+  - **NEVER** hardcode one-off word/phrase rewrites, speaker-specific aliases, or ad-hoc per-utterance branches to make one repro pass.
+  - Prefer simplifying, unifying, or generalizing existing logic (e.g., frequency-based diffs, voiced-stop phonetic folding, state-machine hysteresis, or timestamp/signal-driven invariants) over layering another boolean flag, magic threshold, or fallback branch on top.
+  - When a module already has overlapping heuristics for the same concern, consolidate or replace them rather than adding a new special case alongside them.
+- **Test the general invariant, not just the reported string:** Every regression test should exercise both the triggering scenario and neighboring cases (including negative/guard cases so the fix cannot over-fire on normal speech).
+
 ## Fast Test & Lint Loop (Always Prefer These Over Raw `cargo test` / `RUSTFLAGS`)
 
 - **Ultra-fast dictation engine & audio DSP loop (zero Tauri/C++/Metal deps, isolated ~45 MB `target-core` so it NEVER blocks behind desktop builds — ~1–2.5 s warm rebuild + run!):**
@@ -76,8 +85,8 @@ When the user mentions a recent dictation miss, dropped word, noise-gate choke, 
      ```
    - If Whisper transcribes accurately in `replay_wav` but `trace.json` shows missing/scrambled words in `typedText`, the bug is in `LiveDictationEngine` (`crates/dictation-core/src/engine.rs` / `apps/desktop/src-tauri/src/tools/live_dictation.rs`) or OS keystroke injection (`crates/perception/src/platform_window.rs`).
    - Inspect `logs.txt` for audio stream drops, IPC errors, or hotkey/window focus warnings.
-3. **Lock in a regression test:**
-   - Add a unit test in `crates/dictation-core/src/dsp.rs` (DSP/noise gate), `crates/dictation-core/src/engine.rs` (diff/rollover), `crates/perception/src/audio.rs` (stream/VAD), or `crates/hud-devtools/tests/live_dictation_e2e.rs` before closing out the fix.
+3. **Fix structurally and lock in a generalizable regression test:**
+   - Fix the underlying architectural/algorithmic cause (not a one-off phrase patch — see *Engineering Discipline* above), and add a unit test in `crates/dictation-core/src/dsp.rs` (DSP/noise gate), `crates/dictation-core/src/engine.rs` (diff/rollover), `crates/perception/src/audio.rs` (stream/VAD), or `crates/hud-devtools/tests/live_dictation_e2e.rs` covering both the failure class and negative guards before closing out the fix.
 
 ## Voice & Auto-Submit Feature Glossary & Code Map
 
