@@ -6,6 +6,7 @@ pub mod session;
 pub mod text_pipeline;
 pub mod turn_detector;
 pub mod voiceprint;
+pub mod wake_word;
 
 pub use auto_submit::{
     default_auto_submit_apps, detect_voice_flag_phrase, plan_external_keyword_strip,
@@ -65,4 +66,8 @@ pub use voiceprint::{
     OwnerVerifyOutcome, SavedVoiceprint, SpeakerEmbedder, ACOUSTIC_EMBEDDING_DIM,
     DEFAULT_OWNER_VOICE_LOCK_THRESHOLD, KALDI_FBANK_BINS, OWNER_VERIFY_MIN_SAMPLES,
     OWNER_VOICEPRINT_ID, OWNER_VOICEPRINT_NAME,
+};
+pub use wake_word::{
+    build_wake_word_whisper_prompt, match_leading_wake_word, parse_wake_word_variants,
+    primary_wake_word, strip_leading_wake_word, WakeWordMatch, DEFAULT_WAKE_WORD,
 };

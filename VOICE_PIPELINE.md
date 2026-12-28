@@ -166,6 +166,8 @@ All keys live under `settings.stt.*` in `crates/shared-types/src/lib.rs` (unless
 | `stt.autoSubmitAccelerateOnSwitch` | `true` | `bool` | Enables Switch-to-Submit ("Fire & Walk Away") when switching apps or Orca panes. |
 | `stt.dictationAutoSubmitApps` | 9 AI/agent apps | `Vec<String>` | Allowlist of app names / browser domains eligible for Smart Auto-Submit. |
 | `stt.askAutoSendEnabled` | `true` | `bool` | Smart Turn countdown auto-send for Ask HUD voice questions. |
+| `stt.wakeWordEnabled` | `true` | `bool` | Enables configurable leading Ask HUD Wake Word (outside text inputs via standby probe, and inside text inputs via zero-keystroke hot-pivot with declarative grammar guard). |
+| `stt.wakeWord` | `"bugle"` | Comma-separated aliases | Leading wake word(s) that route speech to Ask HUD (supports bare pause-after-wake, one-breath questions, and polite lead-ins like `"Hey Bugle"`). |
 | `stt.askSendKeywordEnabled` | `true` | `bool` | Enables trailing spoken submit keywords across external apps, PromptBar, and Ask HUD. |
 | `stt.askSendKeyword` | `"submit, send, send it"` | Comma/pipe-separated aliases | Any listed phrase at the end of an utterance strips itself and presses Enter (first two options display in the HUD pre-submit banner). |
 

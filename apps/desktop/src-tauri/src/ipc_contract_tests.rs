@@ -439,12 +439,14 @@ fn always_on_voice_type_json_contract_and_legacy_defaults_match_ts() {
         "aiAndCodingAppsOnly"
     );
 
-    // Legacy settings.json without the new Always-On fields deserializes cleanly with defaults.
+    // Legacy settings.json without the new Always-On / Wake Word fields deserializes cleanly with defaults.
     let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
     if let Some(stt) = legacy.get_mut("stt").and_then(|v| v.as_object_mut()) {
         stt.remove("alwaysOnVoiceType");
         stt.remove("alwaysOnVoiceScope");
         stt.remove("alwaysOnIdleStandbySecs");
+        stt.remove("wakeWordEnabled");
+        stt.remove("wakeWord");
     }
     if let Some(hotkeys) = legacy.get_mut("hotkeys").and_then(|v| v.as_object_mut()) {
         hotkeys.remove("toggleVoiceMute");
@@ -456,6 +458,8 @@ fn always_on_voice_type_json_contract_and_legacy_defaults_match_ts() {
         AlwaysOnVoiceScope::AllEditableInputs
     );
     assert_eq!(parsed.stt.always_on_idle_standby_secs, 5);
+    assert!(parsed.stt.wake_word_enabled);
+    assert_eq!(parsed.stt.wake_word, "bugle");
     assert_eq!(parsed.hotkeys.toggle_voice_mute, "Alt+Shift+M");
 }
 

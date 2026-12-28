@@ -4246,6 +4246,101 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
 
                 <SettingRow
+                  settingId="voice-wake-word"
+                  highlighted={highlightedSettingId === "voice-wake-word"}
+                  title="Ask HUD Wake Word"
+                  description='Start speaking with this word (e.g. "Bugle, what’s on my screen?") from any app to ask Bugle directly—even if your cursor is inside a text box, without typing into it.'
+                  vertical
+                  badge={
+                    <ToggleSwitch
+                      tone="sky"
+                      ariaLabel="Ask HUD Wake Word"
+                      checked={draft.stt.wakeWordEnabled ?? true}
+                      onChange={(wakeWordEnabled) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          stt: { ...prev.stt, wakeWordEnabled },
+                        }))
+                      }
+                    />
+                  }
+                >
+                  {(draft.stt.wakeWordEnabled ?? true) && (
+                    <div className="space-y-2">
+                      <input
+                        type="text"
+                        aria-label="Ask HUD wake word"
+                        className={inputClass}
+                        placeholder="e.g. bugle"
+                        value={draft.stt.wakeWord ?? "bugle"}
+                        onChange={(e) =>
+                          commitDraft(
+                            (prev) => ({
+                              ...prev,
+                              stt: {
+                                ...prev.stt,
+                                wakeWord: e.target.value,
+                              },
+                            }),
+                            "debounced"
+                          )
+                        }
+                        onBlur={flushPendingSave}
+                      />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {[
+                          "bugle",
+                          "hey bugle",
+                          "jarvis",
+                          "computer",
+                          "assistant",
+                        ].map((preset) => {
+                          const current = (draft.stt.wakeWord ?? "bugle")
+                            .trim()
+                            .toLowerCase();
+                          const active = current === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() =>
+                                commitDraft((prev) => ({
+                                  ...prev,
+                                  stt: {
+                                    ...prev.stt,
+                                    wakeWord: preset,
+                                  },
+                                }))
+                              }
+                              className={`rounded-md border px-2 py-0.5 text-[10px] transition ${
+                                active
+                                  ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
+                                  : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.08]"
+                              }`}
+                            >
+                              &ldquo;{preset}&rdquo;
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="text-[9.5px] leading-snug text-slate-500">
+                        Comma-separated aliases supported (e.g.{" "}
+                        <code className="text-slate-300">bugle, hey bugle</code>
+                        ). Say it alone and pause, or in one breath. Normal
+                        sentences like &ldquo;Bugle is crashing&rdquo; stay as
+                        dictation inside text boxes.
+                      </p>
+                      {draft.stt.provider !== "localWhisper" && (
+                        <p className="text-[9.5px] leading-snug text-amber-300/90">
+                          Hands-free wake word requires Local Whisper with
+                          Always-On Voice enabled.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </SettingRow>
+
+                <SettingRow
                   settingId="voice-ask-send-keyword"
                   highlighted={highlightedSettingId === "voice-ask-send-keyword"}
                   title="Voice Submit Keyword"

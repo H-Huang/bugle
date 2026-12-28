@@ -34,6 +34,7 @@ Even before a screenshot, OCR pass, or dictation turn runs, Bugle enforces hard 
 
 - **Solo desk / quiet room:** The 3 built-in guards are usually plenty. They automatically tighten when laptop speakers are playing and keep 300 ms of pre-roll so your first word is never clipped.
 - **Open office / loud speakers:** Turn on **Owner Voice Lock** in **Settings → Voice** (10-second enrollment). It compares incoming speech against your voiceprint on the Apple Neural Engine (0% Metal GPU cost) and rejects coworkers and YouTube speakers decisively.
+- **Ask HUD Wake Word (`"Bugle"`):** Typing into focused inputs requires **no wake word**. When you are *outside* a text box, these exact same 0%-GPU guards run first before a fast streaming Whisper probe checks whether you said your configured **Ask HUD Wake Word** (`stt.wakeWord`, default `"bugle"`) to open Ask HUD hands-free.
 - **Escape hatch:** Manual `⌥Space` still works even if your voice is hoarse (`ownerVoiceLockStrictManual: false` by default).
 
 <Aside type="tip">
@@ -48,4 +49,5 @@ Even before a screenshot, OCR pass, or dictation turn runs, Bugle enforces hard 
   - **Pre-AGC near-field gate:** `crates/perception/src/audio.rs` (`check_always_on_raw_near_field` probes on a cloned `MicLevelTracker`; requires `>= 2.4×` floor & `>= 0.16×` learned close speech, tightening to `3.5×` & `0.28×` during system audio playback)
   - **Silero continuity:** `passes_always_on_wake_gate` requires `>= 4` sustained 32 ms frames + 4 consecutive Silero frames `@ 0.45` (`6` `@ 0.55` during speaker playback)
   - **Speaker verification:** `apps/desktop/src-tauri/src/owner_voice.rs` (`CamPlusPlus` 192-D CoreML on ANE, default cosine threshold `0.38`, rival speaker centroid comparison; re-checked every 2.0 s mid-session during Always-On dictation)
+  - **Ask HUD Wake Word:** `crates/dictation-core/src/wake_word.rs` (`DEFAULT_WAKE_WORD = "bugle"`, grammar guard, phonetic aliases) + standby probe in `apps/desktop/src-tauri/src/always_on_voice.rs` (`WAKE_WORD_PROBE_MIN_SAMPLES = 8_000` / `500 ms`)
 </details>

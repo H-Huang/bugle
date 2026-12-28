@@ -10,12 +10,24 @@ import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
 
 **TL;DR:** Ask Bugle about whatever you are looking at — via the floating **Ask HUD** chat bar or the **Highlight-to-Ask Anchor Pill** — without switching apps or copy-pasting screenshots.
 
-## Two Ways to Ask About Your Screen
+## Ways to Ask About Your Screen
 
 | Surface | How you trigger it | Best for |
 | --- | --- | --- |
-| **Ask HUD** | Press `⌥Space` on a non-editable page, or click the HUD chat bar | Broad questions about your active window, errors, logs, or recent Dashcam memory |
+| **Ask HUD Wake Word** | Say **`"Bugle"`** (configurable) from **any app** — even while your cursor is inside a text box | Instant hands-free questions without touching a hotkey or typing into your editor |
+| **Ask HUD** | Press `⌥Space` on a non-editable page, or click the HUD chat bar | Manual screen-grounded Q&A or follow-up questions in the chat bar |
 | **Highlight Anchor Pill** | Select text in any app and click the floating pill (or its inline mic) | Explaining a stack trace, unfamiliar symbol, dense paragraph, or PR diff right where you selected it |
+
+## Hands-Free Ask HUD Wake Word (`"Bugle"`)
+
+Typing into apps with **Focus-Armed Always-On Voice Type** needs **no wake word** — you just speak into any focused input. Say your **Ask HUD Wake Word** (default **`"Bugle"`**, customizable in **Settings → Voice → Ask HUD Wake Word**) whenever you want to talk to **Bugle itself** instead of typing:
+
+- **Works everywhere:**
+  - **Outside text inputs** (reading Chrome, PDFs, Desktop, videos): runs the same 0%-GPU pre-gates first (Silero VAD, pre-AGC near-field SNR, Owner Voice Lock, Privacy Guard, AFK/Room Cooldown) and then a fast streaming Whisper probe on the opening slice — promoting full pre-roll straight into Ask HUD if it starts with `"Bugle"`.
+  - **Inside text inputs** (Orca, Cursor, Slack): checks the opening transcript **before** injecting a single keystroke and hot-pivots the live audio stream straight into Ask HUD with zero characters leaked into your text box.
+- **One-breath or pause-after-wake:** Say `"Bugle, what's causing this error?"` in one breath, or say `"Bugle"`, pause briefly, and ask your question (auto-dismisses silently after `6.5 s` if nothing follows). Polite lead-ins like `"Hey Bugle"` work automatically too.
+- **Declarative Grammar Guard:** Inside text inputs, normal sentences where `"Bugle"` is the subject or noun modifier (`"Bugle is crashing in production"`, `"Bugle's docs need updating"`, `"Bugle settings..."`) stay as regular dictation, while vocative pauses, imperatives, and direct questions (`"Bugle, is this right?"`, `"Bugle summarize this"`) route to Ask HUD.
+- **Customizable:** Change `"bugle"` to any word or comma-separated aliases (`"jarvis"`, `"hey bugle, assistant"`) via `stt.wakeWord` / `stt.wakeWordEnabled`.
 
 ## How Voice Flows Into Ask HUD
 
@@ -44,6 +56,7 @@ Screen text, browser pages, and clipboard snippets come from untrusted third-par
   <summary>Under the hood (source files & architecture)</summary>
 
   - **Embedded local inference:** `crates/embedded-llm/` (llama.cpp Metal backend, SHA-256 verified Hugging Face GGUF downloads)
-  - **Ask & Anchor Pill routing:** `apps/desktop/src-tauri/src/dictation.rs` (`ASK_AUTO_SEND_AMEND_WINDOW_MS = 1_800 ms`, `sessionGen` IPC fencing) and `apps/desktop/src/cards/`
+  - **Ask & Anchor Pill routing:** `apps/desktop/src-tauri/src/dictation.rs` (`ASK_AUTO_SEND_AMEND_WINDOW_MS = 1_800 ms`, zero-keystroke wake-word hot-pivot, `sessionGen` IPC fencing) and `apps/desktop/src/cards/`
+  - **Wake-word matcher & grammar guard:** `crates/dictation-core/src/wake_word.rs` (`match_leading_wake_word`, `strip_leading_wake_word`, `build_wake_word_whisper_prompt`) and standby spotter in `apps/desktop/src-tauri/src/always_on_voice.rs`
   - **Untrusted context framing & redaction:** `crates/perception/src/privacy.rs` + Ask tool prompt builder in `apps/desktop/src-tauri/src/`
 </details>

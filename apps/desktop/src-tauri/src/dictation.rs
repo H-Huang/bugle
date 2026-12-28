@@ -133,6 +133,48 @@ async fn run_dictation_whisper_pass(
     .await
 }
 
+/// Fast 1-shot streaming Whisper probe used exclusively by standby wake-word spotting outside
+/// editable text inputs (after Silero VAD, near-field SNR, and optional Owner Voice Lock have
+/// already passed at ~0% GPU). Biases the decoder with the user's configured wake word(s) so
+/// custom wake words (default `"Bugle"`) are recognized reliably on quantized streaming models.
+pub(crate) async fn probe_standby_wake_word(
+    state: &AppState,
+    stt_cfg: &SttConfig,
+    pcm_16k: Vec<f32>,
+    wake_word_spec: &str,
+) -> Option<dictation_core::WakeWordMatch> {
+    if pcm_16k.is_empty() || wake_word_spec.trim().is_empty() {
+        return None;
+    }
+    let policy = dictation_whisper_pass_policy(
+        DictationWhisperPassKind::StreamingPreview {
+            speech_preverified: true,
+        },
+        stt_cfg,
+    );
+    let wake_prompt = dictation_core::build_wake_word_whisper_prompt(wake_word_spec);
+    let progress_tx = state.events_tx.clone();
+    let _prio = state.enter_dictation_priority(false);
+    let stt = transcribe_embedded_whisper_pcm_configured(
+        stt_cfg,
+        pcm_16k,
+        wake_prompt.as_deref(),
+        policy.options,
+        None,
+        move |p| {
+            emit_whisper_download_progress(&progress_tx, p, true);
+        },
+    )
+    .await
+    .ok()?;
+    let text_pipeline = dictation_core::DictationTextPipeline::new(
+        stt_cfg.remove_filler_words,
+        &stt_cfg.custom_vocabulary,
+    );
+    let cleaned = text_pipeline.apply(stt.text.trim());
+    dictation_core::match_leading_wake_word(&cleaned, wake_word_spec, true)
+}
+
 /// Unified recent-speech detector for `LiveDictationEngine` ticks (both Continuous Ask HUD and
 /// External App Dictation). Keeps the O(1) dead-silence prefloor fast path inline (zero spawn
 /// overhead) and offloads Silero VAD onto `spawn_blocking`, priming the engine's single-tick
@@ -223,6 +265,7 @@ pub(crate) struct AskKeywordListenerSession {
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) cancel_auto_send_requested: Arc<AtomicBool>,
     pub(crate) card_id: String,
+    pub(crate) wake_word_triggered: bool,
     pub(crate) handle: tauri::async_runtime::JoinHandle<()>,
 }
 
@@ -791,6 +834,7 @@ pub(crate) fn maybe_start_live_dictation(
         let mut mid_session_voice_lock_episode_start: usize = 0;
         let mut last_mid_session_voice_lock_sample: usize = 0;
         let mut mid_session_voice_lock_rejects: u8 = 0;
+        let mut pending_standalone_wake_word: Option<(String, std::time::Instant)> = None;
         let mut episode_start_sample: usize = 0;
         let mut last_sample_count: usize = 0;
         let mut hud_was_focused = false;
@@ -3072,6 +3116,43 @@ pub(crate) fn maybe_start_live_dictation(
                         }
                     }
                 }
+                // Pause-after-wake pivot: if the user said just the wake word ("Bugle") while
+                // focused in a text box and paused (>= 380 ms of quiet), hot-pivot the active
+                // recording straight into Ask HUD with 0 keystrokes ever typed into the text box.
+                if let Some((wake_phrase, held_at)) = pending_standalone_wake_word.clone() {
+                    if !engine.typed_text.trim().is_empty() {
+                        pending_standalone_wake_word = None;
+                    } else if !recent_is_speech
+                        && held_at.elapsed() >= std::time::Duration::from_millis(380)
+                    {
+                        let session_gen = st.voice_session_gen.load(Ordering::SeqCst);
+                        {
+                            let mut guard = st.live_dictation.lock();
+                            if guard
+                                .as_ref()
+                                .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, &stop_clone))
+                            {
+                                guard.take();
+                            }
+                        }
+                        st.dismiss_card(&current_card_id);
+                        disarm_ask_hotkey.preserve_slot_for_handoff();
+                        let pivoted = start_wake_word_ask_session(
+                            &st,
+                            session_gen,
+                            Some(current_win.clone()),
+                            wake_phrase,
+                        );
+                        stop_clone.store(true, Ordering::Relaxed);
+                        if !pivoted {
+                            crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                st.clone(),
+                                stop_clone.clone(),
+                            );
+                        }
+                        break;
+                    }
+                }
                 if auto_armed
                     && auto_fsm.is_external_idle_for_standby()
                     && pending_turn_eval.is_none()
@@ -3464,6 +3545,88 @@ pub(crate) fn maybe_start_live_dictation(
                                             sys_active,
                                         )
                                     };
+                                // Retroactive wake-word hot-pivot on Pause-Polish:
+                                // Fast streaming models (small.en/tiny.en) often mishear a rare
+                                // wake word like "Bugle" as "Google"/"View" on Pass 1 before
+                                // `large-v3-turbo` Pause-Polish corrects it to "Bugle ...".
+                                // When the utterance is still a short, unrolled, unedited opening,
+                                // cleanly backspace the misheard prefix and hand off the polished
+                                // prompt straight to Ask HUD.
+                                if !polish_is_sys_echo
+                                    && can_retroactively_pivot_wake_word(
+                                        current_dictates_to_app,
+                                        engine.committed_window_prefix.is_empty()
+                                            && engine.user_edit_lock_chars == 0,
+                                        user_touched_input
+                                            || user_touched_clone.load(Ordering::Relaxed),
+                                        &engine.typed_text,
+                                    )
+                                    && !polished_cleaned.trim().is_empty()
+                                {
+                                    let (wake_enabled, wake_spec) = {
+                                        let s = st.settings.read();
+                                        (s.stt.wake_word_enabled, s.stt.wake_word.clone())
+                                    };
+                                    if wake_enabled && !wake_spec.trim().is_empty() {
+                                        if let Some(wake_match) =
+                                            dictation_core::match_leading_wake_word(
+                                                &polished_cleaned,
+                                                &wake_spec,
+                                                true,
+                                            )
+                                        {
+                                            let bs_chars = engine.typed_text.chars().count();
+                                            if bs_chars > 0 {
+                                                let pid_for_bs = current_pid;
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    replace_tail_in_focused_app(
+                                                        pid_for_bs,
+                                                        bs_chars,
+                                                        "",
+                                                    )
+                                                })
+                                                .await;
+                                            }
+                                            tracing::info!(
+                                                wake_phrase = %wake_match.matched_phrase,
+                                                prompt = %wake_match.stripped_prompt,
+                                                backspaced_chars = bs_chars,
+                                                app = %current_display,
+                                                "pause-polish corrected wake word — retroactively hot-pivoting live dictation to Ask HUD"
+                                            );
+                                            let session_gen =
+                                                st.voice_session_gen.load(Ordering::SeqCst);
+                                            {
+                                                let mut guard = st.live_dictation.lock();
+                                                if guard.as_ref().is_some_and(|s| {
+                                                    Arc::ptr_eq(&s.stop_flag, &stop_clone)
+                                                }) {
+                                                    guard.take();
+                                                }
+                                            }
+                                            st.dismiss_card(&current_card_id);
+                                            disarm_ask_hotkey.preserve_slot_for_handoff();
+                                            let seeded = (!wake_match.stripped_prompt.is_empty())
+                                                .then_some(wake_match.stripped_prompt);
+                                            let pivoted = start_wake_word_ask_session_with_seed(
+                                                &st,
+                                                session_gen,
+                                                Some(current_win.clone()),
+                                                wake_match.matched_phrase,
+                                                seeded,
+                                                true,
+                                            );
+                                            stop_clone.store(true, Ordering::Relaxed);
+                                            if !pivoted {
+                                                crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                                    st.clone(),
+                                                    stop_clone.clone(),
+                                                );
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
                                 if polish_is_sys_echo {
                                     tracing::debug!(
                                         text = %polished_cleaned,
@@ -3754,6 +3917,7 @@ pub(crate) fn maybe_start_live_dictation(
                     mid_session_voice_lock_episode_start = episode_start_sample;
                     last_mid_session_voice_lock_sample = episode_start_sample;
                     mid_session_voice_lock_rejects = 0;
+                    pending_standalone_wake_word = None;
                 }
                 let has_typed_text = !engine.typed_text.trim().is_empty();
                 if enforce_owner_lock
@@ -4066,6 +4230,96 @@ pub(crate) fn maybe_start_live_dictation(
                         last_active_pass_finished_at = None;
                         *engine_snapshot_clone.lock() = engine.clone();
                         continue;
+                    }
+                }
+                // Configurable Wake-Word Hot-Pivot (zero-keystroke on Pass 1, or clean backspace
+                // recovery if Pass 1 misheard "Bugle" as e.g. "Google" and Pass 2 self-corrected):
+                // When the user is focused inside an editable input (e.g. Orca, Cursor, Slack)
+                // and starts speaking with the wake word (default "Bugle"), redirect straight to
+                // Ask HUD.
+                // - If words follow ("Bugle, what's this error?"): grammar guard runs immediately
+                //   and pivots on vocative/question/imperative matches (keeping declarative
+                //   dictation like "Bugle is crashing" in the text input).
+                // - If only bare "Bugle" has arrived so far on an empty input: hold back typing
+                //   briefly so a fast continuation ("Bugle is crashing") resolves cleanly without
+                //   false pivots, while a pause after "Bugle" pivots to Ask HUD after 380 ms.
+                if can_retroactively_pivot_wake_word(
+                    current_dictates_to_app,
+                    engine.committed_window_prefix.is_empty() && engine.user_edit_lock_chars == 0,
+                    user_touched_clone.load(Ordering::Relaxed),
+                    &engine.typed_text,
+                ) && !cleaned_transcript.trim().is_empty()
+                {
+                    let (wake_enabled, wake_spec) = {
+                        let s = st.settings.read();
+                        (s.stt.wake_word_enabled, s.stt.wake_word.clone())
+                    };
+                    if wake_enabled && !wake_spec.trim().is_empty() {
+                        if let Some(wake_match) = dictation_core::match_leading_wake_word(
+                            &cleaned_transcript,
+                            &wake_spec,
+                            true,
+                        ) {
+                            if wake_match.stripped_prompt.is_empty() {
+                                if engine.typed_text.trim().is_empty() {
+                                    pending_standalone_wake_word.get_or_insert_with(|| {
+                                        (
+                                            wake_match.matched_phrase.clone(),
+                                            std::time::Instant::now(),
+                                        )
+                                    });
+                                    last_active_pass_finished_at = Some(std::time::Instant::now());
+                                    *engine_snapshot_clone.lock() = engine.clone();
+                                    continue;
+                                }
+                            } else {
+                                let bs_chars = engine.typed_text.chars().count();
+                                if bs_chars > 0 {
+                                    let pid_for_bs = current_pid;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        replace_tail_in_focused_app(pid_for_bs, bs_chars, "")
+                                    })
+                                    .await;
+                                }
+                                tracing::info!(
+                                    wake_phrase = %wake_match.matched_phrase,
+                                    prompt = %wake_match.stripped_prompt,
+                                    backspaced_chars = bs_chars,
+                                    app = %current_display,
+                                    "wake word detected — hot-pivoting live dictation to Ask HUD"
+                                );
+                                let session_gen = st.voice_session_gen.load(Ordering::SeqCst);
+                                {
+                                    let mut guard = st.live_dictation.lock();
+                                    if guard
+                                        .as_ref()
+                                        .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, &stop_clone))
+                                    {
+                                        guard.take();
+                                    }
+                                }
+                                st.dismiss_card(&current_card_id);
+                                disarm_ask_hotkey.preserve_slot_for_handoff();
+                                let pivoted = start_wake_word_ask_session_with_seed(
+                                    &st,
+                                    session_gen,
+                                    Some(current_win.clone()),
+                                    wake_match.matched_phrase,
+                                    Some(wake_match.stripped_prompt),
+                                    false,
+                                );
+                                stop_clone.store(true, Ordering::Relaxed);
+                                if !pivoted {
+                                    crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                        st.clone(),
+                                        stop_clone.clone(),
+                                    );
+                                }
+                                break;
+                            }
+                        } else {
+                            pending_standalone_wake_word = None;
+                        }
                     }
                 }
                 // Low-confidence / non-directive vocalization empty-start guard: hold back muffled
@@ -5418,6 +5672,84 @@ pub(crate) fn abort_ask_keyword_listener(state: &AppState) {
     }
 }
 
+/// Maximum number of already-typed characters in an unrolled opening dictation episode that we
+/// will safely backspace and hot-pivot into Ask HUD if a later streaming pass or Pause-Polish
+/// (`large-v3-turbo`) corrects a misheard opening word (e.g. `"Google ..."` -> `"Bugle ..."`).
+pub(crate) const WAKE_WORD_RETROACTIVE_PIVOT_MAX_CHARS: usize = 80;
+
+pub(crate) fn can_retroactively_pivot_wake_word(
+    current_dictates_to_app: bool,
+    locked_prefix_empty: bool,
+    user_touched_input: bool,
+    typed_text: &str,
+) -> bool {
+    current_dictates_to_app
+        && locked_prefix_empty
+        && !user_touched_input
+        && typed_text.chars().count() <= WAKE_WORD_RETROACTIVE_PIVOT_MAX_CHARS
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AskListenerOptions {
+    /// Strip the configured leading wake word (default `"bugle"`) from live previews & final sends.
+    pub strip_wake_word: bool,
+    /// Optional idle timeout (ms) when opened via standalone wake word with no follow-up question.
+    pub wake_word_idle_timeout_ms: Option<u64>,
+    /// Display label for the matched wake phrase shown in the Ask HUD card subtitle.
+    pub wake_phrase_label: Option<String>,
+    /// Optional prompt already stripped from the wake-word detection pass so the Ask HUD card
+    /// displays it immediately (zero blank flash).
+    pub seeded_prompt: Option<String>,
+    /// True when `seeded_prompt` came from high-accuracy `large-v3-turbo` Pause-Polish so the
+    /// initial streaming pass doesn't overwrite it with a lower-accuracy streaming model pass.
+    pub seed_is_final_polish: bool,
+}
+
+/// Starts a hands-free Ask HUD session woken by the user's configured wake word (either promoted
+/// from standby VAD outside text inputs or hot-pivoted from live dictation).
+pub(crate) fn start_wake_word_ask_session(
+    state: &AppState,
+    session_gen: u64,
+    captured_win: Option<shared_types::ActiveWindowInfo>,
+    matched_phrase: String,
+) -> bool {
+    start_wake_word_ask_session_with_seed(state, session_gen, captured_win, matched_phrase, None, false)
+}
+
+pub(crate) fn start_wake_word_ask_session_with_seed(
+    state: &AppState,
+    session_gen: u64,
+    captured_win: Option<shared_types::ActiveWindowInfo>,
+    matched_phrase: String,
+    seeded_prompt: Option<String>,
+    seed_is_final_polish: bool,
+) -> bool {
+    let started = maybe_start_ask_keyword_listener_with_options(
+        state,
+        session_gen,
+        captured_win,
+        AskListenerOptions {
+            strip_wake_word: true,
+            wake_word_idle_timeout_ms: Some(6_500),
+            wake_phrase_label: Some(matched_phrase.clone()),
+            seeded_prompt,
+            seed_is_final_polish,
+        },
+    );
+    if started {
+        let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+            state: VoiceState::Listening,
+            level: 0.0,
+            message: Some(format!(
+                "Ask HUD · Listening (woke on “{}”)",
+                matched_phrase
+            )),
+        });
+        crate::always_on_voice::emit_always_on_voice_status(state);
+    }
+    started
+}
+
 /// Spawns a live streaming voice preview & optional send-keyword listener while recording in Ask
 /// mode so the user sees every word they are sending to Ask HUD in real time (e.g. while focused
 /// on Google Chrome on another screen) and can say their configured trailing keyword to submit.
@@ -5425,6 +5757,38 @@ pub(crate) fn maybe_start_ask_keyword_listener(
     state: &AppState,
     session_gen: u64,
     captured_win: Option<shared_types::ActiveWindowInfo>,
+) -> bool {
+    maybe_start_ask_keyword_listener_with_options(
+        state,
+        session_gen,
+        captured_win,
+        AskListenerOptions::default(),
+    )
+}
+
+/// Determines whether the focused background window's editable text box should suppress
+/// Ask HUD Smart Auto-Send.
+///
+/// When the user explicitly addressed Ask HUD via the wake word (`strip_wake_word == true`),
+/// or when the HUD itself is already focused, the speech is unambiguously directed at Ask HUD
+/// rather than the background app's caret — so an editable input must never suppress Auto-Send.
+pub(crate) fn ask_listener_target_is_editable(
+    hud_focused_at_start: bool,
+    strip_wake_word: bool,
+    focused_element_editable: Option<bool>,
+) -> bool {
+    if hud_focused_at_start || strip_wake_word {
+        false
+    } else {
+        focused_element_editable.unwrap_or(false)
+    }
+}
+
+pub(crate) fn maybe_start_ask_keyword_listener_with_options(
+    state: &AppState,
+    session_gen: u64,
+    captured_win: Option<shared_types::ActiveWindowInfo>,
+    options: AskListenerOptions,
 ) -> bool {
     abort_ask_keyword_listener(state);
 
@@ -5485,19 +5849,32 @@ pub(crate) fn maybe_start_ask_keyword_listener(
 
     let target_pid = target_win.pid;
     let hud_focused_at_start = raw_was_self_hud || state.hud_focused.load(Ordering::Relaxed);
-    let target_editable = if hud_focused_at_start {
-        false
-    } else {
-        target_win.focused_element_editable.unwrap_or(false)
-    };
+    let target_editable = ask_listener_target_is_editable(
+        hud_focused_at_start,
+        options.strip_wake_word,
+        target_win.focused_element_editable,
+    );
     let ask_display = format_window_context_display(&target_win);
-    let hint_subtitle = format_ask_card_hint(&stt_cfg, &hotkeys, &ask_display);
+    let base_hint = format_ask_card_hint(&stt_cfg, &hotkeys, &ask_display);
+    let hint_subtitle = match options.wake_phrase_label.as_deref() {
+        Some(lbl) if !lbl.trim().is_empty() => {
+            format!("Wake word “{}” · {}", lbl.trim(), base_hint)
+        }
+        _ => base_hint,
+    };
     let hint_subtitle_clone = hint_subtitle.clone();
+    let strip_wake_word = options.strip_wake_word;
+    let wake_word_idle_timeout_ms = options.wake_word_idle_timeout_ms;
+    let initial_seeded_prompt = options
+        .seeded_prompt
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let seed_is_final_polish = options.seed_is_final_polish && initial_seeded_prompt.is_some();
 
     let mut preview_card = HudCard::new(
         "Ask HUD",
         Some(hint_subtitle),
-        String::new(),
+        initial_seeded_prompt.clone().unwrap_or_default(),
         "ask-listening",
         HudCardStatus::Streaming,
     );
@@ -5539,17 +5916,23 @@ pub(crate) fn maybe_start_ask_keyword_listener(
         let mut last_speech_at: Option<std::time::Instant> = None;
         let mut last_whisper_speech_samples: usize = 0;
         let mut last_eval_speech_samples: usize = 0;
-        let mut had_prior_speech = false;
-        let mut last_preview_text = String::new();
-        let mut last_clean_transcript = String::new();
+        let mut last_eval_text = String::new();
+        let mut hold_retry_at_ms: Option<u64> = None;
+        let mut had_prior_speech = seed_is_final_polish;
+        let mut last_preview_text = initial_seeded_prompt.clone().unwrap_or_default();
+        let mut last_clean_transcript = initial_seeded_prompt.unwrap_or_default();
         let mut pending_keyword_confirm: Option<(usize, String)> = None;
         let mut auto_countdown: Option<AskAutoSendCountdown> = None;
         let mut auto_send_suppressed_until_speech = false;
         let mut amend_prefix: Option<String> = None;
         let mut amend_pcm_offset: usize = 0;
         let mut pending_amend_window: Option<LastAutoSentAsk> = None;
+        let started_at = std::time::Instant::now();
+        let mut seed_pass_pending = strip_wake_word && !seed_is_final_polish;
+        let mut init_final_polish_seed = seed_is_final_polish;
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(if strip_wake_word { 40 } else { 100 }))
+            .await;
 
         while !stop_clone.load(Ordering::Relaxed) {
             if st.voice_session_gen.load(Ordering::SeqCst) != session_gen
@@ -5561,6 +5944,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                 if auto_countdown.take().is_some() {
                     set_ask_card_countdown_metadata(&st, &card_id_clone, None);
                 }
+                hold_retry_at_ms = None;
                 auto_send_suppressed_until_speech = true;
             }
 
@@ -5602,6 +5986,29 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                                 level: 0.0,
                                 message: None,
                             });
+                            crate::always_on_voice::emit_always_on_voice_status(&st);
+                            break;
+                        }
+                    }
+                    if let Some(timeout_ms) = wake_word_idle_timeout_ms {
+                        if pending_amend_window.is_none()
+                            && last_clean_transcript.trim().is_empty()
+                            && started_at.elapsed().as_millis() >= timeout_ms as u128
+                        {
+                            let audio_stop = st.audio.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = audio_stop.stop_and_take_pcm_16khz();
+                            })
+                            .await;
+                            st.ptt_toggle_active.store(false, Ordering::Relaxed);
+                            *st.ptt_pressed_at.lock() = None;
+                            st.dismiss_card(&card_id_clone);
+                            let _ = st.events_tx.send(HudEvent::VoiceStateChanged {
+                                state: VoiceState::Idle,
+                                level: 0.0,
+                                message: None,
+                            });
+                            crate::always_on_voice::emit_always_on_voice_status(&st);
                             break;
                         }
                     }
@@ -5613,15 +6020,28 @@ pub(crate) fn maybe_start_ask_keyword_listener(
             let new_len = sample_count
                 .saturating_sub(prev_samples)
                 .min(pcm_slice.len());
-            let recent_is_speech =
-                detect_recent_dictation_speech(&pcm_slice, new_len, stt_cfg.vad_threshold);
+            let recent_is_speech = if init_final_polish_seed {
+                init_final_polish_seed = false;
+                // Pause-Polish already transcribed the completed opening with `large-v3-turbo`;
+                // seed speech bounds from the captured window and check only the quiet tail so
+                // Smart Auto-Send fires cleanly without `small.en` overwriting the polished prompt.
+                first_speech_samples = Some(sample_count.saturating_sub(pcm_slice.len()));
+                last_speech_samples = sample_count;
+                last_whisper_speech_samples = sample_count;
+                last_speech_at = Some(std::time::Instant::now());
+                let tail_check = new_len.min(TAIL_QUIET_SAMPLES);
+                detect_recent_dictation_speech(&pcm_slice, tail_check, stt_cfg.vad_threshold)
+            } else {
+                detect_recent_dictation_speech(&pcm_slice, new_len, stt_cfg.vad_threshold)
+            };
             last_seen_samples = sample_count;
 
             if recent_is_speech {
                 had_prior_speech = true;
                 auto_send_suppressed_until_speech = false;
+                hold_retry_at_ms = None;
                 if first_speech_samples.is_none() {
-                    first_speech_samples = Some(sample_count);
+                    first_speech_samples = Some(sample_count.saturating_sub(new_len));
                 }
                 last_speech_samples = sample_count;
                 last_speech_at = Some(std::time::Instant::now());
@@ -5643,6 +6063,8 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                     amend_pcm_offset = sample_count.saturating_sub(3_200);
                     last_clean_transcript.clear();
                     last_eval_speech_samples = 0;
+                    last_eval_text.clear();
+                    hold_retry_at_ms = None;
                     let updated = {
                         let mut guard = st.cards.write();
                         if let Some(c) = guard.iter_mut().find(|c| c.id == card_id_clone) {
@@ -5677,6 +6099,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                         level: 0.0,
                         message: None,
                     });
+                    crate::always_on_voice::emit_always_on_voice_status(&st);
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -5774,6 +6197,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                             level: 0.0,
                             message: None,
                         });
+                        crate::always_on_voice::emit_always_on_voice_status(&st);
                         break;
                     }
                     let updated = {
@@ -5802,13 +6226,40 @@ pub(crate) fn maybe_start_ask_keyword_listener(
 
             // Skip Whisper completely while idle/silent with no new speech since the last check,
             // and evaluate Smart Auto-Send once 380ms of quiet has settled after the latest pass.
-            if last_speech_samples <= last_whisper_speech_samples {
+            if !seed_pass_pending && last_speech_samples <= last_whisper_speech_samples {
+                if let Some(timeout_ms) = wake_word_idle_timeout_ms {
+                    let idle_since = last_speech_at.unwrap_or(started_at);
+                    if last_clean_transcript.trim().is_empty()
+                        && !recent_is_speech
+                        && auto_countdown.is_none()
+                        && idle_since.elapsed().as_millis() >= timeout_ms as u128
+                    {
+                        tracing::info!(
+                            timeout_ms,
+                            "wake-word Ask HUD timed out with no follow-up question — returning to standby"
+                        );
+                        let audio_stop = st.audio.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = audio_stop.stop_and_take_pcm_16khz();
+                        })
+                        .await;
+                        st.ptt_toggle_active.store(false, Ordering::Relaxed);
+                        *st.ptt_pressed_at.lock() = None;
+                        st.dismiss_card(&card_id_clone);
+                        let _ = st.events_tx.send(HudEvent::VoiceStateChanged {
+                            state: VoiceState::Idle,
+                            level: 0.0,
+                            message: None,
+                        });
+                        crate::always_on_voice::emit_always_on_voice_status(&st);
+                        break;
+                    }
+                }
                 let cur_auto_send = st.settings.read().stt.ask_auto_send_enabled;
                 if cur_auto_send
                     && !auto_send_suppressed_until_speech
                     && auto_countdown.is_none()
                     && last_speech_samples > 0
-                    && last_eval_speech_samples < last_speech_samples
                 {
                     let silence_ms = last_speech_at
                         .map(|t| t.elapsed().as_millis() as u64)
@@ -5817,8 +6268,16 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                         amend_prefix.as_deref(),
                         &last_clean_transcript,
                     );
-                    if silence_ms >= 380 && !candidate.trim().is_empty() {
-                        last_eval_speech_samples = last_speech_samples;
+                    let has_unevaluated = !candidate.trim().is_empty()
+                        && (candidate != last_eval_text
+                            || last_eval_speech_samples < last_speech_samples);
+                    let due_hold_retry = hold_retry_at_ms
+                        .is_some_and(|target_ms| silence_ms >= target_ms)
+                        && !candidate.trim().is_empty();
+                    if (has_unevaluated && silence_ms >= 380) || due_hold_retry {
+                        last_eval_speech_samples = last_speech_samples.max(sample_count);
+                        last_eval_text = candidate.clone();
+                        hold_retry_at_ms = None;
                         let base_sample = sample_count.saturating_sub(pcm_slice.len());
                         let tail_8s = dictation_core::slice_smart_turn_audio_window(
                             &pcm_slice,
@@ -5828,7 +6287,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                         let speech_secs = first_speech_samples
                             .map(|s| sample_count.saturating_sub(s) as f32 / 16_000.0)
                             .unwrap_or(0.0);
-                        let eval = evaluate_ask_auto_send_turn(
+                        let raw_eval = evaluate_ask_auto_send_turn(
                             &st,
                             tail_8s,
                             candidate.clone(),
@@ -5878,12 +6337,27 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                             && !stop_clone.load(Ordering::Relaxed)
                             && st.voice_session_gen.load(Ordering::SeqCst) == session_gen
                         {
+                            let post_eval_silence_ms = last_speech_at
+                                .map(|t| t.elapsed().as_millis() as u64)
+                                .unwrap_or(silence_ms);
+                            let eval = dictation_core::apply_sustained_silence_override(
+                                raw_eval,
+                                post_eval_silence_ms,
+                            );
+                            tracing::info!(
+                                decision = ?eval.decision,
+                                combined = format!("{:.2}", eval.combined_score),
+                                syntactic = format!("{:.2}", eval.syntactic_score),
+                                acoustic_eou = ?eval.acoustic_eou,
+                                suppressed = ?eval.suppressed_reason,
+                                silence_ms = post_eval_silence_ms,
+                                due_hold_retry,
+                                wake_word = strip_wake_word,
+                                "standalone Ask Smart Turn evaluated"
+                            );
                             if let dictation_core::TurnDecision::WaitMs(target_wait_ms) =
                                 eval.decision
                             {
-                                let post_eval_silence_ms = last_speech_at
-                                    .map(|t| t.elapsed().as_millis() as u64)
-                                    .unwrap_or(silence_ms);
                                 let remaining_ms =
                                     target_wait_ms.saturating_sub(post_eval_silence_ms).max(450);
                                 let used_smart_turn = eval.acoustic_eou.is_some();
@@ -5899,6 +6373,11 @@ pub(crate) fn maybe_start_ask_keyword_listener(
                                     score: eval.combined_score,
                                     used_smart_turn,
                                 });
+                            } else {
+                                hold_retry_at_ms = dictation_core::next_hold_retry_silence_ms(
+                                    &eval,
+                                    post_eval_silence_ms,
+                                );
                             }
                         }
                     }
@@ -5916,19 +6395,46 @@ pub(crate) fn maybe_start_ask_keyword_listener(
             let clipped_prefix = base_sample.saturating_add(effective_start) > amend_pcm_offset
                 || whisper_start > 0;
             let pcm_window = active_slice[whisper_start..].to_vec();
+            let was_seed_pass = seed_pass_pending;
+            seed_pass_pending = false;
             last_whisper_speech_samples = last_speech_samples;
 
-            let stt_res = run_dictation_whisper_pass(
-                &st,
-                &stt_cfg,
-                pcm_window,
-                None,
-                DictationWhisperPassKind::StreamingPreview {
-                    speech_preverified: true,
-                },
-                Some(stop_clone.clone()),
-            )
-            .await;
+            let stt_res = if strip_wake_word {
+                // Bias the streaming decoder with the user's configured wake word (e.g. "Bugle.")
+                // so fast streaming models spell it consistently for `strip_leading_wake_word`.
+                let wake_prompt = dictation_core::build_wake_word_whisper_prompt(&stt_cfg.wake_word);
+                let policy = dictation_whisper_pass_policy(
+                    DictationWhisperPassKind::StreamingPreview {
+                        speech_preverified: true,
+                    },
+                    &stt_cfg,
+                );
+                let progress_tx = st.events_tx.clone();
+                let _prio = st.enter_dictation_priority(policy.extend_priority_grace);
+                transcribe_embedded_whisper_pcm_configured(
+                    &stt_cfg,
+                    pcm_window,
+                    wake_prompt.as_deref(),
+                    policy.options,
+                    Some(stop_clone.clone()),
+                    move |p| {
+                        emit_whisper_download_progress(&progress_tx, p, true);
+                    },
+                )
+                .await
+            } else {
+                run_dictation_whisper_pass(
+                    &st,
+                    &stt_cfg,
+                    pcm_window,
+                    None,
+                    DictationWhisperPassKind::StreamingPreview {
+                        speech_preverified: true,
+                    },
+                    Some(stop_clone.clone()),
+                )
+                .await
+            };
 
             if stop_clone.load(Ordering::Relaxed)
                 || st.voice_session_gen.load(Ordering::SeqCst) != session_gen
@@ -5939,7 +6445,28 @@ pub(crate) fn maybe_start_ask_keyword_listener(
 
             if let Ok(stt) = stt_res {
                 let transcript = stt.text;
-                let cleaned = text_pipeline.apply(transcript.trim());
+                let raw_cleaned = text_pipeline.apply(transcript.trim());
+                let cleaned = if strip_wake_word && amend_prefix.is_none() {
+                    dictation_core::strip_leading_wake_word(&raw_cleaned, &stt_cfg.wake_word)
+                } else {
+                    raw_cleaned
+                };
+                if was_seed_pass && !cleaned.is_empty() {
+                    // Ensure Smart Auto-Send evaluates promptly even when the user finished a
+                    // fast one-breath wake question ("Bugle, what's this?") before handoff.
+                    had_prior_speech = true;
+                    if first_speech_samples.is_none() {
+                        first_speech_samples =
+                            Some(sample_count.saturating_sub(active_slice.len()));
+                    }
+                    if last_speech_samples == 0 {
+                        last_speech_samples = sample_count;
+                        last_whisper_speech_samples = sample_count;
+                    }
+                    if last_speech_at.is_none() {
+                        last_speech_at = Some(std::time::Instant::now());
+                    }
+                }
                 if !is_ptt_noise(&cleaned) {
                     last_clean_transcript = cleaned.clone();
                     let combined =
@@ -6009,6 +6536,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
         stop_flag,
         cancel_auto_send_requested,
         card_id,
+        wake_word_triggered: strip_wake_word,
         handle,
     });
     set_ask_send_hotkey_armed(state, true);
@@ -6885,6 +7413,9 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
         }
         let ask_listener = state.ask_keyword_listener.lock().take();
         let was_ask_listener = ask_listener.is_some();
+        let was_wake_word_ask = ask_listener
+            .as_ref()
+            .is_some_and(|l| l.wake_word_triggered);
         set_ask_send_hotkey_armed(&state, false);
         let mut ask_preview_guard = DismissCardGuard::new(
             state.clone(),
@@ -7775,6 +8306,11 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         let final_text = polished_text
                             .clone()
                             .unwrap_or_else(|| cleaned_final_text.clone());
+                        let final_text = if was_wake_word_ask {
+                            dictation_core::strip_leading_wake_word(&final_text, &stt_cfg.wake_word)
+                        } else {
+                            final_text
+                        };
                         let prompt_to_send = match apply_ask_send_keyword_strip(&final_text, &stt_cfg)
                         {
                             AskKeywordStripOutcome::Stripped { prompt, .. } => prompt,
@@ -8314,7 +8850,42 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
 // `crates/desktop-core/src/dictation_policy.rs` (`./scripts/cargo-fast.sh dictation`, ~1s warm).
 #[cfg(test)]
 mod speech_gate_tests {
-    use super::{dictation_whisper_pass_policy, DictationWhisperPassKind, SttConfig};
+    use super::{
+        ask_listener_target_is_editable, can_retroactively_pivot_wake_word,
+        dictation_whisper_pass_policy, DictationWhisperPassKind, SttConfig,
+        WAKE_WORD_RETROACTIVE_PIVOT_MAX_CHARS,
+    };
+
+    #[test]
+    fn retroactive_wake_word_pivot_allows_short_unrolled_corrections_and_blocks_unsafe_edits() {
+        // Empty input (zero-keystroke Pass 1) and short misheard opening ("Google Watch Settings").
+        assert!(can_retroactively_pivot_wake_word(true, true, false, ""));
+        assert!(can_retroactively_pivot_wake_word(
+            true,
+            true,
+            false,
+            "Google Watch Settings"
+        ));
+        // Blocked once a sentence rolls over, user edits manually, app doesn't dictate, or text is long.
+        assert!(!can_retroactively_pivot_wake_word(false, true, false, "Google"));
+        assert!(!can_retroactively_pivot_wake_word(true, false, false, "Google"));
+        assert!(!can_retroactively_pivot_wake_word(true, true, true, "Google"));
+        let too_long = "a".repeat(WAKE_WORD_RETROACTIVE_PIVOT_MAX_CHARS + 1);
+        assert!(!can_retroactively_pivot_wake_word(true, true, false, &too_long));
+    }
+
+    #[test]
+    fn wake_word_ask_never_suppresses_auto_send_for_editable_caret() {
+        // Hot-pivoting via "Bugle, ..." while focused inside an editable input (Orca, Cursor,
+        // Slack) must never pass `focused_element_editable = true` to Smart Turn auto-send.
+        assert!(!ask_listener_target_is_editable(false, true, Some(true)));
+        assert!(!ask_listener_target_is_editable(false, true, Some(false)));
+        assert!(!ask_listener_target_is_editable(false, true, None));
+        // Manual non-wake-word Ask preserves existing editable-caret suppression unless HUD is focused.
+        assert!(ask_listener_target_is_editable(false, false, Some(true)));
+        assert!(!ask_listener_target_is_editable(true, false, Some(true)));
+        assert!(!ask_listener_target_is_editable(false, false, Some(false)));
+    }
 
     #[test]
     fn whisper_pass_policy_desktop_adapter_honors_dual_model_detection() {

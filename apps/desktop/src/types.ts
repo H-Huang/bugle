@@ -250,6 +250,8 @@ export interface SttConfig {
   finalPassBeamSize?: number;
   smartPolish?: boolean;
   callMicDefaultOn?: boolean;
+  wakeWordEnabled?: boolean;
+  wakeWord?: string;
   askSendKeywordEnabled?: boolean;
   askSendKeyword?: string;
   askAutoSendEnabled?: boolean;
