@@ -572,6 +572,9 @@ impl ContextStore {
             });
         }
         let mut guard = self.transcripts.write();
+        if guard.back().map(|s| s.id) == Some(segment.id) {
+            return;
+        }
         if guard.len() >= self.max_transcripts {
             guard.pop_front();
         }
@@ -816,6 +819,8 @@ impl ContextStore {
             });
         }
 
+        super::transcript_sessions::rename_speaker_in_active_session(&conn, speaker_id, new_label);
+
         db_count.max(hot_count)
     }
 
@@ -881,6 +886,14 @@ impl ContextStore {
                 Ok(())
             });
         }
+
+        super::transcript_sessions::merge_speakers_in_active_session(
+            &conn,
+            source_id,
+            target_id,
+            target_label,
+            target_color,
+        );
 
         db_count.max(hot_count)
     }
@@ -1853,6 +1866,143 @@ impl ContextStore {
         .flatten()
     }
 
+    // ── Transcript Sessions (auto-saved meetings, videos & media over time) ──
+
+    pub fn ingest_transcript_session_segment(
+        &self,
+        segment: TranscriptSegment,
+        ctx: &super::transcript_sessions::TranscriptSessionContext,
+    ) -> Option<super::transcript_sessions::TranscriptSessionIngestOutcome> {
+        let conn = self.db.lock();
+        let outcome =
+            super::transcript_sessions::ingest_transcript_segment(&conn, segment, ctx).ok()?;
+        if let Some(ref replaced) = outcome.replaced_live_segments {
+            let mut guard = self.transcripts.write();
+            super::transcript_sessions::replace_live_ring(
+                &mut guard,
+                replaced,
+                self.max_transcripts,
+            );
+        }
+        Some(outcome)
+    }
+
+    pub fn active_transcript_session(&self) -> Option<shared_types::TranscriptSessionDetail> {
+        let conn = self.db.lock();
+        super::transcript_sessions::get_active_session(&conn)
+    }
+
+    pub fn seal_active_transcript_session(
+        &self,
+        reason: shared_types::TranscriptSessionCutoffReason,
+    ) -> Option<shared_types::TranscriptSessionDetail> {
+        let conn = self.db.lock();
+        super::transcript_sessions::seal_active_session(&conn, reason)
+    }
+
+    pub fn clear_active_transcript_session_on_discard(
+        &self,
+    ) -> Option<shared_types::TranscriptSessionDetail> {
+        let conn = self.db.lock();
+        super::transcript_sessions::clear_active_session_on_discard(&conn)
+    }
+
+    pub fn list_transcript_sessions(
+        &self,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Vec<shared_types::TranscriptSessionSummary> {
+        let conn = self.db.lock();
+        super::transcript_sessions::list_sessions(&conn, limit, query)
+    }
+
+    pub fn get_transcript_session(
+        &self,
+        session_id: &str,
+    ) -> Option<shared_types::TranscriptSessionDetail> {
+        let conn = self.db.lock();
+        super::transcript_sessions::get_session_detail(&conn, session_id)
+    }
+
+    pub fn rename_transcript_session(
+        &self,
+        session_id: &str,
+        new_title: &str,
+    ) -> Result<shared_types::TranscriptSessionSummary, String> {
+        let conn = self.db.lock();
+        super::transcript_sessions::rename_session(&conn, session_id, new_title)
+    }
+
+    pub fn delete_transcript_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, String> {
+        let conn = self.db.lock();
+        super::transcript_sessions::delete_session(&conn, session_id)
+    }
+
+    pub fn merge_transcript_sessions(
+        &self,
+        older_id: &str,
+        newer_id: &str,
+    ) -> Result<(shared_types::TranscriptSessionDetail, Option<String>), String> {
+        let conn = self.db.lock();
+        super::transcript_sessions::merge_sessions(&conn, older_id, newer_id)
+    }
+
+    pub fn update_transcript_session_markdown_meta(
+        &self,
+        session_id: &str,
+        file_name: &str,
+        path: &str,
+    ) {
+        let conn = self.db.lock();
+        super::transcript_sessions::update_session_markdown_meta(&conn, session_id, file_name, path);
+    }
+
+    pub fn sync_transcript_session_extras(
+        &self,
+        session_id: &str,
+        flagged: Vec<shared_types::TranscriptSessionFlag>,
+        page_contexts: Vec<shared_types::TranscriptSessionPageContext>,
+        title_override: Option<&str>,
+    ) -> Option<shared_types::TranscriptSessionDetail> {
+        let conn = self.db.lock();
+        super::transcript_sessions::sync_session_extras(
+            &conn,
+            session_id,
+            flagged,
+            page_contexts,
+            title_override,
+        )
+    }
+
+    pub fn transcript_sessions_stats(&self) -> (usize, u64) {
+        let conn = self.db.lock();
+        super::transcript_sessions::sessions_storage_stats(&conn)
+    }
+
+    pub fn prune_transcript_sessions(
+        &self,
+        max_age_days: u32,
+        max_sessions: usize,
+        max_bytes: u64,
+    ) -> usize {
+        let conn = self.db.lock();
+        super::transcript_sessions::prune_sessions(
+            &conn,
+            Utc::now().timestamp_millis(),
+            max_age_days,
+            max_sessions,
+            max_bytes,
+        )
+    }
+
+    pub fn clear_all_transcript_sessions(&self) -> usize {
+        let conn = self.db.lock();
+        super::transcript_sessions::clear_all_sessions(&conn)
+    }
+
     pub fn dashcam_status(
         &self,
         settings: &DashcamSettings,
@@ -2229,6 +2379,7 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_clips_created ON clips(created_at_ms DESC);",
     )?;
     super::dev_telemetry::init_dev_telemetry_schema(conn)?;
+    super::transcript_sessions::init_transcript_sessions_schema(conn)?;
     super::work_traces::init_work_traces_schema(conn)?;
 
     // Migration / self-healing sync: if an older build wrote to `memory_fts` without updating

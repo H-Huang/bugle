@@ -116,6 +116,8 @@ pub struct DevFrictionAnalyticsSummary {
 pub struct MemoryDbTableCounts {
     pub snapshots: usize,
     pub transcripts: usize,
+    #[serde(default)]
+    pub transcript_sessions: usize,
     pub clips: usize,
     pub dev_utterances: usize,
     pub dev_friction_signals: usize,
@@ -592,6 +594,7 @@ pub(crate) fn query_memory_db_table_counts(conn: &Connection) -> MemoryDbTableCo
     MemoryDbTableCounts {
         snapshots: table_row_count(conn, "snapshots"),
         transcripts: table_row_count(conn, "transcripts"),
+        transcript_sessions: table_row_count(conn, "transcript_sessions"),
         clips: table_row_count(conn, "clips"),
         dev_utterances: table_row_count(conn, "dev_utterances"),
         dev_friction_signals: table_row_count(conn, "dev_friction_signals"),

@@ -1492,6 +1492,67 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       expect(saved.localChatbotEnabled).toBe(true);
     });
   });
+
+  it("lets users pick Default Language presets or Auto-detect in Voice settings", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    const initial = createSettings();
+    initial.stt.language = "en-US";
+
+    render(
+      <SettingsDrawer
+        settings={initial}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    const searchBox = screen.getByLabelText("Search settings");
+    await user.type(searchBox, "default language");
+    await user.click(
+      await screen.findByText(/Speech-to-Text provider, language/i)
+    );
+
+    // Existing "en-US" setting normalizes cleanly to English ("en") in the selector
+    const langSelect = (await screen.findByLabelText(
+      "Default dictation language"
+    )) as HTMLSelectElement;
+    expect(langSelect.value).toBe("en");
+
+    // Switching to Auto-detect saves stt.language = "auto" immediately
+    await user.selectOptions(langSelect, "auto");
+    await waitFor(() => {
+      const saved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
+      expect(saved.stt.language).toBe("auto");
+    });
+
+    // Switching back to English saves stt.language = "en"
+    await user.selectOptions(langSelect, "en");
+    await waitFor(() => {
+      const saved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
+      expect(saved.stt.language).toBe("en");
+    });
+  });
 });
 
 describe("Settings user-facing copy guardrails", () => {

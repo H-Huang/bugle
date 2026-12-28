@@ -93,10 +93,22 @@ pub fn spawn_dashcam_pruner(state: AppState) {
             };
             let store = state.store.clone();
             let report = tokio::task::spawn_blocking(move || {
-                store.prune_tiered(retention_hours, text_retention_days, max_disk_mb)
+                let rep = store.prune_tiered(retention_hours, text_retention_days, max_disk_mb);
+                let pruned_sessions = store.prune_transcript_sessions(
+                    context_engine::DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS,
+                    context_engine::DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
+                    context_engine::DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES,
+                );
+                (rep, pruned_sessions)
             })
             .await;
-            if let Ok(rep) = report {
+            if let Ok((rep, pruned_sessions)) = report {
+                if pruned_sessions > 0 {
+                    tracing::info!(
+                        pruned_sessions,
+                        "pruned archived transcript sessions within retention cap"
+                    );
+                }
                 if rep.deleted_snapshots > 0
                     || rep.deleted_transcripts > 0
                     || rep.deleted_frame_files > 0

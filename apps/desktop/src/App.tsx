@@ -34,7 +34,9 @@ import {
   X,
 } from "lucide-react";
 import { HudCardItem } from "./cards/HudCardItem";
+import { AttentionQueueStrip } from "./components/AttentionQueueStrip";
 import { AutoSendRing } from "./components/AutoSendRing";
+import { AttentionQueueDrawer } from "./tools/AttentionQueueDrawer";
 import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
 import { setAudioLevel } from "./lib/audioLevelStore";
 import { getContextPalette } from "./lib/contextColor";
@@ -74,6 +76,7 @@ import type {
   AgentTargetKind,
   AlwaysOnVoiceStatus,
   AppSettings,
+  AttentionQueueSnapshot,
   CallInspectLens,
   ContextOverride,
   ContextSnapshot,
@@ -93,6 +96,7 @@ import type {
   ToolOverrides,
   ToolRouteState,
   TranscriptSegment,
+  TranscriptSessionSummary,
   VoiceState,
 } from "./types";
 
@@ -192,6 +196,14 @@ export default function App() {
   const [alwaysOnVoice, setAlwaysOnVoice] = useState<AlwaysOnVoiceStatus | null>(
     null
   );
+  const [attentionQueue, setAttentionQueue] = useState<AttentionQueueSnapshot>({
+    items: [],
+    totalCount: 0,
+    snoozedCount: 0,
+    activeWatches: 0,
+    flowAutoAdvance: true,
+  });
+  const [attentionOpen, setAttentionOpen] = useState(false);
   const [pausedForPrivacy, setPausedForPrivacy] = useState(false);
 
   const [callActive, setCallActive] = useState(false);
@@ -209,6 +221,12 @@ export default function App() {
     null
   );
   const [transcripts, setTranscripts] = useState<TranscriptSegment[]>([]);
+  const [activeTranscriptSession, setActiveTranscriptSession] =
+    useState<TranscriptSessionSummary | null>(null);
+  const [activeResumeMarkersMs, setActiveResumeMarkersMs] = useState<number[]>(
+    []
+  );
+  const [transcriptSessionVersion, setTranscriptSessionVersion] = useState(0);
   const [flaggedExcerpts, setFlaggedExcerpts] = useState<FlaggedExcerpt[]>([]);
   const flaggedExcerptsRef = useRef<FlaggedExcerpt[]>([]);
   useEffect(() => {
@@ -949,6 +967,38 @@ export default function App() {
               );
               break;
             }
+            case "transcriptSessionChanged": {
+              const {
+                kind,
+                activeSession,
+                sealedSession,
+                liveSegments,
+                resumeMarkersMs,
+              } = evt.data;
+              setTranscriptSessionVersion((v) => v + 1);
+              if (activeSession !== undefined) {
+                setActiveTranscriptSession(activeSession ?? null);
+              }
+              if (resumeMarkersMs !== undefined && resumeMarkersMs !== null) {
+                setActiveResumeMarkersMs(resumeMarkersMs);
+              }
+              if (liveSegments !== undefined && liveSegments !== null) {
+                setTranscripts(liveSegments.slice(-200));
+                if (kind === "started" || kind === "sealed") {
+                  setFlaggedExcerpts([]);
+                  setActiveInspect(null);
+                  setInspectCache({});
+                }
+              }
+              if (kind === "resumed" && activeSession && liveSegments) {
+                notify(`Resumed "${activeSession.title}"`);
+              } else if (kind === "started" && sealedSession && activeSession) {
+                notify(
+                  `Saved "${sealedSession.title}" · Started "${activeSession.title}"`
+                );
+              }
+              break;
+            }
             case "callStateChanged": {
               const wasActive = callActiveRef.current;
               callActiveRef.current = evt.data.active;
@@ -1301,6 +1351,12 @@ export default function App() {
                 evt.data.speaking ? (evt.data.cardId ?? "__tts__") : null
               );
               break;
+            case "attentionQueueUpdated":
+              setAttentionQueue(evt.data);
+              if (evt.data.lastAutoAdvancedTitle) {
+                notify(`Flow → ${evt.data.lastAutoAdvancedTitle}`);
+              }
+              break;
             default:
               break;
           }
@@ -1398,6 +1454,8 @@ export default function App() {
           );
         });
         const restoredCall = Boolean(boot.callActive);
+        setActiveTranscriptSession(boot.activeTranscriptSession ?? null);
+        setActiveResumeMarkersMs(boot.activeResumeMarkersMs ?? []);
         callActiveRef.current = restoredCall;
         setCallActive(restoredCall);
         setCallMicActive(Boolean(boot.callMicActive));
@@ -1413,6 +1471,9 @@ export default function App() {
         }
         if (boot.alwaysOnVoice) {
           setAlwaysOnVoice(boot.alwaysOnVoice);
+        }
+        if (boot.attentionQueue) {
+          setAttentionQueue(boot.attentionQueue);
         }
       } catch (err) {
         console.error("Bootstrap failed:", err);
@@ -1704,12 +1765,34 @@ export default function App() {
       inspectReqIdRef.current += 1;
       await api.clearTranscripts();
       setTranscripts([]);
+      setActiveTranscriptSession(null);
+      setActiveResumeMarkersMs([]);
       setFlaggedExcerpts([]);
       setCallInterim({ system: "", systemAt: 0, user: "", userAt: 0 });
       setActiveInspect(null);
       setInspectCache({});
     } catch (err) {
       notify(`Failed to clear transcripts: ${String(err)}`);
+    }
+  }, [notify]);
+
+  const handleStartNewTranscriptSession = useCallback(async () => {
+    try {
+      inspectReqIdRef.current += 1;
+      const archived = await api.startNewTranscriptSession();
+      setTranscripts([]);
+      setActiveTranscriptSession(null);
+      setActiveResumeMarkersMs([]);
+      setFlaggedExcerpts([]);
+      setCallInterim({ system: "", systemAt: 0, user: "", userAt: 0 });
+      setActiveInspect(null);
+      setInspectCache({});
+      setTranscriptSessionVersion((v) => v + 1);
+      if (archived) {
+        notify(`Saved "${archived.title}" to History`);
+      }
+    } catch (err) {
+      notify(`Failed to start new session: ${String(err)}`);
     }
   }, [notify]);
 
@@ -2918,10 +3001,18 @@ export default function App() {
     }
   }, [dictateArmed]);
 
+  const handleToggleAttentionTool = useCallback(() => {
+    setShowSettings(false);
+    setAttentionOpen((prev) => !prev);
+  }, []);
+
   const handleToggleTranscriptTool = useCallback(() => {
     const next = !transcriptOpen;
     const reqId = ++callToggleReqIdRef.current;
     setShowSettings(false);
+    if (next) {
+      setAttentionOpen(false);
+    }
     const nextOverrides: ToolOverrides = {
       ...toolOverridesRef.current,
       transcriptDrawer: next,
@@ -3511,6 +3602,10 @@ export default function App() {
           voiceState={voiceState}
           dictateArmed={dictateArmed}
           transcriptOpen={transcriptOpen}
+          attentionOpen={attentionOpen}
+          attentionCount={attentionQueue.totalCount}
+          attentionActiveWatches={attentionQueue.activeWatches}
+          attentionTopPriority={attentionQueue.items[0]?.priority ?? null}
           callSpeechActive={Boolean(
             callInterim.system.trim() || callInterim.user.trim()
           )}
@@ -3521,6 +3616,7 @@ export default function App() {
           onToggleDictateTool={handleToggleDictateToolClick}
           onToggleAlwaysOnMute={handleToggleAlwaysOnMuteClick}
           onToggleTranscriptTool={handleToggleTranscriptTool}
+          onToggleAttentionTool={handleToggleAttentionTool}
           onSaveRetroactiveClip={handleSaveRetroactiveClip}
           onStartDashcamSession={handleStartDashcamSession}
           onStopDashcamSession={handleStopDashcamSession}
@@ -3556,6 +3652,15 @@ export default function App() {
           showPreview={showPreview}
           showSettings={showSettings}
           shortcutBadgesVisible={shortcutBadgesVisible}
+          attentionCount={attentionQueue.totalCount}
+          attentionTopPriority={attentionQueue.items[0]?.priority ?? null}
+          onOpenAttention={() => {
+            setShowSettings(false);
+            setAttentionOpen(true);
+            if (compact) {
+              void handleToggleCompact();
+            }
+          }}
           hotkeyLabels={hotkeyLabels}
           onToggleDashcamPause={handleToggleDashcamPause}
           onToggleAlwaysOnMute={handleToggleAlwaysOnMuteClick}
@@ -3742,6 +3847,47 @@ export default function App() {
           </div>
         </div>
         )}
+
+        {/* Universal Attention Queue Strip — slim heads-up banner when items are queued and Queue tab is closed */}
+        {!compact &&
+          !showSettings &&
+          !onboardingActive &&
+          !attentionOpen &&
+          attentionQueue.items.length > 0 && (
+            <AttentionQueueStrip
+              snapshot={attentionQueue}
+              isFocusedOnOrca={Boolean(
+                !focusedWindowRedacted &&
+                  focusedAppName &&
+                  focusedAppName.toLowerCase().includes("orca")
+              )}
+              onToggleFlowAutoAdvance={async (enabled) => {
+                const next = await api.setAttentionFlowMode(enabled);
+                setAttentionQueue(next);
+                notify(
+                  enabled
+                    ? "Flow Mode on — Orca will auto-advance after submit"
+                    : "Flow Mode paused"
+                );
+              }}
+              onWatchOrca={async () => {
+                const next = await api.watchCurrentOrcaThread();
+                setAttentionQueue(next);
+                notify("Watching Orca thread for completion");
+              }}
+              onOpenQueue={() => setAttentionOpen(true)}
+              onFocusItem={async (id) => {
+                await api.focusAttentionItem(id);
+              }}
+              onReplyItem={(id, text) => api.replyAttentionItem(id, text)}
+              onSnoozeItem={async (id) => {
+                await api.snoozeAttentionItem(id, 15 * 60);
+              }}
+              onDismissItem={async (id) => {
+                await api.dismissAttentionItem(id);
+              }}
+            />
+          )}
 
         {/* 1-Click Browser Page Shortcut Bar — always reachable on Chrome / browsers */}
         {!compact &&
@@ -4616,6 +4762,40 @@ export default function App() {
                   onClose={handleCloseSettings}
                 />
               </Suspense>
+            ) : attentionOpen ? (
+              <AttentionQueueDrawer
+                snapshot={attentionQueue}
+                isFocusedOnOrca={Boolean(
+                  !focusedWindowRedacted &&
+                    focusedAppName &&
+                    focusedAppName.toLowerCase().includes("orca")
+                )}
+                onToggleFlowAutoAdvance={async (enabled) => {
+                  const next = await api.setAttentionFlowMode(enabled);
+                  setAttentionQueue(next);
+                  notify(
+                    enabled
+                      ? "Flow Mode on — Orca will auto-advance after submit"
+                      : "Flow Mode paused"
+                  );
+                }}
+                onWatchOrca={async () => {
+                  const next = await api.watchCurrentOrcaThread();
+                  setAttentionQueue(next);
+                  notify("Watching Orca thread for completion");
+                }}
+                onFocusItem={async (id) => {
+                  await api.focusAttentionItem(id);
+                }}
+                onReplyItem={(id, text) => api.replyAttentionItem(id, text)}
+                onSnoozeItem={async (id) => {
+                  await api.snoozeAttentionItem(id, 15 * 60);
+                }}
+                onDismissItem={async (id) => {
+                  await api.dismissAttentionItem(id);
+                }}
+                onClose={() => setAttentionOpen(false)}
+              />
             ) : (
               <div className="relative flex min-h-0 flex-1 flex-col">
                 {/* Optional Slide-Down Live Screen Preview (toggled by Monitor icon) */}
@@ -4660,6 +4840,9 @@ export default function App() {
                           : null
                       }
                       transcripts={transcripts}
+                      activeSession={activeTranscriptSession}
+                      resumeMarkersMs={activeResumeMarkersMs}
+                      sessionVersion={transcriptSessionVersion}
                       interimSystem={callInterim.system}
                       interimSystemAt={callInterim.systemAt}
                       interimUser={callInterim.user}
@@ -4680,6 +4863,7 @@ export default function App() {
                       onRemoveFlag={handleRemoveFlag}
                       onClearFlags={handleClearFlags}
                       onClearTranscripts={handleClearTranscripts}
+                      onStartNewSession={handleStartNewTranscriptSession}
                       onTimedRecordingSaved={handleTimedRecordingSaved}
                     />
                   </Suspense>

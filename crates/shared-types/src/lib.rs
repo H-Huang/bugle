@@ -1,5 +1,12 @@
+pub mod attention;
 pub mod brand;
 pub mod redact;
+
+pub use attention::{
+    is_safe_attention_url, sanitize_attention_request, AttentionAutoResolve, AttentionFocusTarget,
+    AttentionItem, AttentionPriority, AttentionQueueSnapshot, AttentionQueueState,
+    AttentionReplyTarget, PushAttentionItemRequest, MAX_ATTENTION_ITEMS,
+};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -193,7 +200,7 @@ pub enum TranscriptSource {
     SystemAudio,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptSegment {
     pub id: Uuid,
@@ -1310,6 +1317,18 @@ pub enum HudEvent {
         speaking: bool,
         card_id: Option<String>,
     },
+    AttentionQueueUpdated(AttentionQueueSnapshot),
+    TranscriptSessionChanged {
+        kind: TranscriptSessionChangeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_session: Option<Box<TranscriptSessionSummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sealed_session: Option<Box<TranscriptSessionSummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_segments: Option<Vec<TranscriptSegment>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_markers_ms: Option<Vec<i64>>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1479,6 +1498,155 @@ pub struct SavedDashcamClip {
     pub snapshot_count: usize,
     pub transcript_count: usize,
     pub frame_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TranscriptSessionSourceKind {
+    Meeting,
+    Video,
+    Media,
+    #[default]
+    Recording,
+}
+
+impl TranscriptSessionSourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Meeting => "meeting",
+            Self::Video => "video",
+            Self::Media => "media",
+            Self::Recording => "recording",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "meeting" => Self::Meeting,
+            "video" => Self::Video,
+            "media" => Self::Media,
+            _ => Self::Recording,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TranscriptSessionCutoffReason {
+    #[default]
+    Active,
+    MediaSwitch,
+    MeetingEnded,
+    SilenceGap,
+    Stopped,
+    Manual,
+}
+
+impl TranscriptSessionCutoffReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::MediaSwitch => "media_switch",
+            Self::MeetingEnded => "meeting_ended",
+            Self::SilenceGap => "silence_gap",
+            Self::Stopped => "stopped",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "media_switch" | "mediaswitch" => Self::MediaSwitch,
+            "meeting_ended" | "meetingended" => Self::MeetingEnded,
+            "silence_gap" | "silencegap" => Self::SilenceGap,
+            "stopped" => Self::Stopped,
+            "manual" => Self::Manual,
+            _ => Self::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TranscriptSessionChangeKind {
+    Started,
+    Resumed,
+    Sealed,
+    Updated,
+    Renamed,
+    Merged,
+    Deleted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSessionFlag {
+    pub speaker_label: String,
+    pub text: String,
+    #[serde(default)]
+    pub is_phrase: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSessionPageContext {
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default)]
+    pub window_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSessionSummary {
+    pub id: String,
+    pub title: String,
+    pub source_kind: TranscriptSessionSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_label: Option<String>,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub duration_secs: u64,
+    pub segment_count: usize,
+    pub word_count: usize,
+    #[serde(default)]
+    pub speakers: Vec<String>,
+    #[serde(default)]
+    pub preview_text: String,
+    pub cutoff_reason: TranscriptSessionCutoffReason,
+    pub is_active: bool,
+    #[serde(default)]
+    pub resumed_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSessionDetail {
+    pub summary: TranscriptSessionSummary,
+    #[serde(default)]
+    pub segments: Vec<TranscriptSegment>,
+    #[serde(default)]
+    pub resume_markers_ms: Vec<i64>,
+    #[serde(default)]
+    pub flagged_excerpts: Vec<TranscriptSessionFlag>,
+    #[serde(default)]
+    pub page_contexts: Vec<TranscriptSessionPageContext>,
 }
 
 /// Controls when Input mode (`⌥1` live dictation / paste) automatically appends

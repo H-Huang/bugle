@@ -18,10 +18,13 @@ use perception::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use shared_types::{
-    ContextSnapshot, HudActionKind, HudActionStyle, HudCard, HudCardAction, HudCardStatus,
-    HudEvent, PrivacyConfig, VisibleWindowInfo, WindowCaptureSelector, MAX_HUD_CARDS,
+    sanitize_attention_request, AttentionAutoResolve, AttentionFocusTarget, AttentionItem,
+    AttentionPriority, AttentionQueueSnapshot, AttentionQueueState, ContextSnapshot,
+    HudActionKind, HudActionStyle, HudCard, HudCardAction, HudCardStatus, HudEvent, PrivacyConfig,
+    PushAttentionItemRequest, VisibleWindowInfo, WindowCaptureSelector, MAX_HUD_CARDS,
 };
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
@@ -329,6 +332,9 @@ pub struct BusServerState {
     pub host_token: String,
     pub store: Arc<ContextStore>,
     pub cards: Arc<RwLock<Vec<HudCard>>>,
+    pub attention_queue: Arc<RwLock<AttentionQueueState>>,
+    pub attention_active_watches: Arc<AtomicUsize>,
+    pub attention_flow_auto_advance: Arc<AtomicBool>,
     pub events_tx: broadcast::Sender<HudEvent>,
     pub on_capture: CaptureCallback,
     pub on_capture_with_ocr: Option<CaptureActiveOptionsCallback>,
@@ -399,6 +405,9 @@ impl BusServerState {
             host_token: crate::secrets::generate_random_hex_token(),
             store,
             cards,
+            attention_queue: Arc::new(RwLock::new(AttentionQueueState::new())),
+            attention_active_watches: Arc::new(AtomicUsize::new(0)),
+            attention_flow_auto_advance: Arc::new(AtomicBool::new(false)),
             events_tx,
             on_capture: capture_cb,
             on_capture_with_ocr: None,
@@ -440,6 +449,72 @@ impl BusServerState {
     pub fn with_mcp_usage(mut self, mcp_usage: Arc<RwLock<McpUsageStats>>) -> Self {
         self.mcp_usage = mcp_usage;
         self
+    }
+
+    pub fn with_attention_queue(
+        mut self,
+        attention_queue: Arc<RwLock<AttentionQueueState>>,
+        attention_active_watches: Arc<AtomicUsize>,
+        attention_flow_auto_advance: Arc<AtomicBool>,
+    ) -> Self {
+        self.attention_queue = attention_queue;
+        self.attention_active_watches = attention_active_watches;
+        self.attention_flow_auto_advance = attention_flow_auto_advance;
+        self
+    }
+
+    pub fn attention_snapshot(&self) -> AttentionQueueSnapshot {
+        let active_watches = self.attention_active_watches.load(Ordering::Relaxed);
+        let mut snap = self
+            .attention_queue
+            .write()
+            .snapshot(Utc::now(), active_watches);
+        snap.flow_auto_advance = self.attention_flow_auto_advance.load(Ordering::Relaxed);
+        snap
+    }
+
+    pub fn upsert_attention_item(
+        &self,
+        req: PushAttentionItemRequest,
+    ) -> std::result::Result<AttentionItem, String> {
+        let now = Utc::now();
+        let item = sanitize_attention_request(req, now)?;
+        let active_watches = self.attention_active_watches.load(Ordering::Relaxed);
+        let flow_auto_advance = self.attention_flow_auto_advance.load(Ordering::Relaxed);
+        let (saved, snapshot) = {
+            let mut guard = self.attention_queue.write();
+            let saved = guard.upsert(item, now);
+            let mut snapshot = guard.snapshot(now, active_watches);
+            snapshot.flow_auto_advance = flow_auto_advance;
+            (saved, snapshot)
+        };
+        let _ = self
+            .events_tx
+            .send(HudEvent::AttentionQueueUpdated(snapshot));
+        Ok(saved)
+    }
+
+    pub fn resolve_attention_item(&self, id_or_dedupe_key: &str) -> bool {
+        let active_watches = self.attention_active_watches.load(Ordering::Relaxed);
+        let flow_auto_advance = self.attention_flow_auto_advance.load(Ordering::Relaxed);
+        let (removed, snapshot) = {
+            let mut guard = self.attention_queue.write();
+            let removed = guard.resolve(id_or_dedupe_key);
+            let snapshot = if removed {
+                let mut s = guard.snapshot(Utc::now(), active_watches);
+                s.flow_auto_advance = flow_auto_advance;
+                Some(s)
+            } else {
+                None
+            };
+            (removed, snapshot)
+        };
+        if let Some(snapshot) = snapshot {
+            let _ = self
+                .events_tx
+                .send(HudEvent::AttentionQueueUpdated(snapshot));
+        }
+        removed
     }
 
     pub fn with_window_capture_callbacks(
@@ -695,6 +770,11 @@ pub fn build_router(state: BusServerState) -> Router {
         .route("/api/context/history", get(get_context_history_handler))
         .route("/api/cards", get(list_cards_handler).post(push_card_handler))
         .route("/api/cards/{id}", delete(delete_card_handler))
+        .route(
+            "/api/attention",
+            get(list_attention_handler).post(push_attention_handler),
+        )
+        .route("/api/attention/{id}", delete(delete_attention_handler))
         .route("/api/mcp/stats", get(get_mcp_stats_handler))
         .route("/api/perf", get(get_perf_handler))
         .route("/mcp", post(mcp_handler))
@@ -1162,6 +1242,56 @@ async fn delete_card_handler(
     Json(json!({ "removed": removed })).into_response()
 }
 
+async fn list_attention_handler(
+    State(state): State<BusServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_auth(&headers, None, &state.current_token()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    Json(state.attention_snapshot()).into_response()
+}
+
+async fn push_attention_handler(
+    State(state): State<BusServerState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> impl IntoResponse {
+    if !check_auth(&headers, None, &state.current_token()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    let req: PushAttentionItemRequest = match serde_json::from_slice(&raw_body) {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid attention payload: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    match state.upsert_attention_item(req) {
+        Ok(saved) => (StatusCode::CREATED, Json(saved)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("invalid attention payload: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_attention_handler(
+    State(state): State<BusServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if !check_auth(&headers, None, &state.current_token()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    let removed = state.resolve_attention_item(&id);
+    Json(json!({ "removed": removed })).into_response()
+}
+
 #[derive(Deserialize)]
 struct WsQuery {
     token: Option<String>,
@@ -1602,6 +1732,49 @@ fn mcp_tool_definitions() -> Value {
                 "required": ["id"],
                 "properties": {
                     "id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "push_attention_item",
+            "description": "Adds or updates a prioritized item in the user's Universal Attention Queue (e.g. an agent thread waiting for approval/follow-up, a Slack/email ping, a CI failure, or a PR review). Items deduplicate by `dedupeKey`, rank by priority (`blocked` > `urgent` > `ready` > `info`), and auto-resolve when the user focuses the matching window or URL.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["title", "preview"],
+                "properties": {
+                    "dedupeKey": { "type": "string", "description": "Optional stable thread/channel key so updates replace prior entries." },
+                    "source": { "type": "string", "description": "Producer ID (e.g. 'claude-code', 'slack', 'github', 'script')." },
+                    "sourceLabel": { "type": "string", "description": "Short display badge (e.g. 'Claude Code', 'Slack', 'GitHub')." },
+                    "priority": { "type": "string", "enum": ["blocked", "urgent", "ready", "info"], "description": "Priority tier (default 'ready'). Use 'blocked' when waiting for explicit approval/decision." },
+                    "reason": { "type": "string", "description": "Short reason label (e.g. 'Waiting for approval', 'Mentioned you', 'Finished')." },
+                    "title": { "type": "string", "description": "Concise item title." },
+                    "subtitle": { "type": "string", "description": "Optional repo/branch, channel, or sender subtitle." },
+                    "preview": { "type": "string", "description": "1-3 line preview of what needs attention." },
+                    "url": { "type": "string", "description": "Safe URL or deep link (https/http/slack/vscode/cursor/linear/mailto) to open when the user clicks Jump & Talk." },
+                    "appName": { "type": "string", "description": "Fallback app name to focus if no URL is provided (e.g. 'Orca', 'Slack', 'Google Chrome')." },
+                    "windowTitleContains": { "type": "string", "description": "Optional window title substring when focusing an app." },
+                    "autoResolveContextKey": { "type": "string", "description": "Optional Bugle contextKey prefix that auto-resolves this item on focus." },
+                    "autoResolveUrlPrefix": { "type": "string", "description": "Optional URL prefix that auto-resolves this item on focus." },
+                    "ttlSecs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Optional auto-expiry in seconds." }
+                }
+            }
+        },
+        {
+            "name": "list_attention_items",
+            "description": "Lists currently active items in the user's Universal Attention Queue ordered by priority.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "resolve_attention_item",
+            "description": "Resolves/dismisses an item from the Universal Attention Queue by `id` or `dedupeKey`.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Item ID or dedupeKey to resolve." }
                 }
             }
         },
@@ -2128,6 +2301,142 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| json!({ "code": -32602, "message": "missing id" }))?;
             let removed = state.dismiss_card(id);
+            Ok(json!({
+                "content": [{ "type": "text", "text": json!({ "removed": removed }).to_string() }]
+            }))
+        }
+        "push_attention_item" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| json!({ "code": -32602, "message": "missing title" }))?;
+            let preview = args
+                .get("preview")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let priority = match args
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("blocked") => AttentionPriority::Blocked,
+                Some("urgent") => AttentionPriority::Urgent,
+                Some("info") => AttentionPriority::Info,
+                _ => AttentionPriority::Ready,
+            };
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let app_name = args
+                .get("appName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let window_title_contains = args
+                .get("windowTitleContains")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let focus_target = if let Some(u) = url {
+                AttentionFocusTarget::OpenUrl { url: u.to_string() }
+            } else if let Some(app) = app_name {
+                AttentionFocusTarget::FocusWindow {
+                    app_name: app.to_string(),
+                    pid: None,
+                    window_title_contains,
+                }
+            } else {
+                return Err(json!({
+                    "code": -32602,
+                    "message": "push_attention_item requires either 'url' or 'appName'"
+                }));
+            };
+
+            let auto_resolve_context = args
+                .get("autoResolveContextKey")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let auto_resolve_url = args
+                .get("autoResolveUrlPrefix")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| url.map(ToString::to_string));
+            let auto_resolve = if auto_resolve_context.is_some()
+                || auto_resolve_url.is_some()
+                || app_name.is_some()
+            {
+                Some(AttentionAutoResolve {
+                    context_key_prefix: auto_resolve_context,
+                    url_prefix: auto_resolve_url,
+                    app_name: if url.is_none() {
+                        app_name.map(ToString::to_string)
+                    } else {
+                        None
+                    },
+                })
+            } else {
+                None
+            };
+
+            let req = PushAttentionItemRequest {
+                dedupe_key: args
+                    .get("dedupeKey")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                source_id: args
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+                    .or_else(|| Some("mcp".to_string())),
+                source_label: args
+                    .get("sourceLabel")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                priority,
+                reason: args
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                title: title.to_string(),
+                subtitle: args
+                    .get("subtitle")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                preview: preview.to_string(),
+                focus_target,
+                reply_target: None,
+                auto_resolve,
+                ttl_secs: args.get("ttlSecs").and_then(|v| v.as_u64()),
+            };
+
+            match state.upsert_attention_item(req) {
+                Ok(saved) => Ok(json!({
+                    "content": [{ "type": "text", "text": json!({ "id": saved.id, "dedupeKey": saved.dedupe_key, "ok": true }).to_string() }]
+                })),
+                Err(err) => Err(json!({ "code": -32602, "message": err })),
+            }
+        }
+        "list_attention_items" => {
+            let snapshot = state.attention_snapshot();
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&snapshot).unwrap_or_default() }]
+            }))
+        }
+        "resolve_attention_item" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| json!({ "code": -32602, "message": "missing id" }))?;
+            let removed = state.resolve_attention_item(id);
             Ok(json!({
                 "content": [{ "type": "text", "text": json!({ "removed": removed }).to_string() }]
             }))
@@ -3016,7 +3325,7 @@ mod tests {
                 .pointer("/result/tools")
                 .and_then(|v| v.as_array())
                 .map(|a| a.len()),
-            Some(18)
+            Some(21)
         );
 
         let res_read: Value = client
@@ -3957,5 +4266,94 @@ mod tests {
                 "mismatch for raw={raw:?} limit={limit}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_and_http_attention_queue_roundtrip_and_rejects_unsafe_url() {
+        let store = Arc::new(ContextStore::default());
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, mut rx) = broadcast::channel(16);
+        let state = BusServerState::new("secret-token".to_string(), store, cards, tx, None);
+        let (addr, handle) = start_local_server(0, state.clone())
+            .await
+            .expect("start server");
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Push via MCP tool
+        let resp = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "push_attention_item",
+                    "arguments": {
+                        "dedupeKey": "slack:C123",
+                        "source": "slack",
+                        "sourceLabel": "Slack",
+                        "priority": "urgent",
+                        "reason": "Mentioned you",
+                        "title": "#eng-alerts — Deploy check",
+                        "preview": "@howard can you approve the rollout?",
+                        "url": "https://app.slack.com/client/T1/C123"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ev = rx.try_recv().expect("expected AttentionQueueUpdated event");
+        assert!(matches!(ev, HudEvent::AttentionQueueUpdated(ref s) if s.total_count == 1));
+
+        // 2. Reject unsafe file:// URL via HTTP POST /api/attention
+        let bad_resp = client
+            .post(format!("{base}/api/attention"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "title": "Evil",
+                "preview": "Nope",
+                "focusTarget": { "kind": "openUrl", "url": "file:///etc/passwd" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. List via HTTP GET /api/attention
+        let list_resp = client
+            .get(format!("{base}/api/attention"))
+            .bearer_auth("secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let snap: AttentionQueueSnapshot = list_resp.json().await.unwrap();
+        assert_eq!(snap.total_count, 1);
+        assert_eq!(snap.items[0].source_label, "Slack");
+
+        // 4. Resolve via MCP resolve_attention_item by dedupeKey
+        let resolve_resp = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "resolve_attention_item",
+                    "arguments": { "id": "slack:C123" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resolve_resp.status(), StatusCode::OK);
+        assert_eq!(state.attention_snapshot().total_count, 0);
+
+        handle.abort();
     }
 }

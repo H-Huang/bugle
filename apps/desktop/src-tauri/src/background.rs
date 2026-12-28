@@ -151,7 +151,11 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
     state.dashcam_sys_audio_active.store(false, Ordering::SeqCst);
     state.tool_sys_audio_lease_active.store(false, Ordering::SeqCst);
     state.tool_supervisor.stop_all(state);
+    state.thread_watches.abort_all();
     state.call_mic_active.store(false, Ordering::SeqCst);
+    state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
+    state.meeting_mic_user_muted.store(false, Ordering::SeqCst);
+    state.meeting_speaker_timeline.lock().clear();
     state.call_mic_draining_until_epoch.store(0, Ordering::SeqCst);
     state.call_interim_abort.store(true, Ordering::SeqCst);
     state.audio.set_external_sys_rms(0.0);
@@ -825,6 +829,9 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                 &scrubbed,
                                 redacted,
                             );
+                            if !redacted {
+                                crate::attention::handle_focused_window_changed(&state, &scrubbed);
+                            }
                             last_key = Some(key);
 
                             // Stage a dwell-debounced Activity Log entry on non-redacted context switches.

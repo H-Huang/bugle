@@ -18,9 +18,12 @@ pub use memory::{
     DevFrictionBucketStats, DevFrictionSignalRow, DevUtteranceRow, ExportClipOptions, HotUiMoment,
     HotUiMomentSummary, MemoryDbTableCounts, MemoryQueryIntent, ParsedMemoryQuery, PruneReport,
     RetrievedMemoryContext, TraceExportManifest, TraceExportOptions, TraceExportPreview,
-    TraceExportResult, TraceRedactionSample, WorkEpisodeDetail, WorkEpisodeExportRecord,
+    TraceExportResult, TraceRedactionSample, TranscriptSessionContext,
+    TranscriptSessionIngestOutcome, WorkEpisodeDetail, WorkEpisodeExportRecord,
     WorkEpisodeRow, WorkEventInput, WorkEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
-    EPISODE_IDLE_GAP_MS, MAX_HOT_MOMENTS, MAX_HOT_MOMENT_AGE_SECS, MAX_HOT_MOMENT_BYTES,
+    DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES, DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
+    DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS, EPISODE_IDLE_GAP_MS, MAX_HOT_MOMENTS,
+    MAX_HOT_MOMENT_AGE_SECS, MAX_HOT_MOMENT_BYTES,
 };
 pub use privacy::PrivacyGuard;
 pub use routing::context_router as router;

@@ -407,6 +407,73 @@ export interface SavedDashcamClip {
   frameCount: number;
 }
 
+export type TranscriptSessionSourceKind =
+  | "meeting"
+  | "video"
+  | "media"
+  | "recording";
+
+export type TranscriptSessionCutoffReason =
+  | "active"
+  | "mediaSwitch"
+  | "meetingEnded"
+  | "silenceGap"
+  | "stopped"
+  | "manual";
+
+export type TranscriptSessionChangeKind =
+  | "started"
+  | "resumed"
+  | "sealed"
+  | "updated"
+  | "renamed"
+  | "merged"
+  | "deleted";
+
+export interface TranscriptSessionFlag {
+  speakerLabel: string;
+  text: string;
+  isPhrase?: boolean;
+  timestampMs?: number | null;
+}
+
+export interface TranscriptSessionPageContext {
+  appName: string;
+  windowTitle: string;
+  url?: string | null;
+  capturedAt?: string | null;
+  text: string;
+}
+
+export interface TranscriptSessionSummary {
+  id: string;
+  title: string;
+  sourceKind: TranscriptSessionSourceKind;
+  sourceKey?: string | null;
+  sourceUrl?: string | null;
+  contextLabel?: string | null;
+  startedAtMs: number;
+  endedAtMs: number;
+  durationSecs: number;
+  segmentCount: number;
+  wordCount: number;
+  speakers: string[];
+  previewText: string;
+  cutoffReason: TranscriptSessionCutoffReason;
+  isActive: boolean;
+  resumedCount: number;
+  markdownFileName?: string | null;
+  markdownPath?: string | null;
+}
+
+export interface TranscriptSessionDetail {
+  summary: TranscriptSessionSummary;
+  segments: TranscriptSegment[];
+  resumeMarkersMs: number[];
+  flaggedExcerpts: TranscriptSessionFlag[];
+  pageContexts: TranscriptSessionPageContext[];
+}
+
 export type HudScenario = "general" | "coding" | "meeting";
 
 export type VoiceHotkeyAction =
@@ -874,6 +941,88 @@ export interface AgentBriefSummary {
   screenshotPath?: string | null;
 }
 
+export type AttentionPriority = "blocked" | "urgent" | "ready" | "info";
+
+export type AttentionFocusTarget =
+  | { kind: "openUrl"; url: string }
+  | {
+      kind: "focusWindow";
+      appName: string;
+      pid?: number | null;
+      windowTitleContains?: string | null;
+    }
+  | {
+      kind: "adapterTarget";
+      adapterId: string;
+      payload?: Record<string, unknown>;
+    };
+
+export type AttentionReplyTarget =
+  | {
+      kind: "adapterReply";
+      adapterId: string;
+      payload?: Record<string, unknown>;
+    }
+  | {
+      kind: "callback";
+      url: string;
+    };
+
+export interface AttentionAutoResolve {
+  contextKeyPrefix?: string | null;
+  urlPrefix?: string | null;
+  appName?: string | null;
+}
+
+export interface AttentionItem {
+  id: string;
+  dedupeKey: string;
+  sourceId: string;
+  sourceLabel: string;
+  priority: AttentionPriority;
+  reason: string;
+  title: string;
+  subtitle?: string | null;
+  preview: string;
+  focusTarget: AttentionFocusTarget;
+  replyTarget?: AttentionReplyTarget | null;
+  autoResolve?: AttentionAutoResolve | null;
+  snoozedUntil?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt?: string | null;
+}
+
+export interface PushAttentionItemRequest {
+  dedupeKey?: string | null;
+  sourceId?: string | null;
+  sourceLabel?: string | null;
+  priority?: AttentionPriority;
+  reason?: string | null;
+  title: string;
+  subtitle?: string | null;
+  preview?: string;
+  focusTarget: AttentionFocusTarget;
+  replyTarget?: AttentionReplyTarget | null;
+  autoResolve?: AttentionAutoResolve | null;
+  ttlSecs?: number | null;
+}
+
+export interface AttentionQueueSnapshot {
+  items: AttentionItem[];
+  totalCount: number;
+  snoozedCount: number;
+  activeWatches: number;
+  flowAutoAdvance?: boolean;
+  lastAutoAdvancedTitle?: string | null;
+}
+
+export interface AttentionReplyResult {
+  delivered: boolean;
+  blocked: boolean;
+  message: string;
+}
+
 export interface BootstrapState {
   settings: AppSettings;
   permissions: PermissionStatus;
@@ -884,6 +1033,8 @@ export interface BootstrapState {
   focusedWindowRedacted?: boolean;
   focusedWindowRedactionReason?: string | null;
   recentTranscripts: TranscriptSegment[];
+  activeTranscriptSession?: TranscriptSessionSummary | null;
+  activeResumeMarkersMs?: number[];
   callActive: boolean;
   callMicActive: boolean;
   callAutoAnswer: boolean;
@@ -894,6 +1045,7 @@ export interface BootstrapState {
   dashcamStatus?: DashcamStatus | null;
   toolRoute?: ToolRouteState | null;
   alwaysOnVoice?: AlwaysOnVoiceStatus | null;
+  attentionQueue?: AttentionQueueSnapshot | null;
 }
 
 export interface SaveTranscriptSectionInput {
@@ -1178,6 +1330,20 @@ export type HudEvent =
         speaking: boolean;
         cardId?: string | null;
       };
+    }
+  | {
+      type: "attentionQueueUpdated";
+      data: AttentionQueueSnapshot;
+    }
+  | {
+      type: "transcriptSessionChanged";
+      data: {
+        kind: TranscriptSessionChangeKind;
+        activeSession?: TranscriptSessionSummary | null;
+        sealedSession?: TranscriptSessionSummary | null;
+        liveSegments?: TranscriptSegment[] | null;
+        resumeMarkersMs?: number[] | null;
+      };
     };
 
 export type ToolCapability =
@@ -1434,6 +1600,7 @@ export interface MyDataTimelineItem {
 export interface MemoryDbTableCounts {
   snapshots: number;
   transcripts: number;
+  transcriptSessions?: number;
   clips: number;
   devUtterances: number;
   devFrictionSignals: number;
@@ -1501,6 +1668,7 @@ export type MyDataDbTableName =
   | "work_events"
   | "snapshots"
   | "transcripts"
+  | "transcript_sessions"
   | "clips";
 
 export interface MyDataTableRow {

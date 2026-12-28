@@ -5,6 +5,7 @@ extern crate hud_dev_dylib;
 pub mod adapters_ext;
 pub mod always_on_voice;
 pub mod anchor_pill;
+pub mod attention;
 mod background;
 mod call_copilot;
 mod commands;
@@ -24,6 +25,7 @@ mod security_and_runtime_tests;
 #[cfg(test)]
 mod tests;
 pub mod tools;
+mod transcript_sessions;
 pub mod updater;
 pub mod voice_flag;
 mod window_state;
@@ -158,6 +160,8 @@ pub struct AppState {
     pub voice_dataset: Arc<VoiceDatasetStore>,
     pub personal_lora: Arc<personal_lora::PersonalLoraManager>,
     pub cards: Arc<RwLock<Vec<HudCard>>>,
+    pub attention_queue: Arc<RwLock<shared_types::AttentionQueueState>>,
+    pub thread_watches: Arc<crate::attention::ThreadWatchManager>,
     pub secrets: SecretStore,
     pub audio: AudioRecorderHandle,
     pub sys_audio: SystemAudioHandle,
@@ -165,6 +169,12 @@ pub struct AppState {
     pub dashcam_sys_audio_active: Arc<AtomicBool>,
     pub tool_sys_audio_lease_active: Arc<AtomicBool>,
     pub call_mic_active: Arc<AtomicBool>,
+    /// True when `call_mic_active` was automatically armed for a detected live meeting (so we
+    /// cleanly disarm it once the meeting ends without clobbering manual Record Mode sessions).
+    pub meeting_auto_mic_active: Arc<AtomicBool>,
+    /// True when the user explicitly muted their mic during the current detected meeting;
+    /// cleared automatically once the meeting ends so future meetings still auto-capture "You".
+    pub meeting_mic_user_muted: Arc<AtomicBool>,
     pub call_auto_answer: Arc<AtomicBool>,
     pub always_on_voice_muted: Arc<AtomicBool>,
     /// True when first-run onboarding deferred opening the CoreAudio mic stream until mic
@@ -176,6 +186,7 @@ pub struct AppState {
     call_embedder: Arc<HybridSpeakerEmbedder>,
     call_diarizer: Arc<Mutex<SpeakerClusterer>>,
     call_speaker_labeler: Arc<Mutex<perception::MeetingSpeakerAutoLabeler>>,
+    pub meeting_speaker_timeline: Arc<Mutex<perception::MeetingSpeakerTimeline>>,
     voiceprints: Arc<VoiceprintStore>,
     /// In-RAM cached owner voiceprint for the active speaker backend (zero disk I/O in hot voice loops).
     owner_voiceprint: Arc<RwLock<Option<dictation_core::SavedVoiceprint>>>,
@@ -880,6 +891,8 @@ pub fn run() {
         voice_dataset: Arc::new(VoiceDatasetStore::default()),
         personal_lora: Arc::new(personal_lora::PersonalLoraManager::new()),
         cards: Arc::new(RwLock::new(initial_cards)),
+        attention_queue: Arc::new(RwLock::new(shared_types::AttentionQueueState::new())),
+        thread_watches: Arc::new(crate::attention::ThreadWatchManager::new()),
         secrets,
         audio: AudioRecorderHandle::spawn(),
         sys_audio: SystemAudioHandle::spawn(),
@@ -887,6 +900,8 @@ pub fn run() {
         dashcam_sys_audio_active: Arc::new(AtomicBool::new(false)),
         tool_sys_audio_lease_active: Arc::new(AtomicBool::new(false)),
         call_mic_active: Arc::new(AtomicBool::new(false)),
+        meeting_auto_mic_active: Arc::new(AtomicBool::new(false)),
+        meeting_mic_user_muted: Arc::new(AtomicBool::new(false)),
         call_auto_answer: Arc::new(AtomicBool::new(false)),
         always_on_voice_muted: Arc::new(AtomicBool::new(false)),
         mic_startup_deferred: Arc::new(AtomicBool::new(false)),
@@ -896,6 +911,7 @@ pub fn run() {
         call_embedder,
         call_diarizer: Arc::new(Mutex::new(initial_diarizer)),
         call_speaker_labeler: Arc::new(Mutex::new(perception::MeetingSpeakerAutoLabeler::new())),
+        meeting_speaker_timeline: Arc::new(Mutex::new(perception::MeetingSpeakerTimeline::new())),
         voiceprints,
         owner_voiceprint: Arc::new(RwLock::new(initial_owner_voiceprint)),
         room_conversation_cooldown: Arc::new(Mutex::new(None)),
@@ -1044,6 +1060,7 @@ pub fn run() {
             spawn_vad_consumer(setup_state.clone());
             crate::always_on_voice::spawn_computer_activity_watcher(setup_state.clone());
             crate::always_on_voice::spawn_always_on_voice_watcher(setup_state.clone());
+            crate::attention::spawn_orca_agent_poller(setup_state.clone());
             spawn_call_audio_consumer(setup_state.clone());
             spawn_call_live_interim_worker(setup_state.clone());
             spawn_whisper_preload(setup_state.clone(), true);
@@ -1188,6 +1205,13 @@ pub fn run() {
             commands::capture_recording_context_snapshot,
             commands::save_call_transcript,
             commands::open_saved_transcript,
+            commands::list_transcript_sessions,
+            commands::get_transcript_session,
+            commands::rename_transcript_session,
+            commands::delete_transcript_session,
+            commands::merge_transcript_sessions,
+            commands::export_transcript_session_markdown,
+            commands::start_new_transcript_session,
             commands::pick_local_path,
             commands::reveal_local_path,
             commands::clear_transcripts,
@@ -1282,6 +1306,14 @@ pub fn run() {
             updater::check_for_updates,
             updater::list_available_releases,
             updater::install_update,
+            commands::list_attention_items,
+            commands::set_attention_flow_mode,
+            commands::watch_current_orca_thread,
+            commands::push_attention_item,
+            commands::focus_attention_item,
+            commands::reply_attention_item,
+            commands::snooze_attention_item,
+            commands::dismiss_attention_item,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| panic!("error while building {}: {e}", shared_types::brand::APP_NAME))

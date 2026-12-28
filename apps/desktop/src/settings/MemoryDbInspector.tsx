@@ -46,6 +46,11 @@ const TABLE_TABS: Array<{
   { id: "dev_flags", label: "Flags", countKey: "devFlags" },
   { id: "snapshots", label: "Snapshots", countKey: "snapshots" },
   { id: "transcripts", label: "Transcripts", countKey: "transcripts" },
+  {
+    id: "transcript_sessions",
+    label: "Saved Transcripts",
+    countKey: "transcriptSessions",
+  },
   { id: "clips", label: "Clips", countKey: "clips" },
 ];
 

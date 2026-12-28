@@ -124,6 +124,12 @@ export function createBootstrap(overrides: Partial<BootstrapState> = {}): Bootst
     mcpTokenPath: "/tmp/token",
     systemAudioBackend: "ScreenCaptureKit",
     systemAudioSupported: true,
+    attentionQueue: {
+      items: [],
+      totalCount: 0,
+      snoozedCount: 0,
+      activeWatches: 0,
+    },
     ...overrides,
   };
 }
@@ -180,6 +186,13 @@ export const mockApi = {
   captureRecordingContextSnapshot: vi.fn(),
   saveCallTranscript: vi.fn(),
   openSavedTranscript: vi.fn(),
+  listTranscriptSessions: vi.fn(),
+  getTranscriptSession: vi.fn(),
+  renameTranscriptSession: vi.fn(),
+  deleteTranscriptSession: vi.fn(),
+  mergeTranscriptSessions: vi.fn(),
+  exportTranscriptSessionMarkdown: vi.fn(),
+  startNewTranscriptSession: vi.fn(),
   clearTranscripts: vi.fn(),
   renameCallSpeaker: vi.fn(),
   mergeCallSpeakers: vi.fn(),
@@ -227,6 +240,14 @@ export const mockApi = {
   checkForUpdates: vi.fn(),
   listAvailableReleases: vi.fn(),
   installUpdate: vi.fn(),
+  listAttentionItems: vi.fn(),
+  setAttentionFlowMode: vi.fn(),
+  watchCurrentOrcaThread: vi.fn(),
+  pushAttentionItem: vi.fn(),
+  focusAttentionItem: vi.fn(),
+  replyAttentionItem: vi.fn(),
+  snoozeAttentionItem: vi.fn(),
+  dismissAttentionItem: vi.fn(),
   onUpdateProgress: vi.fn(),
   onUpdateAvailable: vi.fn(),
   onOpenUpdatesSettings: vi.fn(),
@@ -585,6 +606,19 @@ export function resetHudAppMocks() {
     pageContextCount: 1,
   });
   mockApi.openSavedTranscript.mockResolvedValue(undefined);
+  mockApi.listTranscriptSessions.mockResolvedValue([]);
+  mockApi.getTranscriptSession.mockResolvedValue(null);
+  mockApi.renameTranscriptSession.mockResolvedValue(null);
+  mockApi.deleteTranscriptSession.mockResolvedValue(true);
+  mockApi.mergeTranscriptSessions.mockResolvedValue(null);
+  mockApi.exportTranscriptSessionMarkdown.mockResolvedValue({
+    fileName: "2026-12-28_11-00-00_rust-async-deep-dive.md",
+    path: "/Users/test/Documents/Bugle/Transcripts/2026-12-28_11-00-00_rust-async-deep-dive.md",
+    sectionCount: 1,
+    flagCount: 0,
+    pageContextCount: 0,
+  });
+  mockApi.startNewTranscriptSession.mockResolvedValue(null);
   mockApi.setCallMode.mockResolvedValue(false);
   mockApi.cancelCallInspect.mockResolvedValue(undefined);
   mockApi.copyToClipboard.mockResolvedValue(undefined);
@@ -665,6 +699,35 @@ export function resetHudAppMocks() {
   mockApi.onUpdateProgress.mockResolvedValue(() => {});
   mockApi.onUpdateAvailable.mockResolvedValue(() => {});
   mockApi.onOpenUpdatesSettings.mockResolvedValue(() => {});
+  mockApi.listAttentionItems.mockResolvedValue({
+    items: [],
+    totalCount: 0,
+    snoozedCount: 0,
+    activeWatches: 0,
+    flowAutoAdvance: true,
+  });
+  mockApi.setAttentionFlowMode.mockImplementation(async (enabled: boolean) => ({
+    items: [],
+    totalCount: 0,
+    snoozedCount: 0,
+    activeWatches: 0,
+    flowAutoAdvance: enabled,
+  }));
+  mockApi.watchCurrentOrcaThread.mockResolvedValue({
+    items: [],
+    totalCount: 0,
+    snoozedCount: 0,
+    activeWatches: 1,
+    flowAutoAdvance: true,
+  });
+  mockApi.focusAttentionItem.mockResolvedValue(true);
+  mockApi.replyAttentionItem.mockResolvedValue({
+    delivered: true,
+    blocked: false,
+    message: "Reply sent and thread watcher re-armed.",
+  });
+  mockApi.snoozeAttentionItem.mockResolvedValue(true);
+  mockApi.dismissAttentionItem.mockResolvedValue(true);
   mockApi.getOwnerVoiceprintStatus.mockResolvedValue({
     enrolled: false,
     sampleCount: 0,

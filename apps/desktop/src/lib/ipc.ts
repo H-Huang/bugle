@@ -30,6 +30,9 @@ import type {
   AppReleaseInfo,
   AppResourceUsage,
   AppSettings,
+  AttentionItem,
+  AttentionQueueSnapshot,
+  AttentionReplyResult,
   AudioInputDeviceInfo,
   BootstrapState,
   CallInspectLens,
@@ -69,6 +72,7 @@ import type {
   PersonalLoraStatus,
   PromptBarVoiceEvent,
   ProviderKind,
+  PushAttentionItemRequest,
   RecentWindowEntry,
   RecordAssistMode,
   RecordWordCorrectionResult,
@@ -81,6 +85,8 @@ import type {
   StealthVerification,
   ToolOverrides,
   ToolRouteState,
+  TranscriptSessionDetail,
+  TranscriptSessionSummary,
   UpdateChannel,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -545,6 +551,33 @@ export const api = {
       fileName: args?.fileName ?? null,
       reveal: args?.reveal ?? false,
     }),
+  listTranscriptSessions: (args?: { limit?: number; query?: string | null }) =>
+    invoke<TranscriptSessionSummary[]>("list_transcript_sessions", {
+      limit: args?.limit ?? 100,
+      query: args?.query?.trim() ? args.query.trim() : null,
+    }),
+  getTranscriptSession: (sessionId: string) =>
+    invoke<TranscriptSessionDetail | null>("get_transcript_session", {
+      sessionId,
+    }),
+  renameTranscriptSession: (sessionId: string, title: string) =>
+    invoke<TranscriptSessionSummary>("rename_transcript_session", {
+      sessionId,
+      title,
+    }),
+  deleteTranscriptSession: (sessionId: string) =>
+    invoke<boolean>("delete_transcript_session", { sessionId }),
+  mergeTranscriptSessions: (olderSessionId: string, newerSessionId: string) =>
+    invoke<TranscriptSessionDetail>("merge_transcript_sessions", {
+      olderSessionId,
+      newerSessionId,
+    }),
+  exportTranscriptSessionMarkdown: (sessionId: string) =>
+    invoke<SavedTranscriptSummary>("export_transcript_session_markdown", {
+      sessionId,
+    }),
+  startNewTranscriptSession: () =>
+    invoke<TranscriptSessionSummary | null>("start_new_transcript_session"),
   clearTranscripts: () => invoke<void>("clear_transcripts"),
   renameCallSpeaker: (speakerId: string, label: string) =>
     invoke<string>("rename_call_speaker", { speakerId, label }),
@@ -649,6 +682,25 @@ export const api = {
       channel: args?.channel ?? null,
       restartAfter: args?.restartAfter ?? true,
     }),
+  listAttentionItems: () =>
+    invoke<AttentionQueueSnapshot>("list_attention_items"),
+  setAttentionFlowMode: (enabled: boolean) =>
+    invoke<AttentionQueueSnapshot>("set_attention_flow_mode", { enabled }),
+  watchCurrentOrcaThread: () =>
+    invoke<AttentionQueueSnapshot>("watch_current_orca_thread"),
+  pushAttentionItem: (request: PushAttentionItemRequest) =>
+    invoke<AttentionItem>("push_attention_item", { request }),
+  focusAttentionItem: (id: string) =>
+    invoke<boolean>("focus_attention_item", { id }),
+  replyAttentionItem: (id: string, text: string) =>
+    invoke<AttentionReplyResult>("reply_attention_item", { id, text }),
+  snoozeAttentionItem: (id: string, durationSecs?: number) =>
+    invoke<boolean>("snooze_attention_item", {
+      id,
+      durationSecs: durationSecs ?? null,
+    }),
+  dismissAttentionItem: (id: string) =>
+    invoke<boolean>("dismiss_attention_item", { id }),
   onUpdateProgress: (
     cb: (evt: UpdateProgressEvent) => void
   ): Promise<UnlistenFn> =>
