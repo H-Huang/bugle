@@ -95,6 +95,14 @@ describe("codeHighlight tokenizer", () => {
     expect(goTokens.map((t) => t.text).join("")).toBe(go);
     expect(goTokens).toContainEqual({ kind: "string", text: "`raw \\`" });
     expect(goTokens).toContainEqual({ kind: "number", text: "42" });
+
+    // Trailing backslash right before newline in a single/double-quoted string must stop at \n
+    // rather than swallowing the next line as part of the string token.
+    const trailingSlash = 'const p = "C:\\foo\\\nconst next = 99;';
+    const slashTokens = tokenizeCode(trailingSlash, "typescript");
+    expect(slashTokens.map((t) => t.text).join("")).toBe(trailingSlash);
+    expect(slashTokens).toContainEqual({ kind: "string", text: '"C:\\foo\\' });
+    expect(slashTokens).toContainEqual({ kind: "number", text: "99" });
   });
 });
 
@@ -102,6 +110,25 @@ describe("MarkdownContent rich code blocks", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockApi.copyToClipboard.mockResolvedValue(undefined);
+  });
+
+  it("does not show Copied when clipboard write rejects", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.copyToClipboard.mockRejectedValueOnce(new Error("clipboard blocked"));
+    const navSpy =
+      typeof navigator.clipboard?.writeText === "function"
+        ? vi
+            .spyOn(navigator.clipboard, "writeText")
+            .mockRejectedValueOnce(new Error("nav clipboard blocked"))
+        : null;
+    try {
+      const md = "```ts\nconst x = 1;\n```";
+      render(<MarkdownContent markdown={md} />);
+      await user.click(screen.getByRole("button", { name: "Copy TypeScript code" }));
+      expect(screen.queryByText("Copied")).not.toBeInTheDocument();
+    } finally {
+      navSpy?.mockRestore();
+    }
   });
 
   it("renders a language header, syntax spans, line count, and working Copy button while keeping inline code inline", async () => {

@@ -717,6 +717,9 @@ export const api = {
       const win = getCurrentWindow();
       void win
         .onMoved(({ payload }) => {
+          // Dragging across displays can change DPI scaleFactor and monitor bounds without
+          // triggering window.resize; invalidate the 5s layout cache immediately.
+          cachedMonitorLayout = null;
           persistMovedPosition({ x: payload.x, y: payload.y });
         })
         .then((fn) => {
@@ -785,6 +788,7 @@ export const api = {
     const reqId = ++windowGeomSeq;
     settingsExpandPending = false;
     lastKnownCompactMode = compact;
+    const preSettingsSize = compact ? savedPreSettingsSize : null;
     if (compact) {
       savedPreSettingsSize = null;
     }
@@ -803,7 +807,9 @@ export const api = {
       beginProgrammaticMove();
       try {
         if (compact) {
-          if (logicalHeight > 220) {
+          if (preSettingsSize) {
+            savedExpandedSize = preSettingsSize;
+          } else if (logicalHeight > 220) {
             savedExpandedSize = { width: logicalWidth, height: logicalHeight };
           }
           const targetWidth = Math.max(220, Math.round(compactWidth));
