@@ -342,7 +342,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
 
     // Click Speaker 1 badge -> rename to "Alice"
     await user.click(screen.getByRole("button", { name: "Speaker 1" }));
-    const nameInput = screen.getByPlaceholderText(/Name speaker/i);
+    const nameInput = await screen.findByPlaceholderText(/Name speaker/i);
     await user.clear(nameInput);
     await user.type(nameInput, "Alice");
     await user.click(screen.getByRole("button", { name: "Save" }));
@@ -391,7 +391,9 @@ describe("Record Mode End-to-End UI Workflows", () => {
       name: "Report misheard audio to watcher",
     });
     await user.click(bugBtns[0]);
-    const noteInput = screen.getByPlaceholderText(/What was actually said/i);
+    const noteInput = await screen.findByPlaceholderText(
+      /What was actually said/i
+    );
     await user.type(noteInput, "I said cargo check{Enter}");
     await waitFor(() => {
       expect(mockApi.flagRecordMishear).toHaveBeenCalledWith({
@@ -549,7 +551,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
       name: "Timed recording and page context capture",
     });
     await user.click(timerBtn);
-    expect(screen.getByText(/Page context ON/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Page context ON/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "5m" }));
     await waitFor(() => {

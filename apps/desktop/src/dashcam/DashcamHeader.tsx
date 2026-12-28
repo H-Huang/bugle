@@ -122,14 +122,17 @@ function formatMb(bytes: number): string {
     : `${mb.toFixed(1)} MB`;
 }
 
-function usePinnedSessionElapsed(
-  pinnedSessionActive: boolean,
-  startedAt?: string | null
-): string {
-  const [sessionElapsed, setSessionElapsed] = useState("00:00");
+const PinnedSessionElapsedText = memo(function PinnedSessionElapsedText({
+  startedAt,
+}: {
+  startedAt?: string | null;
+}) {
+  const [sessionElapsed, setSessionElapsed] = useState(() =>
+    formatSessionElapsed(startedAt)
+  );
 
   useEffect(() => {
-    if (!pinnedSessionActive || !startedAt) {
+    if (!startedAt) {
       setSessionElapsed("00:00");
       return;
     }
@@ -137,10 +140,10 @@ function usePinnedSessionElapsed(
     update();
     const id = window.setInterval(update, 1000);
     return () => window.clearInterval(id);
-  }, [pinnedSessionActive, startedAt]);
+  }, [startedAt]);
 
-  return sessionElapsed;
-}
+  return <>{sessionElapsed}</>;
+});
 
 /**
  * Floating vertical rail of individual tool boxes positioned to the left of the main HUD box.
@@ -190,10 +193,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
 
   const dashcamPaused = Boolean(dashcamStatus?.paused ?? false);
   const pinnedSessionActive = Boolean(dashcamStatus?.activeSessionId);
-  const sessionElapsed = usePinnedSessionElapsed(
-    pinnedSessionActive,
-    dashcamStatus?.activeSessionStartedAt
-  );
+  const activeSessionStartedAt = dashcamStatus?.activeSessionStartedAt;
 
   useEffect(() => {
     const onLevel = (level: number) => {
@@ -505,7 +505,11 @@ export const DashcamToolRail = memo(function DashcamToolRail({
             <Bookmark className="h-3.5 w-3.5 shrink-0" />
           )}
           <span className="max-w-full truncate font-mono text-[8px]">
-            {pinnedSessionActive ? sessionElapsed : "Save"}
+            {pinnedSessionActive ? (
+              <PinnedSessionElapsedText startedAt={activeSessionStartedAt} />
+            ) : (
+              "Save"
+            )}
           </span>
           {shortcutBadgesVisible && (
             <Keycap
@@ -568,7 +572,9 @@ export const DashcamToolRail = memo(function DashcamToolRail({
                 </span>
               </span>
               {pinnedSessionActive && (
-                <span className="font-mono text-[10px]">{sessionElapsed}</span>
+                <span className="font-mono text-[10px]">
+                  <PinnedSessionElapsedText startedAt={activeSessionStartedAt} />
+                </span>
               )}
             </button>
 
@@ -623,10 +629,7 @@ export const DashcamHeader = memo(function DashcamHeader({
     dashcamStatus?.enabled ?? settings?.dashcam?.enabled ?? true
   );
   const pinnedSessionActive = Boolean(dashcamStatus?.activeSessionId);
-  const sessionElapsed = usePinnedSessionElapsed(
-    pinnedSessionActive,
-    dashcamStatus?.activeSessionStartedAt
-  );
+  const activeSessionStartedAt = dashcamStatus?.activeSessionStartedAt;
 
   const handlePauseClick = async () => {
     if (pausingDashcam) return;
@@ -684,7 +687,7 @@ export const DashcamHeader = memo(function DashcamHeader({
           dashcamPaused
             ? `Dashcam paused — click or press ${hotkeyLabels.pauseDashcam} to resume rolling screen & audio memory`
             : pinnedSessionActive
-              ? `Pinned session recording (${sessionElapsed}) — click or press ${hotkeyLabels.pauseDashcam} to pause Dashcam`
+              ? `Pinned session recording — click or press ${hotkeyLabels.pauseDashcam} to pause Dashcam`
               : `Pause Dashcam rolling screen & audio memory (${dashcamStatus?.retentionHours ?? 4}h history · ${hotkeyLabels.pauseDashcam})`
         }
         className={`relative inline-flex shrink-0 items-center justify-center gap-1 border transition disabled:opacity-60 ${
@@ -710,7 +713,9 @@ export const DashcamHeader = memo(function DashcamHeader({
           </>
         ) : pinnedSessionActive ? (
           <>
-            <span className="font-mono">{sessionElapsed}</span>
+            <span className="font-mono">
+              <PinnedSessionElapsedText startedAt={activeSessionStartedAt} />
+            </span>
             <Pause className="h-2.5 w-2.5 shrink-0 opacity-80" />
           </>
         ) : (
