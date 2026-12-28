@@ -11,6 +11,11 @@ Turn [`experiments/ghost-cursor/`](../experiments/ghost-cursor/) into a feature-
 1. **Legible, safe computer-use UX:** Show explicit intent and visible cursor motion before Bugle (or a connected coding agent) interacts with a desktop UI control, with instant human takeover and zero hijacking of the physical mouse.
 2. **Clean local trajectories for a Semantic World Model (SWM):** Every action or human abort produces an aligned local transition tuple `(s_t, intent, a_t, s_{t+1}, outcome)` that can evaluate and later train a lightweight semantic state-transition predictor—without throwing away early dogfooding data.
 
+### Architectural Non-Goals
+- **No full-desktop cloud video streaming:** Perception stays local, allowlist-scoped, and window-bounded; never stream raw desktop video or ambient audio to cloud computer-use backends.
+- **No physical pointer hijacking:** Background actions use Accessibility (`AXPress`) and app adapters so the user keeps their physical mouse and focus while supervising actions peripherally.
+- **AX & adapters primary, pixels secondary:** Use structured AX trees and app adapters as the primary grounding/execution substrate (deterministic, low-compute, and far more resistant to layout drift and on-screen prompt injection); treat optional window crops as secondary verification only.
+
 ---
 
 ## 2. Feature Gating & Settings UX
@@ -22,7 +27,7 @@ Turn [`experiments/ghost-cursor/`](../experiments/ghost-cursor/) into a feature-
   - `cautious` — ~450 ms glide + ~750 ms anticipation hold
   - `balanced` *(default)* — ~220 ms glide + ~380 ms anticipation hold
   - `fast` — ~120 ms glide + ~150 ms anticipation hold
-- **Preview-only (dry-run) mode:** Optional toggle allowing Ghost Cursor to glide, highlight, and display intent pills without ever dispatching `AXPress`.
+- **Preview-only (dry-run) & Guide mode:** Optional dry-run toggle in Settings, plus a first-class **Guide / Annotate** action (`ui_guide` — persistent bounding-box highlight, pointer, and callout pill without mutating state) so voice or MCP agents can visually direct attention (e.g., triaging which coding-agent pane needs input) with zero mutation risk.
 
 ---
 
@@ -88,7 +93,9 @@ trajectories/<YYYY-MM-DD>/<episode-id>/
 
 ### Execution & Takeover Guards
 - **Zero screenshot / VLM pollution:** All overlay panels keep `sharingType = .none` (`NSWindowSharingNone`), `ignoresMouseEvents = true`, and `.nonactivatingPanel`.
-- **Instant human takeover:** Abort immediately on `Esc`, mouse movement (> 42 pt), or any physical click, keypress, or scroll event during the anticipation beat.
+- **Instant human takeover (two-level abort):**
+  - *Target-scoped yield (anticipation beat):* Cancel the pending action if the physical mouse enters/moves over the target window, clicks or types inside the target window, or receives single `Esc` while the target window is focused (avoiding false aborts while the user works normally in another app).
+  - *Global hard stop:* **Double-tap `Esc`** (or the dedicated tray/global kill chord) immediately aborts any active chain, cancels pending actions, and hides/terminates the overlay from anywhere without colliding with normal single-`Esc` usage (Vim, modals, autocomplete).
 - **Pre-fire drift check (TOCTOU guard):** Re-verify the target control's PID, role, label, and bounds immediately before calling `AXPress`; abort if focus shifted or a modal/toast appeared.
 - **Explicit 4-tier risk policy:**
   - *Tier 0 (Inspect):* Highlight/preview only.
@@ -111,9 +118,9 @@ trajectories/<YYYY-MM-DD>/<episode-id>/
 | **PR 0** | *(docs / `main`)* | Plan, v1 trajectory schema, and safety contract alignment (`features/`). |
 | **PR 1** | `feat/ghost-cursor-sidecar` | Bidirectional NDJSON stdin/stdout protocol in `experiments/ghost-cursor/` (`list_controls`, `snapshot_ax`, `preview`, `act`, `abort`, `hide`); Rust sidecar manager + AX diffing + risky-control unit tests (`crates/shared-types`, `crates/perception`); `GhostCursorSettings` (`enabled: false` default) + `GhostCursorPanel.tsx` with pacing presets. |
 | **PR 2** | `feat/trajectory-recorder` | Privacy-gated local `TrajectoryRecorder` (`crates/hud-devtools` / `crates/context-engine`) writing v1 episode bundles, pre-storage scrubbing, AX-only mode, deterministic noise filtering, and `My Data` stats/audit/purge UI. |
-| **PR 3** | `feat/ghost-cursor-voice-1step` | Phase 1 single-step Action Orchestrator (`apps/desktop/src-tauri/`): Privacy/risk gate -> pre-state -> preview + takeover -> TOCTOU re-check -> `AXPress` -> settle -> post-state/diff -> log trajectory; Tier 2 HUD/voice confirmation; 1-step spoken UI command routing (`prompt_routing.rs`). |
-| **PR 4** | `feat/ghost-cursor-mcp` | Opt-in scoped MCP tools (`ui_inspect`, `ui_preview`, `ui_act`) in `crates/agent-bus/src/tools_api.rs` sharing the exact `UiActionRequest` orchestrator, rate limits, and audit log. |
-| **PR 5** | `feat/ghost-cursor-chains-swm` | Phase 2 bounded 2–3 step chains with HUD step-strip pill, inter-step settle checks, and automatic drift abort; offline eval harness over local trajectories + initial lightweight SWM outcome/risk predictor (`embedded-llm` / `agent-bus`). |
+| **PR 3** | `feat/ghost-cursor-voice-1step` | Phase 1 single-step Action Orchestrator (`apps/desktop/src-tauri/`): Privacy/risk gate -> pre-state -> preview + takeover -> TOCTOU re-check -> `AXPress` -> settle -> post-state/diff -> log trajectory; Tier 2 HUD/voice confirmation; 1-step spoken UI command routing (`prompt_routing.rs`), with optional speculative pre-targeting (glide/highlight candidate AX controls during partial Whisper transcripts while keeping `AXPress` gated on turn-end + anticipation beat + TOCTOU check). |
+| **PR 4** | `feat/ghost-cursor-mcp` | Opt-in scoped MCP tools (`ui_inspect`, `ui_guide`, `ui_preview`, `ui_act`) in `crates/agent-bus/src/tools_api.rs` sharing the exact `UiActionRequest` orchestrator, rate limits, and audit log. |
+| **PR 5** | `feat/ghost-cursor-chains-swm` | Phase 2 bounded 2–3 step chains with HUD step-strip pill, inter-step settle checks, mid-chain voice barge-in/redirection ("stop", "wait", "the other one") during settle windows, and automatic drift abort; offline eval harness over local trajectories + initial lightweight SWM outcome/risk predictor (`embedded-llm` / `agent-bus`). |
 
 ---
 
