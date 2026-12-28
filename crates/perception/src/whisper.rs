@@ -339,6 +339,28 @@ pub fn clear_whisper_cache() {
     }
 }
 
+/// Returns the filenames/IDs of Whisper models currently loaded in Metal/GGML RAM
+/// (non-blocking `try_lock` so UI telemetry never stalls active dictation).
+pub fn loaded_whisper_models() -> Vec<String> {
+    let Some(cache) = CONTEXT_CACHE.get() else {
+        return Vec::new();
+    };
+    let Some(guard) = cache.try_lock() else {
+        return Vec::new();
+    };
+    guard
+        .iter()
+        .map(|engine| {
+            engine
+                .model_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.trim_start_matches("ggml-").trim_end_matches(".bin").to_string())
+                .unwrap_or_else(|| engine.model_path.to_string_lossy().to_string())
+        })
+        .collect()
+}
+
 /// Evicts cached Whisper Metal/GGML engines that have been idle for at least `idle_after`
 /// without ever blocking or interrupting an in-flight transcription.
 ///

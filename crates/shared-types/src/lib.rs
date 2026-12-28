@@ -1340,7 +1340,7 @@ pub struct DashcamSettings {
     /// Whether saved Dashcam clips/sessions also bundle raw audio alongside Markdown + keyframes.
     #[serde(default)]
     pub save_raw_audio_in_clips: bool,
-    /// Optional custom directory for saved Dashcam clips/sessions (defaults to `~/Documents/Computer HUD/Clips`).
+    /// Optional custom directory for saved Dashcam clips/sessions (defaults to `~/Documents/Bugle/Clips`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clips_dir: Option<String>,
 }
@@ -1672,6 +1672,11 @@ pub struct AppSettings {
     /// Context switches are always persisted to `activity-log.jsonl` for full workflow trajectory capture.
     #[serde(default)]
     pub show_context_switches_in_activity_log: bool,
+    /// Enable the built-in on-device AI assistant (`bugle-llm` Metal/CPU worker) for Ask HUD and Anchor Pill.
+    /// Turning this off immediately unloads the local LLM worker (0 MB) and prevents startup prewarm
+    /// while keeping Voice Dictation, Dashcam, Transcripts, MCP, and cloud/Ollama providers active.
+    #[serde(default = "default_true")]
+    pub local_chatbot_enabled: bool,
     /// Last active top-level HUD feature ("input" | "ask" | "call") so restarts/rebuilds
     /// restore the exact mode the user was on (including Record / Call Copilot mode).
     #[serde(default)]
@@ -1685,13 +1690,13 @@ pub struct AppSettings {
     /// Floating OS-level Anchor Pill (Highlight-to-Ask + Ambient Pre-Answered Pill).
     #[serde(default)]
     pub anchor_pill: AnchorPillSettings,
-    /// User-approved IDs of installed disk tools (`<config>/computer-hud/tools/*`).
+    /// User-approved IDs of installed disk tools (`<config>/bugle/tools/*`).
     #[serde(default)]
     pub enabled_tools: Vec<String>,
     /// SHA-256 security fingerprints of user-approved disk tool manifests (`tool_id -> sha256`).
     #[serde(default)]
     pub approved_tool_hashes: HashMap<String, String>,
-    /// User-approved IDs of opt-in disk/external app adapters (`<config>/computer-hud/adapters/*`).
+    /// User-approved IDs of opt-in disk/external app adapters (`<config>/bugle/adapters/*`).
     #[serde(default)]
     pub enabled_adapters: Vec<String>,
     /// SHA-256 security fingerprints of user-approved opt-in disk adapter manifests (`adapter_id -> sha256`).
@@ -2105,6 +2110,7 @@ impl Default for AppSettings {
             dev_recorder: DevRecorderConfig::default(),
             input_context_mode: InputContextMode::CodingApps,
             show_context_switches_in_activity_log: false,
+            local_chatbot_enabled: true,
             last_hud_mode: None,
             dashcam: DashcamSettings::default(),
             voice_app_routing: VoiceAppRoutingConfig::default(),
@@ -2122,6 +2128,29 @@ impl Default for AppSettings {
             updater: UpdaterSettings::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppResourceUsage {
+    pub main_pid: u32,
+    pub main_cpu_percent: f32,
+    pub main_rss_bytes: u64,
+    pub llm_worker_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_worker_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_loaded_model: Option<String>,
+    pub llm_cpu_percent: f32,
+    pub llm_rss_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_idle_secs: Option<u64>,
+    #[serde(default)]
+    pub loaded_whisper_models: Vec<String>,
+    pub hot_moment_count: usize,
+    pub hot_moment_bytes: u64,
+    pub total_cpu_percent: f32,
+    pub total_rss_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

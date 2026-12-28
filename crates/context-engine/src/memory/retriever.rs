@@ -1,7 +1,7 @@
 use crate::memory::store::ContextStore;
 use chrono::{DateTime, Local, Utc};
 use regex::Regex;
-use shared_types::{MemorySearchHit, TimelineItem};
+use shared_types::{MemorySearchHit, TimelineItem, TranscriptSpeaker};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,7 @@ pub struct RetrievedMemoryContext {
     pub formatted_block: Option<String>,
     pub hit_count: usize,
     pub since_minutes: Option<u64>,
+    pub intent: Option<MemoryQueryIntent>,
 }
 
 const MAX_RETRIEVER_WINDOW_MINUTES: u64 = 30 * 24 * 60;
@@ -530,10 +531,26 @@ pub fn retrieve_dashcam_context(
 
                 // Include up to 2 concrete non-trivial step summaries from the 3 newest episodes
                 // so the model knows what specifically changed, not just app titles.
+                // Skip `other` (e.g. prior Ask HUD AI replies) to avoid self-feedback loops, and
+                // prioritize user dictations/asks before raw app switches.
                 if idx < 3 {
                     if let Ok(Some(detail)) = store.get_work_episode_detail(&ep.id) {
+                        let mut candidate_events: Vec<&crate::memory::work_traces::WorkEventRow> =
+                            detail
+                                .events
+                                .iter()
+                                .rev()
+                                .filter(|ev| ev.kind != "other")
+                                .collect();
+                        candidate_events.sort_by_key(|ev| match ev.kind.as_str() {
+                            "dictation" => 0u8,
+                            "ask" | "anchor_qa" => 1u8,
+                            "call" => 2u8,
+                            "app_switch" => 3u8,
+                            _ => 4u8,
+                        });
                         let mut added_steps = 0usize;
-                        for ev in detail.events.iter().rev() {
+                        for ev in candidate_events {
                             if added_steps >= 2 {
                                 break;
                             }
@@ -545,10 +562,14 @@ pub fn retrieve_dashcam_context(
                             let ev_ts = DateTime::<Utc>::from_timestamp_millis(ev.ts_ms)
                                 .map(|dt| dt.with_timezone(&Local).format("%H:%M").to_string())
                                 .unwrap_or_default();
-                            let step_line = format!(
-                                "  • [{ev_ts}] ({} · {}) {clipped}",
-                                ev.kind, ev.app_name
-                            );
+                            let action_label = match ev.kind.as_str() {
+                                "dictation" => format!("User dictated in {}", ev.app_name),
+                                "ask" | "anchor_qa" => format!("User asked in {}", ev.app_name),
+                                "call" => format!("Call in {}", ev.app_name),
+                                "app_switch" => format!("Visited {}", ev.app_name),
+                                other => format!("{other} · {}", ev.app_name),
+                            };
+                            let step_line = format!("  • [{ev_ts}] ({action_label}) {clipped}");
                             if push_deduped(&mut deduped_lines, step_line, &clipped) {
                                 added_steps += 1;
                             }
@@ -640,34 +661,62 @@ pub fn retrieve_dashcam_context(
                     timestamp,
                     app_name,
                     window_title,
+                    context_label,
                     excerpt,
                     redacted,
                     ..
                 } if !redacted => {
                     let ts = timestamp.with_timezone(&Local).format("%H:%M:%S");
-                    let clean: String = excerpt.trim().replace('\n', " ").chars().take(240).collect();
+                    let max_excerpt = if parsed.intent == MemoryQueryIntent::ActivityRecap {
+                        120
+                    } else {
+                        240
+                    };
+                    let clean: String = excerpt
+                        .trim()
+                        .replace('\n', " ")
+                        .chars()
+                        .take(max_excerpt)
+                        .collect();
+                    let label = context_label
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&window_title);
                     let dedup_src = if clean.is_empty() {
-                        format!("{app_name} {window_title}")
+                        format!("{app_name} {label}")
                     } else {
                         clean.clone()
                     };
                     push_deduped(
                         &mut deduped_lines,
-                        format!("- [{ts}] (Screen · {app_name} — {window_title}) {clean}"),
+                        format!("- [{ts}] (Screen · {app_name} — {label}) {clean}"),
                         &dedup_src,
                     );
                 }
                 TimelineItem::Transcript {
                     timestamp,
+                    speaker,
                     speaker_label,
                     text,
                     ..
                 } => {
+                    // During broad activity recaps, omit background system/media audio unless
+                    // the user asked about a specific topic so random video audio doesn't pollute recaps.
+                    if parsed.intent == MemoryQueryIntent::ActivityRecap
+                        && speaker == TranscriptSpeaker::System
+                        && parsed.search_terms.is_empty()
+                    {
+                        continue;
+                    }
                     let ts = timestamp.with_timezone(&Local).format("%H:%M:%S");
                     let clean: String = text.trim().chars().take(240).collect();
+                    let role = match speaker {
+                        TranscriptSpeaker::User => format!("User mic · {speaker_label}"),
+                        TranscriptSpeaker::System => format!("Computer audio · {speaker_label}"),
+                    };
                     push_deduped(
                         &mut deduped_lines,
-                        format!("- [{ts}] (Transcript · {speaker_label}) {clean}"),
+                        format!("- [{ts}] ({role}) {clean}"),
                         &clean,
                     );
                 }
@@ -699,6 +748,7 @@ pub fn retrieve_dashcam_context(
         formatted_block: Some(block.trim_end().to_string()),
         hit_count: included,
         since_minutes: parsed.since_minutes,
+        intent: Some(parsed.intent),
     }
 }
 
@@ -883,6 +933,31 @@ mod tests {
                 metadata: serde_json::json!({}),
             })
             .expect("record work event");
+        store
+            .record_work_event(&crate::memory::work_traces::WorkEventInput {
+                ts_ms: now_ms - 30_000,
+                kind: "other".to_string(),
+                source: "manual".to_string(),
+                app_name: "Orca".to_string(),
+                window_title: Some("computer-hud — Orca".to_string()),
+                context_label: Some("computer-hud".to_string()),
+                url: None,
+                workspace_project: Some("computer-hud".to_string()),
+                trigger_action: None,
+                summary: "STALE_SELF_REPLY_SHOULD_BE_SKIPPED".to_string(),
+                ref_table: None,
+                ref_id: None,
+                metadata: serde_json::json!({}),
+            })
+            .expect("record self reply event");
+        store.push_transcript(
+            TranscriptSegment::new(
+                TranscriptSpeaker::System,
+                TranscriptSource::SystemAudio,
+                "It's very cold, it's too cold from background video",
+            )
+            .with_speaker_identity("spk_2", "Speaker 2", Some(0)),
+        );
         store.push_snapshot(ContextSnapshot {
             id: Uuid::new_v4(),
             timestamp: Utc::now() - Duration::minutes(2),
@@ -907,12 +982,16 @@ mod tests {
         });
 
         let res = retrieve_dashcam_context(&store, "What have I been working on recently?", 2800);
+        assert_eq!(res.intent, Some(MemoryQueryIntent::ActivityRecap));
         let block = res
             .formatted_block
             .expect("activity recap must return dashcam memory block");
         assert!(block.contains("Work Episode"));
         assert!(block.contains("computer-hud"));
+        assert!(block.contains("User dictated in Orca"));
         assert!(block.contains("GitHub PR #42"));
+        assert!(!block.contains("STALE_SELF_REPLY_SHOULD_BE_SKIPPED"));
+        assert!(!block.contains("It's very cold"));
         let _ = std::fs::remove_file(&tmp);
     }
 

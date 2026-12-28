@@ -28,6 +28,7 @@ import type {
   AnchorPillPayload,
   AnchorPillVoiceEvent,
   AppReleaseInfo,
+  AppResourceUsage,
   AppSettings,
   AudioInputDeviceInfo,
   BootstrapState,
@@ -613,6 +614,10 @@ export const api = {
   getPipelinePerfStats: () =>
     invoke<PipelinePerfReport>("get_pipeline_perf_stats"),
   resetPipelinePerfStats: () => invoke<void>("reset_pipeline_perf_stats"),
+  getAppResourceUsage: () =>
+    invoke<AppResourceUsage>("get_app_resource_usage"),
+  unloadLocalAiWorker: () =>
+    invoke<AppResourceUsage>("unload_local_ai_worker"),
   installMcpClient: (clientId: string, includeRule = false) =>
     invoke<McpInstallResult>("install_mcp_client", { clientId, includeRule }),
   uninstallMcpClient: (clientId: string) =>

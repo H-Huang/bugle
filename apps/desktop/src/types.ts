@@ -687,6 +687,7 @@ export interface AppSettings {
   disabledAdapters?: string[];
   inputContextMode?: InputContextMode;
   showContextSwitchesInActivityLog?: boolean;
+  localChatbotEnabled?: boolean;
   lastHudMode?: "input" | "ask" | "call" | null;
   onboardingCompleted?: boolean;
   speakAgentReplies?: boolean;
@@ -694,6 +695,23 @@ export interface AppSettings {
   account?: AccountProfile | null;
   traceSharing?: TraceSharingConfig;
   updater?: UpdaterSettings;
+}
+
+export interface AppResourceUsage {
+  mainPid: number;
+  mainCpuPercent: number;
+  mainRssBytes: number;
+  llmWorkerRunning: boolean;
+  llmWorkerPid?: number | null;
+  llmLoadedModel?: string | null;
+  llmCpuPercent: number;
+  llmRssBytes: number;
+  llmIdleSecs?: number | null;
+  loadedWhisperModels: string[];
+  hotMomentCount: number;
+  hotMomentBytes: number;
+  totalCpuPercent: number;
+  totalRssBytes: number;
 }
 
 export type UpdateChannel = "stable" | "beta" | "nightly";

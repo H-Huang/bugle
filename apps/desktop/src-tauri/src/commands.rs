@@ -756,6 +756,18 @@ pub(crate) async fn update_settings(
         .events_tx
         .send(HudEvent::SettingsUpdated(Box::new(fresh_settings.clone())));
 
+    if prev.local_chatbot_enabled && !fresh_settings.local_chatbot_enabled {
+        crate::anchor_pill::stop_embedded_llm_preload(state.inner());
+        if let Some(prev_task) = state.pending_ask_prewarm_task.lock().take() {
+            prev_task.abort();
+        }
+        *state.pending_ask_prewarm.lock() = None;
+        let _ = tokio::task::spawn_blocking(embedded_llm::clear_embedded_llm_cache).await;
+    } else if !prev.local_chatbot_enabled && fresh_settings.local_chatbot_enabled {
+        state.anchor_pill.lock().local_probe_cache = None;
+        crate::anchor_pill::spawn_embedded_llm_preload(state.inner().clone(), false);
+    }
+
     let stt_model_changed = prev.stt.provider != fresh_settings.stt.provider
         || prev.stt.model != fresh_settings.stt.model
         || prev.stt.streaming_model != fresh_settings.stt.streaming_model
@@ -2826,6 +2838,9 @@ pub(crate) fn clear_cards(state: State<'_, AppState>, scope: Option<String>) {
     for id in ids {
         state.dismiss_card(&id);
     }
+    if scope_str == "all" || scope_str == "activity" {
+        save_activity_log_ui_cutoff(Utc::now());
+    }
 }
 
 #[tauri::command]
@@ -3081,4 +3096,169 @@ pub(crate) async fn set_mcp_rule_enabled(
     })
     .await
     .map_err(|e| format!("MCP rule worker error: {e}"))?
+}
+
+fn round_one_decimal(v: f32) -> f32 {
+    if !v.is_finite() || v < 0.0 {
+        return 0.0;
+    }
+    (v * 10.0).round() / 10.0
+}
+
+pub(crate) fn parse_ps_resource_output(stdout: &str) -> std::collections::HashMap<u32, (f32, u64)> {
+    let mut out = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid_raw) = parts.next() else {
+            continue;
+        };
+        let Some(cpu_raw) = parts.next() else {
+            continue;
+        };
+        let Some(rss_raw) = parts.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_raw.parse::<u32>() else {
+            continue;
+        };
+        let cpu = cpu_raw
+            .replace(',', ".")
+            .parse::<f32>()
+            .unwrap_or(0.0);
+        let rss_kb = rss_raw.parse::<u64>().unwrap_or(0);
+        out.insert(pid, (round_one_decimal(cpu), rss_kb.saturating_mul(1024)));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn sample_process_resources(pids: &[u32]) -> std::collections::HashMap<u32, (f32, u64)> {
+    if pids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let pids_csv = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(output) = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", "pid=,%cpu=,rss=", "-p", &pids_csv])
+        .output()
+    else {
+        return std::collections::HashMap::new();
+    };
+    if !output.status.success() {
+        return std::collections::HashMap::new();
+    }
+    parse_ps_resource_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(unix))]
+fn sample_process_resources(_pids: &[u32]) -> std::collections::HashMap<u32, (f32, u64)> {
+    std::collections::HashMap::new()
+}
+
+fn collect_app_resource_usage_sync(
+    store: &context_engine::ContextStore,
+) -> shared_types::AppResourceUsage {
+    let main_pid = std::process::id();
+    let llm_status = embedded_llm::embedded_llm_worker_status();
+    let mut pids = vec![main_pid];
+    if let Some(worker_pid) = llm_status.pid {
+        if worker_pid != main_pid {
+            pids.push(worker_pid);
+        }
+    }
+    let samples = sample_process_resources(&pids);
+    let (main_cpu_percent, main_rss_bytes) = samples.get(&main_pid).copied().unwrap_or((0.0, 0));
+
+    let (llm_worker_running, llm_worker_pid, llm_loaded_model, llm_cpu_percent, llm_rss_bytes, llm_idle_secs) =
+        if let Some(worker_pid) = llm_status.pid {
+            let live_sample = samples.get(&worker_pid).copied();
+            #[cfg(unix)]
+            let alive = live_sample.is_some();
+            #[cfg(not(unix))]
+            let alive = llm_status.running;
+
+            if alive {
+                let (cpu, rss) = live_sample.unwrap_or((0.0, 0));
+                (
+                    true,
+                    Some(worker_pid),
+                    llm_status.loaded_model_id,
+                    cpu,
+                    rss,
+                    llm_status.idle_secs,
+                )
+            } else {
+                (false, None, None, 0.0, 0, None)
+            }
+        } else {
+            (false, None, None, 0.0, 0, None)
+        };
+
+    let loaded_whisper_models = perception::loaded_whisper_models();
+    let (hot_moment_count, hot_moment_bytes) = store.hot_moment_stats();
+    let total_cpu_percent = round_one_decimal(main_cpu_percent + llm_cpu_percent);
+    let total_rss_bytes = main_rss_bytes.saturating_add(llm_rss_bytes);
+
+    shared_types::AppResourceUsage {
+        main_pid,
+        main_cpu_percent,
+        main_rss_bytes,
+        llm_worker_running,
+        llm_worker_pid,
+        llm_loaded_model,
+        llm_cpu_percent,
+        llm_rss_bytes,
+        llm_idle_secs,
+        loaded_whisper_models,
+        hot_moment_count,
+        hot_moment_bytes,
+        total_cpu_percent,
+        total_rss_bytes,
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn get_app_resource_usage(
+    state: State<'_, AppState>,
+) -> Result<shared_types::AppResourceUsage, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || collect_app_resource_usage_sync(&store))
+        .await
+        .map_err(|e| format!("resource telemetry worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn unload_local_ai_worker(
+    state: State<'_, AppState>,
+) -> Result<shared_types::AppResourceUsage, String> {
+    crate::anchor_pill::stop_embedded_llm_preload(state.inner());
+    if let Some(prev_task) = state.pending_ask_prewarm_task.lock().take() {
+        prev_task.abort();
+    }
+    *state.pending_ask_prewarm.lock() = None;
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        embedded_llm::clear_embedded_llm_cache();
+        collect_app_resource_usage_sync(&store)
+    })
+    .await
+    .map_err(|e| format!("unload local AI worker error: {e}"))
+}
+
+#[cfg(test)]
+mod resource_usage_tests {
+    use super::*;
+
+    #[test]
+    fn parse_ps_resource_output_handles_multiple_pids_and_locales() {
+        let sample = " 12345  14.7  456789\n  67890   0,0  1048576\n\ninvalid line\n";
+        let map = parse_ps_resource_output(sample);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&12345), Some(&(14.7, 456789 * 1024)));
+        assert_eq!(map.get(&67890), Some(&(0.0, 1048576 * 1024)));
+    }
 }
