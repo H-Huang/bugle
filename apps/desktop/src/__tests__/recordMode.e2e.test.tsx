@@ -865,4 +865,241 @@ describe("Record Mode End-to-End UI Workflows", () => {
       screen.getByPlaceholderText(/Ask, critique, or type an instruction/i)
     ).toHaveValue("Compare snapshot compaction costs");
   });
+
+  it("browses saved transcript history, renames/merges/deletes sessions, and reflects auto-resume events live", async () => {
+    const user = userEvent.setup();
+    const nowMs = Date.now();
+    const olderSession = {
+      id: "sess-older",
+      title: "Weekly Design Review",
+      sourceKind: "meeting" as const,
+      sourceKey: "meeting:meet.google.com:abc-defg-hij",
+      sourceUrl: "https://meet.google.com/abc-defg-hij",
+      contextLabel: "Google Chrome — Weekly Design Review",
+      startedAtMs: nowMs - 3_600_000,
+      endedAtMs: nowMs - 3_000_000,
+      durationSecs: 600,
+      segmentCount: 1,
+      wordCount: 8,
+      speakers: ["Sarah"],
+      previewText: "Let's finalize the sidebar layout before Friday.",
+      cutoffReason: "meetingEnded" as const,
+      isActive: false,
+      resumedCount: 0,
+      markdownFileName: "2026-12-28_10-00-00_weekly-design-review.md",
+      markdownPath: "/tmp/2026-12-28_10-00-00_weekly-design-review.md",
+    };
+    const newerSession = {
+      id: "sess-video",
+      title: "Rust Async Deep Dive",
+      sourceKind: "video" as const,
+      sourceKey: "youtube:vidA",
+      sourceUrl: "https://www.youtube.com/watch?v=vidA",
+      contextLabel: "Google Chrome — Rust Async Deep Dive - YouTube",
+      startedAtMs: nowMs - 1_200_000,
+      endedAtMs: nowMs - 600_000,
+      durationSecs: 600,
+      segmentCount: 2,
+      wordCount: 14,
+      speakers: ["Speaker 1"],
+      previewText: "Tokio schedules tasks across worker threads.",
+      cutoffReason: "stopped" as const,
+      isActive: false,
+      resumedCount: 1,
+      markdownFileName: "2026-12-28_11-00-00_rust-async-deep-dive.md",
+      markdownPath: "/tmp/2026-12-28_11-00-00_rust-async-deep-dive.md",
+    };
+
+    const sessionsList = [newerSession, olderSession];
+    mockApi.listTranscriptSessions.mockImplementation(async () => [...sessionsList]);
+    mockApi.getTranscriptSession.mockImplementation(async (id: string) => {
+      if (id === newerSession.id) {
+        return {
+          summary: newerSession,
+          segments: [
+            seg("v1", 0, "Tokio schedules tasks across worker threads."),
+            seg("v2", 120_000, "Now let's look at work stealing queues."),
+          ],
+          resumeMarkersMs: [Date.parse(isoAt(110_000))],
+          flaggedExcerpts: [],
+          pageContexts: [],
+        };
+      }
+      return null;
+    });
+    mockApi.renameTranscriptSession.mockImplementation(
+      async (_id: string, title: string) => ({
+        ...newerSession,
+        title,
+      })
+    );
+    mockApi.startNewTranscriptSession.mockResolvedValueOnce(newerSession);
+
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: true,
+        recentTranscripts: [seg("live-1", 0, "Initial live sentence.")],
+      })
+    );
+
+    render(<App />);
+    await screen.findByText("Initial live sentence.");
+
+    // History button displays saved count
+    const historyBtn = await screen.findByRole("button", {
+      name: "Toggle saved transcript history",
+    });
+    await waitFor(() => {
+      expect(historyBtn).toHaveTextContent("History · 2");
+    });
+
+    // Open History list -> shows both saved sessions
+    await user.click(historyBtn);
+    await screen.findByTestId("transcript-history-list");
+    await screen.findByText("Rust Async Deep Dive");
+    expect(screen.getByText("Weekly Design Review")).toBeInTheDocument();
+
+    // Click into video session detail -> shows transcript + Resumed marker, NO manual Resume button
+    await user.click(screen.getByText("Rust Async Deep Dive"));
+    await screen.findByTestId("transcript-history-detail");
+    expect(
+      screen.getByText("Tokio schedules tasks across worker threads.")
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Resumed ·/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^Resume$/i })
+    ).not.toBeInTheDocument();
+
+    // Rename session inline
+    await user.click(screen.getByRole("button", { name: "Rename session" }));
+    const titleInput = screen.getByLabelText("Session title");
+    await user.clear(titleInput);
+    await user.type(titleInput, "Tokio Runtime Notes{Enter}");
+    await waitFor(() => {
+      expect(mockApi.renameTranscriptSession).toHaveBeenCalledWith(
+        "sess-video",
+        "Tokio Runtime Notes"
+      );
+    });
+    await screen.findByText("Tokio Runtime Notes");
+
+    // Export session to Markdown on demand
+    await user.click(
+      screen.getByRole("button", { name: "Export session to Markdown" })
+    );
+    await waitFor(() => {
+      expect(mockApi.exportTranscriptSessionMarkdown).toHaveBeenCalledWith(
+        "sess-video"
+      );
+    });
+
+    // Return to Live view
+    await user.click(historyBtn);
+    await screen.findByText("Initial live sentence.");
+
+    // Backend emits auto-resume event for paused video -> updates live segments, chip & Resumed divider
+    emitHudEvent({
+      type: "transcriptSessionChanged",
+      data: {
+        kind: "resumed",
+        activeSession: { ...newerSession, isActive: true, resumedCount: 1 },
+        sealedSession: null,
+        liveSegments: [
+          seg("v1", 0, "Tokio schedules tasks across worker threads."),
+          seg("v2", 120_000, "Continuing right where we paused."),
+        ],
+        resumeMarkersMs: [Date.parse(isoAt(110_000))],
+      },
+    });
+    await screen.findByText("Continuing right where we paused.");
+    expect(
+      screen.getByTestId("active-transcript-session-chip")
+    ).toHaveTextContent("Rust Async Deep Dive");
+    expect(screen.getByTestId("transcript-resume-marker")).toBeInTheDocument();
+
+    // Start new session archives current & clears live view
+    await user.click(
+      screen.getByRole("button", { name: "Start new transcript session" })
+    );
+    await waitFor(() => {
+      expect(mockApi.startNewTranscriptSession).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("shows floating Latest button when scrolled up, snaps to bottom on click, and auto-snaps to bottom when returning from History", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    const viewport = await screen.findByTestId("record-transcript-viewport");
+
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("scroll-1", 0, "Earlier transcript line."),
+    });
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("scroll-2", 5_000, "Latest transcript line."),
+    });
+    await screen.findByText(/Latest transcript line\./);
+
+    // Simulate a scrollable viewport in jsdom
+    let scrollHeightVal = 800;
+    const clientHeightVal = 220;
+    Object.defineProperty(viewport, "scrollHeight", {
+      configurable: true,
+      get: () => scrollHeightVal,
+    });
+    Object.defineProperty(viewport, "clientHeight", {
+      configurable: true,
+      get: () => clientHeightVal,
+    });
+
+    // User scrolls up to read earlier content -> floating Latest button appears
+    viewport.scrollTop = 100;
+    fireEvent.scroll(viewport);
+    const jumpBtn = await screen.findByTestId("transcript-jump-to-latest");
+    expect(jumpBtn).toBeInTheDocument();
+
+    // New segment arrives while scrolled up -> should NOT yank scrollTop down
+    scrollHeightVal = 920;
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("scroll-3", 10_000, "Brand new line while reading above."),
+    });
+    await screen.findByText(/Brand new line while reading above\./);
+    expect(viewport.scrollTop).toBe(100);
+
+    // Clicking Latest snaps straight to the bottom and hides the button
+    await user.click(jumpBtn);
+    expect(viewport.scrollTop).toBe(920);
+    expect(screen.queryByTestId("transcript-jump-to-latest")).not.toBeInTheDocument();
+
+    // Scroll up again, leave to History, and return -> automatically snaps to bottom
+    viewport.scrollTop = 80;
+    fireEvent.scroll(viewport);
+    await screen.findByTestId("transcript-jump-to-latest");
+
+    const historyBtn = screen.getByRole("button", {
+      name: "Toggle saved transcript history",
+    });
+    await user.click(historyBtn);
+    await user.click(historyBtn);
+
+    const returnedViewport = await screen.findByTestId("record-transcript-viewport");
+    Object.defineProperty(returnedViewport, "scrollHeight", {
+      configurable: true,
+      get: () => 960,
+    });
+    Object.defineProperty(returnedViewport, "clientHeight", {
+      configurable: true,
+      get: () => clientHeightVal,
+    });
+    // Next incoming line confirms auto-follow was re-armed on return
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("scroll-4", 15_000, "Line after returning to transcript."),
+    });
+    await screen.findByText(/Line after returning to transcript\./);
+    expect(returnedViewport.scrollTop).toBe(960);
+    expect(screen.queryByTestId("transcript-jump-to-latest")).not.toBeInTheDocument();
+  });
 });

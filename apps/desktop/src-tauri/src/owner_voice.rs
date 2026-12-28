@@ -106,7 +106,21 @@ pub fn verify_owner_pcm(
     pcm_16k: &[f32],
     threshold: f32,
 ) -> Option<OwnerVerifyOutcome> {
-    if pcm_16k.len() < OWNER_VERIFY_MIN_SAMPLES {
+    verify_owner_pcm_with_min_voiced(state, pcm_16k, threshold, OWNER_VERIFY_MIN_SAMPLES)
+}
+
+/// Variant of [`verify_owner_pcm`] that requires at least `min_voiced_samples` (clamped at or
+/// above `OWNER_VERIFY_MIN_SAMPLES`) of Silero-confirmed voiced speech inside the trailing probe
+/// window before scoring. Used by mid-session Voice Lock so a 3 s tail dominated by a thinking
+/// pause + brief soft resume onset returns `None` instead of a noisy low-similarity reject.
+pub fn verify_owner_pcm_with_min_voiced(
+    state: &AppState,
+    pcm_16k: &[f32],
+    threshold: f32,
+    min_voiced_samples: usize,
+) -> Option<OwnerVerifyOutcome> {
+    let min_voiced = min_voiced_samples.max(OWNER_VERIFY_MIN_SAMPLES);
+    if pcm_16k.len() < min_voiced {
         return None;
     }
     let probe_pcm = if pcm_16k.len() > OWNER_VERIFY_MAX_PROBE_SAMPLES {
@@ -128,7 +142,7 @@ pub fn verify_owner_pcm(
         perception::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
     );
     let embed_pcm: &[f32] = match speech_only_owned.as_deref() {
-        Some(voiced) if voiced.len() < OWNER_VERIFY_MIN_SAMPLES => return None,
+        Some(voiced) if voiced.len() < min_voiced => return None,
         Some(voiced) => voiced,
         None => probe_pcm,
     };

@@ -394,8 +394,14 @@ pub const MID_SESSION_VOICE_LOCK_INTERVAL_SAMPLES: usize = 32_000;
 /// Owner Voice Lock probe so CAM++ always has clean multi-syllable speech context.
 pub const MID_SESSION_VOICE_LOCK_MIN_WINDOW_SAMPLES: usize = 24_000;
 
+/// Minimum Silero-confirmed voiced samples (1.0 s at 16 kHz) required inside a mid-session
+/// Voice Lock probe before CAM++ scores it. Prevents mid-sentence thinking pauses (where a 3 s
+/// tail holds 1.7 s of silence + a brief soft resume onset) from producing noisy low-similarity
+/// embeddings that falsely abort an active owner session.
+pub const MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES: usize = 16_000;
+
 /// Margin below the owner threshold that triggers an immediate mid-session Voice Lock reject
-/// (e.g., clearly another person talking in the room rather than a momentary cough/laugh).
+/// on tiny unestablished openers (`<= 2` typed words, e.g. `"Huh?"`).
 pub const MID_SESSION_VOICE_LOCK_HARD_REJECT_MARGIN: f32 = 0.10;
 
 /// Decides whether an active Always-On (`auto_armed`) dictation session that has already typed
@@ -419,17 +425,26 @@ pub fn should_run_mid_session_voice_lock(
 }
 
 /// Decides whether a failed mid-session Owner Voice Lock probe should immediately end the
-/// auto-armed session (vs. skipping one pass and waiting for a second confirmation so a single
-/// cough or laugh by the real owner never cuts off their prompt).
+/// auto-armed session (vs. waiting for a second consecutive confirmation so a single cough,
+/// whisper, or post-pause soft resume by the real owner never cuts off their prompt).
+///
+/// - A strong remote/media rival (`>= 0.42`) or two consecutive rejected probes always
+///   hard-reject immediately.
+/// - Once the owner has an established multi-word utterance (`typed_words > 2`), a single
+///   low-similarity probe without a rival never aborts the session on its own; it waits for a
+///   second confirmation probe (~2 s later).
+/// - Tiny 1–2 word accidental openers (`typed_words <= 2`, e.g. `"Huh?"`) still allow
+///   single-probe `clearly_non_owner` rejection so room chatter is cleared immediately.
 pub fn should_hard_reject_mid_session_voice_lock(
     similarity: f32,
     threshold: f32,
     rival_similarity: Option<f32>,
     consecutive_rejects: u8,
+    typed_words: usize,
 ) -> bool {
     let strong_rival = rival_similarity.is_some_and(|r| r >= 0.42);
-    let clearly_non_owner =
-        similarity < (threshold - MID_SESSION_VOICE_LOCK_HARD_REJECT_MARGIN).max(0.0);
+    let clearly_non_owner = typed_words <= 2
+        && similarity < (threshold - MID_SESSION_VOICE_LOCK_HARD_REJECT_MARGIN).max(0.0);
     strong_rival || clearly_non_owner || consecutive_rejects >= 2
 }
 
@@ -795,31 +810,53 @@ mod tests {
             32_000
         ));
 
-        // Single borderline miss (e.g. owner cough/laugh slightly under threshold) waits for
-        // a 2nd consecutive miss; clearly non-owner (< threshold - 0.10) or rival rejects now.
+        // Single borderline miss on a tiny opener (<=2 words) waits for a 2nd consecutive miss;
+        // clearly non-owner (< threshold - 0.10) on a tiny opener or any strong rival rejects now.
         assert!(!should_hard_reject_mid_session_voice_lock(
             0.40,
             0.45,
             None,
-            1
+            1,
+            2
         ));
         assert!(should_hard_reject_mid_session_voice_lock(
             0.40,
             0.45,
             None,
+            2,
             2
         ));
         assert!(should_hard_reject_mid_session_voice_lock(
             0.29,
             0.45,
             None,
+            1,
             1
         ));
         assert!(should_hard_reject_mid_session_voice_lock(
             0.42,
             0.45,
             Some(0.45),
-            1
+            1,
+            33
+        ));
+
+        // Established multi-word owner utterance (>2 words, e.g. 33 words paused mid-sentence):
+        // a single low-similarity probe with no rival must NOT cut off the session or trigger
+        // room cooldown; it waits for a 2nd consecutive confirmation probe (~2s later).
+        assert!(!should_hard_reject_mid_session_voice_lock(
+            0.268,
+            0.38,
+            None,
+            1,
+            33
+        ));
+        assert!(should_hard_reject_mid_session_voice_lock(
+            0.268,
+            0.38,
+            None,
+            2,
+            33
         ));
 
         // Auto-clear only tiny 1–2 word accidental openers; never erase real owner prompts.

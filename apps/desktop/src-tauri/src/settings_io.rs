@@ -14,6 +14,8 @@ pub(crate) struct BootstrapState {
     pub(crate) focused_window_redacted: bool,
     pub(crate) focused_window_redaction_reason: Option<String>,
     pub(crate) recent_transcripts: Vec<TranscriptSegment>,
+    pub(crate) active_transcript_session: Option<shared_types::TranscriptSessionSummary>,
+    pub(crate) active_resume_markers_ms: Vec<i64>,
     pub(crate) call_active: bool,
     pub(crate) call_mic_active: bool,
     pub(crate) call_auto_answer: bool,
@@ -24,6 +26,7 @@ pub(crate) struct BootstrapState {
     pub(crate) dashcam_status: shared_types::DashcamStatus,
     pub(crate) tool_route: ToolRouteState,
     pub(crate) always_on_voice: shared_types::AlwaysOnVoiceStatus,
+    pub(crate) attention_queue: shared_types::AttentionQueueSnapshot,
 }
 
 pub(crate) fn build_card_context_metadata(

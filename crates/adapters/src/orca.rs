@@ -417,6 +417,833 @@ pub async fn send_enter_to_orca_pane(worktree_id: &str, pane_key: Option<&str>) 
     send_enter_to_orca_handle(&bin, &handle).await
 }
 
+/// Metadata for a live Orca terminal returned by `orca terminal list --json` / `show --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcaTerminalInfo {
+    pub handle: String,
+    pub incarnation_id: Option<String>,
+    pub worktree_id: String,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub pane_key: Option<String>,
+    pub title: Option<String>,
+    pub preview: Option<String>,
+    pub writable: bool,
+}
+
+impl OrcaTerminalInfo {
+    pub fn display_worktree(&self) -> String {
+        if let Some(ref path) = self.worktree_path {
+            if let Some(name) = Path::new(path).file_name().and_then(|s| s.to_str()) {
+                if !name.trim().is_empty() {
+                    return name.trim().to_string();
+                }
+            }
+        }
+        self.worktree_id
+            .rsplit("::")
+            .next()
+            .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()))
+            .unwrap_or(self.worktree_id.as_str())
+            .to_string()
+    }
+
+    pub fn display_branch(&self) -> Option<String> {
+        self.branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string())
+    }
+
+    pub fn context_key(&self) -> String {
+        match self.pane_key.as_deref().filter(|s| !s.is_empty()) {
+            Some(pk) => format!("orca:{}|pane:{pk}", self.worktree_id),
+            None => format!("orca:{}", self.worktree_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrcaWaitOutcome {
+    Idle,
+    Exited,
+    TimedOut,
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrcaSendOutcome {
+    TurnStarted,
+    InputAccepted,
+    PromptBlocked(String),
+    IncarnationMismatch,
+    Failed(String),
+}
+
+fn parse_orca_terminal_info_list(val: &serde_json::Value) -> Vec<OrcaTerminalInfo> {
+    let Some(arr) = val
+        .get("result")
+        .and_then(|r| r.get("terminals"))
+        .and_then(|t| t.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(handle) = item
+            .get("handle")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if item.get("orphaned").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let worktree_id = item
+            .get("worktreeId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let tab_id = item
+            .get("tabId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let leaf_id = item
+            .get("leafId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pane_key = match (tab_id, leaf_id) {
+            (Some(t), Some(l)) => Some(format!("{t}:{l}")),
+            (Some(t), None) => Some(t.to_string()),
+            (None, Some(l)) => Some(l.to_string()),
+            (None, None) => None,
+        };
+        out.push(OrcaTerminalInfo {
+            handle: handle.to_string(),
+            incarnation_id: item
+                .get("incarnationId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            worktree_id,
+            worktree_path: item
+                .get("worktreePath")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            branch: item
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            pane_key,
+            title: item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            preview: item
+                .get("preview")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            writable: item
+                .get("writable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        });
+    }
+    out
+}
+
+/// Lists live Orca terminals (optionally scoped to a worktree selector such as `"active"` or a worktree ID).
+pub async fn list_orca_terminals(
+    worktree_selector: Option<&str>,
+    limit: usize,
+) -> Result<Vec<OrcaTerminalInfo>> {
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["terminal", "list"]);
+    if let Some(wt) = worktree_selector.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--worktree", wt]);
+    }
+    cmd.args(["--limit", &limit.clamp(1, 200).to_string(), "--json"]);
+    let output = run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca terminal list`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca terminal list failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(parse_orca_terminal_info_list(&val))
+}
+
+/// Resolves full `OrcaTerminalInfo` (including `handle` and `incarnation_id`) for a `(worktree_id, pane_key)` pair.
+pub async fn resolve_orca_terminal_info(
+    worktree_id: &str,
+    pane_key: Option<&str>,
+) -> Option<OrcaTerminalInfo> {
+    let wt = worktree_id.trim();
+    let selector = (!wt.is_empty()).then_some(wt);
+    let list = list_orca_terminals(selector, 100).await.ok()?;
+    let wanted_pane = pane_key.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(wp) = wanted_pane {
+        if let Some(exact) = list.iter().find(|t| {
+            t.writable
+                && (wt.is_empty() || t.worktree_id == wt)
+                && t.pane_key
+                    .as_deref()
+                    .is_some_and(|pk| pk.eq_ignore_ascii_case(wp))
+        }) {
+            return Some(exact.clone());
+        }
+        if let Some(by_pane) = list.iter().find(|t| {
+            t.writable
+                && t.pane_key
+                    .as_deref()
+                    .is_some_and(|pk| pk.eq_ignore_ascii_case(wp))
+        }) {
+            return Some(by_pane.clone());
+        }
+    }
+    list.into_iter()
+        .find(|t| t.writable && (wt.is_empty() || t.worktree_id == wt))
+}
+
+/// Resolves the currently active Orca terminal (from cached pane target or `--worktree active`).
+pub async fn resolve_active_orca_terminal_info() -> Option<OrcaTerminalInfo> {
+    if let Some((wt_id, pane_key)) = current_cached_orca_pane_target() {
+        if let Some(info) = resolve_orca_terminal_info(&wt_id, pane_key.as_deref()).await {
+            return Some(info);
+        }
+    }
+    let list = list_orca_terminals(Some("active"), 25).await.ok()?;
+    list.into_iter().find(|t| t.writable)
+}
+
+/// Waits for an Orca terminal to reach `tui-idle` (or exit) using `orca terminal wait`.
+/// Uses `kill_on_drop(true)` so aborting the watch future kills the child process immediately.
+pub async fn wait_for_orca_terminal_idle(handle: &str, timeout_ms: u64) -> OrcaWaitOutcome {
+    let Some(bin) = find_orca_bin() else {
+        return OrcaWaitOutcome::Unavailable("orca CLI binary not found".to_string());
+    };
+    let timeout_ms = timeout_ms.clamp(1_000, 300_000);
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args([
+        "terminal",
+        "wait",
+        "--terminal",
+        handle,
+        "--for",
+        "tui-idle",
+        "--timeout-ms",
+        &timeout_ms.to_string(),
+        "--json",
+    ]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return OrcaWaitOutcome::Unavailable(err.to_string()),
+    };
+    let hard_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
+    let output = match tokio::time::timeout(hard_timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return OrcaWaitOutcome::Unavailable(err.to_string()),
+        Err(_) => return OrcaWaitOutcome::TimedOut,
+    };
+
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        return parse_orca_wait_outcome(&val, output.status.success());
+    }
+    if output.status.success() {
+        OrcaWaitOutcome::Idle
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.to_ascii_lowercase().contains("timeout") {
+            OrcaWaitOutcome::TimedOut
+        } else {
+            OrcaWaitOutcome::Unavailable(stderr)
+        }
+    }
+}
+
+fn parse_orca_wait_outcome(val: &serde_json::Value, exit_ok: bool) -> OrcaWaitOutcome {
+    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(exit_ok);
+    if !ok {
+        let err_code = val
+            .get("error")
+            .and_then(|e| e.get("code").or_else(|| e.as_str().map(|_| e)))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let err_msg = val
+            .get("error")
+            .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+            .unwrap_or(err_code);
+        let low = format!("{err_code} {err_msg}").to_ascii_lowercase();
+        if low.contains("timeout") || low.contains("timed_out") {
+            return OrcaWaitOutcome::TimedOut;
+        }
+        if low.contains("exit") || low.contains("closed") || low.contains("not_found") {
+            return OrcaWaitOutcome::Exited;
+        }
+        return OrcaWaitOutcome::Unavailable(err_msg.to_string());
+    }
+
+    let result = val.get("result");
+    if result
+        .and_then(|r| r.get("timedOut").or_else(|| r.get("timeout")))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return OrcaWaitOutcome::TimedOut;
+    }
+    if result
+        .and_then(|r| r.get("satisfied"))
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
+        return OrcaWaitOutcome::TimedOut;
+    }
+    let status = result
+        .and_then(|r| {
+            r.get("status")
+                .or_else(|| r.get("terminal").and_then(|t| t.get("status")))
+        })
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if status == "exited" || status == "closed" {
+        return OrcaWaitOutcome::Exited;
+    }
+    OrcaWaitOutcome::Idle
+}
+
+fn parse_orca_read_tail(val: &serde_json::Value) -> String {
+    let Some(term) = val.get("result").and_then(|r| r.get("terminal")) else {
+        return String::new();
+    };
+    if let Some(lines) = term.get("tail").and_then(|t| t.as_array()) {
+        return lines
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    term.get("tail")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Reads the rendered screen (with fallback to stream tail) of a live Orca terminal.
+pub async fn read_orca_terminal_tail(handle: &str, max_lines: usize) -> Result<String> {
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args([
+        "terminal",
+        "read",
+        "--terminal",
+        handle,
+        "--screen",
+        "--limit",
+        &max_lines.clamp(10, 120).to_string(),
+        "--json",
+    ]);
+    let output = run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca terminal read`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca terminal read failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(parse_orca_read_tail(&val))
+}
+
+/// Asks Orca to show the specified terminal tab/pane.
+pub async fn switch_to_orca_terminal(handle: &str) -> Result<bool> {
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["terminal", "switch", "--terminal", handle, "--json"]);
+    let output =
+        run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca terminal switch`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca terminal switch failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(false);
+        }
+        if let Some(nav) = val
+            .get("result")
+            .and_then(|r| r.get("focus"))
+            .and_then(|f| f.get("navigated"))
+            .and_then(|v| v.as_bool())
+        {
+            return Ok(nav);
+        }
+    }
+    Ok(true)
+}
+
+/// Sends a text prompt + Enter directly to a specific Orca terminal, verifying `incarnation_id`
+/// first so a stale notification can never write into a recycled terminal.
+pub async fn send_text_to_orca_terminal(
+    handle: &str,
+    expected_incarnation_id: Option<&str>,
+    text: &str,
+) -> OrcaSendOutcome {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return OrcaSendOutcome::Failed("reply text is empty".to_string());
+    }
+    let Some(bin) = find_orca_bin() else {
+        return OrcaSendOutcome::Failed("orca CLI binary not found".to_string());
+    };
+
+    if let Some(expected_inc) = expected_incarnation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut show_cmd = tokio::process::Command::new(&bin);
+        show_cmd.args(["terminal", "show", "--terminal", handle, "--json"]);
+        if let Ok(out) =
+            run_cmd_with_timeout(show_cmd, Duration::from_secs(4), "`orca terminal show`").await
+        {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                    return OrcaSendOutcome::IncarnationMismatch;
+                }
+                let actual = val
+                    .get("result")
+                    .and_then(|r| r.get("terminal").unwrap_or(r).get("incarnationId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim);
+                if let Some(actual) = actual {
+                    if actual != expected_inc {
+                        return OrcaSendOutcome::IncarnationMismatch;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args([
+        "terminal",
+        "send",
+        "--terminal",
+        handle,
+        "--text",
+        clean,
+        "--enter",
+        "--wait-submit",
+        "5",
+        "--json",
+    ]);
+    let output = match run_cmd_with_timeout(cmd, Duration::from_secs(12), "`orca terminal send`")
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => return OrcaSendOutcome::Failed(err.to_string()),
+    };
+
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        let ok = val
+            .get("ok")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(output.status.success());
+        if !ok {
+            let code = val
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+                .unwrap_or(code)
+                .to_string();
+            if code == "agent_prompt_blocked" || msg.contains("agent_prompt_blocked") {
+                return OrcaSendOutcome::PromptBlocked(msg);
+            }
+            return OrcaSendOutcome::Failed(msg);
+        }
+        let stage = val
+            .get("result")
+            .and_then(|r| r.get("stage"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if stage == "turn_started" {
+            return OrcaSendOutcome::TurnStarted;
+        }
+        return OrcaSendOutcome::InputAccepted;
+    }
+
+    if output.status.success() {
+        OrcaSendOutcome::InputAccepted
+    } else {
+        OrcaSendOutcome::Failed(
+            String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .to_string(),
+        )
+    }
+}
+
+/// Deterministic classifier for terminal tail output: maps permission prompts -> `Blocked`,
+/// build/test failures -> `Urgent`, clean completions -> `Ready`, and produces a compact 4-line preview.
+pub fn classify_orca_terminal_tail(
+    raw_tail: &str,
+) -> (shared_types::AttentionPriority, &'static str, String) {
+    let meaningful: Vec<&str> = raw_tail
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.chars().all(|c| {
+                    matches!(
+                        c,
+                        '─' | '━' | '═' | '│' | '┌' | '┐' | '└' | '┘' | '-' | '=' | '_' | ' '
+                    )
+                })
+        })
+        .collect();
+
+    let preview_lines: Vec<&str> = meaningful
+        .iter()
+        .rev()
+        .take(4)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let preview = if preview_lines.is_empty() {
+        "Thread is idle and ready for your next prompt.".to_string()
+    } else {
+        preview_lines.join("\n")
+    };
+
+    let recent_lower = meaningful
+        .iter()
+        .rev()
+        .take(10)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+
+    let is_blocked = recent_lower.contains("do you want to proceed")
+        || recent_lower.contains("allow once")
+        || recent_lower.contains("allow for this session")
+        || recent_lower.contains("approve this command")
+        || recent_lower.contains("permission required")
+        || recent_lower.contains("trust this folder")
+        || recent_lower.contains("press enter to confirm")
+        || recent_lower.contains("[y/n]")
+        || recent_lower.contains("(y/n)");
+    if is_blocked {
+        return (
+            shared_types::AttentionPriority::Blocked,
+            "Waiting for approval",
+            preview,
+        );
+    }
+
+    let is_error = recent_lower.contains("error:")
+        || recent_lower.contains("panicked at")
+        || recent_lower.contains("test result: failed")
+        || recent_lower.contains("command failed")
+        || recent_lower.contains("exit status 1")
+        || recent_lower.contains("err_pnpm_");
+    if is_error {
+        return (
+            shared_types::AttentionPriority::Urgent,
+            "Finished with error",
+            preview,
+        );
+    }
+
+    (
+        shared_types::AttentionPriority::Ready,
+        "Finished turn",
+        preview,
+    )
+}
+
+/// Live Orca agent session (`chat` or `terminal`) returned by `orca agent list --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcaAgentSession {
+    pub orca_session_id: String,
+    pub kind: String,
+    pub agent: String,
+    pub state: String,
+    pub worktree_id: String,
+    pub workspace: Option<String>,
+    pub repo: Option<String>,
+    pub pane_key: Option<String>,
+    pub terminal_handle: Option<String>,
+    pub title: Option<String>,
+    pub last_assistant_message: Option<String>,
+    pub updated_at: Option<u64>,
+}
+
+impl OrcaAgentSession {
+    pub fn is_working(&self) -> bool {
+        matches!(
+            self.state.trim().to_ascii_lowercase().as_str(),
+            "working" | "running" | "in_progress" | "streaming"
+        )
+    }
+
+    pub fn is_blocked_state(&self) -> bool {
+        let lower = self.state.trim().to_ascii_lowercase();
+        lower.contains("wait") || lower.contains("block") || lower.contains("approval") || lower.contains("permission")
+    }
+
+    pub fn is_folder_workspace(&self) -> bool {
+        self.worktree_id
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("folder:")
+    }
+
+    /// Returns `true` when Orca's CLI can navigate the UI directly to this agent's pane/worktree.
+    pub fn can_cli_focus(&self) -> bool {
+        self.terminal_handle
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
+            || (!self.worktree_id.trim().is_empty() && !self.is_folder_workspace())
+    }
+
+    pub fn context_key(&self) -> String {
+        match self.pane_key.as_deref().filter(|s| !s.is_empty()) {
+            Some(pk) => format!("orca:{}|pane:{pk}", self.worktree_id),
+            None => format!("orca:{}", self.worktree_id),
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.workspace
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Orca thread")
+            .to_string()
+    }
+
+    pub fn display_subtitle(&self) -> Option<String> {
+        let ws = self
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let repo = self
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (repo, ws) {
+            (Some(r), Some(w)) if !r.eq_ignore_ascii_case(w) => Some(format!("{r} · {w}")),
+            (Some(r), _) => Some(r.to_string()),
+            (None, Some(w)) => Some(w.to_string()),
+            (None, None) => None,
+        }
+    }
+}
+
+pub fn parse_orca_agent_list(raw: &str) -> Result<Vec<OrcaAgentSession>> {
+    let val: serde_json::Value = serde_json::from_str(raw)?;
+    let arr = val
+        .get("result")
+        .and_then(|r| r.get("agents"))
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| anyhow!("orca agent list missing result.agents"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(session_id) = item
+            .get("orcaSessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let state = item
+            .get("mainAgentState")
+            .or_else(|| item.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("terminal")
+            .trim()
+            .to_string();
+        let agent = item
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let worktree_id = item
+            .get("worktreeId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let opt_str = |key: &str| {
+            item.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        out.push(OrcaAgentSession {
+            orca_session_id: session_id.to_string(),
+            kind,
+            agent,
+            state,
+            worktree_id,
+            workspace: opt_str("workspace"),
+            repo: opt_str("repo"),
+            pane_key: opt_str("paneKey"),
+            terminal_handle: opt_str("terminalHandle"),
+            title: opt_str("title"),
+            last_assistant_message: opt_str("lastAssistantMessage"),
+            updated_at: item.get("updatedAt").and_then(|v| v.as_u64()),
+        });
+    }
+    Ok(out)
+}
+
+/// Lists all live Orca `chat` and `terminal` agent sessions in a single CLI call.
+pub async fn list_orca_agents() -> Result<Vec<OrcaAgentSession>> {
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["agent", "list", "--json"]);
+    let output =
+        run_cmd_with_timeout(cmd, Duration::from_secs(6), "`orca agent list`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca agent list failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_orca_agent_list(&raw)
+}
+
+/// Asks Orca to activate a Git worktree in the UI (folder workspaces are not yet supported by Orca CLI).
+pub async fn activate_orca_worktree(worktree_id: &str) -> Result<bool> {
+    let trimmed = worktree_id.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if trimmed.to_ascii_lowercase().starts_with("folder:") {
+        return Err(anyhow!(
+            "Folder workspaces cannot be focused from Orca CLI yet — open it from the Orca sidebar or use inline Reply."
+        ));
+    }
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let selector = if trimmed.starts_with("id:") {
+        trimmed.to_string()
+    } else {
+        format!("id:{trimmed}")
+    };
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["worktree", "activate", "--worktree", &selector, "--json"]);
+    let output =
+        run_cmd_with_timeout(cmd, Duration::from_secs(6), "`orca worktree activate`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca worktree activate failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Sends a message directly to an Orca `chat` agent via `orca agent send`.
+pub async fn send_text_to_orca_chat(orca_session_id: &str, text: &str) -> OrcaSendOutcome {
+    let session = orca_session_id.trim();
+    let clean = text.trim();
+    if session.is_empty() || clean.is_empty() {
+        return OrcaSendOutcome::Failed("missing Orca session ID or reply text".to_string());
+    }
+    let Some(bin) = find_orca_bin() else {
+        return OrcaSendOutcome::Failed("orca CLI binary not found".to_string());
+    };
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["agent", "send", session, clean, "--json"]);
+    let output =
+        match run_cmd_with_timeout(cmd, Duration::from_secs(10), "`orca agent send`").await {
+            Ok(out) => out,
+            Err(err) => return OrcaSendOutcome::Failed(err.to_string()),
+        };
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        let ok = val
+            .get("ok")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(output.status.success());
+        if !ok {
+            let msg = val
+                .get("error")
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(|m| m.as_str())
+                        .or_else(|| e.as_str())
+                })
+                .unwrap_or("orca agent send failed")
+                .to_string();
+            return OrcaSendOutcome::Failed(msg);
+        }
+        return OrcaSendOutcome::TurnStarted;
+    }
+    if output.status.success() {
+        OrcaSendOutcome::InputAccepted
+    } else {
+        OrcaSendOutcome::Failed(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
 fn merge_orca_cache_update(
     prev: Option<&OrcaActiveWorktree>,
     mut fetched: OrcaActiveWorktree,
@@ -2268,5 +3095,102 @@ mod tests {
         assert_eq!(wt2.active_pane_key, None);
         assert_eq!(wt2.active_terminal_handle.as_deref(), Some("term-fallback"));
         assert_eq!(handles2.len(), 1);
+    }
+
+    #[test]
+    fn classifies_orca_terminal_tail_and_parses_wait_outcomes() {
+        let (p_blocked, reason_b, _) =
+            classify_orca_terminal_tail("Run git push?\n1. Allow once\n2. Deny\n");
+        assert_eq!(p_blocked, shared_types::AttentionPriority::Blocked);
+        assert_eq!(reason_b, "Waiting for approval");
+
+        let (p_err, reason_e, _) =
+            classify_orca_terminal_tail("Compiling foo\nerror: cannot find value `x`\n");
+        assert_eq!(p_err, shared_types::AttentionPriority::Urgent);
+        assert_eq!(reason_e, "Finished with error");
+
+        let (p_ready, reason_r, preview) =
+            classify_orca_terminal_tail("────────\nAll 42 tests passed.\nDone!\n");
+        assert_eq!(p_ready, shared_types::AttentionPriority::Ready);
+        assert_eq!(reason_r, "Finished turn");
+        assert!(preview.contains("All 42 tests passed."));
+
+        assert_eq!(
+            parse_orca_wait_outcome(&serde_json::json!({"ok": true, "result": {"satisfied": true}}), true),
+            OrcaWaitOutcome::Idle
+        );
+        assert_eq!(
+            parse_orca_wait_outcome(&serde_json::json!({"ok": true, "result": {"timedOut": true}}), true),
+            OrcaWaitOutcome::TimedOut
+        );
+        assert_eq!(
+            parse_orca_wait_outcome(&serde_json::json!({"ok": false, "error": {"code": "timeout"}}), false),
+            OrcaWaitOutcome::TimedOut
+        );
+    }
+
+    #[test]
+    fn parses_orca_agent_list_for_chats_and_terminals() {
+        let raw = serde_json::json!({
+            "ok": true,
+            "result": {
+                "agents": [
+                    {
+                        "orcaSessionId": "codex_1",
+                        "kind": "terminal",
+                        "agent": "codex",
+                        "state": "working",
+                        "mainAgentState": "working",
+                        "worktreeId": "repo::/tmp/w1",
+                        "workspace": "w1",
+                        "repo": "my-repo",
+                        "paneKey": "tab1:leaf1",
+                        "terminalHandle": "term_1",
+                        "title": "Audit loop",
+                        "lastAssistantMessage": null,
+                        "updatedAt": 100
+                    },
+                    {
+                        "orcaSessionId": "chat_1",
+                        "kind": "chat",
+                        "agent": "claude",
+                        "state": "done",
+                        "mainAgentState": "done",
+                        "worktreeId": "folder:abc",
+                        "workspace": "Job investigator",
+                        "paneKey": "structured-agent-session-chat_1:leaf2",
+                        "title": "Job investigator",
+                        "lastAssistantMessage": "All done.",
+                        "updatedAt": 200
+                    },
+                    {
+                        "orcaSessionId": "chat_2",
+                        "kind": "chat",
+                        "agent": "claude",
+                        "state": "done",
+                        "worktreeId": "repo::/tmp/pr681",
+                        "workspace": "PR 681",
+                        "repo": "research",
+                        "title": "PR 681 review",
+                        "lastAssistantMessage": "Regression test passes."
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let sessions = parse_orca_agent_list(&raw).unwrap();
+        assert_eq!(sessions.len(), 3);
+        assert!(sessions[0].is_working());
+        assert!(sessions[0].can_cli_focus());
+        assert_eq!(sessions[0].display_subtitle().as_deref(), Some("my-repo · w1"));
+
+        assert!(!sessions[1].is_working());
+        assert!(sessions[1].is_folder_workspace());
+        assert!(!sessions[1].can_cli_focus());
+
+        assert!(!sessions[2].is_folder_workspace());
+        assert!(sessions[2].can_cli_focus());
+        assert_eq!(sessions[2].display_subtitle().as_deref(), Some("research · PR 681"));
     }
 }

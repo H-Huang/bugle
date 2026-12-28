@@ -62,6 +62,8 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         .collect();
 
     let dashcam_bytes = dir_size_bytes(&dashcam_dir);
+    let (transcript_session_count, transcript_session_bytes) = state.store.transcript_sessions_stats();
+    let memory_db_path = dashcam_dir.join("memory.db");
     let activity_bytes = dir_size_bytes(&activity_path) + dir_size_bytes(&activity_rotated_path);
     let activity_count =
         count_non_empty_lines(&activity_path) + count_non_empty_lines(&activity_rotated_path);
@@ -100,6 +102,21 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
                 dashcam_cfg.retention_hours,
                 dashcam_cfg.text_retention_days,
                 dashcam_cfg.max_disk_mb
+            ),
+        },
+        DataStoreSummary {
+            id: "transcriptSessions".to_string(),
+            label: "Saved Transcript History".to_string(),
+            description: "Auto-saved meeting, video, and recording transcripts stored in Bugle's app database (text-only on disk; Markdown exports happen only on demand).".to_string(),
+            item_count: transcript_session_count,
+            size_bytes: transcript_session_bytes,
+            path: memory_db_path.to_string_lossy().to_string(),
+            used_for_local_training: false,
+            retention_note: format!(
+                "{}d · up to {} sessions / {} MB cap",
+                context_engine::DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS,
+                context_engine::DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
+                context_engine::DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES / (1024 * 1024)
             ),
         },
         DataStoreSummary {
@@ -147,7 +164,12 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         },
     ];
 
-    let total_bytes = stores.iter().map(|s| s.size_bytes).sum();
+    // `transcriptSessions` lives inside `dashcam/memory.db`, which is already included in `dashcam_bytes`.
+    let total_bytes = stores
+        .iter()
+        .filter(|s| s.id != "transcriptSessions")
+        .map(|s| s.size_bytes)
+        .sum();
 
     let personalization = PersonalizationProfileSummary {
         voice_collection_enabled: stt_cfg.data_collection.mode == VoiceDataCollectionMode::LocalOnly,
@@ -294,6 +316,16 @@ pub async fn clear_my_data_store(
             "dashcam" => {
                 st.store.clear_all_unpinned();
                 let _ = crate::dashcam::emit_dashcam_status(&st);
+            }
+            "transcriptSessions" => {
+                st.store.clear_all_transcript_sessions();
+                let _ = st.events_tx.send(shared_types::HudEvent::TranscriptSessionChanged {
+                    kind: shared_types::TranscriptSessionChangeKind::Deleted,
+                    active_session: None,
+                    sealed_session: None,
+                    live_segments: Some(Vec::new()),
+                    resume_markers_ms: Some(Vec::new()),
+                });
             }
             "voiceDataset" => {
                 st.voice_dataset
@@ -745,6 +777,57 @@ pub async fn query_my_data_db_table(
                     })
                     .collect();
                 (counts.clips, rows)
+            }
+            "transcript_sessions" => {
+                let q_opt = q.map(str::trim).filter(|s| !s.is_empty());
+                let items = st.store.list_transcript_sessions(limit, q_opt);
+                let rows = items
+                    .into_iter()
+                    .map(|sess| {
+                        let mut meta = vec![
+                            format!("{}w", sess.word_count),
+                            format!("{} segs", sess.segment_count),
+                        ];
+                        if sess.duration_secs >= 60 {
+                            meta.push(format!(
+                                "{}m {}s",
+                                sess.duration_secs / 60,
+                                sess.duration_secs % 60
+                            ));
+                        } else if sess.duration_secs > 0 {
+                            meta.push(format!("{}s", sess.duration_secs));
+                        }
+                        if sess.resumed_count > 0 {
+                            meta.push(format!("resumed ×{}", sess.resumed_count));
+                        }
+                        if !sess.speakers.is_empty() {
+                            meta.push(sess.speakers.join(", "));
+                        }
+                        let summary_text = if sess.preview_text.is_empty() {
+                            sess.title.clone()
+                        } else {
+                            sess.preview_text.clone()
+                        };
+                        let raw_json =
+                            serde_json::to_value(&sess).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: sess.id,
+                            ts_ms: sess.ended_at_ms,
+                            primary_label: sess.title,
+                            badge: sess.source_kind.as_str().to_string(),
+                            status: Some(if sess.is_active {
+                                "active".to_string()
+                            } else {
+                                sess.cutoff_reason.as_str().to_string()
+                            }),
+                            summary: summary_text,
+                            meta,
+                            artifact_path: sess.markdown_path,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.transcript_sessions, rows)
             }
             "work_episodes" => {
                 let share_filter = status

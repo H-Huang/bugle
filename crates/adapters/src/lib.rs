@@ -26,8 +26,12 @@ pub use antigravity::{dispatch_to_managed_antigravity, AntigravityAdapter};
 pub use builtin_manifests::builtin_adapter_manifests;
 pub use enricher::AdapterRegistryEnricher;
 pub use orca::{
-    current_cached_orca_pane_target, send_enter_to_orca_pane, OrcaContextEnricher,
-    OrcaTerminalAdapter,
+    activate_orca_worktree, classify_orca_terminal_tail, current_cached_orca_pane_target,
+    list_orca_agents, list_orca_terminals, parse_orca_agent_list, read_orca_terminal_tail,
+    resolve_active_orca_terminal_info, resolve_orca_terminal_info, send_enter_to_orca_pane,
+    send_text_to_orca_chat, send_text_to_orca_terminal, switch_to_orca_terminal,
+    wait_for_orca_terminal_idle, OrcaAgentSession, OrcaContextEnricher, OrcaSendOutcome,
+    OrcaTerminalAdapter, OrcaTerminalInfo, OrcaWaitOutcome,
 };
 pub use process_hook::{
     run_process_hook_async, run_process_hook_blocking, ProcessExecConfig, ProcessHookRequest,

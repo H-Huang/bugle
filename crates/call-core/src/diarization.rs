@@ -505,6 +505,10 @@ pub struct DiarizedTurn {
     pub similarity: f32,
     pub is_new: bool,
     pub dur_secs: f32,
+    /// Turn start offset in milliseconds from the beginning of the PCM chunk.
+    pub start_ms: u32,
+    /// Turn end offset in milliseconds from the beginning of the PCM chunk.
+    pub end_ms: u32,
 }
 
 /// Splits a multi-segment STT chunk by speaker identity and coalesces consecutive
@@ -520,9 +524,12 @@ pub fn diarize_timed_turns(
     full_chunk_emb: Option<&[f32]>,
     fallback_last_speaker: Option<(String, String, Option<u8>)>,
 ) -> Vec<DiarizedTurn> {
+    let chunk_total_ms = ((pcm_16k.len() as u64) * 1000 / 16_000) as u32;
     let single_turn = |text: String,
                        emb_opt: Option<Vec<f32>>,
                        dur_secs: f32,
+                       start_ms: u32,
+                       end_ms: u32,
                        diarizer: &mut SpeakerClusterer,
                        fallback_last: &Option<(String, String, Option<u8>)>|
      -> DiarizedTurn {
@@ -536,6 +543,8 @@ pub fn diarize_timed_turns(
                 similarity: a.similarity,
                 is_new: a.is_new,
                 dur_secs,
+                start_ms,
+                end_ms,
             }
         } else if let Some((id, label, color)) = fallback_last.clone() {
             diarizer.add_speaker_speech_secs(&id, dur_secs);
@@ -547,6 +556,8 @@ pub fn diarize_timed_turns(
                 similarity: 0.0,
                 is_new: false,
                 dur_secs,
+                start_ms,
+                end_ms,
             }
         } else {
             DiarizedTurn {
@@ -557,6 +568,8 @@ pub fn diarize_timed_turns(
                 similarity: 0.0,
                 is_new: false,
                 dur_secs,
+                start_ms,
+                end_ms,
             }
         }
     };
@@ -605,6 +618,8 @@ pub fn diarize_timed_turns(
                 text,
                 emb,
                 dur_secs,
+                start_ms,
+                end_ms.max(start_ms),
                 diarizer,
                 &fallback_last_speaker,
             )];
@@ -612,7 +627,7 @@ pub fn diarize_timed_turns(
 
         if cleaned_segs.len() >= 2 {
             type AssignedTurnSpeaker = (String, String, u8, f32, bool);
-            let mut raw_turns: Vec<(String, f32, Option<AssignedTurnSpeaker>)> =
+            let mut raw_turns: Vec<(u32, u32, String, f32, Option<AssignedTurnSpeaker>)> =
                 Vec::with_capacity(cleaned_segs.len());
             for (start_ms, end_ms, text) in cleaned_segs {
                 let start_idx = ((start_ms as usize).saturating_mul(16)).min(pcm_16k.len());
@@ -634,27 +649,34 @@ pub fn diarize_timed_turns(
                 } else {
                     None
                 };
-                raw_turns.push((text, dur_secs, assigned));
+                raw_turns.push((start_ms, end_ms.max(start_ms), text, dur_secs, assigned));
             }
 
             // Fill any short segment whose slice lacked enough voiced frames to embed:
             // inherit from the nearest preceding assigned turn, else nearest following turn,
             // else fall back to full-chunk embedding / last remote speaker.
-            let any_assigned = raw_turns.iter().any(|(_, _, a)| a.is_some());
+            let any_assigned = raw_turns.iter().any(|(_, _, _, _, a)| a.is_some());
             if !any_assigned {
                 let full_dur = estimate_active_speech_secs(pcm_16k).max(0.1);
                 let emb = full_chunk_emb
                     .map(|e| e.to_vec())
                     .or_else(|| embedder.embed(pcm_16k));
+                let first_start = raw_turns.first().map(|(s, ..)| *s).unwrap_or(0);
+                let last_end = raw_turns
+                    .last()
+                    .map(|(_, e, ..)| *e)
+                    .unwrap_or(chunk_total_ms);
                 let joined = raw_turns
                     .into_iter()
-                    .map(|(t, _, _)| t)
+                    .map(|(_, _, t, _, _)| t)
                     .collect::<Vec<_>>()
                     .join(" ");
                 return vec![single_turn(
                     joined,
                     emb,
                     full_dur,
+                    first_start,
+                    last_end.max(first_start),
                     diarizer,
                     &fallback_last_speaker,
                 )];
@@ -662,7 +684,7 @@ pub fn diarize_timed_turns(
 
             // Forward-fill missing assignments and credit inherited talk time to the cluster.
             let mut last_seen: Option<(String, String, u8)> = None;
-            for (_, dur_secs, assigned) in &mut raw_turns {
+            for (_, _, _, dur_secs, assigned) in &mut raw_turns {
                 if let Some((id, label, color, _, _)) = assigned.as_ref() {
                     last_seen = Some((id.clone(), label.clone(), *color));
                 } else if let Some((id, label, color)) = last_seen.clone() {
@@ -672,7 +694,7 @@ pub fn diarize_timed_turns(
             }
             // Backward-fill any leading unassigned segments.
             let mut next_seen: Option<(String, String, u8)> = None;
-            for (_, dur_secs, assigned) in raw_turns.iter_mut().rev() {
+            for (_, _, _, dur_secs, assigned) in raw_turns.iter_mut().rev() {
                 if let Some((id, label, color, _, _)) = assigned.as_ref() {
                     next_seen = Some((id.clone(), label.clone(), *color));
                 } else if let Some((id, label, color)) = next_seen.clone() {
@@ -683,7 +705,7 @@ pub fn diarize_timed_turns(
 
             // Coalesce consecutive turns belonging to the same speaker into one bubble.
             let mut merged: Vec<DiarizedTurn> = Vec::with_capacity(raw_turns.len());
-            for (text, dur_secs, assigned) in raw_turns {
+            for (start_ms, end_ms, text, dur_secs, assigned) in raw_turns {
                 let (sid, slabel, scolor, sim, is_new) = match assigned {
                     Some((id, label, color, sim, is_new)) => {
                         (Some(id), Some(label), Some(color), sim, is_new)
@@ -695,6 +717,7 @@ pub fn diarize_timed_turns(
                         prev.text.push(' ');
                         prev.text.push_str(&text);
                         prev.dur_secs += dur_secs;
+                        prev.end_ms = prev.end_ms.max(end_ms);
                         if sim > prev.similarity {
                             prev.similarity = sim;
                         }
@@ -710,6 +733,8 @@ pub fn diarize_timed_turns(
                     similarity: sim,
                     is_new,
                     dur_secs,
+                    start_ms,
+                    end_ms,
                 });
             }
             return merged;
@@ -732,6 +757,8 @@ pub fn diarize_timed_turns(
         cleaned,
         emb,
         dur_secs,
+        0,
+        chunk_total_ms,
         diarizer,
         &fallback_last_speaker,
     )]

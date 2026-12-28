@@ -104,6 +104,34 @@ const LazyUpdatesPanel = lazy(() =>
 );
 import { OWNER_VOICE_PROMPTS } from "../components/OwnerVoiceEnrollment";
 
+const STT_LANGUAGE_PRESETS: ReadonlyArray<{ code: string; label: string }> = [
+  { code: "en", label: "English (en)" },
+  { code: "auto", label: "Auto-detect (multilingual)" },
+  { code: "es", label: "Spanish (es)" },
+  { code: "fr", label: "French (fr)" },
+  { code: "de", label: "German (de)" },
+  { code: "zh", label: "Chinese (zh)" },
+  { code: "ja", label: "Japanese (ja)" },
+  { code: "ko", label: "Korean (ko)" },
+  { code: "pt", label: "Portuguese (pt)" },
+  { code: "it", label: "Italian (it)" },
+  { code: "nl", label: "Dutch (nl)" },
+  { code: "pl", label: "Polish (pl)" },
+  { code: "ru", label: "Russian (ru)" },
+  { code: "hi", label: "Hindi (hi)" },
+  { code: "ar", label: "Arabic (ar)" },
+];
+
+function resolveSttLanguageSelectValue(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === "auto") return "auto";
+  const base = trimmed.split(/[-_]/)[0] ?? trimmed;
+  if (STT_LANGUAGE_PRESETS.some((p) => p.code === base)) {
+    return base;
+  }
+  return "custom";
+}
+
 function formatResourceBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
   const mb = bytes / (1024 * 1024);
@@ -2989,9 +3017,9 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       <div>
                         <label className={labelClass}>
                           {draft.stt.provider === "appleSpeech"
-                            ? "Locale"
+                            ? "Default Locale"
                             : draft.stt.provider === "localWhisper"
-                              ? "Language"
+                              ? "Default Language"
                               : "Model / Language"}
                         </label>
                         <div className="flex gap-1.5">
@@ -3012,30 +3040,91 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 onBlur={flushPendingSave}
                               />
                             )}
-                          <input
-                            className={
-                              draft.stt.provider === "appleSpeech" ||
-                              draft.stt.provider === "localWhisper"
-                                ? inputClass
-                                : "w-16 rounded-lg border border-white/12 bg-slate-950/80 px-2 py-1.5 text-[11px] text-slate-100"
-                            }
-                            value={draft.stt.language}
-                            placeholder={
-                              draft.stt.provider === "appleSpeech"
-                                ? "en-US"
-                                : "en"
-                            }
-                            onChange={(e) =>
-                              commitDraft(
-                                (prev) => ({
-                                  ...prev,
-                                  stt: { ...prev.stt, language: e.target.value },
-                                }),
-                                "debounced"
-                              )
-                            }
-                            onBlur={flushPendingSave}
-                          />
+                          {draft.stt.provider === "appleSpeech" ? (
+                            <input
+                              aria-label="Default dictation language"
+                              className={inputClass}
+                              value={draft.stt.language}
+                              placeholder="en-US"
+                              onChange={(e) =>
+                                commitDraft(
+                                  (prev) => ({
+                                    ...prev,
+                                    stt: { ...prev.stt, language: e.target.value },
+                                  }),
+                                  "debounced"
+                                )
+                              }
+                              onBlur={flushPendingSave}
+                            />
+                          ) : (
+                            (() => {
+                              const selectVal = resolveSttLanguageSelectValue(
+                                draft.stt.language
+                              );
+                              return (
+                                <>
+                                  <select
+                                    aria-label="Default dictation language"
+                                    className={
+                                      draft.stt.provider === "localWhisper"
+                                        ? inputClass
+                                        : "w-36 rounded-lg border border-white/12 bg-slate-950/80 px-2 py-1.5 text-[11px] text-slate-100"
+                                    }
+                                    value={selectVal}
+                                    onChange={(e) => {
+                                      const next = e.target.value;
+                                      if (next === "custom") {
+                                        commitDraft(
+                                          (prev) => ({
+                                            ...prev,
+                                            stt: { ...prev.stt, language: "sv" },
+                                          }),
+                                          "immediate"
+                                        );
+                                        return;
+                                      }
+                                      commitDraft(
+                                        (prev) => ({
+                                          ...prev,
+                                          stt: { ...prev.stt, language: next },
+                                        }),
+                                        "immediate"
+                                      );
+                                    }}
+                                  >
+                                    {STT_LANGUAGE_PRESETS.map((lang) => (
+                                      <option key={lang.code} value={lang.code}>
+                                        {lang.label}
+                                      </option>
+                                    ))}
+                                    <option value="custom">Custom code…</option>
+                                  </select>
+                                  {selectVal === "custom" && (
+                                    <input
+                                      aria-label="Custom language code"
+                                      className="w-20 rounded-lg border border-white/12 bg-slate-950/80 px-2 py-1.5 text-[11px] text-slate-100"
+                                      value={draft.stt.language}
+                                      placeholder="e.g. sv"
+                                      onChange={(e) =>
+                                        commitDraft(
+                                          (prev) => ({
+                                            ...prev,
+                                            stt: {
+                                              ...prev.stt,
+                                              language: e.target.value,
+                                            },
+                                          }),
+                                          "debounced"
+                                        )
+                                      }
+                                      onBlur={flushPendingSave}
+                                    />
+                                  )}
+                                </>
+                              );
+                            })()
+                          )}
                         </div>
                       </div>
                     </div>

@@ -10,13 +10,16 @@ import {
   useState,
 } from "react";
 import {
+  ArrowDown,
   Bug,
   Check,
   ChevronRight,
   Copy,
   ExternalLink,
+  FilePlus2,
   Flag,
   FolderOpen,
+  History,
   Loader2,
   Mic,
   MicOff,
@@ -57,7 +60,14 @@ import type {
   SavedTranscriptSummary,
   SaveTranscriptContextInput,
   TranscriptSegment,
+  TranscriptSessionSummary,
 } from "../types";
+
+const LazyTranscriptHistoryPanel = lazy(() =>
+  import("./TranscriptHistoryPanel").then((m) => ({
+    default: m.TranscriptHistoryPanel,
+  }))
+);
 
 const LazyInlineExcerptActions = lazy(() =>
   import("./TranscriptDrawerOverlays").then((m) => ({
@@ -155,6 +165,9 @@ interface Props {
   message: string | null;
   recordingContext?: string | null;
   transcripts: TranscriptSegment[];
+  activeSession?: TranscriptSessionSummary | null;
+  resumeMarkersMs?: number[];
+  sessionVersion?: number;
   interimSystem: string;
   interimSystemAt?: number;
   interimUser: string;
@@ -202,6 +215,7 @@ interface Props {
   onRemoveFlag: (id: string) => void;
   onClearFlags: () => void;
   onClearTranscripts: () => void;
+  onStartNewSession?: () => void;
   onTimedRecordingSaved?: (summary: SavedTranscriptSummary | null) => void;
 }
 
@@ -761,6 +775,7 @@ const EMPTY_PHRASES: string[] = [];
 
 const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
   sections,
+  resumeMarkersMs,
   activeInspectSegmentId,
   expandedRowKey,
   exploredSegmentIds,
@@ -780,6 +795,7 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
   onEditSpeaker,
 }: {
   sections: TranscriptSection[];
+  resumeMarkersMs?: number[];
   activeInspectSegmentId?: string | null;
   expandedRowKey?: string | null;
   exploredSegmentIds: Set<string>;
@@ -866,31 +882,62 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
     <>
       {sections.map((section, idx) => {
         const flags = sectionFlags[idx];
+        const secMs = Date.parse(section.timestamp);
+        const prevMs =
+          idx > 0 ? Date.parse(sections[idx - 1].timestamp) : -Infinity;
+        const markerMs =
+          resumeMarkersMs && resumeMarkersMs.length > 0 && Number.isFinite(secMs)
+            ? resumeMarkersMs.find((m) => m > prevMs && m <= secMs)
+            : undefined;
+        const markerClock =
+          markerMs !== undefined
+            ? (() => {
+                try {
+                  return new Date(markerMs).toLocaleTimeString([], {
+                    hour: "numeric",
+                    minute: "2-digit",
+                  });
+                } catch {
+                  return "";
+                }
+              })()
+            : null;
         return (
-          <TranscriptRow
-            key={section.id}
-            section={section}
-            isOpen={flags.isOpen}
-            isExpanded={expandedRowKey === section.id}
-            isExplored={flags.isExplored}
-            cachedLenses={sectionCachedLenses.get(section.id)}
-            cachedLensesBySegment={cachedLensesBySegment}
-            isLineFlagged={flags.isLineFlagged}
-            flaggedPhrases={
-              sectionFlaggedPhrases.get(section.id) ?? EMPTY_PHRASES
-            }
-            inlineInterim={idx === lastIdx ? inlineInterimForLast : undefined}
-            onRowClick={onRowClick}
-            onSelectAction={onSelectAction}
-            onSelectPhraseAction={onSelectPhraseAction}
-            onReportMishear={onReportMishear}
-            onQuickFlagMishear={onQuickFlagMishear}
-            onStartWordFix={onStartWordFix}
-            onCloseActions={onCloseActions}
-            onToggleFlag={onToggleFlag}
-            onFlagPhraseText={onFlagPhraseText}
-            onEditSpeaker={onEditSpeaker}
-          />
+          <div key={section.id}>
+            {markerClock !== null && (
+              <div
+                data-testid="transcript-resume-marker"
+                className="my-1.5 flex items-center gap-2 text-[9.5px] font-medium text-emerald-300/80 select-none"
+              >
+                <span className="h-px flex-1 bg-emerald-400/25" />
+                <span>Resumed{markerClock ? ` · ${markerClock}` : ""}</span>
+                <span className="h-px flex-1 bg-emerald-400/25" />
+              </div>
+            )}
+            <TranscriptRow
+              section={section}
+              isOpen={flags.isOpen}
+              isExpanded={expandedRowKey === section.id}
+              isExplored={flags.isExplored}
+              cachedLenses={sectionCachedLenses.get(section.id)}
+              cachedLensesBySegment={cachedLensesBySegment}
+              isLineFlagged={flags.isLineFlagged}
+              flaggedPhrases={
+                sectionFlaggedPhrases.get(section.id) ?? EMPTY_PHRASES
+              }
+              inlineInterim={idx === lastIdx ? inlineInterimForLast : undefined}
+              onRowClick={onRowClick}
+              onSelectAction={onSelectAction}
+              onSelectPhraseAction={onSelectPhraseAction}
+              onReportMishear={onReportMishear}
+              onQuickFlagMishear={onQuickFlagMishear}
+              onStartWordFix={onStartWordFix}
+              onCloseActions={onCloseActions}
+              onToggleFlag={onToggleFlag}
+              onFlagPhraseText={onFlagPhraseText}
+              onEditSpeaker={onEditSpeaker}
+            />
+          </div>
         );
       })}
     </>
@@ -905,6 +952,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   message,
   recordingContext,
   transcripts,
+  activeSession = null,
+  resumeMarkersMs = [],
+  sessionVersion = 0,
   interimSystem,
   interimSystemAt,
   interimUser,
@@ -925,11 +975,32 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   onRemoveFlag,
   onClearFlags,
   onClearTranscripts,
+  onStartNewSession,
   onTimedRecordingSaved,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyCount, setHistoryCount] = useState(0);
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    const fn = api.listTranscriptSessions;
+    if (typeof fn !== "function") return;
+    Promise.resolve(fn({ limit: 100 }))
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) {
+          setHistoryCount(list.length);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [active, sessionVersion]);
   const phraseBarRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const [scrolledUp, setScrolledUp] = useState(false);
   const pointerDownRef = useRef(false);
   const [expandedRowKey, setExpandedRowKey] = useState<string | null>(null);
   const [copied, triggerCopied] = useTransientFlag(1500);
@@ -1653,20 +1724,34 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     }
   };
 
+  const snapToBottom = useCallback(() => {
+    stickToBottomRef.current = true;
+    setScrolledUp(false);
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, []);
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom < 42;
+    const hasOverflow = el.scrollHeight > el.clientHeight + 4;
+    const atBottom = !hasOverflow || distanceFromBottom < 42;
+    stickToBottomRef.current = atBottom;
+    setScrolledUp(!atBottom);
   };
 
   // Reset scroll stickiness, timer & phrase highlight when Record Mode opens/closes
   useEffect(() => {
     if (active) {
       recordingStartedAtRef.current = Date.now();
+      stickToBottomRef.current = true;
+      setScrolledUp(false);
       return;
     }
     stickToBottomRef.current = true;
+    setScrolledUp(false);
     finishingTimerRef.current = false;
     interimPlacementRef.current = { system: null, user: null };
     interimStableTextRef.current = { system: null, user: null };
@@ -1756,6 +1841,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
 
     if (
       active &&
+      !showHistory &&
       viewFilter === "all" &&
       !selection &&
       !expandedRowKey &&
@@ -1766,6 +1852,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     }
   }, [
     active,
+    showHistory,
+    expandToFill,
+    sessionVersion,
     viewFilter,
     selection,
     expandedRowKey,
@@ -1773,6 +1862,63 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     interimSystem,
     interimUser,
   ]);
+
+  // Always snap to the latest (bottom) line when opening or returning to the live transcript view
+  // (toggling Transcript open, returning from History or Flagged filter, or starting a new session).
+  // Follow up with a single rAF snap so first-mount flex/Suspense height settling never leaves the
+  // scrollbar above the bottom.
+  useLayoutEffect(() => {
+    if (!active || showHistory || viewFilter !== "all") {
+      return;
+    }
+    snapToBottom();
+    const rafId = window.requestAnimationFrame(() => {
+      if (stickToBottomRef.current && scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [active, showHistory, viewFilter, sessionVersion, snapToBottom]);
+
+  // Re-pin to bottom when the HUD window becomes visible again after being hidden/minimized,
+  // unless the user has an active selection or inline action tray open.
+  useEffect(() => {
+    if (!active || showHistory) return;
+    const handleVisibility = () => {
+      if (
+        document.visibilityState === "visible" &&
+        viewFilter === "all" &&
+        !selection &&
+        !expandedRowKey
+      ) {
+        snapToBottom();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () =>
+      document.removeEventListener("visibilitychange", handleVisibility);
+  }, [active, showHistory, viewFilter, selection, expandedRowKey, snapToBottom]);
+
+  // Keep pinned to bottom across viewport resizes (e.g. cards appearing/disappearing or
+  // HUD expanding from compact mode) so layout shifts never accidentally detach auto-follow.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!active || showHistory || !el || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const ro = new ResizeObserver(() => {
+      if (
+        stickToBottomRef.current &&
+        viewFilter === "all" &&
+        !selection &&
+        !expandedRowKey
+      ) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [active, showHistory, viewFilter, selection, expandedRowKey]);
 
   // Collapse inline action tray whenever Deep-Dive Reader opens or filter switches
   useEffect(() => {
@@ -2237,6 +2383,28 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setShowHistory((prev) => !prev)}
+            aria-label="Toggle saved transcript history"
+            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+              showHistory
+                ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
+                : "border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200"
+            }`}
+            title={
+              showHistory
+                ? "Return to live transcript"
+                : "Browse past meetings and video transcripts"
+            }
+          >
+            <History className="h-2.5 w-2.5" />
+            <span>
+              {historyCount > 0 ? `History · ${historyCount}` : "History"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setTimerMenuOpen((prev) => !prev)}
             aria-label="Timed recording and page context capture"
             className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
@@ -2376,6 +2544,22 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
               <Copy className="h-3 w-3" />
             )}
           </button>
+          {onStartNewSession && (
+            <button
+              type="button"
+              disabled={transcripts.length === 0 && flagCount === 0}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setShowHistory(false);
+                onStartNewSession();
+              }}
+              aria-label="Start new transcript session"
+              className="rounded-md p-1 text-slate-400 transition hover:bg-white/10 hover:text-emerald-200 disabled:pointer-events-none disabled:opacity-35"
+              title="Save current transcript to History and start a new session"
+            >
+              <FilePlus2 className="h-3 w-3" />
+            </button>
+          )}
           <button
             type="button"
             disabled={transcripts.length === 0 && flagCount === 0}
@@ -2390,7 +2574,39 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         </div>
       </div>
 
-      {message && /warn|fail|error|stop/i.test(message) && (
+      {showHistory ? (
+        <Suspense
+          fallback={
+            <div className="flex flex-1 items-center justify-center py-6 text-slate-400">
+              <Loader2 className="h-4 w-4 animate-spin" />
+            </div>
+          }
+        >
+          <LazyTranscriptHistoryPanel
+            sessionVersion={sessionVersion}
+            onCountChange={setHistoryCount}
+            onCloseHistory={() => setShowHistory(false)}
+          />
+        </Suspense>
+      ) : (
+        <>
+          {activeSession && (
+            <div
+              data-testid="active-transcript-session-chip"
+              className="mt-1 flex shrink-0 items-center justify-between gap-1.5 rounded-md border border-white/[0.07] bg-white/[0.03] px-2 py-0.5 text-[10px] text-slate-300"
+            >
+              <span className="min-w-0 truncate font-medium text-slate-200">
+                {activeSession.title}
+              </span>
+              {activeSession.resumedCount > 0 && (
+                <span className="shrink-0 rounded bg-emerald-500/15 px-1 py-[1px] text-[9px] text-emerald-300">
+                  Resumed ×{activeSession.resumedCount}
+                </span>
+              )}
+            </div>
+          )}
+
+          {message && /warn|fail|error|stop/i.test(message) && (
         <div
           className="mt-1 truncate text-[10px] text-amber-300/90"
           title={message}
@@ -2779,12 +2995,15 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
 
       {/* Live Clickable Transcript OR Flagged View (fills available height without ever clipping PromptBar or chat feed below) */}
       <div
+        className={`relative mt-1.5 flex min-h-0 flex-col ${
+          expandToFill ? "flex-1" : "h-[220px] min-h-[100px] flex-1"
+        }`}
+      >
+      <div
         ref={scrollRef}
         onScroll={handleScroll}
         data-testid="record-transcript-viewport"
-        className={`hud-scroll hud-scroll-stable mt-1.5 space-y-1.5 overflow-y-auto rounded-xl border border-white/8 bg-slate-950/65 px-2.5 py-2 select-text ${
-          expandToFill ? "min-h-0 flex-1" : "h-[220px] min-h-[100px] flex-1"
-        }`}
+        className="hud-scroll hud-scroll-stable min-h-0 flex-1 space-y-1.5 overflow-y-auto rounded-xl border border-white/8 bg-slate-950/65 px-2.5 py-2 select-text"
       >
         {viewFilter === "flagged" && flagCount > 0 ? (
           flaggedExcerpts.map((item) => {
@@ -2932,6 +3151,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           <>
             <FinalizedTranscriptList
               sections={sections}
+              resumeMarkersMs={resumeMarkersMs}
               activeInspectSegmentId={activeInspectSegmentId}
               expandedRowKey={expandedRowKey}
               exploredSegmentIds={exploredSegmentIds}
@@ -3086,6 +3306,22 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           </>
         )}
       </div>
+      {scrolledUp &&
+        viewFilter === "all" &&
+        (sections.length > 0 || Boolean(interimSystem.trim() || interimUser.trim())) && (
+          <button
+            type="button"
+            data-testid="transcript-jump-to-latest"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={snapToBottom}
+            aria-label="Jump to latest transcript"
+            className="absolute bottom-2.5 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-sky-400/40 bg-slate-900/90 px-2.5 py-1 text-[10.5px] font-medium text-sky-100 shadow-lg shadow-black/40 backdrop-blur-md transition hover:border-sky-300/60 hover:bg-slate-800/95"
+          >
+            <ArrowDown className="h-3 w-3 text-sky-300" />
+            <span>Latest</span>
+          </button>
+        )}
+      </div>
 
       {/* Contextual flagged-excerpts breakdown button (only shown when excerpts are flagged) */}
       {flagCount > 0 && (
@@ -3102,6 +3338,8 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             <span className="truncate">Flagged ({flagCount})</span>
           </button>
         </div>
+      )}
+        </>
       )}
     </div>
     </CustomTranscriptActionsContext.Provider>

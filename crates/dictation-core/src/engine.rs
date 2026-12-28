@@ -30,7 +30,7 @@ pub const LIVE_WINDOW_OVERLAP_SAMPLES: usize = 16_000 * 5; // 5s overlap so fast
 pub const MAX_ROLLOVER_CARRYOVER_SAMPLES: usize = 16_000 * 10; // cap carry-over when lagged typing pulls overlap earlier
 pub const MIN_LIVE_WINDOW_SAMPLES: usize = 4_000; // 250ms minimum speech window
 pub const MAX_LIVE_BACKSPACES: usize = 20;
-pub const MAX_LIVE_SINGLE_WORD_BACKSPACES: usize = 32;
+pub const MAX_LIVE_SINGLE_WORD_BACKSPACES: usize = 40;
 pub const MAX_FINAL_BACKSPACES: usize = 40;
 pub const MAX_FINAL_SINGLE_WORD_BACKSPACES: usize = 48;
 /// Upper bound for primary-model (`pause_polish` / final stop) in-clause repair when streaming
@@ -857,18 +857,27 @@ pub fn compute_safe_tail_diff_detailed(
     let already_norm: Vec<String> = already_words.iter().map(|w| normalize_stream_word(w)).collect();
     let desired_norm: Vec<String> = desired_words.iter().map(|w| normalize_stream_word(w)).collect();
 
+    let mut diff_idx = 0usize;
+    while diff_idx < already_norm.len()
+        && diff_idx < desired_norm.len()
+        && already_norm[diff_idx] == desired_norm[diff_idx]
+    {
+        diff_idx += 1;
+    }
     let single_word_max_bs = if max_backspaces >= MAX_FINAL_BACKSPACES {
-        max_backspaces.max(MAX_FINAL_SINGLE_WORD_BACKSPACES)
+        if diff_idx > 0 {
+            // Interior single-word repair (matching prefix AND >= 2 matching trailing words)
+            // shares the in-clause final budget; word-0 flips ("The" <-> "A") stay capped at 48.
+            max_backspaces.max(MAX_FINAL_CLAUSE_BACKSPACES)
+        } else {
+            max_backspaces.max(MAX_FINAL_SINGLE_WORD_BACKSPACES)
+        }
     } else {
         max_backspaces.max(MAX_LIVE_SINGLE_WORD_BACKSPACES)
     };
     let single_word_allowed =
         total_chars.saturating_sub(locked_prefix_chars(already_typed, single_word_max_bs));
     if backspaces <= single_word_allowed && desired_norm.len() >= already_norm.len() {
-        let mut diff_idx = 0usize;
-        while diff_idx < already_norm.len() && already_norm[diff_idx] == desired_norm[diff_idx] {
-            diff_idx += 1;
-        }
         let trailing_len = already_norm.len().saturating_sub(diff_idx + 1);
         if diff_idx < already_norm.len()
             && trailing_len >= 2
@@ -6366,5 +6375,44 @@ mod tests {
             engine_c.commit_pass(&p, true);
         }
         assert_eq!(engine_c.typed_text, "I just read it.");
+    }
+
+    #[test]
+    fn single_word_in_clause_repair_fixes_late_self_correction_live_and_final() {
+        // Live streaming: "HN" -> "agent" at 35 chars back with 5 matching trailing words
+        // ("workflow then let's use whatever") and no completed sentence boundary crossed.
+        let live = compute_safe_tail_diff_detailed(
+            "Okay, let's use the HN workflow then let's use whatever",
+            "Okay, let's use the agent workflow then. Let's use whatever is already",
+            MAX_LIVE_BACKSPACES,
+        )
+        .expect("live single-word repair should plan");
+        assert_eq!(live.strategy, DiffStrategy::ExactTail);
+        assert_eq!(
+            apply_tail_edit(
+                "Okay, let's use the HN workflow then let's use whatever",
+                live.backspaces,
+                &live.insert,
+            ),
+            "Okay, let's use the agent workflow then. Let's use whatever is already"
+        );
+
+        // Final / pause-polish pass: single-word repair at 54 chars back inside an uncompleted
+        // clause matches the 80-char in-clause budget (still never crossing a completed sentence).
+        let final_diff = compute_safe_tail_diff_detailed(
+            "Okay, let's use the HN workflow then let's use whatever is already in main",
+            "Okay, let's use the agent workflow then. Let's use whatever is already in main.",
+            MAX_FINAL_BACKSPACES,
+        )
+        .expect("final single-word repair should plan");
+        assert_eq!(final_diff.strategy, DiffStrategy::ExactTail);
+        assert_eq!(
+            apply_tail_edit(
+                "Okay, let's use the HN workflow then let's use whatever is already in main",
+                final_diff.backspaces,
+                &final_diff.insert,
+            ),
+            "Okay, let's use the agent workflow then. Let's use whatever is already in main."
+        );
     }
 }

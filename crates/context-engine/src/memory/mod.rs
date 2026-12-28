@@ -4,6 +4,7 @@ pub mod moments;
 pub mod retriever;
 pub mod store;
 pub mod trace_export;
+pub mod transcript_sessions;
 pub mod work_traces;
 
 pub use clips::{
@@ -25,6 +26,11 @@ pub use store::{clean_screen_excerpt, sanitize_fts_query, ContextStore, PruneRep
 pub use trace_export::{
     scrub_trace_text, TraceExportManifest, TraceExportOptions, TraceExportPreview,
     TraceExportResult, TraceRedactionSample, WorkEpisodeExportRecord,
+};
+pub use transcript_sessions::{
+    TranscriptSessionContext, TranscriptSessionIngestOutcome,
+    DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES, DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
+    DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS,
 };
 pub use work_traces::{
     extract_url_domain, WorkEpisodeDetail, WorkEpisodeRow, WorkEventInput, WorkEventRow,
