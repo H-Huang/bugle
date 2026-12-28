@@ -385,14 +385,10 @@ pub fn should_suppress_low_confidence_ambient_start(
         }
     }
     // Never seed an Always-On session with a lone vocalization ("Huh?", "Ahem.", "Ugh", "Haha").
-    if words.len() <= 2
+    words.len() <= 2
         && words
             .iter()
             .all(|w| NON_DIRECTIVE_VOCALIZATIONS.contains(&w.as_str()))
-    {
-        return true;
-    }
-    false
 }
 
 /// Detects Whisper's off-mic stitching glitch where terminal punctuation is immediately followed
