@@ -324,7 +324,85 @@ pub fn compute_live_target_text(
                 .chain(already_norm[skip + 1..].iter())
                 .eq(curr_norm[..limit].iter())
         });
-    if limit < already_word_count && !allow_compound_contraction && !allow_anchored_contraction {
+    // Allow a full-window 2-pass-agreed contraction (e.g. "What does this work for you" [6w] ->
+    // "What does this worktree add" [5w]) when:
+    // - It is a genuine rewrite rather than a pure subsequence word drop,
+    // - The diverged tail shares a >= 3-char leading/trailing stem with the replaced tail AND
+    //   preserves at least as many alphanumeric characters (proving the extra word was absorbed
+    //   into a compound/boundary rewrite rather than an unrelated trailing-word truncation like
+    //   "I want to go home" -> "I want to stay"), and
+    // - The exact character diff stays strictly inside the live editable tail (<= MAX_LIVE_BACKSPACES,
+    //   never crossing a completed sentence boundary).
+    let allow_in_tail_rewrite_contraction = pause_commit
+        && allow_pause_commit
+        && limit >= 1
+        && limit < already_word_count
+        && limit + 2 >= already_word_count
+        && {
+            let is_subsequence = {
+                let mut ci = 0usize;
+                for aw in &already_norm {
+                    if ci < limit && aw == &curr_norm[ci] {
+                        ci += 1;
+                    }
+                }
+                ci == limit
+            };
+            let div_idx = already_norm
+                .iter()
+                .zip(curr_norm[..limit].iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let already_tail = &already_norm[div_idx..];
+            let curr_tail = &curr_norm[div_idx..limit];
+            let already_tail_chars: usize = already_tail.iter().map(|w| w.chars().count()).sum();
+            let curr_tail_chars: usize = curr_tail.iter().map(|w| w.chars().count()).sum();
+            let shared_edge_stem = matches!(
+                (already_tail.first(), curr_tail.first()),
+                (Some(a), Some(c))
+                    if a.chars().zip(c.chars()).take_while(|(x, y)| x == y).count() >= 3
+            ) || matches!(
+                (already_tail.last(), curr_tail.last()),
+                (Some(a), Some(c))
+                    if a.chars()
+                        .rev()
+                        .zip(c.chars().rev())
+                        .take_while(|(x, y)| x == y)
+                        .count()
+                        >= 3
+            );
+            if is_subsequence
+                || curr_tail.is_empty()
+                || !shared_edge_stem
+                || curr_tail_chars < already_tail_chars
+            {
+                false
+            } else {
+                let mut candidate_words: Vec<String> = curr_words[..limit]
+                    .iter()
+                    .map(|w| (*w).to_string())
+                    .collect();
+                if let Some(last) = candidate_words.last_mut() {
+                    let trimmed = last.trim_end_matches(['.', ',', ';', '?', '!']);
+                    if !trimmed.is_empty() {
+                        *last = trimmed.to_string();
+                    }
+                }
+                let candidate = candidate_words.join(" ");
+                let desired_stable = stabilize_prefix_words(already_typed, &candidate);
+                let total_chars = already_typed.chars().count();
+                let allowed_bs = total_chars
+                    .saturating_sub(locked_prefix_chars(already_typed, MAX_LIVE_BACKSPACES));
+                compute_text_replace_diff(already_typed, &desired_stable).is_some_and(
+                    |(bs, ins)| bs <= allowed_bs && ins.chars().any(|c| c.is_alphanumeric()),
+                )
+            }
+        };
+    if limit < already_word_count
+        && !allow_compound_contraction
+        && !allow_anchored_contraction
+        && !allow_in_tail_rewrite_contraction
+    {
         // An earlier locked word wobbled (e.g. "always on" <-> "always-on", "safe" <-> "saved",
         // "lock" <-> "locked") or `already_typed` has more words than `curr` after an earlier
         // transient insertion. Do NOT freeze live streaming while the user keeps speaking quickly:
@@ -1475,6 +1553,11 @@ pub struct LiveDictationEngine {
     pub stalled_unagreed_passes: usize,
     pub confirmed_sentence_lock_chars: usize,
     pub pause_polished_lock_chars: usize,
+    /// Normalized words of the streaming (`small.en`) transcript immediately before the most recent
+    /// `commit_pause_polish`, used as a shadow alignment anchor when `small.en` continues decoding
+    /// past a pause-polished span whose final word(s) disagreed with `large-v3-turbo` (e.g.
+    /// `small.en` "I just ran in" vs `large-v3-turbo` "I just read it.", or "the quen" vs "the Quan").
+    pub pause_polish_streaming_anchor: Vec<String>,
     pub user_edit_lock_chars: usize,
     pub last_pause_polish_attempted_speech_sample: usize,
     pub last_pause_polished_speech_sample: usize,
@@ -1515,6 +1598,7 @@ impl LiveDictationEngine {
             stalled_unagreed_passes: 0,
             confirmed_sentence_lock_chars: 0,
             pause_polished_lock_chars: 0,
+            pause_polish_streaming_anchor: Vec::new(),
             user_edit_lock_chars: 0,
             last_pause_polish_attempted_speech_sample: 0,
             last_pause_polished_speech_sample: 0,
@@ -1548,6 +1632,7 @@ impl LiveDictationEngine {
         self.stalled_unagreed_passes = 0;
         self.confirmed_sentence_lock_chars = 0;
         self.pause_polished_lock_chars = 0;
+        self.pause_polish_streaming_anchor.clear();
         self.user_edit_lock_chars = 0;
         self.last_pause_polish_attempted_speech_sample = sample_count;
         self.last_pause_polished_speech_sample = sample_count;
@@ -1586,6 +1671,7 @@ impl LiveDictationEngine {
             .trim_end_matches(['.', ',', ';', '?', '!'])
             .chars()
             .count();
+        self.pause_polish_streaming_anchor.clear();
         self.last_pause_polish_attempted_speech_sample = sample_count;
         self.last_pause_polished_speech_sample = sample_count;
         self.rollover_events.clear();
@@ -2000,6 +2086,7 @@ impl LiveDictationEngine {
         self.stable_same_passes = 0;
         self.stalled_new_word_passes = 0;
         self.stalled_unagreed_passes = 0;
+        self.pause_polish_streaming_anchor.clear();
         if kind == RolloverKind::PauseBoundary {
             self.confirmed_sentence_lock_chars = self
                 .confirmed_sentence_lock_chars
@@ -2872,6 +2959,15 @@ impl LiveDictationEngine {
             }
         }
         if plan.delta.is_none() || typed_ok {
+            let pre_polish_words: Vec<String> = self
+                .last_transcript
+                .split_whitespace()
+                .map(normalize_stream_word)
+                .filter(|w| !w.is_empty())
+                .collect();
+            if !pre_polish_words.is_empty() {
+                self.pause_polish_streaming_anchor = pre_polish_words;
+            }
             self.last_transcript = plan.merged_transcript.clone();
             self.prev_transcript = plan.merged_transcript.clone();
             self.stable_same_passes = self.stable_same_passes.max(1);
@@ -3002,6 +3098,7 @@ impl LiveDictationEngine {
         let detailed_diff = desired.as_deref().and_then(|d| {
             compute_safe_tail_diff_detailed(&self.typed_text, d, MAX_LIVE_BACKSPACES)
         });
+        let raw_diff_was_none = detailed_diff.is_none();
         // Guard primary-model pause-polished words and pre-user-interaction text from ever being
         // backspaced by subsequent streaming passes, while still allowing 0-backspace suffix
         // appends when the user continues speaking.
@@ -3088,10 +3185,21 @@ impl LiveDictationEngine {
                             }
                         }
                     }
-                    return None;
+                    return self.anchor_append_via_pause_polish_stream(desired.as_deref());
                 }
             }
             Some(diff)
+        });
+        // Also cover the case where `compute_safe_tail_diff_detailed` itself returned `None`
+        // (e.g. `pause_polish` diverged from `small.en` across > `MAX_LIVE_BACKSPACES` or before
+        // a sentence boundary AND replaced the trailing word so `typed_text`'s own tail cannot
+        // anchor in `desired`).
+        let detailed_diff = detailed_diff.or_else(|| {
+            if raw_diff_was_none {
+                self.anchor_append_via_pause_polish_stream(desired.as_deref())
+            } else {
+                None
+            }
         });
         // Guard pause-confirmed completed sentences from wholesale multi-word erasure (e.g. bs=7
         // erasing "As well" when Whisper briefly drops it at the start of "It just missed..."),
@@ -3119,16 +3227,30 @@ impl LiveDictationEngine {
                         .map(|w| normalize_stream_word(w))
                         .collect();
                     let inserted_first = inserted_words.first().cloned().unwrap_or_default();
-                    let shares_leading_stem = deleted_words
-                        .first()
-                        .map(|dw| {
-                            dw.chars()
-                                .zip(inserted_first.chars())
-                                .take_while(|(a, b)| a == b)
-                                .count()
-                                >= 2
-                        })
-                        .unwrap_or(false);
+                    let mid_word_stem_extension = keep > 0
+                        && typed_chars[keep - 1].is_alphanumeric()
+                        && diff
+                            .insert
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_alphanumeric())
+                        && typed_chars[..keep]
+                            .iter()
+                            .rev()
+                            .take_while(|c| c.is_alphanumeric())
+                            .count()
+                            >= 3;
+                    let shares_leading_stem = mid_word_stem_extension
+                        || deleted_words
+                            .first()
+                            .map(|dw| {
+                                dw.chars()
+                                    .zip(inserted_first.chars())
+                                    .take_while(|(a, b)| a == b)
+                                    .count()
+                                    >= 2
+                            })
+                            .unwrap_or(false);
                     if deleted_words.len() >= 2 && !shares_leading_stem {
                         // If the replacement is an in-place wobble over the same confirmed span
                         // (e.g. "existing task" -> "X16 task" or "X16 task and rerun..."), align on
@@ -3215,6 +3337,121 @@ impl LiveDictationEngine {
             desired,
             delta,
             strategy,
+        })
+    }
+
+    /// Dual-model shadow anchor fallback: when `pause_polish` (`large-v3-turbo`) replaced the
+    /// final word(s) of a paused clause with text that streaming `small.en` continues to hear
+    /// differently (e.g. `large-v3-turbo` `"I just read it."` vs `small.en` `"I just ran in. Did I
+    /// do anything?"`, or `"the Quan..."` vs `"the quen... 2.5"`), align `desired` against
+    /// `small.en`'s own pre-polish anchor words (2-word/1-word exact tail, or penultimate 2-word
+    /// anchor + 1 substituted trailing word) so newly spoken words append immediately with 0
+    /// backspaces instead of stalling into a premature rollover.
+    fn anchor_append_via_pause_polish_stream(&self, desired: Option<&str>) -> Option<TailDiff> {
+        if !self.dual_model || self.pause_polish_streaming_anchor.is_empty() {
+            return None;
+        }
+        let at_polish_boundary = self
+            .typed_text
+            .trim_end_matches(['.', ',', ';', '?', '!'])
+            .chars()
+            .count()
+            <= self.pause_polished_lock_chars;
+        if !at_polish_boundary {
+            return None;
+        }
+        let desired_str = desired?;
+        let desired_raw: Vec<&str> = desired_str.split_whitespace().collect();
+        let desired_norm: Vec<String> = desired_raw
+            .iter()
+            .map(|w| normalize_stream_word(w))
+            .collect();
+        let typed_wc = self.typed_text.split_whitespace().count();
+        let typed_last = self
+            .typed_text
+            .split_whitespace()
+            .last()
+            .map(normalize_stream_word)
+            .unwrap_or_default();
+        // If `desired` already ends on the same trailing word as `typed_text` at the same word
+        // count, there are no new words past the pause-polished clause.
+        if desired_norm.len() <= typed_wc
+            && !typed_last.is_empty()
+            && desired_norm.last().map(String::as_str) == Some(typed_last.as_str())
+        {
+            return None;
+        }
+
+        let anchor = &self.pause_polish_streaming_anchor;
+        let anchor_len = anchor.len();
+        let has_new_words_past = |end: usize| {
+            end < desired_raw.len()
+                && (anchor_len >= typed_wc || desired_raw.len() > typed_wc)
+        };
+        let mut append_from: Option<usize> = None;
+
+        // 1. Exact tail match on `small.en`'s pre-polish words (2-word tail, then 1-word tail
+        //    >= 3 chars near `anchor_len`).
+        for tail_len in [2usize, 1] {
+            if anchor_len < tail_len {
+                continue;
+            }
+            let tail = &anchor[anchor_len - tail_len..];
+            if tail_len == 1 && tail[0].chars().count() < 3 {
+                continue;
+            }
+            let win_start = anchor_len
+                .saturating_sub(tail_len + 3)
+                .min(desired_norm.len());
+            let win_end = (anchor_len + 3).min(desired_norm.len());
+            if win_end >= win_start + tail_len {
+                if let Some(rel) = desired_norm[win_start..win_end]
+                    .windows(tail_len)
+                    .position(|w| w == tail)
+                {
+                    let end = win_start + rel + tail_len;
+                    if has_new_words_past(end) {
+                        append_from = Some(end);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Penultimate 2-word anchor + 1 substituted trailing word (handles `small.en`
+        //    oscillating its own final pre-polish word like "about the quen" <->
+        //    "about the Kwen 2.5" <-> "about the coin 2.5").
+        if append_from.is_none() && anchor_len >= 3 {
+            let penult = &anchor[anchor_len - 3..anchor_len - 1];
+            let win_start = anchor_len.saturating_sub(6).min(desired_norm.len());
+            let win_end = (anchor_len + 2).min(desired_norm.len());
+            if win_end >= win_start + 2 {
+                if let Some(rel) = desired_norm[win_start..win_end]
+                    .windows(2)
+                    .position(|w| w == penult)
+                {
+                    let end_after_sub = win_start + rel + 3;
+                    if has_new_words_past(end_after_sub) {
+                        append_from = Some(end_after_sub);
+                    }
+                }
+            }
+        }
+
+        let start_idx = append_from?;
+        let suffix = &desired_raw[start_idx..];
+        if suffix.is_empty() {
+            return None;
+        }
+        let mut append = String::new();
+        if !self.typed_text.ends_with(char::is_whitespace) {
+            append.push(' ');
+        }
+        append.push_str(&suffix.join(" "));
+        Some(TailDiff {
+            backspaces: 0,
+            insert: append,
+            strategy: DiffStrategy::LockedPrefixAnchorAppend,
         })
     }
 
@@ -5936,5 +6173,198 @@ mod tests {
             "plan_final_diff must never backspace across committed_window_prefix: {:?}",
             rolled_plan.delta
         );
+    }
+
+    #[test]
+    fn in_tail_rewrite_contraction_fixes_work_for_you_to_worktree_add_even_after_confirmed_lock() {
+        let mut engine = LiveDictationEngine::new(true);
+        // Passes 1-4 confirm "What does this work for you?" and set confirmed_sentence_lock_chars.
+        for i in 1..=4usize {
+            let plan = engine
+                .plan_pass(i * 4_000, "What does this work for you?")
+                .expect("pass should plan");
+            engine.commit_pass(&plan, true);
+        }
+        assert_eq!(engine.typed_text, "What does this work for you");
+        assert!(
+            engine.confirmed_sentence_lock_chars > 0,
+            "confirmed sentence lock should be armed after 3+ identical passes"
+        );
+
+        // Whisper re-decodes the compound + final word ("worktree add?") across 2 agreeing passes.
+        let p5 = engine
+            .plan_pass(20_000, "What does this worktree add?")
+            .expect("pass 5 should plan");
+        engine.commit_pass(&p5, true);
+        let p6 = engine
+            .plan_pass(24_000, "What does this worktree add?")
+            .expect("pass 6 should plan");
+        assert_eq!(
+            p6.delta,
+            Some((8, "tree add".to_string())),
+            "2-pass agreed compound stem rewrite must fix 'work for you' -> 'worktree add' cleanly"
+        );
+        engine.commit_pass(&p6, true);
+        assert_eq!(engine.typed_text, "What does this worktree add");
+        assert_eq!(engine.stalled_new_word_passes, 0);
+        assert!(engine.rollover_events.is_empty());
+
+        // Negative guard 1: pure subsequence trailing word drop must still be rejected.
+        assert_eq!(
+            compute_live_target_text(
+                "What does this work",
+                "What does this work",
+                "What does this work for",
+                true,
+            ),
+            None
+        );
+
+        // Negative guard 2: shrinking tail that drops a trailing word must still be rejected.
+        assert_eq!(
+            compute_live_target_text(
+                "What does this worktree",
+                "What does this worktree",
+                "What does this work for you",
+                true,
+            ),
+            None
+        );
+
+        // Negative guard 3: rewrite crossing a completed sentence boundary must still be rejected.
+        assert_eq!(
+            compute_live_target_text(
+                "Hello earth. What does this worktree add?",
+                "Hello earth. What does this worktree add?",
+                "Hello world. What does this work for you",
+                true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn pause_polish_streaming_anchor_appends_continued_speech_without_stall_or_word_drop() {
+        // Case A: exact pre-polish tail match ("I just ran in" polished to "I just read it.",
+        // then user continues "Did I do anything?").
+        let mut engine = LiveDictationEngine::new(true);
+        for i in 1..=2usize {
+            let p = engine
+                .plan_pass(i * 4_000, "I just ran in.")
+                .expect("pass");
+            engine.commit_pass(&p, true);
+        }
+        assert_eq!(engine.typed_text, "I just ran in");
+
+        let polish = engine
+            .plan_pause_polish_diff("I just read it.")
+            .expect("pause polish should plan");
+        engine.commit_pause_polish(&polish, true);
+        assert_eq!(engine.typed_text, "I just read it.");
+        assert_eq!(
+            engine.pause_polish_streaming_anchor,
+            vec!["i", "just", "ran", "in"]
+        );
+
+        // Continued streaming where small.en still hears "I just ran in" before the next sentence.
+        let c1 = engine
+            .plan_pass(16_000, "I just ran in. Did I do anything?")
+            .expect("c1");
+        engine.commit_pass(&c1, true);
+        let c2 = engine
+            .plan_pass(20_000, "I just ran in. Did I do anything?")
+            .expect("c2");
+        assert_eq!(
+            c2.strategy,
+            Some(DiffStrategy::LockedPrefixAnchorAppend),
+            "should shadow-anchor on small.en's pre-polish words with 0 backspaces"
+        );
+        assert_eq!(c2.delta, Some((0, " Did I do anything".to_string())));
+        engine.commit_pass(&c2, true);
+        assert_eq!(engine.typed_text, "I just read it. Did I do anything");
+        assert_eq!(engine.stalled_new_word_passes, 0);
+
+        // Next streaming pass chains cleanly via normal anchor append without re-triggering.
+        let c3 = engine
+            .plan_pass(24_000, "I just ran in. Did I do anything wrong today?")
+            .expect("c3");
+        engine.commit_pass(&c3, true);
+        let c4 = engine
+            .plan_pass(28_000, "I just ran in. Did I do anything wrong today?")
+            .expect("c4");
+        engine.commit_pass(&c4, true);
+        assert_eq!(
+            engine.typed_text,
+            "I just read it. Did I do anything wrong today"
+        );
+
+        // Case B: penultimate 2-word shadow anchor when small.en also wobbles its own final
+        // pre-polish word ("about the quen" -> pause polish "about the coin..." -> "about the
+        // Kwen... 2.5. I think it's 1.5 B parameters").
+        let mut engine_b = LiveDictationEngine::new(true);
+        for i in 1..=2usize {
+            let p = engine_b
+                .plan_pass(i * 4_000, "I'm talking about the quen.")
+                .expect("pass");
+            engine_b.commit_pass(&p, true);
+        }
+        let polish_b = engine_b
+            .plan_pause_polish_diff("I'm talking about the coin...")
+            .expect("pause polish b");
+        engine_b.commit_pause_polish(&polish_b, true);
+        assert_eq!(engine_b.typed_text, "I'm talking about the coin...");
+
+        let b1 = engine_b
+            .plan_pass(
+                16_000,
+                "I'm talking about the Kwen... 2.5. I think it's 1.5 B parameters.",
+            )
+            .expect("b1");
+        engine_b.commit_pass(&b1, true);
+        let b2 = engine_b
+            .plan_pass(
+                20_000,
+                "I'm talking about the Kwen... 2.5. I think it's 1.5 B parameters.",
+            )
+            .expect("b2");
+        assert_eq!(b2.strategy, Some(DiffStrategy::LockedPrefixAnchorAppend));
+        assert_eq!(
+            b2.delta,
+            Some((0, " 2.5. I think it's 1.5 B parameters".to_string())),
+            "continued clause starting with '2.5.' must append immediately without dropping '2.5'"
+        );
+        engine_b.commit_pass(&b2, true);
+        assert_eq!(
+            engine_b.typed_text,
+            "I'm talking about the coin... 2.5. I think it's 1.5 B parameters"
+        );
+        assert_eq!(engine_b.stalled_new_word_passes, 0);
+
+        // Case C (negative guard): if pause_polish expanded a missing trailing word ("I just ran"
+        // -> "I just read it.") and small.en merely catches up to "I just ran it." with no new
+        // speech, shadow anchor must NOT duplicate "it".
+        let mut engine_c = LiveDictationEngine::new(true);
+        for i in 1..=2usize {
+            let p = engine_c
+                .plan_pass(i * 4_000, "I just ran.")
+                .expect("pass");
+            engine_c.commit_pass(&p, true);
+        }
+        let polish_c = engine_c
+            .plan_pause_polish_diff("I just read it.")
+            .expect("pause polish c");
+        engine_c.commit_pause_polish(&polish_c, true);
+        assert_eq!(engine_c.typed_text, "I just read it.");
+        for i in 3..=4usize {
+            let p = engine_c
+                .plan_pass(i * 4_000, "I just ran it.")
+                .expect("catchup");
+            assert_eq!(
+                p.delta, None,
+                "catchup to same pause-polished word must not duplicate 'it'"
+            );
+            engine_c.commit_pass(&p, true);
+        }
+        assert_eq!(engine_c.typed_text, "I just read it.");
     }
 }

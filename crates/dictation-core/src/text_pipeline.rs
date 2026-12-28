@@ -1445,7 +1445,7 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "windows", "wine", "wing", "winner", "winter", "wipe", "wire", "wired", "wireless", "wise",
     "wish", "with", "withdraw", "within", "without", "wizard", "woke", "woman", "women", "wonder",
     "wood", "word", "wording", "words", "work", "worked", "worker", "workers", "working",
-    "workload", "works", "workshop", "worktree", "world", "worry", "worse", "worst", "worth",
+    "workload", "works", "workshop", "world", "worry", "worse", "worst", "worth",
     "would", "wrap", "wrapped", "wrapper", "write", "writer", "writes", "writing", "written",
     "wrong", "wrote", "yard", "yeah", "year", "years", "yellow", "yesterday", "yield", "young",
     "your", "yours", "yourself", "youtube", "zero", "zombie", "zone", "zoom",
@@ -1796,5 +1796,6 @@ mod tests {
         assert!(is_common_english_word("feature"));
         assert!(is_common_english_word("data"));
         assert!(!is_common_english_word("kubernetes"));
+        assert!(!is_common_english_word("worktree"));
     }
 }

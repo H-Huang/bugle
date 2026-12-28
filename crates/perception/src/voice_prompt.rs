@@ -54,6 +54,12 @@ pub fn is_noise_learned_term(term: &str) -> bool {
     if trimmed.contains('\'') || is_spelled_out_letters(trimmed) || looks_like_hex_or_numeric_noise(trimmed) {
         return true;
     }
+    // Plain 2-3 letter all-lowercase ASCII words ("ran", "add", "met", "won") are overwhelmingly
+    // everyday English words rather than domain jargon; keep acronyms ("GPU", "CLI"), digits
+    // ("k8s", "v2"), and capitalized/longer terms ("Qwen", "worktree", "kubectl").
+    if trimmed.len() <= 3 && trimmed.chars().all(|c| c.is_ascii_lowercase()) {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     is_stopword(&lower) || dictation_core::is_common_english_word(&lower)
 }
@@ -325,7 +331,10 @@ pub fn extract_correction_new_terms(raw_text: &str, corrected_text: &str) -> Vec
             continue;
         };
         let lower = tok.to_ascii_lowercase();
-        if lower.len() < 2 || is_stopword(&lower) || raw_words.contains(&lower) {
+        if lower.len() < 2
+            || is_noise_learned_term(tok)
+            || raw_words.contains(&lower)
+        {
             continue;
         }
         if seen.insert(lower) {
@@ -546,6 +555,34 @@ mod tests {
             "update the kubectl config",
         );
         assert_eq!(added, vec!["kubectl".to_string()]);
+
+        // Common everyday English typo fixes must never pollute learned-vocab.json.
+        assert!(extract_correction_new_terms(
+            "I just read it. Did I do anything?",
+            "I just ran it. Did I do anything?",
+        )
+        .is_empty());
+
+        // Mixed edit keeps rare/domain terms ("worktree", "Qwen") while skipping common words ("add").
+        assert_eq!(
+            extract_correction_new_terms(
+                "What does this work for you?",
+                "What does this worktree add?",
+            ),
+            vec!["worktree".to_string()]
+        );
+        assert_eq!(
+            extract_correction_new_terms(
+                "I'm talking about the Quan 2.5.",
+                "I'm talking about the Qwen 2.5.",
+            ),
+            vec!["Qwen".to_string()]
+        );
+        // Uppercase acronyms and alphanumeric short tokens still pass.
+        assert_eq!(
+            extract_correction_new_terms("check the cpu on kate", "check the GPU on k8s"),
+            vec!["GPU".to_string(), "k8s".to_string()]
+        );
     }
 
     #[test]
