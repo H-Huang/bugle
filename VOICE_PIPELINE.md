@@ -15,7 +15,7 @@ flowchart TD
     Mic --> Ring
     Mic --> DSP
 
-    DSP --> Wake["3. Always-On Wake & Eligibility Gates (Idle Standby)<br/>Live AX editable check · Scope · AFK 90s · TTS cooldown<br/>Pre-AGC near-field SNR · Post-AGC RMS · Silero VAD<br/>Optional: Owner Voice Lock (ANE CAM++)"]
+    DSP --> Wake["3. Always-On Wake & Eligibility Gates (Idle Standby)<br/>Live AX editable check · Scope · AFK 30s · Room cooldown 18s · TTS cooldown<br/>Pre-AGC near-field SNR · Post-AGC RMS · Silero VAD<br/>Optional: Owner Voice Lock (ANE CAM++ wake + mid-session)"]
     PTT["Manual Trigger (⌥Space / Mic button)"]
 
     Wake --> Route["4. Target Router"]
@@ -75,7 +75,7 @@ flowchart TD
 - **Code:** `apps/desktop/src-tauri/src/always_on_voice.rs`, `crates/perception/src/audio.rs`, `apps/desktop/src-tauri/src/owner_voice.rs`
 - **Context Eligibility (must ALL pass before waking):**
   1. Enabled, unmuted, Local Whisper active, not already dictating, Call Mic inactive, no active meeting context.
-  2. Not Privacy-Guarded / redacted (e.g. 1Password) and not AFK (`<= 90 s` since last OS keyboard/mouse/scroll input) and outside `500 ms` TTS playback cooldown.
+  2. Not Privacy-Guarded / redacted (e.g. 1Password), not paused for a live room conversation (`18 s` cooldown after non-owner room speech), not AFK (`<= 30 s` since last OS keyboard/mouse/scroll input), and outside `500 ms` TTS playback cooldown.
   3. Fresh `<2 ms` Accessibility check confirms cursor is in a non-password editable text input (`AXSecureTextField` always returns `false`), or inside HUD `PromptBar`.
   4. Matches `alwaysOnVoiceScope` (`allEditableInputs` vs `aiAndCodingAppsOnly`) and per-app Voice App Routing.
 - **Multi-Layer Acoustic Wake Gate (in order):**
@@ -193,7 +193,8 @@ When tuning edge cases without adding more Settings UI clutter, these are the pr
 | Constant / Formula | Current Value | Location | Purpose |
 | --- | --- | --- | --- |
 | `STANDBY_WAKE_MIN_SAMPLES` | `4_800` (300 ms) | `apps/desktop/src-tauri/src/always_on_voice.rs` | Minimum buffered speech before Always-On inspects focus & Silero (filters clicks/coughs) |
-| `DEFAULT_ALWAYS_ON_AFK_DISARM_SECS` | `90.0 s` | `apps/desktop/src-tauri/src/always_on_voice.rs` | Auto-disarms Always-On when no OS keyboard/mouse/scroll activity occurs |
+| `DEFAULT_ALWAYS_ON_AFK_DISARM_SECS` | `30.0 s` | `apps/desktop/src-tauri/src/always_on_voice.rs` | Auto-disarms Always-On when no OS keyboard/mouse/scroll activity occurs |
+| `ROOM_CONVERSATION_COOLDOWN_SECS` | `18 s` | `apps/desktop/src-tauri/src/always_on_voice.rs` | Pauses Always-On after Owner Voice Lock rejects live non-owner room speech; cleared by click/key or `⌥Space` |
 | Pre-AGC near-field SNR & speech ratios | `2.4×` floor / `0.16×` speech (`3.5×` / `0.28×` w/ speakers) | `crates/perception/src/audio.rs` (`check_always_on_raw_near_field`) | Blocks distant across-the-room voices & speaker bleed before AGC |
 | Silero wake continuity | `4` frames @ `0.45` (`6` @ `0.55` w/ speakers) | `crates/perception/src/audio.rs` (`passes_always_on_wake_gate`) | Requires sustained human speech frames (32 ms each) to wake |
 | `TARGET_SPEECH_RMS` / `MAX_AGC_GAIN` / `MAX_SILENCE_RMS` | `0.065` / `10.0×` (+20 dB) / `0.00045` | `crates/dictation-core/src/dsp.rs` | Normalizes quiet USB/XLR mics without lifting room tone into Whisper |

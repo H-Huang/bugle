@@ -1457,7 +1457,21 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                     PttPressAction::ToggleAlwaysOnMute => {
                         let st_mute = st.clone();
                         tauri::async_runtime::spawn(async move {
-                            let next = !st_mute.always_on_voice_muted.load(Ordering::Relaxed);
+                            let currently_muted =
+                                st_mute.always_on_voice_muted.load(Ordering::Relaxed);
+                            if !currently_muted
+                                && crate::always_on_voice::is_room_conversation_cooldown_active(
+                                    &st_mute,
+                                    None,
+                                )
+                            {
+                                // Pressing ⌥Space while paused for a room conversation immediately
+                                // resumes Always-On instead of muting it.
+                                crate::always_on_voice::clear_room_conversation_cooldown(&st_mute);
+                                crate::always_on_voice::emit_always_on_voice_status(&st_mute);
+                                return;
+                            }
+                            let next = !currently_muted;
                             if let Err(err) =
                                 crate::always_on_voice::set_always_on_voice_muted_internal(
                                     &st_mute, next,

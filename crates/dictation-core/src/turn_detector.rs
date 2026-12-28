@@ -342,6 +342,145 @@ pub fn auto_submit_accidental_guard_reason(
     None
 }
 
+/// Minimum average Whisper token probability required for an Always-On (`auto_armed`) wake to
+/// inject the very first words into an empty target input. Filters distant/muffled room chatter
+/// before it seeds an utterance while staying well below close-mic speech (~0.70–0.98).
+pub const AUTO_ARMED_EMPTY_START_MIN_TOKEN_PROB: f32 = 0.42;
+
+/// Returns `true` when an Always-On (`auto_armed`) streaming pass on an empty utterance should be
+/// held back from typing because it looks like distant/muffled background noise or a lone
+/// non-directive vocalization ("Huh?", "Ahem.", "Haha").
+///
+/// The audio window is intentionally kept intact so if the user continues speaking a real sentence
+/// ("Huh? What happened to the build?"), the next streaming pass types the full sentence cleanly.
+pub fn should_suppress_low_confidence_ambient_start(
+    auto_armed: bool,
+    has_typed_text: bool,
+    transcript: &str,
+    avg_token_prob: Option<f32>,
+) -> bool {
+    if !auto_armed || has_typed_text {
+        return false;
+    }
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let words: Vec<String> = trimmed
+        .split_whitespace()
+        .map(normalize_word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    if let Some(p) = avg_token_prob {
+        let min_prob = if words.len() <= 3 {
+            AUTO_ARMED_EMPTY_START_MIN_TOKEN_PROB
+        } else {
+            0.35
+        };
+        if p < min_prob {
+            return true;
+        }
+    }
+    // Never seed an Always-On session with a lone vocalization ("Huh?", "Ahem.", "Ugh", "Haha").
+    if words.len() <= 2
+        && words
+            .iter()
+            .all(|w| NON_DIRECTIVE_VOCALIZATIONS.contains(&w.as_str()))
+    {
+        return true;
+    }
+    false
+}
+
+/// Detects Whisper's off-mic stitching glitch where terminal punctuation is immediately followed
+/// by a lowercase word (e.g. `"eat. it. too"`), which almost never appears in clean close-mic
+/// English dictation.
+fn has_lowercase_after_terminal_punct(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '.' | '?' | '!') {
+            let mut saw_space = false;
+            while matches!(chars.peek(), Some(ch) if ch.is_whitespace()) {
+                saw_space = true;
+                chars.next();
+            }
+            if saw_space && matches!(chars.peek(), Some(ch) if ch.is_ascii_lowercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates an unsubmitted Always-On (`auto_armed`) dictation that timed out to
+/// `always_on_idle_standby` (meaning Smart Turn never saw a complete prompt and the user never
+/// submitted, switched away, or edited the input).
+///
+/// Returns `Some(reason)` only when multiple signals confirm an accidental background/room capture
+/// (e.g., 30 s of sparse audio yielding 16 fragmented words like `"Huh? ... eat. it. too ..."`),
+/// allowing the runtime to safely clear the stray text from the target input while preserving a
+/// copy on the HUD card. Deliberate slow prompts never trigger this guard.
+pub fn ambient_idle_standby_discard_reason(
+    transcript: &str,
+    audio_secs: f32,
+    avg_token_prob: Option<f32>,
+) -> Option<&'static str> {
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(guard_reason) = auto_submit_accidental_guard_reason(trimmed, true, avg_token_prob) {
+        if matches!(
+            guard_reason,
+            "non_directive_vocalization" | "repeated_noise_auto_armed"
+        ) {
+            return Some(guard_reason);
+        }
+    }
+    if audio_secs >= 6.0 && avg_token_prob.is_some_and(|p| p < AUTO_ARMED_MIN_TOKEN_PROB) {
+        return Some("low_confidence_idle_ambient");
+    }
+
+    let word_count = trimmed
+        .split_whitespace()
+        .map(normalize_word)
+        .filter(|w| !w.is_empty())
+        .count();
+    if word_count == 0 {
+        return None;
+    }
+
+    let words_per_sec = word_count as f32 / audio_secs.max(0.1);
+    if audio_secs >= 12.0 && words_per_sec < 0.75 {
+        let clauses: Vec<usize> = trimmed
+            .split(['.', '?', '!'])
+            .map(|seg| {
+                seg.split_whitespace()
+                    .map(normalize_word)
+                    .filter(|w| !w.is_empty())
+                    .count()
+            })
+            .filter(|&n| n > 0)
+            .collect();
+        let clause_count = clauses.len();
+        let short_fragment_count = clauses.iter().filter(|&&n| n <= 3).count();
+        let lowercase_post_punct = has_lowercase_after_terminal_punct(trimmed);
+
+        let fragmented = (clause_count >= 3 && short_fragment_count >= 2)
+            || lowercase_post_punct
+            || avg_token_prob.is_some_and(|p| p < 0.65)
+            || (audio_secs >= 20.0 && words_per_sec < 0.60);
+        if fragmented {
+            return Some("sparse_fragmented_ambient");
+        }
+    }
+
+    None
+}
+
 /// Trailing words that virtually never end a grammatical English clause without a following head
 /// or complement (articles, possessives, pure conjunctions, pre-modifiers, hesitations).
 /// These always apply a hard syntactic Hold (`<= 0.25`) so prosody alone never cuts off mid-clause.
@@ -3514,6 +3653,94 @@ mod tests {
         // Manual Push-to-Talk allows "There we go." if the user explicitly invoked PTT
         assert_eq!(
             auto_submit_accidental_guard_reason("There we go.", false, Some(0.91)),
+            None
+        );
+    }
+
+    #[test]
+    fn ambient_guards_suppress_side_conversation_and_preserve_slow_prompts() {
+        // 1. Empty-start guard holds back lone vocalizations ("Huh?", "Ahem.") and low-confidence
+        // off-mic noise on Always-On wakes without blocking continued sentences or manual PTT.
+        assert!(should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "Huh?",
+            Some(0.84)
+        ));
+        assert!(should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "Ahem.",
+            Some(0.90)
+        ));
+        assert!(should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "so kind of",
+            Some(0.38)
+        ));
+        // Once the speaker continues into a real prompt, the held window types cleanly.
+        assert!(!should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "Huh? What happened to the build?",
+            Some(0.86)
+        ));
+        // Manual Push-to-Talk (auto_armed=false) and non-empty utterances are never suppressed.
+        assert!(!should_suppress_low_confidence_ambient_start(
+            false,
+            false,
+            "Huh?",
+            Some(0.84)
+        ));
+        assert!(!should_suppress_low_confidence_ambient_start(
+            true,
+            true,
+            "Huh?",
+            Some(0.30)
+        ));
+
+        // 2. Idle-standby ambient guard catches the exact real-world side-conversation repro
+        // (`20261227-231150-460-4d8a0b`: 30.0 s -> 16 fragmented words with ". it. too").
+        let side_convo =
+            "Huh? I'm going to love it. I'm going to eat. it. too It's so kind of not";
+        assert_eq!(
+            ambient_idle_standby_discard_reason(side_convo, 30.0, Some(0.72)),
+            Some("sparse_fragmented_ambient")
+        );
+        // Low-confidence 8 s muffled room capture also discards cleanly on idle standby.
+        assert_eq!(
+            ambient_idle_standby_discard_reason(
+                "maybe over there near the door",
+                8.5,
+                Some(0.44)
+            ),
+            Some("low_confidence_idle_ambient")
+        );
+
+        // 3. Deliberate slow coding prompts must NEVER be discarded.
+        assert_eq!(
+            ambient_idle_standby_discard_reason(
+                "Please check the failing tests in the auth module.",
+                13.0,
+                Some(0.88)
+            ),
+            None
+        );
+        assert_eq!(
+            ambient_idle_standby_discard_reason(
+                "Refactor the database pool to retry transient connection errors with exponential backoff.",
+                14.0,
+                Some(0.91)
+            ),
+            None
+        );
+        assert_eq!(
+            ambient_idle_standby_discard_reason(
+                "Pull the current changes and merge them into main.",
+                9.5,
+                Some(0.85)
+            ),
             None
         );
     }

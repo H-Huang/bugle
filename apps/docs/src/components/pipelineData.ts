@@ -105,7 +105,7 @@ export const PIPELINE_STAGES: PipelineNode[] = [
         id: "wake-funnel",
         label: "4-Layer Acoustic Funnel",
         tag: "<2 ms · ~1% CPU",
-        what: "Checks editable cursor + 90 s AFK timer → raw pre-AGC near-field SNR → Silero sustained-speech frames → opt-in Owner Voice Lock on Apple Neural Engine (~1.7 ms).",
+        what: "Checks editable cursor + 30 s AFK & 18 s room-conversation cooldown → raw pre-AGC near-field SNR → Silero sustained-speech frames → opt-in Owner Voice Lock on Apple Neural Engine (~1.7 ms, wake + mid-session).",
         why: "Measuring proximity *before* AGC prevents distant coworkers or YouTube speakers from getting boosted into waking the GPU.",
         inputLabel: "Room audio",
         before: "Coworker talking 3 m away or laptop video",
