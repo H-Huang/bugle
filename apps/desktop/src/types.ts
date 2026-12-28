@@ -694,6 +694,17 @@ export interface AppSettings {
   account?: AccountProfile | null;
   traceSharing?: TraceSharingConfig;
   updater?: UpdaterSettings;
+  ghostCursor?: GhostCursorSettings;
+}
+
+export type GhostCursorPacing = "cautious" | "balanced" | "fast";
+
+export interface GhostCursorSettings {
+  enabled: boolean;
+  pacing: GhostCursorPacing;
+  previewOnly: boolean;
+  allowlistOnly: boolean;
+  allowedApps: string[];
 }
 
 export type UpdateChannel = "stable" | "beta" | "nightly";

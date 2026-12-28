@@ -1,0 +1,447 @@
+use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_ghost_cursor_allowed_apps() -> Vec<String> {
+    vec![
+        "Orca".to_string(),
+        "Visual Studio Code".to_string(),
+        "Terminal".to_string(),
+    ]
+}
+
+/// Coupled glide + pre-click anticipation pacing presets for Ghost Cursor.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum GhostCursorPacing {
+    Cautious,
+    #[default]
+    Balanced,
+    Fast,
+}
+
+impl GhostCursorPacing {
+    /// Returns `(glide_ms, anticipation_ms)` for this pacing preset.
+    pub const fn timings_ms(self) -> (u64, u64) {
+        match self {
+            Self::Cautious => (450, 750),
+            Self::Balanced => (220, 380),
+            Self::Fast => (120, 150),
+        }
+    }
+
+    pub const fn glide_ms(self) -> u64 {
+        self.timings_ms().0
+    }
+
+    pub const fn anticipation_ms(self) -> u64 {
+        self.timings_ms().1
+    }
+}
+
+/// Feature-gated settings for Ghost Cursor visual actions and sidecar lifecycle.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostCursorSettings {
+    /// Master feature flag (strictly `false` by default). When `false`, the sidecar never spawns.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Coupled glide duration + pre-click anticipation beat preset.
+    #[serde(default)]
+    pub pacing: GhostCursorPacing,
+    /// When `true`, Ghost Cursor glides and highlights targets without ever dispatching `AXPress`.
+    #[serde(default)]
+    pub preview_only: bool,
+    /// When `true`, actions are restricted strictly to `allowed_apps`.
+    #[serde(default = "default_true")]
+    pub allowlist_only: bool,
+    /// Explicitly allowlisted application names when `allowlist_only` is enabled.
+    #[serde(default = "default_ghost_cursor_allowed_apps")]
+    pub allowed_apps: Vec<String>,
+}
+
+impl Default for GhostCursorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pacing: GhostCursorPacing::Balanced,
+            preview_only: false,
+            allowlist_only: true,
+            allowed_apps: default_ghost_cursor_allowed_apps(),
+        }
+    }
+}
+
+/// Visual tone for Ghost Cursor overlay panels.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum GhostTone {
+    #[default]
+    Emerald,
+    Amber,
+    Sky,
+    Rose,
+}
+
+/// 4-tier safety classification for a desktop UI control/surface.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum GhostControlRiskTier {
+    /// Highlight/preview only.
+    Tier0Inspect,
+    /// Reversible UI interaction (tabs, toggles, navigation).
+    Tier1Reversible,
+    /// Destructive or externally side-effecting control requiring explicit confirmation.
+    Tier2MutatingConfirm,
+    /// Hard-blocked security/credential surface (never overridable).
+    Tier3Forbidden,
+}
+
+/// Quartz top-left logical screen rectangle shared across sidecar NDJSON and AX diffs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl GhostRect {
+    pub fn center(self) -> (f64, f64) {
+        (self.x + self.width * 0.5, self.y + self.height * 0.5)
+    }
+}
+
+/// Structured Accessibility control snapshot emitted by the sidecar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostAxControl {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub bounds: GhostRect,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub supports_press: bool,
+    #[serde(default)]
+    pub risky: bool,
+    #[serde(default)]
+    pub secure: bool,
+}
+
+/// Structured Accessibility window snapshot emitted by `snapshot_ax`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostAxSnapshot {
+    pub pid: i32,
+    pub app_name: String,
+    pub window_title: String,
+    pub window_bounds: GhostRect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_control: Option<GhostAxControl>,
+    #[serde(default)]
+    pub controls: Vec<GhostAxControl>,
+    #[serde(default)]
+    pub captured_at_ms: u64,
+}
+
+/// Observed value transition on an interactive AX control between pre- and post-snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostAxValueChange {
+    pub control_id: String,
+    pub role: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// Pure-Rust structural diff between two `GhostAxSnapshot` captures.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostAxDiff {
+    #[serde(default)]
+    pub nodes_added: Vec<GhostAxControl>,
+    #[serde(default)]
+    pub nodes_removed: Vec<GhostAxControl>,
+    #[serde(default)]
+    pub focus_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_focus_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_focus_id: Option<String>,
+    #[serde(default)]
+    pub title_changed: bool,
+    #[serde(default)]
+    pub previous_title: String,
+    #[serde(default)]
+    pub current_title: String,
+    #[serde(default)]
+    pub value_changed: Vec<GhostAxValueChange>,
+}
+
+impl GhostAxDiff {
+    /// Returns `true` when any observable UI state transition occurred.
+    pub fn is_meaningful_change(&self) -> bool {
+        !self.nodes_added.is_empty()
+            || !self.nodes_removed.is_empty()
+            || self.focus_changed
+            || self.title_changed
+            || !self.value_changed.is_empty()
+    }
+}
+
+/// Structured abort reason reported by the sidecar when a preview or action is cancelled.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GhostAbortReason {
+    EscPressed,
+    KeyPressed,
+    UserClicked,
+    UserScrolled,
+    MouseMoved,
+    ExplicitAbort,
+    TargetDrifted,
+}
+
+/// Outcome returned by the Ghost Cursor sidecar for every NDJSON request.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GhostActionOutcome {
+    Ok,
+    Previewed,
+    PreviewOnly,
+    Executed,
+    HumanAbort,
+    Aborted,
+    Hidden,
+    BlockedRisky,
+    BlockedForbidden,
+    TargetMissing,
+    TargetDrifted,
+    AxError,
+    InvalidRequest,
+}
+
+/// Execution timing breakdown reported by the sidecar.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostExecutionTiming {
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub glide_ms: u64,
+    #[serde(default)]
+    pub anticipation_ms: u64,
+}
+
+/// Bidirectional NDJSON command payload sent to the Ghost Cursor sidecar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum GhostSidecarCommand {
+    #[serde(rename_all = "camelCase")]
+    ListControls {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_nodes: Option<u32>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SnapshotAx {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_nodes: Option<u32>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Preview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<GhostTone>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_seconds: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        show_border: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_visible: Option<bool>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Act {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anticipation_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_only: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_risky: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_cg_fallback: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        show_border: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_seconds: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Abort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Hide,
+    Quit,
+}
+
+/// Top-level NDJSON request envelope sent on sidecar `stdin`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostSidecarRequest {
+    pub id: String,
+    #[serde(flatten)]
+    pub command: GhostSidecarCommand,
+}
+
+/// Top-level NDJSON response envelope received on sidecar `stdout`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostSidecarResponse {
+    pub id: String,
+    pub cmd: String,
+    pub ok: bool,
+    pub outcome: GhostActionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_reason: Option<GhostAbortReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_method: Option<String>,
+    #[serde(default)]
+    pub timing: GhostExecutionTiming,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<GhostAxSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<Vec<GhostAxControl>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<GhostAxControl>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AppSettings;
+
+    #[test]
+    fn ghost_cursor_settings_defaults_off_and_roundtrips() {
+        let settings = AppSettings::default();
+        assert!(!settings.ghost_cursor.enabled);
+        assert_eq!(settings.ghost_cursor.pacing, GhostCursorPacing::Balanced);
+        assert!(!settings.ghost_cursor.preview_only);
+        assert!(settings.ghost_cursor.allowlist_only);
+        assert!(settings
+            .ghost_cursor
+            .allowed_apps
+            .iter()
+            .any(|a| a == "Orca"));
+
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["ghostCursor"]["enabled"], false);
+        assert_eq!(json["ghostCursor"]["pacing"], "balanced");
+        assert_eq!(json["ghostCursor"]["previewOnly"], false);
+        assert_eq!(json["ghostCursor"]["allowlistOnly"], true);
+
+        // Legacy settings JSON without `ghostCursor` deserializes safely with `enabled: false`.
+        let mut legacy = json.as_object().unwrap().clone();
+        legacy.remove("ghostCursor");
+        let parsed: AppSettings =
+            serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
+        assert!(!parsed.ghost_cursor.enabled);
+        assert_eq!(parsed.ghost_cursor.pacing, GhostCursorPacing::Balanced);
+    }
+
+    #[test]
+    fn pacing_presets_match_documented_timings() {
+        assert_eq!(GhostCursorPacing::Cautious.timings_ms(), (450, 750));
+        assert_eq!(GhostCursorPacing::Balanced.timings_ms(), (220, 380));
+        assert_eq!(GhostCursorPacing::Fast.timings_ms(), (120, 150));
+    }
+
+    #[test]
+    fn sidecar_request_and_response_ndjson_roundtrip() {
+        let req = GhostSidecarRequest {
+            id: "req-1".to_string(),
+            command: GhostSidecarCommand::Act {
+                app_name: Some("Orca".to_string()),
+                target: Some("Toggle sidebar".to_string()),
+                control_id: None,
+                intent: Some("Toggle sidebar".to_string()),
+                duration_ms: Some(220),
+                anticipation_ms: Some(380),
+                preview_only: Some(true),
+                allow_risky: Some(false),
+                allow_cg_fallback: Some(false),
+                show_border: Some(true),
+                ttl_seconds: Some(4.0),
+            },
+        };
+        let val = serde_json::to_value(&req).unwrap();
+        assert_eq!(val["id"], "req-1");
+        assert_eq!(val["cmd"], "act");
+        assert_eq!(val["appName"], "Orca");
+        assert_eq!(val["durationMs"], 220);
+        assert_eq!(val["anticipationMs"], 380);
+        assert_eq!(val["previewOnly"], true);
+        let decoded: GhostSidecarRequest = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded, req);
+
+        let resp_json = serde_json::json!({
+            "id": "req-1",
+            "cmd": "act",
+            "ok": false,
+            "outcome": "human_abort",
+            "abortReason": "mouse_moved",
+            "error": "Mouse moved",
+            "timing": { "elapsedMs": 140, "glideMs": 220, "anticipationMs": 380 },
+            "control": {
+                "id": "AXButton|toggle sidebar|16,16",
+                "role": "AXButton",
+                "label": "Toggle sidebar",
+                "bounds": { "x": 116.0, "y": 66.0, "width": 28.0, "height": 28.0 },
+                "enabled": true,
+                "supportsPress": true,
+                "risky": false,
+                "secure": false
+            }
+        });
+        let resp: GhostSidecarResponse = serde_json::from_value(resp_json).unwrap();
+        assert_eq!(resp.outcome, GhostActionOutcome::HumanAbort);
+        assert_eq!(resp.abort_reason, Some(GhostAbortReason::MouseMoved));
+        assert_eq!(resp.timing.elapsed_ms, 140);
+        assert_eq!(resp.control.as_ref().unwrap().label, "Toggle sidebar");
+    }
+}

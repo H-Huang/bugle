@@ -139,4 +139,38 @@ public enum TargetMatcher {
         }
         return riskyPhrases.contains(where: { norm.contains($0) })
     }
+
+    private static let forbiddenApps: Set<String> = [
+        "system settings",
+        "system preferences",
+        "keychain access",
+        "securityagent",
+        "coreservicesuiagent",
+        "localauthenticationuiagent",
+        "1password",
+        "bitwarden",
+        "dashlane",
+        "keepassxc",
+        "lastpass",
+        "passwords"
+    ]
+
+    /// True if the AX role is a hard-blocked sensitive input (e.g. password field).
+    public static func isForbiddenRole(_ role: String) -> Bool {
+        role == "AXSecureTextField"
+    }
+
+    /// True if the application is a non-overridable system security or credential surface.
+    public static func isForbiddenApp(_ appName: String) -> Bool {
+        let norm = normalize(appName)
+        if norm.isEmpty { return false }
+        if forbiddenApps.contains(norm) {
+            return true
+        }
+        return norm.contains("keychain")
+            || norm.contains("securityagent")
+            || norm.contains("1password")
+            || norm.contains("system settings")
+            || norm.contains("system preferences")
+    }
 }

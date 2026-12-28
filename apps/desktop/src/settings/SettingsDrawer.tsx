@@ -90,6 +90,10 @@ import {
   ToggleSwitch,
 } from "./controls";
 import {
+  GhostCursorPanel,
+  normalizeGhostCursorSettings,
+} from "./GhostCursorPanel";
+import {
   SETTINGS_SEARCH_INDEX,
   searchSettingsIndex,
   type SettingsSearchEntry,
@@ -5147,6 +5151,20 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   />
                 </SettingRow>
               </SettingCard>
+
+              <GhostCursorPanel
+                value={draft.ghostCursor}
+                highlightedSettingId={highlightedSettingId}
+                onChange={(patch) =>
+                  commitDraft((prev) => ({
+                    ...prev,
+                    ghostCursor: {
+                      ...normalizeGhostCursorSettings(prev.ghostCursor),
+                      ...patch,
+                    },
+                  }))
+                }
+              />
 
               <CollapsibleSection
                 title="Manual MCP JSON & Endpoint Details"

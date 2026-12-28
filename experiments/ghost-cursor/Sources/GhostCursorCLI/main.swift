@@ -51,27 +51,64 @@ struct CLIOptions {
     }
 }
 
-// MARK: - NDJSON Watch Protocol
+// MARK: - Sidecar Active Operation Tracking
 
-private struct WatchCommand: Decodable {
-    let cmd: String
-    let x: Double?
-    let y: Double?
-    let w: Double?
-    let h: Double?
-    let label: String?
-    let tone: String?
-    let durationMs: Int?
-    let ttlSeconds: Double?
-    let dashed: Bool?
-    let pulsing: Bool?
+private final class ActiveSidecarOperation {
+    private let onCancel: (GhostAbortReason) -> Void
+    private var completed = false
+
+    init(onCancel: @escaping (GhostAbortReason) -> Void) {
+        self.onCancel = onCancel
+    }
+
+    func markCompleted() {
+        completed = true
+    }
+
+    func cancel(reason: GhostAbortReason) {
+        guard !completed else { return }
+        completed = true
+        onCancel(reason)
+    }
+}
+
+private func elapsedMs(since startNanos: UInt64) -> UInt64 {
+    let now = DispatchTime.now().uptimeNanoseconds
+    return now >= startNanos ? (now - startNanos) / 1_000_000 : 0
+}
+
+private func emitSidecarResponse(_ response: SidecarResponse) {
+    let encoder = JSONEncoder()
+    guard let data = try? encoder.encode(response),
+          let line = String(data: data, encoding: .utf8) else {
+        return
+    }
+    fputs(line + "\n", stdout)
+    fflush(stdout)
+}
+
+private func resolveControl(
+    in win: TargetAppWindow,
+    controls: [AXControl],
+    controlId: String?,
+    target: String?
+) -> AXControl? {
+    if let cid = controlId?.trimmingCharacters(in: .whitespacesAndNewlines), !cid.isEmpty {
+        if let exact = controls.first(where: { $0.toPayload(windowBounds: win.windowBounds).id == cid }) {
+            return exact
+        }
+    }
+    if let query = target?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
+        return AXEngine.matchControls(query: query, in: controls).first?.control
+    }
+    return nil
 }
 
 // MARK: - AppKit Runner
 
 private func printUsage() {
     let text = """
-    ghost-cursor — Standalone macOS Ghost Cursor & Background AX Monitor (Prototype)
+    ghost-cursor — Standalone macOS Ghost Cursor & Background AX Sidecar
 
     Usage:
       ghost-cursor list [--app <AppName>]
@@ -82,9 +119,9 @@ private func printUsage() {
           or moving your real mouse.
 
       ghost-cursor click <target> [--app <AppName>] [--live] [--allow-risky]
-          Highlight <target> with pre-click anticipation (Esc or mouse move aborts!).
-          Defaults to dry-run preview; pass --live to trigger background AXPress click
-          without hijacking your physical cursor.
+          Highlight <target> with pre-click anticipation (Esc, keypress, click, scroll,
+          or mouse move > 42pt aborts!). Defaults to dry-run preview; pass --live to
+          trigger background AXPress click without hijacking your physical cursor.
 
       ghost-cursor demo [--app <AppName>] [--no-border]
           Purely visual (zero clicks) walkthrough across up to 3 real buttons in the
@@ -92,15 +129,17 @@ private func printUsage() {
 
       ghost-cursor selftest
           Run built-in unit tests for multi-monitor coordinate conversion,
-          label scoring, and risky-control guards (no Xcode required).
+          label scoring, risky/forbidden-control guards, and NDJSON protocol codecs.
 
-      ghost-cursor watch
-          Read NDJSON overlay commands from stdin (one JSON object per line):
-            {"cmd":"move","x":500,"y":300,"label":"Clicking Submit","tone":"emerald","durationMs":220}
-            {"cmd":"highlight","x":460,"y":284,"w":80,"h":32,"tone":"amber","dashed":true}
-            {"cmd":"border","x":100,"y":80,"w":1200,"h":800,"tone":"sky"}
-            {"cmd":"pulse","x":500,"y":300,"tone":"emerald"}
-            {"cmd":"hide"}
+      ghost-cursor watch (alias: sidecar)
+          Bidirectional NDJSON stdin/stdout sidecar protocol:
+            {"id":"1","cmd":"list_controls","appName":"Orca"}
+            {"id":"2","cmd":"snapshot_ax","appName":"Orca"}
+            {"id":"3","cmd":"preview","appName":"Orca","target":"Toggle sidebar","durationMs":220,"holdMs":600}
+            {"id":"4","cmd":"act","appName":"Orca","target":"Toggle sidebar","durationMs":220,"anticipationMs":380,"previewOnly":true}
+            {"id":"5","cmd":"abort"}
+            {"id":"6","cmd":"hide"}
+          Legacy fire-and-forget overlay commands (move, highlight, border, pulse, quit) remain supported.
     """
     print(text)
 }
@@ -189,7 +228,7 @@ case "selftest":
     )
     assertCheck(abs(cf.origin.x - 494) < 0.001 && abs(cf.origin.y - 750) < 0.001, "cursor hotspot alignment")
 
-    // 3. Label matcher & risky-target guards
+    // 3. Label matcher & risky/forbidden-target guards
     assertCheck(abs(TargetMatcher.score(query: "toggle sidebar", candidate: "Toggle sidebar") - 1.0) < 0.001, "exact label match")
     assertCheck(TargetMatcher.score(query: "Toggle", candidate: "Toggle sidebar") > 0.85, "prefix label match")
     assertCheck(TargetMatcher.score(query: "unrelated", candidate: "Toggle sidebar") == 0.0, "unrelated label rejected")
@@ -198,8 +237,67 @@ case "selftest":
     assertCheck(TargetMatcher.isRiskyLabel("Merge pull request"), "risky: Merge pull request")
     assertCheck(!TargetMatcher.isRiskyLabel("Toggle sidebar"), "safe: Toggle sidebar")
     assertCheck(!TargetMatcher.isRiskyLabel("New tab"), "safe: New tab")
+    assertCheck(TargetMatcher.isForbiddenRole("AXSecureTextField"), "forbidden role: AXSecureTextField")
+    assertCheck(!TargetMatcher.isForbiddenRole("AXButton"), "allowed role: AXButton")
+    assertCheck(TargetMatcher.isForbiddenApp("System Settings"), "forbidden app: System Settings")
+    assertCheck(TargetMatcher.isForbiddenApp("Keychain Access"), "forbidden app: Keychain Access")
+    assertCheck(TargetMatcher.isForbiddenApp("1Password"), "forbidden app: 1Password")
+    assertCheck(!TargetMatcher.isForbiddenApp("Orca"), "allowed app: Orca")
 
-    print("ghost-cursor selftest: all 11 checks passed.")
+    // 4. Control fingerprinting quantization stability
+    let winBounds = CGRect(x: 100, y: 50, width: 1200, height: 800)
+    let fp1 = ControlFingerprint.make(
+        role: "AXButton",
+        label: "Toggle Sidebar",
+        bounds: CGRect(x: 121, y: 71, width: 28, height: 28),
+        windowBounds: winBounds
+    )
+    let fp2 = ControlFingerprint.make(
+        role: "AXButton",
+        label: "toggle sidebar",
+        bounds: CGRect(x: 123, y: 73, width: 28, height: 28),
+        windowBounds: winBounds
+    )
+    assertCheck(fp1 == fp2, "control fingerprint quantization stability")
+
+    // 5. Bidirectional NDJSON request/response round-trip
+    let reqJson = #"{"id":"req-42","cmd":"act","appName":"Orca","target":"Toggle sidebar","durationMs":220,"anticipationMs":380,"previewOnly":true}"#
+    let decodedReq = try? JSONDecoder().decode(SidecarRequest.self, from: Data(reqJson.utf8))
+    assertCheck(decodedReq?.id == "req-42" && decodedReq?.cmd == "act" && decodedReq?.previewOnly == true, "sidecar request decode")
+
+    let sampleCtrl = GhostAxControlPayload(
+        id: fp1,
+        role: "AXButton",
+        label: "Toggle sidebar",
+        value: nil,
+        bounds: GhostRectPayload(x: 121, y: 71, width: 28, height: 28),
+        enabled: true,
+        supportsPress: true,
+        risky: false,
+        secure: false
+    )
+    let sampleResp = SidecarResponse(
+        id: "req-42",
+        cmd: "act",
+        ok: false,
+        outcome: .humanAbort,
+        abortReason: .userScrolled,
+        error: "User scrolled",
+        timing: GhostExecutionTiming(elapsedMs: 145, glideMs: 220, anticipationMs: 380),
+        control: sampleCtrl
+    )
+    let encodedResp = try? JSONEncoder().encode(sampleResp)
+    let decodedResp = encodedResp.flatMap { try? JSONDecoder().decode(SidecarResponse.self, from: $0) }
+    assertCheck(
+        decodedResp?.id == "req-42"
+            && decodedResp?.outcome == .humanAbort
+            && decodedResp?.abortReason == .userScrolled
+            && decodedResp?.control?.id == fp1
+            && decodedResp?.timing.elapsedMs == 145,
+        "sidecar response round-trip"
+    )
+
+    print("ghost-cursor selftest: all 20 checks passed.")
     exit(0)
 
 case "list":
@@ -211,6 +309,7 @@ case "list":
         let flags = [
             c.enabled ? "enabled" : "disabled",
             c.supportsPress ? "AXPress" : "no-AXPress",
+            c.secure ? "SECURE" : nil,
             TargetMatcher.isRiskyLabel(c.label) ? "RISKY" : nil
         ].compactMap { $0 }.joined(separator: ",")
         let num = String(format: "%2d", idx + 1)
@@ -254,7 +353,7 @@ case "preview":
 
         let monitor = HumanTakeoverMonitor()
         monitor.start { reason in
-            print("Dismissed early: \(reason)")
+            print("Dismissed early: \(reason.humanLabel)")
             finish()
         }
 
@@ -278,10 +377,13 @@ case "click":
         exit(1)
     }
     let ctrl = top.control
+    let forbidden = ctrl.secure || TargetMatcher.isForbiddenApp(win.appName)
     let risky = TargetMatcher.isRiskyLabel(ctrl.label)
-    let shouldClick = opts.live && (!risky || opts.allowRisky)
+    let shouldClick = opts.live && !forbidden && (!risky || opts.allowRisky)
 
-    if opts.live && risky && !opts.allowRisky {
+    if forbidden {
+        print("Safety guard: \"\(ctrl.label)\" in \(win.appName) is on a forbidden surface. Refusing click.")
+    } else if opts.live && risky && !opts.allowRisky {
         print("Safety guard: \"\(ctrl.label)\" looks destructive/side-effecting. Downgrading to preview (pass --allow-risky to override).")
     } else if !opts.live {
         print("Dry-run preview (pass --live to execute background AXPress click).")
@@ -303,9 +405,9 @@ case "click":
 
         let monitor = HumanTakeoverMonitor()
         monitor.start { reason in
-            print("ABORTED before click: \(reason)")
+            print("ABORTED before click: \(reason.humanLabel)")
             overlay.highlightTarget(quartzRect: ctrl.bounds, tone: .rose, dashed: false, pulsing: false, ttlSeconds: 1.0)
-            overlay.moveCursor(to: ctrl.center, label: "Paused: \(reason)", tone: .rose, durationMs: 60, ttlSeconds: 1.0)
+            overlay.moveCursor(to: ctrl.center, label: "Paused: \(reason.humanLabel)", tone: .rose, durationMs: 60, ttlSeconds: 1.0)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
                 finish()
             }
@@ -317,6 +419,12 @@ case "click":
             monitor.stop()
 
             if shouldClick {
+                guard AXEngine.verifyNotDrifted(ctrl) else {
+                    print("ABORTED before click: target control moved or changed.")
+                    overlay.moveCursor(to: ctrl.center, label: "Target moved", tone: .rose, durationMs: 60, ttlSeconds: 1.0)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { finish() }
+                    return
+                }
                 let axOk = AXEngine.performBackgroundPress(ctrl)
                 if axOk {
                     print("Background AXPress succeeded for \"\(ctrl.label)\" in \(win.appName) (physical cursor untouched).")
@@ -348,9 +456,8 @@ case "click":
 case "demo":
     let win = requireTargetWindow(opts)
     let all = AXEngine.listControls(in: win).filter {
-        $0.enabled && $0.bounds.width >= 14 && $0.bounds.height >= 14 && !TargetMatcher.isRiskyLabel($0.label)
+        $0.enabled && !$0.secure && $0.bounds.width >= 14 && $0.bounds.height >= 14 && !TargetMatcher.isRiskyLabel($0.label)
     }
-    // Pick up to 3 spatially separated controls for a clean visual tour (zero clicks!).
     var tour: [AXControl] = []
     for c in all {
         let tooClose = tour.contains {
@@ -365,7 +472,7 @@ case "demo":
         fputs("No visible enabled AX controls found in \(win.appName) to demo.\n", stderr)
         exit(1)
     }
-    print("Running non-clicking visual demo on \(win.appName) across \(tour.count) real controls (press Esc or move mouse to stop):")
+    print("Running non-clicking visual demo on \(win.appName) across \(tour.count) real controls (press Esc, click, scroll, or move mouse to stop):")
     for c in tour {
         print("  • \(c.label) [\(c.role)] @ (\(Int(c.center.x)), \(Int(c.center.y)))")
     }
@@ -373,7 +480,7 @@ case "demo":
     runAppKit { overlay, finish in
         let monitor = HumanTakeoverMonitor()
         monitor.start { reason in
-            print("Demo stopped early by user: \(reason)")
+            print("Demo stopped early by user: \(reason.humanLabel)")
             finish()
         }
 
@@ -416,66 +523,492 @@ case "demo":
         }
     }
 
-case "watch":
+case "watch", "sidecar":
     runAppKit { overlay, finish in
+        var activeOperation: ActiveSidecarOperation? = nil
+
+        func handleRequestOnMain(_ msg: SidecarRequest) {
+            let reqId = msg.id ?? ""
+            let cmd = msg.cmd.lowercased()
+            let startNanos = DispatchTime.now().uptimeNanoseconds
+
+            func respond(
+                ok: Bool,
+                outcome: GhostActionOutcome,
+                abortReason: GhostAbortReason? = nil,
+                error: String? = nil,
+                dispatchMethod: String? = nil,
+                glideMs: UInt64 = 0,
+                anticipationMs: UInt64 = 0,
+                snapshot: GhostAxSnapshotPayload? = nil,
+                controls: [GhostAxControlPayload]? = nil,
+                control: GhostAxControlPayload? = nil
+            ) {
+                emitSidecarResponse(
+                    SidecarResponse(
+                        id: reqId,
+                        cmd: cmd,
+                        ok: ok,
+                        outcome: outcome,
+                        abortReason: abortReason,
+                        error: error,
+                        dispatchMethod: dispatchMethod,
+                        timing: GhostExecutionTiming(
+                            elapsedMs: elapsedMs(since: startNanos),
+                            glideMs: glideMs,
+                            anticipationMs: anticipationMs
+                        ),
+                        snapshot: snapshot,
+                        controls: controls,
+                        control: control
+                    )
+                )
+            }
+
+            switch cmd {
+            case "list_controls":
+                guard AXEngine.isTrusted() else {
+                    respond(ok: false, outcome: .axError, error: "macOS Accessibility permission is not granted")
+                    return
+                }
+                guard let win = AXEngine.resolveTargetWindow(appNameFilter: msg.appName) else {
+                    respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
+                    return
+                }
+                let maxNodes = msg.maxNodes ?? 550
+                let controls = AXEngine.listControls(in: win, maxNodes: maxNodes)
+                let payloads = controls.map { $0.toPayload(windowBounds: win.windowBounds) }
+                respond(ok: true, outcome: .ok, controls: payloads)
+
+            case "snapshot_ax":
+                guard AXEngine.isTrusted() else {
+                    respond(ok: false, outcome: .axError, error: "macOS Accessibility permission is not granted")
+                    return
+                }
+                guard let win = AXEngine.resolveTargetWindow(appNameFilter: msg.appName) else {
+                    respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
+                    return
+                }
+                let maxNodes = msg.maxNodes ?? 550
+                let snapshot = AXEngine.snapshotWindow(in: win, maxNodes: maxNodes)
+                respond(ok: true, outcome: .ok, snapshot: snapshot)
+
+            case "preview":
+                activeOperation?.cancel(reason: .explicitAbort)
+                activeOperation = nil
+
+                guard AXEngine.isTrusted() else {
+                    respond(ok: false, outcome: .axError, error: "macOS Accessibility permission is not granted")
+                    return
+                }
+                guard let win = AXEngine.resolveTargetWindow(appNameFilter: msg.appName) else {
+                    respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
+                    return
+                }
+                let controls = AXEngine.listControls(in: win, maxNodes: msg.maxNodes ?? 550)
+                guard let ctrl = resolveControl(
+                    in: win,
+                    controls: controls,
+                    controlId: msg.controlId,
+                    target: msg.target
+                ) else {
+                    respond(ok: false, outcome: .targetMissing, error: "Target control not found")
+                    return
+                }
+
+                let payload = ctrl.toPayload(windowBounds: win.windowBounds)
+                let tone = GhostTone(rawValue: msg.tone ?? "amber") ?? .amber
+                let glideMs = max(0, msg.durationMs ?? 220)
+                let holdMs = max(0, msg.holdMs ?? 600)
+                let ttl = msg.ttlSeconds ?? max(2.0, Double(glideMs + holdMs) / 1000.0 + 1.0)
+                let pillLabel = msg.intent ?? "Preview: \(ctrl.label)"
+
+                if msg.showBorder ?? true {
+                    overlay.showWindowBorder(quartzWindowRect: win.windowBounds, tone: tone, ttlSeconds: ttl)
+                }
+                overlay.highlightTarget(quartzRect: ctrl.bounds, tone: tone, dashed: true, pulsing: true, ttlSeconds: ttl)
+                overlay.moveCursor(to: ctrl.center, label: pillLabel, tone: tone, durationMs: glideMs, ttlSeconds: ttl)
+
+                if holdMs == 0 {
+                    respond(
+                        ok: true,
+                        outcome: .previewed,
+                        glideMs: UInt64(glideMs),
+                        anticipationMs: 0,
+                        control: payload
+                    )
+                    return
+                }
+
+                let monitor = HumanTakeoverMonitor()
+                var workItem: DispatchWorkItem?
+                var opRef: ActiveSidecarOperation?
+
+                func finishPreview(abortedBy reason: GhostAbortReason?) {
+                    monitor.stop()
+                    workItem?.cancel()
+                    workItem = nil
+                    opRef?.markCompleted()
+                    if activeOperation === opRef {
+                        activeOperation = nil
+                    }
+                    if let reason {
+                        overlay.hideAll()
+                        respond(
+                            ok: false,
+                            outcome: .humanAbort,
+                            abortReason: reason,
+                            error: reason.humanLabel,
+                            glideMs: UInt64(glideMs),
+                            anticipationMs: UInt64(holdMs),
+                            control: payload
+                        )
+                    } else {
+                        if !(msg.keepVisible ?? false) {
+                            overlay.hideAll()
+                        }
+                        respond(
+                            ok: true,
+                            outcome: .previewed,
+                            glideMs: UInt64(glideMs),
+                            anticipationMs: UInt64(holdMs),
+                            control: payload
+                        )
+                    }
+                }
+
+                let op = ActiveSidecarOperation { reason in
+                    finishPreview(abortedBy: reason)
+                }
+                opRef = op
+                activeOperation = op
+
+                monitor.start { reason in
+                    op.cancel(reason: reason)
+                }
+
+                let item = DispatchWorkItem {
+                    finishPreview(abortedBy: nil)
+                }
+                workItem = item
+                let totalWaitSec = Double(glideMs + holdMs) / 1000.0
+                DispatchQueue.main.asyncAfter(deadline: .now() + totalWaitSec, execute: item)
+
+            case "act":
+                activeOperation?.cancel(reason: .explicitAbort)
+                activeOperation = nil
+
+                guard AXEngine.isTrusted() else {
+                    respond(ok: false, outcome: .axError, error: "macOS Accessibility permission is not granted")
+                    return
+                }
+                guard let win = AXEngine.resolveTargetWindow(appNameFilter: msg.appName) else {
+                    respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
+                    return
+                }
+                if TargetMatcher.isForbiddenApp(win.appName) {
+                    respond(
+                        ok: false,
+                        outcome: .blockedForbidden,
+                        error: "Actions are permanently blocked in \(win.appName)"
+                    )
+                    return
+                }
+                let controls = AXEngine.listControls(in: win, maxNodes: msg.maxNodes ?? 550)
+                guard let ctrl = resolveControl(
+                    in: win,
+                    controls: controls,
+                    controlId: msg.controlId,
+                    target: msg.target
+                ) else {
+                    respond(ok: false, outcome: .targetMissing, error: "Target control not found")
+                    return
+                }
+
+                let payload = ctrl.toPayload(windowBounds: win.windowBounds)
+                if ctrl.secure || TargetMatcher.isForbiddenRole(ctrl.role) {
+                    respond(
+                        ok: false,
+                        outcome: .blockedForbidden,
+                        error: "Actions on secure password fields are permanently blocked",
+                        control: payload
+                    )
+                    return
+                }
+
+                let allowRisky = msg.allowRisky ?? false
+                if payload.risky && !allowRisky {
+                    respond(
+                        ok: false,
+                        outcome: .blockedRisky,
+                        error: "Risky control \"\(ctrl.label)\" requires explicit confirmation",
+                        control: payload
+                    )
+                    return
+                }
+
+                let previewOnly = msg.previewOnly ?? false
+                let glideMs = max(0, msg.durationMs ?? 220)
+                let anticipationMs = max(0, msg.anticipationMs ?? 380)
+                let ttl = msg.ttlSeconds ?? max(3.0, Double(glideMs + anticipationMs) / 1000.0 + 1.8)
+                let tone: GhostTone = previewOnly ? .amber : .emerald
+                let pillLabel = msg.intent ?? (previewOnly ? "Preview: \(ctrl.label)" : "Clicking \"\(ctrl.label)\"")
+
+                if msg.showBorder ?? true {
+                    overlay.showWindowBorder(quartzWindowRect: win.windowBounds, tone: tone, ttlSeconds: ttl)
+                }
+                overlay.highlightTarget(
+                    quartzRect: ctrl.bounds,
+                    tone: tone,
+                    dashed: previewOnly,
+                    pulsing: true,
+                    ttlSeconds: ttl
+                )
+                overlay.moveCursor(to: ctrl.center, label: pillLabel, tone: tone, durationMs: glideMs, ttlSeconds: ttl)
+
+                let monitor = HumanTakeoverMonitor()
+                var workItem: DispatchWorkItem?
+                var opRef: ActiveSidecarOperation?
+
+                func abortAction(reason: GhostAbortReason) {
+                    monitor.stop()
+                    workItem?.cancel()
+                    workItem = nil
+                    opRef?.markCompleted()
+                    if activeOperation === opRef {
+                        activeOperation = nil
+                    }
+                    if reason == .explicitAbort {
+                        overlay.hideAll()
+                    } else {
+                        overlay.highlightTarget(quartzRect: ctrl.bounds, tone: .rose, dashed: false, pulsing: false, ttlSeconds: 0.9)
+                        overlay.moveCursor(to: ctrl.center, label: "Paused: \(reason.humanLabel)", tone: .rose, durationMs: 60, ttlSeconds: 0.9)
+                    }
+                    respond(
+                        ok: false,
+                        outcome: .humanAbort,
+                        abortReason: reason,
+                        error: reason.humanLabel,
+                        glideMs: UInt64(glideMs),
+                        anticipationMs: UInt64(anticipationMs),
+                        control: payload
+                    )
+                }
+
+                let op = ActiveSidecarOperation { reason in
+                    abortAction(reason: reason)
+                }
+                opRef = op
+                activeOperation = op
+
+                monitor.start { reason in
+                    op.cancel(reason: reason)
+                }
+
+                let item = DispatchWorkItem {
+                    guard !monitor.aborted else { return }
+                    monitor.stop()
+                    workItem = nil
+                    opRef?.markCompleted()
+                    if activeOperation === opRef {
+                        activeOperation = nil
+                    }
+
+                    if previewOnly {
+                        respond(
+                            ok: true,
+                            outcome: .previewOnly,
+                            glideMs: UInt64(glideMs),
+                            anticipationMs: UInt64(anticipationMs),
+                            control: payload
+                        )
+                        return
+                    }
+
+                    // Pre-fire TOCTOU drift check immediately before dispatching AXPress.
+                    guard AXEngine.verifyNotDrifted(ctrl) else {
+                        overlay.highlightTarget(quartzRect: ctrl.bounds, tone: .rose, dashed: false, pulsing: false, ttlSeconds: 0.9)
+                        overlay.moveCursor(to: ctrl.center, label: "Target moved", tone: .rose, durationMs: 60, ttlSeconds: 0.9)
+                        respond(
+                            ok: false,
+                            outcome: .targetDrifted,
+                            abortReason: .targetDrifted,
+                            error: "Target control moved or changed before click",
+                            glideMs: UInt64(glideMs),
+                            anticipationMs: UInt64(anticipationMs),
+                            control: payload
+                        )
+                        return
+                    }
+
+                    if AXEngine.performBackgroundPress(ctrl) {
+                        overlay.pulseClick(at: ctrl.center, tone: .emerald)
+                        overlay.moveCursor(to: ctrl.center, label: "Clicked \"\(ctrl.label)\"", tone: .emerald, durationMs: 80, ttlSeconds: 1.2)
+                        respond(
+                            ok: true,
+                            outcome: .executed,
+                            dispatchMethod: "ax_press",
+                            glideMs: UInt64(glideMs),
+                            anticipationMs: UInt64(anticipationMs),
+                            control: payload
+                        )
+                        return
+                    }
+
+                    if msg.allowCgFallback ?? false,
+                       AXEngine.performClickWithCursorRestore(targetPid: win.pid, at: ctrl.center) {
+                        overlay.pulseClick(at: ctrl.center, tone: .emerald)
+                        overlay.moveCursor(to: ctrl.center, label: "Clicked \"\(ctrl.label)\"", tone: .emerald, durationMs: 80, ttlSeconds: 1.2)
+                        respond(
+                            ok: true,
+                            outcome: .executed,
+                            dispatchMethod: "cg_event_restore",
+                            glideMs: UInt64(glideMs),
+                            anticipationMs: UInt64(anticipationMs),
+                            control: payload
+                        )
+                        return
+                    }
+
+                    overlay.moveCursor(to: ctrl.center, label: "AXPress failed", tone: .rose, durationMs: 80, ttlSeconds: 1.2)
+                    respond(
+                        ok: false,
+                        outcome: .axError,
+                        error: "AXPress failed for \"\(ctrl.label)\"",
+                        glideMs: UInt64(glideMs),
+                        anticipationMs: UInt64(anticipationMs),
+                        control: payload
+                    )
+                }
+                workItem = item
+                let waitSec = Double(glideMs + anticipationMs) / 1000.0
+                DispatchQueue.main.asyncAfter(deadline: .now() + waitSec, execute: item)
+
+            case "abort":
+                let hadActive = activeOperation != nil
+                activeOperation?.cancel(reason: .explicitAbort)
+                activeOperation = nil
+                overlay.hideAll()
+                respond(
+                    ok: true,
+                    outcome: .aborted,
+                    abortReason: .explicitAbort,
+                    error: hadActive ? nil : nil
+                )
+
+            case "hide":
+                activeOperation?.cancel(reason: .explicitAbort)
+                activeOperation = nil
+                overlay.hideAll()
+                if msg.id != nil {
+                    respond(ok: true, outcome: .hidden)
+                }
+
+            // Legacy direct overlay commands (backward-compatible)
+            case "move":
+                let tone = GhostTone(rawValue: msg.tone ?? "emerald") ?? .emerald
+                let ttl = msg.ttlSeconds ?? 6.0
+                if let x = msg.x, let y = msg.y {
+                    overlay.moveCursor(
+                        to: CGPoint(x: x, y: y),
+                        label: msg.label ?? "",
+                        tone: tone,
+                        durationMs: msg.durationMs ?? 200,
+                        ttlSeconds: ttl
+                    )
+                    if msg.id != nil { respond(ok: true, outcome: .ok) }
+                } else if msg.id != nil {
+                    respond(ok: false, outcome: .invalidRequest, error: "Missing x/y coordinates")
+                }
+
+            case "highlight":
+                let tone = GhostTone(rawValue: msg.tone ?? "emerald") ?? .emerald
+                let ttl = msg.ttlSeconds ?? 6.0
+                if let x = msg.x, let y = msg.y, let w = msg.w, let h = msg.h {
+                    overlay.highlightTarget(
+                        quartzRect: CGRect(x: x, y: y, width: w, height: h),
+                        tone: tone,
+                        dashed: msg.dashed ?? false,
+                        pulsing: msg.pulsing ?? true,
+                        ttlSeconds: ttl
+                    )
+                    if msg.id != nil { respond(ok: true, outcome: .ok) }
+                } else if msg.id != nil {
+                    respond(ok: false, outcome: .invalidRequest, error: "Missing x/y/w/h bounds")
+                }
+
+            case "border":
+                let tone = GhostTone(rawValue: msg.tone ?? "emerald") ?? .emerald
+                let ttl = msg.ttlSeconds ?? 6.0
+                if let x = msg.x, let y = msg.y, let w = msg.w, let h = msg.h {
+                    overlay.showWindowBorder(
+                        quartzWindowRect: CGRect(x: x, y: y, width: w, height: h),
+                        tone: tone,
+                        ttlSeconds: ttl
+                    )
+                    if msg.id != nil { respond(ok: true, outcome: .ok) }
+                } else if msg.id != nil {
+                    respond(ok: false, outcome: .invalidRequest, error: "Missing x/y/w/h bounds")
+                }
+
+            case "pulse":
+                let tone = GhostTone(rawValue: msg.tone ?? "emerald") ?? .emerald
+                if let x = msg.x, let y = msg.y {
+                    overlay.pulseClick(at: CGPoint(x: x, y: y), tone: tone)
+                    if msg.id != nil { respond(ok: true, outcome: .ok) }
+                } else if msg.id != nil {
+                    respond(ok: false, outcome: .invalidRequest, error: "Missing x/y coordinates")
+                }
+
+            case "quit":
+                activeOperation?.cancel(reason: .explicitAbort)
+                activeOperation = nil
+                if msg.id != nil {
+                    respond(ok: true, outcome: .ok)
+                }
+                finish()
+
+            default:
+                if msg.id != nil {
+                    respond(ok: false, outcome: .invalidRequest, error: "Unknown command: \(msg.cmd)")
+                } else {
+                    fputs("Unknown cmd: \(msg.cmd)\n", stderr)
+                }
+            }
+        }
+
         DispatchQueue.global(qos: .userInteractive).async {
             let decoder = JSONDecoder()
             while let line = readLine() {
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty { continue }
                 guard let data = trimmed.data(using: .utf8),
-                      let msg = try? decoder.decode(WatchCommand.self, from: data)
+                      let msg = try? decoder.decode(SidecarRequest.self, from: data)
                 else {
-                    fputs("Invalid NDJSON command: \(trimmed)\n", stderr)
+                    DispatchQueue.main.async {
+                        emitSidecarResponse(
+                            SidecarResponse(
+                                id: "",
+                                cmd: "invalid",
+                                ok: false,
+                                outcome: .invalidRequest,
+                                error: "Invalid NDJSON request",
+                                timing: GhostExecutionTiming(elapsedMs: 0)
+                            )
+                        )
+                    }
                     continue
                 }
-                let tone = GhostTone(rawValue: msg.tone ?? "emerald") ?? .emerald
-                let ttl = msg.ttlSeconds ?? 6.0
 
                 DispatchQueue.main.async {
-                    switch msg.cmd.lowercased() {
-                    case "move":
-                        if let x = msg.x, let y = msg.y {
-                            overlay.moveCursor(
-                                to: CGPoint(x: x, y: y),
-                                label: msg.label ?? "",
-                                tone: tone,
-                                durationMs: msg.durationMs ?? 200,
-                                ttlSeconds: ttl
-                            )
-                        }
-                    case "highlight":
-                        if let x = msg.x, let y = msg.y, let w = msg.w, let h = msg.h {
-                            overlay.highlightTarget(
-                                quartzRect: CGRect(x: x, y: y, width: w, height: h),
-                                tone: tone,
-                                dashed: msg.dashed ?? false,
-                                pulsing: msg.pulsing ?? true,
-                                ttlSeconds: ttl
-                            )
-                        }
-                    case "border":
-                        if let x = msg.x, let y = msg.y, let w = msg.w, let h = msg.h {
-                            overlay.showWindowBorder(
-                                quartzWindowRect: CGRect(x: x, y: y, width: w, height: h),
-                                tone: tone,
-                                ttlSeconds: ttl
-                            )
-                        }
-                    case "pulse":
-                        if let x = msg.x, let y = msg.y {
-                            overlay.pulseClick(at: CGPoint(x: x, y: y), tone: tone)
-                        }
-                    case "hide":
-                        overlay.hideAll()
-                    case "quit":
-                        finish()
-                    default:
-                        fputs("Unknown cmd: \(msg.cmd)\n", stderr)
-                    }
+                    handleRequestOnMain(msg)
                 }
             }
-            finish()
+            DispatchQueue.main.async {
+                activeOperation?.cancel(reason: .explicitAbort)
+                activeOperation = nil
+                finish()
+            }
         }
     }
 
