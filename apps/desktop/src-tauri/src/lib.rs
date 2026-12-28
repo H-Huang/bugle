@@ -179,6 +179,10 @@ pub struct AppState {
     voiceprints: Arc<VoiceprintStore>,
     /// In-RAM cached owner voiceprint for the active speaker backend (zero disk I/O in hot voice loops).
     owner_voiceprint: Arc<RwLock<Option<dictation_core::SavedVoiceprint>>>,
+    /// Temporary Always-On pause armed when Owner Voice Lock rejects live non-owner room speech,
+    /// preventing the owner's reply 2s later from waking dictation. Cleared by fresh user input or `⌥Space`.
+    pub room_conversation_cooldown:
+        Arc<Mutex<Option<always_on_voice::RoomConversationCooldown>>>,
     /// True while Settings is capturing an enrollment / voice-test sample (pauses Always-On standby).
     pub owner_enroll_capture_active: Arc<AtomicBool>,
     app_boot_instant: std::time::Instant,
@@ -884,6 +888,7 @@ pub fn run() {
         call_speaker_labeler: Arc::new(Mutex::new(perception::MeetingSpeakerAutoLabeler::new())),
         voiceprints,
         owner_voiceprint: Arc::new(RwLock::new(initial_owner_voiceprint)),
+        room_conversation_cooldown: Arc::new(Mutex::new(None)),
         owner_enroll_capture_active: Arc::new(AtomicBool::new(false)),
         app_boot_instant: std::time::Instant::now(),
         last_call_ai_at: Arc::new(Mutex::new(None)),

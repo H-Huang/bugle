@@ -7,12 +7,13 @@ pub(crate) use desktop_core::dictation_policy::{
     detect_recent_dictation_speech_with_vad, dictation_speech_gate,
     dictation_whisper_pass_policy_spec, is_active_user_input_during_pass,
     live_snapshot_poll_delta_samples, peak_frame_rms, repro_window_start_sample,
-    should_defer_live_voice_lock_reject, should_pace_live_streaming_pass,
-    slice_live_utterance_pcm, trim_pcm_vec_in_place, user_interacted_after_injection,
-    window_matches_live_context, DictationWhisperPassKind, RecentSpeechFastPath,
-    StreamingPreviewPoll, StreamingPreviewPoller, BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES,
-    MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES, PREVIEW_MIN_NEW_SAMPLES,
-    PREVIEW_MIN_POLL_DELTA_SAMPLES, PREVIEW_WINDOW_SAMPLES,
+    should_auto_clear_short_accidental_prefix_on_voice_lock, should_defer_live_voice_lock_reject,
+    should_hard_reject_mid_session_voice_lock, should_pace_live_streaming_pass,
+    should_run_mid_session_voice_lock, slice_live_utterance_pcm, trim_pcm_vec_in_place,
+    user_interacted_after_injection, window_matches_live_context, DictationWhisperPassKind,
+    RecentSpeechFastPath, StreamingPreviewPoll, StreamingPreviewPoller,
+    BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES, MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES,
+    PREVIEW_MIN_NEW_SAMPLES, PREVIEW_MIN_POLL_DELTA_SAMPLES, PREVIEW_WINDOW_SAMPLES,
 };
 
 /// Dispatches structured `tracing::warn!` + bounded JSONL persistence (`slow-dictation-passes.jsonl`)
@@ -665,6 +666,10 @@ pub(crate) fn maybe_start_live_dictation(
         )
     };
 
+    if !auto_armed {
+        // Explicit user-initiated dictation (`⌥Space` / UI button) always clears any room pause.
+        crate::always_on_voice::clear_room_conversation_cooldown(state);
+    }
     // Yield the Metal GPU to live dictation immediately across ALL entry points (UI button,
     // ⌥Space hotkey, and Focus-Armed Always-On wake) so background Anchor Pill Qwen inference
     // and background Call/Dashcam Whisper passes never slow Pass 1 of live dictation.
@@ -783,6 +788,9 @@ pub(crate) fn maybe_start_live_dictation(
             .with_noise_gate(vad_threshold)
             .with_silero_vad(true);
         let mut verified_owner_window_start: Option<usize> = None;
+        let mut mid_session_voice_lock_episode_start: usize = 0;
+        let mut last_mid_session_voice_lock_sample: usize = 0;
+        let mut mid_session_voice_lock_rejects: u8 = 0;
         let mut episode_start_sample: usize = 0;
         let mut last_sample_count: usize = 0;
         let mut hud_was_focused = false;
@@ -3078,18 +3086,6 @@ pub(crate) fn maybe_start_live_dictation(
                         if typed.is_empty() {
                             st.dismiss_card(&current_card_id);
                         } else {
-                            {
-                                let mut guard = st.cards.write();
-                                if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id)
-                                {
-                                    c.subtitle = Some(format!("Dictated into {current_display}"));
-                                }
-                            }
-                            st.finish_card_if_streaming(
-                                &current_card_id,
-                                HudCardStatus::Done,
-                                Some(typed.clone()),
-                            );
                             let idle_pcm = Some(
                                 snapshot_episode_repro_pcm(
                                     &st.audio,
@@ -3101,6 +3097,75 @@ pub(crate) fn maybe_start_live_dictation(
                                 )
                                 .await,
                             );
+                            let idle_audio_secs = idle_pcm
+                                .as_ref()
+                                .map(|p| p.len() as f32 / 16_000.0)
+                                .filter(|&s| s > 0.0)
+                                .unwrap_or_else(|| {
+                                    sample_count.saturating_sub(episode_start_sample) as f32
+                                        / 16_000.0
+                                });
+                            let ambient_discard =
+                                dictation_core::ambient_idle_standby_discard_reason(
+                                    &typed,
+                                    idle_audio_secs,
+                                    auto_fsm.last_avg_token_prob,
+                                );
+                            let mut cleared_from_app = false;
+                            if let Some(discard_reason) = ambient_discard {
+                                let safe_to_clear = current_dictates_to_app
+                                    && window_matches_live_context(
+                                        st.focused_window.read().as_ref(),
+                                        current_context_key.as_deref(),
+                                        current_pid,
+                                    )
+                                    && !has_user_interacted_since(last_injected_at)
+                                    && !user_touched_clone.load(Ordering::Relaxed);
+                                if safe_to_clear {
+                                    let backspaces = engine.typed_text.chars().count();
+                                    let pid_for_clear = current_pid;
+                                    cleared_from_app = tokio::task::spawn_blocking(move || {
+                                        replace_tail_in_focused_app(pid_for_clear, backspaces, "")
+                                    })
+                                    .await
+                                    .unwrap_or(false);
+                                }
+                                tracing::info!(
+                                    reason = discard_reason,
+                                    audio_secs = format!("{idle_audio_secs:.1}"),
+                                    avg_token_prob = ?auto_fsm.last_avg_token_prob,
+                                    cleared_from_app,
+                                    text = %typed,
+                                    "always-on idle standby classified capture as accidental ambient speech"
+                                );
+                            }
+                            {
+                                let mut guard = st.cards.write();
+                                if let Some(c) = guard.iter_mut().find(|c| c.id == current_card_id)
+                                {
+                                    c.subtitle = Some(if ambient_discard.is_some() {
+                                        if cleared_from_app {
+                                            format!(
+                                                "Ignored background speech (cleared from {current_display})"
+                                            )
+                                        } else {
+                                            "Ignored background speech".to_string()
+                                        }
+                                    } else {
+                                        format!("Dictated into {current_display}")
+                                    });
+                                }
+                            }
+                            st.finish_card_if_streaming(
+                                &current_card_id,
+                                HudCardStatus::Done,
+                                Some(typed.clone()),
+                            );
+                            let source_label = if ambient_discard.is_some() {
+                                "always_on_ambient_discarded"
+                            } else {
+                                "always_on_idle_standby"
+                            };
                             cache_recent_dictation_repro(
                                 &st,
                                 &current_card_id,
@@ -3108,15 +3173,18 @@ pub(crate) fn maybe_start_live_dictation(
                                 &engine,
                                 &typed,
                                 idle_pcm.as_deref(),
-                                "always_on_idle_standby",
+                                source_label,
                             );
                             let wants_idle_pcm = cur_stt_cfg.data_collection.mode
                                 == VoiceDataCollectionMode::LocalOnly
                                 || effective_dev_recorder_enabled(&st.settings.read().dev_recorder);
                             let dev_idle_pcm = if wants_idle_pcm { idle_pcm } else { None };
+                            let idle_anomalies = ambient_discard
+                                .map(|r| vec![r.to_string()])
+                                .unwrap_or_default();
                             spawn_dev_utterance_recording(
                                 st.clone(),
-                                "always_on_idle_standby",
+                                source_label,
                                 current_display.clone(),
                                 None,
                                 typed.clone(),
@@ -3125,18 +3193,20 @@ pub(crate) fn maybe_start_live_dictation(
                                 cur_stt_cfg.model.clone(),
                                 cur_stt_cfg.vad_threshold,
                                 Vec::new(),
-                                Vec::new(),
+                                idle_anomalies,
                                 dev_idle_pcm.clone(),
                             );
-                            spawn_live_dictation_voice_dataset_recording(
-                                st.clone(),
-                                current_card_id.clone(),
-                                typed,
-                                engine.window_start_sample,
-                                sample_count,
-                                initial_prompt_clone.lock().clone(),
-                                dev_idle_pcm,
-                            );
+                            if ambient_discard.is_none() {
+                                spawn_live_dictation_voice_dataset_recording(
+                                    st.clone(),
+                                    current_card_id.clone(),
+                                    typed,
+                                    engine.window_start_sample,
+                                    sample_count,
+                                    initial_prompt_clone.lock().clone(),
+                                    dev_idle_pcm,
+                                );
+                            }
                         }
                         stop_clone.store(true, Ordering::Relaxed);
                         crate::always_on_voice::spawn_return_auto_armed_to_standby(
@@ -3680,8 +3750,14 @@ pub(crate) fn maybe_start_live_dictation(
                     && (auto_armed
                         || vp_strict_manual
                         || st.is_any_system_audio_session_active());
+                if mid_session_voice_lock_episode_start != episode_start_sample {
+                    mid_session_voice_lock_episode_start = episode_start_sample;
+                    last_mid_session_voice_lock_sample = episode_start_sample;
+                    mid_session_voice_lock_rejects = 0;
+                }
+                let has_typed_text = !engine.typed_text.trim().is_empty();
                 if enforce_owner_lock
-                    && engine.typed_text.trim().is_empty()
+                    && !has_typed_text
                     && verified_owner_window_start != Some(engine.window_start_sample)
                     && pcm_window.len() >= dictation_core::OWNER_VERIFY_MIN_SAMPLES
                 {
@@ -3710,20 +3786,139 @@ pub(crate) fn maybe_start_live_dictation(
                                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                                 continue;
                             }
+                            let sys_speaking =
+                                crate::always_on_voice::is_system_audio_recently_speaking(&st);
+                            let strong_media_rival =
+                                outcome.rival_similarity().is_some_and(|r| r >= 0.42);
                             tracing::info!(
                                 similarity = format!("{:.3}", outcome.similarity()),
                                 rival = ?outcome.rival_similarity(),
                                 threshold = format!("{:.2}", vp_threshold),
                                 window_secs = format!("{:.2}", pcm_window.len() as f32 / 16_000.0),
                                 auto_armed,
+                                sys_speaking,
                                 "owner voice lock rejected non-owner utterance before Whisper"
                             );
+                            if auto_armed && !sys_speaking && !strong_media_rival {
+                                crate::always_on_voice::trigger_room_conversation_cooldown(&st);
+                                st.dismiss_card(&current_card_id);
+                                stop_clone.store(true, Ordering::Relaxed);
+                                crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                    st.clone(),
+                                    stop_clone.clone(),
+                                );
+                                break;
+                            }
                             engine.reset_for_context_switch(sample_count);
                             episode_start_sample = sample_count;
                             *engine_snapshot_clone.lock() = engine.clone();
                             continue;
                         }
                         verified_owner_window_start = Some(engine.window_start_sample);
+                        last_mid_session_voice_lock_sample = sample_count;
+                        mid_session_voice_lock_rejects = 0;
+                    }
+                } else if should_run_mid_session_voice_lock(
+                    enforce_owner_lock,
+                    auto_armed,
+                    has_typed_text,
+                    sample_count,
+                    last_mid_session_voice_lock_sample,
+                    pcm_window.len(),
+                ) {
+                    let vp_t0 = std::time::Instant::now();
+                    let st_vp = st.clone();
+                    let vp_start = pcm_window
+                        .len()
+                        .saturating_sub(crate::owner_voice::OWNER_VERIFY_MAX_PROBE_SAMPLES);
+                    let pcm_vp = pcm_window[vp_start..].to_vec();
+                    let verify_opt = tokio::task::spawn_blocking(move || {
+                        crate::owner_voice::verify_owner_pcm(&st_vp, &pcm_vp, vp_threshold)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    tick_timings.voice_lock_ms = vp_t0.elapsed().as_secs_f64() * 1000.0;
+                    last_mid_session_voice_lock_sample = sample_count;
+                    if let Some(outcome) = verify_opt {
+                        if outcome.is_accepted() {
+                            mid_session_voice_lock_rejects = 0;
+                        } else {
+                            mid_session_voice_lock_rejects =
+                                mid_session_voice_lock_rejects.saturating_add(1);
+                            if should_hard_reject_mid_session_voice_lock(
+                                outcome.similarity(),
+                                vp_threshold,
+                                outcome.rival_similarity(),
+                                mid_session_voice_lock_rejects,
+                            ) {
+                                let sys_speaking =
+                                    crate::always_on_voice::is_system_audio_recently_speaking(&st);
+                                let strong_media_rival =
+                                    outcome.rival_similarity().is_some_and(|r| r >= 0.42);
+                                tracing::info!(
+                                    similarity = format!("{:.3}", outcome.similarity()),
+                                    rival = ?outcome.rival_similarity(),
+                                    threshold = format!("{:.2}", vp_threshold),
+                                    rejects = mid_session_voice_lock_rejects,
+                                    typed_words = engine.typed_text.split_whitespace().count(),
+                                    sys_speaking,
+                                    "mid-session owner voice lock rejected non-owner speech"
+                                );
+                                let typed_trim = engine.typed_text.trim().to_string();
+                                let can_clear_short_opener =
+                                    should_auto_clear_short_accidental_prefix_on_voice_lock(
+                                        &typed_trim,
+                                    ) && current_dictates_to_app
+                                        && window_matches_live_context(
+                                            st.focused_window.read().as_ref(),
+                                            current_context_key.as_deref(),
+                                            current_pid,
+                                        )
+                                        && !has_user_interacted_since(last_injected_at)
+                                        && !user_touched_clone.load(Ordering::Relaxed);
+                                if can_clear_short_opener {
+                                    let backspaces = engine.typed_text.chars().count();
+                                    let pid_for_clear = current_pid;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        replace_tail_in_focused_app(pid_for_clear, backspaces, "")
+                                    })
+                                    .await;
+                                    st.dismiss_card(&current_card_id);
+                                } else if typed_trim.is_empty() {
+                                    st.dismiss_card(&current_card_id);
+                                } else {
+                                    {
+                                        let mut guard = st.cards.write();
+                                        if let Some(c) =
+                                            guard.iter_mut().find(|c| c.id == current_card_id)
+                                        {
+                                            c.subtitle = Some(format!(
+                                                "Paused · Room voice detected ({current_display})"
+                                            ));
+                                        }
+                                    }
+                                    st.finish_card_if_streaming(
+                                        &current_card_id,
+                                        HudCardStatus::Done,
+                                        Some(typed_trim),
+                                    );
+                                }
+                                if !sys_speaking && !strong_media_rival {
+                                    crate::always_on_voice::trigger_room_conversation_cooldown(&st);
+                                }
+                                stop_clone.store(true, Ordering::Relaxed);
+                                crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                                    st.clone(),
+                                    stop_clone.clone(),
+                                );
+                                break;
+                            }
+                            // Single borderline miss: skip this Whisper pass without aborting
+                            // the session yet, waiting for the next 2s ANE check to confirm.
+                            *engine_snapshot_clone.lock() = engine.clone();
+                            continue;
+                        }
                     }
                 }
                 {
@@ -3872,6 +4067,24 @@ pub(crate) fn maybe_start_live_dictation(
                         *engine_snapshot_clone.lock() = engine.clone();
                         continue;
                     }
+                }
+                // Low-confidence / non-directive vocalization empty-start guard: hold back muffled
+                // off-mic room fragments or lone vocalizations ("Huh?", "Ahem.") from seeding an
+                // Always-On utterance (window stays intact if the user continues into a real prompt).
+                if dictation_core::should_suppress_low_confidence_ambient_start(
+                    auto_armed,
+                    !engine.typed_text.trim().is_empty(),
+                    &cleaned_transcript,
+                    pass_avg_token_prob,
+                ) {
+                    tracing::debug!(
+                        text = %cleaned_transcript,
+                        avg_token_prob = ?pass_avg_token_prob,
+                        "suppressed low-confidence or vocalization empty-start ambient pass"
+                    );
+                    last_active_pass_finished_at = Some(std::time::Instant::now());
+                    *engine_snapshot_clone.lock() = engine.clone();
+                    continue;
                 }
                 if let Some(plan) = engine.plan_pass(sample_count, &cleaned_transcript) {
                     let inject_t0 = std::time::Instant::now();

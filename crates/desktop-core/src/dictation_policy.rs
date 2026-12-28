@@ -387,6 +387,60 @@ pub fn should_defer_live_voice_lock_reject(
     !strong_rival && !speech_ended && pcm_window_len < 16_000 * 2
 }
 
+/// Minimum new 16 kHz audio samples between periodic mid-session Owner Voice Lock checks (~2.0 s).
+pub const MID_SESSION_VOICE_LOCK_INTERVAL_SAMPLES: usize = 32_000;
+
+/// Minimum trailing window length (1.5 s at 16 kHz) required before running a mid-session
+/// Owner Voice Lock probe so CAM++ always has clean multi-syllable speech context.
+pub const MID_SESSION_VOICE_LOCK_MIN_WINDOW_SAMPLES: usize = 24_000;
+
+/// Margin below the owner threshold that triggers an immediate mid-session Voice Lock reject
+/// (e.g., clearly another person talking in the room rather than a momentary cough/laugh).
+pub const MID_SESSION_VOICE_LOCK_HARD_REJECT_MARGIN: f32 = 0.10;
+
+/// Decides whether an active Always-On (`auto_armed`) dictation session that has already typed
+/// text should run a lightweight (~1.7 ms ANE) mid-session Owner Voice Lock check on the trailing
+/// audio window. Prevents a 1-word accidental opener ("Huh?") from leaving the mic open for 30 s
+/// of non-owner side conversation.
+pub fn should_run_mid_session_voice_lock(
+    enforce_owner_lock: bool,
+    auto_armed: bool,
+    has_typed_text: bool,
+    sample_count: usize,
+    last_checked_sample: usize,
+    pcm_window_len: usize,
+) -> bool {
+    enforce_owner_lock
+        && auto_armed
+        && has_typed_text
+        && pcm_window_len >= MID_SESSION_VOICE_LOCK_MIN_WINDOW_SAMPLES
+        && sample_count.saturating_sub(last_checked_sample)
+            >= MID_SESSION_VOICE_LOCK_INTERVAL_SAMPLES
+}
+
+/// Decides whether a failed mid-session Owner Voice Lock probe should immediately end the
+/// auto-armed session (vs. skipping one pass and waiting for a second confirmation so a single
+/// cough or laugh by the real owner never cuts off their prompt).
+pub fn should_hard_reject_mid_session_voice_lock(
+    similarity: f32,
+    threshold: f32,
+    rival_similarity: Option<f32>,
+    consecutive_rejects: u8,
+) -> bool {
+    let strong_rival = rival_similarity.is_some_and(|r| r >= 0.42);
+    let clearly_non_owner =
+        similarity < (threshold - MID_SESSION_VOICE_LOCK_HARD_REJECT_MARGIN).max(0.0);
+    strong_rival || clearly_non_owner || consecutive_rejects >= 2
+}
+
+/// Returns `true` when already-injected text is only a tiny 1–2 word accidental opener (e.g.
+/// "Huh?", "Oh yeah") that is safe to auto-backspace when mid-session Voice Lock rejects
+/// subsequent non-owner room speech. Longer owner-dictated text is preserved untouched.
+pub fn should_auto_clear_short_accidental_prefix_on_voice_lock(typed_text: &str) -> bool {
+    let words = typed_text.split_whitespace().count();
+    words > 0 && words <= 2
+}
+
 /// Chooses the sample start for capturing an utterance's repro / flight-recorder / voice-dataset
 /// WAV. Uses `episode_start_sample` (clamped to the last `max_samples`) rather than the rolling
 /// `engine_window_start_sample`, so a mid-utterance rollover right before auto-submit never
@@ -694,6 +748,86 @@ mod tests {
             20_000,
             19_500,
             Some(0.42)
+        ));
+    }
+
+    #[test]
+    fn mid_session_voice_lock_gates_periodic_checks_and_protects_owner_speech() {
+        // Requires enforce_owner_lock + auto_armed + typed text + >=1.5s window + >=2.0s elapsed.
+        assert!(!should_run_mid_session_voice_lock(
+            true,
+            false,
+            true,
+            80_000,
+            0,
+            40_000
+        ));
+        assert!(!should_run_mid_session_voice_lock(
+            true,
+            true,
+            false,
+            80_000,
+            0,
+            40_000
+        ));
+        assert!(!should_run_mid_session_voice_lock(
+            true,
+            true,
+            true,
+            48_000,
+            32_000,
+            40_000
+        ));
+        assert!(!should_run_mid_session_voice_lock(
+            true,
+            true,
+            true,
+            80_000,
+            0,
+            20_000
+        ));
+        assert!(should_run_mid_session_voice_lock(
+            true,
+            true,
+            true,
+            64_000,
+            32_000,
+            32_000
+        ));
+
+        // Single borderline miss (e.g. owner cough/laugh slightly under threshold) waits for
+        // a 2nd consecutive miss; clearly non-owner (< threshold - 0.10) or rival rejects now.
+        assert!(!should_hard_reject_mid_session_voice_lock(
+            0.40,
+            0.45,
+            None,
+            1
+        ));
+        assert!(should_hard_reject_mid_session_voice_lock(
+            0.40,
+            0.45,
+            None,
+            2
+        ));
+        assert!(should_hard_reject_mid_session_voice_lock(
+            0.29,
+            0.45,
+            None,
+            1
+        ));
+        assert!(should_hard_reject_mid_session_voice_lock(
+            0.42,
+            0.45,
+            Some(0.45),
+            1
+        ));
+
+        // Auto-clear only tiny 1–2 word accidental openers; never erase real owner prompts.
+        assert!(should_auto_clear_short_accidental_prefix_on_voice_lock("Huh?"));
+        assert!(should_auto_clear_short_accidental_prefix_on_voice_lock("Oh yeah"));
+        assert!(!should_auto_clear_short_accidental_prefix_on_voice_lock(""));
+        assert!(!should_auto_clear_short_accidental_prefix_on_voice_lock(
+            "Please refactor the auth module"
         ));
     }
 

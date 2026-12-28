@@ -28,7 +28,7 @@ Even before a screenshot, OCR pass, or dictation turn runs, Bugle enforces hard 
 | **Password & Secure Fields** | Password inputs, 1Password, Keychain, macOS Secure Input | Checks `AXSecureTextField` and `IsSecureEventInputEnabled()` before arming voice or injecting keystrokes |
 | **GPU Window Exclusion** | Excluded apps, password managers, Incognito / Private windows | ScreenCaptureKit filters sensitive windows out at the GPU layer before pixels reach memory or disk |
 | **Secret Redaction** | API keys, bearer tokens, private keys, `.env` secrets | Scrubs high-entropy secret patterns out of screen OCR and context before LLM prompts or Dashcam indexing |
-| **AFK & TTS Cooldown** | Away-from-desk audio & Bugle's own spoken replies | Disarms Always-On after 90 s of mouse/keyboard inactivity and pauses for 500 ms after TTS playback |
+| **AFK, Room & TTS Cooldown** | Away-from-desk audio, side conversations, & Bugle's own spoken replies | Disarms Always-On after 30 s of mouse/keyboard inactivity, pauses 18 s when Voice Lock rejects a live room speaker (clearing on click or `⌥Space`), and pauses 500 ms after TTS playback |
 
 ## Built-In Guards vs. Owner Voice Lock
 
@@ -43,9 +43,9 @@ Even before a screenshot, OCR pass, or dictation turn runs, Bugle enforces hard 
 <details>
   <summary>Under the hood (source files & thresholds)</summary>
 
-  - **Context & eligibility:** `apps/desktop/src-tauri/src/always_on_voice.rs` (`DEFAULT_ALWAYS_ON_AFK_DISARM_SECS = 90 s`, `500 ms` TTS echo cooldown, `AXSecureTextField` + `IsSecureEventInputEnabled` exclusion, `STANDBY_WAKE_MIN_SAMPLES = 4_800` / `300 ms`)
+  - **Context & eligibility:** `apps/desktop/src-tauri/src/always_on_voice.rs` (`DEFAULT_ALWAYS_ON_AFK_DISARM_SECS = 30 s`, `ROOM_CONVERSATION_COOLDOWN_SECS = 18 s`, `500 ms` TTS echo cooldown, `AXSecureTextField` + `IsSecureEventInputEnabled` exclusion, `STANDBY_WAKE_MIN_SAMPLES = 4_800` / `300 ms`)
   - **Privacy Guard:** `crates/perception/src/privacy.rs` (default password-manager / private-window denylist, ScreenCaptureKit window exclusion IDs, secret pattern redaction)
   - **Pre-AGC near-field gate:** `crates/perception/src/audio.rs` (`check_always_on_raw_near_field` probes on a cloned `MicLevelTracker`; requires `>= 2.4×` floor & `>= 0.16×` learned close speech, tightening to `3.5×` & `0.28×` during system audio playback)
   - **Silero continuity:** `passes_always_on_wake_gate` requires `>= 4` sustained 32 ms frames + 4 consecutive Silero frames `@ 0.45` (`6` `@ 0.55` during speaker playback)
-  - **Speaker verification:** `apps/desktop/src-tauri/src/owner_voice.rs` (`CamPlusPlus` 192-D CoreML on ANE, default cosine threshold `0.38`, rival speaker centroid comparison)
+  - **Speaker verification:** `apps/desktop/src-tauri/src/owner_voice.rs` (`CamPlusPlus` 192-D CoreML on ANE, default cosine threshold `0.38`, rival speaker centroid comparison; re-checked every 2.0 s mid-session during Always-On dictation)
 </details>

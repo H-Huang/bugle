@@ -40,8 +40,83 @@ const STANDBY_WAKE_MIN_SAMPLES: usize = 4_800;
 
 /// Seconds of zero OS keyboard/mouse/scroll input before Always-On Voice automatically pauses
 /// ("Away from keyboard"). Any mouse move, scroll, click, or keypress immediately re-arms it,
-/// preventing accidental dictation when the user steps away or speaks to someone in the room.
-pub const DEFAULT_ALWAYS_ON_AFK_DISARM_SECS: f64 = 90.0;
+/// preventing accidental dictation when the user steps away or turns to speak to someone in the room.
+pub const DEFAULT_ALWAYS_ON_AFK_DISARM_SECS: f64 = 30.0;
+
+/// Duration (in seconds) that Always-On Voice pauses after Owner Voice Lock rejects live
+/// non-owner room speech (not system-audio speaker bleed), preventing the user's immediate reply
+/// in a side conversation from accidentally waking dictation. Fresh mouse/keyboard interaction
+/// after the cooldown begins, or pressing `⌥Space` / `Alt+Space`, clears it immediately.
+pub const ROOM_CONVERSATION_COOLDOWN_SECS: u64 = 18;
+
+#[derive(Debug, Clone, Copy)]
+pub struct RoomConversationCooldown {
+    pub armed_at: std::time::Instant,
+    pub expires_at: std::time::Instant,
+}
+
+/// Returns `true` when fresh OS keyboard/mouse/scroll activity occurred strictly *after* the
+/// room-conversation cooldown was armed (with a 0.35s guard margin so a click right before a
+/// coworker spoke doesn't prematurely clear the cooldown).
+pub(crate) fn should_clear_room_cooldown_for_input(
+    elapsed_since_armed_secs: f64,
+    user_idle_secs: Option<f64>,
+) -> bool {
+    elapsed_since_armed_secs >= 0.45
+        && user_idle_secs.is_some_and(|idle| idle < elapsed_since_armed_secs - 0.35)
+}
+
+/// Arms (or extends) the room-conversation Always-On pause and emits the updated HUD status.
+pub fn trigger_room_conversation_cooldown(state: &AppState) {
+    let now = std::time::Instant::now();
+    *state.room_conversation_cooldown.lock() = Some(RoomConversationCooldown {
+        armed_at: now,
+        expires_at: now + std::time::Duration::from_secs(ROOM_CONVERSATION_COOLDOWN_SECS),
+    });
+    tracing::info!(
+        cooldown_secs = ROOM_CONVERSATION_COOLDOWN_SECS,
+        "always-on paused for room conversation after non-owner room speech"
+    );
+    emit_always_on_voice_status(state);
+}
+
+/// Returns `true` when system-audio loopback (YouTube, call audio, media playback) detected
+/// speech within the last 5 seconds, helping distinguish speaker bleed from live room voices.
+pub fn is_system_audio_recently_speaking(state: &AppState) -> bool {
+    state.sys_audio.is_active()
+        && state
+            .last_system_speech_at
+            .lock()
+            .is_some_and(|ts| (Utc::now() - ts).num_seconds() <= 5)
+}
+
+/// Clears any active room-conversation Always-On pause. Returns `true` if one was active.
+pub fn clear_room_conversation_cooldown(state: &AppState) -> bool {
+    state.room_conversation_cooldown.lock().take().is_some()
+}
+
+/// Returns `true` if the room-conversation cooldown is currently active, auto-clearing it when
+/// expired or when fresh user input occurred after the cooldown started.
+pub fn is_room_conversation_cooldown_active(
+    state: &AppState,
+    user_idle_secs: Option<f64>,
+) -> bool {
+    let mut guard = state.room_conversation_cooldown.lock();
+    let Some(cooldown) = *guard else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    if now >= cooldown.expires_at {
+        *guard = None;
+        return false;
+    }
+    let elapsed = now.saturating_duration_since(cooldown.armed_at).as_secs_f64();
+    if should_clear_room_cooldown_for_input(elapsed, user_idle_secs) {
+        *guard = None;
+        return false;
+    }
+    true
+}
 
 /// Single source of truth for whether the CoreAudio microphone VAD loop should remain open.
 /// Returns `false` when Always-On is muted (and neither legacy `enable_vad` nor Call Mic is on),
@@ -159,6 +234,10 @@ pub struct AlwaysOnEligibilityInput<'a> {
     /// Huddle focused, OR a recent meeting window with live system-audio speech in the background).
     /// Passive video/media playback (YouTube, courses, podcasts) leaves this `false`.
     pub active_meeting_context: bool,
+    /// True during the brief post-rejection cooldown after Owner Voice Lock hears a live non-owner
+    /// speaker in the room (not media bleed), preventing the user's side-conversation reply from
+    /// waking Always-On dictation.
+    pub room_conversation_cooldown: bool,
     pub window_redacted: bool,
     pub hud_focused: bool,
     pub prompt_bar_focused: bool,
@@ -211,6 +290,14 @@ pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>
     }
     if input.window_redacted {
         return (false, "Paused · Privacy Guard".to_string());
+    }
+    if input.room_conversation_cooldown {
+        let hint = if cfg!(target_os = "macos") {
+            "Paused · Room conversation (click or ⌥Space)"
+        } else {
+            "Paused · Room conversation (click or Alt+Space)"
+        };
+        return (false, hint.to_string());
     }
     if input.afk_disarm_secs > 0.0
         && input
@@ -453,6 +540,11 @@ pub fn compute_always_on_voice_status(
     } else {
         perception::seconds_since_last_user_input()
     };
+    let room_conversation_cooldown = if active {
+        false
+    } else {
+        is_room_conversation_cooldown_active(state, user_idle_secs)
+    };
 
     let (armed, reason) = evaluate_always_on_voice_eligibility(&AlwaysOnEligibilityInput {
         enabled,
@@ -460,6 +552,7 @@ pub fn compute_always_on_voice_status(
         provider_supported,
         call_mic_active,
         active_meeting_context,
+        room_conversation_cooldown,
         window_redacted,
         hud_focused,
         prompt_bar_focused,
@@ -628,6 +721,7 @@ pub async fn set_always_on_voice_muted_internal(
     muted: bool,
 ) -> Result<AlwaysOnVoiceStatus, String> {
     state.always_on_voice_muted.store(muted, Ordering::SeqCst);
+    clear_room_conversation_cooldown(state);
 
     if muted
         && state.voice_flag.lock().is_none()
@@ -762,6 +856,7 @@ struct AlwaysOnWatcherFingerprint {
     prompt_bar_focused: bool,
     dictation_active: bool,
     redacted: bool,
+    room_conversation_cooldown: bool,
     focused_pid: Option<u32>,
     focused_editable: Option<bool>,
     focused_app: String,
@@ -778,6 +873,7 @@ fn capture_always_on_fingerprint(state: &AppState) -> AlwaysOnWatcherFingerprint
         || state.prompt_bar_dictation.lock().is_some()
         || state.anchor_pill_dictation.lock().is_some();
     let redacted = state.focused_window_redaction.read().is_some();
+    let room_conversation_cooldown = state.room_conversation_cooldown.lock().is_some();
     let (focused_pid, focused_editable, focused_app, focused_title) = {
         let guard = state.focused_window.read();
         match guard.as_ref() {
@@ -798,6 +894,7 @@ fn capture_always_on_fingerprint(state: &AppState) -> AlwaysOnWatcherFingerprint
         prompt_bar_focused,
         dictation_active,
         redacted,
+        room_conversation_cooldown,
         focused_pid,
         focused_editable,
         focused_app,
@@ -930,11 +1027,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 )
             };
             let check_owner_vp = vp_enabled && state.has_active_owner_voiceprint();
-            let system_audio_speaking = state.sys_audio.is_active()
-                && state
-                    .last_system_speech_at
-                    .lock()
-                    .is_some_and(|ts| (Utc::now() - ts).num_seconds() <= 5);
+            let system_audio_speaking = is_system_audio_recently_speaking(&state);
             let strict_bleed_guard = system_audio_speaking && !check_owner_vp;
             let state_for_gate = state.clone();
             let gate_res = tokio::task::spawn_blocking(move || {
@@ -982,8 +1075,17 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                             similarity = format!("{:.3}", outcome.similarity()),
                             rival = ?outcome.rival_similarity(),
                             threshold = format!("{:.2}", vp_threshold),
+                            system_audio_speaking,
                             "always-on voice lock rejected non-owner speech before wake"
                         );
+                        // When a live human speaker in the room (not system-audio YouTube/media
+                        // speaker bleed) triggers Voice Lock rejection, pause Always-On briefly so
+                        // the owner's immediate reply in a side conversation does not wake dictation.
+                        let strong_media_rival =
+                            outcome.rival_similarity().is_some_and(|r| r >= 0.42);
+                        if !system_audio_speaking && !strong_media_rival {
+                            trigger_room_conversation_cooldown(&state);
+                        }
                         last_checked_epoch = epoch;
                         last_checked_window_sig = live_sig;
                         continue;
@@ -1129,6 +1231,7 @@ mod tests {
             provider_supported: true,
             call_mic_active: false,
             active_meeting_context: false,
+            room_conversation_cooldown: false,
             window_redacted: false,
             hud_focused: false,
             prompt_bar_focused: false,
@@ -1251,17 +1354,40 @@ mod tests {
         hud_prompt_busy.prompt_bar_dictating = true;
         assert!(!evaluate_always_on_voice_eligibility(&hud_prompt_busy).0);
 
-        // Away from keyboard (>= 90s idle) -> pauses automatically until next input
+        // Room conversation cooldown pauses Always-On (including Ask HUD) until click or ⌥Space
+        let mut room_convo = base_input(&apps);
+        room_convo.room_conversation_cooldown = true;
+        let (armed, reason) = evaluate_always_on_voice_eligibility(&room_convo);
+        assert!(!armed);
+        assert!(reason.contains("Room conversation"));
+
+        let mut hud_prompt_room = hud_prompt.clone();
+        hud_prompt_room.room_conversation_cooldown = true;
+        assert!(!evaluate_always_on_voice_eligibility(&hud_prompt_room).0);
+
+        // Away from keyboard (>= 30s idle) -> pauses automatically until next input
         let mut afk = base_input(&apps);
-        afk.user_idle_secs = Some(95.0);
+        afk.user_idle_secs = Some(31.0);
         let (armed, reason) = evaluate_always_on_voice_eligibility(&afk);
         assert!(!armed);
         assert!(reason.contains("Away from keyboard"));
 
-        // Just under threshold (89s idle) -> stays armed
+        // Just under threshold (29s idle) -> stays armed
         let mut active_user = base_input(&apps);
-        active_user.user_idle_secs = Some(89.0);
+        active_user.user_idle_secs = Some(29.0);
         assert!(evaluate_always_on_voice_eligibility(&active_user).0);
+    }
+
+    #[test]
+    fn room_conversation_cooldown_clears_only_on_fresh_post_cooldown_input() {
+        // Click right before cooldown armed (elapsed=0.2s, idle=0.25s) must NOT clear it.
+        assert!(!should_clear_room_cooldown_for_input(0.20, Some(0.25)));
+        // User stays idle during side conversation (elapsed=3.0s, idle=8.0s) -> stays paused.
+        assert!(!should_clear_room_cooldown_for_input(3.0, Some(8.0)));
+        // User clicks or moves mouse 2s into cooldown (elapsed=2.5s, idle=0.1s) -> clears now!
+        assert!(should_clear_room_cooldown_for_input(2.5, Some(0.1)));
+        // OS idle unavailable -> stays paused until timer expires or ⌥Space pressed.
+        assert!(!should_clear_room_cooldown_for_input(5.0, None));
     }
 
     #[test]

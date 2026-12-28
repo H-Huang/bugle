@@ -83,7 +83,8 @@ description: Plain-English reference for every voice setting, opt-in module, and
   | Constant | Value | File |
   | --- | --- | --- |
   | `STANDBY_WAKE_MIN_SAMPLES` | `4_800` (300 ms) | `apps/desktop/src-tauri/src/always_on_voice.rs` |
-  | `DEFAULT_ALWAYS_ON_AFK_DISARM_SECS` | `90.0 s` | `apps/desktop/src-tauri/src/always_on_voice.rs` |
+  | `DEFAULT_ALWAYS_ON_AFK_DISARM_SECS` | `30.0 s` | `apps/desktop/src-tauri/src/always_on_voice.rs` |
+  | `ROOM_CONVERSATION_COOLDOWN_SECS` | `18 s` | `apps/desktop/src-tauri/src/always_on_voice.rs` |
   | Pre-AGC near-field SNR / speech ratio | `2.4×` / `0.16×` (`3.5×` / `0.28×` w/ speakers) | `crates/perception/src/audio.rs` |
   | `TARGET_SPEECH_RMS` / `MAX_AGC_GAIN` / `MAX_SILENCE_RMS` | `0.065` / `10.0×` / `0.00045` | `crates/dictation-core/src/dsp.rs` |
   | Default-device hot-swap interval | `2 s` (idle only) | `crates/perception/src/audio.rs` |
