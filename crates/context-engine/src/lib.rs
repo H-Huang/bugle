@@ -12,12 +12,13 @@ pub use perf::{
 };
 pub use memory::store;
 pub use memory::{
-    clean_screen_excerpt, default_clips_dir, export_pinned_session_clip, export_retroactive_clip,
-    extract_url_domain, parse_memory_query, retrieve_dashcam_context, sanitize_fts_query,
-    scrub_trace_text, CaptureTrigger, ContextStore, DevFlagRow, DevFrictionAnalyticsSummary,
-    DevFrictionBucketStats, DevFrictionSignalRow, DevUtteranceRow, ExportClipOptions, HotUiMoment,
-    HotUiMomentSummary, MemoryDbTableCounts, MemoryQueryIntent, ParsedMemoryQuery, PruneReport,
-    RetrievedMemoryContext, TraceExportManifest, TraceExportOptions, TraceExportPreview,
+    clean_screen_excerpt, count_shortcut_keys, default_clips_dir, export_pinned_session_clip,
+    export_retroactive_clip, extract_url_domain, parse_memory_query, retrieve_dashcam_context,
+    sanitize_fts_query, scrub_trace_text, CaptureTrigger, ContextStore, DevFlagRow,
+    DevFrictionAnalyticsSummary, DevFrictionBucketStats, DevFrictionSignalRow, DevUtteranceRow,
+    ExportClipOptions, HotUiMoment, HotUiMomentSummary, MemoryDbTableCounts, MemoryQueryIntent,
+    ParsedMemoryQuery, PruneReport, RetrievedMemoryContext, ShortcutUsageAnalyticsSummary,
+    ShortcutUsageBucketStats, ShortcutUsageEventRow, TraceExportManifest, TraceExportOptions, TraceExportPreview,
     TraceExportResult, TraceRedactionSample, TranscriptSessionContext,
     TranscriptSessionIngestOutcome, WorkEpisodeDetail, WorkEpisodeExportRecord,
     WorkEpisodeRow, WorkEventInput, WorkEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,

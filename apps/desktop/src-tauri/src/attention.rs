@@ -433,7 +433,7 @@ fn set_flow_auto_advance_with_notice(
     emit_attention_snapshot_with_auto_advance(state, None, false, notice)
 }
 
-/// Global hotkey handler (`Alt+Shift+A` / `⌥⇧A`): toggles `Auto-next` ON/OFF for the currently
+/// Global hotkey handler (`Alt+A` / `⌥A`): toggles `Auto-next` ON/OFF for the currently
 /// active app scope and emits a toast confirmation.
 pub(crate) fn toggle_flow_auto_advance_for_current_app(
     state: &AppState,
@@ -674,14 +674,193 @@ fn is_orca_running(state: &AppState) -> bool {
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrcaAgentPollPhase {
+    Working,
+    PendingIdle,
+    Idle,
+}
+
+/// Hysteresis state machine for `spawn_orca_agent_poller`:
+/// - `Working` cancels any pending notification.
+/// - `Blocked` (approval/permission prompt) notifies immediately on transition from `Working`.
+/// - Regular `Ready` completions require one extra idle tick (~4s) so momentary between-turn
+///   or background-task wakeups do not enqueue a still-active agent.
+fn advance_orca_poll_phase(
+    prev: Option<OrcaAgentPollPhase>,
+    now_working: bool,
+    is_blocked: bool,
+    seeded: bool,
+) -> (OrcaAgentPollPhase, bool) {
+    if now_working {
+        return (OrcaAgentPollPhase::Working, false);
+    }
+    if !seeded {
+        return (OrcaAgentPollPhase::Idle, false);
+    }
+    match prev {
+        Some(OrcaAgentPollPhase::Working) => {
+            if is_blocked {
+                (OrcaAgentPollPhase::Idle, true)
+            } else {
+                (OrcaAgentPollPhase::PendingIdle, false)
+            }
+        }
+        Some(OrcaAgentPollPhase::PendingIdle) => (OrcaAgentPollPhase::Idle, true),
+        Some(OrcaAgentPollPhase::Idle) | None => (OrcaAgentPollPhase::Idle, false),
+    }
+}
+
+/// Returns `true` when `item` belongs to an Orca agent that is currently `working`
+/// (and not blocked on an approval prompt), meaning the queued item is now stale.
+fn item_matches_working_orca_agent(
+    item: &AttentionItem,
+    agent: &adapters::OrcaAgentSession,
+) -> bool {
+    if !agent.is_working() || agent.is_blocked_state() {
+        return false;
+    }
+
+    let is_orca_item = item.source_id.eq_ignore_ascii_case("orca")
+        || matches!(
+            &item.focus_target,
+            AttentionFocusTarget::AdapterTarget { adapter_id, .. }
+                if adapter_id.eq_ignore_ascii_case("orca")
+        );
+    if !is_orca_item {
+        return false;
+    }
+
+    let payload = match &item.focus_target {
+        AttentionFocusTarget::AdapterTarget { payload, .. } => Some(payload),
+        _ => None,
+    };
+
+    if let Some(handle) = agent
+        .terminal_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if item.dedupe_key.eq_ignore_ascii_case(&format!("orca:{handle}")) {
+            return true;
+        }
+        if payload
+            .and_then(|p| p.get("handle"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|h| h.eq_ignore_ascii_case(handle))
+        {
+            return true;
+        }
+    }
+
+    let session_id = agent.orca_session_id.trim();
+    if !session_id.is_empty() {
+        if item
+            .dedupe_key
+            .eq_ignore_ascii_case(&format!("orca:agent:{session_id}"))
+        {
+            return true;
+        }
+        if payload
+            .and_then(|p| p.get("orcaSessionId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|sid| sid.eq_ignore_ascii_case(session_id))
+        {
+            return true;
+        }
+    }
+
+    // Only fall back to contextKey matching when the agent has an explicit pane_key so a working
+    // pane never prunes a genuinely idle sibling pane in the same worktree.
+    if agent
+        .pane_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        let agent_ctx = agent.context_key();
+        if payload
+            .and_then(|p| p.get("contextKey"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|c| c.eq_ignore_ascii_case(&agent_ctx))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn prune_working_orca_items_in_queue(
+    queue: &mut shared_types::AttentionQueueState,
+    agents: &[adapters::OrcaAgentSession],
+) -> usize {
+    let working: Vec<&adapters::OrcaAgentSession> = agents
+        .iter()
+        .filter(|a| a.is_working() && !a.is_blocked_state())
+        .collect();
+    if working.is_empty() {
+        return 0;
+    }
+    queue.remove_matching(|item| {
+        working
+            .iter()
+            .any(|agent| item_matches_working_orca_agent(item, agent))
+    })
+}
+
+fn prune_working_orca_items(state: &AppState, agents: &[adapters::OrcaAgentSession]) -> usize {
+    let pruned = {
+        let mut guard = state.attention_queue.write();
+        prune_working_orca_items_in_queue(&mut guard, agents)
+    };
+    if pruned > 0 {
+        tracing::info!(
+            pruned,
+            "Pruned stale Orca attention item(s) whose agent resumed working"
+        );
+        emit_attention_snapshot(state);
+    }
+    pruned
+}
+
+/// Refreshes live Orca agent statuses right before Auto-next or manual Next jumps, pruning any
+/// queued Orca items whose agent resumed working since the last background poll tick.
+async fn prune_stale_working_orca_items_live(state: &AppState) {
+    let has_orca_items = current_snapshot(state).items.iter().any(|item| {
+        item.source_id.eq_ignore_ascii_case("orca")
+            || matches!(
+                &item.focus_target,
+                AttentionFocusTarget::AdapterTarget { adapter_id, .. }
+                    if adapter_id.eq_ignore_ascii_case("orca")
+            )
+    });
+    if !has_orca_items {
+        return;
+    }
+    if let Ok(agents) = adapters::list_orca_agents().await {
+        let working_count = agents.iter().filter(|a| a.is_working()).count();
+        let count_changed = state.thread_watches.set_orca_working_count(working_count);
+        let pruned = prune_working_orca_items(state, &agents);
+        if count_changed && pruned == 0 {
+            emit_attention_snapshot(state);
+        }
+    }
+}
+
 /// Spawns the lightweight background poller that watches ALL live Orca `chat` and `terminal`
-/// agents via `orca agent list --json` and enqueues an attention item whenever a working agent
-/// finishes its turn or blocks for approval while unfocused.
+/// agents via `orca agent list --json`, prunes stale queued items whenever an agent resumes
+/// working, and enqueues an attention item whenever a working agent finishes its turn or blocks
+/// for approval while unfocused.
 pub(crate) fn spawn_orca_agent_poller(state: AppState) {
     let poller_state = state.clone();
     let task = tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-        let mut prev_working: HashMap<String, bool> = HashMap::new();
+        let mut prev_phases: HashMap<String, OrcaAgentPollPhase> = HashMap::new();
         let mut seeded = false;
 
         loop {
@@ -696,23 +875,24 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
             match adapters::list_orca_agents().await {
                 Ok(agents) => {
                     let working_count = agents.iter().filter(|a| a.is_working()).count();
-                    if poller_state
+                    let count_changed = poller_state
                         .thread_watches
-                        .set_orca_working_count(working_count)
-                    {
+                        .set_orca_working_count(working_count);
+                    let pruned = prune_working_orca_items(&poller_state, &agents);
+                    if count_changed && pruned == 0 {
                         emit_attention_snapshot(&poller_state);
                     }
 
-                    let mut next_working = HashMap::with_capacity(agents.len());
+                    let mut next_phases = HashMap::with_capacity(agents.len());
                     for agent in &agents {
                         let now_working = agent.is_working();
-                        let was_working = prev_working
-                            .get(&agent.orca_session_id)
-                            .copied()
-                            .unwrap_or(false);
-                        next_working.insert(agent.orca_session_id.clone(), now_working);
+                        let is_blocked = agent.is_blocked_state();
+                        let prev = prev_phases.get(&agent.orca_session_id).copied();
+                        let (next_phase, should_notify) =
+                            advance_orca_poll_phase(prev, now_working, is_blocked, seeded);
+                        next_phases.insert(agent.orca_session_id.clone(), next_phase);
 
-                        if seeded && was_working && !now_working {
+                        if should_notify {
                             let ctx_key = agent.context_key();
                             if is_currently_focused_on_context_key(&poller_state, &ctx_key) {
                                 tracing::debug!(
@@ -721,7 +901,7 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
                                 );
                                 continue;
                             }
-                            let (priority, reason, preview) = if agent.is_blocked_state() {
+                            let (priority, reason, preview) = if is_blocked {
                                 (
                                     AttentionPriority::Blocked,
                                     "Waiting for approval",
@@ -772,7 +952,7 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
                         }
                     }
 
-                    prev_working = next_working;
+                    prev_phases = next_phases;
                     seeded = true;
                 }
                 Err(err) => {
@@ -887,9 +1067,37 @@ fn is_still_in_same_app(current_win: &ActiveWindowInfo, submitted_win: &ActiveWi
     true
 }
 
+/// Conservative eligibility gate for automatic focus-stealing Auto-next.
+///
+/// Auto-next only jumps to items that genuinely need the user's input or intervention:
+/// - `Blocked`: approval/permission prompts or blocking questions/decisions waiting on the user
+/// - `Urgent`: failed builds/tests, runtime errors, or urgent mentions
+/// - `Ready`: ONLY for external/unclassified items whose complete preview asks a blocking question;
+///   already-classified concluded Orca turns and plain finished summaries remain in the Queue for
+///   manual review (`⌥N` / click) without yanking focus.
+/// - `Info`: never auto-advanced.
+fn is_item_eligible_for_auto_next(item: &AttentionItem) -> bool {
+    match item.priority {
+        AttentionPriority::Blocked | AttentionPriority::Urgent => true,
+        AttentionPriority::Ready => {
+            if item.source_id.eq_ignore_ascii_case("orca")
+                || item.reason.eq_ignore_ascii_case("Finished turn")
+            {
+                return false;
+            }
+            let preview = item.preview.trim();
+            if preview.is_empty() || preview.ends_with('…') {
+                return false;
+            }
+            adapters::text_asks_blocking_question(preview)
+        }
+        AttentionPriority::Info => false,
+    }
+}
+
 /// Selects the highest-priority focusable queue item belonging strictly to the **same app** as
-/// `submitted_win` (never jumping across different apps), skipping the thread/window/URL just
-/// submitted to.
+/// `submitted_win` (never jumping across different apps) that passes the conservative Auto-next
+/// eligibility gate, skipping the thread/window/URL just submitted to.
 ///
 /// - **Orca:** matches focusable Orca pane/worktree items (`canCliFocus == true`) outside the
 ///   submitted `context_key`.
@@ -919,6 +1127,9 @@ fn select_next_same_app_flow_item<'a>(
         .filter(|s| !s.is_empty());
 
     items.iter().find(|item| {
+        if !is_item_eligible_for_auto_next(item) {
+            return false;
+        }
         if item
             .auto_resolve
             .as_ref()
@@ -1020,7 +1231,7 @@ fn select_next_same_app_flow_item<'a>(
 }
 
 /// Selects the highest-priority focusable queue item (any source: Orca, Slack/URL, app window)
-/// for manual "Next in Queue" (`⌥⇧N`), skipping unfocusable Orca folder chats and preferring
+/// for manual "Next in Queue" (`⌥N`), skipping unfocusable Orca folder chats and preferring
 /// items outside the currently focused context.
 fn select_next_focusable_attention_item<'a>(
     items: &'a [AttentionItem],
@@ -1089,10 +1300,11 @@ fn select_next_focusable_attention_item<'a>(
 }
 
 /// Jumps immediately to the highest-priority focusable item in the Attention Queue
-/// (triggered via global `⌥⇧N` / `Alt+Shift+N` hotkey or the HUD Next button).
+/// (triggered via global `⌥N` / `Alt+N` hotkey or the HUD Next button).
 pub(crate) async fn focus_next_attention_item_impl(
     state: &AppState,
 ) -> Result<Option<AttentionItem>, String> {
+    prune_stale_working_orca_items_live(state).await;
     let current_context_key = state
         .focused_window
         .read()
@@ -1138,6 +1350,9 @@ pub(crate) fn maybe_auto_advance_within_app_after_submit(
             .is_some_and(|cur| is_still_in_same_app(cur, &submitted_win));
         if !still_in_same_app {
             return;
+        }
+        if adapters::orca::is_orca_app(&submitted_win) {
+            prune_stale_working_orca_items_live(&state).await;
         }
         let snapshot = current_snapshot(&state);
         let Some(next) = select_next_same_app_flow_item(&snapshot.items, &submitted_win).cloned()
@@ -1185,6 +1400,27 @@ pub(crate) fn spawn_watch_orca_terminal(state: AppState, info: adapters::OrcaTer
         loop {
             match adapters::wait_for_orca_terminal_idle(&watch_handle, WATCH_WAIT_SLICE_MS).await {
                 adapters::OrcaWaitOutcome::Idle => {
+                    // Guard against momentary TUI idle gaps while Orca still reports this terminal's
+                    // agent as actively working (e.g. background task / queued prompt).
+                    let still_working = adapters::list_orca_agents().await.ok().is_some_and(|agents| {
+                        agents.iter().any(|a| {
+                            a.is_working()
+                                && !a.is_blocked_state()
+                                && a.terminal_handle
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|h| h.eq_ignore_ascii_case(&watch_handle))
+                        })
+                    });
+                    if still_working {
+                        slices += 1;
+                        if slices >= MAX_WATCH_SLICES {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(ORCA_POLLER_ACTIVE_SECS))
+                            .await;
+                        continue;
+                    }
                     if !is_currently_focused_on_context_key(&watch_state, &watch_context_key) {
                         let tail = adapters::read_orca_terminal_tail(&watch_handle, 40)
                             .await
@@ -1581,7 +1817,24 @@ mod tests {
             },
             AttentionPriority::Blocked,
         );
-        let next_worktree_chat = make_item(
+        let next_concluded_chat = make_item(
+            adapters::OrcaAgentSession {
+                orca_session_id: "sess-concluded".into(),
+                kind: "chat".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                worktree_id: "repo::/tmp/concluded-wt".into(),
+                workspace: Some("concluded-wt".into()),
+                repo: Some("hud".into()),
+                pane_key: None,
+                terminal_handle: None,
+                title: Some("Concluded chat".into()),
+                last_assistant_message: Some("All tests green. Want me to push?".into()),
+                updated_at: None,
+            },
+            AttentionPriority::Ready,
+        );
+        let next_question_chat = make_item(
             adapters::OrcaAgentSession {
                 orca_session_id: "sess-next".into(),
                 kind: "chat".into(),
@@ -1593,21 +1846,40 @@ mod tests {
                 pane_key: None,
                 terminal_handle: None,
                 title: Some("Next chat".into()),
-                last_assistant_message: Some("Tests green".into()),
+                last_assistant_message: Some(
+                    "Which cache eviction policy do you prefer: LRU or TTL?".into(),
+                ),
                 updated_at: None,
             },
-            AttentionPriority::Ready,
+            AttentionPriority::Blocked,
         );
 
-        let items = vec![folder_chat, same_thread, next_worktree_chat];
+        let items = vec![
+            folder_chat,
+            same_thread,
+            next_concluded_chat.clone(),
+            next_question_chat,
+        ];
         let orca_win = ActiveWindowInfo {
             app_name: "Orca".to_string(),
             context_key: Some("orca:repo::/tmp/current|pane:tab-1:leaf-1".to_string()),
             ..Default::default()
         };
+        // Conservative Auto-next skips the concluded Ready chat and picks the Blocked question chat
         let picked = select_next_same_app_flow_item(&items, &orca_win)
-            .expect("should pick next focusable Orca item");
+            .expect("should pick next focusable actionable Orca item");
         assert_eq!(picked.title, "Next chat");
+
+        // When only a concluded Ready Orca thread exists, Auto-next stays put (does not yank focus),
+        // while manual Next in Queue (`⌥N`) still lets the user jump to review it.
+        let concluded_only = vec![next_concluded_chat];
+        assert!(select_next_same_app_flow_item(&concluded_only, &orca_win).is_none());
+        let manual_next = select_next_focusable_attention_item(
+            &concluded_only,
+            Some("orca:repo::/tmp/current|pane:tab-1:leaf-1"),
+        )
+        .expect("manual Next should still reach concluded Ready items");
+        assert_eq!(manual_next.title, "Concluded chat");
 
         // Manual "Next in Queue" also supports non-Orca URL/window items while skipping folder chats
         // and preferring items outside the currently focused context.
@@ -1691,16 +1963,43 @@ mod tests {
         )
         .unwrap();
 
+        let sibling_agy_concluded = sanitize_attention_request(
+            PushAttentionItemRequest {
+                dedupe_key: Some("agy:concluded-service".into()),
+                source_id: Some("antigravity".into()),
+                source_label: Some("Antigravity".into()),
+                priority: AttentionPriority::Ready,
+                reason: Some("Finished turn".into()),
+                title: "concluded-service".into(),
+                subtitle: None,
+                preview: "Migration ready. All tests passed.".into(),
+                focus_target: AttentionFocusTarget::FocusWindow {
+                    app_name: "Antigravity".into(),
+                    pid: None,
+                    window_title_contains: Some("concluded-service".into()),
+                },
+                auto_resolve: Some(AttentionAutoResolve {
+                    context_key_prefix: None,
+                    url_prefix: None,
+                    app_name: Some("Antigravity".into()),
+                    window_title_contains: Some("concluded-service".into()),
+                }),
+                ttl_secs: None,
+            },
+            now,
+        )
+        .unwrap();
+
         let sibling_agy_window = sanitize_attention_request(
             PushAttentionItemRequest {
                 dedupe_key: Some("agy:billing-service".into()),
                 source_id: Some("antigravity".into()),
                 source_label: Some("Antigravity".into()),
                 priority: AttentionPriority::Ready,
-                reason: Some("Finished turn".into()),
+                reason: Some("Needs input".into()),
                 title: "billing-service".into(),
                 subtitle: None,
-                preview: "Migration ready".into(),
+                preview: "Should we backfill existing invoices or only new ones?".into(),
                 focus_target: AttentionFocusTarget::FocusWindow {
                     app_name: "Antigravity".into(),
                     pid: None,
@@ -1744,11 +2043,13 @@ mod tests {
             orca_blocked,
             cursor_window,
             same_agy_window,
+            sibling_agy_concluded,
             sibling_agy_window,
         ];
 
-        // Submitting in Antigravity ("computer-hud") must skip Orca, Cursor, and "computer-hud",
-        // advancing strictly to the sibling Antigravity window ("billing-service").
+        // Submitting in Antigravity ("computer-hud") must skip Orca, Cursor, "computer-hud",
+        // AND the concluded sibling ("concluded-service"), advancing strictly to the sibling
+        // Antigravity window asking a blocking question ("billing-service").
         let submitted_agy = ActiveWindowInfo {
             app_name: "Antigravity".into(),
             window_title: "computer-hud — Antigravity".into(),
@@ -1756,7 +2057,7 @@ mod tests {
             ..Default::default()
         };
         let picked_agy = select_next_same_app_flow_item(&items, &submitted_agy)
-            .expect("should pick sibling Antigravity window");
+            .expect("should pick sibling Antigravity window asking a question");
         assert_eq!(picked_agy.title, "billing-service");
 
         // Browser same-site scoping: submitting on claude.ai only advances to another claude.ai chat,
@@ -1808,7 +2109,7 @@ mod tests {
                 reason: None,
                 title: "Second Claude chat".into(),
                 subtitle: None,
-                preview: "Draft ready".into(),
+                preview: "Which tone do you prefer for the launch email: crisp or narrative?".into(),
                 focus_target: AttentionFocusTarget::OpenUrl {
                     url: "https://claude.ai/chat/222".into(),
                 },
@@ -1915,5 +2216,219 @@ mod tests {
         let (chatgpt_key, _) = auto_next_scope_for_window(&chatgpt_tab).unwrap();
         assert_eq!(chatgpt_key, "chatgpt.com");
         assert!(is_auto_next_enabled_for_scope(&disabled, &chatgpt_key));
+    }
+
+    #[test]
+    fn prune_working_orca_items_clears_resumed_agents_without_touching_idle_siblings_or_other_apps() {
+        let now = Utc::now();
+        let mut queue = shared_types::AttentionQueueState::new();
+
+        let resumed_terminal_agent = adapters::OrcaAgentSession {
+            orca_session_id: "sess-widget".into(),
+            kind: "terminal".into(),
+            agent: "antigravity".into(),
+            state: "working".into(),
+            worktree_id: "repo::/tmp/computer-hud".into(),
+            workspace: Some("main".into()),
+            repo: Some("computer-hud".into()),
+            pane_key: Some("tab-1:leaf-a".into()),
+            terminal_handle: Some("term_widget".into()),
+            title: Some("Screen-Aware Floating Agent Widget".into()),
+            last_assistant_message: None,
+            updated_at: None,
+        };
+        let idle_sibling_pane = adapters::OrcaAgentSession {
+            orca_session_id: "sess-sibling".into(),
+            kind: "terminal".into(),
+            agent: "antigravity".into(),
+            state: "done".into(),
+            worktree_id: "repo::/tmp/computer-hud".into(),
+            workspace: Some("main".into()),
+            repo: Some("computer-hud".into()),
+            pane_key: Some("tab-1:leaf-b".into()),
+            terminal_handle: Some("term_sibling".into()),
+            title: Some("Sibling idle pane".into()),
+            last_assistant_message: None,
+            updated_at: None,
+        };
+        let resumed_chat_agent = adapters::OrcaAgentSession {
+            orca_session_id: "sess-chat-99".into(),
+            kind: "chat".into(),
+            agent: "claude".into(),
+            state: "working".into(),
+            worktree_id: "folder:abc".into(),
+            workspace: Some("PR shepherd".into()),
+            repo: None,
+            pane_key: None,
+            terminal_handle: None,
+            title: Some("PR shepherd".into()),
+            last_assistant_message: None,
+            updated_at: None,
+        };
+
+        // Enqueue: (1) resumed terminal, (2) idle sibling in same worktree, (3) resumed chat, (4) non-Orca item
+        for req in [
+            build_orca_agent_attention_request(
+                &resumed_terminal_agent,
+                AttentionPriority::Ready,
+                "Finished turn",
+                "Done".into(),
+            ),
+            build_orca_agent_attention_request(
+                &idle_sibling_pane,
+                AttentionPriority::Ready,
+                "Finished turn",
+                "Ready".into(),
+            ),
+            build_orca_agent_attention_request(
+                &resumed_chat_agent,
+                AttentionPriority::Ready,
+                "Finished turn",
+                "Done".into(),
+            ),
+            PushAttentionItemRequest {
+                dedupe_key: Some("slack:eng".into()),
+                source_id: Some("slack".into()),
+                source_label: Some("Slack".into()),
+                priority: AttentionPriority::Urgent,
+                reason: Some("Mention".into()),
+                title: "#eng".into(),
+                subtitle: None,
+                preview: "Ping".into(),
+                focus_target: AttentionFocusTarget::OpenUrl {
+                    url: "https://app.slack.com/client/T1/C1".into(),
+                },
+                auto_resolve: None,
+                ttl_secs: None,
+            },
+        ] {
+            queue.upsert(sanitize_attention_request(req, now).unwrap(), now);
+        }
+
+        let pruned = prune_working_orca_items_in_queue(
+            &mut queue,
+            &[resumed_terminal_agent, idle_sibling_pane, resumed_chat_agent],
+        );
+        assert_eq!(pruned, 2);
+
+        let snap = queue.snapshot(now, 2);
+        let titles: Vec<&str> = snap.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["#eng", "Sibling idle pane"]);
+    }
+
+    #[test]
+    fn orca_poll_phase_hysteresis_filters_brief_idle_blips_but_notifies_blocked_immediately() {
+        // Initial seed never notifies
+        assert_eq!(
+            advance_orca_poll_phase(None, false, false, false),
+            (OrcaAgentPollPhase::Idle, false)
+        );
+        assert_eq!(
+            advance_orca_poll_phase(None, true, false, false),
+            (OrcaAgentPollPhase::Working, false)
+        );
+
+        // Normal completion: 1st idle tick -> PendingIdle (no notify), 2nd idle tick -> Idle (notify)
+        assert_eq!(
+            advance_orca_poll_phase(Some(OrcaAgentPollPhase::Working), false, false, true),
+            (OrcaAgentPollPhase::PendingIdle, false)
+        );
+        assert_eq!(
+            advance_orca_poll_phase(Some(OrcaAgentPollPhase::PendingIdle), false, false, true),
+            (OrcaAgentPollPhase::Idle, true)
+        );
+        // Subsequent idle ticks do not re-notify
+        assert_eq!(
+            advance_orca_poll_phase(Some(OrcaAgentPollPhase::Idle), false, false, true),
+            (OrcaAgentPollPhase::Idle, false)
+        );
+
+        // Brief between-turn blip: Working -> PendingIdle -> Working suppresses false notification
+        assert_eq!(
+            advance_orca_poll_phase(Some(OrcaAgentPollPhase::PendingIdle), true, false, true),
+            (OrcaAgentPollPhase::Working, false)
+        );
+
+        // Approval / blocked prompts notify immediately without 1-tick delay
+        assert_eq!(
+            advance_orca_poll_phase(Some(OrcaAgentPollPhase::Working), false, true, true),
+            (OrcaAgentPollPhase::Idle, true)
+        );
+    }
+
+    #[test]
+    fn conservative_auto_next_eligibility_filters_concluded_and_truncated_items() {
+        let now = Utc::now();
+        let make = |source_id: &str, priority: AttentionPriority, reason: Option<&str>, preview: &str| {
+            sanitize_attention_request(
+                PushAttentionItemRequest {
+                    dedupe_key: None,
+                    source_id: Some(source_id.into()),
+                    source_label: None,
+                    priority,
+                    reason: reason.map(str::to_string),
+                    title: "Test item".into(),
+                    subtitle: None,
+                    preview: preview.into(),
+                    focus_target: AttentionFocusTarget::FocusWindow {
+                        app_name: "Antigravity".into(),
+                        pid: None,
+                        window_title_contains: Some("other".into()),
+                    },
+                    auto_resolve: None,
+                    ttl_secs: None,
+                },
+                now,
+            )
+            .unwrap()
+        };
+
+        // Blocked & Urgent are always Auto-next eligible
+        assert!(is_item_eligible_for_auto_next(&make(
+            "orca",
+            AttentionPriority::Blocked,
+            Some("Asking a question"),
+            "Which branch should I push to?",
+        )));
+        assert!(is_item_eligible_for_auto_next(&make(
+            "orca",
+            AttentionPriority::Urgent,
+            Some("Finished with error"),
+            "test result: FAILED",
+        )));
+
+        // Concluded Orca Ready turns are NEVER Auto-next eligible (even if preview mentions a `?`)
+        assert!(!is_item_eligible_for_auto_next(&make(
+            "orca",
+            AttentionPriority::Ready,
+            Some("Finished turn"),
+            "You asked why? Fixed it.",
+        )));
+
+        // External Ready items are eligible only when their untruncated preview asks a blocking question
+        assert!(is_item_eligible_for_auto_next(&make(
+            "antigravity",
+            AttentionPriority::Ready,
+            None,
+            "Should we migrate the old table or create a new one?",
+        )));
+        assert!(!is_item_eligible_for_auto_next(&make(
+            "antigravity",
+            AttentionPriority::Ready,
+            None,
+            "All 18 tests passed. Want me to commit and push?",
+        )));
+        assert!(!is_item_eligible_for_auto_next(&make(
+            "antigravity",
+            AttentionPriority::Ready,
+            None,
+            "Which option? (truncated preview)…",
+        )));
+        assert!(!is_item_eligible_for_auto_next(&make(
+            "antigravity",
+            AttentionPriority::Info,
+            None,
+            "Which option do you prefer?",
+        )));
     }
 }

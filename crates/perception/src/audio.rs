@@ -780,6 +780,25 @@ fn peak_32ms_frame_rms(pcm_16k: &[f32]) -> f32 {
     peak
 }
 
+/// Structured reason returned when [`evaluate_always_on_wake_gate_with_stats`] rejects a
+/// standby wake snapshot before promoting it into Live Dictation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlwaysOnWakeGateRejection {
+    RawNearField,
+    WakeRms,
+    SileroContinuity,
+}
+
+impl AlwaysOnWakeGateRejection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RawNearField => "raw_near_field",
+            Self::WakeRms => "wake_rms",
+            Self::SileroContinuity => "silero_continuity",
+        }
+    }
+}
+
 /// Pre-AGC near-field SNR & distance check for Focus-Armed Always-On wake.
 ///
 /// Because wake snapshots apply up to +20 dB AGC for downstream Silero VAD and neural voiceprint
@@ -800,7 +819,7 @@ pub fn check_always_on_raw_near_field(
         let min_raw = if system_audio_active {
             (floor * 3.5).max(0.0025)
         } else {
-            (floor * 2.4).max(0.0012)
+            (floor * 2.4).max(0.0008)
         };
         if raw_peak_rms < min_raw {
             return false;
@@ -811,7 +830,7 @@ pub fn check_always_on_raw_near_field(
             if raw_peak_rms < speech * 0.28 {
                 return false;
             }
-        } else if !system_audio_active && speech >= 0.015 && raw_peak_rms < speech * 0.16 {
+        } else if !system_audio_active && speech >= 0.025 && raw_peak_rms < speech * 0.10 {
             return false;
         }
     }
@@ -826,8 +845,9 @@ pub fn passes_silero_speech_gate(pcm_16k: &[f32]) -> bool {
 
 /// Pure near-field RMS & continuity check for Focus-Armed Always-On standby wake.
 ///
-/// Rejects brief single-frame clicks/coughs (`< 4` active 32 ms frames) and quiet across-the-room
-/// or laptop-speaker bleed so only sustained close-mic speech wakes Always-On Live Dictation.
+/// Rejects brief single-frame clicks/coughs (`< 3` active 32 ms frames normal; `< 6` during
+/// active system audio) and quiet across-the-room or laptop-speaker bleed so only sustained
+/// close-mic speech wakes Always-On Live Dictation.
 /// When `system_audio_active` is `true` (e.g. YouTube/video playing without Owner Voice Lock),
 /// raises the near-field floor so speaker bleed does not trigger accidental wakes.
 pub fn check_always_on_wake_rms(
@@ -836,17 +856,17 @@ pub fn check_always_on_wake_rms(
     system_audio_active: bool,
 ) -> bool {
     const FRAME: usize = crate::silero_vad::SILERO_VAD_FRAME_SAMPLES; // 512 samples = 32 ms
-    if pcm_16k.len() < FRAME * 4 {
+    let min_active_frames = if system_audio_active { 6usize } else { 3usize };
+    if pcm_16k.len() < FRAME * min_active_frames {
         return false;
     }
-    let base_floor = (vad_threshold * 0.45).clamp(0.004, 0.025);
+    let base_floor = (vad_threshold * 0.35).clamp(0.003, 0.025);
     let peak_floor = if system_audio_active {
-        (base_floor * 1.7).min(0.035)
+        (base_floor * 2.0).clamp(0.015, 0.035)
     } else {
         base_floor
     };
     let sustained_floor = peak_floor * 0.7;
-    let min_active_frames = if system_audio_active { 6usize } else { 4usize };
 
     let mut peak_rms = 0.0f32;
     let mut active_frames = 0usize;
@@ -862,15 +882,15 @@ pub fn check_always_on_wake_rms(
     peak_rms >= peak_floor && active_frames >= min_active_frames
 }
 
-/// Stricter speech gate for Always-On standby wake combining:
+/// Evaluates the post-AGC Always-On wake gate combining:
 /// 1. Near-field sliding-frame RMS & duration floor (`check_always_on_wake_rms`)
-/// 2. Higher-continuity Silero VAD check (`4` consecutive 32 ms frames @ 0.45 normal;
+/// 2. Higher-continuity Silero VAD check (`3` consecutive 32 ms frames @ 0.40 normal;
 ///    `6` frames @ 0.55 when system audio is actively speaking without Owner Voice Lock).
-pub fn passes_always_on_wake_gate(
+pub fn evaluate_always_on_wake_gate(
     pcm_16k: &[f32],
     vad_threshold: f32,
     system_audio_active: bool,
-) -> bool {
+) -> std::result::Result<(), AlwaysOnWakeGateRejection> {
     if !check_always_on_wake_rms(pcm_16k, vad_threshold, system_audio_active) {
         tracing::debug!(
             samples = pcm_16k.len(),
@@ -878,15 +898,15 @@ pub fn passes_always_on_wake_gate(
             system_audio_active,
             "Always-On wake rejected by near-field RMS/duration gate"
         );
-        return false;
+        return Err(AlwaysOnWakeGateRejection::WakeRms);
     }
     if !crate::silero_vad::is_silero_vad_available() {
-        return true;
+        return Ok(());
     }
     let (prob_threshold, min_frames) = if system_audio_active {
         (0.55_f32, 6usize)
     } else {
-        (0.45_f32, 4usize)
+        (0.40_f32, 3usize)
     };
     match crate::silero_vad::has_human_speech(pcm_16k, prob_threshold, min_frames) {
         Some(false) => {
@@ -897,19 +917,31 @@ pub fn passes_always_on_wake_gate(
                 system_audio_active,
                 "Always-On wake rejected by Silero continuity gate"
             );
-            false
+            Err(AlwaysOnWakeGateRejection::SileroContinuity)
         }
-        _ => true,
+        _ => Ok(()),
     }
 }
 
-/// Full Always-On wake gate combining pre-AGC near-field SNR/distance filtering, post-AGC
-/// continuity check, and Silero VAD human-speech confirmation.
-pub fn passes_always_on_wake_gate_with_stats(
-    snapshot: &VadWakeSnapshot,
+/// Stricter speech gate for Always-On standby wake combining:
+/// 1. Near-field sliding-frame RMS & duration floor (`check_always_on_wake_rms`)
+/// 2. Higher-continuity Silero VAD check (`3` consecutive 32 ms frames @ 0.40 normal;
+///    `6` frames @ 0.55 when system audio is actively speaking without Owner Voice Lock).
+pub fn passes_always_on_wake_gate(
+    pcm_16k: &[f32],
     vad_threshold: f32,
     system_audio_active: bool,
 ) -> bool {
+    evaluate_always_on_wake_gate(pcm_16k, vad_threshold, system_audio_active).is_ok()
+}
+
+/// Full Always-On wake gate returning a structured rejection reason when pre-AGC near-field
+/// SNR/distance filtering, post-AGC continuity check, or Silero VAD confirmation fails.
+pub fn evaluate_always_on_wake_gate_with_stats(
+    snapshot: &VadWakeSnapshot,
+    vad_threshold: f32,
+    system_audio_active: bool,
+) -> std::result::Result<(), AlwaysOnWakeGateRejection> {
     if !check_always_on_raw_near_field(
         snapshot.raw_peak_rms,
         snapshot.noise_floor_rms,
@@ -923,9 +955,32 @@ pub fn passes_always_on_wake_gate_with_stats(
             system_audio_active,
             "Always-On wake rejected by pre-AGC near-field SNR/distance gate"
         );
-        return false;
+        return Err(AlwaysOnWakeGateRejection::RawNearField);
     }
-    passes_always_on_wake_gate(&snapshot.pcm_16k, vad_threshold, system_audio_active)
+    evaluate_always_on_wake_gate(&snapshot.pcm_16k, vad_threshold, system_audio_active)
+}
+
+/// Full Always-On wake gate combining pre-AGC near-field SNR/distance filtering, post-AGC
+/// continuity check, and Silero VAD human-speech confirmation.
+pub fn passes_always_on_wake_gate_with_stats(
+    snapshot: &VadWakeSnapshot,
+    vad_threshold: f32,
+    system_audio_active: bool,
+) -> bool {
+    evaluate_always_on_wake_gate_with_stats(snapshot, vad_threshold, system_audio_active).is_ok()
+}
+
+/// Returns `true` when `vad_epoch` must advance after a `vad_chunker.push` tick.
+///
+/// Advancing both when a full chunk is emitted AND when `vad_chunker` drops a short `SpeechEnd`
+/// burst below `min_speech_ms` (`was_capturing && !now_capturing`) guarantees a blacklisted epoch
+/// can never leak into the next spoken sentence.
+pub(crate) fn should_advance_vad_epoch_after_push(
+    emitted_chunk: bool,
+    was_capturing: bool,
+    now_capturing: bool,
+) -> bool {
+    emitted_chunk || (was_capturing && !now_capturing)
 }
 
 fn passes_silero_record_gate(pcm_16k: &[f32]) -> bool {
@@ -1858,6 +1913,7 @@ fn audio_thread_loop(
                                 true,
                             );
                         } else if vad_enabled {
+                            let was_capturing = vad_chunker.is_capturing();
                             if let Some(mut pcm_16k) =
                                 vad_chunker.drain_remaining(TARGET_SAMPLE_RATE, 1)
                             {
@@ -1871,6 +1927,8 @@ fn audio_thread_loop(
                                 if passes_silero_record_gate(&pcm_16k) {
                                     let _ = vad_pcm_tx.send((emit_epoch, pcm_16k));
                                 }
+                            } else if was_capturing && !vad_chunker.is_capturing() {
+                                vad_epoch = next_epoch(vad_epoch);
                             }
                         }
                         active_stream = None;
@@ -2137,7 +2195,8 @@ fn audio_thread_loop(
                 let rms = compute_rms(&vad_hpf_scratch);
                 // Track ambient room noise floor while idle so low-gain USB/XLR mics (e.g. Fifine)
                 // adapt their standby wake threshold cleanly instead of requiring raw RMS >= 0.025.
-                if !vad_chunker.is_capturing() {
+                let was_capturing = vad_chunker.is_capturing();
+                if !was_capturing {
                     mic_level_tracker.observe_standby_frame(rms);
                 }
                 let adaptive_base = mic_level_tracker.adaptive_vad_threshold(base_vad_threshold);
@@ -2145,23 +2204,29 @@ fn audio_thread_loop(
                 let ext_sys_rms = f32::from_bits(external_sys_rms_bits.load(Ordering::Relaxed));
                 let ducked_threshold = effective_mic_vad_threshold(adaptive_base, ext_sys_rms);
                 vad_chunker.set_threshold(ducked_threshold);
-                if let Some(mut pcm_16k) =
-                    vad_chunker.push(&vad_chunk_16k, rms, TARGET_SAMPLE_RATE, 1)
-                {
+                let emitted = vad_chunker.push(&vad_chunk_16k, rms, TARGET_SAMPLE_RATE, 1);
+                let now_capturing = vad_chunker.is_capturing();
+                if should_advance_vad_epoch_after_push(
+                    emitted.is_some(),
+                    was_capturing,
+                    now_capturing,
+                ) {
                     let emit_epoch = vad_epoch;
                     vad_epoch = next_epoch(vad_epoch);
-                    process_mic_pcm_with_tracker(
-                        &mut pcm_16k,
-                        base_vad_threshold,
-                        Some(&mut mic_level_tracker),
-                    );
-                    if passes_silero_record_gate(&pcm_16k) {
-                        if vad_tx.receiver_count() > 0 {
-                            if let Ok(wav) = encode_pcm_16khz_to_wav(&pcm_16k) {
-                                let _ = vad_tx.send(wav);
+                    if let Some(mut pcm_16k) = emitted {
+                        process_mic_pcm_with_tracker(
+                            &mut pcm_16k,
+                            base_vad_threshold,
+                            Some(&mut mic_level_tracker),
+                        );
+                        if passes_silero_record_gate(&pcm_16k) {
+                            if vad_tx.receiver_count() > 0 {
+                                if let Ok(wav) = encode_pcm_16khz_to_wav(&pcm_16k) {
+                                    let _ = vad_tx.send(wav);
+                                }
                             }
+                            let _ = vad_pcm_tx.send((emit_epoch, pcm_16k));
                         }
-                        let _ = vad_pcm_tx.send((emit_epoch, pcm_16k));
                     }
                 }
             }
@@ -4664,6 +4729,30 @@ mod tests {
             Some(0.040),
             true
         ));
+
+        // 5. Ultra-quiet USB mic (0.00015 floor, 0.020 learned close speech): soft leaned-back
+        //    opening syllable (0.0010 raw peak = 6.7x room floor) passes cleanly without being
+        //    crushed by either the absolute floor or the hot-mic distance ratio.
+        assert!(check_always_on_raw_near_field(
+            0.0010,
+            Some(0.00015),
+            Some(0.020),
+            false
+        ));
+    }
+
+    #[test]
+    fn vad_epoch_advances_on_dropped_short_speech_end_as_well_as_emitted_chunks() {
+        // Normal speech continuing or pure idle silence does NOT advance the epoch.
+        assert!(!should_advance_vad_epoch_after_push(false, false, false));
+        assert!(!should_advance_vad_epoch_after_push(false, false, true));
+        assert!(!should_advance_vad_epoch_after_push(false, true, true));
+        // Emitted full chunk (SpeechEnd or rolling max_chunk split) advances the epoch.
+        assert!(should_advance_vad_epoch_after_push(true, true, false));
+        assert!(should_advance_vad_epoch_after_push(true, true, true));
+        // Short SpeechEnd burst dropped below min_speech_ms (was_capturing -> !now_capturing)
+        // MUST also advance the epoch so a blacklisted burst never blocks the next utterance!
+        assert!(should_advance_vad_epoch_after_push(false, true, false));
     }
 
     #[test]

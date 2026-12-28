@@ -550,6 +550,8 @@ export interface HotkeyConfig {
   toggleVoiceMute?: string;
   nextAttentionItem?: string;
   toggleAutoNext?: string;
+  toggleQueue?: string;
+  focusHud?: string;
 }
 
 export interface StealthVerification {
@@ -1266,6 +1268,15 @@ export type HudEvent =
       type: "shortcutHintsToggled";
     }
   | {
+      type: "transcriptToggled";
+    }
+  | {
+      type: "attentionQueueToggled";
+    }
+  | {
+      type: "hudFocused";
+    }
+  | {
       type: "focusedWindowChanged";
       data: {
         window: ActiveWindowInfo;
@@ -1594,8 +1605,26 @@ export interface MemoryDbTableCounts {
   devUtterances: number;
   devFrictionSignals: number;
   devFlags: number;
+  shortcutUsageEvents?: number;
   workEpisodes: number;
   workEvents: number;
+}
+
+export interface ShortcutUsageBucketStats {
+  actionId: string;
+  shortcut: string;
+  triggerKind: "global_hotkey" | "leader_key" | "hud_local" | string;
+  keyCount: number;
+  count: number;
+  share: number;
+  lastUsedMs: number;
+  highKeyCountCandidate: boolean;
+}
+
+export interface ShortcutUsageAnalyticsSummary {
+  sinceDays: number;
+  totalEvents: number;
+  byAction: ShortcutUsageBucketStats[];
 }
 
 export interface DevFrictionBucketStats {
@@ -1647,12 +1676,14 @@ export interface MyDataTelemetryAnalytics {
   dbPath: string;
   tableCounts: MemoryDbTableCounts;
   analytics: DevFrictionAnalyticsSummary;
+  shortcutUsage?: ShortcutUsageAnalyticsSummary;
 }
 
 export type MyDataDbTableName =
   | "dev_friction_signals"
   | "dev_utterances"
   | "dev_flags"
+  | "shortcut_usage_events"
   | "work_episodes"
   | "work_events"
   | "snapshots"

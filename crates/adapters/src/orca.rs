@@ -798,23 +798,447 @@ pub async fn switch_to_orca_terminal(handle: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Deterministic classifier for terminal tail output: maps permission prompts -> `Blocked`,
-/// build/test failures -> `Urgent`, clean completions -> `Ready`, and produces a compact 4-line preview.
+fn strip_ansi_sequences(raw: &str) -> String {
+    if !raw.contains('\x1b') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for c in chars.by_ref() {
+                        if c == '\x07' || (prev_esc && c == '\\') {
+                            break;
+                        }
+                        prev_esc = c == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => break,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_box_or_divider_line(line: &str) -> bool {
+    line.is_empty()
+        || line.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━'
+                    | '═'
+                    | '│'
+                    | '┃'
+                    | '┌'
+                    | '┐'
+                    | '└'
+                    | '┘'
+                    | '├'
+                    | '┤'
+                    | '┬'
+                    | '┴'
+                    | '┼'
+                    | '╭'
+                    | '╮'
+                    | '╰'
+                    | '╯'
+                    | '-'
+                    | '='
+                    | '_'
+                    | '*'
+                    | ' '
+            )
+        })
+}
+
+fn is_tui_chrome_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if is_box_or_divider_line(trimmed) {
+        return true;
+    }
+    // Bare shell / agent prompt markers with no message content.
+    if matches!(trimmed, ">" | "❯" | "›" | "$" | "%" | "»" | "λ") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("? for shortcuts")
+        || lower.contains("esc to interrupt")
+        || lower.contains("shift+tab")
+        || lower.contains("ctrl+c to")
+        || lower.contains("bypass permissions on")
+        || lower.contains("auto-accept edits")
+        || lower.contains("context left")
+        || (lower.contains("tokens") && (lower.contains("ctrl+") || lower.contains("·")))
+}
+
+fn is_fence_delimiter(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+/// Extracts non-code prose lines from an assistant message or terminal tail, preserving
+/// paragraph breaks (`None`) and gracefully handling truncated tails that begin mid-fence.
+fn extract_prose_blocks(cleaned: &str) -> Vec<Option<String>> {
+    let raw_lines: Vec<&str> = cleaned.lines().collect();
+    let fence_count = raw_lines.iter().filter(|l| is_fence_delimiter(l)).count();
+    // If an odd number of fences appears in a truncated tail, assume we entered mid-code-block
+    // so the first fence closes the truncated block and subsequent prose is preserved.
+    let mut in_fence = fence_count % 2 == 1
+        && raw_lines
+            .iter()
+            .rposition(|l| is_fence_delimiter(l))
+            .is_some_and(|idx| idx + 1 < raw_lines.len());
+
+    let mut blocks: Vec<Option<String>> = Vec::new();
+    for raw in raw_lines {
+        if is_fence_delimiter(raw) {
+            in_fence = !in_fence;
+            blocks.push(None);
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            blocks.push(None);
+            continue;
+        }
+        if is_tui_chrome_line(trimmed) {
+            continue;
+        }
+        blocks.push(Some(trimmed.to_string()));
+    }
+    blocks
+}
+
+fn strip_markdown_and_list_prefix(line: &str) -> String {
+    let mut s = line.trim();
+    loop {
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("• "))
+            .or_else(|| s.strip_prefix("> "))
+            .or_else(|| s.strip_prefix("❯ "))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        // Numbered list prefix like `1. ` or `2) `
+        let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 && digit_len <= 2 {
+            let after_digits = &s[digit_len..];
+            if let Some(rest) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+            {
+                s = rest.trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    s.replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .trim()
+        .to_string()
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        current.push(ch);
+        if matches!(ch, '?' | '!' | '.') {
+            let next_is_boundary = chars
+                .get(idx + 1)
+                .is_none_or(|n| n.is_whitespace() || matches!(n, '"' | '\'' | ')' | ']'));
+            // Avoid splitting abbreviations/numbers like `v1.2` or `App.tsx` on `.`.
+            let dot_in_identifier = ch == '.'
+                && chars
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_ascii_alphanumeric());
+            if next_is_boundary && !dot_in_identifier {
+                let s = current.trim().to_string();
+                if !s.is_empty() {
+                    sentences.push(s);
+                }
+                current.clear();
+            }
+        }
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_string());
+    }
+    sentences
+}
+
+fn has_explicit_choice_or_preference_signal(q_lower: &str) -> bool {
+    let direct_choice = q_lower.contains("which ")
+        || q_lower.contains("do you prefer")
+        || q_lower.contains("would you prefer")
+        || q_lower.contains("what do you prefer")
+        || q_lower.contains("what would you prefer")
+        || q_lower.contains("would you rather")
+        || q_lower.contains("how should i ")
+        || q_lower.contains("how should we ")
+        || q_lower.contains("how would you like")
+        || q_lower.contains("what should i ")
+        || q_lower.contains("what should we ")
+        || q_lower.contains("where should i ")
+        || q_lower.contains("where should we ")
+        || q_lower.contains("option a")
+        || q_lower.contains("option 1");
+    if direct_choice {
+        return true;
+    }
+
+    // Explicit A-vs-B decision question (`should we use X or Y?`), excluding boilerplate
+    // optional post-completion pairs like `commit or push`.
+    if q_lower.contains(" or ")
+        && (q_lower.contains("should i ")
+            || q_lower.contains("should we ")
+            || q_lower.contains("do you want ")
+            || q_lower.contains("would you like ")
+            || q_lower.contains("prefer ")
+            || q_lower.contains("instead of"))
+    {
+        let trivial_signoff_pair = q_lower.contains("commit or push")
+            || q_lower.contains("commit and/or push")
+            || q_lower.contains("anything else");
+        return !trivial_signoff_pair;
+    }
+
+    false
+}
+
+fn is_optional_signoff_question(q_lower: &str) -> bool {
+    if has_explicit_choice_or_preference_signal(q_lower) {
+        return false;
+    }
+    if q_lower.contains("anything else")
+        || q_lower.contains("is there anything")
+        || q_lower.contains("can i help")
+        || q_lower.contains("let me know if")
+        || q_lower.contains("feel free to")
+    {
+        return true;
+    }
+    let normalized = q_lower
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_start_matches("also ")
+        .trim_start_matches("just ");
+    normalized.starts_with("would you like me to ")
+        || normalized.starts_with("do you want me to ")
+        || normalized.starts_with("want me to ")
+        || normalized.starts_with("shall i ")
+        || normalized.starts_with("should i go ahead")
+        || normalized.starts_with("would you like any ")
+        || normalized.starts_with("do you want any ")
+        || normalized.starts_with("would you like to commit")
+        || normalized.starts_with("would you like to push")
+        || normalized.starts_with("would you like to review")
+        || normalized.starts_with("would you like to test")
+        || normalized.starts_with("would you like to try")
+        || normalized.starts_with("want to commit")
+        || normalized.starts_with("want to push")
+        || normalized.starts_with("want to try")
+        || normalized.starts_with("want to test")
+        || normalized.starts_with("ready to commit")
+        || normalized.starts_with("ready to push")
+        || normalized.starts_with("ready to merge")
+}
+
+fn has_explicit_blocker_request(trailing_lower: &str) -> bool {
+    const BLOCKER_PHRASES: &[&str] = &[
+        "before i proceed",
+        "before proceeding",
+        "before we proceed",
+        "before i continue",
+        "before i make",
+        "before making",
+        "before editing",
+        "before running",
+        "before implementing",
+        "could you clarify",
+        "can you clarify",
+        "please clarify",
+        "need clarification",
+        "could you confirm",
+        "can you confirm",
+        "please confirm",
+        "could you provide",
+        "can you provide",
+        "please provide",
+        "could you share",
+        "can you share",
+        "please share",
+        "need your input",
+        "need your decision",
+        "need your approval",
+        "waiting for your",
+        "waiting on your",
+        "blocked on",
+        "let me know which",
+        "tell me which",
+        "reply with",
+        "choose one",
+        "pick one",
+    ];
+    BLOCKER_PHRASES.iter().any(|p| trailing_lower.contains(p))
+}
+
+fn looks_like_concluded_summary(full_prose_lower: &str) -> bool {
+    const COMPLETION_SIGNALS: &[&str] = &[
+        "what changed",
+        "changes made",
+        "files modified",
+        "files updated",
+        "verification",
+        "test results",
+        "all tests pass",
+        "tests passed",
+        "tests pass",
+        "0 failed",
+        "typecheck passed",
+        "build succeeded",
+        "clippy clean",
+        "successfully committed",
+        "committed as",
+        "pushed to",
+        "i've updated",
+        "i have updated",
+        "i've implemented",
+        "i have implemented",
+        "i've fixed",
+        "i have fixed",
+        "done!",
+        "all set",
+        "summary:",
+        "### summary",
+        "## summary",
+    ];
+    COMPLETION_SIGNALS
+        .iter()
+        .any(|sig| full_prose_lower.contains(sig))
+}
+
+/// Pure, zero-LLM structural classifier that returns `true` only when an agent's output is
+/// genuinely asking the user a blocking question, decision, or clarification request — and
+/// returns `false` for completed summaries and polite optional sign-offs (e.g. "Want me to push?").
+pub fn text_asks_blocking_question(raw_text: &str) -> bool {
+    let cleaned = strip_ansi_sequences(raw_text);
+    let blocks = extract_prose_blocks(&cleaned);
+    let all_prose: Vec<String> = blocks
+        .iter()
+        .filter_map(|b| b.as_deref().map(strip_markdown_and_list_prefix))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if all_prose.is_empty() {
+        return false;
+    }
+
+    // Collect the trailing paragraph (up to 6 lines, stopping at a blank break or heading once
+    // we have collected at least one line) so earlier quoted/explained questions don't false-fire.
+    let mut trailing_rev: Vec<String> = Vec::new();
+    for entry in blocks.iter().rev() {
+        match entry {
+            None => {
+                if !trailing_rev.is_empty() {
+                    break;
+                }
+            }
+            Some(raw_line) => {
+                if raw_line.starts_with('#') && !trailing_rev.is_empty() {
+                    break;
+                }
+                let cleaned_line = strip_markdown_and_list_prefix(raw_line);
+                if !cleaned_line.is_empty() {
+                    trailing_rev.push(cleaned_line);
+                    if trailing_rev.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    trailing_rev.reverse();
+    if trailing_rev.is_empty() {
+        return false;
+    }
+
+    let trailing_joined = trailing_rev.join(" ");
+    let trailing_lower = trailing_joined.to_ascii_lowercase();
+    if has_explicit_blocker_request(&trailing_lower) {
+        return true;
+    }
+
+    let question_sentences: Vec<String> = trailing_rev
+        .iter()
+        .flat_map(|line| split_sentences(line))
+        .filter(|s| s.trim_end_matches(['"', '\'', ')', ']']).ends_with('?'))
+        .collect();
+
+    if question_sentences.is_empty() {
+        return false;
+    }
+
+    let substantive_questions: Vec<String> = question_sentences
+        .into_iter()
+        .filter(|q| !is_optional_signoff_question(&q.to_ascii_lowercase()))
+        .collect();
+    if substantive_questions.is_empty() {
+        return false;
+    }
+
+    // Explicit choice/preference questions always need the user's answer, even after partial work.
+    if substantive_questions
+        .iter()
+        .any(|q| has_explicit_choice_or_preference_signal(&q.to_ascii_lowercase()))
+    {
+        return true;
+    }
+
+    // Otherwise stay conservative: if the turn already looks like a completed summary/verification
+    // report, treat a casual closing `?` ("Does this look good?") as non-blocking.
+    let full_prose_lower = all_prose.join("\n").to_ascii_lowercase();
+    !looks_like_concluded_summary(&full_prose_lower)
+}
+
+/// Deterministic classifier for agent/terminal output:
+/// - Approval / permission prompts -> `Blocked` ("Waiting for approval")
+/// - Unresolved build/test/runtime failures -> `Urgent` ("Finished with error")
+/// - Blocking questions / decision requests -> `Blocked` ("Asking a question")
+/// - Clean completions & polite sign-offs -> `Ready` ("Finished turn")
 pub fn classify_orca_terminal_tail(
     raw_tail: &str,
 ) -> (shared_types::AttentionPriority, &'static str, String) {
-    let meaningful: Vec<&str> = raw_tail
+    let cleaned = strip_ansi_sequences(raw_tail);
+    let meaningful: Vec<&str> = cleaned
         .lines()
         .map(str::trim)
-        .filter(|line| {
-            !line.is_empty()
-                && !line.chars().all(|c| {
-                    matches!(
-                        c,
-                        '─' | '━' | '═' | '│' | '┌' | '┐' | '└' | '┘' | '-' | '=' | '_' | ' '
-                    )
-                })
-        })
+        .filter(|line| !is_tui_chrome_line(line))
         .collect();
 
     let preview_lines: Vec<&str> = meaningful
@@ -848,6 +1272,10 @@ pub fn classify_orca_terminal_tail(
         || recent_lower.contains("permission required")
         || recent_lower.contains("trust this folder")
         || recent_lower.contains("press enter to confirm")
+        || recent_lower.contains("approve plan")
+        || recent_lower.contains("awaiting approval")
+        || recent_lower.contains("waiting for your approval")
+        || recent_lower.contains("enter to select")
         || recent_lower.contains("[y/n]")
         || recent_lower.contains("(y/n)");
     if is_blocked {
@@ -858,16 +1286,48 @@ pub fn classify_orca_terminal_tail(
         );
     }
 
-    let is_error = recent_lower.contains("error:")
-        || recent_lower.contains("panicked at")
-        || recent_lower.contains("test result: failed")
-        || recent_lower.contains("command failed")
-        || recent_lower.contains("exit status 1")
-        || recent_lower.contains("err_pnpm_");
-    if is_error {
+    let has_error_marker = |s: &str| {
+        s.contains("error:")
+            || s.contains("panicked at")
+            || s.contains("test result: failed")
+            || s.contains("command failed")
+            || s.contains("exit status 1")
+            || s.contains("err_pnpm_")
+            || s.contains("build failed")
+            || s.contains("compilation failed")
+    };
+    let last_line_lower = meaningful
+        .last()
+        .copied()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tail_two_lower = meaningful
+        .iter()
+        .rev()
+        .take(2)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    let resolved_in_tail = !has_error_marker(&last_line_lower)
+        && (tail_two_lower.contains("0 failed")
+            || tail_two_lower.contains("all tests pass")
+            || tail_two_lower.contains("tests passed")
+            || tail_two_lower.contains("build succeeded")
+            || tail_two_lower.contains("fixed"));
+
+    if has_error_marker(&recent_lower) && !resolved_in_tail {
         return (
             shared_types::AttentionPriority::Urgent,
             "Finished with error",
+            preview,
+        );
+    }
+
+    if text_asks_blocking_question(&cleaned) {
+        return (
+            shared_types::AttentionPriority::Blocked,
+            "Asking a question",
             preview,
         );
     }
@@ -2970,6 +3430,45 @@ mod tests {
             parse_orca_wait_outcome(&serde_json::json!({"ok": false, "error": {"code": "timeout"}}), false),
             OrcaWaitOutcome::TimedOut
         );
+    }
+
+    #[test]
+    fn classifies_blocking_questions_separately_from_concluded_turns_and_polite_signoffs() {
+        // 1. Concluded work with polite optional sign-off -> Ready (NOT Blocked / NOT Auto-next)
+        for concluded in [
+            "Updated TranscriptDrawer and ran pnpm test:ui (185/185 passed).",
+            "Done! All 42 tests passed. Would you like me to commit and push?",
+            "### What Changed\n- Rebalanced layout\n### Verification\n- 22/22 test files passed\n\nWant me to open a PR?",
+            "I've implemented the cache optimization and verified benchmarks. Does this look good?",
+            "Fixed the build and committed as abc123. Let me know if you need anything else!",
+            "Here is the snippet:\n```rust\nlet x = foo()?;\n```\nAll tests pass.",
+            "Fixed the panic (error: expected `;`).\nAll 42 tests passed (0 failed).",
+        ] {
+            let (prio, reason, _) = classify_orca_terminal_tail(concluded);
+            assert_eq!(
+                prio,
+                shared_types::AttentionPriority::Ready,
+                "expected Ready for concluded message: {concluded}"
+            );
+            assert_eq!(reason, "Finished turn");
+        }
+
+        // 2. Real blocking questions, design decisions, and clarifications -> Blocked ("Asking a question")
+        for blocking in [
+            "Which approach do you prefer: keeping a single KV slot or adding a secondary slot?",
+            "### What Changed\n- Updated the schema.\n\nBefore I proceed with the UI, should we use a compact bar or a side drawer?",
+            "Could you clarify whether Auto-next should apply to browser tabs too?",
+            "I found two config files: dev.toml and prod.toml. Should I update both?",
+            "\x1b[36mBefore making changes, please confirm the target branch name.\x1b[0m\n────────\n❯\n? for shortcuts · shift+tab to cycle",
+        ] {
+            let (prio, reason, _) = classify_orca_terminal_tail(blocking);
+            assert_eq!(
+                prio,
+                shared_types::AttentionPriority::Blocked,
+                "expected Blocked for blocking question: {blocking}"
+            );
+            assert_eq!(reason, "Asking a question");
+        }
     }
 
     #[test]

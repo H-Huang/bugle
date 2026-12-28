@@ -421,6 +421,7 @@ pub struct MyDataTelemetryAnalytics {
     pub db_path: String,
     pub table_counts: context_engine::MemoryDbTableCounts,
     pub analytics: context_engine::DevFrictionAnalyticsSummary,
+    pub shortcut_usage: context_engine::ShortcutUsageAnalyticsSummary,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -501,14 +502,72 @@ pub async fn get_my_data_friction_analytics(
             .store
             .query_dev_friction_analytics(days, recent)
             .map_err(|e| format!("failed to query friction analytics: {e}"))?;
+        let shortcut_usage = st
+            .store
+            .query_shortcut_usage_analytics(days, 25)
+            .unwrap_or_default();
         Ok(MyDataTelemetryAnalytics {
             db_path: memory_db_path_for(&st).to_string_lossy().to_string(),
             table_counts,
             analytics,
+            shortcut_usage,
         })
     })
     .await
     .map_err(|e| format!("friction analytics worker error: {e}"))?
+}
+
+/// Non-blocking local shortcut usage telemetry writer (zero user text / window titles — only
+/// action id, trigger kind, shortcut binding, key count, and app name).
+pub(crate) fn record_shortcut_usage_event_bg(
+    state: &AppState,
+    action_id: &str,
+    trigger_kind: &str,
+    shortcut: &str,
+) {
+    let action_id = action_id.trim();
+    let shortcut = shortcut.trim();
+    if action_id.is_empty() || shortcut.is_empty() {
+        return;
+    }
+    let normalized_kind = match trigger_kind.trim() {
+        "global_hotkey" => "global_hotkey",
+        "leader_key" => "leader_key",
+        "hud_local" => "hud_local",
+        _ => "global_hotkey",
+    };
+    let app_name = state
+        .focused_window
+        .read()
+        .as_ref()
+        .map(|w| w.app_name.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let row = context_engine::ShortcutUsageEventRow {
+        id: uuid::Uuid::new_v4().to_string(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+        action_id: action_id.to_string(),
+        trigger_kind: normalized_kind.to_string(),
+        shortcut: shortcut.to_string(),
+        key_count: context_engine::count_shortcut_keys(shortcut),
+        app_name,
+    };
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = store.insert_shortcut_usage_event(&row) {
+            tracing::debug!(%err, "failed to insert shortcut_usage_events row");
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn record_shortcut_usage(
+    state: State<'_, AppState>,
+    action_id: String,
+    trigger_kind: String,
+    shortcut: String,
+) -> Result<(), String> {
+    record_shortcut_usage_event_bg(state.inner(), &action_id, &trigger_kind, &shortcut);
+    Ok(())
 }
 
 #[tauri::command]
@@ -649,6 +708,41 @@ pub async fn query_my_data_db_table(
                     })
                     .collect();
                 (counts.dev_flags, rows)
+            }
+            "shortcut_usage_events" => {
+                let items = st
+                    .store
+                    .list_shortcut_usage_events(q, limit)
+                    .map_err(|e| format!("failed to query shortcut_usage_events: {e}"))?;
+                let rows = items
+                    .into_iter()
+                    .map(|row| {
+                        let mut meta = vec![
+                            row.shortcut.clone(),
+                            format!(
+                                "{} {}",
+                                row.key_count,
+                                if row.key_count == 1 { "key" } else { "keys" }
+                            ),
+                        ];
+                        if let Some(ref app) = row.app_name {
+                            meta.push(app.clone());
+                        }
+                        let raw_json = serde_json::to_value(&row).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: row.id,
+                            ts_ms: row.ts_ms,
+                            primary_label: row.action_id.clone(),
+                            badge: row.trigger_kind.clone(),
+                            status: None,
+                            summary: format!("{} ({})", row.shortcut, row.action_id),
+                            meta,
+                            artifact_path: None,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.shortcut_usage_events, rows)
             }
             "snapshots" => {
                 let items = st.store.list_snapshots(limit.max(80));

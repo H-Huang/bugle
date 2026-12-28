@@ -3577,6 +3577,13 @@ pub(crate) fn dismiss_attention_item(state: State<'_, AppState>, id: String) -> 
     crate::attention::dismiss_item(state.inner(), &id)
 }
 
+#[tauri::command]
+pub(crate) async fn return_focus_to_previous_app(
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    Ok(crate::background::return_focus_to_previous_app_impl(state.inner()).await)
+}
+
 #[cfg(test)]
 mod resource_usage_tests {
     use super::*;

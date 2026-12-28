@@ -107,10 +107,10 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
     : "";
   const flowTooltip = flowAppLabel
     ? flowEnabled
-      ? `Auto-next is ON for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to turn off`
-      : `Auto-next is OFF for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to auto-advance within ${flowAppLabel} after submit`
+      ? `Auto-next is ON for ${flowAppLabel} (only jumps to threads waiting on approval, errors, or a question) — click or press${shortcutHint || " shortcut"} to turn off`
+      : `Auto-next is OFF for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to auto-advance within ${flowAppLabel} when another thread needs your answer or approval`
     : flowEnabled
-      ? `Auto-next is ON for the current app — click or press${shortcutHint || " shortcut"} to turn off`
+      ? `Auto-next is ON for the current app (only jumps to threads waiting on approval, errors, or a question) — click or press${shortcutHint || " shortcut"} to turn off`
       : `Auto-next is OFF for the current app — click or press${shortcutHint || " shortcut"} to enable`;
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [busyAction, setBusyAction] = useState<string | null>(null);

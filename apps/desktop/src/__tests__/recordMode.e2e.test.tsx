@@ -1316,4 +1316,143 @@ describe("Record Mode End-to-End UI Workflows", () => {
     expect(drawer).toHaveTextContent(/Waiting on bash approval\./i);
     expect(screen.queryByTestId("attention-queue-strip")).not.toBeInTheDocument();
   });
+
+  it("toggles Transcript and Queue pages on and off via their global shortcuts", async () => {
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    const transcriptBtn = screen.getByRole("button", { name: /Transcript tool/i });
+    const queueBtn = screen.getByTestId("rail-attention-queue-btn");
+
+    // 1. Starts in Transcript view; pressing Transcript shortcut toggles it OFF
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    emitHudEvent({ type: "transcriptToggled" });
+    await waitFor(() => {
+      expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+      expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    });
+
+    // 2. Pressing Queue shortcut turns Queue ON
+    emitHudEvent({ type: "attentionQueueToggled" });
+    await screen.findByTestId("attention-queue-drawer");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "true");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+
+    // 3. Pressing Queue shortcut a second time turns Queue OFF
+    emitHudEvent({ type: "attentionQueueToggled" });
+    await waitFor(() => {
+      expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+      expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+    });
+
+    // 4. Direct switch via shortcuts: Queue ON -> Transcript ON -> Transcript OFF
+    emitHudEvent({ type: "attentionQueueToggled" });
+    await screen.findByTestId("attention-queue-drawer");
+    emitHudEvent({ type: "transcriptToggled" });
+    await screen.findByTestId("record-transcript-viewport");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+
+    emitHudEvent({ type: "transcriptToggled" });
+    await waitFor(() => {
+      expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+      expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    });
+  });
+
+  it("focuses Queue drawer or Prompt input on hudFocused and returns focus to previous app on Escape", async () => {
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    emitHudEvent({
+      type: "attentionQueueUpdated",
+      data: {
+        items: [
+          {
+            id: "attn-focus-1",
+            dedupeKey: "orca:term-focus-1",
+            sourceId: "orca",
+            sourceLabel: "Orca",
+            priority: "blocked",
+            reason: "Needs approval",
+            title: "Agent One",
+            subtitle: "computer-hud · main",
+            preview: "Approve command?",
+            focusTarget: {
+              kind: "adapterTarget",
+              adapterId: "orca",
+              payload: { handle: "term-focus-1" },
+            },
+            autoResolve: { contextKeyPrefix: "orca:wt-1" },
+            snoozedUntil: null,
+            createdAt: isoAt(30_000),
+            updatedAt: isoAt(30_000),
+            expiresAt: null,
+          },
+          {
+            id: "attn-focus-2",
+            dedupeKey: "orca:term-focus-2",
+            sourceId: "orca",
+            sourceLabel: "Orca",
+            priority: "ready",
+            reason: "Finished",
+            title: "Agent Two",
+            subtitle: "computer-hud · feat",
+            preview: "Tests green.",
+            focusTarget: {
+              kind: "adapterTarget",
+              adapterId: "orca",
+              payload: { handle: "term-focus-2" },
+            },
+            autoResolve: { contextKeyPrefix: "orca:wt-2" },
+            snoozedUntil: null,
+            createdAt: isoAt(31_000),
+            updatedAt: isoAt(31_000),
+            expiresAt: null,
+          },
+        ],
+        totalCount: 2,
+        snoozedCount: 0,
+        activeWatches: 1,
+      },
+    });
+
+    // Open Queue, then fire hudFocused -> focuses the Queue drawer so ArrowDown + Enter works immediately
+    emitHudEvent({ type: "attentionQueueToggled" });
+    const drawer = await screen.findByTestId("attention-queue-drawer");
+    emitHudEvent({ type: "hudFocused" });
+    await waitFor(() => {
+      expect(drawer).toHaveFocus();
+    });
+
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() => {
+      expect(mockApi.focusAttentionItem).toHaveBeenCalledWith("attn-focus-2");
+    });
+
+    // Pressing Escape when no overlay is open returns focus to the previous external app
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(mockApi.returnFocusToPreviousApp).toHaveBeenCalledTimes(1);
+    });
+
+    // Close Queue -> firing hudFocused now focuses the Prompt input
+    emitHudEvent({ type: "attentionQueueToggled" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+    });
+    emitHudEvent({ type: "hudFocused" });
+    const promptInput = screen.getByLabelText("Prompt input");
+    await waitFor(() => {
+      expect(promptInput).toHaveFocus();
+    });
+
+    // Pressing Escape from Prompt input blurs it and returns focus to the previous app
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(mockApi.returnFocusToPreviousApp).toHaveBeenCalledTimes(2);
+    });
+  });
 });

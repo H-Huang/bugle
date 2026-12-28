@@ -940,11 +940,19 @@ fn default_toggle_voice_mute_hotkey() -> String {
 }
 
 fn default_next_attention_item_hotkey() -> String {
-    "Alt+Shift+N".to_string()
+    "Alt+N".to_string()
 }
 
 fn default_toggle_auto_next_hotkey() -> String {
-    "Alt+Shift+A".to_string()
+    "Alt+A".to_string()
+}
+
+fn default_toggle_queue_hotkey() -> String {
+    "Alt+Q".to_string()
+}
+
+fn default_focus_hud_hotkey() -> String {
+    "Alt+H".to_string()
 }
 
 fn default_dev_recorder_enabled() -> bool {
@@ -1084,6 +1092,10 @@ pub struct HotkeyConfig {
     pub next_attention_item: String,
     #[serde(default = "default_toggle_auto_next_hotkey")]
     pub toggle_auto_next: String,
+    #[serde(default = "default_toggle_queue_hotkey")]
+    pub toggle_queue: String,
+    #[serde(default = "default_focus_hud_hotkey")]
+    pub focus_hud: String,
 }
 
 impl Default for HotkeyConfig {
@@ -1106,6 +1118,8 @@ impl Default for HotkeyConfig {
             toggle_voice_mute: default_toggle_voice_mute_hotkey(),
             next_attention_item: default_next_attention_item_hotkey(),
             toggle_auto_next: default_toggle_auto_next_hotkey(),
+            toggle_queue: default_toggle_queue_hotkey(),
+            focus_hud: default_focus_hud_hotkey(),
         }
     }
 }
@@ -1307,6 +1321,9 @@ pub enum HudEvent {
         settings: Box<AppSettings>,
     },
     ShortcutHintsToggled,
+    TranscriptToggled,
+    AttentionQueueToggled,
+    HudFocused,
     FocusedWindowChanged {
         window: Box<ActiveWindowInfo>,
         redacted: bool,
@@ -2228,7 +2245,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 11,
+            settings_version: 12,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),

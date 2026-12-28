@@ -66,6 +66,8 @@ export function createDefaultSettings(): AppSettings {
       modeInput: "Alt+1",
       modeAsk: "Alt+2",
       modeCall: "Alt+3",
+      toggleQueue: "Alt+Q",
+      focusHud: "Alt+H",
       toggleShortcutHints: "Alt+S",
       toggleClickThrough: "Alt+T",
       toggleWatching: "Alt+W",
@@ -248,6 +250,7 @@ export const mockApi = {
   focusNextAttentionItem: vi.fn(),
   snoozeAttentionItem: vi.fn(),
   dismissAttentionItem: vi.fn(),
+  returnFocusToPreviousApp: vi.fn(),
   onUpdateProgress: vi.fn(),
   onUpdateAvailable: vi.fn(),
   onOpenUpdatesSettings: vi.fn(),
@@ -268,6 +271,7 @@ export const mockApi = {
   clearMyDataStore: vi.fn(),
   openMyDataPath: vi.fn(),
   getMyDataFrictionAnalytics: vi.fn(),
+  recordShortcutUsage: vi.fn(),
   queryMyDataDbTable: vi.fn(),
   setFrictionSignalStatus: vi.fn(),
   listMyDataWorkEpisodes: vi.fn(),
@@ -727,6 +731,7 @@ export function resetHudAppMocks() {
   mockApi.focusNextAttentionItem.mockResolvedValue(null);
   mockApi.snoozeAttentionItem.mockResolvedValue(true);
   mockApi.dismissAttentionItem.mockResolvedValue(true);
+  mockApi.returnFocusToPreviousApp.mockResolvedValue(true);
   mockApi.getOwnerVoiceprintStatus.mockResolvedValue({
     enrolled: false,
     sampleCount: 0,
@@ -757,6 +762,7 @@ export function resetHudAppMocks() {
   mockApi.clearMyDataStore.mockResolvedValue(null);
   mockApi.openMyDataPath.mockResolvedValue(undefined);
   mockApi.getMyDataFrictionAnalytics.mockResolvedValue(null);
+  mockApi.recordShortcutUsage.mockResolvedValue(undefined);
   mockApi.queryMyDataDbTable.mockResolvedValue(null);
   mockApi.setFrictionSignalStatus.mockResolvedValue(undefined);
   mockApi.listMyDataWorkEpisodes.mockResolvedValue([]);

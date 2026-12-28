@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -21,6 +21,7 @@ import { canDirectlyFocusAttentionItem } from "../components/AttentionQueueStrip
 export interface AttentionQueueDrawerProps {
   snapshot: AttentionQueueSnapshot;
   isFocusedOnOrca?: boolean;
+  isHudFocused?: boolean;
   nextHotkeyLabel?: string;
   toggleAutoNextHotkeyLabel?: string;
   onFocusNext?: () => Promise<void> | void;
@@ -82,12 +83,30 @@ function formatRelativeAge(iso?: string | null): string {
 
 const QueueItemCard: React.FC<{
   item: AttentionItem;
+  isSelected?: boolean;
+  showFocusRing?: boolean;
+  onSelect?: () => void;
   onFocusItem: (id: string) => Promise<void> | void;
   onSnoozeItem: (id: string) => Promise<void> | void;
   onDismissItem: (id: string) => Promise<void> | void;
-}> = ({ item, onFocusItem, onSnoozeItem, onDismissItem }) => {
+}> = ({
+  item,
+  isSelected = false,
+  showFocusRing = false,
+  onSelect,
+  onFocusItem,
+  onSnoozeItem,
+  onDismissItem,
+}) => {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const cardRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (isSelected && showFocusRing) {
+      cardRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [isSelected, showFocusRing]);
 
   const meta = PRIORITY_STYLE[item.priority] ?? PRIORITY_STYLE.ready;
   const PriorityIcon = meta.Icon;
@@ -129,8 +148,16 @@ const QueueItemCard: React.FC<{
 
   return (
     <article
+      ref={cardRef}
       data-testid={`attention-drawer-item-${item.id}`}
-      className={`rounded-xl border px-3 py-2.5 transition-colors ${meta.cardClass}`}
+      data-selected={isSelected ? "true" : "false"}
+      aria-selected={isSelected}
+      onMouseDown={onSelect}
+      className={`rounded-xl border px-3 py-2.5 transition-colors ${meta.cardClass} ${
+        isSelected && showFocusRing
+          ? "ring-1 ring-amber-300/70 border-amber-300/60"
+          : ""
+      }`}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -228,6 +255,7 @@ const QueueItemCard: React.FC<{
 export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
   snapshot,
   isFocusedOnOrca = false,
+  isHudFocused = true,
   nextHotkeyLabel,
   toggleAutoNextHotkeyLabel,
   onFocusNext,
@@ -246,12 +274,13 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
     : "";
   const flowTooltip = flowAppLabel
     ? flowEnabled
-      ? `Auto-next is ON for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to turn off`
-      : `Auto-next is OFF for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to auto-advance within ${flowAppLabel} right after you send a reply`
+      ? `Auto-next is ON for ${flowAppLabel} (only jumps to threads waiting on approval, errors, or a question) — click or press${shortcutHint || " shortcut"} to turn off`
+      : `Auto-next is OFF for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to auto-advance within ${flowAppLabel} when another thread needs your answer or approval`
     : flowEnabled
-      ? `Auto-next is ON for the current app — click or press${shortcutHint || " shortcut"} to turn off`
+      ? `Auto-next is ON for the current app (only jumps to threads waiting on approval, errors, or a question) — click or press${shortcutHint || " shortcut"} to turn off`
       : `Auto-next is OFF for the current app — click or press${shortcutHint || " shortcut"} to enable`;
   const [sourceFilter, setSourceFilter] = useState<string>("all");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [watchingBusy, setWatchingBusy] = useState(false);
   const [flowBusy, setFlowBusy] = useState(false);
   const [nextBusy, setNextBusy] = useState(false);
@@ -276,6 +305,76 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
     if (effectiveSourceFilter === "all") return items;
     return items.filter((i) => i.sourceId === effectiveSourceFilter);
   }, [effectiveSourceFilter, items]);
+
+  const effectiveSelectedIndex = useMemo(() => {
+    if (visibleItems.length === 0) return -1;
+    if (selectedId) {
+      const idx = visibleItems.findIndex((i) => i.id === selectedId);
+      if (idx >= 0) return idx;
+    }
+    return 0;
+  }, [selectedId, visibleItems]);
+  const effectiveSelectedItem =
+    effectiveSelectedIndex >= 0 ? visibleItems[effectiveSelectedIndex] : null;
+
+  useEffect(() => {
+    if (visibleItems.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isEditable =
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(target?.isContentEditable);
+      if (isEditable) return;
+
+      if (e.key === "ArrowDown" || e.key === "j") {
+        e.preventDefault();
+        const nextIdx =
+          effectiveSelectedIndex < 0
+            ? 0
+            : (effectiveSelectedIndex + 1) % visibleItems.length;
+        setSelectedId(visibleItems[nextIdx].id);
+        return;
+      }
+      if (e.key === "ArrowUp" || e.key === "k") {
+        e.preventDefault();
+        const prevIdx =
+          effectiveSelectedIndex <= 0
+            ? visibleItems.length - 1
+            : effectiveSelectedIndex - 1;
+        setSelectedId(visibleItems[prevIdx].id);
+        return;
+      }
+      if (!effectiveSelectedItem) return;
+
+      if (e.key === "Enter" && tag !== "BUTTON" && tag !== "A") {
+        e.preventDefault();
+        void onFocusItem(effectiveSelectedItem.id);
+        return;
+      }
+      if (e.key === "s" || e.key === "S") {
+        e.preventDefault();
+        void onSnoozeItem(effectiveSelectedItem.id);
+        return;
+      }
+      if (e.key === "d" || e.key === "D" || e.key === "Backspace" || e.key === "Delete") {
+        e.preventDefault();
+        void onDismissItem(effectiveSelectedItem.id);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    effectiveSelectedIndex,
+    effectiveSelectedItem,
+    onDismissItem,
+    onFocusItem,
+    onSnoozeItem,
+    visibleItems,
+  ]);
 
   const handleWatch = async () => {
     if (!onWatchOrca || watchingBusy) return;
@@ -317,7 +416,8 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
     <section
       data-testid="attention-queue-drawer"
       aria-label="Attention Queue backlog"
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      tabIndex={-1}
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden focus:outline-none"
     >
       {/* Drawer Header — Row 1: Title & status, Row 2: Action toolbar (fits narrow HUD widths cleanly) */}
       <div className="shrink-0 border-b border-white/10 bg-[#101520] px-3 py-2">
@@ -501,6 +601,9 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
             <QueueItemCard
               key={item.id}
               item={item}
+              isSelected={effectiveSelectedItem?.id === item.id}
+              showFocusRing={isHudFocused}
+              onSelect={() => setSelectedId(item.id)}
               onFocusItem={onFocusItem}
               onSnoozeItem={onSnoozeItem}
               onDismissItem={onDismissItem}
@@ -508,6 +611,44 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
           ))
         )}
       </div>
+
+      {isHudFocused && visibleItems.length > 0 && (
+        <div
+          data-testid="attention-queue-kbd-hints"
+          className="flex shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-white/8 bg-[#0e121c] px-3 py-1.5 text-[10px] text-zinc-400"
+        >
+          <span>
+            <kbd className="rounded border border-white/15 bg-white/[0.06] px-1 py-[1px] font-mono text-[9px] text-zinc-200">
+              ↑↓
+            </kbd>{" "}
+            select
+          </span>
+          <span>
+            <kbd className="rounded border border-white/15 bg-white/[0.06] px-1 py-[1px] font-mono text-[9px] text-zinc-200">
+              ↵
+            </kbd>{" "}
+            jump
+          </span>
+          <span>
+            <kbd className="rounded border border-white/15 bg-white/[0.06] px-1 py-[1px] font-mono text-[9px] text-zinc-200">
+              s
+            </kbd>{" "}
+            snooze
+          </span>
+          <span>
+            <kbd className="rounded border border-white/15 bg-white/[0.06] px-1 py-[1px] font-mono text-[9px] text-zinc-200">
+              d
+            </kbd>{" "}
+            dismiss
+          </span>
+          <span className="ml-auto">
+            <kbd className="rounded border border-white/15 bg-white/[0.06] px-1 py-[1px] font-mono text-[9px] text-zinc-200">
+              Esc
+            </kbd>{" "}
+            back
+          </span>
+        </div>
+      )}
     </section>
   );
 };

@@ -17,6 +17,7 @@ import {
   ChevronUp,
   Copy,
   ExternalLink,
+  FastForward,
   FolderOpen,
   Headphones,
   KeyRound,
@@ -204,13 +205,26 @@ export default function App() {
     totalCount: 0,
     snoozedCount: 0,
     activeWatches: 0,
-    flowAutoAdvance: false,
+    flowAutoAdvance: true,
   });
   const [attentionOpen, setAttentionOpen] = useState(false);
   const attentionOpenRef = useRef(false);
   useEffect(() => {
     attentionOpenRef.current = attentionOpen;
   }, [attentionOpen]);
+  const [hudWindowFocused, setHudWindowFocused] = useState(() =>
+    typeof document !== "undefined" ? document.hasFocus() : false
+  );
+  useEffect(() => {
+    const onFocus = () => setHudWindowFocused(true);
+    const onBlur = () => setHudWindowFocused(false);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
   const [pausedForPrivacy, setPausedForPrivacy] = useState(false);
 
   const [callActive, setCallActive] = useState(false);
@@ -300,6 +314,10 @@ export default function App() {
   const [ttsSpeakingCardId, setTtsSpeakingCardId] = useState<string | null>(null);
   const [compactFlagSaved, triggerCompactFlagSaved] = useTransientFlag(1600);
   const [toast, setToast] = useState<string | null>(null);
+  const [autoNextToast, setAutoNextToast] = useState<{
+    title: string;
+    appLabel: string | null;
+  } | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<{
     version: string;
     channel: string;
@@ -310,6 +328,7 @@ export default function App() {
   const [voiceFlagTypedNote, setVoiceFlagTypedNote] = useState("");
 
   const toastTimer = useRef<number | null>(null);
+  const autoNextToastTimer = useRef<number | null>(null);
   const compactLingerTimerRef = useRef<number | null>(null);
   const compactLastLiveTextRef = useRef<string>("");
   const compactLiveScrollRef = useRef<HTMLDivElement | null>(null);
@@ -341,13 +360,15 @@ export default function App() {
   showPreviewRef.current = showPreview;
   const shortcutsExpandedFromCompactRef = useRef(false);
   const toggleShortcutHintsRef = useRef<() => void>(() => {});
+  const toggleTranscriptToolRef = useRef<() => void>(() => {});
+  const toggleAttentionToolRef = useRef<() => void>(() => {});
   const hudLocalShortcutsRef = useRef<{
     isStreaming: boolean;
     hasVisibleCards: boolean;
     canToggleVoiceAction: boolean;
+    leaderRawShortcut: string;
     onCancelStream: () => void;
     onToggleDashcamPause: () => void;
-    onToggleAttentionQueue: () => void;
     onToggleSaveMenu: () => void;
     onTogglePreview: () => void;
     onToggleCompact: () => void;
@@ -355,6 +376,12 @@ export default function App() {
     onCopyBrief: () => void;
     onCopyLogs: () => void;
     onClearLogs: () => void;
+    onNextAttentionItem: () => void;
+    onToggleAutoNext: () => void;
+    onToggleVoiceMuteOrPtt: () => void;
+    onToggleAttentionQueue: () => void;
+    onToggleTranscript: () => void;
+    onToggleStealth: () => void;
   } | null>(null);
 
   // Batch high-frequency `cardTokenDelta` IPC events into one React commit per animation frame.
@@ -425,6 +452,9 @@ export default function App() {
       if (toastTimer.current !== null) {
         window.clearTimeout(toastTimer.current);
       }
+      if (autoNextToastTimer.current !== null) {
+        window.clearTimeout(autoNextToastTimer.current);
+      }
       if (compactLingerTimerRef.current !== null) {
         window.clearTimeout(compactLingerTimerRef.current);
       }
@@ -475,6 +505,28 @@ export default function App() {
       setToast(null);
     }, durationMs);
   }, []);
+
+  const dismissAutoNextToast = useCallback(() => {
+    if (autoNextToastTimer.current !== null) {
+      window.clearTimeout(autoNextToastTimer.current);
+      autoNextToastTimer.current = null;
+    }
+    setAutoNextToast(null);
+  }, []);
+
+  const showAutoNextToast = useCallback(
+    (title: string, appLabel: string | null, durationMs = 7000) => {
+      setAutoNextToast({ title, appLabel });
+      if (autoNextToastTimer.current !== null) {
+        window.clearTimeout(autoNextToastTimer.current);
+      }
+      autoNextToastTimer.current = window.setTimeout(() => {
+        autoNextToastTimer.current = null;
+        setAutoNextToast(null);
+      }, durationMs);
+    },
+    []
+  );
 
   const updateToolRoute = useCallback((route: ToolRouteState | null) => {
     setToolRoute((prev) => (isSameToolRoute(prev, route) ? prev : route));
@@ -596,8 +648,133 @@ export default function App() {
         } else if (hudLocalShortcutsRef.current?.isStreaming) {
           e.preventDefault();
           hudLocalShortcutsRef.current.onCancelStream();
+        } else {
+          e.preventDefault();
+          const active = document.activeElement as HTMLElement | null;
+          if (
+            active &&
+            active !== document.body &&
+            typeof active.blur === "function"
+          ) {
+            active.blur();
+          }
+          void api.returnFocusToPreviousApp().catch(() => {});
         }
         return;
+      }
+      // Leader-Key single-letter mode: while the Shortcut Palette (⌥S) is open, pressing a bare
+      // letter runs the action immediately and dismisses the palette cleanly.
+      if (
+        showShortcutHintsRef.current &&
+        !showSettingsRef.current &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.repeat
+      ) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        const isEditable =
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          Boolean(target?.isContentEditable);
+        const actions = hudLocalShortcutsRef.current;
+        if (!isEditable && actions) {
+          const closeLeader = (restoreCompactIfExpanded: boolean) => {
+            showShortcutHintsRef.current = false;
+            setShowShortcutHints(false);
+            if (
+              restoreCompactIfExpanded &&
+              shortcutsExpandedFromCompactRef.current
+            ) {
+              shortcutsExpandedFromCompactRef.current = false;
+              compactRef.current = true;
+              setCompact(true);
+            } else {
+              shortcutsExpandedFromCompactRef.current = false;
+            }
+          };
+          const recordLeader = (actionId: string, keyLabel: string) => {
+            const leaderPrefix = actions.leaderRawShortcut || "Alt+S";
+            void api
+              .recordShortcutUsage?.(
+                actionId,
+                "leader_key",
+                `${leaderPrefix} -> ${keyLabel}`
+              )
+              ?.catch(() => {});
+          };
+          switch (e.code) {
+            case "KeyN":
+              e.preventDefault();
+              recordLeader("next_attention_item", "N");
+              closeLeader(true);
+              actions.onNextAttentionItem();
+              return;
+            case "KeyA":
+              e.preventDefault();
+              recordLeader("toggle_auto_next", "A");
+              closeLeader(true);
+              actions.onToggleAutoNext();
+              return;
+            case "KeyM":
+              e.preventDefault();
+              recordLeader("voice_mute_or_ptt", "M");
+              closeLeader(true);
+              actions.onToggleVoiceMuteOrPtt();
+              return;
+            case "KeyQ":
+              e.preventDefault();
+              recordLeader("toggle_queue", "Q");
+              closeLeader(false);
+              actions.onToggleAttentionQueue();
+              return;
+            case "KeyT":
+              e.preventDefault();
+              recordLeader("mode_call", "T");
+              closeLeader(false);
+              actions.onToggleTranscript();
+              return;
+            case "KeyP":
+              e.preventDefault();
+              recordLeader("pause_dashcam", "P");
+              closeLeader(true);
+              actions.onToggleDashcamPause();
+              return;
+            case "KeyB":
+              e.preventDefault();
+              recordLeader("save_clip", "B");
+              closeLeader(false);
+              actions.onToggleSaveMenu();
+              return;
+            case "KeyV":
+              e.preventDefault();
+              recordLeader("toggle_preview", "V");
+              closeLeader(false);
+              actions.onTogglePreview();
+              return;
+            case "KeyG":
+              e.preventDefault();
+              recordLeader("toggle_stealth", "G");
+              closeLeader(true);
+              actions.onToggleStealth();
+              return;
+            case "KeyC":
+              e.preventDefault();
+              recordLeader("toggle_compact", "C");
+              closeLeader(false);
+              actions.onToggleCompact();
+              return;
+            case "KeyL":
+              e.preventDefault();
+              recordLeader("copy_brief", "L");
+              closeLeader(true);
+              actions.onCopyBrief();
+              return;
+          }
+        }
       }
       // Window-local Option/Alt+<letter> HUD action shortcuts (uses e.code so macOS Option symbols work).
       if (
@@ -617,41 +794,49 @@ export default function App() {
           Boolean(target?.isContentEditable);
         const actions = hudLocalShortcutsRef.current;
         if (!isEditable && actions) {
+          const recordLocal = (actionId: string, keyLabel: string) => {
+            void api
+              .recordShortcutUsage?.(actionId, "hud_local", `Alt+${keyLabel}`)
+              ?.catch(() => {});
+          };
           switch (e.code) {
             case "KeyP":
               e.preventDefault();
+              recordLocal("pause_dashcam", "P");
               actions.onToggleDashcamPause();
-              return;
-            case "KeyQ":
-              e.preventDefault();
-              actions.onToggleAttentionQueue();
               return;
             case "KeyB":
               e.preventDefault();
+              recordLocal("save_clip", "B");
               actions.onToggleSaveMenu();
               return;
             case "KeyV":
               e.preventDefault();
+              recordLocal("toggle_preview", "V");
               actions.onTogglePreview();
               return;
             case "KeyC":
               e.preventDefault();
+              recordLocal("toggle_compact", "C");
               actions.onToggleCompact();
               return;
             case "KeyT":
               if (actions.canToggleVoiceAction) {
                 e.preventDefault();
+                recordLocal("toggle_voice_action", "T");
                 actions.onToggleVoiceAction();
                 return;
               }
               break;
             case "KeyL":
               e.preventDefault();
+              recordLocal("copy_brief", "L");
               actions.onCopyBrief();
               return;
             case "KeyY":
               if (actions.hasVisibleCards) {
                 e.preventDefault();
+                recordLocal("copy_logs", "Y");
                 actions.onCopyLogs();
                 return;
               }
@@ -659,6 +844,7 @@ export default function App() {
             case "KeyK":
               if (actions.hasVisibleCards) {
                 e.preventDefault();
+                recordLocal("clear_logs", "K");
                 actions.onClearLogs();
                 return;
               }
@@ -1323,6 +1509,8 @@ export default function App() {
               const nextCall = evt.data.mode === "call";
               callActiveRef.current = nextCall;
               setCallActive(nextCall);
+              transcriptOpenRef.current = nextCall;
+              showSettingsRef.current = false;
               setShowSettings(false);
               if (nextCall) {
                 attentionOpenRef.current = false;
@@ -1359,6 +1547,48 @@ export default function App() {
             case "shortcutHintsToggled":
               toggleShortcutHintsRef.current();
               break;
+            case "transcriptToggled":
+              toggleTranscriptToolRef.current();
+              break;
+            case "attentionQueueToggled":
+              toggleAttentionToolRef.current();
+              break;
+            case "hudFocused": {
+              setHudWindowFocused(true);
+              if (compactRef.current) {
+                shortcutsExpandedFromCompactRef.current = false;
+                markManualCompactOverrideRef.current();
+                compactRef.current = false;
+                setCompact(false);
+                void api.setCompactMode(false).catch(() => {});
+              }
+              window.requestAnimationFrame(() => {
+                if (showSettingsRef.current) return;
+                if (attentionOpenRef.current) {
+                  const drawer = document.querySelector<HTMLElement>(
+                    '[data-testid="attention-queue-drawer"]'
+                  );
+                  if (drawer) {
+                    drawer.focus();
+                    return;
+                  }
+                }
+                const active = document.activeElement as HTMLElement | null;
+                const tag = active?.tagName;
+                if (
+                  tag === "INPUT" ||
+                  tag === "TEXTAREA" ||
+                  active?.isContentEditable
+                ) {
+                  return;
+                }
+                const promptInput = document.querySelector<HTMLInputElement>(
+                  'input[aria-label="Prompt input"]'
+                );
+                promptInput?.focus();
+              });
+              break;
+            }
             case "alwaysOnVoiceStatusChanged":
               setAlwaysOnVoice(evt.data);
               break;
@@ -1369,8 +1599,19 @@ export default function App() {
               break;
             case "attentionQueueUpdated":
               setAttentionQueue(evt.data);
-              if (evt.data.lastAutoAdvancedTitle) {
-                notify(`Flow → ${evt.data.lastAutoAdvancedTitle}`);
+              if (evt.data.lastFlowToggleNotice) {
+                dismissAutoNextToast();
+                notify(evt.data.lastFlowToggleNotice, 3000);
+              } else if (
+                evt.data.lastAutoAdvancedTitle &&
+                evt.data.lastAutoAdvanceWasAutomatic
+              ) {
+                showAutoNextToast(
+                  evt.data.lastAutoAdvancedTitle,
+                  evt.data.flowAutoAdvanceApp ?? null
+                );
+              } else if (evt.data.lastAutoAdvancedTitle) {
+                notify(`Jumped → ${evt.data.lastAutoAdvancedTitle}`);
               }
               break;
             default:
@@ -1628,7 +1869,12 @@ export default function App() {
       ),
       nextAttentionItem: formatHotkey(
         hk?.nextAttentionItem,
-        "Alt+Shift+N",
+        "Alt+N",
+        isMacPlatform
+      ),
+      toggleAutoNext: formatHotkey(
+        hk?.toggleAutoNext,
+        "Alt+A",
         isMacPlatform
       ),
       flagIssue: formatHotkey(
@@ -1637,7 +1883,8 @@ export default function App() {
         isMacPlatform
       ),
       pauseDashcam: formatHotkey("Alt+P", "Alt+P", isMacPlatform),
-      toggleQueue: formatHotkey("Alt+Q", "Alt+Q", isMacPlatform),
+      toggleQueue: formatHotkey(hk?.toggleQueue, "Alt+Q", isMacPlatform),
+      focusHud: formatHotkey(hk?.focusHud, "Alt+H", isMacPlatform),
       saveClip: formatHotkey("Alt+B", "Alt+B", isMacPlatform),
       togglePreview: formatHotkey("Alt+V", "Alt+V", isMacPlatform),
       toggleSettings: formatHotkey(
@@ -1652,6 +1899,26 @@ export default function App() {
       clearLogs: formatHotkey("Alt+K", "Alt+K", isMacPlatform),
     };
   }, [settings?.hotkeys, isMacPlatform]);
+
+  const handleSetAutoNextForApp = useCallback(
+    async (enabled: boolean, appScope?: string | null) => {
+      try {
+        const next = await api.setAttentionFlowMode(enabled, appScope);
+        setAttentionQueue(next);
+        dismissAutoNextToast();
+        const appLabel = next.flowAutoAdvanceApp ?? appScope ?? "current app";
+        notify(
+          enabled
+            ? `Auto-next on for ${appLabel} (${hotkeyLabels.toggleAutoNext})`
+            : `Auto-next off for ${appLabel} · ${hotkeyLabels.toggleAutoNext} to re-enable`,
+          3400
+        );
+      } catch (err) {
+        notify(`Auto-next toggle failed: ${String(err)}`);
+      }
+    },
+    [dismissAutoNextToast, hotkeyLabels.toggleAutoNext, notify]
+  );
 
   const saveSettingsSeqRef = useRef(0);
   const handleSaveSettings = useCallback(
@@ -2889,6 +3156,10 @@ export default function App() {
     }
     return false;
   }, [attentionOpen, toolOverrides.transcriptDrawer, toolRoute, callActive]);
+  const transcriptOpenRef = useRef(transcriptOpen);
+  useEffect(() => {
+    transcriptOpenRef.current = transcriptOpen;
+  }, [transcriptOpen]);
 
   // In Transcript and Queue modes, the primary tool owns the full HUD height while
   // Activity Log / Conversation history stays auto-collapsed at the bottom (expandable on demand).
@@ -3077,7 +3348,16 @@ export default function App() {
   const handleSetAttentionOpen = useCallback(
     (next: boolean) => {
       if (next) {
+        showSettingsRef.current = false;
         setShowSettings(false);
+        if (compactRef.current) {
+          shortcutsExpandedFromCompactRef.current = false;
+          markManualCompactOverrideRef.current();
+          compactRef.current = false;
+          setCompact(false);
+          void api.setCompactMode(false).catch(() => {});
+        }
+        transcriptOpenRef.current = false;
         // Transcript and Queue panes are mutually exclusive: turning Queue on
         // turns the Transcript pane off so turning Queue off reveals the Activity Log.
         if (toolOverridesRef.current.transcriptDrawer !== false) {
@@ -3103,14 +3383,31 @@ export default function App() {
   );
 
   const handleToggleAttentionTool = useCallback(() => {
-    handleSetAttentionOpen(!attentionOpenRef.current);
+    const next =
+      compactRef.current || showSettingsRef.current
+        ? true
+        : !attentionOpenRef.current;
+    handleSetAttentionOpen(next);
   }, [handleSetAttentionOpen]);
+  toggleAttentionToolRef.current = handleToggleAttentionTool;
 
   const handleToggleTranscriptTool = useCallback(() => {
-    const next = !transcriptOpen;
+    const next =
+      compactRef.current || showSettingsRef.current
+        ? true
+        : !transcriptOpenRef.current;
     const reqId = ++callToggleReqIdRef.current;
+    showSettingsRef.current = false;
     setShowSettings(false);
+    transcriptOpenRef.current = next;
     if (next) {
+      if (compactRef.current) {
+        shortcutsExpandedFromCompactRef.current = false;
+        markManualCompactOverrideRef.current();
+        compactRef.current = false;
+        setCompact(false);
+        void api.setCompactMode(false).catch(() => {});
+      }
       attentionOpenRef.current = false;
       setAttentionOpen(false);
     }
@@ -3145,6 +3442,8 @@ export default function App() {
               ...toolOverridesRef.current,
               transcriptDrawer: false,
             };
+            toolOverridesRef.current = reverted;
+            transcriptOpenRef.current = false;
             setToolOverrides(reverted);
             void api.setToolOverrides(reverted).catch(() => {});
             notify(
@@ -3171,6 +3470,8 @@ export default function App() {
               ...toolOverridesRef.current,
               transcriptDrawer: true,
             };
+            toolOverridesRef.current = reverted;
+            transcriptOpenRef.current = true;
             setToolOverrides(reverted);
             void api.setToolOverrides(reverted).catch(() => {});
             notify(
@@ -3179,7 +3480,8 @@ export default function App() {
           });
       }
     }
-  }, [handleCloseInspect, notify, transcriptOpen]);
+  }, [handleCloseInspect, notify]);
+  toggleTranscriptToolRef.current = handleToggleTranscriptTool;
 
   const handleSaveRetroactiveClip = useCallback(
     async (lastMinutes: number) => {
@@ -3626,12 +3928,20 @@ export default function App() {
       !activeAskListeningCard &&
       !activeAutoSendCard
   );
+  const showCompactAutoNextToast = Boolean(
+    compact &&
+      autoNextToast &&
+      !showCompactDictationStrip &&
+      !showCompactVoiceFlagStrip &&
+      !showCompactSubmitFeedbackStrip
+  );
   const showCompactBannerStrip = Boolean(
     compact &&
       compactBannerMessage &&
       !showCompactDictationStrip &&
       !showCompactVoiceFlagStrip &&
-      !showCompactSubmitFeedbackStrip
+      !showCompactSubmitFeedbackStrip &&
+      !showCompactAutoNextToast
   );
   const compactDictationHasQuickActions = Boolean(
     showCompactDictationStrip &&
@@ -3647,7 +3957,7 @@ export default function App() {
     showVoiceFlagStrip: showCompactVoiceFlagStrip,
     voiceFlagTranscribing: devFlagCapture?.phase === "transcribing",
     showSubmitFeedbackStrip: showCompactSubmitFeedbackStrip,
-    showBannerStrip: showCompactBannerStrip,
+    showBannerStrip: showCompactBannerStrip || showCompactAutoNextToast,
     pinnedSessionActive: compactPinnedSessionActive,
   });
   const compactHasBody = compactMetrics.hasBody;
@@ -3687,9 +3997,9 @@ export default function App() {
     canToggleVoiceAction: Boolean(
       !focusedWindowRedacted && focusedAppName && !isBackgroundTerminalTarget
     ),
+    leaderRawShortcut: settings?.hotkeys?.toggleShortcutHints || "Alt+S",
     onCancelStream: () => void handleCancelStream(),
     onToggleDashcamPause: () => void handleToggleDashcamPause(),
-    onToggleAttentionQueue: () => handleToggleAttentionTool(),
     onToggleSaveMenu: () => setSaveMenuOpen((prev) => !prev),
     onTogglePreview: () => void handleTogglePreview(),
     onToggleCompact: () => void handleToggleCompact(),
@@ -3697,6 +4007,16 @@ export default function App() {
     onCopyBrief: () => void handleCopyAgentBrief(),
     onCopyLogs: () => void handleCopyAllLogs(),
     onClearLogs: () => void handleClearCards(),
+    onNextAttentionItem: () => void api.focusNextAttentionItem(),
+    onToggleAutoNext: () =>
+      void handleSetAutoNextForApp(!(attentionQueue.flowAutoAdvance ?? true)),
+    onToggleVoiceMuteOrPtt: () =>
+      alwaysOnVoice?.enabled
+        ? void handleToggleAlwaysOnMute()
+        : void handleToggleVoice(),
+    onToggleAttentionQueue: () => handleToggleAttentionTool(),
+    onToggleTranscript: () => handleToggleTranscriptTool(),
+    onToggleStealth: () => void handleToggleStealth(),
   };
 
   return (
@@ -4280,7 +4600,7 @@ export default function App() {
                 Keyboard Shortcuts
               </span>
               <span className="text-[11px] text-slate-300">
-                Click any row ·{" "}
+                {showShortcutHints ? "Press a letter or click" : "Click any row"} ·{" "}
                 <span className="font-medium text-white">
                   {hotkeyLabels.shortcutHints}
                 </span>{" "}
@@ -4296,6 +4616,7 @@ export default function App() {
                           label: alwaysOnVoice.muted
                             ? "Unmute Always-On"
                             : "Mute Always-On",
+                          leaderKey: "M",
                           hotkey: hotkeyLabels.ptt,
                           tone: alwaysOnVoice.muted
                             ? ("emerald" as const)
@@ -4312,6 +4633,7 @@ export default function App() {
                         },
                         {
                           label: "Push-to-Talk",
+                          leaderKey: "M",
                           hotkey: hotkeyLabels.ptt,
                           tone: "rose" as const,
                           onClick: () => void handleToggleVoice(),
@@ -4319,30 +4641,55 @@ export default function App() {
                       ]),
                   {
                     label: "Transcript",
+                    leaderKey: "T",
                     hotkey: hotkeyLabels.modeCall,
                     tone: "emerald" as const,
                     onClick: handleToggleTranscriptTool,
                   },
                   {
                     label: "Attention Queue",
+                    leaderKey: "Q",
                     hotkey: hotkeyLabels.toggleQueue,
                     tone: "amber" as const,
                     onClick: handleToggleAttentionTool,
                   },
                   {
+                    label: "Return to App",
+                    leaderKey: "H",
+                    hotkey: hotkeyLabels.focusHud,
+                    tone: "neutral" as const,
+                    onClick: () => void api.returnFocusToPreviousApp(),
+                  },
+                  {
                     label: "Next in Queue",
+                    leaderKey: "N",
                     hotkey: hotkeyLabels.nextAttentionItem,
                     tone: "emerald" as const,
                     onClick: () => void api.focusNextAttentionItem(),
                   },
                   {
+                    label:
+                      (attentionQueue.flowAutoAdvance ?? true)
+                        ? "Auto-next Off"
+                        : "Auto-next On",
+                    leaderKey: "A",
+                    hotkey: hotkeyLabels.toggleAutoNext,
+                    tone: "emerald" as const,
+                    onClick: () =>
+                      void handleSetAutoNextForApp(
+                        !(attentionQueue.flowAutoAdvance ?? true)
+                      ),
+                  },
+                  {
                     label: "Save Clip",
+                    leaderKey: "B",
                     hotkey: hotkeyLabels.saveClip,
                     tone: "sky" as const,
                     onClick: () => setSaveMenuOpen((v) => !v),
                   },
                   {
                     label: dashcamStatus?.paused ? "Resume Dashcam" : "Pause Dashcam",
+                    leaderKey: "P",
                     hotkey: hotkeyLabels.pauseDashcam,
                     tone: "amber" as const,
                     onClick: () => void handleToggleDashcamPause(),
@@ -4355,12 +4702,14 @@ export default function App() {
                   },
                   {
                     label: "Ghost Mode",
+                    leaderKey: "G",
                     hotkey: hotkeyLabels.toggleStealth,
                     tone: "purple" as const,
                     onClick: () => void handleToggleStealth(),
                   },
                   {
                     label: "Screen Preview",
+                    leaderKey: "V",
                     hotkey: hotkeyLabels.togglePreview,
                     tone: "sky" as const,
                     onClick: () => void handleTogglePreview(),
@@ -4373,6 +4722,7 @@ export default function App() {
                   },
                   {
                     label: "Collapse HUD",
+                    leaderKey: "C",
                     hotkey: hotkeyLabels.toggleCompact,
                     tone: "neutral" as const,
                     onClick: () => void handleToggleCompact(),
@@ -4400,6 +4750,7 @@ export default function App() {
                   },
                 ] as Array<{
                   label: string;
+                  leaderKey?: string;
                   hotkey: string;
                   tone: "neutral" | "amber" | "emerald" | "rose" | "sky" | "purple";
                   onClick?: () => void;
@@ -4413,8 +4764,18 @@ export default function App() {
                     onClick={item.onClick}
                     className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-white/12 bg-[#161e2e] px-2.5 py-2 text-left transition hover:border-white/30 hover:bg-[#1e2940]"
                   >
-                    <span className="truncate text-[12px] font-medium text-white">
-                      {item.label}
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {showShortcutHints && item.leaderKey && (
+                        <kbd
+                          data-testid={`leader-key-${item.leaderKey}`}
+                          className="inline-flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded border border-sky-400/40 bg-sky-500/20 px-1 font-mono text-[10px] font-semibold text-sky-100"
+                        >
+                          {item.leaderKey}
+                        </kbd>
+                      )}
+                      <span className="truncate text-[12px] font-medium text-white">
+                        {item.label}
+                      </span>
                     </span>
                     <Keycap label={item.hotkey} size="sm" tone={item.tone} />
                   </button>
@@ -4554,6 +4915,51 @@ export default function App() {
           </div>
         )}
 
+        {showCompactAutoNextToast && autoNextToast && (
+          <div
+            data-testid="auto-next-toast"
+            className={`flex min-h-[28px] items-center justify-between gap-1.5 border-t border-emerald-400/25 bg-emerald-500/14 px-2.5 py-1 text-[10.5px] text-emerald-100 ${
+              showCompactAmbientStrip ? "shrink-0" : "flex-1"
+            }`}
+          >
+            <div
+              className="flex min-w-0 flex-1 items-center gap-1.5"
+              title={`Auto-next automatically switched to "${autoNextToast.title}"${autoNextToast.appLabel ? ` in ${autoNextToast.appLabel}` : ""}. Press ${hotkeyLabels.toggleAutoNext} to turn it off.`}
+            >
+              <FastForward className="h-3 w-3 shrink-0 text-emerald-300" />
+              <span className="truncate leading-snug">
+                <span className="font-medium text-emerald-200">Auto-next</span>
+                {" → "}
+                {autoNextToast.title}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="auto-next-toast-turn-off"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() =>
+                void handleSetAutoNextForApp(false, autoNextToast.appLabel)
+              }
+              title={`Turn off Auto-next${autoNextToast.appLabel ? ` for ${autoNextToast.appLabel}` : ""} (${hotkeyLabels.toggleAutoNext})`}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-300/35 bg-emerald-500/20 px-1.5 py-[1px] text-[9.5px] font-medium text-emerald-50 transition hover:bg-emerald-500/35"
+            >
+              <span>Turn off</span>
+              <kbd className="rounded bg-black/30 px-1 font-mono text-[9px] text-emerald-200">
+                {hotkeyLabels.toggleAutoNext}
+              </kbd>
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={dismissAutoNextToast}
+              aria-label="Dismiss Auto-next notification"
+              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-emerald-200/80 hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
         {showCompactBannerStrip && compactBannerMessage && (
           <div
             data-testid="compact-banner-strip"
@@ -4586,6 +4992,57 @@ export default function App() {
             >
               <X className="h-3 w-3" />
             </button>
+          </div>
+        )}
+
+        {autoNextToast && !compact && (
+          <div
+            data-testid="auto-next-toast"
+            className="flex items-start justify-between gap-2 border-b border-emerald-400/25 bg-emerald-500/12 px-3 py-1.5 text-[11px] text-emerald-100"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 font-medium text-emerald-100">
+                <FastForward className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                <span className="truncate">
+                  Auto-next → {autoNextToast.title}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[10px] leading-snug text-emerald-200/85">
+                Auto-switched to the next ready item
+                {autoNextToast.appLabel ? ` in ${autoNextToast.appLabel}` : ""}.
+                Press{" "}
+                <kbd className="rounded border border-emerald-300/30 bg-black/25 px-1 py-[0.5px] font-mono text-[9.5px] text-emerald-100">
+                  {hotkeyLabels.toggleAutoNext}
+                </kbd>{" "}
+                anytime to toggle.
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1 pt-0.5">
+              <button
+                type="button"
+                data-testid="auto-next-toast-turn-off"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  void handleSetAutoNextForApp(false, autoNextToast.appLabel)
+                }
+                title={`Turn off Auto-next${autoNextToast.appLabel ? ` for ${autoNextToast.appLabel}` : ""} (${hotkeyLabels.toggleAutoNext})`}
+                className="inline-flex items-center gap-1 rounded border border-emerald-300/35 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-50 transition hover:bg-emerald-500/35"
+              >
+                <span>Turn off</span>
+                <kbd className="rounded bg-black/30 px-1 font-mono text-[9px] text-emerald-200">
+                  {hotkeyLabels.toggleAutoNext}
+                </kbd>
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={dismissAutoNextToast}
+                aria-label="Dismiss Auto-next notification"
+                className="rounded p-0.5 text-emerald-200/80 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -4851,12 +5308,14 @@ export default function App() {
               <div className="relative flex min-h-0 flex-1 flex-col">
                 <AttentionQueueDrawer
                   snapshot={attentionQueue}
+                  isHudFocused={hudWindowFocused}
                   isFocusedOnOrca={Boolean(
                     !focusedWindowRedacted &&
                       focusedAppName &&
                       focusedAppName.toLowerCase().includes("orca")
                   )}
                   nextHotkeyLabel={hotkeyLabels.nextAttentionItem}
+                  toggleAutoNextHotkeyLabel={hotkeyLabels.toggleAutoNext}
                   onFocusNext={async () => {
                     const item = await api.focusNextAttentionItem();
                     if (!item) {
@@ -4864,14 +5323,7 @@ export default function App() {
                     }
                   }}
                   onToggleFlowAutoAdvance={async (enabled) => {
-                    const next = await api.setAttentionFlowMode(enabled);
-                    setAttentionQueue(next);
-                    const appLabel = next.flowAutoAdvanceApp ?? "current app";
-                    notify(
-                      enabled
-                        ? `Auto-next on for ${appLabel}`
-                        : `Auto-next off for ${appLabel}`
-                    );
+                    await handleSetAutoNextForApp(enabled);
                   }}
                   onWatchOrca={async () => {
                     const next = await api.watchCurrentOrcaThread();

@@ -138,6 +138,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         sent_context_tracker: Arc::new(Mutex::new(SentContextTracker::default())),
         hud_focused: Arc::new(AtomicBool::new(false)),
         prompt_bar_focused: Arc::new(AtomicBool::new(false)),
+        pre_hud_focus_target: Arc::new(Mutex::new(None)),
         last_system_speech_at: Arc::new(Mutex::new(None)),
         tool_overrides: Arc::new(RwLock::new(ToolOverrides::default())),
         tool_registry: Arc::new(hud_sdk::ToolRegistry::new(tmp_dir.join("tools"))),
