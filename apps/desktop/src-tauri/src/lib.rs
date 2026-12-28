@@ -806,7 +806,7 @@ pub fn run() {
     if let Some(sandbox_dir) = reattached_debug_sandbox {
         tracing::info!(
             sandbox = %sandbox_dir.display(),
-            "re-attached Computer HUD Debug.app to active cold-onboarding sandbox HOME"
+            "re-attached Bugle Debug.app to active cold-onboarding sandbox HOME"
         );
     }
 

@@ -1,4 +1,4 @@
-# Computer HUD — Agent Development Guide
+# Bugle — Agent Development Guide
 
 ## Fast Test & Lint Loop (Always Prefer These Over Raw `cargo test` / `RUSTFLAGS`)
 
@@ -38,9 +38,9 @@
 
 When the user mentions a recent dictation miss, dropped word, noise-gate choke, or HUD issue — or asks you to **"check my latest flag"** or **"investigate what I just said"** — search the local **Dev Flight Recorder** directory first:
 
-- **macOS:** `~/Library/Application Support/computer-hud/dev-recorder/`
-- **Linux:** `~/.config/computer-hud/dev-recorder/`
-- **Windows:** `%APPDATA%\computer-hud\dev-recorder\`
+- **macOS:** `~/Library/Application Support/bugle/dev-recorder/`
+- **Linux:** `~/.config/bugle/dev-recorder/`
+- **Windows:** `%APPDATA%\bugle\dev-recorder\`
 
 ### Directory Layout
 - **`YYYY-MM-DD.jsonl`** — Append-only searchable daily timeline (one JSON object per line):
@@ -57,10 +57,10 @@ When the user mentions a recent dictation miss, dropped word, noise-gate choke, 
 
 ### Investigation Playbook
 1. **Locate the relevant event:**
-   - Latest flag: `ls -t ~/Library/Application\ Support/computer-hud/dev-recorder/flags | head -n 5`
+   - Latest flag: `ls -t ~/Library/Application\ Support/bugle/dev-recorder/flags | head -n 5`
    - Search by phrase, app, or anomaly in today's timeline:
      ```bash
-     grep -i "<phrase-or-flag>" ~/Library/Application\ Support/computer-hud/dev-recorder/$(date +%Y-%m-%d).jsonl
+     grep -i "<phrase-or-flag>" ~/Library/Application\ Support/bugle/dev-recorder/$(date +%Y-%m-%d).jsonl
      ```
 2. **Isolate the failing layer by comparing `raw.wav` vs `processed.wav`:**
    - Check `rawRms` vs `processedRms` in `manifest.json` / `meta.json` — if `raw.wav` has clear speech that `processed.wav` attenuated, the bug is in `process_mic_pcm` (`crates/dictation-core/src/dsp.rs`, called from `crates/perception/src/audio.rs`).
@@ -91,19 +91,19 @@ Use these canonical names when referencing or modifying hands-free submission fe
 
 ## Cold First-Run Onboarding Testing (macOS Debug Sandbox)
 
-Debug macOS bundles built via `./scripts/build-macos.sh` use a separate app name and bundle ID (**`Computer HUD Debug.app`** / `com.computerhud.desktop.debug`) so their macOS TCC permissions and tray menu stay completely separate from release builds (`Computer HUD.app` / `com.computerhud.desktop`) and `pnpm dev`.
+Debug macOS bundles built via `./scripts/build-macos.sh` use a separate app name and bundle ID (**`Bugle Debug.app`** / `com.bugle.desktop.debug`) so their macOS TCC permissions and tray menu stay completely separate from release builds (`Bugle.app` / `com.bugle.desktop`) and `pnpm dev`.
 
-Use `./scripts/test-cold-onboarding.sh` to run or reset a true cold first-run test (ungranted Microphone / Accessibility / Screen Recording permissions, no `settings.json`, no downloaded Whisper/LLM/VAD models, no enrolled voiceprint, and an empty `secrets.json` that skips Keychain migration) without touching your real `~/Library/Application Support/computer-hud` or `~/Library/Caches/computer-hud`:
+Use `./scripts/test-cold-onboarding.sh` to run or reset a true cold first-run test (ungranted Microphone / Accessibility / Screen Recording permissions, no `settings.json`, no downloaded Whisper/LLM/VAD models, no enrolled voiceprint, and an empty `secrets.json` that skips Keychain migration) without touching your real `~/Library/Application Support/bugle` or `~/Library/Caches/bugle`:
 
-- **Launch a fresh cold first-run** (builds `Computer HUD Debug.app` automatically if missing):
+- **Launch a fresh cold first-run** (builds `Bugle Debug.app` automatically if missing):
   - `pnpm onboarding:cold` (or `./scripts/test-cold-onboarding.sh`)
 - **Rebuild the debug bundle, wipe sandbox + TCC, and relaunch:**
   - `./scripts/test-cold-onboarding.sh --rebuild`
 - **Reset settings, voiceprint, and TCC while keeping models already downloaded in the sandbox:**
   - `./scripts/test-cold-onboarding.sh --keep-models`
-- **Clear everything when done** (stops `Computer HUD Debug.app`, deletes `/tmp/computer-hud-cold-first-run` and its restart marker `/tmp/computer-hud-debug-sandbox-home`, and resets TCC for `com.computerhud.desktop.debug`):
+- **Clear everything when done** (stops `Bugle Debug.app`, deletes `/tmp/bugle-cold-first-run` and its restart marker `/tmp/bugle-debug-sandbox-home`, and resets TCC for `com.bugle.desktop.debug`):
   - `pnpm onboarding:cold:clean` (or `./scripts/test-cold-onboarding.sh --clean`)
-- Note: The active sandbox marker keeps `Computer HUD Debug.app` attached to `/tmp/computer-hud-cold-first-run` across macOS System Settings **"Quit & Reopen"** (after granting Screen Recording) and **Restart HUD**, so the Setup Checklist stays visible until completed or cleared with `--clean`.
+- Note: The active sandbox marker keeps `Bugle Debug.app` attached to `/tmp/bugle-cold-first-run` across macOS System Settings **"Quit & Reopen"** (after granting Screen Recording) and **Restart HUD**, so the Setup Checklist stays visible until completed or cleared with `--clean`.
 
 ## Test Audio Fixtures, OSS Licensing & Release Binary Isolation
 
@@ -115,7 +115,7 @@ This repository is open source. Agents MUST follow these rules automatically whe
 - **Strict OSS audio & dataset provenance (NEVER commit restricted media):**
   - **NEVER commit to git:**
     - YouTube, podcast, broadcast, or music clips (third-party copyright).
-    - Pre-rendered macOS `say` / Apple, Windows, or cloud-TTS recordings (OS/API EULAs do not grant redistribution rights for standalone voice recordings). Local on-the-fly `say` output must stay exclusively in the unversioned local cache (`~/Library/Caches/computer-hud/test-fixtures/synth/`).
+    - Pre-rendered macOS `say` / Apple, Windows, or cloud-TTS recordings (OS/API EULAs do not grant redistribution rights for standalone voice recordings). Local on-the-fly `say` output must stay exclusively in the unversioned local cache (`~/Library/Caches/bugle/test-fixtures/synth/`).
     - Non-commercial (`CC BY-NC`), share-alike (`CC BY-SA`), or research-only datasets/TTS voices.
     - Personal user recordings from Dev Flight Recorder (`dev-recorder/clips/`, `flags/`) without explicit owner approval and CC0 release.
   - **Allowed in git (test fixtures only):**
@@ -124,7 +124,7 @@ This repository is open source. Agents MUST follow these rules automatically whe
     - **Apache-2.0 / MIT / BSD** (e.g., Kokoro-82M Apache-2.0 speech, Piper TTS voices individually verified as CC0/MIT/CC-BY, and deterministic Rust DSP perturbations).
   - **Mandatory attribution:** Every committed audio file must be listed in `apps/desktop/src-tauri/tests/fixtures/README.md` with its exact source URL, license, and attribution; new third-party models/datasets must also be recorded in `THIRD_PARTY_NOTICES.md`.
 - **Permissions & TCC hygiene:**
-  - Never modify `apps/desktop/src-tauri/Entitlements.plist`, `tauri.conf.json` capabilities/permissions, or reset real-app TCC grants (`com.computerhud.desktop`) without explicit user approval. Limit TCC resets strictly to the debug sandbox bundle (`com.computerhud.desktop.debug` via `./scripts/test-cold-onboarding.sh`).
+  - Never modify `apps/desktop/src-tauri/Entitlements.plist`, `tauri.conf.json` capabilities/permissions, or reset real-app TCC grants (`com.bugle.desktop`) without explicit user approval. Limit TCC resets strictly to the debug sandbox bundle (`com.bugle.desktop.debug` via `./scripts/test-cold-onboarding.sh`).
 
 ## Release Candidates & Last-Known-Good (LKG) Health
 

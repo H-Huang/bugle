@@ -22,7 +22,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["Computer HUD Contributors"]
+authors = ["Bugle Contributors"]
 description = "Local-first floating desktop HUD for screen memory, hands-free voice typing, on-device explanations, and coding agent MCP integration."
 repository = "https://github.com/H-Huang/computer-hud"
 homepage = "https://h-huang.github.io/computer-hud/"
@@ -99,7 +99,7 @@ opt-level = 3
 debug-assertions = false
 
 # Compile llama.cpp (llama-cpp-sys-2) in true CMake Release mode (-O3 -DNDEBUG) inside the isolated
-# `computer-hud-llm` worker binary (`llama-cpp-sys-2/build.rs` inspects Cargo's `DEBUG` env var,
+# `bugle-llm` worker binary (`llama-cpp-sys-2/build.rs` inspects Cargo's `DEBUG` env var,
 # which requires `debug = false` in addition to `opt-level = 3`).
 [profile.dev.package.llama-cpp-sys-2]
 opt-level = 3

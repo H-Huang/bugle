@@ -21,6 +21,12 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BRAND = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, "..", "brand.json"), "utf8")
+);
 
 function parseBoundedInt(raw, fallback, min, max = Number.POSITIVE_INFINITY) {
   const n = Number.parseInt(raw, 10);
@@ -64,24 +70,26 @@ function parseArgs(argv) {
   return opts;
 }
 
-function defaultMemoryDbPath() {
+function memoryDbPathForSlug(slug) {
   const home = os.homedir();
   if (process.platform === "darwin") {
-    return path.join(
-      home,
-      "Library",
-      "Application Support",
-      "computer-hud",
-      "dashcam",
-      "memory.db"
-    );
+    return path.join(home, "Library", "Application Support", slug, "dashcam", "memory.db");
   }
   if (process.platform === "win32") {
     const appData = process.env.LOCALAPPDATA || process.env.APPDATA || home;
-    return path.join(appData, "computer-hud", "dashcam", "memory.db");
+    return path.join(appData, slug, "dashcam", "memory.db");
   }
   const xdg = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
-  return path.join(xdg, "computer-hud", "dashcam", "memory.db");
+  return path.join(xdg, slug, "dashcam", "memory.db");
+}
+
+function defaultMemoryDbPath() {
+  const slugs = [BRAND.slug, ...(BRAND.legacySlugs || [])];
+  for (const slug of slugs) {
+    const candidate = memoryDbPathForSlug(slug);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return memoryDbPathForSlug(BRAND.slug);
 }
 
 function git(args) {
@@ -345,7 +353,7 @@ function main() {
     return;
   }
 
-  console.log("Computer HUD — Release Candidate & LKG Health Report");
+  console.log(`${BRAND.name} — Release Candidate & LKG Health Report`);
   console.log("─────────────────────────────────────────────────────────────────────────────────────────");
   if (telemetry.available) {
     const spikeFloor = Math.max(0.1, telemetry.baselineRate * 2.0);

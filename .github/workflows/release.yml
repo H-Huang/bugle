@@ -199,9 +199,9 @@ jobs:
         with:
           projectPath: apps/desktop
           tagName: ${{ needs.prepare.outputs.tag_name }}
-          releaseName: "Computer HUD ${{ needs.prepare.outputs.tag_name }}"
+          releaseName: "Bugle ${{ needs.prepare.outputs.tag_name }}"
           releaseBody: |
-            ## Computer HUD ${{ needs.prepare.outputs.tag_name }}
+            ## Bugle ${{ needs.prepare.outputs.tag_name }}
 
             Download the installer for your platform below, or update in-app from **Settings → Updates & Versions**.
 
@@ -218,9 +218,9 @@ jobs:
 
             ### First-Launch Notes
             - **Local models:** Speech and local AI models download automatically on first launch — no API key required.
-            - **macOS (manual DMG install):** Drag **Computer HUD.app** into **Applications**. If macOS shows an unverified/damaged warning on unsigned alpha builds, run once in Terminal (the 1-line installer above does this automatically):
+            - **macOS (manual DMG install):** Drag **Bugle.app** into **Applications**. If macOS shows an unverified/damaged warning on unsigned alpha builds, run once in Terminal (the 1-line installer above does this automatically):
               ```bash
-              xattr -cr "/Applications/Computer HUD.app"
+              xattr -cr "/Applications/Bugle.app"
               ```
               *(Or open **System Settings → Privacy & Security** and click **Open Anyway**.)*
             - **Windows (unsigned alpha build):** If SmartScreen appears, click **More info → Run anyway**.
@@ -262,6 +262,6 @@ jobs:
           else
             gh release create "$CHANNEL" /tmp/latest.json --repo "$REPO" \
               --prerelease \
-              --title "Computer HUD (${CHANNEL} channel)" \
+              --title "Bugle (${CHANNEL} channel)" \
               --notes "Rolling ${CHANNEL} updater manifest pointing to ${SRC_TAG}."
           fi

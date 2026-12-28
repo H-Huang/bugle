@@ -4,16 +4,23 @@ use shared_types::brand;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn load_mcp_token() -> Option<String> {
-    std::env::var("COMPUTER_HUD_MCP_TOKEN")
+    std::env::var("BUGLE_MCP_TOKEN")
+        .or_else(|_| std::env::var("COMPUTER_HUD_MCP_TOKEN"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            let p = dirs::config_dir()?.join(brand::APP_SLUG).join("mcp-token");
-            std::fs::read_to_string(p)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let cfg = dirs::config_dir()?;
+            for slug in brand::all_known_slugs() {
+                let p = cfg.join(slug).join("mcp-token");
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            None
         })
 }
 
@@ -24,12 +31,13 @@ async fn write_ndjson_line(stdout: &mut tokio::io::Stdout, line: &str) -> Result
     Ok(())
 }
 
-/// Stdio-to-HTTP MCP proxy for Computer HUD.
+/// Stdio-to-HTTP MCP proxy for Bugle.
 /// Configure this binary in Antigravity (`~/.gemini/antigravity-cli/settings.json`),
 /// Claude Desktop, or Cursor to connect any MCP agent to your live floating HUD.
 #[tokio::main]
 async fn main() -> Result<()> {
-    let port: u16 = std::env::var("COMPUTER_HUD_PORT")
+    let port: u16 = std::env::var("BUGLE_PORT")
+        .or_else(|_| std::env::var("COMPUTER_HUD_PORT"))
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
         .unwrap_or(38421);
@@ -65,7 +73,7 @@ async fn main() -> Result<()> {
             }
         };
 
-        // Reload token from disk if proxy launched before Computer HUD generated mcp-token.
+        // Reload token from disk if proxy launched before Bugle generated mcp-token.
         if token.is_none() {
             token = load_mcp_token();
         }

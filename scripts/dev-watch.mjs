@@ -40,8 +40,8 @@ const DESKTOP_BIN_NAME =
 const DESKTOP_BIN_PATH = path.join(TARGET_DIR, "debug", DESKTOP_BIN_NAME);
 const LLM_WORKER_BIN_NAME =
   process.platform === "win32"
-    ? "computer-hud-llm.exe"
-    : "computer-hud-llm";
+    ? "bugle-llm.exe"
+    : "bugle-llm";
 const LLM_WORKER_BIN_PATH = path.join(TARGET_DIR, "debug", LLM_WORKER_BIN_NAME);
 const DEV_DYLIB_NAME =
   process.platform === "darwin"
@@ -1011,7 +1011,7 @@ function runDebouncedBuild(reason) {
     "computer-hud-desktop",
   ];
   if (llmWorkerChanged) {
-    cargoArgs.push("-p", "hud-llm-worker", "--bin", "computer-hud-llm");
+    cargoArgs.push("-p", "hud-llm-worker", "--bin", "bugle-llm");
   }
   if (DEV_DYLIB_ENABLED) {
     cargoArgs.push("--features", "computer-hud-desktop/dev-dylib");

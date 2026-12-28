@@ -416,7 +416,7 @@ export const ACTION_SURFACES: PipelineNode[] = [
       {
         id: "surf-mcp-tools",
         label: "12 Local MCP Tools",
-        tag: "computer-hud-mcp",
+        tag: "bugle-mcp",
         what: "One-click setup for Claude Code, Cursor, Antigravity, and Orca exposes capture_screen, get_current_context, search_memory, get_timeline, get_transcript_window, save_clip, and push_hud_card.",
         why: "Agents get fresh, non-focus-stealing desktop eyes and ears locally without uploading continuous screenshots to third-party services.",
         inputLabel: "Agent request",

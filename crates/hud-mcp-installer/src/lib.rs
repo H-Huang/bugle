@@ -374,7 +374,7 @@ fn inspect_existing_json_mcp_entry(
     let configured_port = entry
         .get("env")
         .and_then(Value::as_object)
-        .and_then(|e| e.get("COMPUTER_HUD_PORT"))
+        .and_then(|e| e.get("BUGLE_PORT").or_else(|| e.get("COMPUTER_HUD_PORT")))
         .and_then(Value::as_str)
         .unwrap_or("");
 
@@ -593,7 +593,7 @@ fn inspect_existing_codex_toml_entry(
                 let val = parse_toml_string_value(v);
                 if in_main && key == "command" {
                     cmd = val;
-                } else if in_env && key == "COMPUTER_HUD_PORT" {
+                } else if in_env && (key == "BUGLE_PORT" || key == "COMPUTER_HUD_PORT") {
                     configured_port = val;
                 }
             }
@@ -617,7 +617,7 @@ fn toml_escape_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Atomically merges `[mcp_servers.computer-hud]` into Codex's `config.toml`.
+/// Atomically merges `[mcp_servers.bugle]` into Codex's `config.toml`.
 pub fn upsert_codex_toml_mcp_entry(
     config_path: &Path,
     binary_path: &str,
@@ -636,7 +636,7 @@ pub fn upsert_codex_toml_mcp_entry(
     let start_marker = toml_marker_start_for(srv);
     let end_marker = toml_marker_end_for(srv);
     let block = format!(
-        "{start_marker}\n[mcp_servers.{srv}]\ncommand = \"{}\"\n\n[mcp_servers.{srv}.env]\nCOMPUTER_HUD_PORT = \"{port}\"\n{end_marker}\n",
+        "{start_marker}\n[mcp_servers.{srv}]\ncommand = \"{}\"\n\n[mcp_servers.{srv}.env]\nBUGLE_PORT = \"{port}\"\n{end_marker}\n",
         toml_escape_string(binary_path)
     );
     let next = if base.trim().is_empty() {
@@ -716,7 +716,7 @@ pub fn upsert_mcp_entry_in_file(
         json!({
             "command": binary_path,
             "env": {
-                "COMPUTER_HUD_PORT": port.to_string()
+                "BUGLE_PORT": port.to_string()
             }
         }),
     );
@@ -787,14 +787,31 @@ fn render_rule_payload(kind: RuleKind) -> String {
     }
 }
 
-fn legacy_antigravity_rule_path(skill_path: &Path) -> Option<PathBuf> {
-    // `~/.gemini/config/skills/<slug>/SKILL.md` -> `~/.gemini/config/rules/<slug>.md`
-    let config_dir = skill_path.parent()?.parent()?.parent()?;
-    Some(
-        config_dir
-            .join("rules")
-            .join(format!("{}.md", brand::APP_SLUG)),
-    )
+fn legacy_antigravity_rule_paths(skill_path: &Path) -> Vec<PathBuf> {
+    // `~/.gemini/config/skills/<slug>/SKILL.md` -> legacy `~/.gemini/config/rules/<slug>.md`
+    // and legacy `~/.gemini/config/skills/<legacy_slug>/SKILL.md`.
+    let Some(config_dir) = skill_path.parent().and_then(Path::parent).and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for slug in brand::all_known_slugs() {
+        paths.push(config_dir.join("rules").join(format!("{slug}.md")));
+        if !slug.eq_ignore_ascii_case(brand::APP_SLUG) {
+            paths.push(config_dir.join("skills").join(slug).join("SKILL.md"));
+        }
+    }
+    paths
+}
+
+fn legacy_cursor_rule_paths(rule_path: &Path) -> Vec<PathBuf> {
+    let Some(rules_dir) = rule_path.parent() else {
+        return Vec::new();
+    };
+    brand::LEGACY_SLUGS
+        .iter()
+        .filter(|slug| !slug.eq_ignore_ascii_case(brand::APP_SLUG))
+        .map(|slug| rules_dir.join(format!("{slug}.mdc")))
+        .collect()
 }
 
 fn normalize_rule_text(text: &str) -> String {
@@ -807,10 +824,18 @@ fn inspect_rule_status(rule_path: &Path, kind: RuleKind) -> (bool, bool) {
     match kind {
         RuleKind::AntigravitySkillFile | RuleKind::CursorMdcFile => {
             let Ok(raw) = std::fs::read_to_string(rule_path) else {
-                // Legacy `~/.gemini/config/rules/computer-hud.md` counts as installed + needing upgrade
+                // Legacy rules/skills from earlier releases count as installed + needing upgrade.
                 if kind == RuleKind::AntigravitySkillFile
-                    && legacy_antigravity_rule_path(rule_path)
-                        .is_some_and(|legacy| legacy.is_file())
+                    && legacy_antigravity_rule_paths(rule_path)
+                        .iter()
+                        .any(|legacy| legacy.is_file())
+                {
+                    return (true, true);
+                }
+                if kind == RuleKind::CursorMdcFile
+                    && legacy_cursor_rule_paths(rule_path)
+                        .iter()
+                        .any(|legacy| legacy.is_file())
                 {
                     return (true, true);
                 }
@@ -857,10 +882,15 @@ fn apply_rule_for_path(rule_path: &Path, kind: RuleKind, enabled: bool) -> Resul
     let content = render_rule_payload(kind);
     match kind {
         RuleKind::AntigravitySkillFile => {
-            // Always clean up legacy `~/.gemini/config/rules/<slug>.md` so only SKILL.md exists.
-            if let Some(legacy) = legacy_antigravity_rule_path(rule_path) {
+            // Always clean up legacy `~/.gemini/config/rules/<slug>.md` and old-slug skill files.
+            for legacy in legacy_antigravity_rule_paths(rule_path) {
                 if legacy.is_file() {
                     let _ = std::fs::remove_file(&legacy);
+                    if legacy.file_name().is_some_and(|n| n == "SKILL.md") {
+                        if let Some(legacy_dir) = legacy.parent() {
+                            let _ = std::fs::remove_dir(legacy_dir);
+                        }
+                    }
                 }
             }
             if enabled {
@@ -878,6 +908,11 @@ fn apply_rule_for_path(rule_path: &Path, kind: RuleKind, enabled: bool) -> Resul
             }
         }
         RuleKind::CursorMdcFile => {
+            for legacy in legacy_cursor_rule_paths(rule_path) {
+                if legacy.is_file() {
+                    let _ = std::fs::remove_file(&legacy);
+                }
+            }
             if enabled {
                 let existing_perms = std::fs::metadata(rule_path).ok().map(|m| m.permissions());
                 atomic_write_file(rule_path, content.as_bytes(), existing_perms)
@@ -1062,7 +1097,7 @@ mod tests {
         )
         .unwrap();
 
-        upsert_mcp_entry_in_file(&cfg, "/usr/local/bin/computer-hud-mcp", 38421).unwrap();
+        upsert_mcp_entry_in_file(&cfg, "/usr/local/bin/bugle-mcp", 38421).unwrap();
 
         let parsed: Value =
             serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
@@ -1074,20 +1109,20 @@ mod tests {
         );
         assert_eq!(
             parsed["mcpServers"][brand::MCP_SERVER_NAME]["command"],
-            "/usr/local/bin/computer-hud-mcp"
+            "/usr/local/bin/bugle-mcp"
         );
         assert_eq!(
-            parsed["mcpServers"][brand::MCP_SERVER_NAME]["env"]["COMPUTER_HUD_PORT"],
+            parsed["mcpServers"][brand::MCP_SERVER_NAME]["env"]["BUGLE_PORT"],
             "38421"
         );
 
         let (configured, needs_update) =
-            inspect_existing_json_mcp_entry(&cfg, 38421, "/usr/local/bin/computer-hud-mcp", false);
+            inspect_existing_json_mcp_entry(&cfg, 38421, "/usr/local/bin/bugle-mcp", false);
         assert!(configured);
         assert!(!needs_update);
 
         let (configured_port, needs_update_port) =
-            inspect_existing_json_mcp_entry(&cfg, 49999, "/usr/local/bin/computer-hud-mcp", false);
+            inspect_existing_json_mcp_entry(&cfg, 49999, "/usr/local/bin/bugle-mcp", false);
         assert!(configured_port);
         assert!(needs_update_port);
 

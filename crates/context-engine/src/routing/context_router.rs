@@ -1864,9 +1864,9 @@ mod tests {
     #[test]
     fn delta_dedup_suppresses_redundant_screenshot_when_unchanged() {
         let mut input = base_input("make the top bar spacing tighter");
-        // Focused in Orca (`computer-hud / main`) resolves to Computer HUD (`computer-hud::self`)
+        // Focused in Orca (`computer-hud / main`) resolves to self HUD (`SELF_WINDOW_KEY`)
         input.last_sent = Some(SentContextRecord {
-            window_key: "computer-hud::self".to_string(),
+            window_key: shared_types::brand::SELF_WINDOW_KEY.to_string(),
             sent_at_ms: 15_000,
             image_hash: Some(42),
             had_screenshot: true,

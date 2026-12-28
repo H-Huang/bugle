@@ -334,21 +334,22 @@ pub(crate) fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
-/// Marker file written by `scripts/test-cold-onboarding.sh` so `Computer HUD Debug.app`
+/// Marker file written by `scripts/test-cold-onboarding.sh` so `Bugle Debug.app`
 /// stays attached to its isolated sandbox `HOME` even when macOS System Settings
 /// ("Quit & Reopen" after granting Screen Recording) or `Restart HUD` relaunches the
 /// debug bundle without the original `open --env HOME=...`.
 #[cfg_attr(not(all(target_os = "macos", debug_assertions)), allow(dead_code))]
-pub(crate) const DEBUG_SANDBOX_MARKER_PATH: &str = "/tmp/computer-hud-debug-sandbox-home";
+pub(crate) const DEBUG_SANDBOX_MARKER_PATH: &str = "/tmp/bugle-debug-sandbox-home";
 
 #[cfg_attr(not(all(target_os = "macos", debug_assertions)), allow(dead_code))]
 pub(crate) fn resolve_debug_sandbox_home(
     exe_path: &std::path::Path,
     marker_content: &str,
 ) -> Option<PathBuf> {
-    let is_debug_bundle = exe_path
-        .components()
-        .any(|c| c.as_os_str() == "Computer HUD Debug.app");
+    let is_debug_bundle = exe_path.components().any(|c| {
+        let s = c.as_os_str();
+        s == "Bugle Debug.app" || s == "Computer HUD Debug.app"
+    });
     if !is_debug_bundle {
         return None;
     }
@@ -643,10 +644,10 @@ mod tests {
 
     #[test]
     fn resolve_debug_sandbox_home_matches_only_debug_bundle_and_absolute_paths() {
-        let sandbox = std::env::temp_dir().join("computer-hud-cold-first-run");
+        let sandbox = std::env::temp_dir().join("bugle-cold-first-run");
         let sandbox_str = sandbox.to_string_lossy().into_owned();
         let debug_exe = PathBuf::from(
-            "/Users/dev/repo/target/debug/bundle/macos/Computer HUD Debug.app/Contents/MacOS/computer-hud-desktop",
+            "/Users/dev/repo/target/debug/bundle/macos/Bugle Debug.app/Contents/MacOS/computer-hud-desktop",
         );
         assert_eq!(
             resolve_debug_sandbox_home(&debug_exe, &format!("{sandbox_str}\n")),
@@ -655,7 +656,7 @@ mod tests {
 
         // Must ignore release bundle and unbundled `pnpm dev` binary.
         let release_exe = PathBuf::from(
-            "/Applications/Computer HUD.app/Contents/MacOS/computer-hud-desktop",
+            "/Applications/Bugle.app/Contents/MacOS/computer-hud-desktop",
         );
         assert_eq!(resolve_debug_sandbox_home(&release_exe, &sandbox_str), None);
         let dev_exe = PathBuf::from("/Users/dev/repo/target/debug/computer-hud-desktop");

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Generates an Ed25519 signing keypair for Tauri v2 in-app auto-updates,
- * saves the private key to ~/.tauri/computer-hud.key (NEVER committed),
+ * saves the private key to ~/.tauri/bugle.key (NEVER committed),
  * writes the public key into apps/desktop/src-tauri/tauri.conf.json, and
  * prints the GitHub Actions secret commands.
  *
@@ -22,7 +22,7 @@ const TAURI_CONF_PATH = path.join(
   "apps/desktop/src-tauri/tauri.conf.json"
 );
 const KEY_DIR = path.join(os.homedir(), ".tauri");
-const KEY_PATH = path.join(KEY_DIR, "computer-hud.key");
+const KEY_PATH = path.join(KEY_DIR, "bugle.key");
 const PUB_PATH = `${KEY_PATH}.pub`;
 
 const force = process.argv.includes("--force");

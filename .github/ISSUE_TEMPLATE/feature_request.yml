@@ -14,7 +14,7 @@ body:
     id: proposal
     attributes:
       label: Proposed solution
-      description: Describe how you envision this working in Computer HUD.
+      description: Describe how you envision this working in Bugle.
     validations:
       required: true
   - type: dropdown

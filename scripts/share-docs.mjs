@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Share a pure, read-only static build of the Computer HUD landing page +
+ * Share a pure, read-only static build of the Bugle landing page +
  * Starlight docs via a temporary Cloudflare Quick Tunnel (`trycloudflare.com`).
  *
  * Security & isolation:

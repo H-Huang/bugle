@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-line macOS installer for Computer HUD.
+# One-line macOS installer for Bugle.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/H-Huang/computer-hud/main/scripts/install-macos.sh | bash
@@ -8,8 +8,8 @@
 
 set -euo pipefail
 
-REPO="${COMPUTER_HUD_REPO:-H-Huang/computer-hud}"
-APP_NAME="Computer HUD.app"
+REPO="${BUGLE_REPO:-${COMPUTER_HUD_REPO:-H-Huang/computer-hud}}"
+APP_NAME="Bugle.app"
 VERSION="${1:-latest}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -19,7 +19,7 @@ fi
 
 MACOS_MAJOR="$(sw_vers -productVersion | awk -F. '{print $1}')"
 if [[ -n "$MACOS_MAJOR" ]] && (( MACOS_MAJOR < 13 )); then
-  echo "Error: Computer HUD requires macOS 13 (Ventura) or newer (detected $(sw_vers -productVersion))." >&2
+  echo "Error: Bugle requires macOS 13 (Ventura) or newer (detected $(sw_vers -productVersion))." >&2
   exit 1
 fi
 
@@ -39,7 +39,7 @@ else
   API_URL="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
 fi
 
-echo "==> Looking up Computer HUD release (${VERSION}, ${ARCH})..."
+echo "==> Looking up Bugle release (${VERSION}, ${ARCH})..."
 RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL" 2>/dev/null || true)"
 if [[ -z "$RELEASE_JSON" ]]; then
   echo "Error: could not fetch release metadata from ${API_URL}." >&2
@@ -60,9 +60,9 @@ if [[ -z "$DMG_URL" ]]; then
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d /tmp/computer-hud-install.XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/bugle-install.XXXXXX)"
 MOUNT_DIR="${TMP_DIR}/mnt"
-DMG_PATH="${TMP_DIR}/computer-hud.dmg"
+DMG_PATH="${TMP_DIR}/bugle.dmg"
 mkdir -p "$MOUNT_DIR"
 
 cleanup() {
@@ -96,11 +96,13 @@ fi
 DEST_APP="${INSTALL_DIR}/${APP_NAME}"
 
 # Stop any running instance cleanly before replacing the bundle.
-if pgrep -xq "Computer HUD"; then
-  echo "==> Closing running Computer HUD..."
-  osascript -e 'tell application "Computer HUD" to quit' >/dev/null 2>&1 || true
-  sleep 1
-fi
+for running_app in "Bugle" "Computer HUD"; do
+  if pgrep -xq "$running_app"; then
+    echo "==> Closing running ${running_app}..."
+    osascript -e "tell application \"${running_app}\" to quit" >/dev/null 2>&1 || true
+    sleep 1
+  fi
+done
 
 echo "==> Installing to ${DEST_APP}..."
 rm -rf "$DEST_APP"
@@ -110,6 +112,6 @@ ditto "$SRC_APP" "$DEST_APP"
 xattr -cr "$DEST_APP" 2>/dev/null || true
 
 echo ""
-echo "Installed Computer HUD to ${DEST_APP}."
+echo "Installed Bugle to ${DEST_APP}."
 echo "Launch it with:"
 echo "  open \"${DEST_APP}\""

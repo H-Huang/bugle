@@ -8,11 +8,11 @@ import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
 
 <PipelineMiniNav activeId="mcp" />
 
-**TL;DR:** Bugle exposes a local **Model Context Protocol (MCP)** server (`computer-hud-mcp`) so your coding agents can see your current screen, search Dashcam memory, read diarized transcripts, and push live cards onto your HUD — plus you can extend Bugle with custom JSON tools and app adapters.
+**TL;DR:** Bugle exposes a local **Model Context Protocol (MCP)** server (`bugle-mcp`) so your coding agents can see your current screen, search Dashcam memory, read diarized transcripts, and push live cards onto your HUD — plus you can extend Bugle with custom JSON tools and app adapters.
 
 ## One-Click MCP Setup for Coding Agents
 
-In **Settings → Integrations (MCP)**, connect **Claude Code**, **Cursor**, **Antigravity**, or **Orca** with one click (or copy the stdio config pointing at the bundled `computer-hud-mcp` binary).
+In **Settings → Integrations (MCP)**, connect **Claude Code**, **Cursor**, **Antigravity**, or **Orca** with one click (or copy the stdio config pointing at the bundled `bugle-mcp` binary).
 
 ### Available MCP Tools (12 Tools)
 
@@ -47,7 +47,7 @@ You can extend Bugle without recompiling Rust by dropping JSON manifests into yo
 <details>
   <summary>Under the hood (source files & security boundaries)</summary>
 
-  - **MCP stdio bridge:** `crates/mcp-server/` (`computer-hud-mcp` binary, 12 tool handlers proxying to localhost daemon with `mcp-token`)
+  - **MCP stdio bridge:** `crates/agent-bus/src/bin/computer_hud_mcp.rs` (`bugle-mcp` binary, 12 tool handlers proxying to localhost daemon with `mcp-token`)
   - **Local HTTP daemon & token split:** `apps/desktop/src-tauri/src/http_server.rs` (separate `mcp-token` vs host-control token, `0600` token files, live rotation endpoint)
   - **Custom manifest pinning:** `crates/adapters/src/` and tool loader SHA-256 approval registry
 </details>

@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Isolated llama.cpp Metal/CPU inference worker binary for Computer HUD's built-in local LLM."
+description = "Isolated llama.cpp Metal/CPU inference worker binary for Bugle's built-in local LLM."
 
 [[bin]]
-name = "computer-hud-llm"
+name = "bugle-llm"
 path = "src/main.rs"
 test = false
 

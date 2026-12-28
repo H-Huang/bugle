@@ -2988,7 +2988,7 @@ pub(crate) fn get_mcp_config_snippet(state: State<'_, AppState>) -> String {
             (shared_types::brand::MCP_SERVER_NAME): {
                 "command": bin_path,
                 "env": {
-                    "COMPUTER_HUD_PORT": port.to_string()
+                    "BUGLE_PORT": port.to_string()
                 }
             }
         }
