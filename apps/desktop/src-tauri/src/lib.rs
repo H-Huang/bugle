@@ -112,7 +112,7 @@ pub(crate) use perception::{
     enrich_granular_context, ensure_silero_vad_model,
     ensure_smart_turn_model, evict_idle_whisper_engines, extract_correction_new_terms,
     extract_rare_spoken_terms,
-    extract_screen_terms, extract_window_terms, inspect_clicked_element,
+    extract_screen_terms, extract_window_terms, focus_app_window_by_title, inspect_clicked_element,
     inspect_focused_element_editable, inspect_focused_window_basic,
     inspect_focused_window_for_privacy, inspect_selected_text, invalidate_context_enricher_for,
     is_dual_model_active, is_primary_whisper_model_cached, is_record_stt_noise,
@@ -1311,7 +1311,7 @@ pub fn run() {
             commands::watch_current_orca_thread,
             commands::push_attention_item,
             commands::focus_attention_item,
-            commands::reply_attention_item,
+            commands::focus_next_attention_item,
             commands::snooze_attention_item,
             commands::dismiss_attention_item,
         ])

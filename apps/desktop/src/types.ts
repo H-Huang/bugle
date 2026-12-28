@@ -548,6 +548,8 @@ export interface HotkeyConfig {
   flagIssue?: string;
   toggleStealth?: string;
   toggleVoiceMute?: string;
+  nextAttentionItem?: string;
+  toggleAutoNext?: string;
 }
 
 export interface StealthVerification {
@@ -752,6 +754,7 @@ export interface AppSettings {
   enabledAdapters?: string[];
   approvedAdapterHashes?: Record<string, string>;
   disabledAdapters?: string[];
+  attentionAutoNextDisabledApps?: string[];
   inputContextMode?: InputContextMode;
   showContextSwitchesInActivityLog?: boolean;
   localChatbotEnabled?: boolean;
@@ -957,21 +960,11 @@ export type AttentionFocusTarget =
       payload?: Record<string, unknown>;
     };
 
-export type AttentionReplyTarget =
-  | {
-      kind: "adapterReply";
-      adapterId: string;
-      payload?: Record<string, unknown>;
-    }
-  | {
-      kind: "callback";
-      url: string;
-    };
-
 export interface AttentionAutoResolve {
   contextKeyPrefix?: string | null;
   urlPrefix?: string | null;
   appName?: string | null;
+  windowTitleContains?: string | null;
 }
 
 export interface AttentionItem {
@@ -985,7 +978,6 @@ export interface AttentionItem {
   subtitle?: string | null;
   preview: string;
   focusTarget: AttentionFocusTarget;
-  replyTarget?: AttentionReplyTarget | null;
   autoResolve?: AttentionAutoResolve | null;
   snoozedUntil?: string | null;
   createdAt: string;
@@ -1003,7 +995,6 @@ export interface PushAttentionItemRequest {
   subtitle?: string | null;
   preview?: string;
   focusTarget: AttentionFocusTarget;
-  replyTarget?: AttentionReplyTarget | null;
   autoResolve?: AttentionAutoResolve | null;
   ttlSecs?: number | null;
 }
@@ -1014,13 +1005,11 @@ export interface AttentionQueueSnapshot {
   snoozedCount: number;
   activeWatches: number;
   flowAutoAdvance?: boolean;
+  flowAutoAdvanceApp?: string | null;
+  flowAutoAdvanceDisabledApps?: string[];
   lastAutoAdvancedTitle?: string | null;
-}
-
-export interface AttentionReplyResult {
-  delivered: boolean;
-  blocked: boolean;
-  message: string;
+  lastAutoAdvanceWasAutomatic?: boolean;
+  lastFlowToggleNotice?: string | null;
 }
 
 export interface BootstrapState {

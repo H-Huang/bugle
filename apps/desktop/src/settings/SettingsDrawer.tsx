@@ -249,6 +249,20 @@ const SHORTCUT_DEFINITIONS: Array<{
     defaultValue: "Escape",
   },
   {
+    key: "nextAttentionItem",
+    label: "Next in Queue (Jump & Talk)",
+    description:
+      "Jump straight to the highest-priority focusable item in the Attention Queue from any app",
+    defaultValue: "Alt+Shift+N",
+  },
+  {
+    key: "toggleAutoNext",
+    label: "Toggle Auto-next (Current App)",
+    description:
+      "Turn within-app Auto-next ON or OFF for the currently focused app or website",
+    defaultValue: "Alt+Shift+A",
+  },
+  {
     key: "captureAndAsk",
     label: "Capture & Ask",
     description: "Capture active screen and prompt the HUD assistant",

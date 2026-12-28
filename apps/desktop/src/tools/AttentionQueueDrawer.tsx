@@ -9,27 +9,24 @@ import {
   Flame,
   Inbox,
   Info,
-  MessageSquare,
-  Send,
   X,
 } from "lucide-react";
 import type {
   AttentionItem,
   AttentionPriority,
   AttentionQueueSnapshot,
-  AttentionReplyResult,
 } from "../types";
+import { canDirectlyFocusAttentionItem } from "../components/AttentionQueueStrip";
 
 export interface AttentionQueueDrawerProps {
   snapshot: AttentionQueueSnapshot;
   isFocusedOnOrca?: boolean;
+  nextHotkeyLabel?: string;
+  toggleAutoNextHotkeyLabel?: string;
+  onFocusNext?: () => Promise<void> | void;
   onToggleFlowAutoAdvance?: (enabled: boolean) => Promise<void> | void;
   onWatchOrca?: () => Promise<void> | void;
   onFocusItem: (id: string) => Promise<void> | void;
-  onReplyItem: (
-    id: string,
-    text: string
-  ) => Promise<AttentionReplyResult | void>;
   onSnoozeItem: (id: string) => Promise<void> | void;
   onDismissItem: (id: string) => Promise<void> | void;
   onClose: () => void;
@@ -86,21 +83,16 @@ function formatRelativeAge(iso?: string | null): string {
 const QueueItemCard: React.FC<{
   item: AttentionItem;
   onFocusItem: (id: string) => Promise<void> | void;
-  onReplyItem: (
-    id: string,
-    text: string
-  ) => Promise<AttentionReplyResult | void>;
   onSnoozeItem: (id: string) => Promise<void> | void;
   onDismissItem: (id: string) => Promise<void> | void;
-}> = ({ item, onFocusItem, onReplyItem, onSnoozeItem, onDismissItem }) => {
-  const [replyOpen, setReplyOpen] = useState(false);
-  const [replyText, setReplyText] = useState("");
+}> = ({ item, onFocusItem, onSnoozeItem, onDismissItem }) => {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const meta = PRIORITY_STYLE[item.priority] ?? PRIORITY_STYLE.ready;
   const PriorityIcon = meta.Icon;
   const ageLabel = formatRelativeAge(item.updatedAt);
+  const canDirectFocus = canDirectlyFocusAttentionItem(item);
 
   const handleJump = async () => {
     if (busyAction) return;
@@ -108,28 +100,6 @@ const QueueItemCard: React.FC<{
     setFeedback(null);
     try {
       await onFocusItem(item.id);
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleSendReply = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const trimmed = replyText.trim();
-    if (!trimmed || busyAction) return;
-    setBusyAction("reply");
-    setFeedback(null);
-    try {
-      const res = await onReplyItem(item.id, trimmed);
-      if (res && res.blocked) {
-        setFeedback(res.message);
-        setReplyOpen(false);
-      } else {
-        setReplyText("");
-        setReplyOpen(false);
-      }
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : String(err));
     } finally {
@@ -165,22 +135,22 @@ const QueueItemCard: React.FC<{
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <span
-            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold leading-none ${meta.badgeClass}`}
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] font-semibold leading-none ${meta.badgeClass}`}
           >
-            <PriorityIcon className="h-2.5 w-2.5" />
+            <PriorityIcon className="h-2.5 w-2.5 shrink-0" />
             {meta.label}
           </span>
-          <span className="inline-flex shrink-0 items-center rounded-full border border-white/12 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium leading-none text-zinc-200">
+          <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-white/12 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium leading-none text-zinc-200">
             {item.sourceLabel}
           </span>
-          <span className="truncate text-[10px] text-zinc-400">
+          <span className="min-w-0 truncate text-[10px] text-zinc-400">
             {item.reason}
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           {ageLabel && (
-            <span className="text-[10px] tabular-nums text-zinc-500">
+            <span className="whitespace-nowrap text-[10px] tabular-nums text-zinc-500">
               {ageLabel}
             </span>
           )}
@@ -196,19 +166,17 @@ const QueueItemCard: React.FC<{
         </div>
       </div>
 
-      <div className="mt-1.5">
-        <div className="flex items-baseline gap-1.5">
-          <p className="truncate text-[12px] font-semibold text-zinc-100">
-            {item.title}
+      <div className="mt-1.5 min-w-0">
+        <p className="truncate text-[12px] font-semibold leading-snug text-zinc-100">
+          {item.title}
+        </p>
+        {item.subtitle && (
+          <p className="mt-0.5 truncate text-[10.5px] leading-tight text-zinc-400">
+            {item.subtitle}
           </p>
-          {item.subtitle && (
-            <span className="truncate text-[10.5px] text-zinc-400">
-              {item.subtitle}
-            </span>
-          )}
-        </div>
+        )}
         {item.preview && (
-          <p className="mt-1 line-clamp-4 whitespace-pre-wrap text-[11px] leading-snug text-zinc-300/95">
+          <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-zinc-300/95">
             {item.preview}
           </p>
         )}
@@ -220,66 +188,36 @@ const QueueItemCard: React.FC<{
         </p>
       )}
 
-      {replyOpen && item.replyTarget && (
-        <form
-          onSubmit={handleSendReply}
-          className="mt-2 flex items-center gap-1.5"
-        >
-          <input
-            type="text"
-            value={replyText}
-            onChange={(e) => setReplyText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                setReplyOpen(false);
-              }
-            }}
-            placeholder="Send quick follow-up…"
-            autoFocus
-            className="min-w-0 flex-1 rounded-md border border-white/15 bg-black/35 px-2 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/50 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={!replyText.trim() || busyAction !== null}
-            className="inline-flex items-center gap-1 rounded-md bg-emerald-500/80 px-2 py-1 text-[11px] font-medium text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-40"
-          >
-            <Send className="h-3 w-3" />
-            Send
-          </button>
-        </form>
-      )}
-
-      <div className="mt-2 flex items-center gap-1.5">
+      <div className="mt-2.5 flex items-center gap-1.5">
         <button
           type="button"
           disabled={busyAction !== null}
           onClick={handleJump}
-          className="inline-flex items-center gap-1 rounded-md bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-50"
+          title={
+            !canDirectFocus
+              ? "Folder workspace chats can't be auto-focused via Orca CLI yet — brings Orca forward so you can select it in the sidebar"
+              : undefined
+          }
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-50"
         >
-          <ArrowUpRight className="h-3 w-3" />
-          {busyAction === "focus" ? "Jumping…" : "Jump & Talk"}
+          <ArrowUpRight className="h-3 w-3 shrink-0" />
+          {busyAction === "focus"
+            ? canDirectFocus
+              ? "Jumping…"
+              : "Opening…"
+            : canDirectFocus
+              ? "Jump & Talk"
+              : "Open Orca"}
         </button>
-
-        {item.replyTarget && (
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={() => setReplyOpen((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.06] px-2 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.14] disabled:opacity-50"
-          >
-            <MessageSquare className="h-3 w-3" />
-            Reply
-          </button>
-        )}
 
         <button
           type="button"
           disabled={busyAction !== null}
           onClick={handleSnooze}
           title="Snooze for 15 minutes"
-          className="ml-auto inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-zinc-300 transition hover:bg-white/[0.1] disabled:opacity-50"
+          className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-zinc-300 transition hover:bg-white/[0.1] disabled:opacity-50"
         >
-          <Clock className="h-3 w-3" />
+          <Clock className="h-3 w-3 shrink-0" />
           15m
         </button>
       </div>
@@ -290,19 +228,33 @@ const QueueItemCard: React.FC<{
 export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
   snapshot,
   isFocusedOnOrca = false,
+  nextHotkeyLabel,
+  toggleAutoNextHotkeyLabel,
+  onFocusNext,
   onToggleFlowAutoAdvance,
   onWatchOrca,
   onFocusItem,
-  onReplyItem,
   onSnoozeItem,
   onDismissItem,
   onClose,
 }) => {
   const { items, activeWatches, snoozedCount } = snapshot;
   const flowEnabled = snapshot.flowAutoAdvance ?? true;
+  const flowAppLabel = snapshot.flowAutoAdvanceApp?.trim() || null;
+  const shortcutHint = toggleAutoNextHotkeyLabel
+    ? ` (${toggleAutoNextHotkeyLabel})`
+    : "";
+  const flowTooltip = flowAppLabel
+    ? flowEnabled
+      ? `Auto-next is ON for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to turn off`
+      : `Auto-next is OFF for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to auto-advance within ${flowAppLabel} right after you send a reply`
+    : flowEnabled
+      ? `Auto-next is ON for the current app — click or press${shortcutHint || " shortcut"} to turn off`
+      : `Auto-next is OFF for the current app — click or press${shortcutHint || " shortcut"} to enable`;
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [watchingBusy, setWatchingBusy] = useState(false);
   const [flowBusy, setFlowBusy] = useState(false);
+  const [nextBusy, setNextBusy] = useState(false);
   const [watchError, setWatchError] = useState<string | null>(null);
 
   const sources = useMemo(() => {
@@ -348,86 +300,129 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
     }
   };
 
+  const handleFocusNext = async () => {
+    if (!onFocusNext || nextBusy || items.length === 0) return;
+    setNextBusy(true);
+    setWatchError(null);
+    try {
+      await onFocusNext();
+    } catch (err) {
+      setWatchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNextBusy(false);
+    }
+  };
+
   return (
     <section
       data-testid="attention-queue-drawer"
       aria-label="Attention Queue backlog"
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     >
-      {/* Drawer Header */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#101520] px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <Inbox className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-          <span className="text-[12px] font-semibold text-zinc-100">
-            Attention Queue
-          </span>
-          <span className="rounded-full border border-white/12 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-zinc-300">
-            {items.length}
-          </span>
-          {activeWatches > 0 && (
-            <span
-              data-testid="drawer-active-watches"
-              className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200"
-            >
-              <Eye className="h-2.5 w-2.5" />
-              {activeWatches} watching
+      {/* Drawer Header — Row 1: Title & status, Row 2: Action toolbar (fits narrow HUD widths cleanly) */}
+      <div className="shrink-0 border-b border-white/10 bg-[#101520] px-3 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Inbox className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+            <span className="truncate whitespace-nowrap text-[12px] font-semibold text-zinc-100">
+              Attention Queue
             </span>
-          )}
-          {snoozedCount > 0 && (
-            <span className="text-[10px] text-zinc-400">
-              {snoozedCount} snoozed
+            <span className="shrink-0 rounded-full border border-white/12 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-zinc-300">
+              {items.length}
             </span>
-          )}
-        </div>
+            {activeWatches > 0 && (
+              <span
+                data-testid="drawer-active-watches"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-emerald-400/30 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-emerald-200"
+              >
+                <Eye className="h-2.5 w-2.5 shrink-0" />
+                {activeWatches} watching
+              </span>
+            )}
+          </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {onToggleFlowAutoAdvance && (
-            <button
-              type="button"
-              data-testid="attention-flow-toggle"
-              aria-pressed={flowEnabled}
-              disabled={flowBusy}
-              onClick={handleToggleFlow}
-              title="Flow Mode: automatically jump Orca to the next queued thread right after you send a reply"
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${
-                flowEnabled
-                  ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
-                  : "border-white/12 bg-white/[0.04] text-zinc-400 hover:bg-white/[0.1] hover:text-zinc-200"
-              }`}
-            >
-              <FastForward className="h-3 w-3" />
-              Auto-next
-            </button>
-          )}
-          {onWatchOrca && (
-            <button
-              type="button"
-              disabled={watchingBusy}
-              onClick={handleWatch}
-              title={
-                isFocusedOnOrca
-                  ? "Watch the currently focused Orca terminal for completion"
-                  : "Watch the active Orca terminal for completion"
-              }
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${
-                isFocusedOnOrca
-                  ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
-                  : "border-white/12 bg-white/[0.05] text-zinc-200 hover:bg-white/[0.12]"
-              }`}
-            >
-              <Eye className="h-3 w-3" />
-              {watchingBusy ? "Arming…" : "Watch Orca"}
-            </button>
-          )}
           <button
             type="button"
             aria-label="Close Attention Queue"
             onClick={onClose}
-            className="rounded-md p-1 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+            className="shrink-0 rounded-md p-1 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
           >
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        {(onFocusNext || onToggleFlowAutoAdvance || onWatchOrca || snoozedCount > 0) && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {onFocusNext && items.length > 0 && (() => {
+              const hasFocusable = items.some(canDirectlyFocusAttentionItem);
+              return (
+                <button
+                  type="button"
+                  data-testid="attention-next-btn"
+                  disabled={nextBusy || !hasFocusable}
+                  onClick={handleFocusNext}
+                  title={
+                    hasFocusable
+                      ? `Jump to the next highest-priority item${nextHotkeyLabel ? ` (${nextHotkeyLabel})` : ""}`
+                      : "Folder workspace chats can't be auto-focused via Orca CLI yet — click Open Orca to switch in the sidebar"
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-white/90 px-2 py-1 text-[10.5px] font-semibold text-zinc-950 transition hover:bg-white disabled:opacity-50"
+                >
+                  <ArrowUpRight className="h-3 w-3 shrink-0" />
+                  <span>{nextBusy ? "Jumping…" : "Next"}</span>
+                  {hasFocusable && nextHotkeyLabel && (
+                    <kbd className="rounded bg-black/15 px-1 py-[1px] font-mono text-[9px] font-semibold text-zinc-800">
+                      {nextHotkeyLabel}
+                    </kbd>
+                  )}
+                </button>
+              );
+            })()}
+            {onToggleFlowAutoAdvance && (
+              <button
+                type="button"
+                data-testid="attention-flow-toggle"
+                aria-pressed={flowEnabled}
+                disabled={flowBusy}
+                onClick={handleToggleFlow}
+                title={flowTooltip}
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${
+                  flowEnabled
+                    ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
+                    : "border-white/12 bg-white/[0.04] text-zinc-400 hover:bg-white/[0.1] hover:text-zinc-200"
+                }`}
+              >
+                <FastForward className="h-3 w-3 shrink-0" />
+                <span>{flowAppLabel ? `Auto-next · ${flowAppLabel}` : "Auto-next"}</span>
+              </button>
+            )}
+            {onWatchOrca && (
+              <button
+                type="button"
+                disabled={watchingBusy}
+                onClick={handleWatch}
+                title={
+                  isFocusedOnOrca
+                    ? "Watch the currently focused Orca terminal for completion"
+                    : "Watch the active Orca terminal for completion"
+                }
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${
+                  isFocusedOnOrca
+                    ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
+                    : "border-white/12 bg-white/[0.05] text-zinc-200 hover:bg-white/[0.12]"
+                }`}
+              >
+                <Eye className="h-3 w-3 shrink-0" />
+                <span>{watchingBusy ? "Arming…" : "Watch Orca"}</span>
+              </button>
+            )}
+            {snoozedCount > 0 && (
+              <span className="ml-auto whitespace-nowrap text-[10px] text-zinc-400">
+                {snoozedCount} snoozed
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Optional source filter strip when multiple producers are queued */}
@@ -485,6 +480,9 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
             <p className="mt-1 max-w-[260px] text-[11px] leading-relaxed text-zinc-400">
               Finished Orca threads, approval prompts, and items pushed by
               agents or scripts will appear here ordered by priority.
+              {nextHotkeyLabel
+                ? ` Press ${nextHotkeyLabel} anytime to jump to the next item.`
+                : ""}
             </p>
             {onWatchOrca && (
               <button
@@ -504,7 +502,6 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
               key={item.id}
               item={item}
               onFocusItem={onFocusItem}
-              onReplyItem={onReplyItem}
               onSnoozeItem={onSnoozeItem}
               onDismissItem={onDismissItem}
             />

@@ -34,10 +34,11 @@ pub const MAX_LIVE_SINGLE_WORD_BACKSPACES: usize = 40;
 pub const MAX_FINAL_BACKSPACES: usize = 40;
 pub const MAX_FINAL_SINGLE_WORD_BACKSPACES: usize = 48;
 /// Upper bound for primary-model (`pause_polish` / final stop) in-clause repair when streaming
-/// `small.en` misheard a multi-word opening span (`>= 2` words) inside an uncompleted clause
-/// while `>= 4` words and `>= 50%` of the clause still match in order. Still strictly bounded by
-/// `locked_prefix_chars` so completed sentences (`. `, `? `, `! `) are never crossed.
-pub const MAX_FINAL_CLAUSE_BACKSPACES: usize = 80;
+/// `small.en` misheard a multi-word opening span (`>= 2` words) or interior word inside an
+/// uncompleted clause while `>= 4` words and `>= 50%` of the clause still match in order.
+/// Still strictly bounded by `locked_prefix_chars` so completed sentences (`. `, `? `, `! `)
+/// are never crossed.
+pub const MAX_FINAL_CLAUSE_BACKSPACES: usize = 140;
 
 /// Peak amplitude above quiet room/electronics floor (~0.002-0.009) indicating speech onset.
 pub const SPEECH_ONSET_PEAK: f32 = 0.015;
@@ -2295,6 +2296,8 @@ impl LiveDictationEngine {
             let rollover_pause_threshold = if active_window_len
                 >= SENTENCE_PAUSE_ROLLOVER_MIN_WINDOW_SAMPLES
                 && ended_with_sentence_punct
+                && (!self.dual_model
+                    || self.last_pause_polished_speech_sample >= self.last_speech_sample)
             {
                 SENTENCE_PAUSE_ROLLOVER_SILENCE_SAMPLES
             } else if active_window_len >= PAUSE_ROLLOVER_LONG_WINDOW_THRESHOLD {
@@ -5717,7 +5720,9 @@ mod tests {
                 .collect()
         };
 
-        // Case A: >= 8s active window ending with terminal punctuation '.' rolls cleanly on a 1.3s pause.
+        // Case A: >= 8s active window ending with terminal punctuation '.' rolls cleanly on a 1.3s
+        // pause once dual-model pause-polish has finished (so fast rollover never freezes raw
+        // unpolished `small.en` text before `large-v3-turbo` runs).
         let mut completed = LiveDictationEngine::new(true);
         let mut pcm = speech_wave(16_000 * 9);
         assert!(completed.slice_window_from(0, &pcm).is_some());
@@ -5729,6 +5734,10 @@ mod tests {
             .plan_pass(pcm.len(), "This is a completed first sentence.")
             .expect("pass 2");
         completed.commit_pass(&p2, true);
+        let polish = completed
+            .plan_pause_polish_diff("This is a completed first sentence.")
+            .expect("pause polish");
+        completed.commit_pause_polish(&polish, true);
         assert!(completed.last_transcript.ends_with('.'));
         assert!(!completed.typed_text.trim().is_empty());
 
@@ -6414,5 +6423,44 @@ mod tests {
             ),
             "Okay, let's use the agent workflow then. Let's use whatever is already in main."
         );
+    }
+
+    #[test]
+    fn dual_model_pause_polish_repairs_long_unrolled_sentence_and_defers_short_sentence_rollover() {
+        let mut engine = LiveDictationEngine::new(true);
+        let speech_10s = vec![0.05f32; 16_000 * 10];
+        assert!(engine.slice_window(&speech_10s).is_some());
+        let streamed = "Those are auto next feature also work on different IDs and agent workloads, like Antigravity and Glod and End?";
+        for i in 1..=2usize {
+            let p = engine
+                .plan_pass(16_000 * 10 + i * 2_000, streamed)
+                .expect("streaming pass");
+            engine.commit_pass(&p, true);
+        }
+        assert!(engine.typed_text.starts_with("Those are auto next"));
+
+        // Before `large-v3-turbo` pause-polish has run, a 1.3s pause + resume must NOT trigger
+        // `SENTENCE_PAUSE_ROLLOVER_SILENCE_SAMPLES` (1.2s) and freeze raw `small.en` mistakes.
+        let mut pcm_short_pause = speech_10s.clone();
+        pcm_short_pause.extend(vec![0.0f32; 20_800]); // 1.3s pause (> 1.2s, < 2.0s)
+        pcm_short_pause.extend(vec![0.05f32; 8_000]); // 0.5s resumed speech
+        assert!(engine.slice_window(&pcm_short_pause).is_some());
+        assert!(
+            engine.rollover_events.is_empty(),
+            "dual-model unpolished sentence must not roll over at 1.2s before pause-polish runs"
+        );
+
+        // When `large-v3-turbo` pause-polish runs on the 110-char sentence, it repairs both
+        // the opening ("Those are" -> "Does our") and tail ("Glod and End?" -> "Claude and...").
+        let polished = "Does our auto-next feature also work on different IDs and agent workloads, like Antigravity and Claude and ChatGPT?";
+        let polish_plan = engine
+            .plan_pause_polish_diff(polished)
+            .expect("pause-polish should plan long single-sentence repair");
+        assert!(
+            polish_plan.delta.is_some(),
+            "110-char single-clause polish must not be blocked by backspace cap"
+        );
+        engine.commit_pause_polish(&polish_plan, true);
+        assert_eq!(engine.typed_text, polished);
     }
 }

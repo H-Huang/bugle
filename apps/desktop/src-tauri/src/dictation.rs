@@ -420,6 +420,28 @@ pub(crate) fn build_active_whisper_prompt(
     (prompt, screen_terms)
 }
 
+/// Builds the zero-latency deterministic post-processing pipeline for dictation by layering
+/// user-pinned `custom_vocabulary` first, followed by auto-learned personal terms, active
+/// window/screen terms, and unambiguous built-in developer/AI proper nouns (`ChatGPT`, `Claude`,
+/// `GitLab`, `Antigravity`, `TypeScript`, etc.) without adding Whisper `initial_prompt` latency.
+pub(crate) fn build_active_text_pipeline(
+    state: &AppState,
+    stt_cfg: &SttConfig,
+    screen_terms: &[String],
+) -> dictation_core::DictationTextPipeline {
+    let learned_terms = if stt_cfg.auto_learn_vocabulary {
+        state.voice_dataset.top_learned_terms(24)
+    } else {
+        Vec::new()
+    };
+    dictation_core::DictationTextPipeline::with_context_vocabulary(
+        stt_cfg.remove_filler_words,
+        &stt_cfg.custom_vocabulary,
+        &learned_terms,
+        screen_terms,
+    )
+}
+
 /// Confidence-gated few-shot LLM polish for low-confidence accented/ambiguous utterances.
 /// Pays 0 ms on clean passes (`avg_token_prob >= 0.68 && min_token_prob >= 0.35`) and always
 /// falls back cleanly to `raw_text` on timeout, error, or excessive rewrite divergence.
@@ -819,7 +841,7 @@ pub(crate) fn maybe_start_live_dictation(
     )));
     let last_infer_ms = Arc::new(Mutex::new(None::<f64>));
     let last_model_id = Arc::new(Mutex::new(None::<String>));
-    let (built_prompt, _) = build_active_whisper_prompt(state, &stt_cfg);
+    let (built_prompt, initial_screen_terms) = build_active_whisper_prompt(state, &stt_cfg);
     let initial_prompt = Arc::new(Mutex::new(built_prompt));
 
     let st = state.clone();
@@ -904,10 +926,8 @@ pub(crate) fn maybe_start_live_dictation(
         let mut current_context_key = initial_context_key;
         let mut current_meta = initial_meta;
         let mut current_card_id = card_id_clone.lock().clone();
-        let text_pipeline = dictation_core::DictationTextPipeline::new(
-            stt_cfg.remove_filler_words,
-            &stt_cfg.custom_vocabulary,
-        );
+        let mut text_pipeline =
+            build_active_text_pipeline(&st, &stt_cfg, &initial_screen_terms);
         // Tracks when the previous active streaming pass ended so we can detect >1s inter-pass
         // stalls during continuous speech (reset whenever the loop intentionally parks idle,
         // pauses for HUD focus, or switches contexts).
@@ -1522,8 +1542,11 @@ pub(crate) fn maybe_start_live_dictation(
                         if let Some(c) = updated {
                             let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
                         }
-                        let (refreshed_prompt, _) = build_active_whisper_prompt(&st, &stt_cfg);
+                        let (refreshed_prompt, refreshed_screen_terms) =
+                            build_active_whisper_prompt(&st, &stt_cfg);
                         *initial_prompt_clone.lock() = refreshed_prompt;
+                        text_pipeline =
+                            build_active_text_pipeline(&st, &stt_cfg, &refreshed_screen_terms);
                     }
                     LiveContextTransition::SwitchContext => {
                     let next_display = format_window_context_display(&latest_win);
@@ -2003,8 +2026,11 @@ pub(crate) fn maybe_start_live_dictation(
                     *target_pid_clone.lock() = current_pid;
                     *target_app_name_clone.lock() = current_display.clone();
                     *target_context_key_clone.lock() = current_context_key.clone();
-                    let (refreshed_prompt, _) = build_active_whisper_prompt(&st, &stt_cfg);
+                    let (refreshed_prompt, refreshed_screen_terms) =
+                        build_active_whisper_prompt(&st, &stt_cfg);
                     *initial_prompt_clone.lock() = refreshed_prompt;
+                    text_pipeline =
+                        build_active_text_pipeline(&st, &stt_cfg, &refreshed_screen_terms);
 
                     if mode_changed {
                         let msg = if next_dictates {
@@ -2060,12 +2086,10 @@ pub(crate) fn maybe_start_live_dictation(
                     )
                     .await;
                     if delivered {
-                        if adapters::orca::is_orca_app(&current_win) {
-                            crate::attention::maybe_auto_advance_after_orca_submit(
-                                st.clone(),
-                                current_win.context_key.clone(),
-                            );
-                        }
+                        crate::attention::maybe_auto_advance_within_app_after_submit(
+                            st.clone(),
+                            current_win.clone(),
+                        );
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
                         cancel_pending_turn_eval(&mut pending_turn_eval);
@@ -2805,12 +2829,10 @@ pub(crate) fn maybe_start_live_dictation(
                     )
                     .await;
                     if delivered {
-                        if adapters::orca::is_orca_app(&current_win) {
-                            crate::attention::maybe_auto_advance_after_orca_submit(
-                                st.clone(),
-                                current_win.context_key.clone(),
-                            );
-                        }
+                        crate::attention::maybe_auto_advance_within_app_after_submit(
+                            st.clone(),
+                            current_win.clone(),
+                        );
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
                         cancel_pending_turn_eval(&mut pending_turn_eval);
@@ -2888,12 +2910,10 @@ pub(crate) fn maybe_start_live_dictation(
                     )
                     .await;
                     if delivered {
-                        if adapters::orca::is_orca_app(&current_win) {
-                            crate::attention::maybe_auto_advance_after_orca_submit(
-                                st.clone(),
-                                current_win.context_key.clone(),
-                            );
-                        }
+                        crate::attention::maybe_auto_advance_within_app_after_submit(
+                            st.clone(),
+                            current_win.clone(),
+                        );
                         let final_submitted = if !engine.typed_text.trim().is_empty() {
                             engine.typed_text.trim().to_string()
                         } else {
@@ -4809,12 +4829,10 @@ pub(crate) fn maybe_start_live_dictation(
                                         )
                                         .await;
                                         if delivered {
-                                            if adapters::orca::is_orca_app(&current_win) {
-                                                crate::attention::maybe_auto_advance_after_orca_submit(
-                                                    st.clone(),
-                                                    current_win.context_key.clone(),
-                                                );
-                                            }
+                                            crate::attention::maybe_auto_advance_within_app_after_submit(
+                                                st.clone(),
+                                                current_win.clone(),
+                                            );
                                             last_injected_at = Some(std::time::Instant::now());
                                             last_word_injected_at = None;
                                             auto_fsm.reset_external_episode();
@@ -7626,10 +7644,6 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
 
         let stt_cfg = state.settings.read().stt.clone();
         let is_local_whisper = stt_cfg.provider == SttProviderKind::LocalWhisper;
-        let text_pipeline = dictation_core::DictationTextPipeline::new(
-            stt_cfg.remove_filler_words,
-            &stt_cfg.custom_vocabulary,
-        );
 
         // Adaptive stop-tail capture (max 250 ms):
         // Prevents clipping the final syllable when the user releases the hotkey right as they
@@ -7894,6 +7908,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
         };
 
         let (fresh_prompt, screen_terms) = build_active_whisper_prompt(&state, &stt_cfg);
+        let text_pipeline = build_active_text_pipeline(&state, &stt_cfg, &screen_terms);
         let active_initial_prompt = finished_live
             .as_ref()
             .and_then(|f| f.10.clone())

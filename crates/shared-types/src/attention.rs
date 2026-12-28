@@ -59,24 +59,6 @@ pub enum AttentionFocusTarget {
     },
 }
 
-/// Optional safe programmatic reply target (otherwise UI offers `Jump & Talk`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum AttentionReplyTarget {
-    #[serde(rename_all = "camelCase")]
-    AdapterReply {
-        adapter_id: String,
-        #[serde(default)]
-        payload: serde_json::Value,
-    },
-    #[serde(rename_all = "camelCase")]
-    Callback {
-        action_id: String,
-        #[serde(default)]
-        payload: serde_json::Value,
-    },
-}
-
 /// Matches against Bugle's live `ActiveWindowInfo` so switching to the target auto-clears it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +69,8 @@ pub struct AttentionAutoResolve {
     pub url_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title_contains: Option<String>,
 }
 
 impl AttentionAutoResolve {
@@ -142,6 +126,23 @@ impl AttentionAutoResolve {
             }
         }
 
+        if let Some(wanted_title) = self
+            .window_title_contains
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            has_rule = true;
+            let actual = win.window_title.trim();
+            if actual.is_empty()
+                || !actual
+                    .to_ascii_lowercase()
+                    .contains(&wanted_title.to_ascii_lowercase())
+            {
+                return false;
+            }
+        }
+
         has_rule
     }
 }
@@ -161,8 +162,6 @@ pub struct AttentionItem {
     pub subtitle: Option<String>,
     pub preview: String,
     pub focus_target: AttentionFocusTarget,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_target: Option<AttentionReplyTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_resolve: Option<AttentionAutoResolve>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,8 +193,6 @@ pub struct PushAttentionItemRequest {
     pub preview: String,
     pub focus_target: AttentionFocusTarget,
     #[serde(default)]
-    pub reply_target: Option<AttentionReplyTarget>,
-    #[serde(default)]
     pub auto_resolve: Option<AttentionAutoResolve>,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
@@ -212,7 +209,15 @@ pub struct AttentionQueueSnapshot {
     #[serde(default)]
     pub flow_auto_advance: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_auto_advance_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_auto_advance_disabled_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_auto_advanced_title: Option<String>,
+    #[serde(default)]
+    pub last_auto_advance_was_automatic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_flow_toggle_notice: Option<String>,
 }
 
 /// Only allow safe web and known desktop app deep-link schemes (never `file://`, `javascript:`, etc.).
@@ -326,7 +331,6 @@ pub fn sanitize_attention_request(
         subtitle,
         preview,
         focus_target: req.focus_target,
-        reply_target: req.reply_target,
         auto_resolve: req.auto_resolve,
         snoozed_until: None,
         created_at: now,
@@ -444,8 +448,12 @@ impl AttentionQueueState {
             total_count,
             snoozed_count,
             active_watches,
-            flow_auto_advance: false,
+            flow_auto_advance: true,
+            flow_auto_advance_app: None,
+            flow_auto_advance_disabled_apps: Vec::new(),
             last_auto_advanced_title: None,
+            last_auto_advance_was_automatic: false,
+            last_flow_toggle_notice: None,
         }
     }
 }
@@ -471,11 +479,11 @@ mod tests {
             focus_target: AttentionFocusTarget::OpenUrl {
                 url: "https://github.com/org/repo/pull/42".to_string(),
             },
-            reply_target: None,
             auto_resolve: Some(AttentionAutoResolve {
                 context_key_prefix: Some("orca:wt-1|pane:p1".to_string()),
                 url_prefix: None,
                 app_name: None,
+                window_title_contains: None,
             }),
             ttl_secs: Some(3600),
         }
@@ -547,5 +555,29 @@ mod tests {
         assert!(!is_safe_attention_url("file:///etc/passwd"));
         assert!(!is_safe_attention_url("javascript:alert(1)"));
         assert!(!is_safe_attention_url("https://evil.com/\nfoo"));
+    }
+
+    #[test]
+    fn auto_resolve_with_window_title_only_clears_matching_sibling_window() {
+        let rule = AttentionAutoResolve {
+            context_key_prefix: None,
+            url_prefix: None,
+            app_name: Some("Antigravity".to_string()),
+            window_title_contains: Some("billing-service".to_string()),
+        };
+
+        let other_win = ActiveWindowInfo {
+            app_name: "Antigravity".to_string(),
+            window_title: "computer-hud — Antigravity".to_string(),
+            ..Default::default()
+        };
+        assert!(!rule.matches_window(&other_win));
+
+        let target_win = ActiveWindowInfo {
+            app_name: "Antigravity".to_string(),
+            window_title: "billing-service — Antigravity".to_string(),
+            ..Default::default()
+        };
+        assert!(rule.matches_window(&target_win));
     }
 }

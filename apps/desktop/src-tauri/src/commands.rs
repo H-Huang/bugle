@@ -3528,8 +3528,9 @@ pub(crate) fn list_attention_items(
 pub(crate) fn set_attention_flow_mode(
     state: State<'_, AppState>,
     enabled: bool,
+    app_scope: Option<String>,
 ) -> shared_types::AttentionQueueSnapshot {
-    crate::attention::set_flow_auto_advance_impl(state.inner(), enabled)
+    crate::attention::set_flow_auto_advance_impl(state.inner(), enabled, app_scope)
 }
 
 #[tauri::command]
@@ -3556,12 +3557,10 @@ pub(crate) async fn focus_attention_item(
 }
 
 #[tauri::command]
-pub(crate) async fn reply_attention_item(
+pub(crate) async fn focus_next_attention_item(
     state: State<'_, AppState>,
-    id: String,
-    text: String,
-) -> Result<crate::attention::AttentionReplyResult, String> {
-    crate::attention::reply_attention_item_impl(state.inner(), &id, &text).await
+) -> Result<Option<shared_types::AttentionItem>, String> {
+    crate::attention::focus_next_attention_item_impl(state.inner()).await
 }
 
 #[tauri::command]

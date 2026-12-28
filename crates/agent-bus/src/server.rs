@@ -2348,7 +2348,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 AttentionFocusTarget::FocusWindow {
                     app_name: app.to_string(),
                     pid: None,
-                    window_title_contains,
+                    window_title_contains: window_title_contains.clone(),
                 }
             } else {
                 return Err(json!({
@@ -2379,6 +2379,11 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     url_prefix: auto_resolve_url,
                     app_name: if url.is_none() {
                         app_name.map(ToString::to_string)
+                    } else {
+                        None
+                    },
+                    window_title_contains: if url.is_none() {
+                        window_title_contains
                     } else {
                         None
                     },
@@ -2413,7 +2418,6 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     .map(ToString::to_string),
                 preview: preview.to_string(),
                 focus_target,
-                reply_target: None,
                 auto_resolve,
                 ttl_secs: args.get("ttlSecs").and_then(|v| v.as_u64()),
             };

@@ -32,7 +32,6 @@ import type {
   AppSettings,
   AttentionItem,
   AttentionQueueSnapshot,
-  AttentionReplyResult,
   AudioInputDeviceInfo,
   BootstrapState,
   CallInspectLens,
@@ -684,16 +683,19 @@ export const api = {
     }),
   listAttentionItems: () =>
     invoke<AttentionQueueSnapshot>("list_attention_items"),
-  setAttentionFlowMode: (enabled: boolean) =>
-    invoke<AttentionQueueSnapshot>("set_attention_flow_mode", { enabled }),
+  setAttentionFlowMode: (enabled: boolean, appScope?: string | null) =>
+    invoke<AttentionQueueSnapshot>("set_attention_flow_mode", {
+      enabled,
+      appScope: appScope ?? null,
+    }),
   watchCurrentOrcaThread: () =>
     invoke<AttentionQueueSnapshot>("watch_current_orca_thread"),
   pushAttentionItem: (request: PushAttentionItemRequest) =>
     invoke<AttentionItem>("push_attention_item", { request }),
   focusAttentionItem: (id: string) =>
     invoke<boolean>("focus_attention_item", { id }),
-  replyAttentionItem: (id: string, text: string) =>
-    invoke<AttentionReplyResult>("reply_attention_item", { id, text }),
+  focusNextAttentionItem: () =>
+    invoke<AttentionItem | null>("focus_next_attention_item"),
   snoozeAttentionItem: (id: string, durationSecs?: number) =>
     invoke<boolean>("snooze_attention_item", {
       id,

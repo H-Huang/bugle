@@ -135,6 +135,7 @@ extern "C" {
         locale_id: *const c_char,
     ) -> *mut c_char;
     fn hud_macos_activate_pid(target_pid: i32) -> bool;
+    fn hud_macos_focus_window_by_title(target_pid: i32, title_contains: *const c_char) -> bool;
     fn hud_macos_paste_to_pid(target_pid: i32, press_enter: bool) -> bool;
     fn hud_macos_click_point(
         target_pid: i32,
@@ -769,6 +770,21 @@ pub fn macos_activate_pid(target_pid: i32) -> bool {
         return false;
     }
     unsafe { hud_macos_activate_pid(target_pid) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_focus_window_by_title(target_pid: i32, title_contains: &str) -> bool {
+    if target_pid <= 0 {
+        return false;
+    }
+    let trimmed = title_contains.trim();
+    if trimmed.is_empty() {
+        return macos_activate_pid(target_pid);
+    }
+    let Ok(c_title) = CString::new(trimmed) else {
+        return false;
+    };
+    unsafe { hud_macos_focus_window_by_title(target_pid, c_title.as_ptr()) }
 }
 
 #[cfg(target_os = "macos")]

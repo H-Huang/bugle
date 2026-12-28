@@ -162,6 +162,8 @@ fn default_hotkeys_all_parse_as_valid_shortcuts() {
         hk.flag_issue.as_str(),
         hk.toggle_stealth.as_str(),
         hk.toggle_voice_mute.as_str(),
+        hk.next_attention_item.as_str(),
+        hk.toggle_auto_next.as_str(),
     ] {
         assert!(
             spec.parse::<Shortcut>().is_ok(),

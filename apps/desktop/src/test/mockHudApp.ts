@@ -245,7 +245,7 @@ export const mockApi = {
   watchCurrentOrcaThread: vi.fn(),
   pushAttentionItem: vi.fn(),
   focusAttentionItem: vi.fn(),
-  replyAttentionItem: vi.fn(),
+  focusNextAttentionItem: vi.fn(),
   snoozeAttentionItem: vi.fn(),
   dismissAttentionItem: vi.fn(),
   onUpdateProgress: vi.fn(),
@@ -706,13 +706,16 @@ export function resetHudAppMocks() {
     activeWatches: 0,
     flowAutoAdvance: true,
   });
-  mockApi.setAttentionFlowMode.mockImplementation(async (enabled: boolean) => ({
-    items: [],
-    totalCount: 0,
-    snoozedCount: 0,
-    activeWatches: 0,
-    flowAutoAdvance: enabled,
-  }));
+  mockApi.setAttentionFlowMode.mockImplementation(
+    async (enabled: boolean, appScope?: string | null) => ({
+      items: [],
+      totalCount: 0,
+      snoozedCount: 0,
+      activeWatches: 0,
+      flowAutoAdvance: enabled,
+      flowAutoAdvanceApp: appScope ?? null,
+    })
+  );
   mockApi.watchCurrentOrcaThread.mockResolvedValue({
     items: [],
     totalCount: 0,
@@ -721,11 +724,7 @@ export function resetHudAppMocks() {
     flowAutoAdvance: true,
   });
   mockApi.focusAttentionItem.mockResolvedValue(true);
-  mockApi.replyAttentionItem.mockResolvedValue({
-    delivered: true,
-    blocked: false,
-    message: "Reply sent and thread watcher re-armed.",
-  });
+  mockApi.focusNextAttentionItem.mockResolvedValue(null);
   mockApi.snoozeAttentionItem.mockResolvedValue(true);
   mockApi.dismissAttentionItem.mockResolvedValue(true);
   mockApi.getOwnerVoiceprintStatus.mockResolvedValue({

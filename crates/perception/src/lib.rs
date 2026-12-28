@@ -73,7 +73,7 @@ pub use process_tree::{
 pub use platform_window::{
     activate_app_by_pid, check_permissions, configure_anchor_window, configure_hud_window,
     copy_png_to_clipboard, copy_text_to_clipboard_native,
-    copy_text_to_clipboard_transient_native, paste_into_focused_app,
+    copy_text_to_clipboard_transient_native, focus_app_window_by_title, paste_into_focused_app,
     press_submit_key_in_app, register_hud_dock_icon_png, replace_tail_in_focused_app,
     request_permission, seconds_since_last_user_input, show_anchor_window_without_focus,
     type_text_into_focused_app, verify_hud_stealth,

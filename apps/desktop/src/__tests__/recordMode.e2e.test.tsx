@@ -1102,4 +1102,218 @@ describe("Record Mode End-to-End UI Workflows", () => {
     expect(returnedViewport.scrollTop).toBe(960);
     expect(screen.queryByTestId("transcript-jump-to-latest")).not.toBeInTheDocument();
   });
+
+  it("auto-collapses Conversation history in Transcript mode while keeping live dictation visible", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    // Emit a completed conversation card while in Transcript mode
+    emitHudEvent({
+      type: "cardUpserted",
+      data: {
+        id: "card-conv-1",
+        title: "Record · Quick Answer",
+        markdown: "Latency dropped after enabling pipelining.",
+        source: "call:ask",
+        status: "done",
+        createdAt: isoAt(10_000),
+        updatedAt: isoAt(10_000),
+        actions: [],
+      },
+    });
+
+    // Conversation pane starts collapsed by default so Transcript owns full height
+    const convPane = await screen.findByTestId("transcript-conversation-pane");
+    expect(convPane.className).toContain("shrink-0");
+    expect(convPane.className).not.toContain("flex-1");
+    expect(
+      screen.queryByText(/Latency dropped after enabling pipelining\./i)
+    ).not.toBeInTheDocument();
+
+    // Transcript root remains flex-1 (dominant height) rather than capped at max-h-[48%]
+    const drawerRoot = screen.getByTestId("transcript-drawer-root");
+    expect(drawerRoot.className).toContain("flex-1");
+    expect(drawerRoot.className).not.toContain("max-h-[48%]");
+
+    // Active live dictation stays pinned and visible even while history is collapsed
+    emitHudEvent({
+      type: "cardUpserted",
+      data: {
+        id: "card-live-dictation-1",
+        title: "Dictating to Orca",
+        markdown: "Ship the queue shortcut fix",
+        source: "live-dictation",
+        status: "streaming",
+        createdAt: isoAt(12_000),
+        updatedAt: isoAt(12_000),
+        actions: [],
+      },
+    });
+    expect(
+      await screen.findByTestId("docked-live-dictation-pane")
+    ).toHaveTextContent(/Ship the queue shortcut fix/i);
+    expect(
+      screen.queryByText(/Latency dropped after enabling pipelining\./i)
+    ).not.toBeInTheDocument();
+
+    // Clicking header expands to compact Conversation strip (26%), then 48%, then back to 26%, then collapses
+    await user.click(
+      screen.getByRole("button", { name: "Show conversation pane" })
+    );
+    await screen.findByText(/Latency dropped after enabling pipelining\./i);
+    expect(convPane.className).toContain("max-h-[26%]");
+
+    await user.click(
+      screen.getByRole("button", { name: "Expand conversation pane" })
+    );
+    expect(convPane.className).toContain("max-h-[48%]");
+    await user.click(
+      screen.getByRole("button", { name: "Compact conversation pane" })
+    );
+    expect(convPane.className).toContain("max-h-[26%]");
+
+    await user.click(
+      screen.getByRole("button", { name: "Collapse conversation pane" })
+    );
+    expect(
+      screen.queryByText(/Latency dropped after enabling pipelining\./i)
+    ).not.toBeInTheDocument();
+
+    // Switching to Queue mode also auto-collapses Activity Log history while keeping live dictation pinned
+    await user.click(screen.getByTestId("rail-attention-queue-btn"));
+    await screen.findByTestId("attention-queue-drawer");
+    expect(
+      await screen.findByTestId("docked-live-dictation-pane")
+    ).toHaveTextContent(/Ship the queue shortcut fix/i);
+    expect(screen.getByTestId("queue-activity-pane")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Latency dropped after enabling pipelining\./i)
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Show activity log" }));
+    await screen.findByText(/Latency dropped after enabling pipelining\./i);
+  });
+
+  it("enforces mutually exclusive Transcript and Queue panes and shows the Activity Log when both are off", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    // Seed a card so the full Activity Log feed is clearly observable when both panes are off
+    emitHudEvent({
+      type: "cardUpserted",
+      data: {
+        id: "card-activity-1",
+        title: "Activity Check",
+        markdown: "Full activity log entry visible.",
+        source: "ask",
+        status: "done",
+        createdAt: isoAt(15_000),
+        updatedAt: isoAt(15_000),
+        actions: [],
+      },
+    });
+
+    const transcriptBtn = screen.getByRole("button", { name: /Transcript tool/i });
+    const queueBtn = screen.getByTestId("rail-attention-queue-btn");
+
+    // 1. Starts with only Transcript active
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+
+    // 2. Activating Queue turns Transcript off so only Queue is active
+    await user.click(queueBtn);
+    await screen.findByTestId("attention-queue-drawer");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "true");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+
+    // 3. Turning Queue off leaves BOTH panes off and reveals the full Activity Log
+    await user.click(queueBtn);
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    await screen.findByText(/Full activity log entry visible\./i);
+
+    // 4. Turning Transcript on from Activity Log activates only Transcript
+    await user.click(transcriptBtn);
+    await screen.findByTestId("record-transcript-viewport");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+
+    // 5. Turning Transcript off reveals the full Activity Log again
+    await user.click(transcriptBtn);
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    await screen.findByText(/Full activity log entry visible\./i);
+
+    // 6. Direct switch Queue -> Transcript in a single click keeps only Transcript active
+    await user.click(queueBtn);
+    await screen.findByTestId("attention-queue-drawer");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "true");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+
+    await user.click(transcriptBtn);
+    await screen.findByTestId("record-transcript-viewport");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+  });
+
+  it("keeps the top attention banner hidden when Queue mode is off while showing the left rail count badge", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    emitHudEvent({
+      type: "attentionQueueUpdated",
+      data: {
+        items: [
+          {
+            id: "attn-banner-off-1",
+            dedupeKey: "orca:term-banner-off-1",
+            sourceId: "orca",
+            sourceLabel: "Orca",
+            priority: "blocked",
+            reason: "Needs approval",
+            title: "Claude Code",
+            subtitle: "computer-hud · main",
+            preview: "Waiting on bash approval.",
+            focusTarget: {
+              kind: "adapterTarget",
+              adapterId: "orca",
+              payload: { handle: "term-banner-off-1" },
+            },
+            autoResolve: { contextKeyPrefix: "orca:wt-1" },
+            snoozedUntil: null,
+            createdAt: isoAt(20_000),
+            updatedAt: isoAt(20_000),
+            expiresAt: null,
+          },
+        ],
+        totalCount: 1,
+        snoozedCount: 0,
+        activeWatches: 1,
+      },
+    });
+
+    // Left rail badge reflects the pending item, but no top banner interrupts Transcript view
+    expect(await screen.findByTestId("rail-attention-count-badge")).toHaveTextContent("1");
+    expect(screen.queryByTestId("attention-queue-strip")).not.toBeInTheDocument();
+
+    // Turning Transcript off to show Activity Log still keeps the top banner hidden
+    await user.click(screen.getByRole("button", { name: /Transcript tool/i }));
+    expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    expect(screen.getByTestId("rail-attention-count-badge")).toHaveTextContent("1");
+    expect(screen.queryByTestId("attention-queue-strip")).not.toBeInTheDocument();
+
+    // Opening Queue mode reveals the item inside the Queue drawer
+    await user.click(screen.getByTestId("rail-attention-queue-btn"));
+    const drawer = await screen.findByTestId("attention-queue-drawer");
+    expect(drawer).toHaveTextContent(/Waiting on bash approval\./i);
+    expect(screen.queryByTestId("attention-queue-strip")).not.toBeInTheDocument();
+  });
 });
