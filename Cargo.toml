@@ -24,8 +24,8 @@ edition = "2021"
 license = "MIT"
 authors = ["Bugle Contributors"]
 description = "Local-first floating desktop HUD for screen memory, hands-free voice typing, on-device explanations, and coding agent MCP integration."
-repository = "https://github.com/H-Huang/computer-hud"
-homepage = "https://h-huang.github.io/computer-hud/"
+repository = "https://github.com/H-Huang/bugle"
+homepage = "https://h-huang.github.io/bugle/"
 readme = "README.md"
 
 [workspace.dependencies]

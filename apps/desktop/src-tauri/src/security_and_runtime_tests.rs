@@ -262,7 +262,7 @@ fn privacy_redaction_strips_all_sensitive_fields_for_blocked_apps_urls_and_incog
     let clean_in = sample_window(
         "Cursor",
         "lib.rs — computer-hud",
-        Some("https://github.com/H-Huang/computer-hud"),
+        Some("https://github.com/H-Huang/bugle"),
     );
     let (clean_out, clean_reason) = scrub_window_if_redacted(clean_in.clone(), &privacy);
     assert!(clean_reason.is_none());

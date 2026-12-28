@@ -34,17 +34,17 @@ Captured context is also tiered by lifetime so recall stays instant (`<5 ms`) wi
 
 | You are focused on… | Mode activated | Destination surface |
 | --- | --- | --- |
-| **Any editable app** *(Orca, Cursor, Claude, Slack, browser)* | External Voice Type | Types directly where your cursor is ([5. Turn & Submit](/computer-hud/guide/guides/auto-submit-and-keywords/)) |
+| **Any editable app** *(Orca, Cursor, Claude, Slack, browser)* | External Voice Type | Types directly where your cursor is ([5. Turn & Submit](/bugle/guide/guides/auto-submit-and-keywords/)) |
 | **HUD Chat Bar** | HUD Chat Bar | Streams straight into the HUD over local IPC *(zero focus steal)* |
-| **Highlight Anchor Pill** | Highlight Pill | Dictates a follow-up question about highlighted text ([Ask HUD & Pill](/computer-hud/guide/surfaces/ask-hud-and-anchor-pill/)) |
-| **Non-editable page** *(press `⌥Space`)* | Ask HUD Voice | Opens a voice question grounded on your visible screen ([Ask HUD & Pill](/computer-hud/guide/surfaces/ask-hud-and-anchor-pill/)) |
-| **Transcript Drawer** | Call / Record Mode | Captures mic + system audio with speaker labels ([Record & Dashcam](/computer-hud/guide/surfaces/record-and-dashcam/)) |
+| **Highlight Anchor Pill** | Highlight Pill | Dictates a follow-up question about highlighted text ([Ask HUD & Pill](/bugle/guide/surfaces/ask-hud-and-anchor-pill/)) |
+| **Non-editable page** *(press `⌥Space`)* | Ask HUD Voice | Opens a voice question grounded on your visible screen ([Ask HUD & Pill](/bugle/guide/surfaces/ask-hud-and-anchor-pill/)) |
+| **Transcript Drawer** | Call / Record Mode | Captures mic + system audio with speaker labels ([Record & Dashcam](/bugle/guide/surfaces/record-and-dashcam/)) |
 
 ## App Adapters
 
 - **Orca & Coding Terminals:** Tracks the active Orca worktree/terminal handle so **Switch-to-Submit** delivers Enter to the exact pane you dictated into — even after you click away.
 - **IDEs & Browsers:** Feeds visible technical terms (file names, symbols, branches) into Whisper's `initial_prompt` when `stt.useScreenContextPrompt` is enabled.
-- **Custom Adapters:** Extend routing for internal tools via `adapter.json` manifests — see [Coding Agent MCP & Extensibility](/computer-hud/guide/surfaces/mcp-and-extensibility/).
+- **Custom Adapters:** Extend routing for internal tools via `adapter.json` manifests — see [Coding Agent MCP & Extensibility](/bugle/guide/surfaces/mcp-and-extensibility/).
 
 ## 3 Settings Worth Knowing
 
@@ -53,7 +53,7 @@ Captured context is also tiered by lifetime so recall stays instant (`<5 ms`) wi
 - **Full hardware mute (`⌥Space`):** Closes the OS mic stream completely — the macOS orange mic dot turns off and AirPods switch back to stereo.
 
 <Aside type="note">
-  Want to trace how context routing interacts with quiet mics, coworkers, and quoted keywords? Try the [Interactive Scenario Simulator](/computer-hud/guide/architecture/voice-pipeline/).
+  Want to trace how context routing interacts with quiet mics, coworkers, and quoted keywords? Try the [Interactive Scenario Simulator](/bugle/guide/architecture/voice-pipeline/).
 </Aside>
 
 <details>

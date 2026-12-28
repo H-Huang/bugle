@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security Vulnerability (Private Report)
-    url: https://github.com/H-Huang/computer-hud/security/advisories/new
+    url: https://github.com/H-Huang/bugle/security/advisories/new
     about: Please report security issues privately via GitHub Security Advisories instead of a public issue.
   - name: Project Pitch & Overview
-    url: https://h-huang.github.io/computer-hud/
+    url: https://h-huang.github.io/bugle/
     about: Explore Bugle features, architecture, and local-first design.

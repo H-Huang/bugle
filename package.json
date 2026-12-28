@@ -4,13 +4,13 @@
   "version": "0.1.0",
   "description": "Local-first floating desktop HUD for screen memory, hands-free voice typing, on-device explanations, and coding agent MCP integration.",
   "license": "MIT",
-  "homepage": "https://h-huang.github.io/computer-hud/",
+  "homepage": "https://h-huang.github.io/bugle/",
   "repository": {
     "type": "git",
-    "url": "https://github.com/H-Huang/computer-hud.git"
+    "url": "https://github.com/H-Huang/bugle.git"
   },
   "bugs": {
-    "url": "https://github.com/H-Huang/computer-hud/issues"
+    "url": "https://github.com/H-Huang/bugle/issues"
   },
   "scripts": {
     "dev": "node ./scripts/dev-watch.mjs",

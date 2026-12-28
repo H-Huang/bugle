@@ -66,7 +66,7 @@ conf.plugins.updater = {
   pubkey,
   requireSignedVersion: true,
   endpoints: [
-    "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json",
+    "https://github.com/H-Huang/bugle/releases/latest/download/latest.json",
   ],
 };
 

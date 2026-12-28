@@ -39,7 +39,7 @@ jobs:
               - 'apps/desktop/tsconfig.json'
               - 'apps/desktop/vite.config.ts'
               - 'apps/desktop/vitest.config.ts'
-              - 'brand.config.json'
+              - 'brand.json'
               - 'scripts/sync-brand.mjs'
               - 'package.json'
               - 'pnpm-lock.yaml'
@@ -47,7 +47,7 @@ jobs:
               - '.github/workflows/ci.yml'
             docs:
               - 'apps/docs/**'
-              - 'brand.config.json'
+              - 'brand.json'
               - 'scripts/sync-brand.mjs'
               - 'package.json'
               - 'pnpm-lock.yaml'
@@ -62,7 +62,7 @@ jobs:
               - 'crates/**'
               - 'apps/desktop/src-tauri/**'
               - 'docker/linux-test.Dockerfile'
-              - 'brand.config.json'
+              - 'brand.json'
               - '.github/workflows/ci.yml'
       - name: Check pre-baked Linux CI image in GHCR
         id: linux_image
@@ -71,7 +71,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           OWNER="${GITHUB_REPOSITORY_OWNER,,}"
-          REPO_IMG="ghcr.io/${OWNER}/computer-hud-ci-linux"
+          REPO_IMG="ghcr.io/${OWNER}/bugle-ci-linux"
           DF_HASH="$(sha256sum docker/linux-test.Dockerfile | cut -c1-12)"
           TAGGED="${REPO_IMG}:df-${DF_HASH}"
 

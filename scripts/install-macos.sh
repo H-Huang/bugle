@@ -2,13 +2,13 @@
 # One-line macOS installer for Bugle.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/H-Huang/computer-hud/main/scripts/install-macos.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-macos.sh | bash
 #   ./scripts/install-macos.sh            # install latest release
 #   ./scripts/install-macos.sh v0.1.0     # install a specific release tag
 
 set -euo pipefail
 
-REPO="${BUGLE_REPO:-${COMPUTER_HUD_REPO:-H-Huang/computer-hud}}"
+REPO="${BUGLE_REPO:-${COMPUTER_HUD_REPO:-H-Huang/bugle}}"
 APP_NAME="Bugle.app"
 VERSION="${1:-latest}"
 

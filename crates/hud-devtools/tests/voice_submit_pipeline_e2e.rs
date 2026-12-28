@@ -1963,7 +1963,7 @@ fn e2e_all_builtin_adapters_voice_submit_matrix_is_exhaustive() {
                 "Google Chrome",
                 Some("com.google.Chrome"),
                 "Pull Request #42 - GitHub",
-                Some("https://github.com/H-Huang/computer-hud/pull/42"),
+                Some("https://github.com/H-Huang/bugle/pull/42"),
                 None,
                 None,
                 None,

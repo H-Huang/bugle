@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
  * Local dev server for the full Bugle public web presence:
- *   - Landing page (`docs/`) at http://127.0.0.1:4173/computer-hud/ (with live reload)
- *   - Starlight documentation (`apps/docs/`) proxied at http://127.0.0.1:4173/computer-hud/guide/ (with Vite HMR)
+ *   - Landing page (`docs/`) at http://127.0.0.1:4173/bugle/ (with live reload)
+ *   - Starlight documentation (`apps/docs/`) proxied at http://127.0.0.1:4173/bugle/guide/ (with Vite HMR)
  *
- * Mirrors the exact GitHub Pages path layout (`https://h-huang.github.io/computer-hud/` + `/guide/`).
+ * Mirrors the exact GitHub Pages path layout (`https://h-huang.github.io/bugle/` + `/guide/`).
  * Usage: pnpm docs:dev (or PORT=4173 ASTRO_PORT=4321 node ./scripts/serve-docs.mjs)
  */
 import http from "node:http";
@@ -20,7 +20,7 @@ const DOCS_DIR = path.resolve(ROOT_DIR, "docs");
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || 4173);
 const ASTRO_PORT = Number(process.env.ASTRO_PORT || 4321);
-const SITE_PREFIX = "/computer-hud";
+const SITE_PREFIX = "/bugle";
 const GUIDE_PREFIX = `${SITE_PREFIX}/guide`;
 
 const MIME_TYPES = {
@@ -148,7 +148,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // Redirect bare root or `/guide` to the GitHub Pages-matching `/computer-hud/` prefix.
+  // Redirect bare root or `/guide` to the GitHub Pages-matching `/bugle/` prefix.
   if (urlPath === "/" || urlPath === SITE_PREFIX) {
     res.writeHead(302, { Location: `${SITE_PREFIX}/` });
     res.end();
@@ -161,13 +161,13 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // Proxy Starlight docs (`/computer-hud/guide/*`) to Astro dev server.
+  // Proxy Starlight docs (`/bugle/guide/*`) to Astro dev server.
   if (isGuidePath(urlPath)) {
     proxyHttpToAstro(req, res);
     return;
   }
 
-  // Serve static landing page files from `docs/` under `/computer-hud/*`.
+  // Serve static landing page files from `docs/` under `/bugle/*`.
   const stripped = urlPath.startsWith(`${SITE_PREFIX}/`)
     ? urlPath.slice(`${SITE_PREFIX}/`.length)
     : urlPath.replace(/^\/+/, "");

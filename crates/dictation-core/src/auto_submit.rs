@@ -761,7 +761,7 @@ mod tests {
         let gh = resolve_dictation_submit_policy(
             "Arc",
             "PR #42",
-            Some("https://github.com/H-Huang/computer-hud/pull/42"),
+            Some("https://github.com/H-Huang/bugle/pull/42"),
             &allow,
             true,
             true,

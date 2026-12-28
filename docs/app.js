@@ -1,5 +1,5 @@
 (() => {
-  const REPO = "H-Huang/computer-hud";
+  const REPO = "H-Huang/bugle";
   const RELEASES_FALLBACK = `https://github.com/${REPO}/releases/latest`;
   const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 
@@ -244,7 +244,7 @@
       latency: "129 ms · Metal",
       targetBadge: "⌨ Orca Pane #2 · Background",
       agentTitle: "Orca Pane #2 · Background Agent",
-      browserUrl: "github.com/H-Huang/computer-hud/pull/42",
+      browserUrl: "github.com/H-Huang/bugle/pull/42",
       speech:
         "Summarize Alex's retention feedback from our Meet call and open a PR checklist.",
       turnMode: "switch",

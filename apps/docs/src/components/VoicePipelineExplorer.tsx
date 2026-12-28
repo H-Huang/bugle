@@ -36,7 +36,7 @@ interface StageMeta {
   docLabel: string;
 }
 
-const DOCS_BASE = "/computer-hud/guide";
+const DOCS_BASE = "/bugle/guide";
 
 const STAGE_META: StageMeta[] = [
   {
