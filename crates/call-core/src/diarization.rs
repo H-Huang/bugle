@@ -538,6 +538,7 @@ pub fn diarize_timed_turns(
                 dur_secs,
             }
         } else if let Some((id, label, color)) = fallback_last.clone() {
+            diarizer.add_speaker_speech_secs(&id, dur_secs);
             DiarizedTurn {
                 text,
                 speaker_id: Some(id),
@@ -1114,6 +1115,60 @@ mod tests {
         assert_eq!(
             first.speaker_id, second.speaker_id,
             "NaN threshold must fall back to finite default so same speaker clusters together"
+        );
+    }
+
+    #[test]
+    fn diarize_timed_turns_credits_fallback_speaker_talk_stats() {
+        struct NullEmbedder;
+        impl dictation_core::SpeakerEmbedder for NullEmbedder {
+            fn backend_id(&self) -> &'static str {
+                "null-test"
+            }
+            fn dimension(&self) -> usize {
+                3
+            }
+            fn default_threshold(&self) -> f32 {
+                0.52
+            }
+            fn embed(&self, _pcm_16k: &[f32]) -> Option<Vec<f32>> {
+                None
+            }
+        }
+        let embedder = NullEmbedder;
+        let mut clusterer = SpeakerClusterer::new("null-test", 0.52, 4);
+        let first = clusterer.assign(&[1.0, 0.0, 0.0], 2.0);
+        let pcm = synth_voice(140.0, 700.0, 0.45, 0.15);
+        let turns = diarize_timed_turns(
+            &embedder,
+            &mut clusterer,
+            &pcm,
+            &[],
+            "sounds good",
+            "",
+            None,
+            Some((
+                first.speaker_id.clone(),
+                first.label.clone(),
+                Some(first.color_idx),
+            )),
+        );
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].speaker_id.as_deref(),
+            Some(first.speaker_id.as_str())
+        );
+        assert!(turns[0].dur_secs >= 0.3);
+        let stats = clusterer.talk_stats();
+        let spk = stats
+            .iter()
+            .find(|s| s.speaker_id == first.speaker_id)
+            .expect("speaker should exist in talk_stats");
+        let expected = 2.0 + turns[0].dur_secs;
+        assert!(
+            (spk.speech_secs - expected).abs() < 0.01,
+            "fallback turn duration should be credited to talk_stats (expected {expected}, got {})",
+            spk.speech_secs
         );
     }
 }

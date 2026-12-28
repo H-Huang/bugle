@@ -65,16 +65,18 @@ fn default_models_cache_dir() -> PathBuf {
 /// that runs directly on Apple's Neural Engine via `CoreML.framework` (no ONNX runtime required).
 ///
 /// Lookup order:
-/// 1. `COMPUTER_HUD_SPEAKER_MODEL` environment variable (explicit override)
-/// 2. `~/.cache/computer-hud/models/{CamPlusPlus,speaker-embedding,wespeaker,ecapa-tdnn}.{mlmodelc,mlpackage}`
-/// 3. `<data_local_dir>/computer-hud/models/...`
+/// 1. `BUGLE_SPEAKER_MODEL` or `COMPUTER_HUD_SPEAKER_MODEL` environment variable (explicit override)
+/// 2. `~/.cache/bugle/models/{CamPlusPlus,speaker-embedding,wespeaker,ecapa-tdnn}.{mlmodelc,mlpackage}`
+/// 3. `<data_local_dir>/bugle/models/...`
 pub fn find_cached_coreml_speaker_model() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("COMPUTER_HUD_SPEAKER_MODEL") {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.exists() {
-                return Some(p);
+    for env_key in ["BUGLE_SPEAKER_MODEL", "COMPUTER_HUD_SPEAKER_MODEL"] {
+        if let Ok(env_path) = std::env::var(env_key) {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.exists() {
+                    return Some(p);
+                }
             }
         }
     }

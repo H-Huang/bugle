@@ -1870,8 +1870,11 @@ fn audio_thread_loop(
                             RecoveryAction::Exhausted { attempts } => {
                                 tracing::error!(
                                     attempts,
-                                    "microphone stream recovery exhausted; disabling VAD and Dev Ring"
+                                    "microphone stream recovery exhausted; disabling PTT, VAD, and Dev Ring"
                                 );
+                                manual_ptt_active = false;
+                                recording.store(false, Ordering::Release);
+                                rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                                 vad_enabled = false;
                                 dev_ring_active = false;
                                 dev_ring_enabled_flag.store(false, Ordering::Relaxed);
@@ -1911,8 +1914,11 @@ fn audio_thread_loop(
                                         RecoveryAction::Exhausted { attempts } => {
                                             tracing::error!(
                                                 attempts,
-                                                "microphone reconnect exhausted; disabling VAD and Dev Ring"
+                                                "microphone reconnect exhausted; disabling PTT, VAD, and Dev Ring"
                                             );
+                                            manual_ptt_active = false;
+                                            recording.store(false, Ordering::Release);
+                                            rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                                             vad_enabled = false;
                                             dev_ring_active = false;
                                             dev_ring_enabled_flag.store(false, Ordering::Relaxed);
@@ -1949,8 +1955,11 @@ fn audio_thread_loop(
                             RecoveryAction::Exhausted { attempts } => {
                                 tracing::error!(
                                     attempts,
-                                    "microphone stream recovery exhausted; disabling VAD and Dev Ring"
+                                    "microphone stream recovery exhausted; disabling PTT, VAD, and Dev Ring"
                                 );
+                                manual_ptt_active = false;
+                                recording.store(false, Ordering::Release);
+                                rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                                 vad_enabled = false;
                                 dev_ring_active = false;
                                 dev_ring_enabled_flag.store(false, Ordering::Relaxed);
