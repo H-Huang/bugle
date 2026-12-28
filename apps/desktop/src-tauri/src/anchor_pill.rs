@@ -270,9 +270,12 @@ pub fn compute_ambient_rect(
         (AMBIENT_COLLAPSED_W, AMBIENT_COLLAPSED_H)
     };
     let margin = 18.0;
-    let x = (win.x as f64) + (win.width as f64) - w - margin;
-    let y = (win.y as f64) + (win.height as f64) - h - margin;
-    Some((x.max(8.0), y.max(36.0), w, h))
+    let raw_x = (win.x as f64) + (win.width as f64) - w - margin;
+    let raw_y = (win.y as f64) + (win.height as f64) - h - margin;
+    // Allow negative coordinates on left/upper secondary displays (native show clamps to visibleFrame).
+    let x = if win.x >= 0 { raw_x.max(8.0) } else { raw_x };
+    let y = if win.y >= 0 { raw_y.max(36.0) } else { raw_y };
+    Some((x, y, w, h))
 }
 
 /// Computes `(x, y, width, height)` in top-left screen coordinates for the Highlight-to-Ask pill
@@ -299,9 +302,14 @@ pub fn compute_highlight_rect(sel: &SelectedTextInfo, expanded: bool) -> (f64, f
         sel.mouse_y + 20.0
     };
 
-    let x = (cx - w * 0.5).max(8.0);
+    // Allow negative coordinates on left/upper secondary displays (native show clamps to visibleFrame).
+    let x = if cx >= 0.0 {
+        (cx - w * 0.5).max(8.0)
+    } else {
+        cx - w * 0.5
+    };
     let above_y = top_y - h - 10.0;
-    let y = if above_y >= 36.0 {
+    let y = if above_y >= 36.0 || top_y < 0.0 {
         above_y
     } else {
         bottom_y + 10.0
@@ -1495,16 +1503,35 @@ pub fn on_focused_window_changed(state: &AppState, window: &ActiveWindowInfo, re
     }
 
     // Cancel previous dwell/ask and hide while dwelling on the new context.
-    let (gen, was_visible) = {
+    // Mirror `clear_and_hide` cleanup so `last_pill_rect` never leaves an invisible click
+    // dead zone on the newly focused app, answered Q&As are archived, and active pill
+    // dictation is cancelled cleanly.
+    let (gen, was_visible, archive_candidate) = {
         let mut rt = state.anchor_pill.lock();
         let was_visible = rt.current.is_some();
+        let candidate = if rt.has_user_asked {
+            rt.current
+                .clone()
+                .map(|cur| (cur, rt.anchor_window.clone()))
+        } else {
+            None
+        };
         let gen = rt.cancel_inflight_tasks();
         rt.current = None;
         rt.anchor_selection = None;
+        rt.last_pill_rect = None;
+        rt.user_moved_origin = None;
+        rt.window_focused = false;
+        rt.input_focused = false;
+        rt.has_user_asked = false;
         rt.anchor_window = Some(window.clone());
-        (gen, was_visible)
+        (gen, was_visible, candidate)
     };
+    if let Some((cur, win_opt)) = archive_candidate {
+        archive_anchor_qa_to_hud(state, &cur, win_opt.as_ref());
+    }
     if was_visible {
+        crate::cancel_anchor_pill_dictation(state, true);
         hide_anchor_window(&app);
         emit_anchor_state(&app, &hidden_payload());
     }
@@ -1727,9 +1754,13 @@ async fn present_highlight_pill(
     win: ActiveWindowInfo,
     sel: SelectedTextInfo,
     rect: (f64, f64, f64, f64),
+    captured_gen: u64,
 ) {
-    let local_model_cfg = state_bg.settings.read().anchor_pill.local_model.clone();
-    let local_valid = validate_local_open_source_model(&local_model_cfg).is_ok();
+    let anchor_cfg = state_bg.settings.read().anchor_pill.clone();
+    if !anchor_cfg.enabled || !anchor_cfg.highlight_to_ask {
+        return;
+    }
+    let local_valid = validate_local_open_source_model(&anchor_cfg.local_model).is_ok();
 
     // Show the highlight pill immediately without blocking on browser screenshot + Vision OCR.
     // Page context is gathered lazily in `ask_question` only if the user actually clicks an action.
@@ -1742,38 +1773,50 @@ async fn present_highlight_pill(
     let short_sel = truncate_clean(&sel.text, 44);
     let badge = format!("{} · \"{}\"", truncate_clean(&win.app_name, 16), short_sel);
 
-    let payload = {
+    let Some(payload) = ({
         let mut rt = state_bg.anchor_pill.lock();
-        let _ = rt.cancel_inflight_tasks();
-        rt.anchor_window = Some(win.clone());
-        rt.anchor_selection = Some(sel.clone());
-        rt.anchor_context_text = context_text;
-        rt.last_pill_rect = Some(rect);
-        rt.user_moved_origin = None;
-        rt.has_user_asked = false;
-        let p = AnchorPillPayload {
-            id: format!("anchor-{}", Uuid::new_v4()),
-            mode: AnchorPillMode::Highlight,
-            context_key: ctx_key,
-            app_name: win.app_name.clone(),
-            context_badge: badge,
-            window_title: win.window_title.clone(),
-            selected_text: Some(sel.text.clone()),
-            primary_question: "Explain this".to_string(),
-            secondary_questions: vec![
-                "How does this apply in context?".to_string(),
-                "Give a quick concrete example".to_string(),
-            ],
-            active_question: String::new(),
-            answer_markdown: String::new(),
-            cached: false,
-            streaming: false,
-            expanded: false,
-            api_key_configured: local_valid,
-            error: None,
-        };
-        rt.current = Some(p.clone());
-        p
+        let live_cfg = state_bg.settings.read().anchor_pill.clone();
+        if rt.generation != captured_gen
+            || !live_cfg.enabled
+            || !live_cfg.highlight_to_ask
+            || rt.current.as_ref().is_some_and(|p| p.expanded)
+            || state_bg.focused_window_redaction.read().is_some()
+        {
+            None
+        } else {
+            let _ = rt.cancel_inflight_tasks();
+            rt.anchor_window = Some(win.clone());
+            rt.anchor_selection = Some(sel.clone());
+            rt.anchor_context_text = context_text;
+            rt.last_pill_rect = Some(rect);
+            rt.user_moved_origin = None;
+            rt.has_user_asked = false;
+            let p = AnchorPillPayload {
+                id: format!("anchor-{}", Uuid::new_v4()),
+                mode: AnchorPillMode::Highlight,
+                context_key: ctx_key,
+                app_name: win.app_name.clone(),
+                context_badge: badge,
+                window_title: win.window_title.clone(),
+                selected_text: Some(sel.text.clone()),
+                primary_question: "Explain this".to_string(),
+                secondary_questions: vec![
+                    "How does this apply in context?".to_string(),
+                    "Give a quick concrete example".to_string(),
+                ],
+                active_question: String::new(),
+                answer_markdown: String::new(),
+                cached: false,
+                streaming: false,
+                expanded: false,
+                api_key_configured: local_valid,
+                error: None,
+            };
+            rt.current = Some(p.clone());
+            Some(p)
+        }
+    }) else {
+        return;
     };
 
     emit_anchor_state(app_bg, &payload);
@@ -1911,7 +1954,7 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
         }
 
         let rect = compute_highlight_rect(&sel, false);
-        present_highlight_pill(&state_bg, &app_bg, win, sel, rect).await;
+        present_highlight_pill(&state_bg, &app_bg, win, sel, rect, captured_gen).await;
     });
 }
 
@@ -2057,7 +2100,7 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
         }
 
         let rect = compute_right_click_rect(&sel, false);
-        present_highlight_pill(&state_bg, &app_bg, effective_win, sel, rect).await;
+        present_highlight_pill(&state_bg, &app_bg, effective_win, sel, rect, captured_gen).await;
     });
 }
 
@@ -3426,5 +3469,33 @@ mod tests {
             clean_page_title("Rust Book — Mozilla Firefox"),
             "Rust Book"
         );
+    }
+
+    #[test]
+    fn secondary_monitor_negative_coordinates_are_preserved_for_highlight_and_ambient_rects() {
+        let mut left_win = sample_window("Google Chrome", "Docs", 1200, 800);
+        left_win.x = -1440;
+        left_win.y = -200;
+        let (ax, ay, _, _) = compute_ambient_rect(&left_win, false).expect("ambient rect");
+        assert!(ax < 0.0, "left monitor ambient x should remain negative, got {ax}");
+        assert!(
+            ay < 600.0,
+            "upper monitor ambient y should not be clamped to primary origin, got {ay}"
+        );
+
+        let sel = SelectedTextInfo {
+            text: "example".to_string(),
+            x: -900.0,
+            y: -300.0,
+            width: 120.0,
+            height: 20.0,
+            has_bounds: true,
+            mouse_x: -840.0,
+            mouse_y: -290.0,
+            ..Default::default()
+        };
+        let (hx, hy, _, _) = compute_highlight_rect(&sel, true);
+        assert!(hx < 0.0, "left monitor highlight x should stay negative, got {hx}");
+        assert!(hy < -300.0, "upper monitor highlight y should float above selection, got {hy}");
     }
 }

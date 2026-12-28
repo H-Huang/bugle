@@ -275,7 +275,7 @@ enum AudioCmd {
     SnapshotPcm(mpsc::Sender<Result<Vec<f32>>>),
     SnapshotPcmTail {
         max_samples: usize,
-        reply_tx: mpsc::Sender<Result<Vec<f32>>>,
+        reply_tx: mpsc::Sender<Result<(usize, Vec<f32>)>>,
     },
     SnapshotPcmIfReady {
         window_start: usize,
@@ -581,8 +581,12 @@ impl AudioRecorderHandle {
     }
 
     /// Non-destructive live snapshot of only the most recent `max_samples` of 16kHz mono f32 PCM
-    /// so repro captures stay O(15s) even during hours-long always-on dictation sessions.
-    pub fn snapshot_pcm_16khz_tail(&self, max_samples: usize) -> Result<Vec<f32>> {
+    /// along with the monotonic total sample count recorded in the active session so callers can
+    /// detect fresh audio arrival even after the tail window saturates at `max_samples`.
+    pub fn snapshot_pcm_16khz_tail_with_total(
+        &self,
+        max_samples: usize,
+    ) -> Result<(usize, Vec<f32>)> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(AudioCmd::SnapshotPcmTail {
@@ -593,6 +597,13 @@ impl AudioRecorderHandle {
         reply_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .map_err(|_| anyhow!("timed out snapshotting live PCM tail"))?
+    }
+
+    /// Non-destructive live snapshot of only the most recent `max_samples` of 16kHz mono f32 PCM
+    /// so repro captures stay O(15s) even during hours-long always-on dictation sessions.
+    pub fn snapshot_pcm_16khz_tail(&self, max_samples: usize) -> Result<Vec<f32>> {
+        self.snapshot_pcm_16khz_tail_with_total(max_samples)
+            .map(|(_, pcm)| pcm)
     }
 
     /// Snapshot PTT 16kHz PCM only when enough new audio arrived within `[min_samples, max_samples]`.
@@ -1235,7 +1246,7 @@ fn audio_thread_loop(
                 reply_tx,
             }) => {
                 if !manual_ptt_active {
-                    let _ = reply_tx.send(Ok(Vec::new()));
+                    let _ = reply_tx.send(Ok((0, Vec::new())));
                     continue;
                 }
                 let effective_sr = active_stream
@@ -1253,18 +1264,19 @@ fn audio_thread_loop(
                     channels,
                     false,
                 );
-                if ptt_pcm_16k.is_empty() {
-                    let _ = reply_tx.send(Ok(Vec::new()));
+                let total_samples = ptt_pcm_16k.len();
+                if total_samples == 0 {
+                    let _ = reply_tx.send(Ok((0, Vec::new())));
                     continue;
                 }
-                let start = ptt_pcm_16k.len().saturating_sub(max_samples);
+                let start = total_samples.saturating_sub(max_samples);
                 let mut boosted = ptt_pcm_16k[start..].to_vec();
                 process_mic_pcm_with_tracker(
                     &mut boosted,
                     base_vad_threshold,
                     Some(&mut mic_level_tracker),
                 );
-                let _ = reply_tx.send(Ok(boosted));
+                let _ = reply_tx.send(Ok((total_samples, boosted)));
             }
             Ok(AudioCmd::SnapshotPcmIfReady {
                 window_start,

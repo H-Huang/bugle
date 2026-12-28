@@ -28,10 +28,8 @@ use crate::{
 /// Refreshes the in-RAM cached owner voiceprint for the currently active speaker backend.
 pub fn refresh_owner_voiceprint_cache(state: &AppState) {
     let active_backend = state.call_embedder.backend_id();
-    let loaded = {
-        let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        state.voiceprints.load_owner(active_backend)
-    };
+    let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let loaded = state.voiceprints.load_owner(active_backend);
     *state.owner_voiceprint.write() = loaded;
 }
 
@@ -42,12 +40,11 @@ pub fn build_owner_voiceprint_status(state: &AppState) -> OwnerVoiceprintStatus 
 
     let (active_owner, any_owner) = {
         let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            state.voiceprints.load_owner(&active_backend),
-            state.voiceprints.load_any_owner(),
-        )
+        let active_owner = state.voiceprints.load_owner(&active_backend);
+        let any_owner = state.voiceprints.load_any_owner();
+        *state.owner_voiceprint.write() = active_owner.clone();
+        (active_owner, any_owner)
     };
-    *state.owner_voiceprint.write() = active_owner.clone();
 
     let (enrolled, sample_count, backend_id, needs_re_enroll) = match active_owner {
         Some(vp) => (true, vp.sample_count, vp.backend_id, false),

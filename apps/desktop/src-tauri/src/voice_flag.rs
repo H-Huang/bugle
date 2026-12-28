@@ -612,37 +612,39 @@ pub async fn toggle_voice_flag_capture(
                 _ = tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)) => {
                     tick_count += 1;
                     let audio = st_bg.audio.clone();
-                    let snap = tokio::task::spawn_blocking(move || {
-                        audio.snapshot_pcm_16khz_tail(16_000)
-                    })
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default();
-
-                    let rms = if snap.len() >= 1_600 {
-                        dictation_core::compute_rms(&snap[snap.len().saturating_sub(3_200)..])
-                    } else {
-                        0.0
-                    };
-                    let silero_speech = if rms >= speech_rms_gate * 0.5 && snap.len() >= 3_200 {
-                        let tail = snap[snap.len().saturating_sub(12_800)..].to_vec();
-                        tokio::task::spawn_blocking(move || {
+                    let (total_samples, rms, silero_speech) = tokio::task::spawn_blocking(move || {
+                        let (total_samples, snap) = audio
+                            .snapshot_pcm_16khz_tail_with_total(16_000)
+                            .unwrap_or((0, Vec::new()));
+                        let rms = if snap.len() >= 1_600 {
+                            dictation_core::compute_rms(&snap[snap.len().saturating_sub(3_200)..])
+                        } else {
+                            0.0
+                        };
+                        let silero_speech = if rms >= speech_rms_gate * 0.5 && snap.len() >= 3_200 {
+                            let tail = &snap[snap.len().saturating_sub(12_800)..];
                             perception::silero_has_human_speech(
-                                &tail,
+                                tail,
                                 perception::DEFAULT_SILERO_SPEECH_THRESHOLD,
                                 1,
                             )
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    let has_speech = (rms >= speech_rms_gate && snap.len() != last_len) || silero_speech;
-                    last_len = snap.len();
+                            .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        (total_samples, rms, silero_speech)
+                    })
+                    .await
+                    .unwrap_or((last_len, 0.0, false));
+
+                    let has_speech = voice_flag_tick_has_speech(
+                        rms,
+                        speech_rms_gate,
+                        total_samples,
+                        last_len,
+                        silero_speech,
+                    );
+                    last_len = total_samples;
 
                     let decision = tracker.advance(POLL_INTERVAL_MS, has_speech);
                     if tick_count.is_multiple_of(2) {
@@ -760,6 +762,19 @@ pub fn finish_active_voice_flag(state: &AppState, typed_note_override: Option<St
     }
 }
 
+/// Evaluates whether a 100 ms voice-flag polling tick detected active speech.
+/// Uses the monotonic `total_samples` count (rather than the capped 16,000-sample tail slice
+/// length) so the RMS fallback continues working past 1.0 s when Silero VAD is unavailable.
+fn voice_flag_tick_has_speech(
+    rms: f32,
+    speech_rms_gate: f32,
+    total_samples: usize,
+    last_total_samples: usize,
+    silero_speech: bool,
+) -> bool {
+    (rms >= speech_rms_gate && total_samples != last_total_samples) || silero_speech
+}
+
 /// Cancels an active voice-flag capture without writing a bundle.
 pub fn cancel_active_voice_flag(state: &AppState) -> bool {
     let guard = state.voice_flag.lock();
@@ -768,5 +783,21 @@ pub fn cancel_active_voice_flag(state: &AppState) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rms_fallback_keeps_detecting_speech_past_one_second_tail_cap() {
+        let gate = 0.015;
+        // At 1.2s (19_200 total samples) -> 1.3s (20_800 total samples), tail slice length would
+        // saturate at 16_000, but monotonic total_samples still advances so RMS fallback stays true.
+        assert!(voice_flag_tick_has_speech(0.05, gate, 20_800, 19_200, false));
+        // When audio stream stalls (no new samples), RMS fallback is false unless Silero says speech.
+        assert!(!voice_flag_tick_has_speech(0.05, gate, 20_800, 20_800, false));
+        assert!(voice_flag_tick_has_speech(0.005, gate, 20_800, 20_800, true));
     }
 }
