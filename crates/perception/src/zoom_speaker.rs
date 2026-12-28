@@ -402,16 +402,17 @@ pub fn extract_active_speaker_from_ax(
 /// Returns `true` if `(r, g, b)` matches Zoom's bright green / yellow-green active-speaker border.
 #[inline]
 pub fn is_zoom_active_green(r: u8, g: u8, b: u8) -> bool {
+    // Fast-path rejection: both classic and lime active-speaker green require g >= 145 and b <= 155.
+    if g < 145 || b > 155 {
+        return false;
+    }
     let max_c = r.max(g).max(b);
     let min_c = r.min(g).min(b);
     if max_c.saturating_sub(min_c) < 60 {
         return false;
     }
     // Standard Zoom green (#4CD964, #5AD427, #2FD158, #66E041)
-    let classic_green = g >= 145
-        && g >= r.saturating_add(20)
-        && g >= b.saturating_add(45)
-        && b <= 155;
+    let classic_green = g >= r.saturating_add(20) && g >= b.saturating_add(45);
     // Zoom lime / yellow-green active-speaker outline (#92D050, #A4E040, #B5E61D, #C8E64C)
     let lime_green = g >= 170
         && r >= 100
@@ -485,38 +486,112 @@ pub fn detect_zoom_green_speaker_tiles_strided(
 
     // 1. Find horizontal green runs directly from strided pixels (allowing small 3px gaps
     //    for anti-aliasing / rounded corners).
+    //    Because both classic and lime Zoom green require `g >= 145` (byte index 1 for both BGRA
+    //    and RGBA/RGB), checking 16 pixels' max green channel skips non-green spans via SIMD.
     let mut raw_runs: Vec<HRun> = Vec::new();
-    for y in 0..height {
-        let row_start = (y as usize) * row_stride;
-        let row = &pixels[row_start..row_start + min_row];
-        let mut x = 0u32;
-        while x < width {
-            if !pixel_is_green(row, x as usize, bpp, r_off, g_off, b_off) {
-                x += 1;
-                continue;
-            }
-            let start = x;
-            let mut last_green = x;
-            let mut gap = 0u32;
-            while x < width {
-                if pixel_is_green(row, x as usize, bpp, r_off, g_off, b_off) {
-                    last_green = x;
-                    gap = 0;
-                } else {
-                    gap += 1;
-                    if gap > 3 {
+    if bpp == 4 {
+        for y in 0..height {
+            let row_start = (y as usize) * row_stride;
+            let px_row = pixels[row_start..row_start + min_row].as_chunks::<4>().0;
+            let mut x = 0usize;
+            while x < w {
+                // Skip 16-pixel (64-byte cache line) blocks with no pixel reaching g >= 145.
+                while x + 16 <= w {
+                    let blk = &px_row[x..x + 16];
+                    let mut max_g = 0u8;
+                    for p in blk {
+                        max_g = max_g.max(p[1]);
+                    }
+                    if max_g < 145 {
+                        x += 16;
+                    } else {
                         break;
                     }
                 }
-                x += 1;
+                if x >= w {
+                    break;
+                }
+                let p = px_row[x];
+                if !is_zoom_active_green(p[r_off], p[1], p[b_off]) {
+                    x += 1;
+                    continue;
+                }
+                let start = x as u32;
+                let mut last_green = start;
+                let mut gap = 0u32;
+                while x < w {
+                    let p = px_row[x];
+                    if is_zoom_active_green(p[r_off], p[1], p[b_off]) {
+                        last_green = x as u32;
+                        gap = 0;
+                    } else {
+                        gap += 1;
+                        if gap > 3 {
+                            break;
+                        }
+                    }
+                    x += 1;
+                }
+                let run_w = last_green.saturating_sub(start) + 1;
+                if run_w >= min_tile_w {
+                    raw_runs.push(HRun {
+                        y,
+                        x0: start,
+                        x1: last_green,
+                    });
+                }
             }
-            let run_w = last_green.saturating_sub(start) + 1;
-            if run_w >= min_tile_w {
-                raw_runs.push(HRun {
-                    y,
-                    x0: start,
-                    x1: last_green,
-                });
+        }
+    } else {
+        for y in 0..height {
+            let row_start = (y as usize) * row_stride;
+            let px_row = pixels[row_start..row_start + min_row].as_chunks::<3>().0;
+            let mut x = 0usize;
+            while x < w {
+                while x + 16 <= w {
+                    let blk = &px_row[x..x + 16];
+                    let mut max_g = 0u8;
+                    for p in blk {
+                        max_g = max_g.max(p[1]);
+                    }
+                    if max_g < 145 {
+                        x += 16;
+                    } else {
+                        break;
+                    }
+                }
+                if x >= w {
+                    break;
+                }
+                let p = px_row[x];
+                if !is_zoom_active_green(p[r_off], p[1], p[b_off]) {
+                    x += 1;
+                    continue;
+                }
+                let start = x as u32;
+                let mut last_green = start;
+                let mut gap = 0u32;
+                while x < w {
+                    let p = px_row[x];
+                    if is_zoom_active_green(p[r_off], p[1], p[b_off]) {
+                        last_green = x as u32;
+                        gap = 0;
+                    } else {
+                        gap += 1;
+                        if gap > 3 {
+                            break;
+                        }
+                    }
+                    x += 1;
+                }
+                let run_w = last_green.saturating_sub(start) + 1;
+                if run_w >= min_tile_w {
+                    raw_runs.push(HRun {
+                        y,
+                        x0: start,
+                        x1: last_green,
+                    });
+                }
             }
         }
     }
@@ -541,22 +616,32 @@ pub fn detect_zoom_green_speaker_tiles_strided(
         }
     }
 
-    // Helper: fraction of rows in [y0..=y1] that have a green pixel within [x-band .. x+band].
-    let vert_coverage = |x_center: u32, y0: u32, y1: u32| -> f32 {
+    // Lazy per-x_center prefix sums of rows having a green pixel in [x_center-6..=x_center+6].
+    // Eliminates O(H^3) rescanning on green charts/slides while producing bit-identical coverage.
+    let mut vert_prefix_cache: std::collections::HashMap<u32, Vec<u32>> =
+        std::collections::HashMap::new();
+    let mut vert_coverage = |x_center: u32, y0: u32, y1: u32| -> f32 {
         let total = y1.saturating_sub(y0) + 1;
         if total == 0 {
             return 0.0;
         }
-        let x_lo = x_center.saturating_sub(6) as usize;
-        let x_hi = (x_center + 6).min(width - 1) as usize;
-        let mut hits = 0u32;
-        for y in y0..=y1 {
-            let row_start = (y as usize) * row_stride;
-            let row = &pixels[row_start..row_start + min_row];
-            if (x_lo..=x_hi).any(|xx| pixel_is_green(row, xx, bpp, r_off, g_off, b_off)) {
-                hits += 1;
+        let prefix = vert_prefix_cache.entry(x_center).or_insert_with(|| {
+            let x_lo = x_center.saturating_sub(6) as usize;
+            let x_hi = (x_center + 6).min(width - 1) as usize;
+            let mut p = Vec::with_capacity(h + 1);
+            p.push(0u32);
+            let mut acc = 0u32;
+            for y in 0..h {
+                let row_start = y * row_stride;
+                let row = &pixels[row_start..row_start + min_row];
+                if (x_lo..=x_hi).any(|xx| pixel_is_green(row, xx, bpp, r_off, g_off, b_off)) {
+                    acc += 1;
+                }
+                p.push(acc);
             }
-        }
+            p
+        });
+        let hits = prefix[y1 as usize + 1] - prefix[y0 as usize];
         hits as f32 / total as f32
     };
 
@@ -582,8 +667,11 @@ pub fn detect_zoom_green_speaker_tiles_strided(
             let y_inner0 = (top.y + 4).min(bot.y);
             let y_inner1 = bot.y.saturating_sub(4).max(y_inner0);
             let left_cov = vert_coverage(x0, y_inner0, y_inner1);
+            if left_cov < 0.70 {
+                continue;
+            }
             let right_cov = vert_coverage(x1, y_inner0, y_inner1);
-            if left_cov >= 0.70 && right_cov >= 0.70 {
+            if right_cov >= 0.70 {
                 candidates.push(TileRect {
                     x: x0,
                     y: top.y,

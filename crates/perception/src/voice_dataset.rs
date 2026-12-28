@@ -223,9 +223,11 @@ fn write_wav_16khz_mono_private(path: &Path, pcm_16k: &[f32]) -> Result<u64> {
 }
 
 fn vocab_rank_score(entry: &LearnedVocabEntry, now: DateTime<Utc>) -> f64 {
-    let age_days = (now - entry.last_seen).num_hours().max(0) as f64 / 24.0;
-    // Gentle 30-day half-life decay so active project jargon stays near the top.
-    let recency = 0.5_f64.powf(age_days / 30.0);
+    let age_hours = (now - entry.last_seen).num_hours().max(0) as f64;
+    // Gentle 30-day (720-hour) half-life decay so active project jargon stays near the top.
+    // `exp2(-age_hours / 720.0)` equals `0.5_f64.powf((age_hours / 24.0) / 30.0)` while avoiding
+    // generic `powf(base, exp)`.
+    let recency = (-age_hours * (1.0 / 720.0)).exp2();
     (entry.count as f64) * recency
 }
 
@@ -323,22 +325,40 @@ impl VoiceDatasetStore {
         let mut ranked: Vec<(&LearnedVocabEntry, f64)> = profile
             .vocab
             .iter()
-            .filter(|e| {
-                e.count >= Self::MIN_PROMPT_LEARNED_COUNT
-                    && !crate::voice_prompt::is_noise_learned_term(&e.term)
-            })
+            .filter(|e| e.count >= Self::MIN_PROMPT_LEARNED_COUNT)
             .map(|e| (e, vocab_rank_score(e, now)))
             .collect();
-        ranked.sort_by(|a, b| {
+        let cmp = |a: &(&LearnedVocabEntry, f64), b: &(&LearnedVocabEntry, f64)| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.term.cmp(&b.0.term))
-        });
-        ranked
-            .into_iter()
-            .take(limit)
-            .map(|(e, _)| e.term.clone())
-            .collect()
+        };
+
+        // Select a small top prefix first so `is_noise_learned_term` (which lowercases each term)
+        // only runs on top candidates instead of every vocab entry.
+        let mut out = Vec::with_capacity(limit.min(ranked.len()));
+        let mut cursor = 0usize;
+        let mut batch = (limit.saturating_mul(2)).max(16);
+        while out.len() < limit && cursor < ranked.len() {
+            let tail = &mut ranked[cursor..];
+            let take_n = batch.min(tail.len());
+            if take_n < tail.len() {
+                tail.select_nth_unstable_by(take_n - 1, cmp);
+            }
+            let head = &mut tail[..take_n];
+            head.sort_by(cmp);
+            for &(entry, _) in head.iter() {
+                if !crate::voice_prompt::is_noise_learned_term(&entry.term) {
+                    out.push(entry.term.clone());
+                    if out.len() == limit {
+                        break;
+                    }
+                }
+            }
+            cursor += take_n;
+            batch = batch.saturating_mul(2);
+        }
+        out
     }
 
     /// Returns the most recent `(heard, intended)` correction pairs for few-shot LLM accent polish.
@@ -396,12 +416,20 @@ impl VoiceDatasetStore {
         }
 
         if profile.vocab.len() > MAX_LEARNED_VOCAB_ENTRIES {
-            profile.vocab.sort_by(|a, b| {
-                vocab_rank_score(b, now)
-                    .partial_cmp(&vocab_rank_score(a, now))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            profile.vocab.truncate(MAX_LEARNED_VOCAB_ENTRIES);
+            let mut scored: Vec<(LearnedVocabEntry, f64)> = std::mem::take(&mut profile.vocab)
+                .into_iter()
+                .map(|e| {
+                    let s = vocab_rank_score(&e, now);
+                    (e, s)
+                })
+                .collect();
+            let cmp = |a: &(LearnedVocabEntry, f64), b: &(LearnedVocabEntry, f64)| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            };
+            scored.select_nth_unstable_by(MAX_LEARNED_VOCAB_ENTRIES - 1, cmp);
+            scored.truncate(MAX_LEARNED_VOCAB_ENTRIES);
+            scored.sort_by(cmp);
+            profile.vocab = scored.into_iter().map(|(e, _)| e).collect();
         }
 
         if changed {
@@ -690,25 +718,54 @@ impl VoiceDatasetStore {
         Ok(Some(id))
     }
 
+    fn read_enrollment_manifest_locked(&self) -> Vec<VoiceClipRecord> {
+        let path = self.manifest_path();
+        let Ok(file) = fs::File::open(&path) else {
+            return Vec::new();
+        };
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut out = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    // Fast SIMD-backed substring prefilter: skip deserializing 99%+ of
+                    // non-enrollment clips, then verify exact `app_category` via JSON parsing
+                    // so transcripts mentioning `"voice_enrollment"` never false-match.
+                    if !line.contains(VOICE_ENROLLMENT_APP_CATEGORY) {
+                        continue;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(rec) = serde_json::from_str::<VoiceClipRecord>(trimmed) {
+                        if rec.app_category == VOICE_ENROLLMENT_APP_CATEGORY {
+                            out.push(rec);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
     /// Counts how many gold voice-enrollment clips are currently archived in `manifest.jsonl`.
     pub fn count_enrollment_clips(&self) -> usize {
         let _io = self.io_lock.lock();
-        self.read_manifest_locked()
-            .into_iter()
-            .filter(|r| r.app_category == VOICE_ENROLLMENT_APP_CATEGORY)
-            .count()
+        self.read_enrollment_manifest_locked().len()
     }
 
     /// Lists archived voice-enrollment clips whose WAV files still exist on disk
     /// in chronological order (Sample #1, #2, ...) so the UI can play back any enrolled sample.
     pub fn list_enrollment_clips(&self) -> Vec<shared_types::OwnerVoiceEnrollmentClip> {
         let _io = self.io_lock.lock();
-        self.read_manifest_locked()
+        self.read_enrollment_manifest_locked()
             .into_iter()
-            .filter(|r| {
-                r.app_category == VOICE_ENROLLMENT_APP_CATEGORY
-                    && self.root_dir.join(&r.audio_path).is_file()
-            })
+            .filter(|r| self.root_dir.join(&r.audio_path).is_file())
             .map(|r| shared_types::OwnerVoiceEnrollmentClip {
                 id: r.id,
                 prompt_text: r.user_corrected_text.unwrap_or(r.raw_final_text),
