@@ -3916,7 +3916,7 @@ mod tests {
             "Deployment failed with ECONNRESET",
             Utc::now() - chrono::Duration::hours(10),
         );
-        aged.window.url = Some("https://github.com/H-Huang/computer-hud/pull/42".to_string());
+        aged.window.url = Some("https://github.com/H-Huang/bugle/pull/42".to_string());
         aged.screenshot_path = Some(aged_frame.to_string_lossy().to_string());
         store.push_snapshot(aged.clone());
 

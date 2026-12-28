@@ -9,10 +9,10 @@
   "mcpBinaryName": "bugle-mcp",
   "selfWindowKey": "bugle::self",
   "userAgent": "bugle/0.1",
-  "repoUrl": "https://github.com/H-Huang/computer-hud",
-  "homepageUrl": "https://h-huang.github.io/computer-hud/",
+  "repoUrl": "https://github.com/H-Huang/bugle",
+  "homepageUrl": "https://h-huang.github.io/bugle/",
   "docsSite": "https://h-huang.github.io",
-  "docsBasePath": "/computer-hud/guide",
+  "docsBasePath": "/bugle/guide",
   "legacyNames": ["Computer HUD"],
   "legacySlugs": ["computer-hud"]
 }

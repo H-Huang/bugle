@@ -6,12 +6,12 @@
 
 Runs 100% on your machine — no API key, no meeting bots, and zero telemetry required.
 
-[![CI](https://github.com/H-Huang/computer-hud/actions/workflows/ci.yml/badge.svg)](https://github.com/H-Huang/computer-hud/actions/workflows/ci.yml)
+[![CI](https://github.com/H-Huang/bugle/actions/workflows/ci.yml/badge.svg)](https://github.com/H-Huang/bugle/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-38bdf8.svg)](#install-on-your-computer)
-[![Website](https://img.shields.io/badge/Website%20%26%20Guide-Live-a78bfa.svg)](https://h-huang.github.io/computer-hud/)
+[![Website](https://img.shields.io/badge/Website%20%26%20Guide-Live-a78bfa.svg)](https://h-huang.github.io/bugle/)
 
-**[Install](#install-on-your-computer)** · **[What It Does](#what-it-does)** · **[Shortcuts](#shortcuts)** · **[User Guide ↗](https://h-huang.github.io/computer-hud/guide/)** · **[Contributing](CONTRIBUTING.md)**
+**[Install](#install-on-your-computer)** · **[What It Does](#what-it-does)** · **[Shortcuts](#shortcuts)** · **[User Guide ↗](https://h-huang.github.io/bugle/guide/)** · **[Contributing](CONTRIBUTING.md)**
 
 </div>
 
@@ -34,7 +34,7 @@ Runs 100% on your machine — no API key, no meeting bots, and zero telemetry re
 Once a public GitHub Release is published, install or update in one command (automatically picks Apple Silicon or Intel, copies to `/Applications`, and clears Gatekeeper quarantine):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/H-Huang/computer-hud/main/scripts/install-macos.sh | bash
+curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-macos.sh | bash
 ```
 
 Or build from source on macOS, Windows, or Linux below.
@@ -75,8 +75,8 @@ Optional runtime helpers: `xdotool` (X11) or `wtype`/`ydotool` (Wayland) for liv
 ### 2. Clone & Install Dependencies
 
 ```bash
-git clone https://github.com/H-Huang/computer-hud.git
-cd computer-hud
+git clone https://github.com/H-Huang/bugle.git
+cd bugle
 pnpm install
 ```
 
@@ -143,7 +143,7 @@ Customize all shortcuts anytime in **Settings → Shortcuts**.
 
 ## Learn More
 
-- **[Website & Interactive Demo](https://h-huang.github.io/computer-hud/)** · **[User Guide](https://h-huang.github.io/computer-hud/guide/)**
+- **[Website & Interactive Demo](https://h-huang.github.io/bugle/)** · **[User Guide](https://h-huang.github.io/bugle/guide/)**
 - **[Voice Pipeline Architecture](VOICE_PIPELINE.md)** — how capture, DSP, Voice Lock, Whisper, and Smart Turn work
 - **[Contributing & Dev Guide](CONTRIBUTING.md)** — fast build/test commands, workspace map, and custom tool SDK (`examples/tools/`)
 - **[Security & Privacy](SECURITY.md)** · **[Third-Party Model Notices](THIRD_PARTY_NOTICES.md)** · **[MIT License](LICENSE)**

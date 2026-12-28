@@ -592,8 +592,8 @@ export function resetHudAppMocks() {
     configured: true,
     autoCheck: true,
     manifestUrl:
-      "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json",
-    repoUrl: "https://github.com/H-Huang/computer-hud",
+      "https://github.com/H-Huang/bugle/releases/latest/download/latest.json",
+    repoUrl: "https://github.com/H-Huang/bugle",
     installing: false,
     restartRequired: false,
     pendingVersion: null,
@@ -609,7 +609,7 @@ export function resetHudAppMocks() {
     publishedAt: null,
     targetTag: null,
     manifestUrl:
-      "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json",
+      "https://github.com/H-Huang/bugle/releases/latest/download/latest.json",
     isDowngrade: false,
     checkedAt: isoAt(0),
     statusMessage: "You are on the latest version for this channel.",
@@ -621,8 +621,8 @@ export function resetHudAppMocks() {
     configured: true,
     autoCheck: true,
     manifestUrl:
-      "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json",
-    repoUrl: "https://github.com/H-Huang/computer-hud",
+      "https://github.com/H-Huang/bugle/releases/latest/download/latest.json",
+    repoUrl: "https://github.com/H-Huang/bugle",
     installing: false,
     restartRequired: true,
     pendingVersion: "0.2.0",

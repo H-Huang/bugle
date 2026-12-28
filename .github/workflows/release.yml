@@ -213,7 +213,7 @@ jobs:
 
             ### Quick Install on macOS (1-line installer)
             ```bash
-            curl -fsSL https://raw.githubusercontent.com/H-Huang/computer-hud/main/scripts/install-macos.sh | bash
+            curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-macos.sh | bash
             ```
 
             ### First-Launch Notes

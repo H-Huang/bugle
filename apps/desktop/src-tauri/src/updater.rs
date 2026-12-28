@@ -37,7 +37,7 @@ impl UpdaterRuntime {
     }
 }
 
-/// Extracts `"owner/repo"` from a GitHub repository URL like `https://github.com/H-Huang/computer-hud`.
+/// Extracts `"owner/repo"` from a GitHub repository URL like `https://github.com/H-Huang/bugle`.
 pub fn extract_github_repo_slug(repo_url: &str) -> Option<String> {
     let trimmed = repo_url.trim().trim_end_matches('/').trim_end_matches(".git");
     let rest = trimmed
@@ -54,7 +54,7 @@ pub fn extract_github_repo_slug(repo_url: &str) -> Option<String> {
 
 pub fn default_repo_slug() -> String {
     extract_github_repo_slug(brand::REPO_URL)
-        .unwrap_or_else(|| "H-Huang/computer-hud".to_string())
+        .unwrap_or_else(|| "H-Huang/bugle".to_string())
 }
 
 /// Validates a custom updater endpoint override. Release builds strictly require `https://`;
@@ -788,12 +788,12 @@ mod tests {
     #[test]
     fn extracts_github_repo_slug_cleanly() {
         assert_eq!(
-            extract_github_repo_slug("https://github.com/H-Huang/computer-hud"),
-            Some("H-Huang/computer-hud".to_string())
+            extract_github_repo_slug("https://github.com/H-Huang/bugle"),
+            Some("H-Huang/bugle".to_string())
         );
         assert_eq!(
-            extract_github_repo_slug("https://github.com/H-Huang/computer-hud.git/"),
-            Some("H-Huang/computer-hud".to_string())
+            extract_github_repo_slug("https://github.com/H-Huang/bugle.git/"),
+            Some("H-Huang/bugle".to_string())
         );
         assert_eq!(extract_github_repo_slug("https://example.com/a/b"), None);
         assert_eq!(extract_github_repo_slug("https://github.com/only-owner"), None);
@@ -802,21 +802,21 @@ mod tests {
     #[test]
     fn resolves_channel_manifest_urls_and_validates_custom_endpoints() {
         assert_eq!(
-            channel_manifest_url("H-Huang/computer-hud", UpdateChannel::Stable, None),
-            "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json"
+            channel_manifest_url("H-Huang/bugle", UpdateChannel::Stable, None),
+            "https://github.com/H-Huang/bugle/releases/latest/download/latest.json"
         );
         assert_eq!(
-            channel_manifest_url("H-Huang/computer-hud", UpdateChannel::Beta, None),
-            "https://github.com/H-Huang/computer-hud/releases/download/beta/latest.json"
+            channel_manifest_url("H-Huang/bugle", UpdateChannel::Beta, None),
+            "https://github.com/H-Huang/bugle/releases/download/beta/latest.json"
         );
         assert_eq!(
-            channel_manifest_url("H-Huang/computer-hud", UpdateChannel::Nightly, None),
-            "https://github.com/H-Huang/computer-hud/releases/download/nightly/latest.json"
+            channel_manifest_url("H-Huang/bugle", UpdateChannel::Nightly, None),
+            "https://github.com/H-Huang/bugle/releases/download/nightly/latest.json"
         );
         // Custom HTTPS endpoint overrides channel URL
         assert_eq!(
             channel_manifest_url(
-                "H-Huang/computer-hud",
+                "H-Huang/bugle",
                 UpdateChannel::Stable,
                 Some("https://updates.example.com/hud/latest.json")
             ),
@@ -836,12 +836,12 @@ mod tests {
     #[test]
     fn sanitizes_release_tag_manifest_urls() {
         assert_eq!(
-            release_tag_manifest_url("H-Huang/computer-hud", "v0.2.1-beta.1").unwrap(),
-            "https://github.com/H-Huang/computer-hud/releases/download/v0.2.1-beta.1/latest.json"
+            release_tag_manifest_url("H-Huang/bugle", "v0.2.1-beta.1").unwrap(),
+            "https://github.com/H-Huang/bugle/releases/download/v0.2.1-beta.1/latest.json"
         );
-        assert!(release_tag_manifest_url("H-Huang/computer-hud", "../etc/passwd").is_err());
-        assert!(release_tag_manifest_url("H-Huang/computer-hud", "v0.1.0?foo=bar").is_err());
-        assert!(release_tag_manifest_url("H-Huang/computer-hud", "").is_err());
+        assert!(release_tag_manifest_url("H-Huang/bugle", "../etc/passwd").is_err());
+        assert!(release_tag_manifest_url("H-Huang/bugle", "v0.1.0?foo=bar").is_err());
+        assert!(release_tag_manifest_url("H-Huang/bugle", "").is_err());
     }
 
     #[test]
@@ -867,7 +867,7 @@ mod tests {
             "draft": false,
             "prerelease": true,
             "published_at": "2026-12-26T10:00:00Z",
-            "html_url": "https://github.com/H-Huang/computer-hud/releases/tag/v0.3.0-beta.1",
+            "html_url": "https://github.com/H-Huang/bugle/releases/tag/v0.3.0-beta.1",
             "assets": [
               { "name": "latest.json", "browser_download_url": "https://example.com/beta/latest.json" }
             ]
@@ -879,7 +879,7 @@ mod tests {
             "draft": false,
             "prerelease": false,
             "published_at": "2026-12-20T10:00:00Z",
-            "html_url": "https://github.com/H-Huang/computer-hud/releases/tag/v0.2.0",
+            "html_url": "https://github.com/H-Huang/bugle/releases/tag/v0.2.0",
             "assets": []
           },
           {
@@ -888,7 +888,7 @@ mod tests {
             "body": "WIP",
             "draft": true,
             "prerelease": false,
-            "html_url": "https://github.com/H-Huang/computer-hud/releases/tag/v0.4.0-draft",
+            "html_url": "https://github.com/H-Huang/bugle/releases/tag/v0.4.0-draft",
             "assets": []
           }
         ]"#;

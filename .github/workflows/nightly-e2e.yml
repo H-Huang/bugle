@@ -28,7 +28,7 @@ jobs:
       - name: Cache local Whisper, Smart Turn & Silero models
         uses: actions/cache@v4
         with:
-          path: ~/Library/Caches/computer-hud
+          path: ~/Library/Caches/bugle
           key: nightly-models-macos-v1-${{ hashFiles('crates/perception/src/whisper.rs', 'crates/perception/src/smart_turn.rs', 'crates/perception/src/silero_vad.rs') }}
           restore-keys: |
             nightly-models-macos-v1-

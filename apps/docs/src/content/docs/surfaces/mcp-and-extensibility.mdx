@@ -38,7 +38,7 @@ You can extend Bugle without recompiling Rust by dropping JSON manifests into yo
 | Extension Type | Manifest | What it adds |
 | --- | --- | --- |
 | **Custom Tool** | `tool.json` | Adds a new slash/HUD action or script runner callable from the HUD |
-| **Custom App Adapter** | `adapter.json` | Teaches Stage 3 ([Context & Target Routing](/computer-hud/guide/guides/voice-typing/)) how to extract context or target panes for a specific desktop app |
+| **Custom App Adapter** | `adapter.json` | Teaches Stage 3 ([Context & Target Routing](/bugle/guide/guides/voice-typing/)) how to extract context or target panes for a specific desktop app |
 
 <Aside type="caution">
   **SHA-256 Manifest Pinning:** External `tool.json` and `adapter.json` files that execute commands are pinned by their SHA-256 digest when approved. If a manifest file is modified on disk (for example by an untrusted script), Bugle refuses to execute it until you explicitly re-approve the new hash.

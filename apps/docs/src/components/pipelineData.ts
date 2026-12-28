@@ -1,4 +1,4 @@
-export const DOCS_BASE = "/computer-hud/guide";
+export const DOCS_BASE = "/bugle/guide";
 
 export type PipelineNodeId =
   | "capture"

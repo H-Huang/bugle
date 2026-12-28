@@ -704,7 +704,7 @@ async fn run_multi_voice_real_audio_matrix(mut backend: ModelBackend) {
         "Google Chrome",
         "com.google.Chrome",
         "Pull Request #42 - GitHub",
-        Some("https://github.com/H-Huang/computer-hud/pull/42"),
+        Some("https://github.com/H-Huang/bugle/pull/42"),
         2004,
     );
     let orca_win = target_surface("Orca", "com.orca.app", "Orca — main", None, 2005);

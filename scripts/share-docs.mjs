@@ -25,7 +25,7 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const DOCS_DIR = fs.realpathSync(path.resolve(ROOT_DIR, "docs"));
 const GUIDE_DIST_PATH = path.resolve(ROOT_DIR, "apps/docs/dist");
 const HOST = "127.0.0.1";
-const SITE_PREFIX = "/computer-hud";
+const SITE_PREFIX = "/bugle";
 const GUIDE_PREFIX = `${SITE_PREFIX}/guide`;
 
 const MIME_TYPES = {

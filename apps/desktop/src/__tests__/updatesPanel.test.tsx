@@ -33,7 +33,7 @@ describe("UpdatesPanel", () => {
       publishedAt: "2026-12-26T18:00:00Z",
       targetTag: "v0.2.0",
       manifestUrl:
-        "https://github.com/H-Huang/computer-hud/releases/latest/download/latest.json",
+        "https://github.com/H-Huang/bugle/releases/latest/download/latest.json",
       isDowngrade: false,
       checkedAt: "2026-12-26T18:05:00Z",
       statusMessage: null,
@@ -96,7 +96,7 @@ describe("UpdatesPanel", () => {
         channel: "beta",
         hasUpdaterManifest: true,
         manifestUrl: "https://example.com/v0.2.0-beta.1/latest.json",
-        htmlUrl: "https://github.com/H-Huang/computer-hud/releases/tag/v0.2.0-beta.1",
+        htmlUrl: "https://github.com/H-Huang/bugle/releases/tag/v0.2.0-beta.1",
       },
       {
         tag: "v0.1.0",
@@ -109,7 +109,7 @@ describe("UpdatesPanel", () => {
         channel: "stable",
         hasUpdaterManifest: true,
         manifestUrl: "https://example.com/v0.1.0/latest.json",
-        htmlUrl: "https://github.com/H-Huang/computer-hud/releases/tag/v0.1.0",
+        htmlUrl: "https://github.com/H-Huang/bugle/releases/tag/v0.1.0",
       },
       {
         tag: "v0.0.9",
@@ -122,7 +122,7 @@ describe("UpdatesPanel", () => {
         channel: "stable",
         hasUpdaterManifest: true,
         manifestUrl: "https://example.com/v0.0.9/latest.json",
-        htmlUrl: "https://github.com/H-Huang/computer-hud/releases/tag/v0.0.9",
+        htmlUrl: "https://github.com/H-Huang/bugle/releases/tag/v0.0.9",
       },
     ]);
 
