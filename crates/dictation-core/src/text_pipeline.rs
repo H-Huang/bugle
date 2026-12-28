@@ -9,6 +9,7 @@
 //!    - conservative phonetic + edit-distance near-miss matching (terms >= 5 ASCII letters,
 //!      guarded by a common-English-word protection filter so ordinary words are never rewritten).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Parsed personal vocabulary entry (`"Term"` or `"Term = alias 1 | alias 2"`).
@@ -202,28 +203,51 @@ impl DictationTextPipeline {
     }
 
     /// Applies filler removal, unambiguous built-in compound joins (`work tree` -> `worktree`),
-    /// and personal dictionary normalization in <1 ms.
+    /// Applies filler removal, built-in compound normalization, and personal dictionary
+    /// normalization in <1 ms, reusing scanned word spans across stages whenever earlier
+    /// passes make no changes.
     pub fn apply(&self, text: &str) -> String {
         if text.trim().is_empty() {
             return text.to_string();
         }
-        let step1 = if self.remove_fillers {
-            remove_filler_words(text)
+        let mut spans_opt: Option<Vec<WordSpan<'_>>> = None;
+        let step1: Cow<'_, str> = if self.remove_fillers {
+            let scanned = scan_word_spans(text);
+            match remove_filler_words_from_spans(text, &scanned) {
+                Some(cleaned) => Cow::Owned(cleaned),
+                None => {
+                    spans_opt = Some(scanned);
+                    Cow::Borrowed(text)
+                }
+            }
         } else {
-            text.to_string()
+            Cow::Borrowed(text)
         };
         if step1.trim().is_empty() {
-            return step1;
+            return step1.into_owned();
         }
-        let step2 = normalize_builtin_compounds(&step1);
+        let step2: Cow<'_, str> = match normalize_builtin_compounds_cow(&step1) {
+            Some(normalized) => {
+                spans_opt = None;
+                Cow::Owned(normalized)
+            }
+            None => step1,
+        };
         if self.entries.is_empty() {
-            return step2;
+            return step2.into_owned();
         }
-        self.apply_dictionary(&step2)
+        match (&step2, spans_opt) {
+            (Cow::Borrowed(borrowed), Some(spans)) => {
+                self.apply_dictionary_with_spans(borrowed, &spans)
+            }
+            _ => {
+                let spans = scan_word_spans(&step2);
+                self.apply_dictionary_with_spans(&step2, &spans)
+            }
+        }
     }
 
-    fn apply_dictionary(&self, text: &str) -> String {
-        let spans = scan_word_spans(text);
+    fn apply_dictionary_with_spans(&self, text: &str, spans: &[WordSpan<'_>]) -> String {
         if spans.is_empty() {
             return text.to_string();
         }
@@ -231,10 +255,11 @@ impl DictationTextPipeline {
         let mut out = String::with_capacity(text.len() + 16);
         let mut byte_cursor = 0usize;
         let mut i = 0usize;
+        let mut join_buf = [0u8; 64];
 
         while i < spans.len() {
             // 1. Explicit `heard_as` aliases (longest token sequence first)
-            if let Some((consumed, replacement)) = self.match_alias_at(text, &spans, i) {
+            if let Some((consumed, replacement)) = self.match_alias_at(text, spans, i) {
                 let start = spans[i].start;
                 let end = spans[i + consumed - 1].end;
                 out.push_str(&text[byte_cursor..start]);
@@ -245,7 +270,7 @@ impl DictationTextPipeline {
             }
 
             // 2. Exact case-insensitive canonical term (multi-word or single-word, including `whisper.cpp`)
-            if let Some((consumed, replacement)) = self.match_exact_term_at(text, &spans, i) {
+            if let Some((consumed, replacement)) = self.match_exact_term_at(text, spans, i) {
                 let start = spans[i].start;
                 let end = spans[i + consumed - 1].end;
                 out.push_str(&text[byte_cursor..start]);
@@ -261,11 +286,22 @@ impl DictationTextPipeline {
                 && spans[i].lower.len() + spans[i + 1].lower.len() >= 6
                 && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start])
             {
-                let mut joined =
-                    String::with_capacity(spans[i].lower.len() + spans[i + 1].lower.len());
-                joined.push_str(&spans[i].lower);
-                joined.push_str(&spans[i + 1].lower);
-                if let Some(&entry_idx) = self.compound_by_joined.get(&joined) {
+                let a = spans[i].lower.as_bytes();
+                let b = spans[i + 1].lower.as_bytes();
+                let total = a.len() + b.len();
+                let hit = if total <= join_buf.len() {
+                    join_buf[..a.len()].copy_from_slice(a);
+                    join_buf[a.len()..total].copy_from_slice(b);
+                    // Both `a` and `b` are valid UTF-8 `&str` slices, so their concatenation is valid UTF-8.
+                    let joined = std::str::from_utf8(&join_buf[..total]).unwrap_or("");
+                    self.compound_by_joined.get(joined).copied()
+                } else {
+                    let mut joined = String::with_capacity(total);
+                    joined.push_str(&spans[i].lower);
+                    joined.push_str(&spans[i + 1].lower);
+                    self.compound_by_joined.get(&joined).copied()
+                };
+                if let Some(entry_idx) = hit {
                     out.push_str(&text[byte_cursor..spans[i].start]);
                     out.push_str(&self.entries[entry_idx].term);
                     byte_cursor = spans[i + 1].end;
@@ -286,6 +322,9 @@ impl DictationTextPipeline {
             i += 1;
         }
 
+        if byte_cursor == 0 {
+            return text.to_string();
+        }
         out.push_str(&text[byte_cursor..]);
         out
     }
@@ -296,7 +335,7 @@ impl DictationTextPipeline {
         spans: &[WordSpan],
         idx: usize,
     ) -> Option<(usize, &'a str)> {
-        let indices = self.aliases_by_first.get(&spans[idx].lower)?;
+        let indices = self.aliases_by_first.get(spans[idx].lower.as_ref())?;
         for &alias_idx in indices {
             let alias = &self.aliases[alias_idx];
             let n = alias.alias_tokens.len();
@@ -331,7 +370,7 @@ impl DictationTextPipeline {
         spans: &[WordSpan],
         idx: usize,
     ) -> Option<(usize, &'a str)> {
-        let indices = self.entries_by_first.get(&spans[idx].lower)?;
+        let indices = self.entries_by_first.get(spans[idx].lower.as_ref())?;
         for &entry_idx in indices {
             let entry = &self.entries[entry_idx];
             let n = entry.lower_tokens.len();
@@ -370,7 +409,14 @@ impl DictationTextPipeline {
             return None;
         }
 
-        let word_sound = sound_key(word_lower);
+        let mut sound_buf = [0u8; 96];
+        let owned_sound: String;
+        let word_sound: &str = if word_lower.len() <= 48 {
+            sound_key_ascii_lower_buf(word_lower.as_bytes(), &mut sound_buf)
+        } else {
+            owned_sound = sound_key(word_lower);
+            &owned_sound
+        };
         let mut best: Option<(&str, usize)> = None;
 
         for candidate in &self.single_word_terms {
@@ -411,10 +457,19 @@ pub fn remove_filler_words(text: &str) -> String {
     if text.trim().is_empty() {
         return text.to_string();
     }
-
     let spans = scan_word_spans(text);
+    remove_filler_words_from_spans(text, &spans).unwrap_or_else(|| text.to_string())
+}
+
+fn remove_filler_words_from_spans(text: &str, spans: &[WordSpan<'_>]) -> Option<String> {
     if spans.is_empty() {
-        return text.to_string();
+        return None;
+    }
+
+    // Fast path: most sentences contain zero filler tokens; avoid scanning `caseless` or
+    // allocating `is_filler_span` unless a candidate filler token actually appears.
+    if !spans.iter().any(|s| is_filler_token(&s.lower)) {
+        return None;
     }
 
     let caseless = !text.chars().any(|c| c.is_lowercase());
@@ -444,7 +499,7 @@ pub fn remove_filler_words(text: &str) -> String {
     }
 
     if !has_any_filler {
-        return text.to_string();
+        return None;
     }
 
     let mut out = String::with_capacity(text.len());
@@ -524,7 +579,7 @@ pub fn remove_filler_words(text: &str) -> String {
         append_with_optional_cap(&mut out, &text[cursor..], &mut capitalize_next);
     }
 
-    normalize_cleaned_spacing(&out)
+    Some(normalize_cleaned_spacing(&out))
 }
 
 fn append_with_optional_cap(out: &mut String, chunk: &str, capitalize_next: &mut bool) {
@@ -621,19 +676,65 @@ fn is_filler_token(lower: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct WordSpan {
+struct WordSpan<'a> {
     start: usize,
     end: usize,
-    lower: String,
+    lower: Cow<'a, str>,
 }
 
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '\'' || ch == '’'
 }
 
+#[inline]
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'\''
+}
+
 /// Scans word tokens (allowing internal dots/plus like `whisper.cpp` or `c++` when glued).
-fn scan_word_spans(text: &str) -> Vec<WordSpan> {
-    let mut spans = Vec::new();
+/// Uses a zero-intermediate-Vec ASCII byte fast path and borrows lowercase words directly.
+fn scan_word_spans(text: &str) -> Vec<WordSpan<'_>> {
+    let mut spans = Vec::with_capacity(text.len() / 5 + 1);
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let mut i = 0usize;
+        while i < n {
+            if !is_ascii_word_byte(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut has_upper = bytes[i].is_ascii_uppercase();
+            i += 1;
+            while i < n {
+                let b = bytes[i];
+                if is_ascii_word_byte(b) {
+                    has_upper |= b.is_ascii_uppercase();
+                    i += 1;
+                } else if b == b'.' && i + 1 < n && bytes[i + 1].is_ascii_alphanumeric() {
+                    i += 1;
+                } else if b == b'+' && i + 1 < n && bytes[i + 1] == b'+' {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            let raw = &text[start..i];
+            let lower = if has_upper {
+                Cow::Owned(raw.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(raw)
+            };
+            spans.push(WordSpan {
+                start,
+                end: i,
+                lower,
+            });
+        }
+        return spans;
+    }
+
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut i = 0usize;
 
@@ -644,10 +745,12 @@ fn scan_word_spans(text: &str) -> Vec<WordSpan> {
         }
         let start = chars[i].0;
         let mut end = start + chars[i].1.len_utf8();
+        let mut has_upper = chars[i].1.is_uppercase();
         i += 1;
         while i < chars.len() {
             let (b, ch) = chars[i];
             if is_word_char(ch) {
+                has_upper |= ch.is_uppercase();
                 end = b + ch.len_utf8();
                 i += 1;
             } else if ch == '.' && i + 1 < chars.len() && chars[i + 1].1.is_alphanumeric() {
@@ -663,22 +766,92 @@ fn scan_word_spans(text: &str) -> Vec<WordSpan> {
             }
         }
         let raw = &text[start..end];
-        spans.push(WordSpan {
-            start,
-            end,
-            lower: raw.to_lowercase(),
-        });
+        let lower = if has_upper {
+            Cow::Owned(raw.to_lowercase())
+        } else {
+            Cow::Borrowed(raw)
+        };
+        spans.push(WordSpan { start, end, lower });
     }
 
     spans
 }
 
 fn split_match_tokens(s: &str) -> Vec<String> {
-    scan_word_spans(s).into_iter().map(|w| w.lower).collect()
+    scan_word_spans(s)
+        .into_iter()
+        .map(|w| w.lower.into_owned())
+        .collect()
 }
 
 fn is_simple_word_gap(gap: &str) -> bool {
     !gap.is_empty() && gap.chars().all(|c| c.is_whitespace() || c == '-')
+}
+
+#[inline]
+fn is_ascii_vowel_byte(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+}
+
+/// Zero-allocation stack-buffer phonetic key for lowercase ASCII inputs (`bytes.len() <= 48`).
+fn sound_key_ascii_lower_buf<'a>(bytes: &[u8], out_buf: &'a mut [u8; 96]) -> &'a str {
+    let mut step1 = [0u8; 96];
+    let mut s1_len = 0usize;
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let ch = bytes[i];
+        if ch == b'p' && i + 1 < n && bytes[i + 1] == b'h' {
+            step1[s1_len] = b'f';
+            s1_len += 1;
+            i += 2;
+        } else if ch == b'c' {
+            step1[s1_len] = if i + 1 < n && matches!(bytes[i + 1], b'e' | b'i' | b'y') {
+                b's'
+            } else {
+                b'k'
+            };
+            s1_len += 1;
+            i += 1;
+        } else if ch == b'q' {
+            step1[s1_len] = b'k';
+            s1_len += 1;
+            i += 1;
+        } else if ch == b'x' {
+            step1[s1_len] = b'k';
+            step1[s1_len + 1] = b's';
+            s1_len += 2;
+            i += 1;
+        } else if ch == b'z' {
+            step1[s1_len] = b's';
+            s1_len += 1;
+            i += 1;
+        } else {
+            step1[s1_len] = ch;
+            s1_len += 1;
+            i += 1;
+        }
+    }
+
+    let mut out_len = 0usize;
+    let mut prev: u8 = 0;
+    for idx in 0..s1_len {
+        let cur = step1[idx];
+        if cur == b'r'
+            && idx > 0
+            && is_ascii_vowel_byte(step1[idx - 1])
+            && (idx + 1 >= s1_len || !is_ascii_vowel_byte(step1[idx + 1]))
+        {
+            continue;
+        }
+        let mapped = if is_ascii_vowel_byte(cur) { b'a' } else { cur };
+        if out_len == 0 || prev != mapped {
+            out_buf[out_len] = mapped;
+            out_len += 1;
+            prev = mapped;
+        }
+    }
+    std::str::from_utf8(&out_buf[..out_len]).unwrap_or("")
 }
 
 /// Rough English phonetic sound key (inspired by Orca's `dictation-near-miss.ts`):
@@ -686,6 +859,14 @@ fn is_simple_word_gap(gap: &str) -> bool {
 /// `z->s`, non-rhotic trailing `r`), collapses ASCII vowels to `a`, and deduplicates repeated chars.
 /// Unicode-safe on arbitrary UTF-8 input.
 pub fn sound_key(input: &str) -> String {
+    if input.is_ascii() && input.len() <= 48 {
+        let mut lower_buf = [0u8; 48];
+        for (dst, &b) in lower_buf.iter_mut().zip(input.as_bytes().iter()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let mut out_buf = [0u8; 96];
+        return sound_key_ascii_lower_buf(&lower_buf[..input.len()], &mut out_buf).to_string();
+    }
     let lowered = input.to_lowercase();
     let chars: Vec<char> = lowered.chars().collect();
     let mut step1: Vec<char> = Vec::with_capacity(chars.len());
@@ -938,7 +1119,7 @@ fn is_grammatically_attached_keyword(
         return false;
     }
 
-    let prev = spans[kw_start_idx - 1].lower.as_str();
+    let prev: &str = &spans[kw_start_idx - 1].lower;
     const GRAMMAR_CONNECTORS: &[&str] = &[
         // Infinitive & prepositions
         "to", "on", "for", "of", "in", "at", "by", "with", "without", "before", "after", "upon",
@@ -983,7 +1164,7 @@ fn is_grammatically_attached_keyword(
             "did", "does", "do", "didn't", "doesn't", "don't", "is", "are", "was", "were", "will",
             "won't", "would", "can", "could", "should", "why", "how", "when", "if", "whether",
         ];
-        if QUESTION_AUX_STARTERS.contains(&spans[clause_start].lower.as_str()) {
+        if QUESTION_AUX_STARTERS.contains(&spans[clause_start].lower.as_ref()) {
             return true;
         }
     }
@@ -1020,16 +1201,16 @@ const BUILTIN_TWO_WORD_COMPOUNDS: &[(&str, &str, &str)] = &[
     ("work", "trees", "worktrees"),
 ];
 
-fn normalize_builtin_compounds(text: &str) -> String {
+fn normalize_builtin_compounds_cow(text: &str) -> Option<String> {
     // Fast-path ASCII check so ordinary sentences allocate zero extra buffers.
     let lower_bytes = text.as_bytes();
     let has_work = lower_bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"work"));
     if !has_work {
-        return text.to_string();
+        return None;
     }
     let spans = scan_word_spans(text);
     if spans.len() < 2 {
-        return text.to_string();
+        return None;
     }
     let mut out = String::with_capacity(text.len());
     let mut byte_cursor = 0usize;
@@ -1064,10 +1245,10 @@ fn normalize_builtin_compounds(text: &str) -> String {
         i += 1;
     }
     if !changed {
-        return text.to_string();
+        return None;
     }
     out.push_str(&text[byte_cursor..]);
-    out
+    Some(out)
 }
 
 /// Curated set of common English words that phonetic near-miss matching must NEVER rewrite,
