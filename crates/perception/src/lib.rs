@@ -109,7 +109,8 @@ pub use voice_prompt::{
 pub use whisper::{
     clear_whisper_cache, delete_whisper_model, download_whisper_model,
     evict_idle_whisper_engines, is_dual_model_active, is_primary_whisper_model_cached,
-    list_whisper_models, prewarm_primary_whisper_model, prewarm_streaming_whisper_model,
+    list_whisper_models, loaded_whisper_models, prewarm_primary_whisper_model,
+    prewarm_streaming_whisper_model,
     prewarm_whisper_model, resolve_streaming_whisper_model_target, resolve_whisper_model_target,
     streaming_max_tokens_for_samples, transcribe_embedded_whisper_pcm,
     transcribe_embedded_whisper_pcm_configured, transcribe_embedded_whisper_pcm_detailed,

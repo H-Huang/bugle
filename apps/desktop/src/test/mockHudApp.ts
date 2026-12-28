@@ -203,6 +203,8 @@ export const mockApi = {
   getMcpUsageStats: vi.fn(),
   getPipelinePerfStats: vi.fn(),
   resetPipelinePerfStats: vi.fn(),
+  getAppResourceUsage: vi.fn(),
+  unloadLocalAiWorker: vi.fn(),
   installMcpClient: vi.fn(),
   uninstallMcpClient: vi.fn(),
   setMcpRuleEnabled: vi.fn(),
@@ -481,6 +483,38 @@ export function resetHudAppMocks() {
       toolLatencies: {},
       recentSlowCalls: [],
     },
+  });
+  mockApi.getAppResourceUsage.mockResolvedValue({
+    mainPid: 1000,
+    mainCpuPercent: 2.1,
+    mainRssBytes: 420 * 1024 * 1024,
+    llmWorkerRunning: false,
+    llmWorkerPid: null,
+    llmLoadedModel: null,
+    llmCpuPercent: 0,
+    llmRssBytes: 0,
+    llmIdleSecs: null,
+    loadedWhisperModels: ["small.en-q5_1"],
+    hotMomentCount: 4,
+    hotMomentBytes: 180 * 1024,
+    totalCpuPercent: 2.1,
+    totalRssBytes: 420 * 1024 * 1024,
+  });
+  mockApi.unloadLocalAiWorker.mockResolvedValue({
+    mainPid: 1000,
+    mainCpuPercent: 2.0,
+    mainRssBytes: 420 * 1024 * 1024,
+    llmWorkerRunning: false,
+    llmWorkerPid: null,
+    llmLoadedModel: null,
+    llmCpuPercent: 0,
+    llmRssBytes: 0,
+    llmIdleSecs: null,
+    loadedWhisperModels: ["small.en-q5_1"],
+    hotMomentCount: 4,
+    hotMomentBytes: 180 * 1024,
+    totalCpuPercent: 2.0,
+    totalRssBytes: 420 * 1024 * 1024,
   });
   mockApi.resetPipelinePerfStats.mockResolvedValue(undefined);
   mockApi.installMcpClient.mockResolvedValue({

@@ -868,12 +868,18 @@ pub fn run() {
     }));
 
     let initial_clips_dir = settings.dashcam.clips_dir.clone();
+    let initial_cards = load_recent_activity_log_cards(
+        &activity_log_path(),
+        load_activity_log_ui_cutoff(),
+        settings.show_context_switches_in_activity_log,
+        shared_types::MAX_HUD_CARDS,
+    );
     let app_state = AppState {
         settings: Arc::new(RwLock::new(settings)),
         store: persistent_store.clone(),
         voice_dataset: Arc::new(VoiceDatasetStore::default()),
         personal_lora: Arc::new(personal_lora::PersonalLoraManager::new()),
-        cards: Arc::new(RwLock::new(Vec::new())),
+        cards: Arc::new(RwLock::new(initial_cards)),
         secrets,
         audio: AudioRecorderHandle::spawn(),
         sys_audio: SystemAudioHandle::spawn(),
@@ -1214,6 +1220,8 @@ pub fn run() {
             commands::get_mcp_usage_stats,
             commands::get_pipeline_perf_stats,
             commands::reset_pipeline_perf_stats,
+            commands::get_app_resource_usage,
+            commands::unload_local_ai_worker,
             commands::install_mcp_client,
             commands::uninstall_mcp_client,
             commands::set_mcp_rule_enabled,

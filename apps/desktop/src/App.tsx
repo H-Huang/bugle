@@ -21,6 +21,7 @@ import {
   Loader2,
   MessageSquare,
   Mic,
+  RotateCcw,
   Send,
   ShieldAlert,
   Sparkles,
@@ -28,7 +29,6 @@ import {
   Terminal,
   ThumbsDown,
   ThumbsUp,
-  Trash2,
   Volume2,
   VolumeX,
   X,
@@ -4969,12 +4969,12 @@ export default function App() {
                             type="button"
                             onClick={handleClearCards}
                             aria-label="Clear log"
-                            title={`Clear log (${hotkeyLabels.clearLogs})`}
-                            className={`inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-md text-[10px] text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-200 ${
+                            title={`Clear feed (${hotkeyLabels.clearLogs}) — hides cards here without deleting saved history`}
+                            className={`inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-md text-[10px] text-slate-400 transition hover:bg-white/8 hover:text-slate-100 ${
                               shortcutBadgesVisible ? "px-1.5" : "w-6"
                             }`}
                           >
-                            <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                            <RotateCcw className="h-3.5 w-3.5 shrink-0" />
                             {shortcutBadgesVisible && (
                               <Keycap label={hotkeyLabels.clearLogs} size="xs" />
                             )}
