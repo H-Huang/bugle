@@ -591,6 +591,10 @@ fn default_owner_voice_lock_threshold() -> f32 {
     0.38
 }
 
+fn default_wake_word() -> String {
+    "bugle".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SttConfig {
@@ -632,6 +636,14 @@ pub struct SttConfig {
     /// of a call are captured and attributed by default (persisted when toggled).
     #[serde(default = "default_true")]
     pub call_mic_default_on: bool,
+    /// Enable configurable hands-free wake word (default `"bugle"`) to address Ask HUD directly
+    /// from any app (both outside text inputs and by hot-pivoting away from typing inside inputs).
+    #[serde(default = "default_true")]
+    pub wake_word_enabled: bool,
+    /// Configurable leading wake word(s) for Ask HUD (comma-separated aliases supported,
+    /// default `"bugle"`).
+    #[serde(default = "default_wake_word")]
+    pub wake_word: String,
     /// Enable hands-free spoken send keyword while recording in Ask mode (e.g., "... send it").
     #[serde(default = "default_true")]
     pub ask_send_keyword_enabled: bool,
@@ -726,6 +738,8 @@ impl Default for SttConfig {
             final_pass_beam_size: default_final_pass_beam_size(),
             smart_polish: false,
             call_mic_default_on: true,
+            wake_word_enabled: true,
+            wake_word: default_wake_word(),
             ask_send_keyword_enabled: true,
             ask_send_keyword: default_ask_send_keyword(),
             ask_auto_send_enabled: true,

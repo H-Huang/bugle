@@ -38,6 +38,17 @@ use crate::{
 /// and throat clears like "Ahem." or "Oh" are filtered out).
 const STANDBY_WAKE_MIN_SAMPLES: usize = 4_800;
 
+/// Minimum buffered 16 kHz samples (~500 ms) before running the first fast streaming Whisper
+/// wake-word probe when no editable text input is focused.
+const WAKE_WORD_PROBE_MIN_SAMPLES: usize = 8_000;
+
+/// Sample threshold (~1.3 s) for a single follow-up wake-word probe (e.g. `"Hey Bugle"` or soft
+/// leading pause) before silently ignoring the rest of a non-wake-word speech epoch.
+const WAKE_WORD_PROBE_FINAL_SAMPLES: usize = 20_800;
+
+/// Maximum opening window (~2.5 s) inspected by a standby wake-word Whisper probe.
+const WAKE_WORD_PROBE_MAX_SAMPLES: usize = 40_000;
+
 /// Seconds of zero OS keyboard/mouse/scroll input before Always-On Voice automatically pauses
 /// ("Away from keyboard"). Any mouse move, scroll, click, or keypress immediately re-arms it,
 /// preventing accidental dictation when the user steps away or turns to speak to someone in the room.
@@ -342,6 +353,41 @@ pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>
     }
 }
 
+/// Pure eligibility gate deciding whether standby wake-word spotting (e.g. `"Bugle, ..."`)
+/// is permitted when Always-On Voice Type is NOT armed for typing into a focused text field.
+/// Enforces every safety guard (Mute, Local Whisper, Transcript Mic, Active Meeting, Privacy Guard,
+/// Room Conversation Cooldown, AFK) while permitting wake-word Ask HUD from reading apps, browsers,
+/// PDFs, Desktop, or the HUD itself.
+pub fn is_wake_word_standby_eligible(
+    input: &AlwaysOnEligibilityInput<'_>,
+    wake_word_enabled: bool,
+    wake_word: &str,
+) -> bool {
+    if !wake_word_enabled || wake_word.trim().is_empty() {
+        return false;
+    }
+    if !input.enabled
+        || input.muted
+        || !input.provider_supported
+        || input.call_mic_active
+        || input.active_meeting_context
+        || input.window_redacted
+        || input.room_conversation_cooldown
+        || input.anchor_pill_dictating
+        || input.prompt_bar_dictating
+    {
+        return false;
+    }
+    if input.afk_disarm_secs > 0.0
+        && input
+            .user_idle_secs
+            .is_some_and(|idle| idle >= input.afk_disarm_secs)
+    {
+        return false;
+    }
+    true
+}
+
 /// Returns `true` when computer-wide hardware/window activity indicates a live call or meeting
 /// in the background (external mic in use, camera active with a meeting/browser app, or visible
 /// meeting window playing audio / recent meeting window with active system speech).
@@ -433,12 +479,18 @@ pub fn compute_always_on_voice_status(
         .lock()
         .as_ref()
         .is_some_and(|s| s.auto_armed);
+    let wake_word_ask_active = state
+        .ask_keyword_listener
+        .lock()
+        .as_ref()
+        .is_some_and(|s| s.wake_word_triggered);
     let active = state
         .live_dictation
         .lock()
         .as_ref()
         .is_some_and(|s| s.auto_armed)
-        || prompt_bar_auto_active;
+        || prompt_bar_auto_active
+        || wake_word_ask_active;
 
     // Fast path when Always-On Voice is disabled or muted: skip all window scrubbing,
     // adapter resolution, computer-activity inspection, and recent-window walks.
@@ -575,7 +627,7 @@ pub fn compute_always_on_voice_status(
         muted,
         armed,
         active,
-        reason: if active && prompt_bar_auto_active {
+        reason: if active && (prompt_bar_auto_active || wake_word_ask_active) {
             "Listening · Ask HUD".to_string()
         } else if active && !app_name.trim().is_empty() {
             format!("Listening · {}", app_name.trim())
@@ -589,6 +641,73 @@ pub fn compute_always_on_voice_status(
 
 pub fn is_window_eligible_for_auto_arm(state: &AppState, win: &ActiveWindowInfo) -> bool {
     compute_always_on_voice_status(state, Some(win)).armed
+}
+
+/// Evaluates whether standby wake-word spotting is eligible for the current live focus snapshot
+/// (respecting Privacy Guard, active meetings, Room Conversation Cooldown, and AFK disarm).
+pub fn is_wake_word_standby_eligible_for_window(
+    state: &AppState,
+    live_win: &ActiveWindowInfo,
+) -> bool {
+    let (enabled, provider_supported, wake_word_enabled, wake_word, privacy_cfg) = {
+        let s = state.settings.read();
+        (
+            s.stt.always_on_voice_type,
+            s.stt.provider == SttProviderKind::LocalWhisper,
+            s.stt.wake_word_enabled,
+            s.stt.wake_word.clone(),
+            s.privacy.clone(),
+        )
+    };
+    if !enabled || !provider_supported || !wake_word_enabled || wake_word.trim().is_empty() {
+        return false;
+    }
+    let muted = state.always_on_voice_muted.load(Ordering::Relaxed);
+    let call_mic_active = state.call_mic_active.load(Ordering::Relaxed);
+    let anchor_pill_dictating = state.anchor_pill_dictation.lock().is_some();
+    let prompt_bar_dictating = state.prompt_bar_dictation.lock().is_some();
+
+    let cached_win = state.focused_window.read().clone();
+    let cached_redacted = state.focused_window_redaction.read().is_some()
+        && cached_win
+            .as_ref()
+            .is_some_and(|c| live_win.pid.is_some() && live_win.pid == c.pid);
+    let enriched = merge_cached_window_enrichment(live_win.clone(), cached_win.as_ref());
+    let (_, redaction_reason) = scrub_window_if_redacted(enriched.clone(), &privacy_cfg);
+    let resolved = state.adapter_registry.resolve(&enriched);
+    let focused_is_meeting = context_engine::is_meeting_window(&enriched)
+        || resolved.category == hud_sdk::AdapterCategory::Meeting;
+    let active_meeting_context = focused_is_meeting || is_background_meeting_live(state);
+    let user_idle_secs = perception::seconds_since_last_user_input();
+    let room_conversation_cooldown = is_room_conversation_cooldown_active(state, user_idle_secs);
+
+    is_wake_word_standby_eligible(
+        &AlwaysOnEligibilityInput {
+            enabled,
+            muted,
+            provider_supported,
+            call_mic_active,
+            active_meeting_context,
+            room_conversation_cooldown,
+            window_redacted: redaction_reason.is_some() || cached_redacted,
+            hud_focused: state.hud_focused.load(Ordering::Relaxed),
+            prompt_bar_focused: false,
+            anchor_pill_dictating,
+            prompt_bar_dictating,
+            dictate_ready: false,
+            focused_element_editable: enriched.focused_element_editable,
+            scope: AlwaysOnVoiceScope::AllEditableInputs,
+            app_name: &enriched.app_name,
+            window_title: &enriched.window_title,
+            url: enriched.url.as_deref(),
+            auto_submit_apps: &[],
+            adapter_always_on_eligible: None,
+            user_idle_secs,
+            afk_disarm_secs: DEFAULT_ALWAYS_ON_AFK_DISARM_SECS,
+        },
+        wake_word_enabled,
+        &wake_word,
+    )
 }
 
 pub fn emit_always_on_voice_status(state: &AppState) -> AlwaysOnVoiceStatus {
@@ -871,7 +990,8 @@ fn capture_always_on_fingerprint(state: &AppState) -> AlwaysOnWatcherFingerprint
     let prompt_bar_focused = hud_focused && state.prompt_bar_focused.load(Ordering::Relaxed);
     let dictation_active = state.live_dictation.lock().is_some()
         || state.prompt_bar_dictation.lock().is_some()
-        || state.anchor_pill_dictation.lock().is_some();
+        || state.anchor_pill_dictation.lock().is_some()
+        || state.ask_keyword_listener.lock().is_some();
     let redacted = state.focused_window_redaction.read().is_some();
     let room_conversation_cooldown = state.room_conversation_cooldown.lock().is_some();
     let (focused_pid, focused_editable, focused_app, focused_title) = {
@@ -913,6 +1033,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
         let mut last_status_computed_at: Option<std::time::Instant> = None;
         let mut last_checked_epoch: u64 = 0;
         let mut last_checked_window_sig: (Option<u32>, Option<bool>, bool) = (None, None, false);
+        let mut last_wake_probe_epoch: u64 = 0;
         let mut next_sleep_ms: u64 = 65;
 
         loop {
@@ -955,6 +1076,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 || state.live_dictation.lock().is_some()
                 || state.anchor_pill_dictation.lock().is_some()
                 || state.prompt_bar_dictation.lock().is_some()
+                || state.ask_keyword_listener.lock().is_some()
                 || state.voice_flag.lock().is_some()
                 || state.owner_enroll_capture_active.load(Ordering::Relaxed)
                 || perception::is_tts_speaking_or_recent(500)
@@ -1001,7 +1123,9 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             let live_pb_focused = crate::is_prompt_bar_dictation_target_active(&state);
             let live_sig = (live_win.pid, live_win.focused_element_editable, live_pb_focused);
             let live_status = compute_always_on_voice_status(&state, Some(&live_win));
-            if !live_status.armed {
+            let wake_word_standby_only =
+                !live_status.armed && is_wake_word_standby_eligible_for_window(&state, &live_win);
+            if !live_status.armed && !wake_word_standby_only {
                 last_checked_epoch = epoch;
                 last_checked_window_sig = live_sig;
                 continue;
@@ -1010,20 +1134,35 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             let Some(wake_snap) = vad_snap else {
                 continue;
             };
-            if wake_snap.epoch != epoch || wake_snap.pcm_16k.len() < STANDBY_WAKE_MIN_SAMPLES {
+            let min_required_samples = if wake_word_standby_only {
+                if last_wake_probe_epoch == epoch {
+                    WAKE_WORD_PROBE_FINAL_SAMPLES
+                } else {
+                    WAKE_WORD_PROBE_MIN_SAMPLES
+                }
+            } else {
+                STANDBY_WAKE_MIN_SAMPLES
+            };
+            if wake_snap.epoch != epoch || wake_snap.pcm_16k.len() < min_required_samples {
                 continue;
             }
 
             // Gate on pre-AGC near-field SNR/distance + post-AGC continuity + Silero VAD
             // (~1 ms CPU, 0% Metal GPU) AND optional Own-Voice Print verification (~1.7 ms Apple
             // Neural Engine, 0% Metal GPU) inside a single blocking hop so clicks, throat clears,
-            // across-the-room chatter, and YouTube/speaker bleed never wake Live Dictation.
-            let (vp_enabled, vp_threshold, vad_threshold) = {
+            // across-the-room chatter, and YouTube/speaker bleed never wake Live Dictation or
+            // trigger standby wake-word Whisper probes.
+            let (vp_enabled, vp_threshold, vad_threshold, stt_cfg_for_wake) = {
                 let s = state.settings.read();
                 (
                     s.stt.owner_voice_lock_enabled,
                     s.stt.owner_voice_lock_threshold,
                     s.stt.vad_threshold,
+                    if wake_word_standby_only {
+                        Some(s.stt.clone())
+                    } else {
+                        None
+                    },
                 )
             };
             let check_owner_vp = vp_enabled && state.has_active_owner_voiceprint();
@@ -1037,22 +1176,29 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                     vad_threshold,
                     strict_bleed_guard,
                 ) {
-                    return (false, None, snap_len);
+                    return (false, None, snap_len, None);
                 }
-                if !check_owner_vp {
-                    return (true, None, snap_len);
-                }
-                let outcome = crate::owner_voice::verify_owner_pcm(
-                    &state_for_gate,
-                    &wake_snap.pcm_16k,
-                    vp_threshold,
-                );
-                (true, outcome, snap_len)
+                let outcome = if check_owner_vp {
+                    crate::owner_voice::verify_owner_pcm(
+                        &state_for_gate,
+                        &wake_snap.pcm_16k,
+                        vp_threshold,
+                    )
+                } else {
+                    None
+                };
+                let probe_pcm = if wake_word_standby_only {
+                    let cap = wake_snap.pcm_16k.len().min(WAKE_WORD_PROBE_MAX_SAMPLES);
+                    Some(wake_snap.pcm_16k[..cap].to_vec())
+                } else {
+                    None
+                };
+                (true, outcome, snap_len, probe_pcm)
             })
             .await
-            .unwrap_or((false, None, 0));
+            .unwrap_or((false, None, 0, None));
 
-            let (is_human_speech, owner_outcome, snap_len) = gate_res;
+            let (is_human_speech, owner_outcome, snap_len, probe_pcm) = gate_res;
             if !is_human_speech {
                 // Only defer until more samples arrive if it's a very short transient; once we've
                 // inspected >0.8s of non-speech in this epoch, ignore the rest of the epoch.
@@ -1096,6 +1242,36 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                     continue;
                 }
             }
+
+            // Outside editable text inputs, run at most 1–2 fast streaming Whisper probes on the
+            // opening audio slice to spot the configured wake word (default `"Bugle"`).
+            let standby_wake_match = if wake_word_standby_only {
+                let (Some(stt_cfg), Some(pcm_for_probe)) = (stt_cfg_for_wake, probe_pcm) else {
+                    continue;
+                };
+                let wake_spec = stt_cfg.wake_word.clone();
+                let matched = crate::dictation::probe_standby_wake_word(
+                    &state,
+                    &stt_cfg,
+                    pcm_for_probe,
+                    &wake_spec,
+                )
+                .await;
+                match matched {
+                    Some(m) => Some(m),
+                    None => {
+                        if snap_len >= WAKE_WORD_PROBE_FINAL_SAMPLES {
+                            last_checked_epoch = epoch;
+                            last_checked_window_sig = live_sig;
+                        } else {
+                            last_wake_probe_epoch = epoch;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
 
             if state.voice_flag.lock().is_some()
                 || state.owner_enroll_capture_active.load(Ordering::SeqCst)
@@ -1142,7 +1318,36 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                         continue;
                     }
 
-                    if crate::is_prompt_bar_dictation_target_active(&state) {
+                    if let Some(wake_match) = standby_wake_match {
+                        let started = crate::dictation::start_wake_word_ask_session(
+                            &state,
+                            my_gen,
+                            Some(live_win.clone()),
+                            wake_match.matched_phrase.clone(),
+                        );
+                        last_checked_epoch = epoch;
+                        last_checked_window_sig = live_sig;
+                        if started {
+                            tracing::info!(
+                                wake_phrase = %wake_match.matched_phrase,
+                                app = %live_win.app_name,
+                                seed_samples,
+                                "standby wake word promoted speech into Ask HUD"
+                            );
+                            let active_status =
+                                compute_always_on_voice_status(&state, Some(&live_win));
+                            last_emitted = Some(active_status);
+                            let _ = crate::finish_ptt_start_and_check_release(&state, _start_guard);
+                        } else {
+                            let audio_abort = state.audio.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = audio_abort.stop_and_take_pcm_16khz();
+                            })
+                            .await;
+                            state.ptt_release_pending.store(false, Ordering::SeqCst);
+                            drop(_start_guard);
+                        }
+                    } else if crate::is_prompt_bar_dictation_target_active(&state) {
                         crate::start_prompt_bar_dictation(&state, my_gen, 0, false, true);
                         tracing::info!(
                             seed_samples,
@@ -1388,6 +1593,44 @@ mod tests {
         assert!(should_clear_room_cooldown_for_input(2.5, Some(0.1)));
         // OS idle unavailable -> stays paused until timer expires or ⌥Space pressed.
         assert!(!should_clear_room_cooldown_for_input(5.0, None));
+    }
+
+    #[test]
+    fn wake_word_standby_allows_non_editable_apps_while_enforcing_all_safety_guards() {
+        let apps = default_apps();
+
+        // Reading Chrome (non-editable, Ask-only) -> NOT armed for typing, YES eligible for wake word!
+        let mut chrome_reading = base_input(&apps);
+        chrome_reading.app_name = "Google Chrome";
+        chrome_reading.focused_element_editable = Some(false);
+        chrome_reading.dictate_ready = false;
+        assert!(!evaluate_always_on_voice_eligibility(&chrome_reading).0);
+        assert!(is_wake_word_standby_eligible(&chrome_reading, true, "bugle"));
+
+        // Disabled or empty wake word -> never eligible
+        assert!(!is_wake_word_standby_eligible(&chrome_reading, false, "bugle"));
+        assert!(!is_wake_word_standby_eligible(&chrome_reading, true, "   "));
+
+        // Safety guards block wake-word standby identically to Always-On Voice Type
+        let mut muted = chrome_reading.clone();
+        muted.muted = true;
+        assert!(!is_wake_word_standby_eligible(&muted, true, "bugle"));
+
+        let mut meeting = chrome_reading.clone();
+        meeting.active_meeting_context = true;
+        assert!(!is_wake_word_standby_eligible(&meeting, true, "bugle"));
+
+        let mut redacted = chrome_reading.clone();
+        redacted.window_redacted = true;
+        assert!(!is_wake_word_standby_eligible(&redacted, true, "bugle"));
+
+        let mut room_cd = chrome_reading.clone();
+        room_cd.room_conversation_cooldown = true;
+        assert!(!is_wake_word_standby_eligible(&room_cd, true, "bugle"));
+
+        let mut afk = chrome_reading.clone();
+        afk.user_idle_secs = Some(35.0);
+        assert!(!is_wake_word_standby_eligible(&afk, true, "bugle"));
     }
 
     #[test]

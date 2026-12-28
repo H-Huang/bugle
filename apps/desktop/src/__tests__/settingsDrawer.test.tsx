@@ -539,6 +539,34 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     const kwInput = await screen.findByLabelText("Ask send keyword");
     expect(kwInput).toHaveValue("submit, send, send it");
 
+    // Verify Ask HUD Wake Word defaults to "bugle", supports 1-click preset & toggle
+    const wakeInput = screen.getByLabelText("Ask HUD wake word");
+    expect(wakeInput).toHaveValue("bugle");
+    await user.click(screen.getByRole("button", { name: /^[“"]jarvis[”"]$/i }));
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stt: expect.objectContaining({
+            wakeWord: "jarvis",
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+    await user.click(
+      screen.getByRole("switch", { name: "Ask HUD Wake Word" })
+    );
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stt: expect.objectContaining({
+            wakeWordEnabled: false,
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+
     // Click a 1-click preset ("over") -> auto-saves immediately
     await user.click(screen.getByRole("button", { name: /^[“"]over[”"]$/i }));
     await waitFor(() => {

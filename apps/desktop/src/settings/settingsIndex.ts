@@ -155,6 +155,14 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
   {
+    id: "voice-wake-word",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Ask HUD wake word",
+    description: "Say a configurable wake word (default “Bugle”) from any app to ask Bugle directly without typing into text boxes",
+    keywords: ["wake", "wake word", "hotword", "bugle", "hey bugle", "alexa", "jarvis", "ask", "hands-free", "voice", "trigger"],
+  },
+  {
     id: "voice-ask-send-keyword",
     tab: "voice",
     tabLabel: "Voice",
