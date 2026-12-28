@@ -277,6 +277,19 @@ struct GithubReleasePayload {
     assets: Vec<GithubReleaseAsset>,
 }
 
+fn is_rolling_channel_mirror_tag(tag: &str) -> bool {
+    matches!(tag.trim().to_ascii_lowercase().as_str(), "beta" | "nightly")
+}
+
+/// Returns true when checking or installing for a different release channel than the currently
+/// running build (e.g. switching from `0.3.0-beta.1` back to `Stable` `0.2.0`), where the updater
+/// must accept any signed version `!= current` rather than only strictly newer versions.
+fn should_allow_cross_channel_switch(current_version: &str, target_channel: UpdateChannel) -> bool {
+    let current_norm = normalize_version(current_version);
+    let current_channel = classify_release_channel(&current_norm, current_norm.contains('-'));
+    current_channel != target_channel
+}
+
 /// Parses GitHub `/repos/<slug>/releases` JSON into UI-ready `AppReleaseInfo` records.
 pub fn parse_github_releases_json(
     raw_json: &str,
@@ -288,7 +301,7 @@ pub fn parse_github_releases_json(
     let current_norm = normalize_version(current_version);
     let mut out = Vec::new();
     for rel in payloads {
-        if rel.draft {
+        if rel.draft || is_rolling_channel_mirror_tag(&rel.tag_name) {
             continue;
         }
         if !include_prereleases && rel.prerelease {
@@ -405,12 +418,16 @@ pub(crate) async fn run_update_check(
     let parsed_url = Url::parse(&manifest_url)
         .map_err(|e| format!("invalid updater manifest URL '{manifest_url}': {e}"))?;
 
-    let updater = app
+    let mut builder = app
         .updater_builder()
         .pubkey(pubkey)
         .endpoints(vec![parsed_url])
         .map_err(|e| format!("failed to configure updater endpoint: {e}"))?
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(15));
+    if should_allow_cross_channel_switch(&current_version, channel) {
+        builder = builder.version_comparator(|current, remote| remote.version != current);
+    }
+    let updater = builder
         .build()
         .map_err(|e| format!("failed to initialize updater: {e}"))?;
 
@@ -623,6 +640,7 @@ pub(crate) async fn install_update(
     let parsed_url = Url::parse(&manifest_url)
         .map_err(|e| format!("invalid updater manifest URL '{manifest_url}': {e}"))?;
 
+    let current_version = app.package_info().version.to_string();
     let mut builder = app
         .updater_builder()
         .pubkey(pubkey)
@@ -630,9 +648,11 @@ pub(crate) async fn install_update(
         .map_err(|e| format!("failed to configure updater endpoint: {e}"))?
         .timeout(Duration::from_secs(30));
 
-    // When the user explicitly picks a release tag (e.g., switching to Beta or rolling back
-    // to an earlier version), allow installing any signed version != current.
-    if explicit_tag.is_some() {
+    // Allow installing any signed version != current when the user explicitly picks a release tag
+    // OR switches channels (e.g., returning from Beta/Nightly back to Stable).
+    if explicit_tag.is_some()
+        || should_allow_cross_channel_switch(&current_version, effective_channel)
+    {
         builder = builder.version_comparator(|current, remote| remote.version != current);
     }
 
@@ -957,5 +977,71 @@ mod tests {
         assert!(!is_version_downgrade("0.2.0+build.1", "0.2.0+build.2"));
         assert!(!is_version_downgrade("0.2.0+build.9", "0.2.0+build.1"));
         assert!(is_version_downgrade("0.2.1+meta", "0.2.0+meta"));
+    }
+
+    #[test]
+    fn filters_rolling_channel_mirror_tags_from_version_picker() {
+        let sample = r#"[
+          {
+            "tag_name": "beta",
+            "name": "Beta Channel Latest",
+            "body": "Rolling mirror",
+            "draft": false,
+            "prerelease": true,
+            "html_url": "https://github.com/H-Huang/bugle/releases/tag/beta",
+            "assets": [
+              { "name": "latest.json", "browser_download_url": "https://github.com/H-Huang/bugle/releases/download/beta/latest.json" }
+            ]
+          },
+          {
+            "tag_name": "nightly",
+            "name": "Nightly Channel Latest",
+            "body": "Rolling mirror",
+            "draft": false,
+            "prerelease": true,
+            "html_url": "https://github.com/H-Huang/bugle/releases/tag/nightly",
+            "assets": [
+              { "name": "latest.json", "browser_download_url": "https://github.com/H-Huang/bugle/releases/download/nightly/latest.json" }
+            ]
+          },
+          {
+            "tag_name": "v0.2.0-beta.1",
+            "name": "v0.2.0-beta.1",
+            "body": "Real beta release",
+            "draft": false,
+            "prerelease": true,
+            "html_url": "https://github.com/H-Huang/bugle/releases/tag/v0.2.0-beta.1",
+            "assets": [
+              { "name": "latest.json", "browser_download_url": "https://github.com/H-Huang/bugle/releases/download/v0.2.0-beta.1/latest.json" }
+            ]
+          }
+        ]"#;
+        let parsed = parse_github_releases_json(sample, "0.2.0", true).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].tag, "v0.2.0-beta.1");
+    }
+
+    #[test]
+    fn allows_cross_channel_switch_comparator_when_returning_to_stable() {
+        assert!(should_allow_cross_channel_switch(
+            "0.3.0-beta.1",
+            UpdateChannel::Stable
+        ));
+        assert!(should_allow_cross_channel_switch(
+            "0.3.0-nightly.20261227",
+            UpdateChannel::Stable
+        ));
+        assert!(should_allow_cross_channel_switch(
+            "0.2.0",
+            UpdateChannel::Beta
+        ));
+        assert!(!should_allow_cross_channel_switch(
+            "0.2.0",
+            UpdateChannel::Stable
+        ));
+        assert!(!should_allow_cross_channel_switch(
+            "0.3.0-beta.1",
+            UpdateChannel::Beta
+        ));
     }
 }
