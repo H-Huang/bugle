@@ -641,6 +641,18 @@ export const MishearReportComposer = memo(function MishearReportComposer({
   onSubmit,
   onSpeakNote,
 }: MishearReportComposerProps) {
+  // Focus on mount so first lazy <Suspense> load still focuses the right input
+  // and keeps Enter/Escape keyboard shortcuts working immediately.
+  useEffect(() => {
+    if (excerpt && excerpt.trim().length > 0) {
+      noteInputRef.current?.focus();
+    } else {
+      excerptInputRef.current?.focus();
+    }
+    // Only focus when the composer opens, not on every keystroke in excerpt.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <div
       data-testid="record-mishear-composer"

@@ -759,95 +759,6 @@ const TranscriptRow = memo(function TranscriptRow({
 
 const EMPTY_PHRASES: string[] = [];
 
-const PrefixTranscriptRows = memo(function PrefixTranscriptRows({
-  sections,
-  sectionCachedLenses,
-  sectionFlaggedPhrases,
-  activeInspectSegmentId,
-  expandedRowKey,
-  exploredSegmentIds,
-  cachedLensesBySegment,
-  flaggedLineIds,
-  onRowClick,
-  onSelectAction,
-  onSelectPhraseAction,
-  onReportMishear,
-  onQuickFlagMishear,
-  onStartWordFix,
-  onCloseActions,
-  onToggleFlag,
-  onFlagPhraseText,
-  onEditSpeaker,
-}: {
-  sections: TranscriptSection[];
-  sectionCachedLenses: Map<string, Set<CallInspectLens>>;
-  sectionFlaggedPhrases: Map<string, string[]>;
-  activeInspectSegmentId?: string | null;
-  expandedRowKey?: string | null;
-  exploredSegmentIds: Set<string>;
-  cachedLensesBySegment?: Map<string, Set<CallInspectLens>>;
-  flaggedLineIds: Set<string>;
-  onRowClick: (seg: TranscriptSegment) => void;
-  onSelectAction: (
-    seg: TranscriptSegment,
-    opts: { lens?: PresetInspectLens; customQuestion?: string }
-  ) => void;
-  onSelectPhraseAction: (
-    seg: TranscriptSegment,
-    phrase: string,
-    opts: { lens?: PresetInspectLens; customQuestion?: string }
-  ) => void;
-  onReportMishear: (excerpt: string) => void;
-  onQuickFlagMishear?: (section: TranscriptSection, phrase: string) => void;
-  onStartWordFix?: (section: TranscriptSection, phrase: string) => void;
-  onCloseActions: () => void;
-  onToggleFlag: (seg: TranscriptSegment) => void;
-  onFlagPhraseText: (seg: TranscriptSegment, phrase: string) => void;
-  onEditSpeaker: (speaker: RemoteSpeakerSummary) => void;
-}) {
-  return (
-    <>
-      {sections.map((section) => {
-        let isLineFlagged = false;
-        let isOpen = false;
-        let isExplored = false;
-
-        for (const segId of section.segmentIds) {
-          if (flaggedLineIds.has(segId)) isLineFlagged = true;
-          if (activeInspectSegmentId === segId) isOpen = true;
-          if (exploredSegmentIds.has(segId)) isExplored = true;
-        }
-
-        return (
-          <TranscriptRow
-            key={section.id}
-            section={section}
-            isOpen={isOpen}
-            isExpanded={expandedRowKey === section.id}
-            isExplored={isExplored}
-            cachedLenses={sectionCachedLenses.get(section.id)}
-            cachedLensesBySegment={cachedLensesBySegment}
-            isLineFlagged={isLineFlagged}
-            flaggedPhrases={
-              sectionFlaggedPhrases.get(section.id) ?? EMPTY_PHRASES
-            }
-            onRowClick={onRowClick}
-            onSelectAction={onSelectAction}
-            onSelectPhraseAction={onSelectPhraseAction}
-            onReportMishear={onReportMishear}
-            onQuickFlagMishear={onQuickFlagMishear}
-            onStartWordFix={onStartWordFix}
-            onCloseActions={onCloseActions}
-            onToggleFlag={onToggleFlag}
-            onFlagPhraseText={onFlagPhraseText}
-            onEditSpeaker={onEditSpeaker}
-          />
-        );
-      })}
-    </>
-  );
-});
-
 const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
   sections,
   activeInspectSegmentId,
@@ -931,76 +842,57 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
     return map;
   }, [sections, flaggedPhrasesBySegment]);
 
-  // Split finalized prefix from the last section so 5-10 Hz Whisper partial updates
-  // (`inlineInterimForLast`) only re-render the single active tail row (O(1) instead of O(N)).
-  const prefixSections = useMemo(
-    () => (sections.length > 1 ? sections.slice(0, -1) : []),
-    [sections]
+  // Precompute per-section boolean flags once per section/flag change (not on every 5-10 Hz
+  // `inlineInterimForLast` tick) while keeping all rows in a single flat sibling list so the
+  // tail `TranscriptRow` never unmounts/remounts when a new section arrives.
+  const sectionFlags = useMemo(
+    () =>
+      sections.map((section) => {
+        let isLineFlagged = false;
+        let isOpen = false;
+        let isExplored = false;
+        for (const segId of section.segmentIds) {
+          if (flaggedLineIds.has(segId)) isLineFlagged = true;
+          if (activeInspectSegmentId === segId) isOpen = true;
+          if (exploredSegmentIds.has(segId)) isExplored = true;
+        }
+        return { isLineFlagged, isOpen, isExplored };
+      }),
+    [sections, flaggedLineIds, activeInspectSegmentId, exploredSegmentIds]
   );
-  const lastSection =
-    sections.length > 0 ? sections[sections.length - 1] : null;
 
-  let lastLineFlagged = false;
-  let lastOpen = false;
-  let lastExplored = false;
-  if (lastSection) {
-    for (const segId of lastSection.segmentIds) {
-      if (flaggedLineIds.has(segId)) lastLineFlagged = true;
-      if (activeInspectSegmentId === segId) lastOpen = true;
-      if (exploredSegmentIds.has(segId)) lastExplored = true;
-    }
-  }
-
+  const lastIdx = sections.length - 1;
   return (
     <>
-      {prefixSections.length > 0 && (
-        <PrefixTranscriptRows
-          sections={prefixSections}
-          sectionCachedLenses={sectionCachedLenses}
-          sectionFlaggedPhrases={sectionFlaggedPhrases}
-          activeInspectSegmentId={activeInspectSegmentId}
-          expandedRowKey={expandedRowKey}
-          exploredSegmentIds={exploredSegmentIds}
-          cachedLensesBySegment={cachedLensesBySegment}
-          flaggedLineIds={flaggedLineIds}
-          onRowClick={onRowClick}
-          onSelectAction={onSelectAction}
-          onSelectPhraseAction={onSelectPhraseAction}
-          onReportMishear={onReportMishear}
-          onQuickFlagMishear={onQuickFlagMishear}
-          onStartWordFix={onStartWordFix}
-          onCloseActions={onCloseActions}
-          onToggleFlag={onToggleFlag}
-          onFlagPhraseText={onFlagPhraseText}
-          onEditSpeaker={onEditSpeaker}
-        />
-      )}
-      {lastSection && (
-        <TranscriptRow
-          key={lastSection.id}
-          section={lastSection}
-          isOpen={lastOpen}
-          isExpanded={expandedRowKey === lastSection.id}
-          isExplored={lastExplored}
-          cachedLenses={sectionCachedLenses.get(lastSection.id)}
-          cachedLensesBySegment={cachedLensesBySegment}
-          isLineFlagged={lastLineFlagged}
-          flaggedPhrases={
-            sectionFlaggedPhrases.get(lastSection.id) ?? EMPTY_PHRASES
-          }
-          inlineInterim={inlineInterimForLast}
-          onRowClick={onRowClick}
-          onSelectAction={onSelectAction}
-          onSelectPhraseAction={onSelectPhraseAction}
-          onReportMishear={onReportMishear}
-          onQuickFlagMishear={onQuickFlagMishear}
-          onStartWordFix={onStartWordFix}
-          onCloseActions={onCloseActions}
-          onToggleFlag={onToggleFlag}
-          onFlagPhraseText={onFlagPhraseText}
-          onEditSpeaker={onEditSpeaker}
-        />
-      )}
+      {sections.map((section, idx) => {
+        const flags = sectionFlags[idx];
+        return (
+          <TranscriptRow
+            key={section.id}
+            section={section}
+            isOpen={flags.isOpen}
+            isExpanded={expandedRowKey === section.id}
+            isExplored={flags.isExplored}
+            cachedLenses={sectionCachedLenses.get(section.id)}
+            cachedLensesBySegment={cachedLensesBySegment}
+            isLineFlagged={flags.isLineFlagged}
+            flaggedPhrases={
+              sectionFlaggedPhrases.get(section.id) ?? EMPTY_PHRASES
+            }
+            inlineInterim={idx === lastIdx ? inlineInterimForLast : undefined}
+            onRowClick={onRowClick}
+            onSelectAction={onSelectAction}
+            onSelectPhraseAction={onSelectPhraseAction}
+            onReportMishear={onReportMishear}
+            onQuickFlagMishear={onQuickFlagMishear}
+            onStartWordFix={onStartWordFix}
+            onCloseActions={onCloseActions}
+            onToggleFlag={onToggleFlag}
+            onFlagPhraseText={onFlagPhraseText}
+            onEditSpeaker={onEditSpeaker}
+          />
+        );
+      })}
     </>
   );
 });
@@ -1324,25 +1216,6 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const mishearInputRef = useRef<HTMLInputElement | null>(null);
   const mishearExcerptInputRef = useRef<HTMLInputElement | null>(null);
   const mishearTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (reportingMishear) {
-      if (mishearExcerpt && mishearExcerpt.trim().length > 0) {
-        mishearInputRef.current?.focus();
-      } else {
-        mishearExcerptInputRef.current?.focus();
-      }
-    }
-    // Only focus when the composer opens, not on every keystroke in mishearExcerpt.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reportingMishear]);
-
-  useEffect(() => {
-    if (wordFixTarget) {
-      wordFixInputRef.current?.focus();
-      wordFixInputRef.current?.select();
-    }
-  }, [wordFixTarget]);
 
   const showMishearNotice = useCallback((label: string) => {
     if (mishearTimerRef.current !== null) {
@@ -1842,42 +1715,41 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       : "none";
     const hasLive = Boolean(interimSystem.trim() || interimUser.trim());
 
-    if (spacer) {
-      if (
-        !active ||
-        viewFilter !== "all" ||
-        Boolean(expandedRowKey) ||
-        !hasLive ||
-        liveFloorRef.current.anchorKey !== floorAnchorKey
-      ) {
-        if (liveFloorRef.current.padPx !== 0) {
+    if (
+      !spacer ||
+      !active ||
+      viewFilter !== "all" ||
+      Boolean(expandedRowKey) ||
+      !hasLive ||
+      liveFloorRef.current.anchorKey !== floorAnchorKey
+    ) {
+      if (spacer && liveFloorRef.current.padPx !== 0) {
+        spacer.style.height = "0px";
+      }
+      liveFloorRef.current = {
+        anchorKey: floorAnchorKey,
+        maxContentHeight: 0,
+        padPx: 0,
+      };
+    } else if (el) {
+      // Use cached `padPx` instead of reading `spacer.offsetHeight` to avoid an extra
+      // synchronous layout read on every Whisper partial tick.
+      const currentSpacerPx = liveFloorRef.current.padPx;
+      const contentHeight = Math.max(0, el.scrollHeight - currentSpacerPx);
+      if (contentHeight >= liveFloorRef.current.maxContentHeight) {
+        liveFloorRef.current.maxContentHeight = contentHeight;
+        if (currentSpacerPx !== 0) {
+          liveFloorRef.current.padPx = 0;
           spacer.style.height = "0px";
         }
-        liveFloorRef.current = {
-          anchorKey: floorAnchorKey,
-          maxContentHeight: 0,
-          padPx: 0,
-        };
-      } else if (el) {
-        // Use cached `padPx` instead of reading `spacer.offsetHeight` to avoid an extra
-        // synchronous layout read on every Whisper partial tick.
-        const currentSpacerPx = liveFloorRef.current.padPx;
-        const contentHeight = Math.max(0, el.scrollHeight - currentSpacerPx);
-        if (contentHeight >= liveFloorRef.current.maxContentHeight) {
-          liveFloorRef.current.maxContentHeight = contentHeight;
-          if (currentSpacerPx !== 0) {
-            liveFloorRef.current.padPx = 0;
-            spacer.style.height = "0px";
-          }
-        } else {
-          const pad = Math.min(
-            120,
-            liveFloorRef.current.maxContentHeight - contentHeight
-          );
-          if (pad !== currentSpacerPx) {
-            liveFloorRef.current.padPx = pad;
-            spacer.style.height = `${pad}px`;
-          }
+      } else {
+        const pad = Math.min(
+          120,
+          liveFloorRef.current.maxContentHeight - contentHeight
+        );
+        if (pad !== currentSpacerPx) {
+          liveFloorRef.current.padPx = pad;
+          spacer.style.height = `${pad}px`;
         }
       }
     }

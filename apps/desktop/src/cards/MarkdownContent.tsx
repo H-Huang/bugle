@@ -208,10 +208,13 @@ const MARKDOWN_COMPONENTS: Components = {
  * completed prefix blocks stay memoized and each token delta re-parses only
  * the active tail block.
  */
+const LIST_ITEM_START_RE = /^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]/;
+
 function splitMarkdownBlocks(src: string): string[] {
   const blocks: string[] = [];
   const lines = src.split("\n");
   let current: string[] = [];
+  let currentHasListItem = false;
   let fenceChar: "`" | "~" | null = null;
   let fenceLen = 0;
 
@@ -222,8 +225,8 @@ function splitMarkdownBlocks(src: string): string[] {
     if (fenceChar !== null) {
       current.push(line);
       // CommonMark closing fence: up to 3 leading spaces, at least `fenceLen` of the same
-      // char, followed only by optional whitespace.
-      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      // char, followed only by optional horizontal whitespace (and optional `\r` for CRLF).
+      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?$/.exec(line);
       if (
         closeMatch &&
         closeMatch[1][0] === fenceChar &&
@@ -250,21 +253,30 @@ function splitMarkdownBlocks(src: string): string[] {
     }
 
     if (trimmed === "" && current.length > 0) {
-      // Peek ahead: if the next non-blank line is an indented continuation (e.g. multi-paragraph
-      // list item or indented code block), keep it in the same block.
+      // Peek ahead: keep indented continuations (multi-paragraph list item / indented code)
+      // and consecutive loose list items (`1. ...\n\n1. ...` or `- ...\n\n- ...`) in the
+      // same block so auto-numbering and `<ol>`/`<ul>` semantics remain intact.
       let nextIdx = i + 1;
       while (nextIdx < lines.length && lines[nextIdx].trim() === "") {
         nextIdx += 1;
       }
-      if (nextIdx < lines.length && /^[ \t]+\S/.test(lines[nextIdx])) {
+      if (
+        nextIdx < lines.length &&
+        (/^[ \t]+\S/.test(lines[nextIdx]) ||
+          (currentHasListItem && LIST_ITEM_START_RE.test(lines[nextIdx])))
+      ) {
         current.push(line);
         continue;
       }
       blocks.push(current.join("\n"));
       current = [];
+      currentHasListItem = false;
       continue;
     }
 
+    if (LIST_ITEM_START_RE.test(line)) {
+      currentHasListItem = true;
+    }
     current.push(line);
   }
 
