@@ -207,6 +207,10 @@ pub struct AppState {
     mcp_clips_dir: Arc<RwLock<Option<String>>>,
     pub mcp_usage: Arc<RwLock<agent_bus::McpUsageStats>>,
     pub active_stream_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
+    pub(crate) pending_ask_prewarm:
+        Arc<Mutex<Option<crate::prompt_routing::PendingAskPrewarm>>>,
+    pub(crate) pending_ask_prewarm_task:
+        Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub call_inspect_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     pub focused_window: Arc<RwLock<Option<shared_types::ActiveWindowInfo>>>,
     /// PrivacyGuard redaction reason for `focused_window` *before* its sensitive fields
@@ -907,6 +911,8 @@ pub fn run() {
         mcp_clips_dir: Arc::new(RwLock::new(initial_clips_dir)),
         mcp_usage: Arc::new(RwLock::new(agent_bus::McpUsageStats::default())),
         active_stream_task: Arc::new(Mutex::new(None)),
+        pending_ask_prewarm: Arc::new(Mutex::new(None)),
+        pending_ask_prewarm_task: Arc::new(Mutex::new(None)),
         call_inspect_task: Arc::new(Mutex::new(None)),
         focused_window: Arc::new(RwLock::new(None)),
         focused_window_redaction: Arc::new(RwLock::new(None)),

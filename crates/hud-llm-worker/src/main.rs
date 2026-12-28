@@ -29,6 +29,7 @@ const MIN_N_CTX: u32 = 1024;
 const MAX_N_CTX: u32 = 16384;
 const DEFAULT_N_BATCH: u32 = 512;
 const DEFAULT_N_UBATCH: u32 = 256;
+const SPECULATIVE_PREFILL_CHUNK_TOKENS: usize = 256;
 const FAST_SAMPLER_PREFILTER_K: usize = 64;
 const PENALTY_LAST_N: usize = 64;
 const PENALTY_REPEAT: f32 = 1.05;
@@ -38,7 +39,7 @@ const TOP_P_LIMIT: f32 = 0.85;
 const MIN_P_LIMIT: f32 = 0.05;
 const MIN_CACHEABLE_PREFIX_TOKENS: usize = 32;
 const MIN_CONTEXT_CHECKPOINT_DELTA_TOKENS: usize = 128;
-const MAX_PREFIX_CACHE_ENTRIES: usize = 3;
+const MAX_PREFIX_CACHE_ENTRIES: usize = 4;
 const MAX_PREFIX_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const USER_REQUEST_MARKER: &str = "\n\n[User Request]\n";
 
@@ -48,6 +49,14 @@ enum WorkerCommand {
     Load {
         #[serde(rename = "modelPath")]
         model_path: String,
+        #[serde(rename = "nCtx")]
+        n_ctx: Option<u32>,
+    },
+    Prefill {
+        id: u64,
+        #[serde(rename = "modelPath")]
+        model_path: String,
+        prefix: String,
         #[serde(rename = "nCtx")]
         n_ctx: Option<u32>,
     },
@@ -93,6 +102,15 @@ enum WorkerEvent<'a> {
         #[serde(rename = "loadMs")]
         load_ms: u64,
     },
+    Prefilled {
+        id: u64,
+        tokens: u32,
+        #[serde(rename = "cachedTokens")]
+        cached_tokens: u32,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: u64,
+        cancelled: bool,
+    },
     Delta {
         id: u64,
         text: &'a str,
@@ -119,6 +137,7 @@ enum WorkerEvent<'a> {
 
 struct ControlState {
     cancelled_id: AtomicU64,
+    latest_command_seq: AtomicU64,
     shutdown: AtomicBool,
 }
 
@@ -126,6 +145,7 @@ impl ControlState {
     fn new() -> Self {
         Self {
             cancelled_id: AtomicU64::new(0),
+            latest_command_seq: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         }
     }
@@ -134,6 +154,15 @@ impl ControlState {
         self.shutdown.load(Ordering::Relaxed)
             || (id != 0 && self.cancelled_id.load(Ordering::Relaxed) == id)
     }
+
+    fn is_prefill_cancelled(&self, id: u64, seq: u64) -> bool {
+        self.is_cancelled(id) || self.latest_command_seq.load(Ordering::Acquire) > seq
+    }
+}
+
+struct QueuedCommand {
+    seq: u64,
+    cmd: WorkerCommand,
 }
 
 struct EventWriter {
@@ -156,7 +185,7 @@ impl EventWriter {
 }
 
 enum ModelLoopExit {
-    Reload(WorkerCommand),
+    Reload(QueuedCommand),
     Unloaded,
     Quit,
 }
@@ -462,17 +491,24 @@ impl PrefixStateCache {
         self.entries.clear();
     }
 
-    /// Finds the longest cached prefix that strictly precedes `prompt_tokens` (leaving at least
-    /// 1 token to decode so logits for the final prompt position are computed fresh).
-    fn find_best_match(&mut self, prompt_tokens: &[LlamaToken]) -> Option<(usize, usize)> {
+    /// Finds the longest cached prefix matching `prompt_tokens`.
+    /// When `allow_exact` is `false` (used by `Generate`), requires `len < prompt_tokens.len()` so
+    /// at least 1 token is decoded fresh to produce final-position logits.
+    fn find_best_match(
+        &mut self,
+        prompt_tokens: &[LlamaToken],
+        allow_exact: bool,
+    ) -> Option<(usize, usize)> {
         let mut best_idx: Option<usize> = None;
         let mut best_len: usize = 0;
         for (idx, entry) in self.entries.iter().enumerate() {
             let len = entry.tokens.len();
-            if len > best_len
-                && len < prompt_tokens.len()
-                && prompt_tokens[..len] == entry.tokens[..]
-            {
+            let fits = if allow_exact {
+                len <= prompt_tokens.len()
+            } else {
+                len < prompt_tokens.len()
+            };
+            if len > best_len && fits && prompt_tokens[..len] == entry.tokens[..] {
                 best_len = len;
                 best_idx = Some(idx);
             }
@@ -645,34 +681,269 @@ struct GenerateRequest<'a> {
     max_tokens: u32,
 }
 
+/// Evaluates `tokens` into `ctx` starting at `start_pos` in chunks of `chunk_size`, keeping
+/// `live_ctx_tokens` in lockstep after every completed chunk so an interrupted speculative
+/// `Prefill` can hand off partial GPU progress directly to a subsequent `Generate`.
 #[allow(clippy::too_many_arguments)]
-fn prefill_token_slice(
+fn prefill_token_slice<F>(
     ctx: &mut llama_cpp_2::context::LlamaContext<'_>,
     batch: &mut LlamaBatch<'_>,
+    live_ctx_tokens: &mut Vec<LlamaToken>,
     tokens: &[LlamaToken],
     start_pos: i32,
-    total_prompt_tokens: usize,
-    batch_cap: usize,
-    id: u64,
-    control: &ControlState,
-) -> Result<Option<i32>> {
+    request_last_logits_at: Option<usize>,
+    chunk_size: usize,
+    is_cancelled: F,
+) -> Result<Option<i32>>
+where
+    F: Fn() -> bool,
+{
     let mut pos = start_pos;
-    for chunk in tokens.chunks(batch_cap) {
-        if control.is_cancelled(id) {
+    for chunk in tokens.chunks(chunk_size.max(1)) {
+        if is_cancelled() {
             return Ok(None);
         }
         batch.clear();
         for &tok in chunk {
-            let is_last_prompt_token = (pos as usize) + 1 == total_prompt_tokens;
+            let want_logits = request_last_logits_at
+                .map(|total| (pos as usize) + 1 == total)
+                .unwrap_or(false);
             batch
-                .add(tok, pos, &[0], is_last_prompt_token)
+                .add(tok, pos, &[0], want_logits)
                 .map_err(|e| anyhow!("llama batch add failed during prefill: {e}"))?;
             pos += 1;
         }
-        ctx.decode(batch)
-            .map_err(|e| anyhow!("llama decode failed during prompt prefill: {e}"))?;
+        if let Err(e) = ctx.decode(batch) {
+            ctx.clear_kv_cache();
+            live_ctx_tokens.clear();
+            return Err(anyhow!("llama decode failed during prompt prefill: {e}"));
+        }
+        live_ctx_tokens.extend_from_slice(chunk);
     }
     Ok(Some(pos))
+}
+
+/// Checks whether the live GPU context (`live_ctx_tokens`) can be reused directly without
+/// clearing or copying state from host RAM.
+fn live_ctx_prefix_match_len(
+    live_ctx_tokens: &[LlamaToken],
+    target_tokens: &[LlamaToken],
+    allow_exact: bool,
+) -> usize {
+    if live_ctx_tokens.is_empty() {
+        return 0;
+    }
+    let fits = if allow_exact {
+        live_ctx_tokens.len() <= target_tokens.len()
+    } else {
+        live_ctx_tokens.len() < target_tokens.len()
+    };
+    if fits && target_tokens[..live_ctx_tokens.len()] == *live_ctx_tokens {
+        live_ctx_tokens.len()
+    } else {
+        0
+    }
+}
+
+/// Prepares `ctx` + `live_ctx_tokens` for evaluating `target_tokens`, choosing the longest
+/// available prefix between the live GPU context (0 ms restore) and host `PrefixStateCache`.
+/// Returns `(start_pos, live_hit_tokens, cache_hit_tokens, restore_us)`.
+fn prepare_context_prefix(
+    ctx: &mut llama_cpp_2::context::LlamaContext<'_>,
+    prefix_cache: &mut PrefixStateCache,
+    live_ctx_tokens: &mut Vec<LlamaToken>,
+    target_tokens: &[LlamaToken],
+    allow_exact: bool,
+) -> (usize, usize, usize, u128) {
+    let live_len = live_ctx_prefix_match_len(live_ctx_tokens, target_tokens, allow_exact);
+    let cache_match = prefix_cache.find_best_match(target_tokens, allow_exact);
+    let cache_len = cache_match.map(|(_, len)| len).unwrap_or(0);
+
+    // Prefer live GPU state on ties (zero copy, zero clear).
+    if live_len > 0 && live_len >= cache_len {
+        return (live_len, live_len, 0, 0);
+    }
+
+    ctx.clear_kv_cache();
+    live_ctx_tokens.clear();
+
+    if let Some((entry_idx, matched_len)) = cache_match {
+        let t_restore = Instant::now();
+        if ctx
+            .state_seq_set(&prefix_cache.entries[entry_idx].state, 0)
+            .is_ok()
+        {
+            *live_ctx_tokens = prefix_cache.entries[entry_idx].tokens.clone();
+            return (
+                matched_len,
+                0,
+                matched_len,
+                t_restore.elapsed().as_micros(),
+            );
+        }
+        // Shape/backend mismatch or unexpected failure: reset cleanly and fall back.
+        ctx.clear_kv_cache();
+        live_ctx_tokens.clear();
+        prefix_cache.clear();
+    }
+
+    (0, 0, 0, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prefill(
+    model: &LlamaModel,
+    ctx: &mut llama_cpp_2::context::LlamaContext<'_>,
+    prefix_cache: &mut PrefixStateCache,
+    live_ctx_tokens: &mut Vec<LlamaToken>,
+    im_start_tok: Option<LlamaToken>,
+    id: u64,
+    seq: u64,
+    prefix: &str,
+    control: &ControlState,
+    writer: &mut EventWriter,
+) -> Result<()> {
+    let started = Instant::now();
+    if control.is_prefill_cancelled(id, seq) {
+        writer.send(&WorkerEvent::Prefilled {
+            id,
+            tokens: 0,
+            cached_tokens: 0,
+            elapsed_ms: 0,
+            cancelled: true,
+        })?;
+        return Ok(());
+    }
+
+    let profile_enabled = std::env::var_os("COMPUTER_HUD_LLM_DEBUG").is_some();
+    let vocab = model.vocab();
+    let mut prefix_tokens = vocab.tokenize(prefix.as_bytes(), false, true);
+    let ctx_cap = ctx.n_ctx() as usize;
+    let max_prefix_tokens = ctx_cap.saturating_sub(256).max(64);
+    if prefix_tokens.len() > max_prefix_tokens {
+        prefix_tokens.truncate(max_prefix_tokens);
+    }
+    // Trim 1 trailing boundary token when the prefix ends with a newline so subsequent prompts
+    // that follow with `\n\n[Relevant Dashcam Memory]` or `\n\n[User Request]\n` never diverge on
+    // a trailing whitespace BPE merge.
+    if prefix.ends_with('\n') && prefix_tokens.len() > MIN_CACHEABLE_PREFIX_TOKENS + 1 {
+        prefix_tokens.pop();
+    }
+    if prefix_tokens.len() < MIN_CACHEABLE_PREFIX_TOKENS {
+        writer.send(&WorkerEvent::Prefilled {
+            id,
+            tokens: 0,
+            cached_tokens: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cancelled: false,
+        })?;
+        return Ok(());
+    }
+
+    let (mut start_pos, live_hit_tokens, cache_hit_tokens, restore_us) = prepare_context_prefix(
+        ctx,
+        prefix_cache,
+        live_ctx_tokens,
+        &prefix_tokens,
+        true,
+    );
+    let reused_tokens = live_hit_tokens.max(cache_hit_tokens);
+
+    let batch_cap = (ctx.n_batch() as usize).clamp(64, DEFAULT_N_BATCH as usize);
+    let chunk_size = SPECULATIVE_PREFILL_CHUNK_TOKENS.min(batch_cap);
+    let mut batch = LlamaBatch::new(batch_cap, 1);
+    let mut pos: i32 = start_pos as i32;
+
+    // If starting from 0, also snapshot the ChatML system-prompt boundary along the way.
+    if start_pos == 0 {
+        if let Some(sys_end) = find_chatml_system_prefix_len(&prefix_tokens, im_start_tok) {
+            if !prefix_cache.has_exact(&prefix_tokens[..sys_end]) {
+                match prefill_token_slice(
+                    ctx,
+                    &mut batch,
+                    live_ctx_tokens,
+                    &prefix_tokens[..sys_end],
+                    pos,
+                    None,
+                    chunk_size,
+                    || control.is_prefill_cancelled(id, seq),
+                )? {
+                    Some(next_pos) => {
+                        pos = next_pos;
+                        start_pos = sys_end;
+                        if !control.is_prefill_cancelled(id, seq) {
+                            if let Ok(snapshot) = ctx.state_seq_get(0, LlamaStateSeqFlags::empty())
+                            {
+                                prefix_cache
+                                    .insert(prefix_tokens[..sys_end].to_vec(), snapshot);
+                            }
+                        }
+                    }
+                    None => {
+                        // Keep partial `live_ctx_tokens` intact on GPU for immediate Generate handoff.
+                        writer.send(&WorkerEvent::Prefilled {
+                            id,
+                            tokens: live_ctx_tokens.len() as u32,
+                            cached_tokens: reused_tokens as u32,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            cancelled: true,
+                        })?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    let cancelled = if start_pos < prefix_tokens.len() {
+        prefill_token_slice(
+            ctx,
+            &mut batch,
+            live_ctx_tokens,
+            &prefix_tokens[start_pos..],
+            pos,
+            None,
+            chunk_size,
+            || control.is_prefill_cancelled(id, seq),
+        )?
+        .is_none()
+    } else {
+        false
+    };
+
+    // Snapshot into `PrefixStateCache` only when unpreempted so a fast incoming `Generate`
+    // immediately inherits `live_ctx_tokens` in 0 ms without waiting on host RAM copies.
+    let mut save_us: u128 = 0;
+    if !cancelled && !control.is_prefill_cancelled(id, seq) && !prefix_cache.has_exact(&prefix_tokens)
+    {
+        let t_save = Instant::now();
+        if let Ok(snapshot) = ctx.state_seq_get(0, LlamaStateSeqFlags::empty()) {
+            prefix_cache.insert(prefix_tokens.clone(), snapshot);
+            save_us = t_save.elapsed().as_micros();
+        }
+    }
+
+    if profile_enabled {
+        eprintln!(
+            "[hud-llm-prefill] id={id} target_tok={} live_tok={} reused={} restore={:.2}ms \
+             save={:.2}ms elapsed={}ms cancelled={cancelled}",
+            prefix_tokens.len(),
+            live_ctx_tokens.len(),
+            reused_tokens,
+            restore_us as f64 / 1000.0,
+            save_us as f64 / 1000.0,
+            started.elapsed().as_millis(),
+        );
+    }
+
+    writer.send(&WorkerEvent::Prefilled {
+        id,
+        tokens: live_ctx_tokens.len() as u32,
+        cached_tokens: reused_tokens as u32,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        cancelled,
+    })?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -680,6 +951,7 @@ fn run_generate(
     model: &LlamaModel,
     ctx: &mut llama_cpp_2::context::LlamaContext<'_>,
     prefix_cache: &mut PrefixStateCache,
+    live_ctx_tokens: &mut Vec<LlamaToken>,
     im_start_tok: Option<LlamaToken>,
     req: GenerateRequest<'_>,
     control: &ControlState,
@@ -723,28 +995,11 @@ fn run_generate(
     let mut batch = LlamaBatch::new(batch_cap, 1);
 
     let t_clear = Instant::now();
-    ctx.clear_kv_cache();
-    let mut start_pos: usize = 0;
-    let mut cache_hit_tokens: usize = 0;
-    let mut cache_restore_us: u128 = 0;
+    let (mut start_pos, live_hit_tokens, cache_hit_tokens, cache_restore_us) =
+        prepare_context_prefix(ctx, prefix_cache, live_ctx_tokens, &prompt_tokens, false);
+    let reused_tokens = live_hit_tokens.max(cache_hit_tokens);
     let mut cache_save_us: u128 = 0;
     let mut cache_saved_mb: f64 = 0.0;
-
-    if let Some((entry_idx, matched_len)) = prefix_cache.find_best_match(&prompt_tokens) {
-        let t_restore = Instant::now();
-        if ctx
-            .state_seq_set(&prefix_cache.entries[entry_idx].state, 0)
-            .is_ok()
-        {
-            start_pos = matched_len;
-            cache_hit_tokens = matched_len;
-            cache_restore_us = t_restore.elapsed().as_micros();
-        } else {
-            // Shape/backend mismatch or unexpected failure: reset cleanly and fall back.
-            ctx.clear_kv_cache();
-            prefix_cache.clear();
-        }
-    }
     let clear_kv_us = t_clear.elapsed().as_micros();
 
     // Prefill prompt in chunks so large prompts never exceed `n_batch` and cancellation stays responsive.
@@ -780,12 +1035,12 @@ fn run_generate(
         match prefill_token_slice(
             ctx,
             &mut batch,
+            live_ctx_tokens,
             &prompt_tokens[start_pos..split_at],
             pos,
-            prompt_token_count,
+            Some(prompt_token_count),
             batch_cap,
-            id,
-            control,
+            || control.is_cancelled(id),
         )? {
             Some(next_pos) => pos = next_pos,
             None => {
@@ -813,12 +1068,12 @@ fn run_generate(
     match prefill_token_slice(
         ctx,
         &mut batch,
+        live_ctx_tokens,
         &prompt_tokens[start_pos..],
         pos,
-        prompt_token_count,
+        Some(prompt_token_count),
         batch_cap,
-        id,
-        control,
+        || control.is_cancelled(id),
     )? {
         Some(next_pos) => pos = next_pos,
         None => {
@@ -899,6 +1154,8 @@ fn run_generate(
         }
 
         let t_dec = Instant::now();
+        // Once assistant output tokens are decoded into `ctx`, it no longer matches a prompt prefix.
+        live_ctx_tokens.clear();
         batch.clear();
         batch
             .add(next_token, pos, &[0], true)
@@ -915,10 +1172,10 @@ fn run_generate(
 
     if profile_enabled {
         let n = generated_tokens.max(1) as f64;
-        let fresh_prefill_toks = prompt_token_count.saturating_sub(cache_hit_tokens);
+        let fresh_prefill_toks = prompt_token_count.saturating_sub(reused_tokens);
         eprintln!(
-            "[hud-llm-profile] id={id} prompt_tok={prompt_token_count} cached={cache_hit_tokens} \
-             fresh={fresh_prefill_toks} out_tok={generated_tokens} \
+            "[hud-llm-profile] id={id} prompt_tok={prompt_token_count} live={live_hit_tokens} \
+             cached={cache_hit_tokens} fresh={fresh_prefill_toks} out_tok={generated_tokens} \
              clear_kv={:.2}ms restore={:.2}ms save={:.2}ms({:.1}MB) tok={:.2}ms \
              prefill={:.1}ms ({:.0} t/s) gen_decode={:.1}ms ({:.2}ms/tok) \
              sample={:.1}ms ({:.2}ms/tok) io={:.1}ms ({:.2}ms/tok)",
@@ -962,8 +1219,8 @@ fn run_loaded_model_loop(
     backend: &LlamaBackend,
     model_path: &str,
     n_ctx: u32,
-    initial_generate: Option<WorkerCommand>,
-    rx: &mpsc::Receiver<WorkerCommand>,
+    initial_cmd: Option<QueuedCommand>,
+    rx: &mpsc::Receiver<QueuedCommand>,
     control: &ControlState,
     writer: &mut EventWriter,
 ) -> Result<ModelLoopExit> {
@@ -1003,6 +1260,7 @@ fn run_loaded_model_loop(
         (toks.len() == 1).then(|| toks[0])
     };
     let mut prefix_cache = PrefixStateCache::new();
+    let mut live_ctx_tokens: Vec<LlamaToken> = Vec::new();
 
     let load_ms = load_started.elapsed().as_millis() as u64;
     writer.send(&WorkerEvent::Loaded {
@@ -1011,18 +1269,19 @@ fn run_loaded_model_loop(
         load_ms,
     })?;
 
-    let mut pending_cmd = initial_generate;
+    let mut pending_cmd = initial_cmd;
 
     loop {
-        let cmd = match pending_cmd.take() {
+        let queued = match pending_cmd.take() {
             Some(c) => c,
             None => match rx.recv() {
                 Ok(c) => c,
                 Err(_) => return Ok(ModelLoopExit::Quit),
             },
         };
+        let seq = queued.seq;
 
-        match cmd {
+        match queued.cmd {
             WorkerCommand::Load {
                 model_path: req_path,
                 n_ctx: req_ctx,
@@ -1035,10 +1294,50 @@ fn run_loaded_model_loop(
                         load_ms: 0,
                     })?;
                 } else {
-                    return Ok(ModelLoopExit::Reload(WorkerCommand::Load {
-                        model_path: req_path,
-                        n_ctx: req_ctx,
+                    return Ok(ModelLoopExit::Reload(QueuedCommand {
+                        seq,
+                        cmd: WorkerCommand::Load {
+                            model_path: req_path,
+                            n_ctx: req_ctx,
+                        },
                     }));
+                }
+            }
+            WorkerCommand::Prefill {
+                id,
+                model_path: req_path,
+                prefix,
+                n_ctx: req_ctx,
+            } => {
+                let target_ctx = clamp_n_ctx(req_ctx);
+                if req_path != model_path || target_ctx > effective_n_ctx {
+                    return Ok(ModelLoopExit::Reload(QueuedCommand {
+                        seq,
+                        cmd: WorkerCommand::Prefill {
+                            id,
+                            model_path: req_path,
+                            prefix,
+                            n_ctx: req_ctx,
+                        },
+                    }));
+                }
+                if let Err(err) = run_prefill(
+                    &model,
+                    &mut ctx,
+                    &mut prefix_cache,
+                    &mut live_ctx_tokens,
+                    im_start_tok,
+                    id,
+                    seq,
+                    &prefix,
+                    control,
+                    writer,
+                ) {
+                    let msg = err.to_string();
+                    let _ = writer.send(&WorkerEvent::Error {
+                        id: Some(id),
+                        message: &msg,
+                    });
                 }
             }
             WorkerCommand::Generate {
@@ -1051,19 +1350,23 @@ fn run_loaded_model_loop(
             } => {
                 let target_ctx = clamp_n_ctx(req_ctx);
                 if req_path != model_path || target_ctx > effective_n_ctx {
-                    return Ok(ModelLoopExit::Reload(WorkerCommand::Generate {
-                        id,
-                        model_path: req_path,
-                        prompt,
-                        temperature,
-                        max_tokens,
-                        n_ctx: req_ctx,
+                    return Ok(ModelLoopExit::Reload(QueuedCommand {
+                        seq,
+                        cmd: WorkerCommand::Generate {
+                            id,
+                            model_path: req_path,
+                            prompt,
+                            temperature,
+                            max_tokens,
+                            n_ctx: req_ctx,
+                        },
                     }));
                 }
                 if let Err(err) = run_generate(
                     &model,
                     &mut ctx,
                     &mut prefix_cache,
+                    &mut live_ctx_tokens,
                     im_start_tok,
                     GenerateRequest {
                         id,
@@ -1100,9 +1403,9 @@ fn main() -> Result<()> {
     }
 
     let control = Arc::new(ControlState::new());
-    let (tx, rx) = mpsc::channel::<WorkerCommand>();
+    let (tx, rx) = mpsc::channel::<QueuedCommand>();
 
-    // Dedicated stdin reader so Cancel and Quit/EOF are observed immediately during generation.
+    // Dedicated stdin reader so Cancel, Quit/EOF, and Prefill preemption are observed immediately.
     let reader_control = Arc::clone(&control);
     std::thread::Builder::new()
         .name("hud-llm-stdin".into())
@@ -1121,12 +1424,25 @@ fn main() -> Result<()> {
                         reader_control.cancelled_id.store(id, Ordering::Relaxed);
                     }
                     Ok(WorkerCommand::Quit) => {
+                        let seq = reader_control
+                            .latest_command_seq
+                            .fetch_add(1, Ordering::AcqRel)
+                            + 1;
                         reader_control.shutdown.store(true, Ordering::Relaxed);
-                        let _ = tx.send(WorkerCommand::Quit);
+                        let _ = tx.send(QueuedCommand {
+                            seq,
+                            cmd: WorkerCommand::Quit,
+                        });
                         break;
                     }
                     Ok(cmd) => {
-                        if let WorkerCommand::Generate { id, .. } = &cmd {
+                        let seq = reader_control
+                            .latest_command_seq
+                            .fetch_add(1, Ordering::AcqRel)
+                            + 1;
+                        if let WorkerCommand::Generate { id, .. }
+                        | WorkerCommand::Prefill { id, .. } = &cmd
+                        {
                             // Clear any stale cancel state for a different id.
                             let _ = reader_control.cancelled_id.compare_exchange(
                                 *id,
@@ -1135,7 +1451,7 @@ fn main() -> Result<()> {
                                 Ordering::Relaxed,
                             );
                         }
-                        if tx.send(cmd).is_err() {
+                        if tx.send(QueuedCommand { seq, cmd }).is_err() {
                             break;
                         }
                     }
@@ -1153,18 +1469,19 @@ fn main() -> Result<()> {
         gpu_offload: backend.supports_gpu_offload(),
     })?;
 
-    let mut pending: Option<WorkerCommand> = None;
+    let mut pending: Option<QueuedCommand> = None;
 
     loop {
-        let cmd = match pending.take() {
+        let queued = match pending.take() {
             Some(c) => c,
             None => match rx.recv() {
                 Ok(c) => c,
                 Err(_) => break,
             },
         };
+        let seq = queued.seq;
 
-        match cmd {
+        match queued.cmd {
             WorkerCommand::Load { model_path, n_ctx } => {
                 let target_ctx = clamp_n_ctx(n_ctx);
                 match run_loaded_model_loop(
@@ -1188,6 +1505,53 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            WorkerCommand::Prefill {
+                id,
+                model_path,
+                prefix,
+                n_ctx,
+            } => {
+                if control.is_prefill_cancelled(id, seq) {
+                    let _ = writer.send(&WorkerEvent::Prefilled {
+                        id,
+                        tokens: 0,
+                        cached_tokens: 0,
+                        elapsed_ms: 0,
+                        cancelled: true,
+                    });
+                    continue;
+                }
+                let target_ctx = clamp_n_ctx(n_ctx);
+                let prefill_cmd = QueuedCommand {
+                    seq,
+                    cmd: WorkerCommand::Prefill {
+                        id,
+                        model_path: model_path.clone(),
+                        prefix,
+                        n_ctx,
+                    },
+                };
+                match run_loaded_model_loop(
+                    &backend,
+                    &model_path,
+                    target_ctx,
+                    Some(prefill_cmd),
+                    &rx,
+                    &control,
+                    &mut writer,
+                ) {
+                    Ok(ModelLoopExit::Reload(next)) => pending = Some(next),
+                    Ok(ModelLoopExit::Unloaded) => {}
+                    Ok(ModelLoopExit::Quit) => break,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = writer.send(&WorkerEvent::Error {
+                            id: Some(id),
+                            message: &msg,
+                        });
+                    }
+                }
+            }
             WorkerCommand::Generate {
                 id,
                 model_path,
@@ -1197,13 +1561,16 @@ fn main() -> Result<()> {
                 n_ctx,
             } => {
                 let target_ctx = clamp_n_ctx(n_ctx);
-                let gen_cmd = WorkerCommand::Generate {
-                    id,
-                    model_path: model_path.clone(),
-                    prompt,
-                    temperature,
-                    max_tokens,
-                    n_ctx,
+                let gen_cmd = QueuedCommand {
+                    seq,
+                    cmd: WorkerCommand::Generate {
+                        id,
+                        model_path: model_path.clone(),
+                        prompt,
+                        temperature,
+                        max_tokens,
+                        n_ctx,
+                    },
                 };
                 match run_loaded_model_loop(
                     &backend,
@@ -1313,5 +1680,32 @@ mod tests {
         buf.extend_from_slice(&emoji[5..]); // remaining 2 bytes of 🚀 + "!"
         assert_eq!(extract_valid_utf8_prefix(&mut buf), "🚀!");
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn live_ctx_prefix_match_enforces_strict_for_generate_and_exact_for_prefill() {
+        let live = vec![LlamaToken(1), LlamaToken(2), LlamaToken(3)];
+        let longer = vec![LlamaToken(1), LlamaToken(2), LlamaToken(3), LlamaToken(4)];
+        let diverged = vec![LlamaToken(1), LlamaToken(9), LlamaToken(3), LlamaToken(4)];
+
+        assert_eq!(live_ctx_prefix_match_len(&live, &longer, false), 3);
+        assert_eq!(live_ctx_prefix_match_len(&live, &live, false), 0);
+        assert_eq!(live_ctx_prefix_match_len(&live, &live, true), 3);
+        assert_eq!(live_ctx_prefix_match_len(&live, &diverged, true), 0);
+        assert_eq!(live_ctx_prefix_match_len(&[], &longer, true), 0);
+    }
+
+    #[test]
+    fn prefill_is_preempted_when_newer_command_seq_or_cancel_arrives() {
+        let ctrl = ControlState::new();
+        ctrl.latest_command_seq.store(5, Ordering::Release);
+        assert!(!ctrl.is_prefill_cancelled(10, 5));
+        // Newer command arrives on stdin -> seq advances to 6 -> prefill preempted immediately.
+        ctrl.latest_command_seq.store(6, Ordering::Release);
+        assert!(ctrl.is_prefill_cancelled(10, 5));
+        assert!(!ctrl.is_prefill_cancelled(11, 6));
+        // Explicit Cancel for id=11 also cancels it.
+        ctrl.cancelled_id.store(11, Ordering::Relaxed);
+        assert!(ctrl.is_prefill_cancelled(11, 6));
     }
 }

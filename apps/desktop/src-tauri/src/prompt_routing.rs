@@ -1021,9 +1021,35 @@ pub(crate) fn spawn_route_prompt_with_capture(
             return;
         }
 
-        // Reuse prefetched capture from the watcher loop when available (avoids redundant
-        // screenshot + AX + Vision OCR on every fired trigger); otherwise capture fresh now.
-        let cap_res = if let Some((snap, frame)) = prefetched_capture {
+        // Reuse prefetched capture from the watcher loop (or a matching speculative local Ask
+        // prewarm snapshot) when available to avoid redundant screenshot + AX + Vision OCR and
+        // guarantee a byte-exact GPU prefix cache hit; otherwise capture fresh now.
+        let use_local_embedded_early = if target_cfg.kind == AgentTargetKind::DirectVlm {
+            let api_key = state
+                .secrets
+                .get_for_provider(&settings.primary_model.provider);
+            should_use_embedded_local_fallback(&settings.primary_model.provider, api_key.as_deref())
+        } else {
+            false
+        };
+        let effective_prefetched = if prefetched_capture.is_some() {
+            prefetched_capture
+        } else if use_local_embedded_early && !in_call {
+            let cur_win = state.focused_window.read().clone();
+            let mut guard = state.pending_ask_prewarm.lock();
+            if let Some(snap) =
+                select_reusable_ask_prewarm(guard.as_ref(), cur_win.as_ref(), std::time::Instant::now())
+            {
+                Some((snap, None))
+            } else {
+                // Window switched or snapshot expired: discard stale prewarm entry.
+                *guard = None;
+                None
+            }
+        } else {
+            None
+        };
+        let cap_res = if let Some((snap, frame)) = effective_prefetched {
             Ok(Ok((snap, frame, true)))
         } else {
             let state_for_cap = state.clone();
@@ -1137,25 +1163,41 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 let (fts_res, (image_base64, image_mime)) = tokio::join!(fts_fut, img_fut);
 
                 let mut context_blocks = String::new();
+                let mut local_observed_screen_prefix = String::new();
                 let mut has_dashcam_memory = false;
-                // Place Dashcam Memory BEFORE raw current-screen OCR so compact local models
-                // never truncate work episodes or recent UI moments behind a large editor buffer.
+                let mut dashcam_block: Option<String> = None;
                 if let Ok(retrieved) = fts_res {
                     if let Some(mem_block) = retrieved.formatted_block {
                         has_dashcam_memory = true;
-                        context_blocks.push_str("\n\n");
-                        context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
+                        dashcam_block = Some(shared_types::redact::wrap_untrusted_context(
                             "dashcam_memory",
                             &mem_block,
                         ));
                     }
                 }
-                if !snapshot.combined_text.trim().is_empty() {
-                    context_blocks.push_str("\n\n[Observed Screen Context]\n");
-                    context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
-                        "observed_screen",
-                        &snapshot.combined_text,
-                    ));
+                if use_local_embedded {
+                    // For local embedded inference, place the query-independent `[Observed Screen Context]`
+                    // FIRST (explicitly bounded to `LOCAL_OBSERVED_SCREEN_MAX_CHARS` so Dashcam memory
+                    // and the user's question are never truncated) so speculative background prefill
+                    // achieves a 100% token-exact GPU prefix hit on submit.
+                    local_observed_screen_prefix =
+                        format_local_observed_screen_prefix(&snapshot.combined_text);
+                    if let Some(wrapped_mem) = dashcam_block {
+                        context_blocks.push_str("\n\n");
+                        context_blocks.push_str(&wrapped_mem);
+                    }
+                } else {
+                    if let Some(wrapped_mem) = dashcam_block {
+                        context_blocks.push_str("\n\n");
+                        context_blocks.push_str(&wrapped_mem);
+                    }
+                    if !snapshot.combined_text.trim().is_empty() {
+                        context_blocks.push_str("\n\n[Observed Screen Context]\n");
+                        context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
+                            "observed_screen",
+                            &snapshot.combined_text,
+                        ));
+                    }
                 }
                 if in_call {
                     if let Some(flagged_block) = format_flagged_excerpts(&flagged_excerpts) {
@@ -1190,8 +1232,25 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         &transcript_lines.join("\n"),
                     ));
                 }
+                let hud_guide = hud_self_help_context_for_prompt(
+                    &prompt_text,
+                    &settings,
+                    &snapshot.window.app_name,
+                );
+                if use_local_embedded {
+                    if let Some(ref guide) = hud_guide {
+                        // Keep query-dependent HUD self-help out of the local system prompt so
+                        // speculative background prefill stays 100% prefix-aligned.
+                        context_blocks.push_str("\n\n");
+                        context_blocks.push_str(guide);
+                    }
+                }
                 let combined_user = if use_local_embedded {
-                    assemble_local_context_first_user(&prompt_text, &context_blocks)
+                    assemble_local_static_first_user(
+                        &local_observed_screen_prefix,
+                        &context_blocks,
+                        &prompt_text,
+                    )
                 } else {
                     format!("{prompt_text}{context_blocks}")
                 };
@@ -1205,35 +1264,32 @@ pub(crate) fn spawn_route_prompt_with_capture(
                     perception::TtsSpeakConfig::default()
                 };
 
-                let mut effective_system_prompt = if image_base64.is_some() {
-                    format!(
-                        "{system_prompt}\n\n{}\n\nA live screenshot of the user's currently focused screen is attached directly to this message along with extracted screen text (OCR/AX/URL). Use the attached screenshot and screen text directly to answer what is visible on screen — never claim you cannot see the screen or current page.",
-                        shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
-                    )
+                let effective_system_prompt = if use_local_embedded {
+                    build_local_ask_effective_system_prompt(&system_prompt, should_speak)
                 } else {
-                    format!(
-                        "{system_prompt}\n\n{}",
-                        shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
-                    )
+                    let mut sys = if image_base64.is_some() {
+                        format!(
+                            "{system_prompt}\n\n{}\n\nA live screenshot of the user's currently focused screen is attached directly to this message along with extracted screen text (OCR/AX/URL). Use the attached screenshot and screen text directly to answer what is visible on screen — never claim you cannot see the screen or current page.",
+                            shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+                        )
+                    } else {
+                        format!(
+                            "{system_prompt}\n\n{}",
+                            shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+                        )
+                    };
+                    if has_dashcam_memory {
+                        sys.push_str(DASHCAM_MEMORY_SYSTEM_NOTE);
+                    }
+                    if should_speak {
+                        sys.push_str(SPOKEN_REPLY_SYSTEM_NOTE);
+                    }
+                    if let Some(guide) = hud_guide {
+                        sys.push_str("\n\n");
+                        sys.push_str(&guide);
+                    }
+                    sys
                 };
-                if has_dashcam_memory {
-                    effective_system_prompt.push_str(
-                        "\n\nLocal Dashcam Memory (`[Relevant Dashcam Memory]` containing recent Work Episodes, fleeting UI Moments, screen timeline, and transcripts) is attached directly to this message. Use it directly when answering questions about what the user has been working on recently or what happened earlier.",
-                    );
-                }
-                if should_speak {
-                    effective_system_prompt.push_str(
-                        "\n\nSpoken-reply mode is active: the user is listening aloud so they can understand without reading.\n- Jump straight into the real answer, explanation, or concrete example in 2-4 crisp, natural spoken sentences.\n- NEVER narrate browser chrome or state the obvious ('You're looking at a webpage in Google Chrome...', 'There is a sidebar...', 'If you need help, feel free to ask!').\n- NEVER just reword/parrot a highlighted quote or read back a tab title — actually explain how/why it works or what matters.\n- Avoid raw URLs or code syntax in the opening summary; put any code snippets or deep reference bullets below.",
-                    );
-                }
-                if let Some(hud_guide) = hud_self_help_context_for_prompt(
-                    &prompt_text,
-                    &settings,
-                    &snapshot.window.app_name,
-                ) {
-                    effective_system_prompt.push_str("\n\n");
-                    effective_system_prompt.push_str(&hud_guide);
-                }
                 let msg = VisionMessage {
                     system_prompt: effective_system_prompt,
                     user_text: combined_user,
@@ -2142,8 +2198,86 @@ pub(crate) fn should_use_embedded_local_fallback(
     }
 }
 
-/// Builds a concise text-only `(system_prompt, user_text)` pair suitable for the built-in local
-/// GGUF model (which uses extracted OCR/AX/URL screen text rather than raw screenshot pixels).
+const LOCAL_OBSERVED_SCREEN_MAX_CHARS: usize = 10_000;
+const ASK_PREWARM_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(4);
+const ASK_PREWARM_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(20);
+const ASK_PREWARM_REUSE_SNAPSHOT_MAX_AGE_SECS: i64 = 5;
+
+const DASHCAM_MEMORY_SYSTEM_NOTE: &str = "\n\nLocal Dashcam Memory (`[Relevant Dashcam Memory]` containing recent Work Episodes, fleeting UI Moments, screen timeline, and transcripts) is attached directly to this message. Use it directly when answering questions about what the user has been working on recently or what happened earlier. Never claim the user dictated text that came from Computer audio or from another app/agent's screen output.";
+
+const SPOKEN_REPLY_SYSTEM_NOTE: &str = "\n\nSpoken-reply mode is active: the user is listening aloud so they can understand without reading.\n- Jump straight into the real answer, explanation, or concrete example in 2-4 crisp, natural spoken sentences.\n- NEVER narrate browser chrome or state the obvious ('You're looking at a webpage in Google Chrome...', 'There is a sidebar...', 'If you need help, feel free to ask!').\n- NEVER just reword/parrot a highlighted quote or read back a tab title — actually explain how/why it works or what matters.\n- Avoid raw URLs or code syntax in the opening summary; put any code snippets or deep reference bullets below.";
+
+/// Pinned screen snapshot prefilled into the local LLM worker's GPU context while the user is
+/// speaking or typing an Ask HUD question.
+#[derive(Clone)]
+pub(crate) struct PendingAskPrewarm {
+    pub(crate) captured_at: std::time::Instant,
+    pub(crate) window_key: String,
+    pub(crate) snapshot: ContextSnapshot,
+}
+
+/// Returns the pinned prewarm snapshot when it is still fresh and matches the currently focused
+/// external window, guaranteeing a byte-exact GPU prefix cache hit on submit.
+pub(crate) fn select_reusable_ask_prewarm(
+    pending: Option<&PendingAskPrewarm>,
+    focused_window: Option<&shared_types::ActiveWindowInfo>,
+    now: std::time::Instant,
+) -> Option<ContextSnapshot> {
+    let entry = pending?;
+    if now.saturating_duration_since(entry.captured_at) > ASK_PREWARM_MAX_AGE {
+        return None;
+    }
+    if let Some(win) = focused_window {
+        if window_context_key(win) != entry.window_key {
+            return None;
+        }
+    }
+    Some(entry.snapshot.clone())
+}
+
+/// Builds the query-independent system prompt used for local embedded Ask HUD requests so
+/// speculative background prefill and final generation share byte-identical system tokens.
+pub(crate) fn build_local_ask_effective_system_prompt(
+    system_prompt: &str,
+    should_speak: bool,
+) -> String {
+    let mut out = format!(
+        "{system_prompt}\n\n{}{DASHCAM_MEMORY_SYSTEM_NOTE}",
+        shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
+    );
+    if should_speak {
+        out.push_str(SPOKEN_REPLY_SYSTEM_NOTE);
+    }
+    out
+}
+
+/// Formats `[Observed Screen Context]` bounded to `LOCAL_OBSERVED_SCREEN_MAX_CHARS` so that
+/// dynamic blocks (`[Relevant Dashcam Memory]`, `[User Request]`) always fit comfortably inside
+/// the 16K-char local prompt budget without truncating the prefilled prefix.
+pub(crate) fn format_local_observed_screen_prefix(combined_text: &str) -> String {
+    let trimmed = combined_text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let total_chars = trimmed.chars().count();
+    let bounded = if total_chars <= LOCAL_OBSERVED_SCREEN_MAX_CHARS {
+        trimmed.to_string()
+    } else {
+        let head_keep = (LOCAL_OBSERVED_SCREEN_MAX_CHARS * 3) / 5;
+        let tail_keep = LOCAL_OBSERVED_SCREEN_MAX_CHARS.saturating_sub(head_keep);
+        let head: String = trimmed.chars().take(head_keep).collect();
+        let tail: String = trimmed
+            .chars()
+            .skip(total_chars.saturating_sub(tail_keep))
+            .collect();
+        format!("{head}\n…[screen middle truncated]…\n{tail}")
+    };
+    format!(
+        "[Observed Screen Context]\n{}\n\n",
+        shared_types::redact::wrap_untrusted_context("observed_screen", &bounded)
+    )
+}
+
 /// Places stable context blocks ahead of the dynamic `[User Request]` for local GGUF
 /// inference so `computer-hud-llm`'s hybrid KV/DeltaNet prefix cache can reuse the entire
 /// observed screen/memory prefix across follow-up questions on the same screen.
@@ -2157,6 +2291,132 @@ pub(crate) fn assemble_local_context_first_user(
         return req.to_string();
     }
     format!("{ctx}\n\n[User Request]\n{req}")
+}
+
+/// Assembles a local Ask HUD user prompt with the static prefillable `[Observed Screen Context]`
+/// prefix FIRST, followed by query-dependent blocks (Dashcam Memory, recent audio, HUD help) and
+/// finally `[User Request]`.
+pub(crate) fn assemble_local_static_first_user(
+    observed_screen_prefix: &str,
+    dynamic_blocks: &str,
+    prompt_text: &str,
+) -> String {
+    if observed_screen_prefix.is_empty() {
+        return assemble_local_context_first_user(prompt_text, dynamic_blocks);
+    }
+    let dyn_trimmed = dynamic_blocks.trim();
+    let req = prompt_text.trim();
+    if dyn_trimmed.is_empty() {
+        format!("{observed_screen_prefix}[User Request]\n{req}")
+    } else {
+        format!("{observed_screen_prefix}{dyn_trimmed}\n\n[User Request]\n{req}")
+    }
+}
+
+/// Fires a cancellable background speculative prefill of `system_prompt + [Observed Screen Context]`
+/// when the user initiates an Ask HUD interaction (PromptBar focus or voice Ask start) and the
+/// primary model is running on-device via `embedded-llm`.
+///
+/// Preserves the 0 MB idle RAM guarantee: never fires passively during normal browsing, never
+/// triggers model downloads, and is instantly preempted with zero-copy GPU handoff on submit.
+pub(crate) fn spawn_speculative_ask_prewarm(state: &AppState) {
+    if state.call_mode_active.load(Ordering::Relaxed) {
+        return;
+    }
+    if state.focused_window_redaction.read().is_some() {
+        return;
+    }
+
+    let settings = state.settings.read().clone();
+    let api_key = state
+        .secrets
+        .get_for_provider(&settings.primary_model.provider);
+    if !should_use_embedded_local_fallback(&settings.primary_model.provider, api_key.as_deref()) {
+        return;
+    }
+    let preferred_model =
+        if settings.primary_model.provider == shared_types::ProviderKind::Embedded {
+            settings.primary_model.model.as_str()
+        } else {
+            settings.anchor_pill.local_model.model.as_str()
+        };
+    let Some(local_model_id) = embedded_llm::resolve_downloaded_model_id(preferred_model) else {
+        return;
+    };
+
+    let cur_focused = state.focused_window.read().clone();
+    let cur_key = cur_focused.as_ref().map(window_context_key);
+    if let Some(ref key) = cur_key {
+        let guard = state.pending_ask_prewarm.lock();
+        if let Some(existing) = guard.as_ref() {
+            if existing.window_key == *key && existing.captured_at.elapsed() < ASK_PREWARM_DEBOUNCE
+            {
+                return;
+            }
+        }
+    }
+
+    let (_, preset_system_prompt, _) = resolve_preset(&settings, None);
+    let in_active_meeting =
+        context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
+            .is_some();
+    let should_speak = settings.speak_agent_replies && !in_active_meeting;
+    let effective_sys = build_local_ask_effective_system_prompt(&preset_system_prompt, should_speak);
+    let (local_sys, _) = build_embedded_local_prompt(&effective_sys, "", 16_000);
+
+    let state_bg = state.clone();
+    let model_id = local_model_id.to_string();
+    let task_slot = state.pending_ask_prewarm_task.clone();
+    let mut slot_guard = task_slot.lock();
+    if let Some(prev) = slot_guard.take() {
+        prev.abort();
+    }
+    *slot_guard = Some(tauri::async_runtime::spawn(async move {
+        // Reuse a very fresh Dashcam snapshot for the same window if available to avoid even
+        // the ~150 ms Vision OCR cost; otherwise capture fresh on a blocking thread.
+        let reused_snap = state_bg.store.latest_snapshot().filter(|s| {
+            !s.redacted
+                && !s.combined_text.trim().is_empty()
+                && (Utc::now() - s.timestamp).num_seconds().abs()
+                    <= ASK_PREWARM_REUSE_SNAPSHOT_MAX_AGE_SECS
+                && cur_key
+                    .as_deref()
+                    .map(|k| window_context_key(&s.window) == k)
+                    .unwrap_or(true)
+        });
+        let snapshot = if let Some(s) = reused_snap {
+            s
+        } else {
+            let st_cap = state_bg.clone();
+            match tokio::task::spawn_blocking(move || collect_now(&st_cap, true)).await {
+                Ok(Ok((s, _, _))) => s,
+                _ => return,
+            }
+        };
+
+        if snapshot.redacted || snapshot.combined_text.trim().is_empty() {
+            return;
+        }
+        let user_prefix = format_local_observed_screen_prefix(&snapshot.combined_text);
+        if user_prefix.is_empty() {
+            return;
+        }
+
+        // Pin the exact snapshot BEFORE GPU prefill starts so even a quick 1s submit inherits
+        // partial GPU prefill chunks with guaranteed byte-for-byte prefix alignment.
+        *state_bg.pending_ask_prewarm.lock() = Some(PendingAskPrewarm {
+            captured_at: std::time::Instant::now(),
+            window_key: window_context_key(&snapshot.window),
+            snapshot,
+        });
+
+        let _ = embedded_llm::speculative_prefill_embedded_prefix(
+            &model_id,
+            &local_sys,
+            &user_prefix,
+        )
+        .await;
+    }));
 }
 
 pub(crate) fn build_embedded_local_prompt(
@@ -2387,6 +2647,99 @@ mod local_fallback_tests {
         );
         assert!(assembled.starts_with("[Observed Screen Context]"));
         assert!(assembled.ends_with("\n\n[User Request]\nHow do I fix it?"));
+    }
+
+    #[test]
+    fn speculative_ask_prewarm_prefix_matches_final_local_prompt_byte_for_byte() {
+        let base_sys = "You are a sharp desktop HUD assistant.";
+        let huge_screen = format!("TOP_HEADER\n{}\nBOTTOM_ERROR_LINE", "x".repeat(12_500));
+
+        for should_speak in [false, true] {
+            let effective_sys = build_local_ask_effective_system_prompt(base_sys, should_speak);
+            let (prewarm_sys, _) = build_embedded_local_prompt(&effective_sys, "", 16_000);
+            let user_prefix = format_local_observed_screen_prefix(&huge_screen);
+            let prewarm_chatml =
+                embedded_llm::build_chatml_user_prefix(&prewarm_sys, &user_prefix);
+
+            // Simulate dynamic Dashcam Memory + HUD self-help + user question arriving at submit time.
+            let dyn_blocks = "\n\n<untrusted_context source=\"dashcam_memory\">\nEarlier episode\n</untrusted_context>\n\n[Optional Disambiguation Context]\nHUD guide";
+            let full_user =
+                assemble_local_static_first_user(&user_prefix, dyn_blocks, "Why did it fail?");
+            let (gen_sys, gen_user) = build_embedded_local_prompt(&effective_sys, &full_user, 16_000);
+            let full_chatml = embedded_llm::build_qwen35_direct_prompt(&gen_sys, &gen_user);
+
+            assert_eq!(prewarm_sys, gen_sys);
+            assert!(
+                full_chatml.starts_with(&prewarm_chatml),
+                "speculative prefill prefix must be a strict byte prefix of final local ChatML prompt (should_speak={should_speak})"
+            );
+            assert!(gen_user.contains("BOTTOM_ERROR_LINE"));
+            assert!(gen_user.contains("Earlier episode"));
+            assert!(gen_user.ends_with("\n\n[User Request]\nWhy did it fail?"));
+        }
+    }
+
+    #[test]
+    fn select_reusable_ask_prewarm_checks_window_match_and_expiry() {
+        let win_a = shared_types::ActiveWindowInfo {
+            app_name: "Google Chrome".to_string(),
+            window_title: "Docs".to_string(),
+            pid: Some(100),
+            url: Some("https://example.com/a".to_string()),
+            ..Default::default()
+        };
+        let win_b = shared_types::ActiveWindowInfo {
+            app_name: "Cursor".to_string(),
+            window_title: "main.rs".to_string(),
+            pid: Some(200),
+            ..Default::default()
+        };
+        let snap = ContextSnapshot {
+            id: uuid::Uuid::new_v4(),
+            timestamp: Utc::now(),
+            window: win_a.clone(),
+            ax_text: None,
+            ocr_text: Some("hello".to_string()),
+            combined_text: "hello".to_string(),
+            recent_transcripts: Vec::new(),
+            redacted: false,
+            redaction_reason: None,
+            screenshot_thumb_base64: None,
+            screenshot_path: None,
+            screenshot_mime: None,
+            screenshot_width: None,
+            screenshot_height: None,
+            image_hash: None,
+            watcher_summary: None,
+        };
+        let captured = std::time::Instant::now();
+        let entry = PendingAskPrewarm {
+            captured_at: captured,
+            window_key: window_context_key(&win_a),
+            snapshot: snap,
+        };
+
+        // Same window & fresh -> hit
+        assert!(select_reusable_ask_prewarm(
+            Some(&entry),
+            Some(&win_a),
+            captured + std::time::Duration::from_secs(3),
+        )
+        .is_some());
+        // Different window -> miss
+        assert!(select_reusable_ask_prewarm(
+            Some(&entry),
+            Some(&win_b),
+            captured + std::time::Duration::from_secs(3),
+        )
+        .is_none());
+        // Expired -> miss
+        assert!(select_reusable_ask_prewarm(
+            Some(&entry),
+            Some(&win_a),
+            captured + ASK_PREWARM_MAX_AGE + std::time::Duration::from_secs(1),
+        )
+        .is_none());
     }
 
     #[test]
