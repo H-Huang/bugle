@@ -725,12 +725,15 @@ impl VoiceDatasetStore {
         };
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut out = Vec::new();
-        let mut line = String::new();
+        let mut buf = Vec::with_capacity(512);
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
                 Ok(0) => break,
                 Ok(_) => {
+                    let Ok(line) = std::str::from_utf8(&buf) else {
+                        continue;
+                    };
                     // Fast SIMD-backed substring prefilter: skip deserializing 99%+ of
                     // non-enrollment clips, then verify exact `app_category` via JSON parsing
                     // so transcripts mentioning `"voice_enrollment"` never false-match.
@@ -1226,6 +1229,13 @@ mod tests {
         assert_eq!(loaded.len(), 2, "must not truncate records after invalid UTF-8 line");
         assert_eq!(loaded[0].id, rec1);
         assert_eq!(loaded[1].id, rec2);
+
+        // Enrollment-specific fast path must ALSO skip invalid UTF-8 lines without truncating.
+        assert_eq!(store.count_enrollment_clips(), 2);
+        let enrolled = store.list_enrollment_clips();
+        assert_eq!(enrolled.len(), 2);
+        assert_eq!(enrolled[0].id, rec1);
+        assert_eq!(enrolled[1].id, rec2);
 
         let _ = fs::remove_dir_all(&dir);
     }

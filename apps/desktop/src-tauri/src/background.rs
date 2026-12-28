@@ -716,7 +716,8 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                 let need_url =
                     !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito;
                 let win_res = tokio::task::spawn_blocking(move || {
-                    let mut win = inspect_focused_window_for_privacy(need_url);
+                    let (mut win, window_id) =
+                        perception::window::inspect_focused_window_for_privacy_with_id(need_url);
                     if perception::is_secure_event_input_enabled() {
                         crate::scrub_sensitive_window_fields(&mut win);
                         return (
@@ -726,7 +727,14 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                     }
                     let (mut scrubbed, redaction_reason) = scrub_window_if_redacted(win, &privacy);
                     if redaction_reason.is_none() {
-                        enrich_granular_context(&mut scrubbed);
+                        if let Some(wid) = window_id {
+                            perception::window::enrich_granular_context_with_window_id(
+                                &mut scrubbed,
+                                Some(wid),
+                            );
+                        } else {
+                            enrich_granular_context(&mut scrubbed);
+                        }
                         // Re-check privacy in case AX/URL enrichment discovered a blocked URL or child process.
                         let (rechecked, recheck_reason) =
                             scrub_window_if_redacted(scrubbed, &privacy);

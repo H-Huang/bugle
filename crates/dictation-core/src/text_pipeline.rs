@@ -693,6 +693,11 @@ fn is_ascii_word_byte(b: u8) -> bool {
 
 /// Scans word tokens (allowing internal dots/plus like `whisper.cpp` or `c++` when glued).
 /// Uses a zero-intermediate-Vec ASCII byte fast path and borrows lowercase words directly.
+#[inline]
+fn char_needs_lowercase(ch: char) -> bool {
+    ch.is_uppercase() || (!ch.is_ascii() && ch.to_lowercase().ne(std::iter::once(ch)))
+}
+
 fn scan_word_spans(text: &str) -> Vec<WordSpan<'_>> {
     let mut spans = Vec::with_capacity(text.len() / 5 + 1);
     if text.is_ascii() {
@@ -745,12 +750,12 @@ fn scan_word_spans(text: &str) -> Vec<WordSpan<'_>> {
         }
         let start = chars[i].0;
         let mut end = start + chars[i].1.len_utf8();
-        let mut has_upper = chars[i].1.is_uppercase();
+        let mut has_upper = char_needs_lowercase(chars[i].1);
         i += 1;
         while i < chars.len() {
             let (b, ch) = chars[i];
             if is_word_char(ch) {
-                has_upper |= ch.is_uppercase();
+                has_upper |= char_needs_lowercase(ch);
                 end = b + ch.len_utf8();
                 i += 1;
             } else if ch == '.' && i + 1 < chars.len() && chars[i + 1].1.is_alphanumeric() {
@@ -1797,5 +1802,19 @@ mod tests {
         assert!(is_common_english_word("data"));
         assert!(!is_common_english_word("kubernetes"));
         assert!(!is_common_english_word("worktree"));
+    }
+
+    #[test]
+    fn scan_word_spans_lowercases_unicode_titlecase_letters() {
+        // U+01C5 LATIN CAPITAL LETTER D WITH SMALL LETTER Z WITH CARON is Unicode category Lt
+        // (`is_uppercase() == false`, yet `to_lowercase()` produces U+01C6 `ǆ`).
+        let spans = scan_word_spans("ǅezva");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].lower.as_ref(), "ǆezva");
+
+        let pipe = DictationTextPipeline::new(false, &["Džezva".to_string()]);
+        assert_eq!(pipe.apply("ǅezva"), "ǅezva");
+        let pipe2 = DictationTextPipeline::new(false, &["ǆezva".to_string()]);
+        assert_eq!(pipe2.apply("ǅezva"), "ǆezva");
     }
 }

@@ -187,6 +187,20 @@ impl DeferredPcmSnapshot {
     }
 }
 
+fn slice_ptt_tail_with_total(
+    ptt_pcm_16k: &[f32],
+    ptt_pcm_base_sample: usize,
+    max_samples: usize,
+) -> (usize, Vec<f32>) {
+    let buf_len = ptt_pcm_16k.len();
+    let total_samples = ptt_pcm_base_sample.saturating_add(buf_len);
+    if buf_len == 0 || max_samples == 0 {
+        return (total_samples, Vec::new());
+    }
+    let start = buf_len.saturating_sub(max_samples);
+    (total_samples, ptt_pcm_16k[start..].to_vec())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_live_pcm_snapshot(
     ptt_pcm_16k: &[f32],
@@ -1264,13 +1278,12 @@ fn audio_thread_loop(
                     channels,
                     false,
                 );
-                let total_samples = ptt_pcm_16k.len();
-                if total_samples == 0 {
-                    let _ = reply_tx.send(Ok((0, Vec::new())));
+                let (total_samples, mut boosted) =
+                    slice_ptt_tail_with_total(&ptt_pcm_16k, ptt_pcm_base_sample, max_samples);
+                if boosted.is_empty() {
+                    let _ = reply_tx.send(Ok((total_samples, Vec::new())));
                     continue;
                 }
-                let start = total_samples.saturating_sub(max_samples);
-                let mut boosted = ptt_pcm_16k[start..].to_vec();
                 process_mic_pcm_with_tracker(
                     &mut boosted,
                     base_vad_threshold,
@@ -4860,5 +4873,19 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         let _ = std::fs::remove_file(&path);
         assert_eq!(mode, 0o600, "temp WAV must be created with 0o600 permissions");
+    }
+
+    #[test]
+    fn slice_ptt_tail_with_total_preserves_monotonic_base_across_compaction_and_clear() {
+        let buf: Vec<f32> = (0..10).map(|i| i as f32).collect();
+        let (total, tail) = slice_ptt_tail_with_total(&buf, 32_000, 4);
+        assert_eq!(total, 32_010);
+        assert_eq!(tail, vec![6.0, 7.0, 8.0, 9.0]);
+
+        // After SetInputDevice clears `ptt_pcm_16k` and advances `ptt_pcm_base_sample`,
+        // `total_samples` must stay monotonic even when the buffer is empty.
+        let (total_empty, tail_empty) = slice_ptt_tail_with_total(&[], 32_010, 4);
+        assert_eq!(total_empty, 32_010);
+        assert!(tail_empty.is_empty());
     }
 }
