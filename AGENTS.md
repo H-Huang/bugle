@@ -1,5 +1,10 @@
 # Bugle — Agent Development Guide
 
+## Git Hygiene (Never Auto-Push)
+
+- **NEVER run `git push` unless the user explicitly asks you to push in the current request.**
+- Creating local `git commit`s for verified, logically grouped changes is fine, but always leave them unpushed so the user can review the outstanding commits (`git log origin/main..HEAD`) and decide when to push.
+
 ## Fast Test & Lint Loop (Always Prefer These Over Raw `cargo test` / `RUSTFLAGS`)
 
 - **Ultra-fast dictation engine & audio DSP loop (zero Tauri/C++/Metal deps, isolated ~45 MB `target-core` so it NEVER blocks behind desktop builds — ~1–2.5 s warm rebuild + run!):**
