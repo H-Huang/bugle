@@ -5443,6 +5443,7 @@ pub(crate) fn maybe_start_ask_keyword_listener(
         return false;
     }
     state.claim_dictation_priority_burst();
+    crate::prompt_routing::spawn_speculative_ask_prewarm(state);
     let keyword_spec = active_ask_send_keyword(&stt_cfg);
 
     let self_pid = std::process::id();
@@ -6255,6 +6256,7 @@ pub(crate) fn start_prompt_bar_dictation(
     auto_armed: bool,
 ) {
     state.claim_dictation_priority_burst();
+    crate::prompt_routing::spawn_speculative_ask_prewarm(state);
     state
         .last_prompt_bar_session_gen
         .store(session_gen, Ordering::SeqCst);

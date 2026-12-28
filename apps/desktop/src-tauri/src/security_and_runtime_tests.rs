@@ -119,6 +119,8 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         mcp_clips_dir: Arc::new(RwLock::new(None)),
         mcp_usage: Arc::new(RwLock::new(agent_bus::McpUsageStats::default())),
         active_stream_task: Arc::new(Mutex::new(None)),
+        pending_ask_prewarm: Arc::new(Mutex::new(None)),
+        pending_ask_prewarm_task: Arc::new(Mutex::new(None)),
         call_inspect_task: Arc::new(Mutex::new(None)),
         focused_window: Arc::new(RwLock::new(None)),
         focused_window_redaction: Arc::new(RwLock::new(None)),

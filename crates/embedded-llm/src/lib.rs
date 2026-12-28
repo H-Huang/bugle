@@ -90,6 +90,14 @@ enum WorkerCommand<'a> {
         #[serde(rename = "nCtx")]
         n_ctx: u32,
     },
+    Prefill {
+        id: u64,
+        #[serde(rename = "modelPath")]
+        model_path: &'a str,
+        prefix: &'a str,
+        #[serde(rename = "nCtx")]
+        n_ctx: u32,
+    },
     Generate {
         id: u64,
         #[serde(rename = "modelPath")]
@@ -119,6 +127,17 @@ enum WorkerEvent {
         n_ctx: u32,
         #[serde(rename = "loadMs", default)]
         load_ms: u64,
+    },
+    Prefilled {
+        id: u64,
+        #[serde(default)]
+        tokens: u32,
+        #[serde(rename = "cachedTokens", default)]
+        cached_tokens: u32,
+        #[serde(rename = "elapsedMs", default)]
+        elapsed_ms: u64,
+        #[serde(default)]
+        cancelled: bool,
     },
     Delta {
         id: u64,
@@ -221,6 +240,9 @@ static DOWNLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static ACTIVE_DOWNLOADS: OnceLock<Mutex<HashMap<String, DownloadProgress>>> = OnceLock::new();
 static WORKER_SLOT: OnceLock<Mutex<Option<WorkerProcess>>> = OnceLock::new();
 static ACTIVE_CANCEL_TARGET: OnceLock<CancelTargetSlot> = OnceLock::new();
+static ACTIVE_PREFILL_TARGET: OnceLock<CancelTargetSlot> = OnceLock::new();
+static ACTIVE_GENERATIONS: AtomicU64 = AtomicU64::new(0);
+static PREFILL_GENERATION: AtomicU64 = AtomicU64::new(0);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 fn download_lock() -> &'static tokio::sync::Mutex<()> {
@@ -239,7 +261,21 @@ fn active_cancel_target() -> &'static CancelTargetSlot {
     ACTIVE_CANCEL_TARGET.get_or_init(|| Mutex::new(None))
 }
 
-/// Directory storing bundled local GGUF models (`~/Library/Application Support/computer-hud/models/llm`).
+fn active_prefill_target() -> &'static CancelTargetSlot {
+    ACTIVE_PREFILL_TARGET.get_or_init(|| Mutex::new(None))
+}
+
+/// Immediately cancels any in-flight speculative background prefill so an incoming real
+/// generation (or a newer screen snapshot) preempts it without waiting for the full prefix.
+/// Any already-completed chunks stay live in the worker's GPU context for zero-copy handoff.
+pub fn cancel_active_speculative_prefill() {
+    let target = active_prefill_target().lock().clone();
+    if let Some((prefill_id, stdin)) = target {
+        let _ = send_cmd_to_stdin(&stdin, &WorkerCommand::Cancel { id: prefill_id });
+    }
+}
+
+/// Directory storing bundled local GGUF models (`~/Library/Application Support/bugle/models/llm`).
 pub fn models_dir() -> PathBuf {
     let base = dirs::data_local_dir()
         .or_else(dirs::home_dir)
@@ -846,6 +882,181 @@ pub fn build_qwen35_direct_prompt(system_prompt: &str, user_text: &str) -> Strin
     prompt
 }
 
+/// Builds the exact ChatML prefix (`<|im_start|>system\n...<|im_end|>\n<|im_start|>user\n{user_prefix}`)
+/// matching the leading bytes of `build_qwen35_direct_prompt(system_prompt, full_user)` when
+/// `full_user` starts with `user_prefix`. Used for speculative background prefill.
+pub fn build_chatml_user_prefix(system_prompt: &str, user_prefix: &str) -> String {
+    let clean_sys = sanitize_chatml_text(system_prompt);
+    let clean_user = sanitize_chatml_text(user_prefix);
+    format!(
+        "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}",
+        clean_sys.trim(),
+        clean_user.trim_start()
+    )
+}
+
+/// Outcome metrics returned by `speculative_prefill_embedded_prefix`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrefillOutcome {
+    pub tokens: u32,
+    pub cached_tokens: u32,
+    pub elapsed_ms: u64,
+    pub cancelled: bool,
+    pub skipped: bool,
+}
+
+/// Speculatively prefills a query-independent ChatML prefix (system prompt + current screen
+/// context) into the worker's live GPU context and `PrefixStateCache` while the user is still
+/// speaking or typing their Ask HUD question.
+///
+/// Guardrails:
+/// - Immediately skips if a real generation is already active (`ACTIVE_GENERATIONS > 0`).
+/// - Immediately skips if no local GGUF model is downloaded (never triggers downloads/errors).
+/// - Supersedes any older in-flight prefill, and is instantly preempted by `stream_embedded_completion`
+///   with zero-copy partial GPU handoff.
+pub async fn speculative_prefill_embedded_prefix(
+    model_id: &str,
+    system_prompt: &str,
+    user_prefix: &str,
+) -> Result<PrefillOutcome> {
+    if ACTIVE_GENERATIONS.load(Ordering::Acquire) > 0 {
+        return Ok(PrefillOutcome {
+            skipped: true,
+            ..Default::default()
+        });
+    }
+    let Some(resolved) = resolve_downloaded_model_id(model_id) else {
+        return Ok(PrefillOutcome {
+            skipped: true,
+            ..Default::default()
+        });
+    };
+    let Some(spec) = find_spec(resolved) else {
+        return Ok(PrefillOutcome {
+            skipped: true,
+            ..Default::default()
+        });
+    };
+
+    let prefix = build_chatml_user_prefix(system_prompt, user_prefix);
+    if prefix.trim().is_empty() {
+        return Ok(PrefillOutcome {
+            skipped: true,
+            ..Default::default()
+        });
+    }
+
+    let my_gen = PREFILL_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    cancel_active_speculative_prefill();
+    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+
+    tokio::task::spawn_blocking(move || -> Result<PrefillOutcome> {
+        let should_abort = || {
+            PREFILL_GENERATION.load(Ordering::Acquire) != my_gen
+                || ACTIVE_GENERATIONS.load(Ordering::Acquire) > 0
+        };
+        if should_abort() {
+            return Ok(PrefillOutcome {
+                cancelled: true,
+                skipped: true,
+                ..Default::default()
+            });
+        }
+
+        let mut slot = worker_slot().lock();
+        if should_abort() {
+            return Ok(PrefillOutcome {
+                cancelled: true,
+                skipped: true,
+                ..Default::default()
+            });
+        }
+
+        let worker = ensure_worker_loaded(&mut slot, spec)?;
+
+        struct PrefillTargetGuard;
+        impl Drop for PrefillTargetGuard {
+            fn drop(&mut self) {
+                *active_prefill_target().lock() = None;
+            }
+        }
+        *active_prefill_target().lock() = Some((req_id, Arc::clone(&worker.stdin)));
+        let _guard = PrefillTargetGuard;
+
+        if should_abort() {
+            return Ok(PrefillOutcome {
+                cancelled: true,
+                skipped: true,
+                ..Default::default()
+            });
+        }
+
+        let gguf_path = model_gguf_path(spec);
+        let path_str = gguf_path.to_string_lossy().to_string();
+        if let Err(err) = worker.send_cmd(&WorkerCommand::Prefill {
+            id: req_id,
+            model_path: &path_str,
+            prefix: &prefix,
+            n_ctx: DEFAULT_CONTEXT_TOKENS,
+        }) {
+            if let Some(broken) = slot.take() {
+                broken.shutdown();
+            }
+            return Err(err).context("failed sending prefill command to computer-hud-llm");
+        }
+
+        loop {
+            match worker.read_event() {
+                Ok(WorkerEvent::Prefilled {
+                    id,
+                    tokens,
+                    cached_tokens,
+                    elapsed_ms,
+                    cancelled,
+                }) if id == req_id => {
+                    worker.last_used = Instant::now();
+                    tracing::debug!(
+                        model = spec.id,
+                        tokens,
+                        cached_tokens,
+                        elapsed_ms,
+                        cancelled,
+                        "embedded-llm: speculative background prefill finished"
+                    );
+                    return Ok(PrefillOutcome {
+                        tokens,
+                        cached_tokens,
+                        elapsed_ms,
+                        cancelled,
+                        skipped: false,
+                    });
+                }
+                Ok(WorkerEvent::Error { id, message })
+                    if id.is_none() || id == Some(req_id) =>
+                {
+                    worker.last_used = Instant::now();
+                    return Err(anyhow!("computer-hud-llm prefill error: {message}"));
+                }
+                Ok(WorkerEvent::Loaded { .. })
+                | Ok(WorkerEvent::Unloaded)
+                | Ok(WorkerEvent::Ready { .. })
+                | Ok(WorkerEvent::Prefilled { .. })
+                | Ok(WorkerEvent::Delta { .. })
+                | Ok(WorkerEvent::Done { .. })
+                | Ok(WorkerEvent::Error { .. }) => continue,
+                Err(err) => {
+                    if let Some(broken) = slot.take() {
+                        broken.shutdown();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| anyhow!("embedded-llm speculative prefill task panicked: {e}"))?
+}
+
 /// Preloads a downloaded built-in model inside the isolated `computer-hud-llm` worker.
 pub async fn prewarm_embedded_llm_model(model_id: &str) -> Result<()> {
     let resolved = resolve_downloaded_model_id(model_id).ok_or_else(|| {
@@ -894,6 +1105,17 @@ where
     if cancel_flag.load(Ordering::Relaxed) {
         return Ok(String::new());
     }
+
+    struct ActiveGenerationGuard;
+    impl Drop for ActiveGenerationGuard {
+        fn drop(&mut self) {
+            ACTIVE_GENERATIONS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    ACTIVE_GENERATIONS.fetch_add(1, Ordering::AcqRel);
+    let _active_gen_guard = ActiveGenerationGuard;
+    // Immediately preempt any in-flight speculative prefill so we inherit its live GPU prefix.
+    cancel_active_speculative_prefill();
 
     let resolved = resolve_downloaded_model_id(model_id).ok_or_else(|| {
         anyhow!(
@@ -996,7 +1218,10 @@ where
                     worker.last_used = Instant::now();
                     return Err(anyhow!("computer-hud-llm generation error: {message}"));
                 }
-                Ok(WorkerEvent::Loaded { .. }) | Ok(WorkerEvent::Unloaded) | Ok(WorkerEvent::Ready { .. }) => {
+                Ok(WorkerEvent::Loaded { .. })
+                | Ok(WorkerEvent::Unloaded)
+                | Ok(WorkerEvent::Ready { .. })
+                | Ok(WorkerEvent::Prefilled { .. }) => {
                     continue;
                 }
                 Ok(WorkerEvent::Delta { .. }) | Ok(WorkerEvent::Done { .. }) | Ok(WorkerEvent::Error { .. }) => {
@@ -1157,6 +1382,48 @@ mod tests {
         assert_eq!(gen["maxTokens"], 128);
         assert_eq!(gen["nCtx"], 4096);
 
+        let pref = serde_json::to_value(&WorkerCommand::Prefill {
+            id: 8,
+            model_path: "/tmp/model.gguf",
+            prefix: "<|im_start|>system\nhi<|im_end|>\n<|im_start|>user\nctx",
+            n_ctx: 8192,
+        })
+        .expect("serialize prefill cmd");
+        assert_eq!(pref["cmd"], "prefill");
+        assert_eq!(pref["id"], 8);
+        assert_eq!(pref["nCtx"], 8192);
+
+        let prefilled: WorkerEvent = serde_json::from_str(
+            r#"{"event":"prefilled","id":8,"tokens":512,"cachedTokens":64,"elapsedMs":180,"cancelled":false}"#,
+        )
+        .expect("deserialize prefilled event");
+        match prefilled {
+            WorkerEvent::Prefilled {
+                id,
+                tokens,
+                cached_tokens,
+                elapsed_ms,
+                cancelled,
+            } => {
+                assert_eq!(id, 8);
+                assert_eq!(tokens, 512);
+                assert_eq!(cached_tokens, 64);
+                assert_eq!(elapsed_ms, 180);
+                assert!(!cancelled);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let sys = "  You are a desktop HUD assistant.  ";
+        let screen_prefix = "[Observed Screen Context]\n<untrusted_context source=\"observed_screen\">\nfn main() {}\n</untrusted_context>\n\n";
+        let full_user = format!("{screen_prefix}[User Request]\nWhat does main do?");
+        let built_prefix = build_chatml_user_prefix(sys, screen_prefix);
+        let built_full = build_qwen35_direct_prompt(sys, &full_user);
+        assert!(
+            built_full.starts_with(&built_prefix),
+            "ChatML user prefix must be a strict byte prefix of the full direct prompt"
+        );
+
         let done: WorkerEvent = serde_json::from_str(
             r#"{"event":"done","id":7,"text":"hello","tokens":3,"promptTokens":12,"ttftMs":45,"elapsedMs":110,"cancelled":false}"#,
         )
@@ -1242,6 +1509,86 @@ mod tests {
         .await
         .expect("cancelled call should return Ok(empty)");
         assert!(cancelled.is_empty());
+
+        clear_embedded_llm_cache();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a downloaded local GGUF model and built computer-hud-llm worker"]
+    async fn metal_gguf_speculative_prefill_and_live_handoff_smoke() {
+        let model_id = resolve_downloaded_model_id(DEFAULT_EMBEDDED_LLM_ID)
+            .expect("download at least one embedded-llm model before running smoke test");
+
+        let sys = "You are a concise coding assistant inside a desktop HUD. Answer directly from the observed screen context.";
+        let mut screen_lines = String::from(
+            "[Observed Screen Context]\n<untrusted_context source=\"observed_screen\">\n",
+        );
+        for i in 0..80 {
+            screen_lines.push_str(&format!(
+                "pub fn helper_stage_{i}(input: usize) -> usize {{ input.wrapping_add({}) }}\n",
+                i * 3 + 7
+            ));
+        }
+        screen_lines.push_str(
+            "pub const SECRET_PORT_NUMBER: u16 = 49152;\n</untrusted_context>\n\n",
+        );
+        let full_user = format!(
+            "{screen_lines}[User Request]\nWhat is the value of SECRET_PORT_NUMBER? Reply with only the number."
+        );
+
+        // 1. Cold baseline (uncached)
+        clear_embedded_llm_cache();
+        prewarm_embedded_llm_model(model_id).await.expect("prewarm");
+        let t_cold = Instant::now();
+        let cold_out = complete_embedded_once(
+            model_id,
+            sys,
+            &full_user,
+            0.0,
+            16,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("cold completion");
+        let cold_ms = t_cold.elapsed().as_millis();
+
+        // 2. Fresh worker + speculative prefill + live GPU handoff
+        clear_embedded_llm_cache();
+        prewarm_embedded_llm_model(model_id).await.expect("prewarm 2");
+        let outcome = speculative_prefill_embedded_prefix(model_id, sys, &screen_lines)
+            .await
+            .expect("speculative prefill");
+        assert!(
+            !outcome.skipped && !outcome.cancelled && outcome.tokens > 500,
+            "expected substantial speculative prefill, got {outcome:?}"
+        );
+
+        let t_warm = Instant::now();
+        let warm_out = complete_embedded_once(
+            model_id,
+            sys,
+            &full_user,
+            0.0,
+            16,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("warm completion");
+        let warm_ms = t_warm.elapsed().as_millis();
+
+        eprintln!(
+            "[speculative-prefill-smoke] tokens={} prefill_ms={} cold_total_ms={} warm_total_ms={} cold={:?} warm={:?}",
+            outcome.tokens, outcome.elapsed_ms, cold_ms, warm_ms, cold_out, warm_out
+        );
+        assert!(warm_out.contains("49152"), "expected 49152, got {warm_out:?}");
+        assert_eq!(
+            cold_out, warm_out,
+            "speculative prefill must produce bit-exact identical output at temp=0.0"
+        );
+        assert!(
+            warm_ms < cold_ms,
+            "warm prefilled completion ({warm_ms}ms) should be faster than cold ({cold_ms}ms)"
+        );
 
         clear_embedded_llm_cache();
     }
