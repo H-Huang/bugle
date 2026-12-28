@@ -15,8 +15,8 @@ Output directory:
   apps/desktop/src-tauri/tests/fixtures/voices/
 
 Model cache (never committed to git):
-  ~/Library/Caches/computer-hud/test-fixtures/kokoro/  (macOS)
-  ~/.cache/computer-hud/test-fixtures/kokoro/          (Linux)
+  ~/Library/Caches/bugle/test-fixtures/kokoro/  (macOS)
+  ~/.cache/bugle/test-fixtures/kokoro/          (Linux)
 
 NEVER bundle these fixtures into the shipping desktop binary or Tauri installer.
 """
@@ -119,8 +119,8 @@ FIXTURES = [
 
 def cache_dir() -> Path:
     if platform.system() == "Darwin":
-        return Path.home() / "Library" / "Caches" / "computer-hud" / "test-fixtures" / "kokoro"
-    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "computer-hud" / "test-fixtures" / "kokoro"
+        return Path.home() / "Library" / "Caches" / "bugle" / "test-fixtures" / "kokoro"
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "bugle" / "test-fixtures" / "kokoro"
 
 
 def ensure_file(dest: Path, url: str) -> Path:

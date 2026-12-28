@@ -97,14 +97,18 @@ def map_hf_key_to_ggml(hf_key: str) -> str | None:
 def default_cached_ggml_dir() -> Path:
     system = platform.system()
     if system == "Darwin":
-        return Path.home() / "Library" / "Caches" / "computer-hud" / "models"
-    if system == "Windows":
+        base = Path.home() / "Library" / "Caches"
+    elif system == "Windows":
         local = os.environ.get("LOCALAPPDATA")
         base = Path(local) if local else Path.home() / "AppData" / "Local"
-        return base / "computer-hud" / "models"
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".cache"
-    return base / "computer-hud" / "models"
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        base = Path(xdg) if xdg else Path.home() / ".cache"
+    primary = base / "bugle" / "models"
+    legacy = base / "computer-hud" / "models"
+    if not primary.exists() and legacy.exists():
+        return legacy
+    return primary
 
 
 def find_reference_ggml(base_model: str) -> Path | None:

@@ -30,7 +30,7 @@ Generated reproducibly via `uv run scripts/generate-voice-fixtures.py` using [Ko
 
 ## Optional Local-Only Fixtures & Caches (Never Committed)
 
-Tests fall back to `~/Library/Caches/computer-hud/test-fixtures/` for unversioned local assets:
+Tests fall back to `~/Library/Caches/bugle/test-fixtures/` for unversioned local assets:
 
 - `youtube_clip.wav` / `youtube_clip.txt` — Optional local broadcast clip (kept out of git due to third-party copyright).
 - `synth/` — Local on-the-fly macOS `say` WAVs (including `macos_local_extended_accent_sweep_live`; kept out of git due to OS EULA).

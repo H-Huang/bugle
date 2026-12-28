@@ -270,7 +270,7 @@ fn decode_wav_i16_mono(path: &PathBuf) -> Vec<f32> {
 }
 
 /// Synthesizes real spoken 16kHz mono PCM audio using macOS `say` + `afconvert`,
-/// caching the resulting WAV by `(voice, rate_wpm, phrase)` in `~/Library/Caches/computer-hud/test-fixtures/synth/`
+/// caching the resulting WAV by `(voice, rate_wpm, phrase)` in `~/Library/Caches/bugle/test-fixtures/synth/`
 /// so repeated E2E runs skip ~10s of serial TTS subprocess overhead.
 #[cfg(target_os = "macos")]
 fn synthesize_speech_pcm_16k(phrase: &str, rate_wpm: u32) -> Vec<f32> {
@@ -1230,7 +1230,7 @@ async fn live_whisper_dictation_end_to_end_suite() {
 
     // 8-10. Real sampled human speech & optional local YouTube clips:
     //       prefer checked-in repo fixtures (`tests/fixtures/`), falling back to local cache
-    //       (`~/Library/Caches/computer-hud/test-fixtures/`).
+    //       (`~/Library/Caches/bugle/test-fixtures/`).
     let repo_fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")

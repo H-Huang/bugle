@@ -34,7 +34,7 @@ async fn write_ndjson_line(stdout: &mut tokio::io::Stdout, line: &str) -> Result
 /// Stdio-to-HTTP MCP proxy for Bugle.
 /// Configure this binary in Antigravity (`~/.gemini/antigravity-cli/settings.json`),
 /// Claude Desktop, or Cursor to connect any MCP agent to your live floating HUD.
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let port: u16 = std::env::var("BUGLE_PORT")
         .or_else(|_| std::env::var("COMPUTER_HUD_PORT"))

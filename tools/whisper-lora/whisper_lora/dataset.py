@@ -1,4 +1,4 @@
-"""Local Computer HUD voice dataset ingestion, silence trimming, and stratified splitting."""
+"""Local Bugle voice dataset ingestion, silence trimming, and stratified splitting."""
 
 from __future__ import annotations
 
@@ -38,14 +38,18 @@ class VoiceSample:
 def default_computer_hud_dir() -> Path:
     system = platform.system()
     if system == "Darwin":
-        return Path.home() / "Library" / "Application Support" / "computer-hud"
-    if system == "Windows":
+        base = Path.home() / "Library" / "Application Support"
+    elif system == "Windows":
         appdata = os.environ.get("APPDATA")
         base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-        return base / "computer-hud"
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".config"
-    return base / "computer-hud"
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        base = Path(xdg) if xdg else Path.home() / ".config"
+    primary = base / "bugle"
+    legacy = base / "computer-hud"
+    if not primary.exists() and legacy.exists():
+        return legacy
+    return primary
 
 
 def load_audio_16k_mono(path: str | Path) -> tuple[np.ndarray, int]:
@@ -130,7 +134,7 @@ def load_voice_dataset_manifest(
     min_pseudo_prob: float = 0.70,
     include_system_audio: bool = False,
 ) -> list[VoiceSample]:
-    """Loads clips from Computer HUD's `voice-dataset/manifest.jsonl`."""
+    """Loads clips from Bugle's `voice-dataset/manifest.jsonl`."""
     manifest_path = voice_dataset_dir / "manifest.jsonl"
     if not manifest_path.is_file():
         return []

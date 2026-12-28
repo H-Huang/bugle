@@ -127,7 +127,7 @@ static COREML_DOWNLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static COREML_ANE_OPT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Ensures the Apache-2.0 CAM++ CoreML neural speaker model (~14 MB, runs on Apple Neural Engine)
-/// is downloaded and cached locally at `~/.cache/computer-hud/models/CamPlusPlus.mlmodelc`.
+/// is downloaded and cached locally at `~/.cache/bugle/models/CamPlusPlus.mlmodelc`.
 /// Returns immediately if a cached CoreML speaker model already exists.
 pub async fn ensure_coreml_speaker_model() -> anyhow::Result<PathBuf> {
     if let Some(existing) = find_cached_coreml_speaker_model() {
@@ -1135,7 +1135,7 @@ mod tests {
     }
 
     /// Real Apple Neural Engine integration test:
-    /// Downloads `CamPlusPlus.mlmodelc` (~14 MB, Apache-2.0) into `~/.cache/computer-hud/models/`,
+    /// Downloads `CamPlusPlus.mlmodelc` (~14 MB, Apache-2.0) into `~/.cache/bugle/models/`,
     /// synthesizes real speech from distinct macOS voices via `say`, runs CoreML ANE inference,
     /// and verifies same-speaker clustering vs cross-speaker separation.
     #[cfg(target_os = "macos")]
