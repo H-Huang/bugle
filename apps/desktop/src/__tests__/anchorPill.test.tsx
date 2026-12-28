@@ -516,4 +516,75 @@ describe("AnchorPillApp", () => {
     });
     expect(input.value).toBe("");
   });
+
+  it("blocks Enter submission while streaming and suppresses late voice events after dismiss", async () => {
+    let stateHandler: ((payload: AnchorPillPayload) => void) | null = null;
+    let voiceHandler:
+      | ((evt: {
+          state: "idle" | "listening" | "transcribing" | "error";
+          level?: number;
+          partialText?: string | null;
+          finalText?: string | null;
+          message?: string | null;
+        }) => void)
+      | null = null;
+    mockedApi.onAnchorPillState.mockImplementationOnce(async (cb) => {
+      stateHandler = cb;
+      return () => {};
+    });
+    mockedApi.onAnchorPillVoice.mockImplementationOnce(async (cb) => {
+      voiceHandler = cb;
+      return () => {};
+    });
+    const streamingPayload: AnchorPillPayload = {
+      ...AMBIENT_PAYLOAD,
+      expanded: true,
+      streaming: true,
+      answerMarkdown: "Working...",
+    };
+    mockedApi.getAnchorPillState.mockResolvedValueOnce(streamingPayload);
+
+    render(<AnchorPillApp />);
+    const input = (await screen.findByPlaceholderText(
+      "Ask a follow-up about this page…"
+    )) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Concurrent question?" } });
+
+    // Submitting form via Enter while streaming must be ignored.
+    fireEvent.submit(input.closest("form")!);
+    expect(mockedApi.anchorPillAsk).not.toHaveBeenCalled();
+    expect(input.value).toBe("Concurrent question?");
+
+    // Start listening, then dismiss via Escape; late idle finalText must not leak into next open.
+    act(() => {
+      voiceHandler?.({
+        state: "listening",
+        level: 0.2,
+        message: "Listening",
+      });
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(mockedApi.anchorPillDismiss).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      voiceHandler?.({
+        state: "idle",
+        level: 0,
+        finalText: "stale dictated phrase",
+      });
+    });
+
+    // Reopen expanded pill -> input must be empty, not polluted by late dismissed voice event.
+    act(() => {
+      stateHandler?.({
+        ...AMBIENT_PAYLOAD,
+        expanded: true,
+        streaming: false,
+      });
+    });
+    const reopenedInput = (await screen.findByPlaceholderText(
+      "Ask a follow-up about this page…"
+    )) as HTMLInputElement;
+    expect(reopenedInput.value).toBe("");
+  });
 });

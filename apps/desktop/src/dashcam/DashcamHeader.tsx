@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { BRAND } from "../lib/brand";
 import {
   Bookmark,
@@ -166,14 +166,22 @@ export const DashcamToolRail = memo(function DashcamToolRail({
 }: DashcamToolRailProps) {
   const [uncontrolledSaveMenuOpen, setUncontrolledSaveMenuOpen] = useState(false);
   const saveMenuOpen = controlledSaveMenuOpen ?? uncontrolledSaveMenuOpen;
-  const setSaveMenuOpen = (next: boolean | ((prev: boolean) => boolean)) => {
-    const resolved = typeof next === "function" ? next(saveMenuOpen) : next;
-    if (onSaveMenuOpenChange) {
-      onSaveMenuOpenChange(resolved);
-    } else {
-      setUncontrolledSaveMenuOpen(resolved);
-    }
-  };
+  const onSaveMenuOpenChangeRef = useRef(onSaveMenuOpenChange);
+  onSaveMenuOpenChangeRef.current = onSaveMenuOpenChange;
+  const saveMenuOpenRef = useRef(saveMenuOpen);
+  saveMenuOpenRef.current = saveMenuOpen;
+  const setSaveMenuOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved =
+        typeof next === "function" ? next(saveMenuOpenRef.current) : next;
+      if (onSaveMenuOpenChangeRef.current) {
+        onSaveMenuOpenChangeRef.current(resolved);
+      } else {
+        setUncontrolledSaveMenuOpen(resolved);
+      }
+    },
+    []
+  );
   const [savingClip, setSavingClip] = useState(false);
   const [callAudioHot, setCallAudioHot] = useState(false);
   const callAudioHotRef = useRef(false);
@@ -245,7 +253,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [saveMenuOpen]);
+  }, [saveMenuOpen, setSaveMenuOpen]);
 
   const handleClipMinutes = async (mins: number) => {
     if (savingClip) return;

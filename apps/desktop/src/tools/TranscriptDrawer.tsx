@@ -404,13 +404,26 @@ const InlineExcerptActions = memo(function InlineExcerptActions({
     onAskCustom(q);
   };
 
-  const handleCopyExcerpt = () => {
+  const handleCopyExcerpt = async () => {
     const clean = excerpt.trim();
     if (!clean) return;
-    void api.copyToClipboard(clean).catch(() => {
-      void navigator.clipboard?.writeText(clean).catch(() => {});
-    });
-    triggerCopiedExcerpt();
+    let ok = false;
+    try {
+      await api.copyToClipboard(clean);
+      ok = true;
+    } catch {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(clean);
+          ok = true;
+        }
+      } catch {
+        // Ignore clipboard failure
+      }
+    }
+    if (ok) {
+      triggerCopiedExcerpt();
+    }
   };
 
   return (
@@ -1747,29 +1760,36 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     }
   }, []);
 
+  type SaveTranscriptOutcome =
+    | { status: "saved"; summary: SavedTranscriptSummary }
+    | { status: "empty" }
+    | { status: "error" }
+    | { status: "busy" };
+
   const handleSaveTranscript = useCallback(
     async (opts?: {
       stopAfterSave?: boolean;
       overrideDurationSecs?: number;
       overrideContexts?: SaveTranscriptContextInput[];
-    }) => {
+    }): Promise<SaveTranscriptOutcome> => {
       const contexts = opts?.overrideContexts ?? capturedContextsRef.current;
       if (sections.length === 0 && contexts.length === 0) {
-        return null;
+        return { status: "empty" };
       }
       let awaitedFileName: string | null = null;
       if (inFlightSaveRef.current) {
         if (!opts?.stopAfterSave) {
-          return null;
+          return { status: "busy" };
         }
         // Wait for an in-flight manual save to finish so the final timed-recording save
-        // never returns `null` and reuses any filename created by the earlier save.
+        // never returns `empty` and reuses any filename created by the earlier save.
         const prevSummary = await inFlightSaveRef.current.catch(() => null);
         awaitedFileName = prevSummary?.fileName ?? null;
       }
       setSavingTranscript(true);
       setSaveTranscriptError(null);
       let savePromise: Promise<SavedTranscriptSummary | null> | null = null;
+      let outcome: SaveTranscriptOutcome = { status: "error" };
       savePromise = (async () => {
         try {
           const elapsedSecs =
@@ -1798,6 +1818,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             durationSecs: elapsedSecs,
             existingFileName: awaitedFileName ?? savedTranscript?.fileName ?? null,
           });
+          outcome = { status: "saved", summary };
           if (!activeRef.current) return summary;
           setSavedTranscript(summary);
           setSavedNoticeVisible(true);
@@ -1807,6 +1828,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           }
           return summary;
         } catch (err) {
+          outcome = { status: "error" };
           if (!activeRef.current) return null;
           setSaveTranscriptError(`Save failed: ${String(err)}`);
           return null;
@@ -1818,7 +1840,8 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         }
       })();
       inFlightSaveRef.current = savePromise;
-      return savePromise;
+      await savePromise;
+      return outcome;
     },
     [
       flaggedExcerpts,
@@ -1849,12 +1872,12 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         const finalSnap = await captureOneContext();
         contexts = appendUniqueContext(contexts, finalSnap);
       }
-      const summary = await handleSaveTranscript({
+      const result = await handleSaveTranscript({
         stopAfterSave: true,
         overrideDurationSecs: durationSecs,
         overrideContexts: contexts,
       });
-      if (!summary) {
+      if (result.status === "empty") {
         // Timed recording expired with zero captured sections/contexts — still stop cleanly!
         onTimedRecordingSaved?.(null);
       }
@@ -2219,7 +2242,8 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     const onMouseDown = () => {
       pointerDownRef.current = true;
     };
-    const onMouseUp = () => {
+    const onPointerRelease = () => {
+      if (!pointerDownRef.current) return;
       pointerDownRef.current = false;
       syncSelection();
     };
@@ -2228,12 +2252,16 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       syncSelection();
     };
     document.addEventListener("mousedown", onMouseDown);
-    document.addEventListener("mouseup", onMouseUp);
+    document.addEventListener("mouseup", onPointerRelease);
+    document.addEventListener("pointercancel", onPointerRelease);
+    window.addEventListener("blur", onPointerRelease);
     document.addEventListener("selectionchange", onSelectionChange);
     return () => {
       pointerDownRef.current = false;
       document.removeEventListener("mousedown", onMouseDown);
-      document.removeEventListener("mouseup", onMouseUp);
+      document.removeEventListener("mouseup", onPointerRelease);
+      document.removeEventListener("pointercancel", onPointerRelease);
+      window.removeEventListener("blur", onPointerRelease);
       document.removeEventListener("selectionchange", onSelectionChange);
     };
   }, [active, readValidSelection]);
@@ -2970,7 +2998,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 setMishearNote("");
                 setMishearExcerpt(null);
                 setMishearError(null);
-                void api.toggleVoiceFlag({ excerpt });
+                void api.toggleVoiceFlag({ excerpt }).catch(() => {});
               }}
               aria-label="Speak mishear note"
               title="Tap to speak your mishear note (auto-stops when you finish talking)"
@@ -3553,12 +3581,12 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 aria-expanded={expandedRowKey === "interim-system"}
                 data-segment-id="interim-system"
                 data-speaker="system"
-                onClick={() => handleInterimClick("system", interimSystem)}
+                onClick={() => handleInterimClick("system", dedupedSystemInterim)}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget) return;
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    handleInterimClick("system", interimSystem);
+                    handleInterimClick("system", dedupedSystemInterim);
                   }
                 }}
                 title="Live caption — click for options"
@@ -3591,17 +3619,17 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 </p>
                 {expandedRowKey === "interim-system" && (
                   <InlineExcerptActions
-                    excerpt={interimSystem}
+                    excerpt={dedupedSystemInterim}
                     onSelectLens={(lens) =>
-                      handleRunInterimAction("system", interimSystem, { lens })
+                      handleRunInterimAction("system", dedupedSystemInterim, { lens })
                     }
                     onAskCustom={(customQuestion) =>
-                      handleRunInterimAction("system", interimSystem, {
+                      handleRunInterimAction("system", dedupedSystemInterim, {
                         customQuestion,
                       })
                     }
                     onReportMishear={() =>
-                      handleReportExcerptMishear(interimSystem)
+                      handleReportExcerptMishear(dedupedSystemInterim)
                     }
                     onClose={handleCloseExpandedActions}
                   />
@@ -3615,12 +3643,12 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 aria-expanded={expandedRowKey === "interim-user"}
                 data-segment-id="interim-user"
                 data-speaker="user"
-                onClick={() => handleInterimClick("user", interimUser)}
+                onClick={() => handleInterimClick("user", dedupedUserInterim)}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget) return;
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    handleInterimClick("user", interimUser);
+                    handleInterimClick("user", dedupedUserInterim);
                   }
                 }}
                 title="Live caption — click for options"
@@ -3653,17 +3681,17 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 </p>
                 {expandedRowKey === "interim-user" && (
                   <InlineExcerptActions
-                    excerpt={interimUser}
+                    excerpt={dedupedUserInterim}
                     onSelectLens={(lens) =>
-                      handleRunInterimAction("user", interimUser, { lens })
+                      handleRunInterimAction("user", dedupedUserInterim, { lens })
                     }
                     onAskCustom={(customQuestion) =>
-                      handleRunInterimAction("user", interimUser, {
+                      handleRunInterimAction("user", dedupedUserInterim, {
                         customQuestion,
                       })
                     }
                     onReportMishear={() =>
-                      handleReportExcerptMishear(interimUser)
+                      handleReportExcerptMishear(dedupedUserInterim)
                     }
                     onClose={handleCloseExpandedActions}
                   />

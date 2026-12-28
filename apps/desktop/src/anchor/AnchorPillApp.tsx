@@ -60,8 +60,29 @@ export default function AnchorPillApp({
     }
   }, []);
   const stateEpochRef = useRef(0);
-  // Suppress late `transcribing`/`idle` events from a voice session the user cancelled by typing.
+  // Suppress late `transcribing`/`idle` events from a voice session the user cancelled by typing
+  // or dismissing the pill.
   const ignoreCancelledVoiceRef = useRef(false);
+  const voiceStateRef = useRef(voiceState);
+  voiceStateRef.current = voiceState;
+
+  const resetVoiceUiOnHide = useCallback(() => {
+    if (voiceMsgTimerRef.current !== null) {
+      window.clearTimeout(voiceMsgTimerRef.current);
+      voiceMsgTimerRef.current = null;
+    }
+    if (
+      voiceStateRef.current === "listening" ||
+      voiceStateRef.current === "transcribing"
+    ) {
+      ignoreCancelledVoiceRef.current = true;
+    }
+    dictationBaseRef.current = null;
+    setVoiceState("idle");
+    updateMicGlow(0);
+    setVoiceMessage(null);
+    setTtsSpeakingId(null);
+  }, [updateMicGlow]);
 
   useEffect(() => {
     return () => {
@@ -141,6 +162,7 @@ export default function AnchorPillApp({
         // final `streaming: false` state) is never overwritten or duplicated by stale deltas.
         clearPendingDelta();
         if (next.mode === "hidden") {
+          resetVoiceUiOnHide();
           setPayload(null);
           setCustomInput("");
         } else {
@@ -204,7 +226,7 @@ export default function AnchorPillApp({
       unlistenDelta?.();
       unlistenHud?.();
     };
-  }, [initialPayload]);
+  }, [initialPayload, resetVoiceUiOnHide]);
 
   // Listen to targeted Anchor Pill voice dictation events (streams straight into the pill's text box).
   useEffect(() => {
@@ -329,14 +351,11 @@ export default function AnchorPillApp({
 
   const handleDismiss = useCallback(() => {
     stateEpochRef.current += 1;
-    dictationBaseRef.current = null;
-    setVoiceState("idle");
-    updateMicGlow(0);
-    setVoiceMessage(null);
+    resetVoiceUiOnHide();
     setPayload(null);
     setCustomInput("");
-    void api.anchorPillDismiss();
-  }, [updateMicGlow]);
+    void api.anchorPillDismiss().catch(() => {});
+  }, [resetVoiceUiOnHide]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -412,25 +431,26 @@ export default function AnchorPillApp({
   const handleSubmitFollowup = useCallback(
     (e: React.FormEvent) => {
       e.preventDefault();
+      if (payload?.streaming) return;
       if (voiceState === "listening" || voiceState === "transcribing") {
         ignoreCancelledVoiceRef.current = true;
         dictationBaseRef.current = null;
         setVoiceState("idle");
         updateMicGlow(0);
         setVoiceMessage(null);
-        void api.anchorPillCancelDictation();
+        void api.anchorPillCancelDictation().catch(() => {});
       }
       void handleAskQuestion(customInput, "custom");
     },
-    [customInput, handleAskQuestion, updateMicGlow, voiceState]
+    [customInput, handleAskQuestion, payload?.streaming, updateMicGlow, voiceState]
   );
 
   const handleFocusInput = useCallback(() => {
-    void api.anchorPillSetInputFocused(true);
+    void api.anchorPillSetInputFocused(true).catch(() => {});
   }, []);
 
   const handleBlurInput = useCallback(() => {
-    void api.anchorPillSetInputFocused(false);
+    void api.anchorPillSetInputFocused(false).catch(() => {});
   }, []);
 
   const handleInputChange = useCallback(
@@ -441,7 +461,7 @@ export default function AnchorPillApp({
         setVoiceState("idle");
         updateMicGlow(0);
         setVoiceMessage(null);
-        void api.anchorPillCancelDictation();
+        void api.anchorPillCancelDictation().catch(() => {});
       }
       setCustomInput(e.target.value);
     },
@@ -451,7 +471,7 @@ export default function AnchorPillApp({
   const handleToggleDictation = useCallback(() => {
     ignoreCancelledVoiceRef.current = false;
     inputRef.current?.focus();
-    void api.anchorPillToggleDictation();
+    void api.anchorPillToggleDictation().catch(() => {});
   }, []);
 
   const handleCopy = useCallback(async () => {
@@ -474,17 +494,17 @@ export default function AnchorPillApp({
       customInput.trim() ||
       payload.activeQuestion.trim() ||
       payload.primaryQuestion.trim();
-    void api.anchorPillSendToHud(q);
+    void api.anchorPillSendToHud(q).catch(() => {});
   }, [customInput, payload]);
 
   const handleSpeakAnswer = useCallback(() => {
     if (!payload?.answerMarkdown.trim()) return;
-    void api.speakCardReply?.(payload.id, payload.answerMarkdown);
+    void api.speakCardReply?.(payload.id, payload.answerMarkdown)?.catch(() => {});
   }, [payload]);
 
   const handleStopSpeaking = useCallback(() => {
     setTtsSpeakingId(null);
-    void api.stopTtsSpeech?.();
+    void api.stopTtsSpeech?.()?.catch(() => {});
   }, []);
 
   if (!payload || payload.mode === "hidden") {

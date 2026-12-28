@@ -695,6 +695,10 @@ export function tokenizeCode(
       while (j < n) {
         const sc = code.charCodeAt(j);
         if (allowBackslashEscape && sc === 92 /* \ */) {
+          if (c !== 96 && j + 1 < n && code.charCodeAt(j + 1) === 10 /* \n */) {
+            j += 1;
+            break;
+          }
           j += 2;
           continue;
         }

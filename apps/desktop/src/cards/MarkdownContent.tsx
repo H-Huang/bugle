@@ -108,12 +108,25 @@ const CodeBlock = memo(function CodeBlock({
     [displayCode, normalizedLang.id]
   );
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (!displayCode) return;
-    void api.copyToClipboard(displayCode).catch(() => {
-      void navigator.clipboard?.writeText(displayCode).catch(() => {});
-    });
-    triggerCopied();
+    let ok = false;
+    try {
+      await api.copyToClipboard(displayCode);
+      ok = true;
+    } catch {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(displayCode);
+          ok = true;
+        }
+      } catch {
+        // Ignore clipboard failure
+      }
+    }
+    if (ok) {
+      triggerCopied();
+    }
   };
 
   return (
@@ -208,23 +221,26 @@ function splitMarkdownBlocks(src: string): string[] {
 
     if (fenceChar !== null) {
       current.push(line);
-      // CommonMark closing fence: at least `fenceLen` of the same char, followed only by optional whitespace.
-      let run = 0;
-      while (run < trimmed.length && trimmed[run] === fenceChar) {
-        run += 1;
-      }
-      if (run >= fenceLen && trimmed.slice(run).trim() === "") {
+      // CommonMark closing fence: up to 3 leading spaces, at least `fenceLen` of the same
+      // char, followed only by optional whitespace.
+      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (
+        closeMatch &&
+        closeMatch[1][0] === fenceChar &&
+        closeMatch[1].length >= fenceLen
+      ) {
         fenceChar = null;
         fenceLen = 0;
       }
       continue;
     }
 
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    // CommonMark opening fence: at most 3 leading spaces (4+ spaces is an indented code block).
+    const fenceMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(line);
     if (fenceMatch) {
       const marker = fenceMatch[1];
       // Backtick info strings cannot contain backticks in CommonMark.
-      const info = trimmed.slice(marker.length);
+      const info = line.slice(fenceMatch[0].length);
       if (marker[0] === "~" || !info.includes("`")) {
         fenceChar = marker[0] as "`" | "~";
         fenceLen = marker.length;
