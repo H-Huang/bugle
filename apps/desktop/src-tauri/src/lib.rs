@@ -153,6 +153,8 @@ pub(crate) use tokio::sync::broadcast;
 
 type RunningMcpServer = (u16, tauri::async_runtime::JoinHandle<()>);
 
+pub(crate) type ReturnFocusTarget = (u32, Option<String>);
+
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<RwLock<AppSettings>>,
@@ -238,6 +240,9 @@ pub struct AppState {
     pub sent_context_tracker: Arc<Mutex<SentContextTracker>>,
     pub hud_focused: Arc<AtomicBool>,
     pub prompt_bar_focused: Arc<AtomicBool>,
+    /// External `(pid, optional window_title)` captured right before focusing the HUD so
+    /// pressing `Esc` or the Focus HUD hotkey again returns keyboard focus to the previous app.
+    pub pre_hud_focus_target: Arc<Mutex<Option<ReturnFocusTarget>>>,
     pub last_system_speech_at: Arc<Mutex<Option<DateTime<Utc>>>>,
     pub tool_overrides: Arc<RwLock<ToolOverrides>>,
     pub tool_registry: Arc<hud_sdk::ToolRegistry>,
@@ -944,6 +949,7 @@ pub fn run() {
         sent_context_tracker: Arc::new(Mutex::new(SentContextTracker::default())),
         hud_focused: Arc::new(AtomicBool::new(false)),
         prompt_bar_focused: Arc::new(AtomicBool::new(false)),
+        pre_hud_focus_target: Arc::new(Mutex::new(None)),
         last_system_speech_at: Arc::new(Mutex::new(None)),
         tool_overrides: Arc::new(RwLock::new(ToolOverrides::default())),
         tool_registry: Arc::new(hud_sdk::ToolRegistry::new(
@@ -1118,6 +1124,9 @@ pub fn run() {
                 if let Some(state) = window.try_state::<AppState>() {
                     if window.label() == "main" {
                         state.hud_focused.store(*focused, Ordering::Relaxed);
+                        if !*focused {
+                            *state.pre_hud_focus_target.lock() = None;
+                        }
                         // Keep `prompt_bar_focused` intact across window blur/focus transitions:
                         // `is_prompt_bar_dictation_target_active` already gates on `hud_focused`,
                         // and macOS WKWebView preserves `document.activeElement === input` across
@@ -1291,6 +1300,7 @@ pub fn run() {
             my_data::clear_my_data_store,
             my_data::open_my_data_path,
             my_data::get_my_data_friction_analytics,
+            my_data::record_shortcut_usage,
             my_data::query_my_data_db_table,
             my_data::set_friction_signal_status,
             my_data::list_my_data_work_episodes,
@@ -1314,6 +1324,7 @@ pub fn run() {
             commands::focus_next_attention_item,
             commands::snooze_attention_item,
             commands::dismiss_attention_item,
+            commands::return_focus_to_previous_app,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| panic!("error while building {}: {e}", shared_types::brand::APP_NAME))

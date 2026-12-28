@@ -430,7 +430,7 @@ pub(crate) fn build_active_text_pipeline(
     screen_terms: &[String],
 ) -> dictation_core::DictationTextPipeline {
     let learned_terms = if stt_cfg.auto_learn_vocabulary {
-        state.voice_dataset.top_learned_terms(24)
+        state.voice_dataset.top_learned_pipeline_entries(24)
     } else {
         Vec::new()
     };

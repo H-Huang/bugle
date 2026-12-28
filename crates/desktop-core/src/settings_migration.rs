@@ -1,8 +1,8 @@
-//! Idempotent schema migrations (v1 -> v11) and startup safety resets for `AppSettings`.
+//! Idempotent schema migrations (v1 -> v12) and startup safety resets for `AppSettings`.
 
 use shared_types::{AppSettings, PromptPreset, SttProviderKind};
 
-/// Applies idempotent schema migrations (v1 -> v2 -> ... -> v11) and startup
+/// Applies idempotent schema migrations (v1 -> v2 -> ... -> v12) and startup
 /// safety resets to a loaded `AppSettings` instance. Returns `true` if any field was modified.
 pub fn migrate_settings_in_place_with_model(
     settings: &mut AppSettings,
@@ -208,6 +208,20 @@ pub fn migrate_settings_in_place_with_model(
         dirty = true;
     }
 
+    // One-time migration for v12: simplify Attention Queue defaults from 3-key chords
+    // (`Alt+Shift+N`, `Alt+Shift+A`) to ergonomic 2-key shortcuts (`Alt+N`, `Alt+A`),
+    // preserving any custom user bindings.
+    if settings.settings_version < 12 {
+        if settings.hotkeys.next_attention_item == "Alt+Shift+N" {
+            settings.hotkeys.next_attention_item = "Alt+N".to_string();
+        }
+        if settings.hotkeys.toggle_auto_next == "Alt+Shift+A" {
+            settings.hotkeys.toggle_auto_next = "Alt+A".to_string();
+        }
+        settings.settings_version = 12;
+        dirty = true;
+    }
+
     if !settings.presets.iter().any(|p| p.id == "call-copilot") {
         settings.presets.push(PromptPreset {
             id: "call-copilot".to_string(),
@@ -231,7 +245,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrates_v1_through_v11_and_is_idempotent_afterward() {
+    fn migrates_v1_through_v12_and_is_idempotent_afterward() {
         let mut s = AppSettings {
             settings_version: 1,
             click_through: true,
@@ -252,6 +266,8 @@ mod tests {
         s.hotkeys.toggle_hud = "CommandOrControl+Shift+Space".to_string();
         s.hotkeys.toggle_shortcut_hints = "Alt+Slash".to_string();
         s.hotkeys.paste_screenshot = "Alt+S".to_string();
+        s.hotkeys.next_attention_item = "Alt+Shift+N".to_string();
+        s.hotkeys.toggle_auto_next = "Alt+Shift+A".to_string();
         s.stt.ask_send_keyword = "send it".to_string();
 
         assert!(migrate_settings_in_place_with_model(
@@ -259,7 +275,7 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(s.settings_version, 11);
+        assert_eq!(s.settings_version, 12);
         assert!(!s.click_through);
         assert!(!s.speak_agent_replies);
         assert_eq!(s.active_preset_id, "general");
@@ -270,6 +286,8 @@ mod tests {
         assert_eq!(s.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
         assert_eq!(s.hotkeys.toggle_shortcut_hints, "Alt+S");
         assert!(s.hotkeys.paste_screenshot.is_empty());
+        assert_eq!(s.hotkeys.next_attention_item, "Alt+N");
+        assert_eq!(s.hotkeys.toggle_auto_next, "Alt+A");
         assert_eq!(s.stt.ask_send_keyword, "submit, send, send it");
         let general_prompt = s
             .presets
@@ -280,14 +298,16 @@ mod tests {
             .as_str();
         assert!(general_prompt.contains("Skip filler preambles"));
 
-        // Second pass is a strict no-op, even after explicit user opt-in at v10.
+        // Second pass is a strict no-op, even after explicit user opt-in at v12.
         s.speak_agent_replies = true;
+        s.hotkeys.next_attention_item = "Alt+Shift+N".to_string();
         assert!(!migrate_settings_in_place_with_model(
             &mut s,
             false,
             "large-v3-turbo-q8_0"
         ));
         assert!(s.speak_agent_replies);
+        assert_eq!(s.hotkeys.next_attention_item, "Alt+Shift+N");
 
         // Stale v9 installs stuck on `"debugger"` migrate cleanly to `"general"`, while custom
         // user presets are preserved untouched.
@@ -301,7 +321,7 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(stale_debugger.settings_version, 11);
+        assert_eq!(stale_debugger.settings_version, 12);
         assert_eq!(stale_debugger.active_preset_id, "general");
 
         let mut custom_preset = AppSettings {
@@ -320,7 +340,7 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(custom_preset.settings_version, 11);
+        assert_eq!(custom_preset.settings_version, 12);
         assert_eq!(custom_preset.active_preset_id, "my-custom");
 
         // v10 installs on legacy `qwen2.5-1.5b-q4` upgrade to the Qwen3.5 default, while
@@ -336,7 +356,7 @@ mod tests {
             false,
             "large-v3-turbo-q8_0"
         ));
-        assert_eq!(v10_legacy.settings_version, 11);
+        assert_eq!(v10_legacy.settings_version, 12);
         assert_eq!(
             v10_legacy.anchor_pill.local_model.model,
             shared_types::default_anchor_local_model().model
@@ -354,5 +374,21 @@ mod tests {
             "large-v3-turbo-q8_0"
         ));
         assert_eq!(v10_ultralight.anchor_pill.local_model.model, "qwen3.5-0.8b-q4");
+
+        // v11 installs preserve custom Next / Auto-next hotkeys while migrating old defaults.
+        let mut v11_custom_hotkeys = AppSettings {
+            settings_version: 11,
+            ..Default::default()
+        };
+        v11_custom_hotkeys.hotkeys.next_attention_item = "Alt+J".to_string();
+        v11_custom_hotkeys.hotkeys.toggle_auto_next = "Alt+Shift+A".to_string();
+        assert!(migrate_settings_in_place_with_model(
+            &mut v11_custom_hotkeys,
+            false,
+            "large-v3-turbo-q8_0"
+        ));
+        assert_eq!(v11_custom_hotkeys.settings_version, 12);
+        assert_eq!(v11_custom_hotkeys.hotkeys.next_attention_item, "Alt+J");
+        assert_eq!(v11_custom_hotkeys.hotkeys.toggle_auto_next, "Alt+A");
     }
 }

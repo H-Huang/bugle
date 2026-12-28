@@ -1,5 +1,18 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createBootstrap,
+  emitHudEvent,
+  mockApi,
+  resetHudAppMocks,
+} from "../test/mockHudApp";
+
+vi.mock("../lib/ipc", async () => {
+  const { mockApi } = await import("../test/mockHudApp");
+  return { api: mockApi };
+});
+
+import App from "../App";
 import { AttentionQueueStrip } from "../components/AttentionQueueStrip";
 import { DashcamHeader, DashcamToolRail } from "../dashcam/DashcamHeader";
 import { AttentionQueueDrawer } from "../tools/AttentionQueueDrawer";
@@ -326,13 +339,14 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("toggles Flow Mode Auto-next from the drawer header", async () => {
+  it("defaults Auto-next ON per app, shows shortcut hint, and toggles from the drawer header", async () => {
     const onToggleFlowAutoAdvance = vi.fn().mockResolvedValue(undefined);
     const onFocusNext = vi.fn().mockResolvedValue(undefined);
     const { rerender } = render(
       <AttentionQueueDrawer
-        snapshot={{ ...makeSnapshot([makeItem()], 3), flowAutoAdvance: true }}
-        nextHotkeyLabel="⌥⇧N"
+        snapshot={makeSnapshot([makeItem()], 3)}
+        nextHotkeyLabel="⌥N"
+        toggleAutoNextHotkeyLabel="⌥A"
         onFocusNext={onFocusNext}
         onToggleFlowAutoAdvance={onToggleFlowAutoAdvance}
         onFocusItem={vi.fn()}
@@ -343,12 +357,13 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     );
 
     const nextBtn = screen.getByTestId("attention-next-btn");
-    expect(nextBtn).toHaveTextContent("⌥⇧N");
+    expect(nextBtn).toHaveTextContent("⌥N");
     fireEvent.click(nextBtn);
     await waitFor(() => expect(onFocusNext).toHaveBeenCalledTimes(1));
 
     const toggle = screen.getByTestId("attention-flow-toggle");
     expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(toggle.getAttribute("title")).toContain("⌥A");
     fireEvent.click(toggle);
     await waitFor(() =>
       expect(onToggleFlowAutoAdvance).toHaveBeenCalledWith(false)
@@ -361,7 +376,8 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
           flowAutoAdvance: false,
           flowAutoAdvanceApp: "Antigravity",
         }}
-        nextHotkeyLabel="⌥⇧N"
+        nextHotkeyLabel="⌥N"
+        toggleAutoNextHotkeyLabel="⌥A"
         onFocusNext={onFocusNext}
         onToggleFlowAutoAdvance={onToggleFlowAutoAdvance}
         onFocusItem={vi.fn()}
@@ -374,6 +390,7 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     const offToggle = screen.getByTestId("attention-flow-toggle");
     expect(offToggle).toHaveAttribute("aria-pressed", "false");
     expect(offToggle).toHaveTextContent("Auto-next · Antigravity");
+    expect(offToggle.getAttribute("title")).toContain("⌥A");
     fireEvent.click(offToggle);
     await waitFor(() =>
       expect(onToggleFlowAutoAdvance).toHaveBeenCalledWith(true)
@@ -401,7 +418,7 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     const { unmount } = render(
       <AttentionQueueStrip
         snapshot={makeSnapshot([folderChat], 1)}
-        nextHotkeyLabel="⌥⇧N"
+        nextHotkeyLabel="⌥N"
         onFocusItem={onFocusItem}
         onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
@@ -411,7 +428,7 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     expect(screen.queryByRole("button", { name: /Jump & Talk/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Reply/i })).toBeNull();
     const openOrca = screen.getByRole("button", { name: /Open Orca/i });
-    expect(openOrca).not.toHaveTextContent("⌥⇧N");
+    expect(openOrca).not.toHaveTextContent("⌥N");
     fireEvent.click(openOrca);
     await waitFor(() =>
       expect(onFocusItem).toHaveBeenCalledWith("attn-folder-chat")
@@ -421,7 +438,7 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     render(
       <AttentionQueueDrawer
         snapshot={makeSnapshot([folderChat], 1)}
-        nextHotkeyLabel="⌥⇧N"
+        nextHotkeyLabel="⌥N"
         onFocusNext={vi.fn()}
         onFocusItem={onFocusItem}
         onSnoozeItem={vi.fn()}
@@ -433,5 +450,245 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     expect(screen.queryByRole("button", { name: /Jump & Talk/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Reply/i })).toBeNull();
     expect(screen.getByRole("button", { name: /Open Orca/i })).toBeInTheDocument();
+  });
+
+  it("supports keyboard navigation (↑↓/jk select, Enter jump, s snooze, d dismiss) without hijacking focused inputs or buttons", async () => {
+    const onFocusItem = vi.fn();
+    const onSnoozeItem = vi.fn();
+    const onDismissItem = vi.fn();
+    const first = makeItem({ id: "attn-k1", title: "First Agent" });
+    const second = makeItem({
+      id: "attn-k2",
+      dedupeKey: "orca:term-2",
+      title: "Second Agent",
+    });
+
+    render(
+      <div>
+        <input aria-label="External draft" />
+        <AttentionQueueDrawer
+          snapshot={makeSnapshot([first, second], 1)}
+          isHudFocused={true}
+          onFocusItem={onFocusItem}
+          onSnoozeItem={onSnoozeItem}
+          onDismissItem={onDismissItem}
+          onClose={vi.fn()}
+        />
+      </div>
+    );
+
+    expect(screen.getByTestId("attention-queue-kbd-hints")).toBeInTheDocument();
+    expect(screen.getByTestId("attention-drawer-item-attn-k1")).toHaveAttribute(
+      "data-selected",
+      "true"
+    );
+
+    // ArrowDown selects the second item, Enter jumps to it
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(screen.getByTestId("attention-drawer-item-attn-k2")).toHaveAttribute(
+      "data-selected",
+      "true"
+    );
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(onFocusItem).toHaveBeenCalledWith("attn-k2");
+
+    // s snoozes selected, ArrowUp returns to first, d dismisses first
+    fireEvent.keyDown(window, { key: "s" });
+    expect(onSnoozeItem).toHaveBeenCalledWith("attn-k2");
+    fireEvent.keyDown(window, { key: "ArrowUp" });
+    expect(screen.getByTestId("attention-drawer-item-attn-k1")).toHaveAttribute(
+      "data-selected",
+      "true"
+    );
+    fireEvent.keyDown(window, { key: "d" });
+    expect(onDismissItem).toHaveBeenCalledWith("attn-k1");
+
+    // Negative guard: typing s/d/Enter inside an input must not trigger queue actions
+    onFocusItem.mockClear();
+    onSnoozeItem.mockClear();
+    onDismissItem.mockClear();
+    const input = screen.getByLabelText("External draft");
+    input.focus();
+    fireEvent.keyDown(input, { key: "s" });
+    fireEvent.keyDown(input, { key: "d" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onFocusItem).not.toHaveBeenCalled();
+    expect(onSnoozeItem).not.toHaveBeenCalled();
+    expect(onDismissItem).not.toHaveBeenCalled();
+  });
+});
+
+describe("Auto-next toast notification", () => {
+  beforeEach(() => {
+    resetHudAppMocks();
+  });
+
+  it("shows actionable Auto-next toast with Turn off + shortcut on automatic jump, and skips it for manual jumps", async () => {
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        permissions: {
+          platform: "macos",
+          screenRecording: true,
+          accessibility: true,
+          microphone: true,
+        },
+      })
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(mockApi.getBootstrapState).toHaveBeenCalledTimes(1)
+    );
+
+    // Manual jump (lastAutoAdvanceWasAutomatic = false) should NOT show the Auto-next explanation toast
+    emitHudEvent({
+      type: "attentionQueueUpdated",
+      data: {
+        items: [],
+        totalCount: 0,
+        snoozedCount: 0,
+        activeWatches: 0,
+        flowAutoAdvance: true,
+        flowAutoAdvanceApp: "Antigravity",
+        lastAutoAdvancedTitle: "Manual Target",
+        lastAutoAdvanceWasAutomatic: false,
+      },
+    });
+    expect(screen.queryByTestId("auto-next-toast")).toBeNull();
+    expect(screen.getByText("Jumped → Manual Target")).toBeInTheDocument();
+
+    // Automatic jump (lastAutoAdvanceWasAutomatic = true) shows actionable toast with shortcut & Turn off button
+    emitHudEvent({
+      type: "attentionQueueUpdated",
+      data: {
+        items: [],
+        totalCount: 0,
+        snoozedCount: 0,
+        activeWatches: 0,
+        flowAutoAdvance: true,
+        flowAutoAdvanceApp: "Antigravity",
+        lastAutoAdvancedTitle: "Backend refactor",
+        lastAutoAdvanceWasAutomatic: true,
+      },
+    });
+
+    const toast = screen.getByTestId("auto-next-toast");
+    expect(toast).toHaveTextContent("Auto-next → Backend refactor");
+    expect(toast).toHaveTextContent("Antigravity");
+    expect(toast).toHaveTextContent("⌥A");
+
+    const turnOffBtn = screen.getByTestId("auto-next-toast-turn-off");
+    fireEvent.click(turnOffBtn);
+    await waitFor(() =>
+      expect(mockApi.setAttentionFlowMode).toHaveBeenCalledWith(
+        false,
+        "Antigravity"
+      )
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("auto-next-toast")).toBeNull()
+    );
+  });
+
+  it("dismisses Auto-next toast when global toggle hotkey emits a toggle notice", async () => {
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        permissions: {
+          platform: "macos",
+          screenRecording: true,
+          accessibility: true,
+          microphone: true,
+        },
+      })
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(mockApi.getBootstrapState).toHaveBeenCalledTimes(1)
+    );
+
+    emitHudEvent({
+      type: "attentionQueueUpdated",
+      data: {
+        items: [],
+        totalCount: 0,
+        snoozedCount: 0,
+        activeWatches: 0,
+        flowAutoAdvance: true,
+        flowAutoAdvanceApp: "Orca",
+        lastAutoAdvancedTitle: "PR shepherd",
+        lastAutoAdvanceWasAutomatic: true,
+      },
+    });
+    expect(screen.getByTestId("auto-next-toast")).toBeInTheDocument();
+
+    emitHudEvent({
+      type: "attentionQueueUpdated",
+      data: {
+        items: [],
+        totalCount: 0,
+        snoozedCount: 0,
+        activeWatches: 0,
+        flowAutoAdvance: false,
+        flowAutoAdvanceApp: "Orca",
+        lastFlowToggleNotice: "Auto-next off for Orca",
+      },
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("auto-next-toast")).toBeNull()
+    );
+    expect(screen.getByText("Auto-next off for Orca")).toBeInTheDocument();
+  });
+
+  it("supports Leader Key (⌥S) + single bare letter actions and records shortcut usage telemetry", async () => {
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        permissions: {
+          platform: "macos",
+          screenRecording: true,
+          accessibility: true,
+          microphone: true,
+        },
+      })
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(mockApi.getBootstrapState).toHaveBeenCalledTimes(1)
+    );
+
+    // Open Leader Key / Shortcut Palette via global event (Alt+S)
+    emitHudEvent({ type: "shortcutHintsToggled" });
+    expect(await screen.findByTestId("shortcut-legend-strip")).toBeInTheDocument();
+    expect(screen.getByTestId("leader-key-A")).toHaveTextContent("A");
+    expect(screen.getByTestId("leader-key-N")).toHaveTextContent("N");
+
+    // Press bare 'A' (no modifiers) -> toggles Auto-next, records leader_key telemetry, and closes palette
+    fireEvent.keyDown(window, { code: "KeyA", key: "a" });
+    await waitFor(() =>
+      expect(mockApi.setAttentionFlowMode).toHaveBeenCalledWith(false, undefined)
+    );
+    expect(mockApi.recordShortcutUsage).toHaveBeenCalledWith(
+      "toggle_auto_next",
+      "leader_key",
+      "Alt+S -> A"
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("shortcut-legend-strip")).toBeNull()
+    );
+
+    // Reopen Leader Key palette and press bare 'N' -> jumps to Next in Queue and records telemetry
+    emitHudEvent({ type: "shortcutHintsToggled" });
+    expect(await screen.findByTestId("shortcut-legend-strip")).toBeInTheDocument();
+    fireEvent.keyDown(window, { code: "KeyN", key: "n" });
+    await waitFor(() =>
+      expect(mockApi.focusNextAttentionItem).toHaveBeenCalledTimes(1)
+    );
+    expect(mockApi.recordShortcutUsage).toHaveBeenCalledWith(
+      "next_attention_item",
+      "leader_key",
+      "Alt+S -> N"
+    );
   });
 });

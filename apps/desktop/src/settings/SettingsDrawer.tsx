@@ -253,14 +253,14 @@ const SHORTCUT_DEFINITIONS: Array<{
     label: "Next in Queue (Jump & Talk)",
     description:
       "Jump straight to the highest-priority focusable item in the Attention Queue from any app",
-    defaultValue: "Alt+Shift+N",
+    defaultValue: "Alt+N",
   },
   {
     key: "toggleAutoNext",
     label: "Toggle Auto-next (Current App)",
     description:
       "Turn within-app Auto-next ON or OFF for the currently focused app or website",
-    defaultValue: "Alt+Shift+A",
+    defaultValue: "Alt+A",
   },
   {
     key: "captureAndAsk",
@@ -273,6 +273,12 @@ const SHORTCUT_DEFINITIONS: Array<{
     label: "Toggle HUD",
     description: `Show or hide the floating ${BRAND.name} window`,
     defaultValue: "CommandOrControl+Shift+Space",
+  },
+  {
+    key: "focusHud",
+    label: "Focus HUD",
+    description: `Focus ${BRAND.name} for keyboard control (↑↓ / Enter / type), or press again / Esc to return to your previous app`,
+    defaultValue: "Alt+H",
   },
   {
     key: "toggleStealth",
@@ -305,9 +311,16 @@ const SHORTCUT_DEFINITIONS: Array<{
     defaultValue: "Alt+3",
   },
   {
+    key: "toggleQueue",
+    label: "Attention Queue",
+    description: "Toggle the Attention Queue backlog drawer",
+    defaultValue: "Alt+Q",
+  },
+  {
     key: "toggleShortcutHints",
-    label: "Show Shortcut Badges",
-    description: "Reveal keyboard shortcut hints across the HUD",
+    label: "Leader Key / Shortcut Palette",
+    description:
+      "Open the Quick Actions overlay so you can press a single letter (N, A, M, Q, T, P, G…) without a multi-key chord",
     defaultValue: "Alt+S",
   },
 ];

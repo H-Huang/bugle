@@ -14,6 +14,7 @@ const SAMPLE_RATE_16K: u32 = 16_000;
 const MIN_CLIP_SAMPLES: usize = 8_000; // 500ms
 const MAX_CLIP_SAMPLES: usize = 480_000; // 30s
 const MAX_LEARNED_VOCAB_ENTRIES: usize = 200;
+const MAX_LEARNED_ALIASES: usize = 100;
 const MAX_CORRECTION_EXAMPLES: usize = 20;
 pub const VOICE_ENROLLMENT_APP_CATEGORY: &str = "voice_enrollment";
 
@@ -92,6 +93,15 @@ pub struct VoiceCorrectionExample {
     pub timestamp: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LearnedAliasEntry {
+    pub heard: String,
+    pub intended: String,
+    pub count: u32,
+    pub last_seen: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LearnedVoiceProfile {
@@ -99,6 +109,8 @@ struct LearnedVoiceProfile {
     vocab: Vec<LearnedVocabEntry>,
     #[serde(default)]
     corrections: Vec<VoiceCorrectionExample>,
+    #[serde(default)]
+    aliases: Vec<LearnedAliasEntry>,
 }
 
 /// Manages the local personal voice profile (`learned-vocab.json`) and optional ML-ready
@@ -229,13 +241,62 @@ fn vocab_rank_score(entry: &LearnedVocabEntry, now: DateTime<Utc>) -> f64 {
     (entry.count as f64) * recency
 }
 
+fn alias_rank_score(entry: &LearnedAliasEntry, now: DateTime<Utc>) -> f64 {
+    let age_days = (now - entry.last_seen).num_hours().max(0) as f64 / 24.0;
+    let recency = 0.5_f64.powf(age_days / 30.0);
+    (entry.count as f64) * recency
+}
+
+fn upsert_learned_aliases(
+    aliases: &mut Vec<LearnedAliasEntry>,
+    pairs: Vec<(String, String)>,
+    now: DateTime<Utc>,
+) {
+    for (heard, intended) in pairs {
+        if let Some(existing) = aliases
+            .iter_mut()
+            .find(|a| a.heard.eq_ignore_ascii_case(&heard))
+        {
+            existing.intended = intended;
+            existing.count = existing.count.saturating_add(1);
+            existing.last_seen = now;
+        } else {
+            aliases.push(LearnedAliasEntry {
+                heard,
+                intended,
+                count: 1,
+                last_seen: now,
+            });
+        }
+    }
+    if aliases.len() > MAX_LEARNED_ALIASES {
+        aliases.sort_by(|a, b| {
+            alias_rank_score(b, now)
+                .partial_cmp(&alias_rank_score(a, now))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        aliases.truncate(MAX_LEARNED_ALIASES);
+    }
+}
+
 impl VoiceDatasetStore {
     pub fn new(root_dir: PathBuf) -> Self {
         let profile_path = root_dir.join("learned-vocab.json");
-        let loaded = fs::read_to_string(&profile_path)
+        let mut loaded = fs::read_to_string(&profile_path)
             .ok()
             .and_then(|s| serde_json::from_str::<LearnedVoiceProfile>(&s).ok())
             .unwrap_or_default();
+        // Backfill deterministic learned aliases from legacy correction history so edits already
+        // stored in `learned-vocab.json` immediately heal future dictations without re-flagging.
+        if loaded.aliases.is_empty() && !loaded.corrections.is_empty() {
+            let mut backfilled = Vec::new();
+            for corr in &loaded.corrections {
+                let pairs =
+                    dictation_core::extract_safe_correction_aliases(&corr.heard, &corr.intended);
+                upsert_learned_aliases(&mut backfilled, pairs, corr.timestamp);
+            }
+            loaded.aliases = backfilled;
+        }
         Self {
             root_dir,
             io_lock: Mutex::new(()),
@@ -341,6 +402,91 @@ impl VoiceDatasetStore {
             .collect()
     }
 
+    /// Returns ranked auto-learned entries for [`dictation_core::DictationTextPipeline`],
+    /// attaching safe user-corrected `(heard -> intended)` aliases as `"Term = alias1 | alias2"`
+    /// so explicit corrections self-heal deterministically on subsequent dictations with zero
+    /// Whisper prompt or LLM latency.
+    pub fn top_learned_pipeline_entries(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let now = Utc::now();
+        let profile = self.profile_cache.lock();
+
+        let mut ranked_aliases: Vec<(&LearnedAliasEntry, f64)> = profile
+            .aliases
+            .iter()
+            .filter(|a| dictation_core::is_safe_learned_alias(&a.heard, &a.intended))
+            .map(|a| (a, alias_rank_score(a, now)))
+            .collect();
+        ranked_aliases.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.heard.cmp(&b.0.heard))
+        });
+
+        let mut aliases_by_intended: std::collections::HashMap<String, (String, Vec<String>)> =
+            std::collections::HashMap::new();
+        let mut alias_intended_order: Vec<String> = Vec::new();
+        for (alias, _) in ranked_aliases {
+            let key = alias.intended.to_ascii_lowercase();
+            let entry = aliases_by_intended.entry(key.clone()).or_insert_with(|| {
+                alias_intended_order.push(key);
+                (alias.intended.clone(), Vec::new())
+            });
+            if !entry
+                .1
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&alias.heard))
+            {
+                entry.1.push(alias.heard.clone());
+            }
+        }
+
+        let mut ranked_vocab: Vec<(&LearnedVocabEntry, f64)> = profile
+            .vocab
+            .iter()
+            .filter(|e| {
+                e.count >= Self::MIN_PROMPT_LEARNED_COUNT
+                    && !crate::voice_prompt::is_noise_learned_term(&e.term)
+            })
+            .map(|e| (e, vocab_rank_score(e, now)))
+            .collect();
+        ranked_vocab.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.term.cmp(&b.0.term))
+        });
+
+        let mut out: Vec<String> = Vec::with_capacity(limit);
+        let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        // 1. Emit alias-bearing terms first so explicit user corrections never get evicted by
+        //    older bare vocabulary entries.
+        for key in alias_intended_order {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some((intended, heard_list)) = aliases_by_intended.get(&key) {
+                emitted.insert(key);
+                out.push(format!("{intended} = {}", heard_list.join(" | ")));
+            }
+        }
+
+        // 2. Fill remaining slots with top bare auto-learned terms.
+        for (entry, _) in ranked_vocab {
+            if out.len() >= limit {
+                break;
+            }
+            let key = entry.term.to_ascii_lowercase();
+            if emitted.insert(key) {
+                out.push(entry.term.clone());
+            }
+        }
+
+        out
+    }
+
     /// Returns the most recent `(heard, intended)` correction pairs for few-shot LLM accent polish.
     pub fn recent_correction_examples(&self, limit: usize) -> Vec<VoiceCorrectionExample> {
         if limit == 0 {
@@ -431,7 +577,13 @@ impl VoiceDatasetStore {
             .vocab
             .retain(|e| !needles.iter().any(|n| e.term.eq_ignore_ascii_case(n)));
         let removed = before.saturating_sub(profile.vocab.len());
-        if removed > 0 {
+        let aliases_before = profile.aliases.len();
+        profile.aliases.retain(|a| {
+            !needles
+                .iter()
+                .any(|n| a.intended.eq_ignore_ascii_case(n))
+        });
+        if removed > 0 || profile.aliases.len() < aliases_before {
             self.persist_profile_locked(&profile)?;
         }
         Ok(removed)
@@ -459,18 +611,26 @@ impl VoiceDatasetStore {
         {
             let mut profile = self.profile_cache.lock();
             if !heard.is_empty() && !heard.eq_ignore_ascii_case(intended) {
-                profile
-                    .corrections
-                    .retain(|c| !c.heard.eq_ignore_ascii_case(heard));
+                let (window_heard, window_intended) =
+                    dictation_core::extract_focused_correction_window(heard, intended, 160);
+                profile.corrections.retain(|c| {
+                    !c.heard.eq_ignore_ascii_case(&window_heard)
+                        && !c.heard.eq_ignore_ascii_case(heard)
+                });
                 profile.corrections.push(VoiceCorrectionExample {
-                    heard: heard.chars().take(160).collect(),
-                    intended: intended.chars().take(160).collect(),
+                    heard: window_heard,
+                    intended: window_intended,
                     timestamp: now,
                 });
                 if profile.corrections.len() > MAX_CORRECTION_EXAMPLES {
                     let drop_n = profile.corrections.len() - MAX_CORRECTION_EXAMPLES;
                     profile.corrections.drain(0..drop_n);
                 }
+                // Extract safe deterministic `(heard -> intended)` aliases so explicit user
+                // corrections immediately self-heal future dictations without LLM latency.
+                let safe_aliases =
+                    dictation_core::extract_safe_correction_aliases(heard, intended);
+                upsert_learned_aliases(&mut profile.aliases, safe_aliases, now);
                 // Purge any misheard terms that the user replaced (e.g. "ParcTree" -> "worktree").
                 let removed_misheard =
                     crate::voice_prompt::extract_removed_misheard_terms(heard, intended);
@@ -479,6 +639,11 @@ impl VoiceDatasetStore {
                         !removed_misheard
                             .iter()
                             .any(|r| e.term.eq_ignore_ascii_case(r))
+                    });
+                    profile.aliases.retain(|a| {
+                        !removed_misheard
+                            .iter()
+                            .any(|r| a.intended.eq_ignore_ascii_case(r))
                     });
                 }
             }
@@ -1226,6 +1391,74 @@ mod tests {
         assert!(store.safe_clip_path("clips/../../outside.wav").is_none());
         assert!(store.safe_clip_path("/etc/passwd").is_none());
         assert!(store.safe_clip_path("").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_correction_persists_safe_learned_aliases_and_backfills_legacy_corrections() {
+        let (dir, store) = temp_store();
+        store
+            .record_user_correction(
+                None,
+                "I think the auto-necks should be pretty conservative and I just read it",
+                "I think the auto-next should be pretty conservative and I just ran it",
+                &["auto-next".to_string(), "ran".to_string()],
+            )
+            .unwrap();
+
+        let entries = store.top_learned_pipeline_entries(16);
+        assert!(
+            entries.iter().any(|e| e == "auto-next = auto-necks"),
+            "expected safe alias entry for auto-next, got {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|e| e.contains("read")),
+            "ordinary English edit read->ran must not become an alias: {entries:?}"
+        );
+
+        let pipe = dictation_core::DictationTextPipeline::with_context_vocabulary(
+            true,
+            &[],
+            &entries,
+            &[],
+        );
+        assert_eq!(
+            pipe.apply("Check auto-necks and auto necks after I read it."),
+            "Check auto-next and auto-next after I read it."
+        );
+
+        // Verify legacy `learned-vocab.json` (without `aliases` field) backfills on load.
+        let legacy_json = serde_json::json!({
+            "vocab": [{ "term": "auto-next", "count": 3, "lastSeen": "2026-12-28T19:37:20Z" }],
+            "corrections": [
+                {
+                    "heard": "I think the auto-necks should be pretty conservative",
+                    "intended": "I think the auto-next should be pretty conservative",
+                    "timestamp": "2026-12-28T19:37:20Z"
+                },
+                {
+                    "heard": "Run a job in Goodlam.",
+                    "intended": "Run a job in GitLab.",
+                    "timestamp": "2026-12-28T17:59:09Z"
+                },
+                {
+                    "heard": "I just read it.",
+                    "intended": "I just ran it.",
+                    "timestamp": "2026-12-28T05:56:24Z"
+                }
+            ]
+        });
+        fs::write(
+            dir.join("learned-vocab.json"),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let reloaded = VoiceDatasetStore::new(dir.clone());
+        let backfilled = reloaded.top_learned_pipeline_entries(16);
+        assert!(backfilled.iter().any(|e| e == "auto-next = auto-necks"));
+        assert!(backfilled.iter().any(|e| e == "GitLab = Goodlam"));
+        assert!(!backfilled.iter().any(|e| e.contains("read")));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

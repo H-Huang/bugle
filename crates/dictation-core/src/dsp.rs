@@ -181,7 +181,7 @@ impl MicLevelTracker {
             return base;
         };
         let snr_mult = (2.4 + ((base - 0.010).max(0.0) / 0.025) * 1.2).clamp(2.4, 3.8);
-        (floor * snr_mult).clamp(0.0020, base)
+        (floor * snr_mult).clamp(0.0010, base)
     }
 
     fn observe_floor(&mut self, measured_floor: f32) -> f32 {
@@ -546,6 +546,8 @@ pub fn finish_process_mic_pcm_from_hpf(
     let mut open_max_rms = 0.0f32;
     let mut speech_frame_rms_vals: Vec<f32> =
         Vec::with_capacity(if any_open { num_frames } else { 0 });
+    let mut open_frame_peaks: Vec<f32> =
+        Vec::with_capacity(if any_open { num_frames } else { 0 });
     let mut closed_frame_rms_vals: Vec<f32> = Vec::with_capacity(num_frames);
     for idx in 0..num_frames {
         let rms = frame_rms[idx];
@@ -557,23 +559,27 @@ pub fn finish_process_mic_pcm_from_hpf(
                 speech_frame_rms_vals.push(rms);
             }
             let is_opening_ramp = idx > 0 && !open[idx - 1];
-            if !is_opening_ramp {
-                if frame_peak[idx] > open_peak {
-                    open_peak = frame_peak[idx];
-                }
+            let effective_frame_peak = if !is_opening_ramp {
+                frame_peak[idx]
             } else {
                 // Exact ramp-attenuated peak on the rare closed->open transition frame.
                 let start = idx * FRAME_SAMPLES;
                 let end = (start + FRAME_SAMPLES).min(pcm.len());
                 let mut g = closed_gain;
+                let mut ramp_peak = 0.0f32;
                 for &s in &pcm[start..end] {
                     g = (g + step).min(1.0);
                     let a = (s * g).abs();
-                    if a > open_peak {
-                        open_peak = a;
+                    if a > ramp_peak {
+                        ramp_peak = a;
                     }
                 }
+                ramp_peak
+            };
+            if effective_frame_peak > open_peak {
+                open_peak = effective_frame_peak;
             }
+            open_frame_peaks.push(effective_frame_peak);
         } else {
             closed_frame_rms_vals.push(rms);
         }
@@ -624,7 +630,19 @@ pub fn finish_process_mic_pcm_from_hpf(
         };
 
         let target_gain = TARGET_SPEECH_RMS / effective_speech_rms.max(0.0005);
-        let peak_cap = MAX_TARGET_PEAK / open_peak.max(0.001);
+        // Use the 96th-percentile open-frame peak (excluding at least the single loudest 20 ms
+        // frame once >= 10 open frames exist) so an isolated click, mic bump, or plosive rides the
+        // per-sample soft-knee limiter instead of crushing AGC speech gain across the whole window,
+        // while sustained loud speech still respects `MAX_TARGET_PEAK` headroom.
+        let agc_ref_peak = if open_frame_peaks.len() >= 10 {
+            let idx = ((open_frame_peaks.len() * 96) / 100).min(open_frame_peaks.len() - 2);
+            let (_, nth, _) =
+                open_frame_peaks.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+            (*nth).max(0.001)
+        } else {
+            open_peak.max(0.001)
+        };
+        let peak_cap = MAX_TARGET_PEAK / agc_ref_peak;
         let noise_cap = match agc_noise_floor {
             Some(floor) => MAX_SILENCE_RMS / (floor.max(0.00003) * closed_gain),
             None => FALLBACK_NO_FLOOR_MAX_GAIN,
@@ -1028,15 +1046,82 @@ mod tests {
             tracker.noise_floor_rms()
         );
 
-        // Dead / hardware-muted mic (~0.00005) stays safely floored at 0.0020.
+        // Dead / hardware-muted mic (~0.00005) stays safely floored at 0.0010.
         tracker.reset();
         for _ in 0..10 {
             tracker.observe_standby_frame(0.00005);
         }
-        assert!((tracker.adaptive_vad_threshold(0.025) - 0.0020).abs() < 1e-6);
+        assert!((tracker.adaptive_vad_threshold(0.025) - 0.0010).abs() < 1e-6);
+
+        // Ultra-quiet mic (~0.00015 room floor, e.g. clean condenser/USB mic) adapts down to
+        // 0.0010 (~6.7x room floor) so soft 0.0015 opening syllables still trigger standby wake.
+        tracker.reset();
+        for _ in 0..10 {
+            tracker.observe_standby_frame(0.00015);
+        }
+        assert!((tracker.adaptive_vad_threshold(0.025) - 0.0010).abs() < 1e-6);
 
         // Strict noisy-room slider (> 0.035) enforces full configured threshold.
         assert!((tracker.adaptive_vad_threshold(0.05) - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn single_transient_spike_does_not_crush_agc_speech_gain_while_sustained_loud_speech_stays_capped()
+    {
+        // 4s quiet close-mic speech (~0.004 RMS) with 1s quiet room floor (~0.0001 RMS) and one
+        // isolated 20ms click/plosive spike (0.30 amplitude, ~12x louder than speech).
+        // Previously `peak_cap = 0.45 / 0.30 = 1.5x` crushed the whole window to ~0.006 RMS;
+        // percentile peak capping must lift speech cleanly while soft-limiting the isolated spike.
+        let mut quiet_with_spike = Vec::with_capacity(80_000);
+        for i in 0..80_000 {
+            let t = i as f32 / 16_000.0;
+            let s = (2.0 * std::f32::consts::PI * 360.0 * t).sin();
+            let amp = if i < 16_000 {
+                0.00015
+            } else if (40_000..40_320).contains(&i) {
+                0.30 // single 20ms transient spike
+            } else {
+                0.006 // ~0.0042 RMS speech
+            };
+            quiet_with_spike.push(s * amp);
+        }
+        process_mic_pcm(&mut quiet_with_spike, 0.025);
+
+        let silence_rms = compute_rms(&quiet_with_spike[..8_000]);
+        let speech_rms = compute_rms(&quiet_with_spike[48_000..76_000]);
+        let max_sample = quiet_with_spike
+            .iter()
+            .fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        assert!(
+            speech_rms > 0.025,
+            "isolated 20ms spike must not crush speech AGC gain: speech_rms={speech_rms:.4}"
+        );
+        assert!(
+            max_sample <= 1.0 && max_sample.is_finite(),
+            "soft limiter must keep transient spike safely within [-1, 1]: max={max_sample:.4}"
+        );
+        assert!(
+            silence_rms < 0.00045,
+            "room silence must remain strictly bounded: silence_rms={silence_rms:.5}"
+        );
+
+        // Negative guard: sustained loud speech (~0.32 peak / ~0.23 RMS across the whole speech
+        // segment) must still be peak-capped and NOT over-boosted into heavy soft-limiting.
+        let mut sustained_loud = Vec::with_capacity(64_000);
+        for i in 0..64_000 {
+            let t = i as f32 / 16_000.0;
+            let s = (2.0 * std::f32::consts::PI * 360.0 * t).sin();
+            let amp = if i < 16_000 { 0.0003 } else { 0.32 };
+            sustained_loud.push(s * amp);
+        }
+        process_mic_pcm(&mut sustained_loud, 0.025);
+        let loud_peak = sustained_loud[20_000..60_000]
+            .iter()
+            .fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        assert!(
+            loud_peak <= 0.50,
+            "sustained loud speech must stay capped near MAX_TARGET_PEAK headroom: loud_peak={loud_peak:.4}"
+        );
     }
 
     #[test]

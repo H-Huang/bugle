@@ -2277,6 +2277,43 @@ impl ContextStore {
         Ok(super::dev_telemetry::list_dev_flags(&conn, query, limit)?)
     }
 
+    pub fn insert_shortcut_usage_event(
+        &self,
+        row: &super::dev_telemetry::ShortcutUsageEventRow,
+    ) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::dev_telemetry::insert_shortcut_usage_event(&conn, row)?;
+        Ok(())
+    }
+
+    pub fn list_shortcut_usage_events(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<super::dev_telemetry::ShortcutUsageEventRow>> {
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::list_shortcut_usage_events(
+            &conn, query, limit,
+        )?)
+    }
+
+    pub fn query_shortcut_usage_analytics(
+        &self,
+        since_days: u32,
+        top_limit: usize,
+    ) -> anyhow::Result<super::dev_telemetry::ShortcutUsageAnalyticsSummary> {
+        let clamped_days = since_days.clamp(1, 365);
+        let since_ms =
+            Utc::now().timestamp_millis() - i64::from(clamped_days).saturating_mul(86_400_000);
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::query_shortcut_usage_analytics(
+            &conn,
+            since_ms,
+            clamped_days,
+            top_limit,
+        )?)
+    }
+
     pub fn update_dev_friction_signal_status(
         &self,
         id: &str,
@@ -4115,6 +4152,120 @@ mod tests {
             10,
         );
         assert!(wrong_domain.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortcut_usage_telemetry_ranks_frequency_flags_long_chords_and_prunes() {
+        use super::super::dev_telemetry::{count_shortcut_keys, ShortcutUsageEventRow};
+
+        assert_eq!(count_shortcut_keys(""), 0);
+        assert_eq!(count_shortcut_keys("Escape"), 1);
+        assert_eq!(count_shortcut_keys("Alt+Space"), 2);
+        assert_eq!(count_shortcut_keys("Alt+N"), 2);
+        assert_eq!(count_shortcut_keys("Alt+S -> A"), 3);
+        assert_eq!(count_shortcut_keys("CommandOrControl+Alt+Shift+G"), 4);
+
+        let dir = std::env::temp_dir().join(format!("hud-shortcut-telemetry-{}", Uuid::new_v4()));
+        let frames_dir = dir.join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        let store = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            frames_dir,
+            dir.join("latest.json"),
+        )
+        .expect("open store");
+        let now_ms = Utc::now().timestamp_millis();
+
+        // 8x frequent 2-key global Mute (should rank #1, NOT flagged to shorten)
+        for i in 0..8 {
+            store
+                .insert_shortcut_usage_event(&ShortcutUsageEventRow {
+                    id: format!("ev-mute-{i}"),
+                    ts_ms: now_ms - (i as i64) * 1_000,
+                    action_id: "voice_mute_or_ptt".into(),
+                    trigger_kind: "global_hotkey".into(),
+                    shortcut: "Alt+Space".into(),
+                    key_count: count_shortcut_keys("Alt+Space"),
+                    app_name: Some("Antigravity".into()),
+                })
+                .expect("insert mute event");
+        }
+
+        // 6x frequent 3-key leader sequence (should rank #2 and BE flagged as high_key_count_candidate)
+        for i in 0..6 {
+            store
+                .insert_shortcut_usage_event(&ShortcutUsageEventRow {
+                    id: format!("ev-auto-{i}"),
+                    ts_ms: now_ms - (i as i64) * 1_000,
+                    action_id: "toggle_auto_next".into(),
+                    trigger_kind: "leader_key".into(),
+                    shortcut: "Alt+S -> A".into(),
+                    key_count: count_shortcut_keys("Alt+S -> A"),
+                    app_name: Some("Orca".into()),
+                })
+                .expect("insert leader event");
+        }
+
+        // 1x rare 4-key global Ghost Mode (count < 5, NOT flagged to shorten)
+        store
+            .insert_shortcut_usage_event(&ShortcutUsageEventRow {
+                id: "ev-stealth-0".into(),
+                ts_ms: now_ms - 500,
+                action_id: "toggle_stealth".into(),
+                trigger_kind: "global_hotkey".into(),
+                shortcut: "CommandOrControl+Alt+Shift+G".into(),
+                key_count: count_shortcut_keys("CommandOrControl+Alt+Shift+G"),
+                app_name: Some("Zoom".into()),
+            })
+            .expect("insert stealth event");
+
+        // 1x aged event (120 days old) that should be excluded from 30d window and pruned at 90d
+        store
+            .insert_shortcut_usage_event(&ShortcutUsageEventRow {
+                id: "ev-aged".into(),
+                ts_ms: now_ms - 120 * 86_400_000,
+                action_id: "mode_input".into(),
+                trigger_kind: "global_hotkey".into(),
+                shortcut: "Alt+1".into(),
+                key_count: 2,
+                app_name: Some("Chrome".into()),
+            })
+            .expect("insert aged event");
+
+        let counts = store.memory_db_table_counts();
+        assert_eq!(counts.shortcut_usage_events, 16);
+
+        let summary = store
+            .query_shortcut_usage_analytics(30, 10)
+            .expect("query shortcut analytics");
+        assert_eq!(summary.total_events, 15);
+        assert_eq!(summary.by_action.len(), 3);
+        assert_eq!(summary.by_action[0].action_id, "voice_mute_or_ptt");
+        assert_eq!(summary.by_action[0].count, 8);
+        assert_eq!(summary.by_action[0].key_count, 2);
+        assert!(!summary.by_action[0].high_key_count_candidate);
+
+        assert_eq!(summary.by_action[1].action_id, "toggle_auto_next");
+        assert_eq!(summary.by_action[1].count, 6);
+        assert_eq!(summary.by_action[1].key_count, 3);
+        assert!(summary.by_action[1].high_key_count_candidate);
+
+        assert_eq!(summary.by_action[2].action_id, "toggle_stealth");
+        assert_eq!(summary.by_action[2].count, 1);
+        assert_eq!(summary.by_action[2].key_count, 4);
+        assert!(!summary.by_action[2].high_key_count_candidate);
+
+        let filtered = store
+            .list_shortcut_usage_events(Some("leader_key"), 20)
+            .expect("filter leader events");
+        assert_eq!(filtered.len(), 6);
+
+        store
+            .prune_dev_telemetry_older_than(90)
+            .expect("prune aged telemetry");
+        assert_eq!(store.memory_db_table_counts().shortcut_usage_events, 15);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

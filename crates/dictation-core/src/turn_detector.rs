@@ -1119,11 +1119,268 @@ fn is_vp_ellipsis_to_ending(final_sentence: &[String]) -> bool {
     })
 }
 
+fn is_clause_introducer_before_subject(word: &str) -> bool {
+    DISCOURSE_PREFIXES.contains(&word)
+        || is_complementizer_trigger(word)
+        || matches!(
+            word,
+            "can" | "could"
+                | "would"
+                | "will"
+                | "should"
+                | "may"
+                | "might"
+                | "must"
+                | "do"
+                | "does"
+                | "did"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "has"
+                | "have"
+                | "had"
+                | "don't"
+                | "doesn't"
+                | "didn't"
+                | "can't"
+                | "won't"
+                | "wouldn't"
+                | "shouldn't"
+                | "couldn't"
+                | "isn't"
+                | "aren't"
+                | "wasn't"
+                | "weren't"
+                | "hasn't"
+                | "haven't"
+                | "if"
+                | "whether"
+                | "because"
+                | "since"
+                | "although"
+                | "though"
+                | "while"
+                | "when"
+                | "where"
+                | "unless"
+                | "until"
+                | "before"
+                | "after"
+                | "that"
+                | "and"
+                | "or"
+                | "but"
+                | "no"
+                | "wait"
+                | "maybe"
+                | "perhaps"
+                | "probably"
+                | "ideally"
+                | "otherwise"
+                | "basically"
+                | "honestly"
+                | "usually"
+                | "normally"
+                | "sometimes"
+                | "always"
+                | "never"
+        )
+        || matches_verb_lemma(word, |w| {
+            matches!(w, "let" | "make" | "help" | "watch" | "hear")
+        })
+}
+
+/// Structurally distinguishes incomplete trailing `"that"` (subordinator, complementizer,
+/// phrasal-particle determiner, or relativizer after an NP antecedent) from complete
+/// demonstrative-pronoun `"that"` (e.g. `"Can we change that?"`, `"Explain that"`,
+/// `"Is there a shortcut for that?"`, `"Does the button change that?"`).
+fn is_incomplete_trailing_that(clause: &[String]) -> bool {
+    let n = clause.len();
+    if n < 2 {
+        return true;
+    }
+    let prev = clause[n - 2].as_str();
+
+    // 1. Subordinators: "so that", "such that", "now that", "given that", "in order that", etc.
+    if matches!(
+        prev,
+        "so" | "such" | "now" | "given" | "assuming" | "provided" | "except"
+    ) || (prev == "order" && n >= 3 && clause[n - 3] == "in")
+    {
+        return true;
+    }
+
+    // 2. Complementizer adjectives and epistemic/propositional verbs (across all inflections).
+    if matches!(
+        prev,
+        "sure" | "clear"
+            | "true"
+            | "possible"
+            | "likely"
+            | "aware"
+            | "certain"
+            | "glad"
+            | "sorry"
+            | "afraid"
+            | "worried"
+    ) || matches_verb_lemma(prev, |w| {
+        matches!(
+            w,
+            "think" | "know"
+                | "believe"
+                | "feel"
+                | "guess"
+                | "hope"
+                | "wish"
+                | "realize"
+                | "notice"
+                | "mean"
+                | "ensure"
+                | "guarantee"
+        )
+    }) {
+        return true;
+    }
+
+    // 3. Phrasal-verb particle before demonstrative determiner ("Check out that", "Pick up that").
+    if matches!(prev, "out" | "up" | "down" | "off" | "away" | "back") {
+        return true;
+    }
+
+    // 4. Relativizer "that" after an NP antecedent: never fires when `prev` is a preposition,
+    //    conjunction, negation, or copula ("shortcut for that", "point of that", "not that").
+    let prev_is_preposition_or_func = matches!(
+        prev,
+        "to" | "of"
+            | "for"
+            | "with"
+            | "in"
+            | "on"
+            | "at"
+            | "about"
+            | "from"
+            | "by"
+            | "into"
+            | "onto"
+            | "like"
+            | "as"
+            | "than"
+            | "before"
+            | "after"
+            | "over"
+            | "under"
+            | "through"
+            | "against"
+            | "without"
+            | "around"
+            | "between"
+            | "behind"
+            | "beyond"
+            | "near"
+            | "past"
+            | "since"
+            | "until"
+            | "toward"
+            | "towards"
+            | "across"
+            | "along"
+            | "among"
+            | "despite"
+            | "during"
+            | "inside"
+            | "outside"
+            | "within"
+            | "and"
+            | "or"
+            | "but"
+            | "not"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+    );
+    if prev_is_preposition_or_func {
+        return false;
+    }
+
+    // 4a. Bare indefinite/antecedent pronouns (cannot act as transitive verbs before "that").
+    if matches!(
+        prev,
+        "something" | "anything" | "everything" | "nothing" | "one" | "ones" | "stuff" | "things"
+    ) {
+        return true;
+    }
+    if matches!(
+        prev,
+        "someone" | "anyone" | "everyone" | "somebody" | "anybody" | "everybody" | "nobody"
+            | "people"
+    ) {
+        let preceded_by_ditransitive = n >= 3
+            && matches_verb_lemma(clause[n - 3].as_str(), |w| {
+                matches!(
+                    w,
+                    "tell" | "ask" | "give" | "send" | "show" | "teach" | "offer" | "hand"
+                        | "pass" | "owe"
+                )
+            });
+        return !preceded_by_ditransitive;
+    }
+
+    // 4b. Determiner-headed 2-word NP antecedent `[det, noun, "that"]` ("the parser that",
+    //     "a change that", "my code that", "this bug that").
+    //     Strict non-pronominal determiners cannot be bare pronoun subjects before a verb,
+    //     while pronominal determiners ("this"/"that"/"these"/...) are only NP heads when not
+    //     in subject position (so "This fixes that" / "Does this change that?" stay complete).
+    if n >= 3 {
+        let det = clause[n - 3].as_str();
+        let is_strict_det = matches!(
+            det,
+            "a" | "an" | "the" | "my" | "your" | "our" | "their" | "his" | "its" | "every"
+        ) || (det == "no" && n >= 4);
+        if is_strict_det {
+            return true;
+        }
+        let is_pronominal_det = matches!(
+            det,
+            "this" | "that" | "these" | "those" | "some" | "any" | "each" | "another" | "other"
+                | "her"
+        );
+        if is_pronominal_det && n >= 4 && !is_clause_introducer_before_subject(clause[n - 4].as_str())
+        {
+            return true;
+        }
+    }
+
+    // 4c. Determiner-headed 3-word NP antecedent `[det, adj, noun, "that"]` in object/PP position
+    //     ("Let's fix the custom parser that", "We need a better way that").
+    //     Requires `n >= 5` and a non-clause-introducer before `det` so subject-NP clauses
+    //     ("The button changes that", "Does the button change that?", "Actually the script fixes
+    //     that", "Let the user change that") remain complete.
+    if n >= 5 {
+        let det = clause[n - 4].as_str();
+        let is_strict_det = matches!(
+            det,
+            "a" | "an" | "the" | "my" | "your" | "our" | "their" | "his" | "its" | "every" | "no"
+        );
+        if is_strict_det && !is_clause_introducer_before_subject(clause[n - 5].as_str()) {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Checks whether a trailing word from `AMBIGUOUS_TRAILING_WORDS` forms a genuinely complete
 /// English clause ending (embedded/direct wh-clause stranding, phrasal verb particle, preference
 /// predicate, or elliptical pro-form).
 fn is_valid_ambiguous_ending(
     final_sentence: &[String],
+    final_comma_clause: &[String],
     ends_question: bool,
     ends_terminal_punct: bool,
 ) -> bool {
@@ -1513,98 +1770,18 @@ fn is_valid_ambiguous_ending(
     }
 
     // 5. Demonstrative pronoun "that" as a complete object/complement:
-    //    e.g. "Can we support that", "Explain that", "Fix that", "What is that?", "How about that".
-    //    Still hold when "that" functions as a complementizer, subordinator, relative-clause
-    //    introducer, or determiner after a phrasal particle ("I think that", "make sure that",
+    //    e.g. "Can we change that?", "Can we support that", "Explain that", "Fix that",
+    //    "What is that?", "How about that".
+    //    Still hold when "that" functions as a complementizer, subordinator, phrasal-particle
+    //    determiner, or relativizer following an NP antecedent ("I think that", "make sure that",
     //    "so that", "the file that", "check out that").
     if last == "that" {
-        let is_incomplete_that_lead = matches!(
-            prev,
-            "so" | "such"
-                | "now"
-                | "given"
-                | "assuming"
-                | "provided"
-                | "except"
-                | "order"
-                | "think"
-                | "thought"
-                | "know"
-                | "knew"
-                | "believe"
-                | "believed"
-                | "feel"
-                | "felt"
-                | "guess"
-                | "guessed"
-                | "hope"
-                | "hoped"
-                | "wish"
-                | "wished"
-                | "realize"
-                | "realized"
-                | "notice"
-                | "noticed"
-                | "mean"
-                | "means"
-                | "meant"
-                | "sure"
-                | "clear"
-                | "true"
-                | "possible"
-                | "likely"
-                | "aware"
-                | "certain"
-                | "glad"
-                | "sorry"
-                | "afraid"
-                | "worried"
-                | "ensure"
-                | "guarantee"
-                | "thing"
-                | "one"
-                | "way"
-                | "reason"
-                | "fact"
-                | "idea"
-                | "issue"
-                | "bug"
-                | "file"
-                | "code"
-                | "part"
-                | "place"
-                | "time"
-                | "person"
-                | "stuff"
-                | "something"
-                | "anything"
-                | "everything"
-                | "nothing"
-                | "someone"
-                | "anyone"
-                | "everyone"
-                | "tool"
-                | "app"
-                | "feature"
-                | "function"
-                | "method"
-                | "class"
-                | "line"
-                | "error"
-                | "message"
-                | "change"
-                | "changes"
-                | "option"
-                | "setting"
-                | "model"
-                | "out"
-                | "up"
-                | "down"
-                | "off"
-                | "away"
-                | "back"
-        );
-        if !is_incomplete_that_lead {
+        let that_clause = if final_comma_clause.len() >= 2 {
+            final_comma_clause
+        } else {
+            final_sentence
+        };
+        if !is_incomplete_trailing_that(that_clause) {
             return true;
         }
     }
@@ -2165,7 +2342,12 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
     //   permanently deadlocking auto-submit.
     // - When unpunctuated or bare infinitive "to", hold cleanly (`0.18`).
     if AMBIGUOUS_TRAILING_WORDS.contains(&last)
-        && !is_valid_ambiguous_ending(&final_sentence, ends_question, ends_terminal_punct)
+        && !is_valid_ambiguous_ending(
+            &final_sentence,
+            &final_comma_clause,
+            ends_question,
+            ends_terminal_punct,
+        )
     {
         if ends_terminal_punct && final_n >= 4 && last != "to" {
             return 0.42;
@@ -3972,6 +4154,126 @@ mod tests {
             "Let's check on",
             "We should work on",
             "Can you check the bug that we fixed in",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete utterance `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete}`, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_that_distinguishes_demonstrative_pronoun_from_relativizer_and_complementizer() {
+        let signals = TurnContextSignals {
+            has_selected_text: false,
+            idle_keyboard_secs: 1.0,
+            focused_element_editable: false,
+            in_active_call: false,
+            speech_duration_secs: 4.0,
+        };
+
+        // 1. Exact flag-20261228-192146 repro: noun-verb homograph "change" followed by
+        //    demonstrative pronoun "that" must score as a complete question (>= 0.90) and
+        //    trigger WaitMs immediately on Pass 1 even at acoustic_eou = 0.49.
+        let flagged = "The shortcut for next is to complicated. Can we change that?";
+        let eval_flagged = compute_adaptive_turn_score(Some(0.49), flagged, &signals);
+        assert_eq!(eval_flagged.suppressed_reason, None);
+        assert!(
+            eval_flagged.syntactic_score >= 0.90,
+            "expected complete question score >= 0.90 for `{flagged}`, got {}",
+            eval_flagged.syntactic_score
+        );
+        assert!(
+            matches!(eval_flagged.decision, TurnDecision::WaitMs(_)),
+            "expected immediate WaitMs for `{flagged}`, got {eval_flagged:?}"
+        );
+
+        // 2. Generalizable demonstrative-pronoun "that" completions: noun-verb homographs,
+        //    subject-NP clauses, fronted-topic clauses, causatives, prepositional objects,
+        //    pronominal subjects, ditransitives, and discourse negation.
+        for complete in [
+            "Can we change that?",
+            "Can we file that?",
+            "Let's code that",
+            "Can you time that?",
+            "Can you order that?",
+            "Can we message that?",
+            "Can we model that?",
+            "Can we issue that?",
+            "Can we feature that?",
+            "Can we place that?",
+            "Does the button change that?",
+            "Can this script fix that?",
+            "The button changes that.",
+            "This script changes that.",
+            "Actually, the script fixes that.",
+            "On macOS, the system blocks that.",
+            "Actually the script fixes that.",
+            "Let the user change that.",
+            "Make the script fix that.",
+            "Is there a shortcut for that?",
+            "What's the point of that?",
+            "Compare the output with that.",
+            "Tell her about that.",
+            "Replace this with that.",
+            "This fixes that.",
+            "Does this change that?",
+            "I think this fixes that.",
+            "Don't tell anyone that.",
+            "Did you ask someone that?",
+            "No, change that.",
+            "No change that.",
+            "After all that.",
+            "Something like that.",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.75), complete, &signals);
+            assert_eq!(
+                eval.suppressed_reason, None,
+                "complete utterance `{complete}` must not be suppressed, got {eval:?}"
+            );
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for `{complete}`, got {eval:?}"
+            );
+        }
+
+        // 3. Negative guards: subordinators, complementizer adjectives & inflected verbs,
+        //    phrasal particles, indefinite antecedents, and determiner-headed NP antecedents
+        //    (including arbitrary nouns outside any hardcoded list) must all Hold.
+        for incomplete in [
+            "We should do this so that",
+            "We did it in order that",
+            "Given that",
+            "Make sure that",
+            "It's clear that",
+            "I think that",
+            "She thinks that",
+            "He realized that",
+            "We should ensure that",
+            "Check out that",
+            "Pick up that",
+            "Let's fix the file that",
+            "Can you fix a change that",
+            "Open the parser that",
+            "Delete the shortcut that",
+            "Update the button that",
+            "Find a test that",
+            "Let's fix the custom parser that",
+            "We need a better way that",
+            "There's no bug that",
+            "Can we fix this bug that",
+            "Open that file that",
+            "Is there something that",
+            "I need one that",
+            "Show me things that",
+            "Find someone that",
         ] {
             let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
             assert_eq!(

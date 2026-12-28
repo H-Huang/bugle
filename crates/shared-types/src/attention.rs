@@ -403,6 +403,16 @@ impl AttentionQueueState {
         self.items.len() != before
     }
 
+    /// Removes all items matching `predicate` and returns the number removed.
+    pub fn remove_matching<F>(&mut self, mut predicate: F) -> usize
+    where
+        F: FnMut(&AttentionItem) -> bool,
+    {
+        let before = self.items.len();
+        self.items.retain(|item| !predicate(item));
+        before - self.items.len()
+    }
+
     pub fn snooze(&mut self, id: &str, duration_secs: u64, now: DateTime<Utc>) -> bool {
         let secs = duration_secs.clamp(60, 24 * 3600) as i64;
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {

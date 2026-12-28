@@ -404,6 +404,37 @@ pub const MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES: usize = 16_000;
 /// on tiny unestablished openers (`<= 2` typed words, e.g. `"Huh?"`).
 pub const MID_SESSION_VOICE_LOCK_HARD_REJECT_MARGIN: f32 = 0.10;
 
+/// Margin below the owner threshold required for a *single* Owner Voice Lock rejection (with no
+/// active media rival) to arm the 18 s `room_conversation_cooldown` blackout. Borderline single
+/// misses (e.g. `0.27–0.37` at `threshold = 0.38` from soft/off-axis owner speech) still drop or
+/// skip the rejected probe, but only a decisive non-owner voice (`< threshold - 0.14`) or two
+/// consecutive rejected probes pause Always-On for a room conversation.
+pub const ROOM_COOLDOWN_DECISIVE_MARGIN: f32 = 0.14;
+
+/// Decides whether an Owner Voice Lock rejection should arm the 18-second
+/// `room_conversation_cooldown` Always-On pause.
+///
+/// - Never triggers during system-audio playback or when a strong remote/media rival (`>= 0.42`)
+///   matched (speaker bleed, not a live room conversation).
+/// - Requires decisive non-owner evidence: either `consecutive_rejects >= 2` or
+///   `similarity < (threshold - ROOM_COOLDOWN_DECISIVE_MARGIN).max(0.0)`, preventing a single
+///   borderline owner miss (`0.26–0.37`, `rival=None`) from deafening Always-On for 18 seconds.
+pub fn should_trigger_room_conversation_cooldown(
+    similarity: f32,
+    threshold: f32,
+    rival_similarity: Option<f32>,
+    system_audio_speaking: bool,
+    consecutive_rejects: u8,
+) -> bool {
+    let strong_media_rival = rival_similarity.is_some_and(|r| r >= 0.42);
+    if system_audio_speaking || strong_media_rival {
+        return false;
+    }
+    let decisive_non_owner =
+        similarity < (threshold - ROOM_COOLDOWN_DECISIVE_MARGIN).max(0.0);
+    decisive_non_owner || consecutive_rejects >= 2
+}
+
 /// Decides whether an active Always-On (`auto_armed`) dictation session that has already typed
 /// text should run a lightweight (~1.7 ms ANE) mid-session Owner Voice Lock check on the trailing
 /// audio window. Prevents a 1-word accidental opener ("Huh?") from leaving the mic open for 30 s
@@ -865,6 +896,58 @@ mod tests {
         assert!(!should_auto_clear_short_accidental_prefix_on_voice_lock(""));
         assert!(!should_auto_clear_short_accidental_prefix_on_voice_lock(
             "Please refactor the auth module"
+        ));
+    }
+
+    #[test]
+    fn room_conversation_cooldown_requires_decisive_non_owner_or_repeat_reject_never_borderline_owner()
+    {
+        // Single borderline miss (0.268–0.321 at threshold 0.38, rival=None) must NOT deafen
+        // Always-On for 18 seconds.
+        assert!(!should_trigger_room_conversation_cooldown(
+            0.268,
+            0.38,
+            None,
+            false,
+            1
+        ));
+        assert!(!should_trigger_room_conversation_cooldown(
+            0.321,
+            0.38,
+            None,
+            false,
+            1
+        ));
+        // Second consecutive borderline miss confirms a real room speaker -> arms cooldown.
+        assert!(should_trigger_room_conversation_cooldown(
+            0.310,
+            0.38,
+            None,
+            false,
+            2
+        ));
+        // Clearly non-owner voice (< 0.38 - 0.14 = 0.24) arms cooldown on first decisive reject.
+        assert!(should_trigger_room_conversation_cooldown(
+            0.18,
+            0.38,
+            None,
+            false,
+            1
+        ));
+        // System audio playback or strong media rival (>= 0.42) never arms room cooldown.
+        assert!(!should_trigger_room_conversation_cooldown(
+            0.10,
+            0.38,
+            None,
+            true,
+            2
+        ));
+        assert!(!should_trigger_room_conversation_cooldown(
+            0.10,
+            0.38,
+            Some(0.45),
+            false,
+            2
         ));
     }
 

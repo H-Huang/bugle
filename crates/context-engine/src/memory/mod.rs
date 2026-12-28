@@ -11,8 +11,9 @@ pub use clips::{
     default_clips_dir, export_pinned_session_clip, export_retroactive_clip, ExportClipOptions,
 };
 pub use dev_telemetry::{
-    DevFlagRow, DevFrictionAnalyticsSummary, DevFrictionBucketStats, DevFrictionSignalRow,
-    DevUtteranceRow, MemoryDbTableCounts, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
+    count_shortcut_keys, DevFlagRow, DevFrictionAnalyticsSummary, DevFrictionBucketStats,
+    DevFrictionSignalRow, DevUtteranceRow, MemoryDbTableCounts, ShortcutUsageAnalyticsSummary,
+    ShortcutUsageBucketStats, ShortcutUsageEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
 };
 pub use moments::{
     CaptureTrigger, HotUiMoment, HotUiMomentSummary, MAX_HOT_MOMENTS, MAX_HOT_MOMENT_AGE_SECS,

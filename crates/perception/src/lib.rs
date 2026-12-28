@@ -21,14 +21,15 @@ pub mod zoom_speaker;
 pub use audio::{
     check_always_on_raw_near_field, check_always_on_wake_rms, compute_rms, dedup_overlap_prefix,
     effective_mic_vad_threshold, encode_pcm_16khz_to_wav, encode_pcm_16khz_to_wav_base64,
-    encode_pcm_to_wav_16khz, is_record_stt_noise, list_input_devices,
+    encode_pcm_to_wav_16khz, evaluate_always_on_wake_gate,
+    evaluate_always_on_wake_gate_with_stats, is_record_stt_noise, list_input_devices,
     passes_always_on_wake_gate, passes_always_on_wake_gate_with_stats, passes_silero_speech_gate,
     process_mic_pcm, process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample,
     transcribe_wav, transcribe_wav_with_context, transcribe_wav_with_progress,
-    AudioRecorderHandle, CallSessionState, CallSessionTracker, DefaultSystemAudioCapturer,
-    EchoDeduplicator, MicLevelTracker, RecordAudioChunker, RecoveryAction, SegmentDisposition,
-    StreamRecoveryPolicy, SystemAudioCapturer, SystemAudioHandle, SystemAudioStatus,
-    VadWakeSnapshot, DEV_RING_CAPACITY_SAMPLES,
+    AlwaysOnWakeGateRejection, AudioRecorderHandle, CallSessionState, CallSessionTracker,
+    DefaultSystemAudioCapturer, EchoDeduplicator, MicLevelTracker, RecordAudioChunker,
+    RecoveryAction, SegmentDisposition, StreamRecoveryPolicy, SystemAudioCapturer,
+    SystemAudioHandle, SystemAudioStatus, VadWakeSnapshot, DEV_RING_CAPACITY_SAMPLES,
 };
 pub use capture::{
     capture_fast_preview, capture_fast_preview_excluding, capture_screen_png,

@@ -365,6 +365,16 @@ export const api = {
       sinceDays: args?.sinceDays ?? null,
       recentLimit: args?.recentLimit ?? null,
     }),
+  recordShortcutUsage: (
+    actionId: string,
+    triggerKind: "global_hotkey" | "leader_key" | "hud_local",
+    shortcut: string
+  ) =>
+    invoke<void>("record_shortcut_usage", {
+      actionId,
+      triggerKind,
+      shortcut,
+    }),
   queryMyDataDbTable: (args: {
     table: MyDataDbTableName;
     query?: string | null;
@@ -703,6 +713,8 @@ export const api = {
     }),
   dismissAttentionItem: (id: string) =>
     invoke<boolean>("dismiss_attention_item", { id }),
+  returnFocusToPreviousApp: () =>
+    invoke<boolean>("return_focus_to_previous_app"),
   onUpdateProgress: (
     cb: (evt: UpdateProgressEvent) => void
   ): Promise<UnlistenFn> =>
