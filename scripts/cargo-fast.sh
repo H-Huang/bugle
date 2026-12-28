@@ -26,6 +26,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# Prevent macOS Spotlight (`mds`/`fseventsd`) from indexing high-churn Cargo build outputs.
+ensure_no_spotlight_index() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    local dir="$1"
+    mkdir -p "$dir" 2>/dev/null || true
+    [[ -f "$dir/.metadata_never_index" ]] || touch "$dir/.metadata_never_index" 2>/dev/null || true
+  fi
+}
+
 pick_heavy_target_dir() {
   if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
     printf '%s\n' "$CARGO_TARGET_DIR"
@@ -77,26 +86,32 @@ shift
 case "$cmd" in
   core)
     target_dir="${CARGO_TARGET_DIR:-target-core}"
+    ensure_no_spotlight_index "$target_dir"
     exec env CARGO_TARGET_DIR="$target_dir" cargo t-core "$@"
     ;;
   dictation)
     target_dir="${CARGO_TARGET_DIR:-target-core}"
+    ensure_no_spotlight_index "$target_dir"
     exec env CARGO_TARGET_DIR="$target_dir" cargo test -p dictation-core -p desktop-core --lib "$@"
     ;;
   light)
     target_dir="${CARGO_TARGET_DIR:-target-core}"
+    ensure_no_spotlight_index "$target_dir"
     exec env CARGO_TARGET_DIR="$target_dir" cargo test -p dictation-core -p call-core -p desktop-core -p shared-types -p hud-sdk --lib "$@"
     ;;
   desktop)
     target_dir="$(pick_heavy_target_dir)"
+    ensure_no_spotlight_index "$target_dir"
     exec env CARGO_TARGET_DIR="$target_dir" cargo t-fast "$@"
     ;;
   desktop-clippy)
     target_dir="$(pick_heavy_target_dir)"
+    ensure_no_spotlight_index "$target_dir"
     exec env CARGO_TARGET_DIR="$target_dir" cargo cl-fast "$@"
     ;;
   desktop-check)
     target_dir="$(pick_heavy_target_dir)"
+    ensure_no_spotlight_index "$target_dir"
     exec env CARGO_TARGET_DIR="$target_dir" cargo chk-fast "$@"
     ;;
   prune)
@@ -104,6 +119,7 @@ case "$cmd" in
     ;;
   *)
     target_dir="$(pick_heavy_target_dir)"
+    ensure_no_spotlight_index "$target_dir"
     exec env CARGO_TARGET_DIR="$target_dir" cargo "$cmd" "$@"
     ;;
 esac
