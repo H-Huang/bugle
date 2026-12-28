@@ -566,6 +566,8 @@ struct TopOtherWindowPayload {
     #[serde(default)]
     bundle_id: Option<String>,
     pid: u32,
+    #[serde(default)]
+    window_id: Option<u32>,
     x: i32,
     y: i32,
     width: u32,
@@ -609,7 +611,12 @@ fn last_non_hud_window() -> &'static parking_lot::Mutex<Option<ActiveWindowInfo>
 /// Lightweight lookup of the currently focused (or underneath-HUD) application window.
 /// Does NOT run Accessibility tree extraction, AppleScript, screenshot capture, or OCR.
 pub fn inspect_focused_window_basic() -> ActiveWindowInfo {
+    inspect_focused_window_basic_with_id().0
+}
+
+fn inspect_focused_window_basic_with_id() -> (ActiveWindowInfo, Option<u32>) {
     let mut info = ActiveWindowInfo::default();
+    let mut window_id: Option<u32> = None;
 
     #[cfg(target_os = "macos")]
     {
@@ -622,6 +629,7 @@ pub fn inspect_focused_window_basic() -> ActiveWindowInfo {
                 info.app_name = win.app_name;
                 info.window_title = win.window_title;
                 info.pid = Some(win.pid);
+                window_id = win.window_id.filter(|&id| id != 0);
                 info.x = win.x;
                 info.y = win.y;
                 info.width = win.width;
@@ -664,18 +672,26 @@ pub fn inspect_focused_window_basic() -> ActiveWindowInfo {
         );
     }
 
-    info
+    (info, window_id)
 }
 
 /// Fast focused-window inspection for privacy guards & live previews (skips expensive 240-node
 /// Accessibility text extraction, and only queries cached browser URL when `need_url` is true).
-#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
 pub fn inspect_focused_window_for_privacy(need_url: bool) -> ActiveWindowInfo {
-    let mut info = inspect_focused_window_basic();
+    inspect_focused_window_for_privacy_with_id(need_url).0
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+fn inspect_focused_window_for_privacy_with_id(need_url: bool) -> (ActiveWindowInfo, Option<u32>) {
+    let (mut info, window_id) = inspect_focused_window_basic_with_id();
     #[cfg(target_os = "macos")]
     if need_url && info.url.is_none() && info.pid != Some(std::process::id()) {
-        let meta =
-            fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+        let meta = fetch_macos_browser_url_cached(
+            info.pid,
+            window_id,
+            &info.app_name,
+            &info.window_title,
+        );
         if info.url.is_none() {
             info.url = meta.url;
         }
@@ -683,7 +699,7 @@ pub fn inspect_focused_window_for_privacy(need_url: bool) -> ActiveWindowInfo {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = need_url;
-    info
+    (info, window_id)
 }
 
 fn is_generic_input_label(label: &str) -> bool {
@@ -761,13 +777,44 @@ pub fn normalize_context_key_part(s: &str) -> String {
 }
 
 fn extract_url_host(raw_url: &str) -> Option<String> {
-    let without_scheme = raw_url
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| raw_url.trim().strip_prefix("http://"))?;
-    let host_port = without_scheme.split(['/', '?', '#']).next()?.trim();
-    let host = host_port.split(':').next()?.trim();
-    let host = host.strip_prefix("www.").unwrap_or(host);
+    let trimmed = raw_url.trim();
+    let without_scheme = if trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let authority = without_scheme.split(['/', '?', '#']).next()?.trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, after_at)| after_at)
+        .trim();
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inner = rest[..end].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        &host_port[..=end + 1]
+    } else {
+        let raw_host = host_port.split(':').next()?.trim();
+        raw_host
+            .strip_prefix("www.")
+            .or_else(|| {
+                raw_host
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("www."))
+                    .then(|| &raw_host[4..])
+            })
+            .unwrap_or(raw_host)
+    };
     if host.is_empty() {
         None
     } else {
@@ -954,6 +1001,11 @@ fn derive_granular_context(
 /// (`context_label` & `context_key`) using fast universal Accessibility inspection across all apps
 /// plus any registered app-specific `ContextEnricher` adapters.
 pub fn enrich_granular_context(info: &mut ActiveWindowInfo) {
+    enrich_granular_context_with_window_id(info, None);
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+fn enrich_granular_context_with_window_id(info: &mut ActiveWindowInfo, window_id: Option<u32>) {
     if info.app_name.trim().is_empty() && info.window_title.trim().is_empty() {
         return;
     }
@@ -998,8 +1050,12 @@ pub fn enrich_granular_context(info: &mut ActiveWindowInfo) {
 
     #[cfg(target_os = "macos")]
     if info.url.is_none() && info.pid != Some(std::process::id()) {
-        let meta =
-            fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+        let meta = fetch_macos_browser_url_cached(
+            info.pid,
+            window_id,
+            &info.app_name,
+            &info.window_title,
+        );
         if info.url.is_none() {
             info.url = meta.url;
         }
@@ -1026,7 +1082,10 @@ pub fn enrich_granular_context(info: &mut ActiveWindowInfo) {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-fn enrich_window_with_ax_and_url(mut info: ActiveWindowInfo) -> WindowContext {
+fn enrich_window_with_ax_and_url(
+    mut info: ActiveWindowInfo,
+    window_id: Option<u32>,
+) -> WindowContext {
     let mut ax_text = None;
 
     #[cfg(target_os = "macos")]
@@ -1056,8 +1115,12 @@ fn enrich_window_with_ax_and_url(mut info: ActiveWindowInfo) -> WindowContext {
         }
 
         if info.pid != Some(self_pid) && (info.url.is_none() || !info.is_private) {
-            let meta =
-                fetch_macos_browser_url_cached(info.pid, &info.app_name, &info.window_title);
+            let meta = fetch_macos_browser_url_cached(
+                info.pid,
+                window_id,
+                &info.app_name,
+                &info.window_title,
+            );
             if info.url.is_none() {
                 info.url = meta.url;
             }
@@ -1065,15 +1128,15 @@ fn enrich_window_with_ax_and_url(mut info: ActiveWindowInfo) -> WindowContext {
         }
     }
 
-    enrich_granular_context(&mut info);
+    enrich_granular_context_with_window_id(&mut info, window_id);
 
     WindowContext { info, ax_text }
 }
 
 impl WindowInspector for DefaultWindowInspector {
     fn inspect_active_window(&self) -> Result<WindowContext> {
-        let info = inspect_focused_window_basic();
-        Ok(enrich_window_with_ax_and_url(info))
+        let (info, window_id) = inspect_focused_window_basic_with_id();
+        Ok(enrich_window_with_ax_and_url(info, window_id))
     }
 
     fn inspect_active_window_guarded(
@@ -1081,7 +1144,7 @@ impl WindowInspector for DefaultWindowInspector {
         need_url_for_privacy: bool,
         is_blocked: &dyn Fn(&ActiveWindowInfo) -> Option<String>,
     ) -> Result<(WindowContext, Option<String>)> {
-        let info = inspect_focused_window_for_privacy(need_url_for_privacy);
+        let (info, window_id) = inspect_focused_window_for_privacy_with_id(need_url_for_privacy);
         if let Some(reason) = is_blocked(&info) {
             return Ok((
                 WindowContext {
@@ -1091,7 +1154,7 @@ impl WindowInspector for DefaultWindowInspector {
                 Some(reason),
             ));
         }
-        let ctx = enrich_window_with_ax_and_url(info);
+        let ctx = enrich_window_with_ax_and_url(info, window_id);
         // Re-check after AX/URL enrichment in case a browser URL was discovered via AX.
         let reason = is_blocked(&ctx.info);
         if reason.is_some() {
@@ -1218,6 +1281,7 @@ fn parse_macos_browser_meta(stdout: &str) -> BrowserWindowMeta {
 #[cfg(target_os = "macos")]
 struct CachedBrowserUrl {
     pid: Option<u32>,
+    window_id: u32,
     app_name: String,
     window_title: String,
     meta: BrowserWindowMeta,
@@ -1225,13 +1289,17 @@ struct CachedBrowserUrl {
 }
 
 #[cfg(target_os = "macos")]
-fn fetch_macos_browser_url_cached(
+fn fetch_macos_browser_url_cached_with<F>(
+    cache: &parking_lot::Mutex<Vec<CachedBrowserUrl>>,
     pid: Option<u32>,
+    window_id: Option<u32>,
     app_name: &str,
     window_title: &str,
-) -> BrowserWindowMeta {
-    use parking_lot::Mutex;
-    use std::sync::OnceLock;
+    fetcher: F,
+) -> BrowserWindowMeta
+where
+    F: FnOnce(&str) -> BrowserWindowMeta,
+{
     use std::time::{Duration, Instant};
 
     const MAX_CACHE_ENTRIES: usize = 16;
@@ -1242,14 +1310,20 @@ fn fetch_macos_browser_url_cached(
         return BrowserWindowMeta::default();
     }
 
-    static CACHE: OnceLock<Mutex<Vec<CachedBrowserUrl>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_CACHE_ENTRIES)));
+    // Without a concrete CGWindowID, Chromium Normal and Incognito windows share
+    // `(pid, app_name)` and can share `window_title` (e.g. "New Tab"). Bypass the cache
+    // rather than risking returning a stale `is_private: false` hit to PrivacyGuard.
+    let Some(wid) = window_id.filter(|&id| id != 0) else {
+        return fetcher(app_name);
+    };
+
     {
         let mut guard = cache.lock();
         if let Some(pos) = guard.iter().position(|entry| {
             let has_data = entry.meta.url.is_some() || entry.meta.is_private;
             let ttl = if has_data { POSITIVE_TTL } else { NEGATIVE_TTL };
             entry.pid == pid
+                && entry.window_id == wid
                 && entry.app_name == app_name
                 && entry.window_title == window_title
                 && entry.fetched_at.elapsed() < ttl
@@ -1261,22 +1335,48 @@ fn fetch_macos_browser_url_cached(
         }
     }
 
-    let meta = fetch_macos_browser_meta(app_name);
+    let meta = fetcher(app_name);
     let mut guard = cache.lock();
     guard.retain(|entry| {
-        !(entry.pid == pid && entry.app_name == app_name && entry.window_title == window_title)
+        !(entry.pid == pid
+            && entry.window_id == wid
+            && entry.app_name == app_name
+            && entry.window_title == window_title)
     });
     if guard.len() >= MAX_CACHE_ENTRIES {
         guard.remove(0);
     }
     guard.push(CachedBrowserUrl {
         pid,
+        window_id: wid,
         app_name: app_name.to_string(),
         window_title: window_title.to_string(),
         meta: meta.clone(),
         fetched_at: Instant::now(),
     });
     meta
+}
+
+#[cfg(target_os = "macos")]
+fn fetch_macos_browser_url_cached(
+    pid: Option<u32>,
+    window_id: Option<u32>,
+    app_name: &str,
+    window_title: &str,
+) -> BrowserWindowMeta {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<Mutex<Vec<CachedBrowserUrl>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(16)));
+    fetch_macos_browser_url_cached_with(
+        cache,
+        pid,
+        window_id,
+        app_name,
+        window_title,
+        fetch_macos_browser_meta,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1548,5 +1648,99 @@ Source Output #13
         );
         assert!(timed_out.is_none());
         assert!(t0.elapsed() < std::time::Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn extract_url_host_handles_ipv6_userinfo_and_uppercase_schemes() {
+        assert_eq!(
+            extract_url_host("http://[::1]:3000/dashboard").as_deref(),
+            Some("[::1]")
+        );
+        assert_eq!(
+            extract_url_host("HTTPS://WWW.Example.COM:8443/path?x=1").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_url_host("https://user:pass@api.github.com/repos").as_deref(),
+            Some("api.github.com")
+        );
+        assert_eq!(extract_url_host("http://[]/bad"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn browser_url_cache_isolates_normal_and_incognito_windows_by_window_id() {
+        let cache = parking_lot::Mutex::new(Vec::new());
+        let mut fetch_calls = 0usize;
+
+        // Normal Chrome window (window_id = 101, title = "New Tab") caches is_private=false.
+        let m1 = fetch_macos_browser_url_cached_with(
+            &cache,
+            Some(4242),
+            Some(101),
+            "Google Chrome",
+            "New Tab",
+            |_| {
+                fetch_calls += 1;
+                BrowserWindowMeta {
+                    url: Some("https://example.com".into()),
+                    is_private: false,
+                }
+            },
+        );
+        assert!(!m1.is_private);
+        assert_eq!(fetch_calls, 1);
+
+        // Incognito Chrome window shares PID=4242, app="Google Chrome", title="New Tab"
+        // but has a distinct CGWindowID (202): must NOT hit Normal's cached `is_private: false`.
+        let m2 = fetch_macos_browser_url_cached_with(
+            &cache,
+            Some(4242),
+            Some(202),
+            "Google Chrome",
+            "New Tab",
+            |_| {
+                fetch_calls += 1;
+                BrowserWindowMeta {
+                    url: None,
+                    is_private: true,
+                }
+            },
+        );
+        assert!(m2.is_private);
+        assert_eq!(fetch_calls, 2);
+
+        // Same CGWindowID (202) hits cache without invoking fetcher again.
+        let m2_cached = fetch_macos_browser_url_cached_with(
+            &cache,
+            Some(4242),
+            Some(202),
+            "Google Chrome",
+            "New Tab",
+            |_| {
+                fetch_calls += 1;
+                BrowserWindowMeta::default()
+            },
+        );
+        assert!(m2_cached.is_private);
+        assert_eq!(fetch_calls, 2);
+
+        // Missing or zero window_id always bypasses cache.
+        let m3 = fetch_macos_browser_url_cached_with(
+            &cache,
+            Some(4242),
+            None,
+            "Google Chrome",
+            "New Tab",
+            |_| {
+                fetch_calls += 1;
+                BrowserWindowMeta {
+                    url: None,
+                    is_private: true,
+                }
+            },
+        );
+        assert!(m3.is_private);
+        assert_eq!(fetch_calls, 3);
     }
 }

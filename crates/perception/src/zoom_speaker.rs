@@ -211,33 +211,34 @@ pub fn clean_speaker_name(raw: &str, local_user_name: Option<&str>) -> Option<St
         }
     }
 
-    // Strip trailing "is talking ..." / "is speaking ...".
-    for suffix in [
-        "is talking...",
-        "is talking ...",
-        "is talking",
-        "is speaking...",
-        "is speaking ...",
-        "is speaking",
-    ] {
-        if let Some(head) = strip_ascii_suffix_ci(&s, suffix) {
-            s = head.trim().to_string();
+    // Iteratively strip trailing "is talking ..." / "is speaking ..." and AX status clauses
+    // (", Audio unmuted", ", Video on", etc.) regardless of the order Zoom stacks them.
+    loop {
+        let mut stripped = false;
+        for suffix in [
+            "is talking...",
+            "is talking ...",
+            "is talking",
+            "is speaking...",
+            "is speaking ...",
+            "is speaking",
+            ", computer audio unmuted",
+            ", computer audio muted",
+            ", audio unmuted",
+            ", audio muted",
+            ", video on",
+            ", video off",
+            ", video started",
+            ", video stopped",
+        ] {
+            if let Some(head) = strip_ascii_suffix_ci(&s, suffix) {
+                s = head.trim().to_string();
+                stripped = true;
+                break;
+            }
         }
-    }
-
-    // Strip trailing AX status clauses like ", Audio unmuted" or ", Video on".
-    for clause in [
-        ", computer audio unmuted",
-        ", computer audio muted",
-        ", audio unmuted",
-        ", audio muted",
-        ", video on",
-        ", video off",
-        ", video started",
-        ", video stopped",
-    ] {
-        if let Some(head) = strip_ascii_suffix_ci(&s, clause) {
-            s = head.trim().to_string();
+        if !stripped {
+            break;
         }
     }
 
@@ -1370,5 +1371,25 @@ mod tests {
         let pill_rgb = crop_name_pill_rgb(&rgb, w, h, tiles_rgb[0]).unwrap();
         let pill_bgra = crop_name_pill_strided(&bgra, w, h, 4, stride, true, tiles_bgra[0]).unwrap();
         assert_eq!(pill_bgra, pill_rgb);
+    }
+
+    #[test]
+    fn clean_speaker_name_strips_stacked_talking_and_ax_status_clauses() {
+        assert_eq!(
+            clean_speaker_name("Alice Chen is talking, Audio unmuted", None).as_deref(),
+            Some("Alice Chen")
+        );
+        assert_eq!(
+            clean_speaker_name("Alice Chen, Audio unmuted, Video on", None).as_deref(),
+            Some("Alice Chen")
+        );
+        assert_eq!(
+            clean_speaker_name(
+                "Bob Smith is speaking..., Computer audio muted, Video off",
+                None
+            )
+            .as_deref(),
+            Some("Bob Smith")
+        );
     }
 }

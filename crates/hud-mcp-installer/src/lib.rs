@@ -217,11 +217,37 @@ fn known_clients() -> Vec<ClientSpec> {
     ]
 }
 
+fn resolve_write_target_preserving_symlinks(target_path: &Path) -> Result<PathBuf, String> {
+    let mut current = target_path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            return Ok(current);
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok(current);
+        }
+        let link = std::fs::read_link(&current)
+            .map_err(|e| format!("Failed to read symlink {}: {e}", current.display()))?;
+        current = if link.is_absolute() {
+            link
+        } else {
+            current.parent().unwrap_or_else(|| Path::new(".")).join(link)
+        };
+    }
+    Err(format!(
+        "Too many symlink levels while resolving {}",
+        target_path.display()
+    ))
+}
+
 fn atomic_write_file(
     target_path: &Path,
     contents: &[u8],
     existing_perms: Option<std::fs::Permissions>,
 ) -> Result<(), String> {
+    let effective_target = resolve_write_target_preserving_symlinks(target_path)?;
+    let target_path = effective_target.as_path();
+
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
@@ -347,13 +373,36 @@ fn inspect_existing_json_mcp_entry(
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
         return (false, false);
     };
-    let Some(entry) = parsed
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .and_then(|m| m.get(brand::MCP_SERVER_NAME))
+    let Some(servers) = parsed.get("mcpServers").and_then(Value::as_object) else {
+        return (false, false);
+    };
+    let has_legacy = brand::LEGACY_SLUGS.iter().any(|slug| {
+        servers
+            .get(*slug)
+            .and_then(Value::as_object)
+            .is_some_and(|e| {
+                let c = e
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let u = e
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                !c.is_empty() || !u.is_empty()
+            })
+    });
+    let Some(entry) = servers
+        .get(brand::MCP_SERVER_NAME)
         .and_then(Value::as_object)
     else {
-        return (false, false);
+        return if has_legacy {
+            (true, true)
+        } else {
+            (false, false)
+        };
     };
 
     let cmd = entry
@@ -367,7 +416,11 @@ fn inspect_existing_json_mcp_entry(
         .map(str::trim)
         .unwrap_or("");
     if cmd.is_empty() && url.is_empty() {
-        return (false, false);
+        return if has_legacy {
+            (true, true)
+        } else {
+            (false, false)
+        };
     }
 
     let expected_port = port.to_string();
@@ -384,7 +437,7 @@ fn inspect_existing_json_mcp_entry(
         && cmd != expected_binary_path
         && !Path::new(cmd).is_file();
 
-    (true, port_mismatch || cmd_missing_on_disk)
+    (true, port_mismatch || cmd_missing_on_disk || has_legacy)
 }
 
 /// Strips a trailing `# ...` TOML comment while respecting single/double quoted strings
@@ -425,9 +478,16 @@ fn strip_fenced_marker_pair(raw: &str, start_marker: &str, end_marker: &str) -> 
         let Some(rel_end) = cleaned[search_from..].find(end_marker) else {
             break;
         };
-        let after_end = search_from + rel_end + end_marker.len();
-        let before = cleaned[..start].trim_end_matches('\n');
-        let after = cleaned[after_end..].trim_start_matches('\n');
+        let end_start = search_from + rel_end;
+        // If an orphaned start marker appeared earlier in the file, match the innermost
+        // start marker preceding `end_marker` so user content in between is never deleted.
+        let inner_start = match cleaned[search_from..end_start].rfind(start_marker) {
+            Some(rel_inner) => search_from + rel_inner,
+            None => start,
+        };
+        let after_end = end_start + end_marker.len();
+        let before = cleaned[..inner_start].trim_end_matches(['\r', '\n']);
+        let after = cleaned[after_end..].trim_start_matches(['\r', '\n']);
         cleaned = match (before.is_empty(), after.is_empty()) {
             (true, true) => String::new(),
             (true, false) => format!("{after}\n"),
@@ -439,11 +499,37 @@ fn strip_fenced_marker_pair(raw: &str, start_marker: &str, end_marker: &str) -> 
 }
 
 fn is_toml_table_header_line(code: &str, bracket_depth: i32) -> bool {
-    bracket_depth == 0
-        && code.starts_with('[')
-        && code.ends_with(']')
-        && !code.contains('=')
-        && !code.contains(',')
+    if bracket_depth != 0 || !code.starts_with('[') || !code.ends_with(']') {
+        return false;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in code.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '=' | ',' => return false,
+            _ => {}
+        }
+    }
+    !in_single && !in_double
 }
 
 fn update_toml_array_depth(code: &str, depth: &mut i32) {
@@ -568,8 +654,11 @@ fn inspect_existing_codex_toml_entry(
 
     let mut in_main = false;
     let mut in_env = false;
+    let mut in_legacy_main = false;
     let mut found_section = false;
+    let mut found_legacy_section = false;
     let mut cmd = String::new();
+    let mut legacy_cmd = String::new();
     let mut configured_port = String::new();
     let mut array_depth = 0i32;
 
@@ -582,8 +671,15 @@ fn inspect_existing_codex_toml_entry(
             let header = code.trim_matches(|c| c == '[' || c == ']').trim();
             in_main = header == main_bare || header == main_quoted;
             in_env = header == env_bare || header == env_quoted;
+            in_legacy_main = brand::LEGACY_SLUGS.iter().any(|slug| {
+                header == format!("mcp_servers.{slug}")
+                    || header == format!("mcp_servers.\"{slug}\"")
+            });
             if in_main {
                 found_section = true;
+            }
+            if in_legacy_main {
+                found_legacy_section = true;
             }
             continue;
         }
@@ -593,6 +689,8 @@ fn inspect_existing_codex_toml_entry(
                 let val = parse_toml_string_value(v);
                 if in_main && key == "command" {
                     cmd = val;
+                } else if in_legacy_main && key == "command" {
+                    legacy_cmd = val;
                 } else if in_env && (key == "BUGLE_PORT" || key == "COMPUTER_HUD_PORT") {
                     configured_port = val;
                 }
@@ -601,8 +699,13 @@ fn inspect_existing_codex_toml_entry(
         update_toml_array_depth(code, &mut array_depth);
     }
 
+    let has_legacy = found_legacy_section && !legacy_cmd.is_empty();
     if !found_section || cmd.is_empty() {
-        return (false, false);
+        return if has_legacy {
+            (true, true)
+        } else {
+            (false, false)
+        };
     }
 
     let expected_port = port.to_string();
@@ -610,7 +713,7 @@ fn inspect_existing_codex_toml_entry(
     let cmd_missing = binary_available
         && cmd != expected_binary_path
         && !Path::new(&cmd).is_file();
-    (true, port_mismatch || cmd_missing)
+    (true, port_mismatch || cmd_missing || has_legacy)
 }
 
 fn toml_escape_string(s: &str) -> String {
@@ -657,6 +760,9 @@ pub fn remove_codex_toml_mcp_entry(config_path: &Path) -> Result<(), String> {
     let existing = std::fs::read_to_string(config_path)
         .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
     let next = strip_codex_computer_hud_sections(&existing);
+    if next == existing {
+        return Ok(());
+    }
     atomic_write_file(config_path, next.as_bytes(), existing_perms)
 }
 
@@ -848,16 +954,30 @@ fn inspect_rule_status(rule_path: &Path, kind: RuleKind) -> (bool, bool) {
             let Ok(raw) = std::fs::read_to_string(rule_path) else {
                 return (false, false);
             };
-            let start = rule_marker_start_for(brand::MCP_SERVER_NAME);
-            let end = rule_marker_end_for(brand::MCP_SERVER_NAME);
-            let Some(start_idx) = raw.find(&start) else {
-                return (false, false);
+            let find_block = |key: &str| -> Option<&str> {
+                let start = rule_marker_start_for(key);
+                let end = rule_marker_end_for(key);
+                let start_idx = raw.find(&start)?;
+                let search_from = start_idx + start.len();
+                let rel_end = raw[search_from..].find(&end)?;
+                let end_start = search_from + rel_end;
+                let inner_start = match raw[search_from..end_start].rfind(&start) {
+                    Some(rel_inner) => search_from + rel_inner,
+                    None => start_idx,
+                };
+                Some(&raw[inner_start..end_start + end.len()])
             };
-            let Some(rel_end) = raw[start_idx..].find(&end) else {
-                return (false, false);
+            let has_legacy = brand::LEGACY_SLUGS
+                .iter()
+                .any(|slug| find_block(slug).is_some());
+            let Some(block) = find_block(brand::MCP_SERVER_NAME) else {
+                return if has_legacy {
+                    (true, true)
+                } else {
+                    (false, false)
+                };
             };
-            let block = &raw[start_idx..start_idx + rel_end + end.len()];
-            let needs_update = normalize_rule_text(block) != expected;
+            let needs_update = normalize_rule_text(block) != expected || has_legacy;
             (true, needs_update)
         }
     }
@@ -1365,6 +1485,128 @@ enabled = true
         assert!(!cleaned.contains("bugle-mcp.exe"));
         assert!(!cleaned.contains("[not-a-header]"));
         assert!(cleaned.contains("[other]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphaned_start_marker_never_eats_user_content_on_upsert_or_strip() {
+        let key = brand::MCP_SERVER_NAME;
+        let start = rule_marker_start_for(key);
+        let end = rule_marker_end_for(key);
+        let md = format!(
+            "intro\n{start}\nIMPORTANT USER NOTES\n\n{start}\nold managed body\n{end}\ntrailer\r\n"
+        );
+        let stripped = strip_fenced_markdown_block(&md);
+        assert!(
+            stripped.contains("IMPORTANT USER NOTES"),
+            "orphaned earlier start marker must not eat user notes: {stripped}"
+        );
+        assert!(stripped.contains("trailer"));
+        assert!(!stripped.contains("old managed body"));
+    }
+
+    #[test]
+    fn codex_strip_preserves_quoted_toml_headers_with_comma_or_equals() {
+        let key = brand::MCP_SERVER_NAME;
+        let raw = format!(
+            r#"[mcp_servers.{key}]
+command = "/usr/local/bin/bugle-mcp"
+
+[projects."/Users/dev/foo,bar"]
+trust_level = "trusted"
+
+[projects."/Users/dev/a=b"]
+trust_level = "untrusted"
+"#
+        );
+        let cleaned = strip_codex_computer_hud_sections(&raw);
+        assert!(!cleaned.contains("bugle-mcp"));
+        assert!(cleaned.contains(r#"[projects."/Users/dev/foo,bar"]"#));
+        assert!(cleaned.contains(r#"trust_level = "trusted""#));
+        assert!(cleaned.contains(r#"[projects."/Users/dev/a=b"]"#));
+        assert!(cleaned.contains(r#"trust_level = "untrusted""#));
+    }
+
+    #[test]
+    fn legacy_slug_detection_flags_json_toml_and_fenced_rules_for_migration() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-legacy-inspect-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let json_cfg = dir.join("mcp.json");
+        std::fs::write(
+            &json_cfg,
+            r#"{"mcpServers":{"computer-hud":{"command":"/bin/computer-hud-mcp","env":{"COMPUTER_HUD_PORT":"38421"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_existing_json_mcp_entry(&json_cfg, 38421, "/bin/bugle-mcp", false),
+            (true, true)
+        );
+
+        let toml_cfg = dir.join("config.toml");
+        std::fs::write(
+            &toml_cfg,
+            "[mcp_servers.computer-hud]\ncommand = \"/bin/computer-hud-mcp\"\n[mcp_servers.computer-hud.env]\nCOMPUTER_HUD_PORT = \"38421\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_existing_codex_toml_entry(&toml_cfg, 38421, "/bin/bugle-mcp", false),
+            (true, true)
+        );
+
+        let md_rule = dir.join("CLAUDE.md");
+        std::fs::write(
+            &md_rule,
+            "# Rules\n<!-- computer-hud-mcp:start -->\nold rule\n<!-- computer-hud-mcp:end -->\n",
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_rule_status(&md_rule, RuleKind::FencedMarkdownBlock),
+            (true, true)
+        );
+
+        // No-op remove_codex_toml_mcp_entry skips rewriting untouched files.
+        let clean_toml = dir.join("untouched.toml");
+        std::fs::write(&clean_toml, "[other]\nflag = true\n").unwrap();
+        let before_mtime = std::fs::metadata(&clean_toml).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        remove_codex_toml_mcp_entry(&clean_toml).unwrap();
+        let after_mtime = std::fs::metadata(&clean_toml).unwrap().modified().unwrap();
+        assert_eq!(before_mtime, after_mtime);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_file_preserves_dotfile_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-symlink-write-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dotfiles = dir.join("dotfiles");
+        let client_dir = dir.join("claude");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&client_dir).unwrap();
+
+        let real_file = dotfiles.join("CLAUDE.md");
+        std::fs::write(&real_file, "# Original\n").unwrap();
+        let link_path = client_dir.join("CLAUDE.md");
+        std::os::unix::fs::symlink(&real_file, &link_path).unwrap();
+
+        atomic_write_file(&link_path, b"# Updated\n", None).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "atomic_write_file must not replace dotfile symlink with a regular file"
+        );
+        assert_eq!(std::fs::read_to_string(&real_file).unwrap(), "# Updated\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

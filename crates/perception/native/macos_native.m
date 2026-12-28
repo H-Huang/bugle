@@ -718,6 +718,7 @@ static char *hud_serialize_window_entry(
     NSString *ownerName,
     NSString *winTitle,
     int32_t pid,
+    uint32_t windowId,
     int x,
     int y,
     int w,
@@ -739,6 +740,9 @@ static char *hud_serialize_window_entry(
         @"width": @(w),
         @"height": @(h)
     }];
+    if (windowId > 0) {
+        payload[@"windowId"] = @(windowId);
+    }
     if (bundleId.length > 0) {
         payload[@"bundleId"] = bundleId;
     }
@@ -837,12 +841,14 @@ char *hud_macos_focused_window(int32_t self_pid) {
         if (chosen != nil) {
             NSDictionary *bounds = chosen[(id)kCGWindowBounds];
             int32_t pid = [chosen[(id)kCGWindowOwnerPID] intValue];
+            uint32_t windowId = [chosen[(id)kCGWindowNumber] unsignedIntValue];
             NSString *ownerName = chosen[(id)kCGWindowOwnerName] ?: @"";
             NSString *winTitle = chosen[(id)kCGWindowName] ?: @"";
             return hud_serialize_window_entry(
                 ownerName,
                 winTitle,
                 pid,
+                windowId,
                 (int)[bounds[@"X"] doubleValue],
                 (int)[bounds[@"Y"] doubleValue],
                 (int)[bounds[@"Width"] doubleValue],
@@ -855,6 +861,7 @@ char *hud_macos_focused_window(int32_t self_pid) {
                 frontApp.localizedName ?: @"",
                 @"",
                 frontPid,
+                0,
                 0,
                 0,
                 0,

@@ -102,10 +102,10 @@ pub fn mask_excluded_window_rects(
         if win.width == 0 || win.height == 0 {
             continue;
         }
-        let rel_x0 = (win.x - display_x) as f64 * scale_x;
-        let rel_y0 = (win.y - display_y) as f64 * scale_y;
-        let rel_x1 = (win.x - display_x + win.width as i32) as f64 * scale_x;
-        let rel_y1 = (win.y - display_y + win.height as i32) as f64 * scale_y;
+        let rel_x0 = (win.x as i64 - display_x as i64) as f64 * scale_x;
+        let rel_y0 = (win.y as i64 - display_y as i64) as f64 * scale_y;
+        let rel_x1 = (win.x as i64 - display_x as i64 + win.width as i64) as f64 * scale_x;
+        let rel_y1 = (win.y as i64 - display_y as i64 + win.height as i64) as f64 * scale_y;
 
         let x0 = rel_x0.floor().clamp(0.0, frame_w as f64) as usize;
         let y0 = rel_y0.floor().clamp(0.0, frame_h as f64) as usize;
@@ -526,10 +526,15 @@ fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private_bytes_inner(path: &Path, bytes: &[u8], create_new: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -545,6 +550,14 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_private_bytes_inner(path, bytes, false)
+}
+
+fn write_private_new_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_private_bytes_inner(path, bytes, true)
+}
+
 impl DefaultScreenCapturer {
     pub fn new(snapshot_dir: PathBuf) -> Self {
         Self {
@@ -558,9 +571,10 @@ impl DefaultScreenCapturer {
             tracing::warn!(%err, "failed to create snapshot directory");
             return None;
         }
-        let filename = format!("snap-{}.jpg", chrono::Utc::now().timestamp_millis());
+        let seq = SNAPSHOT_SAVE_COUNT.fetch_add(1, Ordering::Relaxed);
+        let filename = format!("snap-{}-{seq}.jpg", chrono::Utc::now().timestamp_millis());
         let path = self.snapshot_dir.join(filename);
-        if let Err(err) = write_private_bytes(&path, bytes) {
+        if let Err(err) = write_private_new_bytes(&path, bytes) {
             tracing::warn!(%err, "failed to persist screenshot");
             return None;
         }
@@ -575,10 +589,7 @@ impl DefaultScreenCapturer {
         if linked.is_ok() && std::fs::rename(&latest_tmp, &latest).is_err() {
             let _ = std::fs::remove_file(&latest_tmp);
         }
-        if SNAPSHOT_SAVE_COUNT
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(16)
-        {
+        if seq.is_multiple_of(16) {
             prune_old_files(&self.snapshot_dir, self.max_saved_files);
         }
         Some(path.to_string_lossy().into_owned())
@@ -2387,5 +2398,38 @@ mod tests {
                 px[2]
             );
         }
+    }
+
+    #[test]
+    fn mask_excluded_window_rects_avoids_i32_overflow() {
+        let mut pixels = vec![255u8; 4 * 4 * 4];
+        let excluded = [ExcludedWindow {
+            window_id: 99,
+            x: i32::MAX - 10,
+            y: 0,
+            width: 500,
+            height: 4,
+        }];
+        mask_excluded_window_rects(&mut pixels, 4, 4, 16, i32::MAX - 10, 0, 4, 4, &excluded);
+        assert_eq!(&pixels[0..4], &[18, 18, 22, 255]);
+    }
+
+    #[test]
+    fn save_snapshot_rapid_same_ms_calls_produce_unique_files_without_truncating_latest() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-snap-unique-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let capturer = DefaultScreenCapturer::new(dir.clone());
+        let p1 = capturer.save_snapshot(b"frame-one-bytes").unwrap();
+        let p2 = capturer.save_snapshot(b"frame-two-bytes").unwrap();
+        assert_ne!(p1, p2, "rapid snapshots must not collide on filename");
+        assert_eq!(std::fs::read(&p1).unwrap(), b"frame-one-bytes");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"frame-two-bytes");
+        assert_eq!(
+            std::fs::read(dir.join("latest.jpg")).unwrap(),
+            b"frame-two-bytes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
