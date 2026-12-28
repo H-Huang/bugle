@@ -23,8 +23,8 @@ Low-memory mode is **enabled by default** (`--memory-mode low`):
 - **Runtime OOM backoff**: automatically halves `batch_size` and doubles `grad_accum_steps` on OOM instead of crashing.
 - **Non-disruptive background worker** (`whisper-lora background`):
   - Runs at lowest CPU/IO priority (`nice 19`, `ProcessType=Background`, capped MPS memory fraction `0.45`, 60 ms inter-step GPU yields).
-  - Requires AC power, user idle time (`--min-idle-secs`), quiet Computer HUD dictation files (`--min-quiet-hud-secs`), and a minimum new-clip delta (`+25` total or `+5` gold) before starting.
-  - **Live dictation yield**: checks between batches if Computer HUD recorded new dictation (or unplugged AC power) and immediately aborts and frees GPU/RAM so dictation is never disrupted.
+  - Requires AC power, user idle time (`--min-idle-secs`), quiet Bugle dictation files (`--min-quiet-hud-secs`), and a minimum new-clip delta (`+25` total or `+5` gold) before starting.
+  - **Live dictation yield**: checks between batches if Bugle recorded new dictation (or unplugged AC power) and immediately aborts and frees GPU/RAM so dictation is never disrupted.
   - **Zero resident daemon**: when scheduled via macOS `launchd`, it wakes periodically, checks conditions in ~30 ms, and exits immediately if nothing needs training.
 
 ## Quickstart (using `uv`)
@@ -33,7 +33,7 @@ Low-memory mode is **enabled by default** (`--memory-mode low`):
 cd tools/whisper-lora
 uv sync --extra dev
 
-# 1. Inspect your local Computer HUD dataset, host RAM, & recommended tier
+# 1. Inspect your local Bugle dataset, host RAM, & recommended tier
 uv run whisper-lora inspect
 uv run whisper-lora inspect --include-dev-recorder
 
@@ -54,7 +54,7 @@ uv run whisper-lora eval --adapter-dir runs/my-small-en/adapter --val-manifest r
 uv run whisper-lora export --adapter-dir runs/my-small-en/adapter --output runs/my-small-en/ggml-small.en-personal.bin
 ```
 
-> **Tip:** Point `stt.whisperModelPath` to the promoted `.bin` file (`~/Library/Caches/computer-hud/whisper-lora/models/ggml-personal-whisper.bin`). If you have `whisper-quantize` on `PATH`, pass `--quantize q5_1` to shrink the f16 `.bin` (~488 MB) down to ~181 MB.
+> **Tip:** Point `stt.whisperModelPath` to the promoted `.bin` file (`~/Library/Caches/bugle/whisper-lora/models/ggml-personal-whisper.bin`). If you have `whisper-quantize` on `PATH`, pass `--quantize q5_1` to shrink the f16 `.bin` (~488 MB) down to ~181 MB.
 
 ## Running tests
 

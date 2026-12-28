@@ -2,7 +2,7 @@
 
 Supports automatic low-memory mode (bfloat16/float16 frozen base + fp32 LoRA +
 activation checkpointing + batch_size=1/grad_accum=8), runtime OOM backoff, and
-non-disruptive background yielding so Computer HUD stays responsive.
+non-disruptive background yielding so Bugle stays responsive.
 """
 
 from __future__ import annotations

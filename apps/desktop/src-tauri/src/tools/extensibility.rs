@@ -20,7 +20,7 @@ use std::sync::Arc;
 use tauri::State;
 use uuid::Uuid;
 
-/// Default user-writable tools directory (`<config_dir>/computer-hud/tools`).
+/// Default user-writable tools directory (`<config_dir>/bugle/tools`).
 pub fn default_tools_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)

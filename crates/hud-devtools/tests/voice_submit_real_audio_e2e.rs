@@ -1163,7 +1163,7 @@ async fn multi_voice_real_audio_submit_live_models() {
 
 /// Optional local-only macOS extended accent sweep (`#[ignore]`, never commits audio to git):
 /// Synthesizes Indian (`Rishi`), Australian (`Karen`), Irish (`Moira`), South African (`Tessa`),
-/// British (`Daniel`), and US (`Samantha`) voices into the gitignored cache dir (`~/Library/Caches/computer-hud/test-fixtures/synth/`)
+/// British (`Daniel`), and US (`Samantha`) voices into the gitignored cache dir (`~/Library/Caches/bugle/test-fixtures/synth/`)
 /// and verifies live Whisper + Smart Turn ONNX + keyword-strip submission end-to-end.
 #[cfg(target_os = "macos")]
 #[tokio::test]
