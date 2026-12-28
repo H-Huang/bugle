@@ -291,14 +291,19 @@ interface Props {
   streaming?: boolean;
 }
 
+// Cross-block CommonMark constructs whose references may live in a different block
+// than their usage (reference link definitions `[id]: url` and GFM footnotes `[^id]: ...`).
+const CROSS_BLOCK_MARKDOWN_RE = /^ {0,3}\[\^?[^\]]+\]:/m;
+
 export const MarkdownContent = memo(function MarkdownContent({
   markdown,
   streaming = false,
 }: Props) {
   const blocks = useMemo(() => {
-    // Completed cards always render in a single ReactMarkdown pass so CommonMark
-    // reference links, footnotes, and multi-paragraph lists render with 100% fidelity.
-    if (!streaming) {
+    // Only collapse back to a single ReactMarkdown pass on completion when the document
+    // contains cross-block reference links or footnotes; otherwise keep the split blocks
+    // so stream completion doesn't unmount, re-parse, and re-highlight every CodeBlock.
+    if (!streaming && CROSS_BLOCK_MARKDOWN_RE.test(markdown)) {
       return [markdown];
     }
     return splitMarkdownBlocks(markdown);
