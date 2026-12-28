@@ -7,13 +7,35 @@ import GhostCursorCore
 struct AXControl {
     let role: String
     let label: String
+    let value: String?
     let bounds: CGRect       // Quartz top-left logical coordinates
     let enabled: Bool
     let supportsPress: Bool
+    let secure: Bool
     let element: AXUIElement
 
     var center: CGPoint {
         CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    func toPayload(windowBounds: CGRect) -> GhostAxControlPayload {
+        let id = ControlFingerprint.make(
+            role: role,
+            label: label,
+            bounds: bounds,
+            windowBounds: windowBounds
+        )
+        return GhostAxControlPayload(
+            id: id,
+            role: role,
+            label: label,
+            value: secure ? nil : value,
+            bounds: GhostRectPayload(bounds),
+            enabled: enabled,
+            supportsPress: secure ? false : supportsPress,
+            risky: TargetMatcher.isRiskyLabel(label),
+            secure: secure
+        )
     }
 }
 
@@ -39,7 +61,8 @@ enum AXEngine {
         "AXLink",
         "AXComboBox",
         "AXSearchField",
-        "AXTextField"
+        "AXTextField",
+        "AXSecureTextField"
     ]
 
     static func isTrusted() -> Bool {
@@ -117,26 +140,31 @@ enum AXEngine {
         var queue: [(AXUIElement, Int)] = [(target.windowElement, 0)]
         var visited = 0
         var head = 0
+        let limit = max(1, min(maxNodes, 2000))
 
-        while head < queue.count && visited < maxNodes {
+        while head < queue.count && visited < limit {
             let (node, depth) = queue[head]
             head += 1
             visited += 1
 
             let role = copyStringAttr(node, kAXRoleAttribute as CFString) ?? ""
             if clickableRoles.contains(role), let rect = copyRect(node), rect.width >= 4, rect.height >= 4 {
-                let label = primaryLabel(for: node)
-                if !label.isEmpty {
+                let secure = TargetMatcher.isForbiddenRole(role)
+                let label = primaryLabel(for: node, secure: secure)
+                if !label.isEmpty || secure {
                     let enabled = copyBoolAttr(node, kAXEnabledAttribute as CFString) ?? true
-                    let actions = copyActionNames(node)
-                    let supportsPress = actions.contains(kAXPressAction as String)
+                    let actions = secure ? [] : copyActionNames(node)
+                    let supportsPress = !secure && actions.contains(kAXPressAction as String)
+                    let value = secure ? nil : safeValueAttr(for: node, role: role)
                     results.append(
                         AXControl(
                             role: role,
-                            label: label,
+                            label: label.isEmpty ? "Secure field" : label,
+                            value: value,
                             bounds: rect,
                             enabled: enabled,
                             supportsPress: supportsPress,
+                            secure: secure,
                             element: node
                         )
                     )
@@ -151,6 +179,53 @@ enum AXEngine {
         }
 
         return results
+    }
+
+    /// Capture a full structured Accessibility snapshot for pre/post diffing.
+    static func snapshotWindow(in target: TargetAppWindow, maxNodes: Int = 550) -> GhostAxSnapshotPayload {
+        let controls = listControls(in: target, maxNodes: maxNodes)
+        let focusedPayload = inspectFocusedControl(pid: target.pid, windowBounds: target.windowBounds)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        return GhostAxSnapshotPayload(
+            pid: target.pid,
+            appName: target.appName,
+            windowTitle: target.windowTitle,
+            windowBounds: GhostRectPayload(target.windowBounds),
+            focusedControl: focusedPayload,
+            controls: controls.map { $0.toPayload(windowBounds: target.windowBounds) },
+            capturedAtMs: nowMs
+        )
+    }
+
+    private static func inspectFocusedControl(pid: pid_t, windowBounds: CGRect) -> GhostAxControlPayload? {
+        let axApp = AXUIElementCreateApplication(pid)
+        var focusedObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            axApp,
+            kAXFocusedUIElementAttribute as CFString,
+            &focusedObj
+        ) == .success, let obj = focusedObj else {
+            return nil
+        }
+        let node = (obj as! AXUIElement)
+        let role = copyStringAttr(node, kAXRoleAttribute as CFString) ?? ""
+        guard !role.isEmpty, let rect = copyRect(node) else { return nil }
+        let secure = TargetMatcher.isForbiddenRole(role)
+        let label = primaryLabel(for: node, secure: secure)
+        let enabled = copyBoolAttr(node, kAXEnabledAttribute as CFString) ?? true
+        let supportsPress = !secure && copyActionNames(node).contains(kAXPressAction as String)
+        let value = secure ? nil : safeValueAttr(for: node, role: role)
+        let ctrl = AXControl(
+            role: role,
+            label: label.isEmpty ? role : label,
+            value: value,
+            bounds: rect,
+            enabled: enabled,
+            supportsPress: supportsPress,
+            secure: secure,
+            element: node
+        )
+        return ctrl.toPayload(windowBounds: windowBounds)
     }
 
     /// Rank controls against a natural-language query (prioritizing enabled clickable buttons).
@@ -184,9 +259,35 @@ enum AXEngine {
         return ranked.map { ($0.0, min(1.0, $0.1)) }
     }
 
+    /// Re-verify role, label, enabled state, and bounds immediately before calling `AXPress`
+    /// to guard against TOCTOU layout shifts, modals, or replaced controls.
+    static func verifyNotDrifted(_ control: AXControl, maxDriftPt: CGFloat = 24.0) -> Bool {
+        guard let role = copyStringAttr(control.element, kAXRoleAttribute as CFString),
+              role == control.role else {
+            return false
+        }
+        if TargetMatcher.isForbiddenRole(role) {
+            return false
+        }
+        let enabled = copyBoolAttr(control.element, kAXEnabledAttribute as CFString) ?? true
+        guard enabled else { return false }
+
+        let currentLabel = primaryLabel(for: control.element, secure: false)
+        if TargetMatcher.normalize(currentLabel) != TargetMatcher.normalize(control.label) {
+            return false
+        }
+        guard let rect = copyRect(control.element), rect.width >= 4, rect.height >= 4 else {
+            return false
+        }
+        let currentCenter = CGPoint(x: rect.midX, y: rect.midY)
+        let drift = hypot(currentCenter.x - control.center.x, currentCenter.y - control.center.y)
+        return drift <= maxDriftPt
+    }
+
     /// Trigger a true background click via `AXUIElementPerformAction(kAXPressAction)` —
     /// never moves the user's physical mouse pointer or steals window focus.
     static func performBackgroundPress(_ control: AXControl) -> Bool {
+        guard !control.secure else { return false }
         let status = AXUIElementPerformAction(control.element, kAXPressAction as CFString)
         return status == .success
     }
@@ -242,6 +343,26 @@ enum AXEngine {
         return (v as? NSNumber)?.boolValue
     }
 
+    private static func safeValueAttr(for el: AXUIElement, role: String) -> String? {
+        if TargetMatcher.isForbiddenRole(role) {
+            return nil
+        }
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &raw) == .success,
+              let v = raw else {
+            return nil
+        }
+        if let s = v as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return nil }
+            return trimmed.count > 120 ? String(trimmed.prefix(120)) : trimmed
+        }
+        if let n = v as? NSNumber {
+            return n.stringValue
+        }
+        return nil
+    }
+
     private static func copyActionNames(_ el: AXUIElement) -> [String] {
         var names: CFArray?
         guard AXUIElementCopyActionNames(el, &names) == .success, let arr = names as? [String] else {
@@ -281,13 +402,16 @@ enum AXEngine {
         return CGRect(origin: pt, size: sz)
     }
 
-    private static func primaryLabel(for el: AXUIElement) -> String {
-        for attr in [
+    private static func primaryLabel(for el: AXUIElement, secure: Bool) -> String {
+        var attrs: [CFString] = [
             kAXTitleAttribute as CFString,
             kAXDescriptionAttribute as CFString,
-            kAXHelpAttribute as CFString,
-            kAXValueAttribute as CFString
-        ] {
+            kAXHelpAttribute as CFString
+        ]
+        if !secure {
+            attrs.append(kAXValueAttribute as CFString)
+        }
+        for attr in attrs {
             if let s = copyStringAttr(el, attr), s.count <= 120 {
                 return s
             }
