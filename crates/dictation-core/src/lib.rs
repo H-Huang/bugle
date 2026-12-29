@@ -40,7 +40,8 @@ pub use session::{
     SWITCH_GESTURE_GRACE_MS,
 };
 pub use text_pipeline::{
-    extract_canonical_terms, format_send_keyword_options, is_common_english_word,
+    extract_canonical_terms, extract_focused_correction_window, extract_safe_correction_aliases,
+    format_send_keyword_options, is_common_english_word, is_safe_learned_alias,
     match_trailing_send_keyword, parse_vocabulary_entry, primary_send_keyword, remove_filler_words,
     DictationTextPipeline, TrailingKeywordMatch, VocabEntry,
 };

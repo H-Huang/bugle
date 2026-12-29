@@ -407,6 +407,73 @@ export interface SavedDashcamClip {
   frameCount: number;
 }
 
+export type TranscriptSessionSourceKind =
+  | "meeting"
+  | "video"
+  | "media"
+  | "recording";
+
+export type TranscriptSessionCutoffReason =
+  | "active"
+  | "mediaSwitch"
+  | "meetingEnded"
+  | "silenceGap"
+  | "stopped"
+  | "manual";
+
+export type TranscriptSessionChangeKind =
+  | "started"
+  | "resumed"
+  | "sealed"
+  | "updated"
+  | "renamed"
+  | "merged"
+  | "deleted";
+
+export interface TranscriptSessionFlag {
+  speakerLabel: string;
+  text: string;
+  isPhrase?: boolean;
+  timestampMs?: number | null;
+}
+
+export interface TranscriptSessionPageContext {
+  appName: string;
+  windowTitle: string;
+  url?: string | null;
+  capturedAt?: string | null;
+  text: string;
+}
+
+export interface TranscriptSessionSummary {
+  id: string;
+  title: string;
+  sourceKind: TranscriptSessionSourceKind;
+  sourceKey?: string | null;
+  sourceUrl?: string | null;
+  contextLabel?: string | null;
+  startedAtMs: number;
+  endedAtMs: number;
+  durationSecs: number;
+  segmentCount: number;
+  wordCount: number;
+  speakers: string[];
+  previewText: string;
+  cutoffReason: TranscriptSessionCutoffReason;
+  isActive: boolean;
+  resumedCount: number;
+  markdownFileName?: string | null;
+  markdownPath?: string | null;
+}
+
+export interface TranscriptSessionDetail {
+  summary: TranscriptSessionSummary;
+  segments: TranscriptSegment[];
+  resumeMarkersMs: number[];
+  flaggedExcerpts: TranscriptSessionFlag[];
+  pageContexts: TranscriptSessionPageContext[];
+}
+
 export type HudScenario = "general" | "coding" | "meeting";
 
 export type VoiceHotkeyAction =
@@ -481,6 +548,10 @@ export interface HotkeyConfig {
   flagIssue?: string;
   toggleStealth?: string;
   toggleVoiceMute?: string;
+  nextAttentionItem?: string;
+  toggleAutoNext?: string;
+  toggleQueue?: string;
+  focusHud?: string;
 }
 
 export interface StealthVerification {
@@ -685,8 +756,10 @@ export interface AppSettings {
   enabledAdapters?: string[];
   approvedAdapterHashes?: Record<string, string>;
   disabledAdapters?: string[];
+  attentionAutoNextDisabledApps?: string[];
   inputContextMode?: InputContextMode;
   showContextSwitchesInActivityLog?: boolean;
+  localChatbotEnabled?: boolean;
   lastHudMode?: "input" | "ask" | "call" | null;
   onboardingCompleted?: boolean;
   speakAgentReplies?: boolean;
@@ -705,6 +778,23 @@ export interface GhostCursorSettings {
   previewOnly: boolean;
   allowlistOnly: boolean;
   allowedApps: string[];
+}
+
+export interface AppResourceUsage {
+  mainPid: number;
+  mainCpuPercent: number;
+  mainRssBytes: number;
+  llmWorkerRunning: boolean;
+  llmWorkerPid?: number | null;
+  llmLoadedModel?: string | null;
+  llmCpuPercent: number;
+  llmRssBytes: number;
+  llmIdleSecs?: number | null;
+  loadedWhisperModels: string[];
+  hotMomentCount: number;
+  hotMomentBytes: number;
+  totalCpuPercent: number;
+  totalRssBytes: number;
 }
 
 export type UpdateChannel = "stable" | "beta" | "nightly";
@@ -867,6 +957,74 @@ export interface AgentBriefSummary {
   screenshotPath?: string | null;
 }
 
+export type AttentionPriority = "blocked" | "urgent" | "ready" | "info";
+
+export type AttentionFocusTarget =
+  | { kind: "openUrl"; url: string }
+  | {
+      kind: "focusWindow";
+      appName: string;
+      pid?: number | null;
+      windowTitleContains?: string | null;
+    }
+  | {
+      kind: "adapterTarget";
+      adapterId: string;
+      payload?: Record<string, unknown>;
+    };
+
+export interface AttentionAutoResolve {
+  contextKeyPrefix?: string | null;
+  urlPrefix?: string | null;
+  appName?: string | null;
+  windowTitleContains?: string | null;
+}
+
+export interface AttentionItem {
+  id: string;
+  dedupeKey: string;
+  sourceId: string;
+  sourceLabel: string;
+  priority: AttentionPriority;
+  reason: string;
+  title: string;
+  subtitle?: string | null;
+  preview: string;
+  focusTarget: AttentionFocusTarget;
+  autoResolve?: AttentionAutoResolve | null;
+  snoozedUntil?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt?: string | null;
+}
+
+export interface PushAttentionItemRequest {
+  dedupeKey?: string | null;
+  sourceId?: string | null;
+  sourceLabel?: string | null;
+  priority?: AttentionPriority;
+  reason?: string | null;
+  title: string;
+  subtitle?: string | null;
+  preview?: string;
+  focusTarget: AttentionFocusTarget;
+  autoResolve?: AttentionAutoResolve | null;
+  ttlSecs?: number | null;
+}
+
+export interface AttentionQueueSnapshot {
+  items: AttentionItem[];
+  totalCount: number;
+  snoozedCount: number;
+  activeWatches: number;
+  flowAutoAdvance?: boolean;
+  flowAutoAdvanceApp?: string | null;
+  flowAutoAdvanceDisabledApps?: string[];
+  lastAutoAdvancedTitle?: string | null;
+  lastAutoAdvanceWasAutomatic?: boolean;
+  lastFlowToggleNotice?: string | null;
+}
+
 export interface BootstrapState {
   settings: AppSettings;
   permissions: PermissionStatus;
@@ -877,6 +1035,8 @@ export interface BootstrapState {
   focusedWindowRedacted?: boolean;
   focusedWindowRedactionReason?: string | null;
   recentTranscripts: TranscriptSegment[];
+  activeTranscriptSession?: TranscriptSessionSummary | null;
+  activeResumeMarkersMs?: number[];
   callActive: boolean;
   callMicActive: boolean;
   callAutoAnswer: boolean;
@@ -887,6 +1047,7 @@ export interface BootstrapState {
   dashcamStatus?: DashcamStatus | null;
   toolRoute?: ToolRouteState | null;
   alwaysOnVoice?: AlwaysOnVoiceStatus | null;
+  attentionQueue?: AttentionQueueSnapshot | null;
 }
 
 export interface SaveTranscriptSectionInput {
@@ -1118,6 +1279,15 @@ export type HudEvent =
       type: "shortcutHintsToggled";
     }
   | {
+      type: "transcriptToggled";
+    }
+  | {
+      type: "attentionQueueToggled";
+    }
+  | {
+      type: "hudFocused";
+    }
+  | {
       type: "focusedWindowChanged";
       data: {
         window: ActiveWindowInfo;
@@ -1170,6 +1340,20 @@ export type HudEvent =
       data: {
         speaking: boolean;
         cardId?: string | null;
+      };
+    }
+  | {
+      type: "attentionQueueUpdated";
+      data: AttentionQueueSnapshot;
+    }
+  | {
+      type: "transcriptSessionChanged";
+      data: {
+        kind: TranscriptSessionChangeKind;
+        activeSession?: TranscriptSessionSummary | null;
+        sealedSession?: TranscriptSessionSummary | null;
+        liveSegments?: TranscriptSegment[] | null;
+        resumeMarkersMs?: number[] | null;
       };
     };
 
@@ -1427,12 +1611,31 @@ export interface MyDataTimelineItem {
 export interface MemoryDbTableCounts {
   snapshots: number;
   transcripts: number;
+  transcriptSessions?: number;
   clips: number;
   devUtterances: number;
   devFrictionSignals: number;
   devFlags: number;
+  shortcutUsageEvents?: number;
   workEpisodes: number;
   workEvents: number;
+}
+
+export interface ShortcutUsageBucketStats {
+  actionId: string;
+  shortcut: string;
+  triggerKind: "global_hotkey" | "leader_key" | "hud_local" | string;
+  keyCount: number;
+  count: number;
+  share: number;
+  lastUsedMs: number;
+  highKeyCountCandidate: boolean;
+}
+
+export interface ShortcutUsageAnalyticsSummary {
+  sinceDays: number;
+  totalEvents: number;
+  byAction: ShortcutUsageBucketStats[];
 }
 
 export interface DevFrictionBucketStats {
@@ -1484,16 +1687,19 @@ export interface MyDataTelemetryAnalytics {
   dbPath: string;
   tableCounts: MemoryDbTableCounts;
   analytics: DevFrictionAnalyticsSummary;
+  shortcutUsage?: ShortcutUsageAnalyticsSummary;
 }
 
 export type MyDataDbTableName =
   | "dev_friction_signals"
   | "dev_utterances"
   | "dev_flags"
+  | "shortcut_usage_events"
   | "work_episodes"
   | "work_events"
   | "snapshots"
   | "transcripts"
+  | "transcript_sessions"
   | "clips";
 
 export interface MyDataTableRow {

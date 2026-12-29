@@ -54,6 +54,12 @@ pub fn is_noise_learned_term(term: &str) -> bool {
     if trimmed.contains('\'') || is_spelled_out_letters(trimmed) || looks_like_hex_or_numeric_noise(trimmed) {
         return true;
     }
+    // Plain 2-3 letter all-lowercase ASCII words ("ran", "add", "met", "won") are overwhelmingly
+    // everyday English words rather than domain jargon; keep acronyms ("GPU", "CLI"), digits
+    // ("k8s", "v2"), and capitalized/longer terms ("Qwen", "worktree", "kubectl").
+    if trimmed.len() <= 3 && trimmed.chars().all(|c| c.is_ascii_lowercase()) {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     is_stopword(&lower) || dictation_core::is_common_english_word(&lower)
 }
@@ -309,26 +315,63 @@ pub fn extract_rare_spoken_terms(text: &str) -> Vec<String> {
     out
 }
 
-/// Extracts words introduced or changed when a user manually edits a dictated transcript
+/// Extracts words introduced or corrected when a user manually edits a dictated transcript
 /// via the inline Fix control, so those target terms are immediately added to personal vocabulary.
+///
+/// Compares token **frequencies** (not just set membership) so fixing one misheard occurrence of
+/// a term that already appeared correctly elsewhere in the same utterance (e.g. `"Goodlam ...
+/// GitLab"` -> `"Gitlab ... GitLab"`) still promotes the term — preferring the richest casing
+/// present in `corrected_text` (`"GitLab"`). Also captures explicit CamelCase/acronym casing
+/// fixes (`"gitlab"` -> `"GitLab"`, `"gpu"` -> `"GPU"`).
 pub fn extract_correction_new_terms(raw_text: &str, corrected_text: &str) -> Vec<String> {
-    let raw_words: HashSet<String> = raw_text
-        .split_whitespace()
-        .filter_map(clean_candidate_token)
-        .map(|w| w.to_ascii_lowercase())
-        .collect();
+    let mut raw_counts: HashMap<String, usize> = HashMap::new();
+    let mut raw_exact: HashSet<&str> = HashSet::new();
+    for raw in raw_text.split_whitespace() {
+        if let Some(tok) = clean_candidate_token(raw) {
+            *raw_counts.entry(tok.to_ascii_lowercase()).or_insert(0) += 1;
+            raw_exact.insert(tok);
+        }
+    }
 
-    let mut added = Vec::new();
-    let mut seen = HashSet::new();
+    let mut corrected_counts: HashMap<String, usize> = HashMap::new();
+    let mut best_form: HashMap<String, &str> = HashMap::new();
+    let mut ordered_lowers: Vec<String> = Vec::new();
     for raw in corrected_text.split_whitespace() {
         let Some(tok) = clean_candidate_token(raw) else {
             continue;
         };
         let lower = tok.to_ascii_lowercase();
-        if lower.len() < 2 || is_stopword(&lower) || raw_words.contains(&lower) {
+        let entry = corrected_counts.entry(lower.clone()).or_insert(0);
+        if *entry == 0 {
+            ordered_lowers.push(lower.clone());
+        }
+        *entry += 1;
+        best_form
+            .entry(lower)
+            .and_modify(|prev| {
+                let prev_up = prev.chars().filter(|c| c.is_ascii_uppercase()).count();
+                let curr_up = tok.chars().filter(|c| c.is_ascii_uppercase()).count();
+                if curr_up > prev_up {
+                    *prev = tok;
+                }
+            })
+            .or_insert(tok);
+    }
+
+    let mut added = Vec::new();
+    for lower in ordered_lowers {
+        if lower.len() < 2 {
             continue;
         }
-        if seen.insert(lower) {
+        let tok = best_form[&lower];
+        if is_noise_learned_term(tok) {
+            continue;
+        }
+        let raw_n = raw_counts.get(&lower).copied().unwrap_or(0);
+        let corr_n = corrected_counts.get(&lower).copied().unwrap_or(0);
+        let has_distinctive_casing = tok.chars().skip(1).any(|c| c.is_ascii_uppercase());
+        let casing_upgraded = has_distinctive_casing && !raw_exact.contains(tok);
+        if corr_n > raw_n || casing_upgraded {
             added.push(tok.to_string());
         }
     }
@@ -546,6 +589,48 @@ mod tests {
             "update the kubectl config",
         );
         assert_eq!(added, vec!["kubectl".to_string()]);
+
+        // Common everyday English typo fixes must never pollute learned-vocab.json.
+        assert!(extract_correction_new_terms(
+            "I just read it. Did I do anything?",
+            "I just ran it. Did I do anything?",
+        )
+        .is_empty());
+
+        // Mixed edit keeps rare/domain terms ("worktree", "Qwen") while skipping common words ("add").
+        assert_eq!(
+            extract_correction_new_terms(
+                "What does this work for you?",
+                "What does this worktree add?",
+            ),
+            vec!["worktree".to_string()]
+        );
+        assert_eq!(
+            extract_correction_new_terms(
+                "I'm talking about the Quan 2.5.",
+                "I'm talking about the Qwen 2.5.",
+            ),
+            vec!["Qwen".to_string()]
+        );
+        // Uppercase acronyms and alphanumeric short tokens still pass.
+        assert_eq!(
+            extract_correction_new_terms("check the cpu on kate", "check the GPU on k8s"),
+            vec!["GPU".to_string(), "k8s".to_string()]
+        );
+        // Fixing one misheard occurrence of a term that already appeared correctly in another
+        // sentence of the same utterance still promotes the term (preferring CamelCase "GitLab").
+        assert_eq!(
+            extract_correction_new_terms(
+                "So we're able to run a DD Ray job in Goodlam. I thought this didn't work in GitLab.",
+                "So we're able to run a DD Ray job in Gitlab. I thought this didn't work in GitLab.",
+            ),
+            vec!["GitLab".to_string()]
+        );
+        // Explicit CamelCase / acronym casing upgrade is also learned.
+        assert_eq!(
+            extract_correction_new_terms("deploy to gitlab", "deploy to GitLab"),
+            vec!["GitLab".to_string()]
+        );
     }
 
     #[test]

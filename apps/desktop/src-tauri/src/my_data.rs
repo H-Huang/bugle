@@ -62,6 +62,8 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         .collect();
 
     let dashcam_bytes = dir_size_bytes(&dashcam_dir);
+    let (transcript_session_count, transcript_session_bytes) = state.store.transcript_sessions_stats();
+    let memory_db_path = dashcam_dir.join("memory.db");
     let activity_bytes = dir_size_bytes(&activity_path) + dir_size_bytes(&activity_rotated_path);
     let activity_count =
         count_non_empty_lines(&activity_path) + count_non_empty_lines(&activity_rotated_path);
@@ -100,6 +102,21 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
                 dashcam_cfg.retention_hours,
                 dashcam_cfg.text_retention_days,
                 dashcam_cfg.max_disk_mb
+            ),
+        },
+        DataStoreSummary {
+            id: "transcriptSessions".to_string(),
+            label: "Saved Transcript History".to_string(),
+            description: "Auto-saved meeting, video, and recording transcripts stored in Bugle's app database (text-only on disk; Markdown exports happen only on demand).".to_string(),
+            item_count: transcript_session_count,
+            size_bytes: transcript_session_bytes,
+            path: memory_db_path.to_string_lossy().to_string(),
+            used_for_local_training: false,
+            retention_note: format!(
+                "{}d · up to {} sessions / {} MB cap",
+                context_engine::DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS,
+                context_engine::DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
+                context_engine::DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES / (1024 * 1024)
             ),
         },
         DataStoreSummary {
@@ -147,7 +164,12 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         },
     ];
 
-    let total_bytes = stores.iter().map(|s| s.size_bytes).sum();
+    // `transcriptSessions` lives inside `dashcam/memory.db`, which is already included in `dashcam_bytes`.
+    let total_bytes = stores
+        .iter()
+        .filter(|s| s.id != "transcriptSessions")
+        .map(|s| s.size_bytes)
+        .sum();
 
     let personalization = PersonalizationProfileSummary {
         voice_collection_enabled: stt_cfg.data_collection.mode == VoiceDataCollectionMode::LocalOnly,
@@ -295,6 +317,16 @@ pub async fn clear_my_data_store(
                 st.store.clear_all_unpinned();
                 let _ = crate::dashcam::emit_dashcam_status(&st);
             }
+            "transcriptSessions" => {
+                st.store.clear_all_transcript_sessions();
+                let _ = st.events_tx.send(shared_types::HudEvent::TranscriptSessionChanged {
+                    kind: shared_types::TranscriptSessionChangeKind::Deleted,
+                    active_session: None,
+                    sealed_session: None,
+                    live_segments: Some(Vec::new()),
+                    resume_markers_ms: Some(Vec::new()),
+                });
+            }
             "voiceDataset" => {
                 st.voice_dataset
                     .clear_dataset()
@@ -389,6 +421,7 @@ pub struct MyDataTelemetryAnalytics {
     pub db_path: String,
     pub table_counts: context_engine::MemoryDbTableCounts,
     pub analytics: context_engine::DevFrictionAnalyticsSummary,
+    pub shortcut_usage: context_engine::ShortcutUsageAnalyticsSummary,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -469,14 +502,72 @@ pub async fn get_my_data_friction_analytics(
             .store
             .query_dev_friction_analytics(days, recent)
             .map_err(|e| format!("failed to query friction analytics: {e}"))?;
+        let shortcut_usage = st
+            .store
+            .query_shortcut_usage_analytics(days, 25)
+            .unwrap_or_default();
         Ok(MyDataTelemetryAnalytics {
             db_path: memory_db_path_for(&st).to_string_lossy().to_string(),
             table_counts,
             analytics,
+            shortcut_usage,
         })
     })
     .await
     .map_err(|e| format!("friction analytics worker error: {e}"))?
+}
+
+/// Non-blocking local shortcut usage telemetry writer (zero user text / window titles — only
+/// action id, trigger kind, shortcut binding, key count, and app name).
+pub(crate) fn record_shortcut_usage_event_bg(
+    state: &AppState,
+    action_id: &str,
+    trigger_kind: &str,
+    shortcut: &str,
+) {
+    let action_id = action_id.trim();
+    let shortcut = shortcut.trim();
+    if action_id.is_empty() || shortcut.is_empty() {
+        return;
+    }
+    let normalized_kind = match trigger_kind.trim() {
+        "global_hotkey" => "global_hotkey",
+        "leader_key" => "leader_key",
+        "hud_local" => "hud_local",
+        _ => "global_hotkey",
+    };
+    let app_name = state
+        .focused_window
+        .read()
+        .as_ref()
+        .map(|w| w.app_name.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let row = context_engine::ShortcutUsageEventRow {
+        id: uuid::Uuid::new_v4().to_string(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+        action_id: action_id.to_string(),
+        trigger_kind: normalized_kind.to_string(),
+        shortcut: shortcut.to_string(),
+        key_count: context_engine::count_shortcut_keys(shortcut),
+        app_name,
+    };
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = store.insert_shortcut_usage_event(&row) {
+            tracing::debug!(%err, "failed to insert shortcut_usage_events row");
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn record_shortcut_usage(
+    state: State<'_, AppState>,
+    action_id: String,
+    trigger_kind: String,
+    shortcut: String,
+) -> Result<(), String> {
+    record_shortcut_usage_event_bg(state.inner(), &action_id, &trigger_kind, &shortcut);
+    Ok(())
 }
 
 #[tauri::command]
@@ -618,6 +709,41 @@ pub async fn query_my_data_db_table(
                     .collect();
                 (counts.dev_flags, rows)
             }
+            "shortcut_usage_events" => {
+                let items = st
+                    .store
+                    .list_shortcut_usage_events(q, limit)
+                    .map_err(|e| format!("failed to query shortcut_usage_events: {e}"))?;
+                let rows = items
+                    .into_iter()
+                    .map(|row| {
+                        let mut meta = vec![
+                            row.shortcut.clone(),
+                            format!(
+                                "{} {}",
+                                row.key_count,
+                                if row.key_count == 1 { "key" } else { "keys" }
+                            ),
+                        ];
+                        if let Some(ref app) = row.app_name {
+                            meta.push(app.clone());
+                        }
+                        let raw_json = serde_json::to_value(&row).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: row.id,
+                            ts_ms: row.ts_ms,
+                            primary_label: row.action_id.clone(),
+                            badge: row.trigger_kind.clone(),
+                            status: None,
+                            summary: format!("{} ({})", row.shortcut, row.action_id),
+                            meta,
+                            artifact_path: None,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.shortcut_usage_events, rows)
+            }
             "snapshots" => {
                 let items = st.store.list_snapshots(limit.max(80));
                 let rows = items
@@ -745,6 +871,57 @@ pub async fn query_my_data_db_table(
                     })
                     .collect();
                 (counts.clips, rows)
+            }
+            "transcript_sessions" => {
+                let q_opt = q.map(str::trim).filter(|s| !s.is_empty());
+                let items = st.store.list_transcript_sessions(limit, q_opt);
+                let rows = items
+                    .into_iter()
+                    .map(|sess| {
+                        let mut meta = vec![
+                            format!("{}w", sess.word_count),
+                            format!("{} segs", sess.segment_count),
+                        ];
+                        if sess.duration_secs >= 60 {
+                            meta.push(format!(
+                                "{}m {}s",
+                                sess.duration_secs / 60,
+                                sess.duration_secs % 60
+                            ));
+                        } else if sess.duration_secs > 0 {
+                            meta.push(format!("{}s", sess.duration_secs));
+                        }
+                        if sess.resumed_count > 0 {
+                            meta.push(format!("resumed ×{}", sess.resumed_count));
+                        }
+                        if !sess.speakers.is_empty() {
+                            meta.push(sess.speakers.join(", "));
+                        }
+                        let summary_text = if sess.preview_text.is_empty() {
+                            sess.title.clone()
+                        } else {
+                            sess.preview_text.clone()
+                        };
+                        let raw_json =
+                            serde_json::to_value(&sess).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: sess.id,
+                            ts_ms: sess.ended_at_ms,
+                            primary_label: sess.title,
+                            badge: sess.source_kind.as_str().to_string(),
+                            status: Some(if sess.is_active {
+                                "active".to_string()
+                            } else {
+                                sess.cutoff_reason.as_str().to_string()
+                            }),
+                            summary: summary_text,
+                            meta,
+                            artifact_path: sess.markdown_path,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.transcript_sessions, rows)
             }
             "work_episodes" => {
                 let share_filter = status

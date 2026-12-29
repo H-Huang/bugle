@@ -3566,6 +3566,84 @@ bool hud_macos_activate_pid(int32_t target_pid) {
     }
 }
 
+// Raises a specific window belonging to `target_pid` whose AX title (or AX document path)
+// contains `title_contains` (case-insensitive), unminimizing if needed, making it AXMain,
+// performing AXRaise, and activating the owning app. Returns `true` only if a matching window
+// was found and raised.
+bool hud_macos_focus_window_by_title(int32_t target_pid, const char *title_contains) {
+    if (target_pid <= 0 || target_pid == (int32_t)getpid()) {
+        return false;
+    }
+    if (title_contains == NULL || title_contains[0] == '\0') {
+        return hud_macos_activate_pid(target_pid);
+    }
+    @autoreleasepool {
+        NSString *rawNeedle = [NSString stringWithUTF8String:title_contains];
+        NSString *needle = [rawNeedle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (needle.length == 0) {
+            return hud_macos_activate_pid(target_pid);
+        }
+
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)target_pid);
+        if (!app) {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.25f);
+
+        CFTypeRef winsRef = NULL;
+        AXError err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef);
+        if (err != kAXErrorSuccess || winsRef == NULL || CFGetTypeID(winsRef) != CFArrayGetTypeID()) {
+            if (winsRef != NULL) CFRelease(winsRef);
+            CFRelease(app);
+            return false;
+        }
+
+        CFArrayRef wins = (CFArrayRef)winsRef;
+        CFIndex winCount = MIN(CFArrayGetCount(wins), 32);
+        bool matched = false;
+
+        for (CFIndex i = 0; i < winCount; i++) {
+            CFTypeRef item = CFArrayGetValueAtIndex(wins, i);
+            if (item == NULL || CFGetTypeID(item) != AXUIElementGetTypeID()) {
+                continue;
+            }
+            AXUIElementRef win = (AXUIElementRef)item;
+            AXUIElementSetMessagingTimeout(win, 0.15f);
+
+            NSString *title = copyAXStringAttr(win, kAXTitleAttribute) ?: @"";
+            BOOL isMatch = (title.length > 0 && [title localizedCaseInsensitiveContainsString:needle]);
+            if (!isMatch) {
+                NSString *doc = copyAXStringAttr(win, kAXDocumentAttribute) ?: @"";
+                isMatch = (doc.length > 0 && [doc localizedCaseInsensitiveContainsString:needle]);
+            }
+            if (!isMatch) {
+                continue;
+            }
+
+            CFTypeRef minRef = NULL;
+            if (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute, &minRef) == kAXErrorSuccess && minRef != NULL) {
+                if (CFGetTypeID(minRef) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)minRef)) {
+                    AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, kCFBooleanFalse);
+                }
+                CFRelease(minRef);
+            }
+
+            AXUIElementSetAttributeValue(win, kAXMainAttribute, kCFBooleanTrue);
+            AXUIElementPerformAction(win, kAXRaiseAction);
+            matched = true;
+            break;
+        }
+
+        CFRelease(winsRef);
+        CFRelease(app);
+
+        if (!matched) {
+            return false;
+        }
+        return hud_macos_activate_pid(target_pid);
+    }
+}
+
 // Magic `kCGEventSourceUserData` tag stamped on every synthetic keyboard CGEvent emitted by
 // Computer HUD so our global NSEvent key monitor never miscounts HUD-injected Backspace/Return
 // keystrokes as manual user edits or manual submits.

@@ -9,6 +9,7 @@ import {
   Ghost,
   GripVertical,
   Headphones,
+  Inbox,
   Keyboard,
   Loader2,
   Mic,
@@ -53,6 +54,9 @@ export interface DashcamHeaderProps {
   showPreview: boolean;
   showSettings: boolean;
   shortcutBadgesVisible: boolean;
+  attentionCount?: number;
+  attentionTopPriority?: "blocked" | "urgent" | "ready" | "info" | null;
+  onOpenAttention?: () => void;
   hotkeyLabels: {
     ptt: string;
     modeInput: string;
@@ -85,6 +89,10 @@ export interface DashcamToolRailProps {
   voiceState: VoiceState;
   dictateArmed: boolean;
   transcriptOpen: boolean;
+  attentionOpen?: boolean;
+  attentionCount?: number;
+  attentionActiveWatches?: number;
+  attentionTopPriority?: "blocked" | "urgent" | "ready" | "info" | null;
   callSpeechActive: boolean;
   shortcutBadgesVisible: boolean;
   hotkeyLabels: {
@@ -92,6 +100,7 @@ export interface DashcamToolRailProps {
     modeInput: string;
     modeCall: string;
     toggleVoiceMute: string;
+    toggleQueue?: string;
     saveClip: string;
   };
   saveMenuOpen?: boolean;
@@ -99,6 +108,7 @@ export interface DashcamToolRailProps {
   onToggleDictateTool: () => void;
   onToggleAlwaysOnMute?: () => void;
   onToggleTranscriptTool: () => void;
+  onToggleAttentionTool?: () => void;
   onSaveRetroactiveClip: (lastMinutes: number) => Promise<void>;
   onStartDashcamSession: () => Promise<void>;
   onStopDashcamSession: () => Promise<void>;
@@ -122,14 +132,17 @@ function formatMb(bytes: number): string {
     : `${mb.toFixed(1)} MB`;
 }
 
-function usePinnedSessionElapsed(
-  pinnedSessionActive: boolean,
-  startedAt?: string | null
-): string {
-  const [sessionElapsed, setSessionElapsed] = useState("00:00");
+const PinnedSessionElapsedText = memo(function PinnedSessionElapsedText({
+  startedAt,
+}: {
+  startedAt?: string | null;
+}) {
+  const [sessionElapsed, setSessionElapsed] = useState(() =>
+    formatSessionElapsed(startedAt)
+  );
 
   useEffect(() => {
-    if (!pinnedSessionActive || !startedAt) {
+    if (!startedAt) {
       setSessionElapsed("00:00");
       return;
     }
@@ -137,10 +150,10 @@ function usePinnedSessionElapsed(
     update();
     const id = window.setInterval(update, 1000);
     return () => window.clearInterval(id);
-  }, [pinnedSessionActive, startedAt]);
+  }, [startedAt]);
 
-  return sessionElapsed;
-}
+  return <>{sessionElapsed}</>;
+});
 
 /**
  * Floating vertical rail of individual tool boxes positioned to the left of the main HUD box.
@@ -152,6 +165,10 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   voiceState,
   dictateArmed,
   transcriptOpen,
+  attentionOpen = false,
+  attentionCount = 0,
+  attentionActiveWatches = 0,
+  attentionTopPriority = null,
   callSpeechActive,
   shortcutBadgesVisible,
   hotkeyLabels,
@@ -160,6 +177,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   onToggleDictateTool,
   onToggleAlwaysOnMute,
   onToggleTranscriptTool,
+  onToggleAttentionTool,
   onSaveRetroactiveClip,
   onStartDashcamSession,
   onStopDashcamSession,
@@ -190,10 +208,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
 
   const dashcamPaused = Boolean(dashcamStatus?.paused ?? false);
   const pinnedSessionActive = Boolean(dashcamStatus?.activeSessionId);
-  const sessionElapsed = usePinnedSessionElapsed(
-    pinnedSessionActive,
-    dashcamStatus?.activeSessionStartedAt
-  );
+  const activeSessionStartedAt = dashcamStatus?.activeSessionStartedAt;
 
   useEffect(() => {
     const onLevel = (level: number) => {
@@ -480,6 +495,76 @@ export const DashcamToolRail = memo(function DashcamToolRail({
         )}
       </button>
 
+      {/* Secondary Utility: Universal Attention Queue Backlog */}
+      {onToggleAttentionTool && (
+        <button
+          type="button"
+          data-testid="rail-attention-queue-btn"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onToggleAttentionTool}
+          aria-pressed={attentionOpen}
+          aria-label={
+            attentionCount > 0
+              ? `Attention Queue (${attentionCount} pending)`
+              : "Attention Queue"
+          }
+          title={
+            attentionCount > 0
+              ? `${attentionCount} item${attentionCount === 1 ? "" : "s"} waiting — click to ${attentionOpen ? "hide" : "open"} Attention Queue${hotkeyLabels.toggleQueue ? ` (${hotkeyLabels.toggleQueue})` : ""}`
+              : attentionActiveWatches > 0
+                ? `Watching ${attentionActiveWatches} background thread${attentionActiveWatches === 1 ? "" : "s"} — click to open Attention Queue${hotkeyLabels.toggleQueue ? ` (${hotkeyLabels.toggleQueue})` : ""}`
+                : attentionOpen
+                  ? `Hide Attention Queue backlog${hotkeyLabels.toggleQueue ? ` (${hotkeyLabels.toggleQueue})` : ""}`
+                  : `Open Attention Queue backlog${hotkeyLabels.toggleQueue ? ` (${hotkeyLabels.toggleQueue})` : ""}`
+          }
+          className={`${utilityTileBase} ${
+            attentionOpen
+              ? attentionTopPriority === "blocked"
+                ? "border-amber-400/55 bg-[#20180c]/[0.96] text-amber-100 shadow-amber-950/30"
+                : attentionTopPriority === "urgent"
+                  ? "border-rose-400/55 bg-[#201016]/[0.96] text-rose-100 shadow-rose-950/30"
+                  : "border-amber-400/45 bg-[#1b160d]/[0.96] text-amber-100 shadow-amber-950/25"
+              : attentionCount > 0
+                ? attentionTopPriority === "blocked"
+                  ? "border-amber-400/45 bg-[#1d160b]/[0.95] text-amber-200 hover:border-amber-400/65 hover:text-amber-100"
+                  : attentionTopPriority === "urgent"
+                    ? "border-rose-400/45 bg-[#1d1015]/[0.95] text-rose-200 hover:border-rose-400/65 hover:text-rose-100"
+                    : "border-emerald-400/35 bg-[#0c1814]/[0.95] text-emerald-200 hover:border-emerald-400/55 hover:text-emerald-100"
+                : "border-white/8 bg-[#0c0f16]/[0.85] text-slate-500 hover:border-amber-400/35 hover:text-amber-100"
+          }`}
+        >
+          <Inbox className="h-3.5 w-3.5 shrink-0" />
+          <span className="text-[8px] tracking-tight">Queue</span>
+          {shortcutBadgesVisible && hotkeyLabels.toggleQueue && (
+            <Keycap
+              label={hotkeyLabels.toggleQueue}
+              size="xs"
+              tone={attentionOpen || attentionCount > 0 ? "amber" : "neutral"}
+              className="mt-0.5"
+            />
+          )}
+          {attentionCount > 0 ? (
+            <span
+              data-testid="rail-attention-count-badge"
+              className={`pointer-events-none absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[9px] font-bold tabular-nums shadow ${
+                attentionTopPriority === "blocked"
+                  ? "bg-amber-400 text-zinc-950"
+                  : attentionTopPriority === "urgent"
+                    ? "bg-rose-400 text-zinc-950"
+                    : "bg-emerald-400 text-zinc-950"
+              }`}
+            >
+              {attentionCount > 99 ? "99+" : attentionCount}
+            </span>
+          ) : attentionActiveWatches > 0 ? (
+            <span
+              data-testid="rail-attention-watch-dot"
+              className="pointer-events-none absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]"
+            />
+          ) : null}
+        </button>
+      )}
+
       {/* Secondary Utility: Save Clip / Pin Session */}
       <div ref={saveMenuRef} className="relative">
         <button
@@ -505,7 +590,11 @@ export const DashcamToolRail = memo(function DashcamToolRail({
             <Bookmark className="h-3.5 w-3.5 shrink-0" />
           )}
           <span className="max-w-full truncate font-mono text-[8px]">
-            {pinnedSessionActive ? sessionElapsed : "Save"}
+            {pinnedSessionActive ? (
+              <PinnedSessionElapsedText startedAt={activeSessionStartedAt} />
+            ) : (
+              "Save"
+            )}
           </span>
           {shortcutBadgesVisible && (
             <Keycap
@@ -568,7 +657,9 @@ export const DashcamToolRail = memo(function DashcamToolRail({
                 </span>
               </span>
               {pinnedSessionActive && (
-                <span className="font-mono text-[10px]">{sessionElapsed}</span>
+                <span className="font-mono text-[10px]">
+                  <PinnedSessionElapsedText startedAt={activeSessionStartedAt} />
+                </span>
               )}
             </button>
 
@@ -603,6 +694,9 @@ export const DashcamHeader = memo(function DashcamHeader({
   showPreview,
   showSettings,
   shortcutBadgesVisible,
+  attentionCount = 0,
+  attentionTopPriority = null,
+  onOpenAttention,
   hotkeyLabels,
   onToggleDashcamPause,
   onToggleAlwaysOnMute,
@@ -623,10 +717,7 @@ export const DashcamHeader = memo(function DashcamHeader({
     dashcamStatus?.enabled ?? settings?.dashcam?.enabled ?? true
   );
   const pinnedSessionActive = Boolean(dashcamStatus?.activeSessionId);
-  const sessionElapsed = usePinnedSessionElapsed(
-    pinnedSessionActive,
-    dashcamStatus?.activeSessionStartedAt
-  );
+  const activeSessionStartedAt = dashcamStatus?.activeSessionStartedAt;
 
   const handlePauseClick = async () => {
     if (pausingDashcam) return;
@@ -684,7 +775,7 @@ export const DashcamHeader = memo(function DashcamHeader({
           dashcamPaused
             ? `Dashcam paused — click or press ${hotkeyLabels.pauseDashcam} to resume rolling screen & audio memory`
             : pinnedSessionActive
-              ? `Pinned session recording (${sessionElapsed}) — click or press ${hotkeyLabels.pauseDashcam} to pause Dashcam`
+              ? `Pinned session recording — click or press ${hotkeyLabels.pauseDashcam} to pause Dashcam`
               : `Pause Dashcam rolling screen & audio memory (${dashcamStatus?.retentionHours ?? 4}h history · ${hotkeyLabels.pauseDashcam})`
         }
         className={`relative inline-flex shrink-0 items-center justify-center gap-1 border transition disabled:opacity-60 ${
@@ -710,7 +801,9 @@ export const DashcamHeader = memo(function DashcamHeader({
           </>
         ) : pinnedSessionActive ? (
           <>
-            <span className="font-mono">{sessionElapsed}</span>
+            <span className="font-mono">
+              <PinnedSessionElapsedText startedAt={activeSessionStartedAt} />
+            </span>
             <Pause className="h-2.5 w-2.5 shrink-0 opacity-80" />
           </>
         ) : (
@@ -750,6 +843,33 @@ export const DashcamHeader = memo(function DashcamHeader({
       {/* Compact Mode Quick Controls */}
       {compact && (
         <div className="flex shrink-0 items-center gap-0.5">
+          {attentionCount > 0 && onOpenAttention && (
+            <button
+              type="button"
+              data-testid="compact-attention-badge"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onOpenAttention}
+              aria-label={`${attentionCount} item${attentionCount === 1 ? "" : "s"} need attention`}
+              title="Open Attention Queue"
+              className={`inline-flex h-[22px] shrink-0 items-center gap-1 rounded-md border px-1.5 text-[10px] font-semibold transition ${
+                attentionTopPriority === "blocked"
+                  ? "border-amber-400/45 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                  : attentionTopPriority === "urgent"
+                    ? "border-rose-400/45 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30"
+                    : "border-emerald-400/40 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+              }`}
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-current" />
+              <span className="tabular-nums">{attentionCount}</span>
+              <span>
+                {attentionTopPriority === "blocked"
+                  ? "blocked"
+                  : attentionTopPriority === "urgent"
+                    ? "urgent"
+                    : "ready"}
+              </span>
+            </button>
+          )}
           {alwaysOnVoice?.enabled && onToggleAlwaysOnMute ? (
             (() => {
               const compactListening =

@@ -1028,7 +1028,7 @@ pub(crate) fn spawn_route_prompt_with_capture(
             let api_key = state
                 .secrets
                 .get_for_provider(&settings.primary_model.provider);
-            should_use_embedded_local_fallback(&settings.primary_model.provider, api_key.as_deref())
+            should_use_embedded_local_for_settings(&settings, api_key.as_deref())
         } else {
             false
         };
@@ -1133,10 +1133,19 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 let api_key = state
                     .secrets
                     .get_for_provider(&settings.primary_model.provider);
-                let use_local_embedded = should_use_embedded_local_fallback(
+                let wants_local_embedded = should_use_embedded_local_fallback(
                     &settings.primary_model.provider,
                     api_key.as_deref(),
                 );
+                if wants_local_embedded && !settings.local_chatbot_enabled {
+                    state.finish_card(
+                        &card_id,
+                        HudCardStatus::Info,
+                        Some(LOCAL_CHATBOT_DISABLED_MESSAGE.to_string()),
+                    );
+                    return;
+                }
+                let use_local_embedded = wants_local_embedded && settings.local_chatbot_enabled;
 
                 // Run local Dashcam memory retrieval (work episodes, Tier-1 RAM UI moments,
                 // SQLite FTS5 & timeline) and (only for vision-capable models) screenshot
@@ -1165,8 +1174,10 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 let mut context_blocks = String::new();
                 let mut local_observed_screen_prefix = String::new();
                 let mut has_dashcam_memory = false;
+                let mut retrieved_intent: Option<context_engine::MemoryQueryIntent> = None;
                 let mut dashcam_block: Option<String> = None;
                 if let Ok(retrieved) = fts_res {
+                    retrieved_intent = retrieved.intent;
                     if let Some(mem_block) = retrieved.formatted_block {
                         has_dashcam_memory = true;
                         dashcam_block = Some(shared_types::redact::wrap_untrusted_context(
@@ -1175,7 +1186,10 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         ));
                     }
                 }
-                if use_local_embedded {
+                let is_activity_recap_with_memory = has_dashcam_memory
+                    && retrieved_intent == Some(context_engine::MemoryQueryIntent::ActivityRecap);
+
+                if use_local_embedded && !is_activity_recap_with_memory {
                     // For local embedded inference, place the query-independent `[Observed Screen Context]`
                     // FIRST (explicitly bounded to `LOCAL_OBSERVED_SCREEN_MAX_CHARS` so Dashcam memory
                     // and the user's question are never truncated) so speculative background prefill
@@ -1187,11 +1201,32 @@ pub(crate) fn spawn_route_prompt_with_capture(
                         context_blocks.push_str(&wrapped_mem);
                     }
                 } else {
+                    // Cloud / ActivityRecap ordering: place Dashcam Memory before screen context.
                     if let Some(wrapped_mem) = dashcam_block {
                         context_blocks.push_str("\n\n");
                         context_blocks.push_str(&wrapped_mem);
                     }
-                    if !snapshot.combined_text.trim().is_empty() {
+                    if is_activity_recap_with_memory {
+                        // For broad work recaps, pass only the active window header instead of dumping
+                        // thousands of chars of whatever single editor/chat pane happens to be open right now
+                        // (which otherwise causes small local models to confuse another agent's visible reply
+                        // with the user's recent work).
+                        let active_header = if snapshot.window.window_title.trim().is_empty() {
+                            snapshot.window.app_name.clone()
+                        } else {
+                            format!(
+                                "{} — {}",
+                                snapshot.window.app_name, snapshot.window.window_title
+                            )
+                        };
+                        if !active_header.trim().is_empty() {
+                            context_blocks.push_str("\n\n[Currently Focused Window]\n");
+                            context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
+                                "observed_screen",
+                                &active_header,
+                            ));
+                        }
+                    } else if !snapshot.combined_text.trim().is_empty() {
                         context_blocks.push_str("\n\n[Observed Screen Context]\n");
                         context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
                             "observed_screen",
@@ -1218,19 +1253,41 @@ pub(crate) fn spawn_route_prompt_with_capture(
                             &formatted,
                         ));
                     }
-                } else if !snapshot.recent_transcripts.is_empty() {
-                    let transcript_lines: Vec<String> = snapshot
+                } else if !snapshot.recent_transcripts.is_empty() && !is_activity_recap_with_memory {
+                    // Only attach truly recent transcripts (last 5 minutes) with explicit timestamps
+                    // and unambiguous speaker attribution so stale background system/video audio is
+                    // never misattributed as something the user just dictated.
+                    let fresh_cutoff = Utc::now() - chrono::Duration::minutes(5);
+                    let mut transcript_lines: Vec<String> = snapshot
                         .recent_transcripts
                         .iter()
+                        .filter(|t| t.timestamp >= fresh_cutoff && !t.text.trim().is_empty())
                         .take(5)
-                        .rev()
-                        .map(|t| format!("- {:?}: {}", t.speaker, t.text))
+                        .map(|t| {
+                            let ts = t
+                                .timestamp
+                                .with_timezone(&chrono::Local)
+                                .format("%H:%M:%S");
+                            let who = match t.speaker {
+                                TranscriptSpeaker::User => "User (microphone)".to_string(),
+                                TranscriptSpeaker::System => {
+                                    let lbl = t.display_speaker();
+                                    format!("Computer audio ({lbl}, not spoken by user)")
+                                }
+                            };
+                            format!("- [{ts}] {who}: {}", t.text.trim())
+                        })
                         .collect();
-                    context_blocks.push_str("\n\n[Recent Voice Context (oldest → newest)]\n");
-                    context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
-                        "recent_voice",
-                        &transcript_lines.join("\n"),
-                    ));
+                    transcript_lines.reverse(); // chronological: oldest -> newest
+                    if !transcript_lines.is_empty() {
+                        context_blocks.push_str(
+                            "\n\n[Recent Audio Context — last 5 min (oldest → newest)]\n",
+                        );
+                        context_blocks.push_str(&shared_types::redact::wrap_untrusted_context(
+                            "recent_voice",
+                            &transcript_lines.join("\n"),
+                        ));
+                    }
                 }
                 let hud_guide = hud_self_help_context_for_prompt(
                     &prompt_text,
@@ -1445,10 +1502,19 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 let api_key = state
                     .secrets
                     .get_for_provider(&settings.primary_model.provider);
-                let use_local_embedded = should_use_embedded_local_fallback(
+                let wants_local_embedded = should_use_embedded_local_fallback(
                     &settings.primary_model.provider,
                     api_key.as_deref(),
                 );
+                if wants_local_embedded && !settings.local_chatbot_enabled {
+                    state.finish_card(
+                        &card_id,
+                        HudCardStatus::Info,
+                        Some(LOCAL_CHATBOT_DISABLED_MESSAGE.to_string()),
+                    );
+                    return;
+                }
+                let use_local_embedded = wants_local_embedded && settings.local_chatbot_enabled;
 
                 let mut context_blocks = String::new();
                 if !snapshot.combined_text.trim().is_empty() {
@@ -2182,6 +2248,8 @@ impl Drop for CancelFlagOnDrop {
     }
 }
 
+const LOCAL_CHATBOT_DISABLED_MESSAGE: &str = "Built-in Local AI Assistant is paused to save memory.\n\nResume it anytime in **Settings → Models & Keys**, or configure a cloud API key or Ollama provider to use Ask HUD.";
+
 /// Returns `true` when direct Ask HUD / AI-draft requests should route to the built-in
 /// on-device `embedded-llm` engine: either the user explicitly selected `ProviderKind::Embedded`,
 /// or a cloud provider (`OpenAi` / `Anthropic` / `Gemini`) has no API key configured yet.
@@ -2196,6 +2264,16 @@ pub(crate) fn should_use_embedded_local_fallback(
         | shared_types::ProviderKind::Gemini => api_key.map(str::trim).unwrap_or("").is_empty(),
         shared_types::ProviderKind::Ollama | shared_types::ProviderKind::OpenAiCompatible => false,
     }
+}
+
+/// Returns `true` when the built-in local AI assistant is enabled AND this provider/key
+/// combination routes to the on-device `embedded-llm` worker.
+pub(crate) fn should_use_embedded_local_for_settings(
+    settings: &shared_types::AppSettings,
+    api_key: Option<&str>,
+) -> bool {
+    settings.local_chatbot_enabled
+        && should_use_embedded_local_fallback(&settings.primary_model.provider, api_key)
 }
 
 const LOCAL_OBSERVED_SCREEN_MAX_CHARS: usize = 10_000;
@@ -2331,7 +2409,7 @@ pub(crate) fn spawn_speculative_ask_prewarm(state: &AppState) {
     let api_key = state
         .secrets
         .get_for_provider(&settings.primary_model.provider);
-    if !should_use_embedded_local_fallback(&settings.primary_model.provider, api_key.as_deref()) {
+    if !should_use_embedded_local_for_settings(&settings, api_key.as_deref()) {
         return;
     }
     let preferred_model =
@@ -2618,6 +2696,19 @@ mod local_fallback_tests {
             &ProviderKind::OpenAiCompatible,
             None
         ));
+    }
+
+    #[test]
+    fn local_chatbot_disabled_blocks_embedded_local_fallback() {
+        let mut settings = shared_types::AppSettings::default();
+        settings.primary_model.provider = ProviderKind::Embedded;
+        assert!(should_use_embedded_local_for_settings(&settings, None));
+
+        settings.local_chatbot_enabled = false;
+        assert!(!should_use_embedded_local_for_settings(&settings, None));
+
+        settings.primary_model.provider = ProviderKind::OpenAi;
+        assert!(!should_use_embedded_local_for_settings(&settings, None));
     }
 
     #[test]

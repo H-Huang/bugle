@@ -29,7 +29,7 @@ def _add_dataset_args(parser: argparse.ArgumentParser) -> None:
         "--hud-dir",
         type=Path,
         default=None,
-        help="Path to Computer HUD app data directory (defaults to OS standard location).",
+        help="Path to Bugle app data directory (defaults to OS standard location).",
     )
     parser.add_argument(
         "--include-dev-recorder",

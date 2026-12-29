@@ -151,7 +151,11 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
     state.dashcam_sys_audio_active.store(false, Ordering::SeqCst);
     state.tool_sys_audio_lease_active.store(false, Ordering::SeqCst);
     state.tool_supervisor.stop_all(state);
+    state.thread_watches.abort_all();
     state.call_mic_active.store(false, Ordering::SeqCst);
+    state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
+    state.meeting_mic_user_muted.store(false, Ordering::SeqCst);
+    state.meeting_speaker_timeline.lock().clear();
     state.call_mic_draining_until_epoch.store(0, Ordering::SeqCst);
     state.call_interim_abort.store(true, Ordering::SeqCst);
     state.audio.set_external_sys_rms(0.0);
@@ -716,7 +720,8 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                 let need_url =
                     !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito;
                 let win_res = tokio::task::spawn_blocking(move || {
-                    let mut win = inspect_focused_window_for_privacy(need_url);
+                    let (mut win, window_id) =
+                        perception::window::inspect_focused_window_for_privacy_with_id(need_url);
                     if perception::is_secure_event_input_enabled() {
                         crate::scrub_sensitive_window_fields(&mut win);
                         return (
@@ -726,7 +731,14 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                     }
                     let (mut scrubbed, redaction_reason) = scrub_window_if_redacted(win, &privacy);
                     if redaction_reason.is_none() {
-                        enrich_granular_context(&mut scrubbed);
+                        if let Some(wid) = window_id {
+                            perception::window::enrich_granular_context_with_window_id(
+                                &mut scrubbed,
+                                Some(wid),
+                            );
+                        } else {
+                            enrich_granular_context(&mut scrubbed);
+                        }
                         // Re-check privacy in case AX/URL enrichment discovered a blocked URL or child process.
                         let (rechecked, recheck_reason) =
                             scrub_window_if_redacted(scrubbed, &privacy);
@@ -817,6 +829,9 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                 &scrubbed,
                                 redacted,
                             );
+                            if !redacted {
+                                crate::attention::handle_focused_window_changed(&state, &scrubbed);
+                            }
                             last_key = Some(key);
 
                             // Stage a dwell-debounced Activity Log entry on non-redacted context switches.
@@ -1323,9 +1338,12 @@ pub(crate) fn setup_tray_and_hotkeys(app: &AppHandle, state: AppState) {
 pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
     let hotkeys = state.settings.read().hotkeys.clone();
     register_shortcut(app, &hotkeys.toggle_hud, {
+        let st = state.clone();
+        let sc = hotkeys.toggle_hud.clone();
         let app_h = app.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "toggle_hud", "global_hotkey", &sc);
                 toggle_window_visibility(&app_h);
             }
         }
@@ -1333,9 +1351,11 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.capture_and_ask, {
         let st = state.clone();
+        let sc = hotkeys.capture_and_ask.clone();
         let app_h = app.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "capture_and_ask", "global_hotkey", &sc);
                 show_window(&app_h);
                 if is_ask_voice_listening_active(&st) && trigger_send_active_ask_voice(&st) {
                     return;
@@ -1347,9 +1367,11 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.mode_input, {
         let st = state.clone();
+        let sc = hotkeys.mode_input.clone();
         let app_h = app.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "mode_input", "global_hotkey", &sc);
                 show_window(&app_h);
                 spawn_switch_hud_mode(st.clone(), "input");
             }
@@ -1358,9 +1380,11 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.mode_ask, {
         let st = state.clone();
+        let sc = hotkeys.mode_ask.clone();
         let app_h = app.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "mode_ask", "global_hotkey", &sc);
                 show_window(&app_h);
                 spawn_switch_hud_mode(st.clone(), "ask");
             }
@@ -1369,21 +1393,28 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.mode_call, {
         let st = state.clone();
+        let sc = hotkeys.mode_call.clone();
         let app_h = app.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "mode_call", "global_hotkey", &sc);
                 show_window(&app_h);
-                spawn_switch_hud_mode(st.clone(), "call");
+                let _ = st.events_tx.send(HudEvent::TranscriptToggled);
             }
         }
     });
 
     register_shortcut(app, &hotkeys.toggle_shortcut_hints, {
         let st = state.clone();
+        let sc = hotkeys.toggle_shortcut_hints.clone();
         let app_h = app.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "leader_shortcuts", "global_hotkey", &sc);
                 show_window(&app_h);
+                if let Some(win) = app_h.get_webview_window("main") {
+                    let _ = win.set_focus();
+                }
                 let _ = st.events_tx.send(HudEvent::ShortcutHintsToggled);
             }
         }
@@ -1391,9 +1422,11 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.push_to_talk, {
         let st = state.clone();
+        let sc = hotkeys.push_to_talk.clone();
         let app_h = app.clone();
         move |sc_state| match sc_state {
             ShortcutState::Pressed => {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "voice_mute_or_ptt", "global_hotkey", &sc);
                 if st.voice_flag.lock().is_some()
                     || st.owner_enroll_capture_active.load(Ordering::SeqCst)
                 {
@@ -1744,9 +1777,11 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.toggle_click_through, {
         let st = state.clone();
+        let sc = hotkeys.toggle_click_through.clone();
         let app_h = app.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "toggle_click_through", "global_hotkey", &sc);
                 let cfg = {
                     let mut s = st.settings.write();
                     s.click_through = !s.click_through;
@@ -1767,8 +1802,10 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.toggle_watching, {
         let st = state.clone();
+        let sc = hotkeys.toggle_watching.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "toggle_watching", "global_hotkey", &sc);
                 let cfg = {
                     let mut s = st.settings.write();
                     s.watching_enabled = !s.watching_enabled;
@@ -1787,8 +1824,10 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.flag_issue, {
         let st = state.clone();
+        let sc = hotkeys.flag_issue.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "flag_issue", "global_hotkey", &sc);
                 let st_bg = st.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Err(err) = crate::voice_flag::toggle_voice_flag_capture(
@@ -1808,9 +1847,11 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.toggle_stealth, {
         let st = state.clone();
+        let sc = hotkeys.toggle_stealth.clone();
         let app_h = app.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "toggle_stealth", "global_hotkey", &sc);
                 let cfg = {
                     let mut s = st.settings.write();
                     s.exclude_from_capture = !s.exclude_from_capture;
@@ -1829,8 +1870,10 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
 
     register_shortcut(app, &hotkeys.toggle_voice_mute, {
         let st = state.clone();
+        let sc = hotkeys.toggle_voice_mute.clone();
         move |sc_state| {
             if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "toggle_voice_mute", "global_hotkey", &sc);
                 let st_mute = st.clone();
                 tauri::async_runtime::spawn(async move {
                     let next = !st_mute.always_on_voice_muted.load(Ordering::Relaxed);
@@ -1841,6 +1884,77 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                         tracing::warn!(%err, "hotkey always-on voice mute toggle failed");
                     }
                 });
+            }
+        }
+    });
+
+    register_shortcut(app, &hotkeys.next_attention_item, {
+        let st = state.clone();
+        let sc = hotkeys.next_attention_item.clone();
+        move |sc_state| {
+            if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "next_attention_item", "global_hotkey", &sc);
+                let st_next = st.clone();
+                tauri::async_runtime::spawn(async move {
+                    match crate::attention::focus_next_attention_item_impl(&st_next).await {
+                        Ok(Some(item)) => {
+                            tracing::info!(
+                                item_id = %item.id,
+                                title = %item.title,
+                                "jumped to next attention item via global hotkey"
+                            );
+                        }
+                        Ok(None) => {
+                            tracing::debug!(
+                                "next attention item hotkey pressed with no focusable items queued"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "next attention item hotkey failed");
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    register_shortcut(app, &hotkeys.toggle_auto_next, {
+        let st = state.clone();
+        let sc = hotkeys.toggle_auto_next.clone();
+        move |sc_state| {
+            if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "toggle_auto_next", "global_hotkey", &sc);
+                let snap = crate::attention::toggle_flow_auto_advance_for_current_app(&st);
+                tracing::info!(
+                    enabled = snap.flow_auto_advance,
+                    app = snap.flow_auto_advance_app.as_deref().unwrap_or("current"),
+                    "toggled per-app Auto-next via global hotkey"
+                );
+            }
+        }
+    });
+
+    register_shortcut(app, &hotkeys.toggle_queue, {
+        let st = state.clone();
+        let sc = hotkeys.toggle_queue.clone();
+        let app_h = app.clone();
+        move |sc_state| {
+            if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "toggle_queue", "global_hotkey", &sc);
+                show_window(&app_h);
+                let _ = st.events_tx.send(HudEvent::AttentionQueueToggled);
+            }
+        }
+    });
+
+    register_shortcut(app, &hotkeys.focus_hud, {
+        let st = state.clone();
+        let sc = hotkeys.focus_hud.clone();
+        let app_h = app.clone();
+        move |sc_state| {
+            if sc_state == ShortcutState::Pressed {
+                crate::my_data::record_shortcut_usage_event_bg(&st, "focus_hud", "global_hotkey", &sc);
+                focus_or_toggle_hud_window(&app_h, &st);
             }
         }
     });
@@ -1934,6 +2048,72 @@ pub(crate) fn show_window(app: &AppHandle) {
             apply_window_platform_flags(app, &win, &cfg);
         }
     }
+}
+
+pub(crate) fn resolve_return_focus_target(
+    pre_hud: Option<(u32, Option<String>)>,
+    last_external: Option<&shared_types::ActiveWindowInfo>,
+    self_pid: u32,
+) -> Option<(u32, Option<String>)> {
+    let normalize_title = |title: Option<String>| -> Option<String> {
+        title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    };
+    if let Some((pid, title)) = pre_hud {
+        if pid != 0 && pid != self_pid {
+            return Some((pid, normalize_title(title)));
+        }
+    }
+    let ext = last_external?;
+    let pid = ext.pid?;
+    if pid == 0 || pid == self_pid {
+        return None;
+    }
+    Some((pid, normalize_title(Some(ext.window_title.clone()))))
+}
+
+pub(crate) async fn return_focus_to_previous_app_impl(state: &AppState) -> bool {
+    let self_pid = std::process::id();
+    let pre_hud = state.pre_hud_focus_target.lock().take();
+    let last_external = state.focused_window.read().clone();
+    let Some((pid, title)) =
+        resolve_return_focus_target(pre_hud, last_external.as_ref(), self_pid)
+    else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || focus_app_window_by_title(Some(pid), title.as_deref()))
+        .await
+        .unwrap_or(false)
+}
+
+pub(crate) fn focus_or_toggle_hud_window(app: &AppHandle, state: &AppState) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let is_visible = win.is_visible().unwrap_or(false);
+    let is_focused =
+        is_visible && (win.is_focused().unwrap_or(false) || state.hud_focused.load(Ordering::Relaxed));
+    if is_focused {
+        let st = state.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = return_focus_to_previous_app_impl(&st).await;
+        });
+        return;
+    }
+
+    let self_pid = std::process::id();
+    let last_external = state.focused_window.read().clone();
+    if let Some(target) = resolve_return_focus_target(None, last_external.as_ref(), self_pid) {
+        *state.pre_hud_focus_target.lock() = Some(target);
+    }
+
+    show_window(app);
+    // Activate Bugle explicitly so macOS Accessory/Stealth mode still takes key focus cleanly.
+    let _ = activate_app_by_pid(Some(self_pid));
+    let _ = win.set_focus();
+    state.hud_focused.store(true, Ordering::Relaxed);
+    let _ = state.events_tx.send(HudEvent::HudFocused);
 }
 
 #[cfg(test)]
@@ -2038,5 +2218,57 @@ mod focused_window_tests {
                 "expected {unsafe_path} to force reveal-in-folder instead of direct open"
             );
         }
+    }
+
+    #[test]
+    fn resolve_return_focus_target_prefers_snapshot_falls_back_and_skips_self_pid() {
+        let self_pid = 4242;
+        let orca = orca_window(None, None); // pid 9354, title "● Orca"
+
+        // Prefers explicit pre-HUD snapshot over cached focused_window
+        assert_eq!(
+            super::resolve_return_focus_target(
+                Some((7777, Some("  Cursor — main  ".to_string()))),
+                Some(&orca),
+                self_pid
+            ),
+            Some((7777, Some("Cursor — main".to_string())))
+        );
+
+        // Falls back to last external focused_window when snapshot is absent or self PID
+        assert_eq!(
+            super::resolve_return_focus_target(None, Some(&orca), self_pid),
+            Some((9354, Some("● Orca".to_string())))
+        );
+        assert_eq!(
+            super::resolve_return_focus_target(
+                Some((self_pid, Some("Bugle".to_string()))),
+                Some(&orca),
+                self_pid
+            ),
+            Some((9354, Some("● Orca".to_string())))
+        );
+
+        // Never returns self PID or zero PID
+        let self_win = ActiveWindowInfo {
+            app_name: "Bugle".to_string(),
+            window_title: "Bugle".to_string(),
+            pid: Some(self_pid),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_return_focus_target(None, Some(&self_win), self_pid),
+            None
+        );
+
+        // Trims whitespace-only window titles to None so activate_app_by_pid is used cleanly
+        assert_eq!(
+            super::resolve_return_focus_target(
+                Some((5555, Some("   ".to_string()))),
+                None,
+                self_pid
+            ),
+            Some((5555, None))
+        );
     }
 }

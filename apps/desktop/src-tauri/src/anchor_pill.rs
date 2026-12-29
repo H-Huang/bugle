@@ -741,6 +741,21 @@ fn probe_embedded_local_model(
         .map(|m| m.id.clone())
         .collect();
 
+    if !state.settings.read().local_chatbot_enabled {
+        let status = AnchorLocalModelStatus {
+            reachable: false,
+            endpoint: "embedded://metal-gguf".to_string(),
+            configured_model: target_id.to_string(),
+            resolved_model: None,
+            available_models: downloaded_ids,
+            error: Some(
+                "Built-in Local AI Assistant is paused to save memory. Resume it in Settings → Models & Keys, or configure a cloud/Ollama provider."
+                    .to_string(),
+            ),
+        };
+        return (status, None);
+    }
+
     if let Some(ready_id) = embedded_llm::resolve_downloaded_model_id(target_id) {
         let mut resolved_cfg = cfg.clone();
         resolved_cfg.provider = ProviderKind::Embedded;
@@ -827,6 +842,11 @@ fn local_setup_markdown(cfg: &ModelConfig, status: &AnchorLocalModelStatus) -> S
             .error
             .as_deref()
             .unwrap_or("Preparing built-in local model…");
+        if reason.contains("paused") || reason.contains("turned off") {
+            return format!(
+                "**Built-in Local AI Assistant is paused:** {reason}\n\n- Downloaded local models stay on disk, and Voice Type, Dashcam, Transcripts, and MCP remain active with **0 MB** local AI memory.\n- Resume it anytime in **Settings → Models & Keys**, or add a cloud/Ollama provider."
+            );
+        }
         return format!(
             "**Built-in local model preparing (`{model}`):** {reason}\n\n- **Zero external setup:** {} runs an embedded Apple Metal GGUF model directly in-app (no Ollama or cloud API keys required).\n- First-time weights download once automatically in the background — view live progress in **Settings → Dashcam → On-Page Anchor Pill**.\n- Or click **Open in HUD** below to answer immediately with your main HUD.",
             shared_types::brand::APP_NAME
@@ -2738,11 +2758,26 @@ pub fn get_anchor_pill_state(state: tauri::State<'_, AppState>) -> Option<Anchor
     state.anchor_pill.lock().current.clone()
 }
 
+/// Cancels any in-flight embedded LLM background preload and invalidates cached probe state.
+pub fn stop_embedded_llm_preload(state: &AppState) {
+    let mut rt = state.anchor_pill.lock();
+    if let Some(prev) = rt.preload_task.take() {
+        prev.abort();
+    }
+    rt.local_probe_cache = None;
+}
+
 /// Background preloader for the zero-dependency built-in GGUF LLM (mirrors `spawn_whisper_preload`).
 /// Automatically downloads the default open-weight model on first launch and prewarms it on Apple Metal.
 pub fn spawn_embedded_llm_preload(state: AppState, delay_startup: bool) {
-    let anchor_cfg = state.settings.read().anchor_pill.clone();
-    if !anchor_cfg.enabled || anchor_cfg.local_model.provider != ProviderKind::Embedded {
+    let (local_chatbot_enabled, anchor_cfg) = {
+        let s = state.settings.read();
+        (s.local_chatbot_enabled, s.anchor_pill.clone())
+    };
+    if !local_chatbot_enabled
+        || !anchor_cfg.enabled
+        || anchor_cfg.local_model.provider != ProviderKind::Embedded
+    {
         return;
     }
 
@@ -2765,6 +2800,10 @@ pub fn spawn_embedded_llm_preload(state: AppState, delay_startup: bool) {
                 5000
             };
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+
+        if !state_bg.settings.read().local_chatbot_enabled {
+            return;
         }
 
         if !embedded_llm::is_model_downloaded(&model_id) {
@@ -2818,6 +2857,9 @@ pub fn spawn_embedded_llm_preload(state: AppState, delay_startup: bool) {
         while state_bg.audio.is_recording() || state_bg.live_dictation.lock().is_some() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        if !state_bg.settings.read().local_chatbot_enabled {
+            return;
+        }
         if let Err(err) = embedded_llm::prewarm_embedded_llm_model(&model_id).await {
             tracing::warn!(model = %model_id, %err, "embedded LLM Metal prewarm skipped");
         }
@@ -2863,10 +2905,12 @@ pub async fn download_embedded_llm_model(
                 error: None,
             });
             state.anchor_pill.lock().local_probe_cache = None;
-            let prewarm_id = info.id.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = embedded_llm::prewarm_embedded_llm_model(&prewarm_id).await;
-            });
+            if state.settings.read().local_chatbot_enabled {
+                let prewarm_id = info.id.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = embedded_llm::prewarm_embedded_llm_model(&prewarm_id).await;
+                });
+            }
             Ok(info)
         }
         Err(err) => {

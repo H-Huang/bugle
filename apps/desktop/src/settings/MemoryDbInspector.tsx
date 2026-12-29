@@ -9,6 +9,7 @@ import {
   EyeOff,
   Flag,
   FolderOpen,
+  Keyboard,
   Loader2,
   RotateCcw,
   Search,
@@ -44,8 +45,18 @@ const TABLE_TABS: Array<{
   },
   { id: "dev_utterances", label: "Utterances", countKey: "devUtterances" },
   { id: "dev_flags", label: "Flags", countKey: "devFlags" },
+  {
+    id: "shortcut_usage_events",
+    label: "Shortcut Usage",
+    countKey: "shortcutUsageEvents",
+  },
   { id: "snapshots", label: "Snapshots", countKey: "snapshots" },
   { id: "transcripts", label: "Transcripts", countKey: "transcripts" },
+  {
+    id: "transcript_sessions",
+    label: "Saved Transcripts",
+    countKey: "transcriptSessions",
+  },
   { id: "clips", label: "Clips", countKey: "clips" },
 ];
 
@@ -91,7 +102,12 @@ function badgeClass(badge: string): string {
     case "live_dictation_submit":
       return "border-emerald-400/35 bg-emerald-500/15 text-emerald-200";
     case "always_on_idle_standby":
+    case "leader_key":
       return "border-sky-400/35 bg-sky-500/15 text-sky-200";
+    case "global_hotkey":
+      return "border-emerald-400/35 bg-emerald-500/15 text-emerald-200";
+    case "hud_local":
+      return "border-violet-400/35 bg-violet-500/15 text-violet-200";
     default:
       return "border-white/15 bg-white/[0.06] text-slate-300";
   }
@@ -273,6 +289,7 @@ export function MemoryDbInspector({
 
   const counts = telemetry?.tableCounts;
   const analytics = telemetry?.analytics;
+  const shortcutUsage = telemetry?.shortcutUsage;
   const cohorts =
     cohortMode === "app" ? analytics?.byApp ?? [] : analytics?.byCommit ?? [];
 
@@ -434,6 +451,82 @@ export function MemoryDbInspector({
                           <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.06]">
                             <div
                               className="h-full rounded-full bg-gradient-to-r from-amber-400/80 to-rose-400/80"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Keyboard Shortcut Frequency & Key-Count Ergonomics */}
+              <div
+                data-testid="shortcut-usage-analytics"
+                className="rounded-lg border border-white/[0.06] bg-slate-950/45 p-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[10px] font-medium text-slate-300">
+                    <Keyboard className="h-3 w-3 text-sky-300" />
+                    Shortcut Usage (last {shortcutUsage?.sinceDays ?? sinceDays}d)
+                  </span>
+                  <span className="font-mono text-[9.5px] text-slate-400">
+                    {(shortcutUsage?.totalEvents ?? 0).toLocaleString()} triggers
+                  </span>
+                </div>
+
+                {!shortcutUsage || shortcutUsage.byAction.length === 0 ? (
+                  <p className="mt-1.5 text-[10px] text-slate-500">
+                    No shortcut triggers logged yet. Use global hotkeys or the Leader Key palette to rank your most frequent actions.
+                  </p>
+                ) : (
+                  <div className="mt-2 space-y-1.5">
+                    {shortcutUsage.byAction.slice(0, 8).map((bucket) => {
+                      const pct = Math.min(100, Math.round(bucket.share * 100));
+                      return (
+                        <div
+                          key={`${bucket.actionId}:${bucket.triggerKind}:${bucket.shortcut}`}
+                          className="space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="truncate font-medium text-slate-200">
+                                {bucket.actionId.replace(/_/g, " ")}
+                              </span>
+                              <kbd className="shrink-0 rounded border border-white/12 bg-white/[0.05] px-1 py-[0.5px] font-mono text-[9px] text-slate-200">
+                                {bucket.shortcut}
+                              </kbd>
+                              <span
+                                className={`shrink-0 rounded border px-1 py-[0.5px] text-[8.5px] ${badgeClass(
+                                  bucket.triggerKind
+                                )}`}
+                              >
+                                {bucket.triggerKind === "leader_key"
+                                  ? "leader"
+                                  : bucket.triggerKind === "hud_local"
+                                    ? "HUD"
+                                    : "global"}
+                              </span>
+                              {bucket.highKeyCountCandidate && (
+                                <span
+                                  title="Frequently used action taking 3+ keys — good candidate for a 2-key shortcut"
+                                  className="shrink-0 rounded border border-amber-400/40 bg-amber-500/18 px-1 py-[0.5px] text-[8.5px] font-medium text-amber-200"
+                                >
+                                  Shorten? ({bucket.keyCount} keys)
+                                </span>
+                              )}
+                            </div>
+                            <span className="shrink-0 font-mono text-[9.5px] text-slate-400">
+                              {bucket.count}× ·{" "}
+                              <span className="text-sky-200">
+                                {formatRate(bucket.share)}
+                              </span>
+                            </span>
+                          </div>
+                          <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.06]">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-sky-400/80 to-emerald-400/80"
                               style={{ width: `${pct}%` }}
                             />
                           </div>

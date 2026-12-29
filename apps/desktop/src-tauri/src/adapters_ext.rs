@@ -1,8 +1,8 @@
 //! App Adapter extensibility commands and startup wiring.
 //!
-//! Mirrors `tools::extensibility` for `<config>/computer-hud/adapters/*` so users and
+//! Mirrors `tools::extensibility` for `<config>/bugle/adapters/*` so users and
 //! third-party contributors can add declarative (`adapter.json`) or CLI process-hook adapters
-//! for any desktop app or web URL without rebuilding Computer HUD.
+//! for any desktop app or web URL without rebuilding Bugle.
 
 use crate::{open_or_reveal_path_blocking, spawn_save_settings, AppState};
 use context_engine::AdapterRouteHint;

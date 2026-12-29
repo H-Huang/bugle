@@ -10,7 +10,7 @@
 //!   dictation when focused in chat/inputs, with `submit_mode: Disabled` so code never auto-submits.
 //!
 //! Users can override any built-in by placing an `adapter.json` with the same `id` in
-//! `<config>/computer-hud/adapters/`, or add brand-new adapters for any third-party app.
+//! `<config>/bugle/adapters/`, or add brand-new adapters for any third-party app.
 
 use hud_sdk::{
     AdapterActionSpec, AdapterBriefFormat, AdapterCapability, AdapterCategory, AdapterContextPolicy,

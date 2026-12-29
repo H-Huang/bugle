@@ -682,7 +682,9 @@ pub fn inspect_focused_window_for_privacy(need_url: bool) -> ActiveWindowInfo {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-fn inspect_focused_window_for_privacy_with_id(need_url: bool) -> (ActiveWindowInfo, Option<u32>) {
+pub fn inspect_focused_window_for_privacy_with_id(
+    need_url: bool,
+) -> (ActiveWindowInfo, Option<u32>) {
     let (mut info, window_id) = inspect_focused_window_basic_with_id();
     #[cfg(target_os = "macos")]
     if need_url && info.url.is_none() && info.pid != Some(std::process::id()) {
@@ -1005,7 +1007,10 @@ pub fn enrich_granular_context(info: &mut ActiveWindowInfo) {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-fn enrich_granular_context_with_window_id(info: &mut ActiveWindowInfo, window_id: Option<u32>) {
+pub fn enrich_granular_context_with_window_id(
+    info: &mut ActiveWindowInfo,
+    window_id: Option<u32>,
+) {
     if info.app_name.trim().is_empty() && info.window_title.trim().is_empty() {
         return;
     }
@@ -1742,5 +1747,43 @@ Source Output #13
         );
         assert!(m3.is_private);
         assert_eq!(fetch_calls, 3);
+
+        // Negative result (url: None, is_private: false — e.g. chrome://settings or New Tab)
+        // IS cached for NEGATIVE_TTL when window_id is preserved.
+        let neg1 = fetch_macos_browser_url_cached_with(
+            &cache,
+            Some(4242),
+            Some(303),
+            "Google Chrome",
+            "Settings",
+            |_| {
+                fetch_calls += 1;
+                BrowserWindowMeta::default()
+            },
+        );
+        assert_eq!(neg1.url, None);
+        assert!(!neg1.is_private);
+        assert_eq!(fetch_calls, 4);
+
+        let neg2 = fetch_macos_browser_url_cached_with(
+            &cache,
+            Some(4242),
+            Some(303),
+            "Google Chrome",
+            "Settings",
+            |_| {
+                fetch_calls += 1;
+                BrowserWindowMeta {
+                    url: Some("https://should-not-run.example".into()),
+                    is_private: false,
+                }
+            },
+        );
+        assert_eq!(neg2.url, None);
+        assert!(!neg2.is_private);
+        assert_eq!(
+            fetch_calls, 4,
+            "negative browser lookup must hit cache when CGWindowID is passed"
+        );
     }
 }

@@ -111,15 +111,71 @@ pub struct DevFrictionAnalyticsSummary {
     pub recent_signals: Vec<DevFrictionSignalRow>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutUsageEventRow {
+    pub id: String,
+    pub ts_ms: i64,
+    pub action_id: String,
+    /// `"global_hotkey"`, `"leader_key"`, or `"hud_local"`
+    pub trigger_kind: String,
+    pub shortcut: String,
+    pub key_count: u32,
+    pub app_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutUsageBucketStats {
+    pub action_id: String,
+    pub shortcut: String,
+    pub trigger_kind: String,
+    pub key_count: u32,
+    pub count: usize,
+    pub share: f64,
+    pub last_used_ms: i64,
+    /// True when a frequently used shortcut takes 3+ keys and is a strong candidate
+    /// to promote to a shorter 2-key chord.
+    pub high_key_count_candidate: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutUsageAnalyticsSummary {
+    pub since_days: u32,
+    pub total_events: usize,
+    pub by_action: Vec<ShortcutUsageBucketStats>,
+}
+
+/// Counts the number of distinct key tokens in a shortcut chord or leader sequence
+/// (e.g. `"Alt+Space"` -> 2, `"Alt+S -> A"` -> 3, `"CommandOrControl+Alt+Shift+G"` -> 4).
+pub fn count_shortcut_keys(shortcut: &str) -> u32 {
+    let trimmed = shortcut.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let count = trimmed
+        .split("->")
+        .flat_map(|part| part.split('+'))
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+        .count();
+    (count.max(1)) as u32
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryDbTableCounts {
     pub snapshots: usize,
     pub transcripts: usize,
+    #[serde(default)]
+    pub transcript_sessions: usize,
     pub clips: usize,
     pub dev_utterances: usize,
     pub dev_friction_signals: usize,
     pub dev_flags: usize,
+    #[serde(default)]
+    pub shortcut_usage_events: usize,
     pub work_episodes: usize,
     pub work_events: usize,
 }
@@ -200,7 +256,20 @@ pub(crate) fn init_dev_telemetry_schema(conn: &Connection) -> rusqlite::Result<(
             status TEXT NOT NULL DEFAULT 'open'
         );
         CREATE INDEX IF NOT EXISTS idx_dev_flags_ts ON dev_flags(ts_ms);
-        CREATE INDEX IF NOT EXISTS idx_dev_flags_status ON dev_flags(status, ts_ms);",
+        CREATE INDEX IF NOT EXISTS idx_dev_flags_status ON dev_flags(status, ts_ms);
+
+        CREATE TABLE IF NOT EXISTS shortcut_usage_events (
+            id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            action_id TEXT NOT NULL,
+            trigger_kind TEXT NOT NULL,
+            shortcut TEXT NOT NULL,
+            key_count INTEGER NOT NULL DEFAULT 1,
+            app_name TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_shortcut_usage_ts ON shortcut_usage_events(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_shortcut_usage_action_ts
+            ON shortcut_usage_events(action_id, ts_ms);",
     )
 }
 
@@ -352,6 +421,10 @@ pub(crate) fn prune_dev_telemetry(
     )?;
     let pruned_signals = conn.execute(
         "DELETE FROM dev_friction_signals WHERE ts_ms < ?1",
+        params![cutoff_ts_ms],
+    )?;
+    let _ = conn.execute(
+        "DELETE FROM shortcut_usage_events WHERE ts_ms < ?1",
         params![cutoff_ts_ms],
     )?;
     Ok((pruned_utterances, pruned_signals))
@@ -592,10 +665,12 @@ pub(crate) fn query_memory_db_table_counts(conn: &Connection) -> MemoryDbTableCo
     MemoryDbTableCounts {
         snapshots: table_row_count(conn, "snapshots"),
         transcripts: table_row_count(conn, "transcripts"),
+        transcript_sessions: table_row_count(conn, "transcript_sessions"),
         clips: table_row_count(conn, "clips"),
         dev_utterances: table_row_count(conn, "dev_utterances"),
         dev_friction_signals: table_row_count(conn, "dev_friction_signals"),
         dev_flags: table_row_count(conn, "dev_flags"),
+        shortcut_usage_events: table_row_count(conn, "shortcut_usage_events"),
         work_episodes: table_row_count(conn, "work_episodes"),
         work_events: table_row_count(conn, "work_events"),
     }
@@ -764,4 +839,125 @@ pub(crate) fn update_dev_friction_signal_status(
         params![status, id],
     )?;
     Ok(changed > 0)
+}
+
+pub(crate) fn insert_shortcut_usage_event(
+    conn: &Connection,
+    row: &ShortcutUsageEventRow,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO shortcut_usage_events (
+            id, ts_ms, action_id, trigger_kind, shortcut, key_count, app_name
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            row.id,
+            row.ts_ms,
+            row.action_id,
+            row.trigger_kind,
+            row.shortcut,
+            i64::from(row.key_count),
+            row.app_name,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn list_shortcut_usage_events(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<ShortcutUsageEventRow>> {
+    let clamped = limit.clamp(1, 200) as i64;
+    let pattern = like_pattern(query);
+    let mut stmt = conn.prepare(
+        "SELECT id, ts_ms, action_id, trigger_kind, shortcut, key_count, app_name
+         FROM shortcut_usage_events
+         WHERE (?1 IS NULL
+                OR action_id LIKE ?1 ESCAPE '\\'
+                OR trigger_kind LIKE ?1 ESCAPE '\\'
+                OR shortcut LIKE ?1 ESCAPE '\\'
+                OR COALESCE(app_name, '') LIKE ?1 ESCAPE '\\')
+         ORDER BY ts_ms DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![pattern, clamped], |r| {
+        Ok(ShortcutUsageEventRow {
+            id: r.get(0)?,
+            ts_ms: r.get(1)?,
+            action_id: r.get(2)?,
+            trigger_kind: r.get(3)?,
+            shortcut: r.get(4)?,
+            key_count: r.get::<_, i64>(5)?.max(0) as u32,
+            app_name: r.get(6)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+pub(crate) fn query_shortcut_usage_analytics(
+    conn: &Connection,
+    since_ts_ms: i64,
+    since_days: u32,
+    top_limit: usize,
+) -> rusqlite::Result<ShortcutUsageAnalyticsSummary> {
+    let total_events: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM shortcut_usage_events WHERE ts_ms >= ?1",
+            params![since_ts_ms],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let clamped = top_limit.clamp(1, 100) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT action_id,
+                trigger_kind,
+                shortcut,
+                MAX(key_count) AS key_count,
+                COUNT(*) AS cnt,
+                MAX(ts_ms) AS last_used_ms
+         FROM shortcut_usage_events
+         WHERE ts_ms >= ?1
+         GROUP BY action_id, trigger_kind, shortcut
+         ORDER BY cnt DESC, last_used_ms DESC, action_id ASC
+         LIMIT ?2",
+    )?;
+
+    let mut by_action = Vec::new();
+    let rows = stmt.query_map(params![since_ts_ms, clamped], |r| {
+        let action_id: String = r.get(0)?;
+        let trigger_kind: String = r.get(1)?;
+        let shortcut: String = r.get(2)?;
+        let key_count = r.get::<_, i64>(3)?.max(0) as u32;
+        let count = r.get::<_, i64>(4)?.max(0) as usize;
+        let last_used_ms: i64 = r.get(5)?;
+        Ok((action_id, trigger_kind, shortcut, key_count, count, last_used_ms))
+    })?;
+
+    for row in rows.flatten() {
+        let (action_id, trigger_kind, shortcut, key_count, count, last_used_ms) = row;
+        let share = if total_events == 0 {
+            0.0
+        } else {
+            (count as f64 / total_events as f64).min(1.0)
+        };
+        let high_key_count_candidate = key_count >= 3 && count >= 5 && share >= 0.10;
+        by_action.push(ShortcutUsageBucketStats {
+            action_id,
+            shortcut,
+            trigger_kind,
+            key_count,
+            count,
+            share,
+            last_used_ms,
+            high_key_count_candidate,
+        });
+    }
+
+    Ok(ShortcutUsageAnalyticsSummary {
+        since_days,
+        total_events,
+        by_action,
+    })
 }

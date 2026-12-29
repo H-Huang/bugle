@@ -209,6 +209,7 @@ impl WorkerProcess {
     }
 
     fn shutdown(mut self) {
+        clear_worker_meta();
         let _ = self.send_cmd(&WorkerCommand::Quit);
         let deadline = Instant::now() + Duration::from_millis(600);
         loop {
@@ -426,6 +427,75 @@ pub fn delete_embedded_llm_model(model_id: &str) -> Result<Vec<EmbeddedLlmModelI
     Ok(list_embedded_llm_models())
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct EmbeddedLlmWorkerStatus {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub loaded_model_id: Option<String>,
+    pub idle_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct WorkerMeta {
+    pid: u32,
+    loaded_model_id: Option<String>,
+    last_used: Instant,
+}
+
+static WORKER_META: OnceLock<Mutex<Option<WorkerMeta>>> = OnceLock::new();
+
+fn worker_meta() -> &'static Mutex<Option<WorkerMeta>> {
+    WORKER_META.get_or_init(|| Mutex::new(None))
+}
+
+fn update_worker_meta(pid: u32, model: Option<String>) {
+    *worker_meta().lock() = Some(WorkerMeta {
+        pid,
+        loaded_model_id: model,
+        last_used: Instant::now(),
+    });
+}
+
+fn clear_worker_meta() {
+    *worker_meta().lock() = None;
+}
+
+/// Non-blocking snapshot of the isolated `bugle-llm` worker status (safe to call while generating).
+pub fn embedded_llm_worker_status() -> EmbeddedLlmWorkerStatus {
+    // Opportunistically refresh if the worker mutex is free and child already exited.
+    if let Some(slot_mutex) = WORKER_SLOT.get() {
+        if let Some(mut guard) = slot_mutex.try_lock() {
+            if let Some(worker) = guard.as_mut() {
+                if !worker.is_alive() {
+                    if let Some(dead) = guard.take() {
+                        dead.shutdown();
+                    }
+                    return EmbeddedLlmWorkerStatus::default();
+                }
+                return EmbeddedLlmWorkerStatus {
+                    running: true,
+                    pid: Some(worker.child.id()),
+                    loaded_model_id: worker.loaded_model_id.clone(),
+                    idle_secs: Some(worker.last_used.elapsed().as_secs()),
+                };
+            } else {
+                clear_worker_meta();
+                return EmbeddedLlmWorkerStatus::default();
+            }
+        }
+    }
+    let meta = worker_meta().lock().clone();
+    match meta {
+        Some(m) => EmbeddedLlmWorkerStatus {
+            running: true,
+            pid: Some(m.pid),
+            loaded_model_id: m.loaded_model_id,
+            idle_secs: Some(m.last_used.elapsed().as_secs()),
+        },
+        None => EmbeddedLlmWorkerStatus::default(),
+    }
+}
+
 /// Shuts down the isolated `computer-hud-llm` worker process to reclaim 100% of GPU/RAM
 /// (call on app shutdown).
 pub fn clear_embedded_llm_cache() {
@@ -433,6 +503,7 @@ pub fn clear_embedded_llm_cache() {
     if let Some(worker) = slot.take() {
         worker.shutdown();
     }
+    clear_worker_meta();
 }
 
 /// Terminates the isolated `computer-hud-llm` worker if it has been idle for at least
@@ -565,6 +636,7 @@ fn spawn_worker_process() -> Result<WorkerProcess> {
     match worker.read_event()? {
         WorkerEvent::Ready { gpu_offload } => {
             worker.gpu_offload = gpu_offload;
+            update_worker_meta(worker.child.id(), None);
             tracing::info!(
                 worker = %bin.display(),
                 gpu_offload,
@@ -619,6 +691,7 @@ fn ensure_worker_loaded<'a>(
         match worker.read_event() {
             Ok(WorkerEvent::Loaded { n_ctx, load_ms }) => {
                 worker.loaded_model_id = Some(spec.id.to_string());
+                update_worker_meta(worker.child.id(), worker.loaded_model_id.clone());
                 tracing::info!(
                     model = spec.id,
                     gpu_offload = worker.gpu_offload,

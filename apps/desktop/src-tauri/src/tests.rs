@@ -146,6 +146,8 @@ fn default_hotkeys_all_parse_as_valid_shortcuts() {
     let hk = shared_types::HotkeyConfig::default();
     assert_eq!(hk.toggle_hud, "CommandOrControl+Shift+Space");
     assert_eq!(hk.toggle_shortcut_hints, "Alt+S");
+    assert_eq!(hk.toggle_queue, "Alt+Q");
+    assert_eq!(hk.focus_hud, "Alt+H");
     assert!(hk.paste_screenshot.is_empty());
     for spec in [
         hk.toggle_hud.as_str(),
@@ -162,6 +164,10 @@ fn default_hotkeys_all_parse_as_valid_shortcuts() {
         hk.flag_issue.as_str(),
         hk.toggle_stealth.as_str(),
         hk.toggle_voice_mute.as_str(),
+        hk.next_attention_item.as_str(),
+        hk.toggle_auto_next.as_str(),
+        hk.toggle_queue.as_str(),
+        hk.focus_hud.as_str(),
     ] {
         assert!(
             spec.parse::<Shortcut>().is_ok(),

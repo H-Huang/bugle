@@ -417,6 +417,1136 @@ pub async fn send_enter_to_orca_pane(worktree_id: &str, pane_key: Option<&str>) 
     send_enter_to_orca_handle(&bin, &handle).await
 }
 
+/// Metadata for a live Orca terminal returned by `orca terminal list --json` / `show --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcaTerminalInfo {
+    pub handle: String,
+    pub incarnation_id: Option<String>,
+    pub worktree_id: String,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub pane_key: Option<String>,
+    pub title: Option<String>,
+    pub preview: Option<String>,
+    pub writable: bool,
+}
+
+impl OrcaTerminalInfo {
+    pub fn display_worktree(&self) -> String {
+        if let Some(ref path) = self.worktree_path {
+            if let Some(name) = Path::new(path).file_name().and_then(|s| s.to_str()) {
+                if !name.trim().is_empty() {
+                    return name.trim().to_string();
+                }
+            }
+        }
+        self.worktree_id
+            .rsplit("::")
+            .next()
+            .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()))
+            .unwrap_or(self.worktree_id.as_str())
+            .to_string()
+    }
+
+    pub fn display_branch(&self) -> Option<String> {
+        self.branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string())
+    }
+
+    pub fn context_key(&self) -> String {
+        match self.pane_key.as_deref().filter(|s| !s.is_empty()) {
+            Some(pk) => format!("orca:{}|pane:{pk}", self.worktree_id),
+            None => format!("orca:{}", self.worktree_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrcaWaitOutcome {
+    Idle,
+    Exited,
+    TimedOut,
+    Unavailable(String),
+}
+
+fn parse_orca_terminal_info_list(val: &serde_json::Value) -> Vec<OrcaTerminalInfo> {
+    let Some(arr) = val
+        .get("result")
+        .and_then(|r| r.get("terminals"))
+        .and_then(|t| t.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(handle) = item
+            .get("handle")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if item.get("orphaned").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let worktree_id = item
+            .get("worktreeId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let tab_id = item
+            .get("tabId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let leaf_id = item
+            .get("leafId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pane_key = match (tab_id, leaf_id) {
+            (Some(t), Some(l)) => Some(format!("{t}:{l}")),
+            (Some(t), None) => Some(t.to_string()),
+            (None, Some(l)) => Some(l.to_string()),
+            (None, None) => None,
+        };
+        out.push(OrcaTerminalInfo {
+            handle: handle.to_string(),
+            incarnation_id: item
+                .get("incarnationId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            worktree_id,
+            worktree_path: item
+                .get("worktreePath")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            branch: item
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            pane_key,
+            title: item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            preview: item
+                .get("preview")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            writable: item
+                .get("writable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        });
+    }
+    out
+}
+
+/// Lists live Orca terminals (optionally scoped to a worktree selector such as `"active"` or a worktree ID).
+pub async fn list_orca_terminals(
+    worktree_selector: Option<&str>,
+    limit: usize,
+) -> Result<Vec<OrcaTerminalInfo>> {
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["terminal", "list"]);
+    if let Some(wt) = worktree_selector.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--worktree", wt]);
+    }
+    cmd.args(["--limit", &limit.clamp(1, 200).to_string(), "--json"]);
+    let output = run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca terminal list`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca terminal list failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(parse_orca_terminal_info_list(&val))
+}
+
+/// Resolves full `OrcaTerminalInfo` (including `handle` and `incarnation_id`) for a `(worktree_id, pane_key)` pair.
+pub async fn resolve_orca_terminal_info(
+    worktree_id: &str,
+    pane_key: Option<&str>,
+) -> Option<OrcaTerminalInfo> {
+    let wt = worktree_id.trim();
+    let selector = (!wt.is_empty()).then_some(wt);
+    let list = list_orca_terminals(selector, 100).await.ok()?;
+    let wanted_pane = pane_key.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(wp) = wanted_pane {
+        if let Some(exact) = list.iter().find(|t| {
+            t.writable
+                && (wt.is_empty() || t.worktree_id == wt)
+                && t.pane_key
+                    .as_deref()
+                    .is_some_and(|pk| pk.eq_ignore_ascii_case(wp))
+        }) {
+            return Some(exact.clone());
+        }
+        if let Some(by_pane) = list.iter().find(|t| {
+            t.writable
+                && t.pane_key
+                    .as_deref()
+                    .is_some_and(|pk| pk.eq_ignore_ascii_case(wp))
+        }) {
+            return Some(by_pane.clone());
+        }
+    }
+    list.into_iter()
+        .find(|t| t.writable && (wt.is_empty() || t.worktree_id == wt))
+}
+
+/// Resolves the currently active Orca terminal (from cached pane target or `--worktree active`).
+pub async fn resolve_active_orca_terminal_info() -> Option<OrcaTerminalInfo> {
+    if let Some((wt_id, pane_key)) = current_cached_orca_pane_target() {
+        if let Some(info) = resolve_orca_terminal_info(&wt_id, pane_key.as_deref()).await {
+            return Some(info);
+        }
+    }
+    let list = list_orca_terminals(Some("active"), 25).await.ok()?;
+    list.into_iter().find(|t| t.writable)
+}
+
+/// Waits for an Orca terminal to reach `tui-idle` (or exit) using `orca terminal wait`.
+/// Uses `kill_on_drop(true)` so aborting the watch future kills the child process immediately.
+pub async fn wait_for_orca_terminal_idle(handle: &str, timeout_ms: u64) -> OrcaWaitOutcome {
+    let Some(bin) = find_orca_bin() else {
+        return OrcaWaitOutcome::Unavailable("orca CLI binary not found".to_string());
+    };
+    let timeout_ms = timeout_ms.clamp(1_000, 300_000);
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args([
+        "terminal",
+        "wait",
+        "--terminal",
+        handle,
+        "--for",
+        "tui-idle",
+        "--timeout-ms",
+        &timeout_ms.to_string(),
+        "--json",
+    ]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return OrcaWaitOutcome::Unavailable(err.to_string()),
+    };
+    let hard_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
+    let output = match tokio::time::timeout(hard_timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return OrcaWaitOutcome::Unavailable(err.to_string()),
+        Err(_) => return OrcaWaitOutcome::TimedOut,
+    };
+
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        return parse_orca_wait_outcome(&val, output.status.success());
+    }
+    if output.status.success() {
+        OrcaWaitOutcome::Idle
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.to_ascii_lowercase().contains("timeout") {
+            OrcaWaitOutcome::TimedOut
+        } else {
+            OrcaWaitOutcome::Unavailable(stderr)
+        }
+    }
+}
+
+fn parse_orca_wait_outcome(val: &serde_json::Value, exit_ok: bool) -> OrcaWaitOutcome {
+    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(exit_ok);
+    if !ok {
+        let err_code = val
+            .get("error")
+            .and_then(|e| e.get("code").or_else(|| e.as_str().map(|_| e)))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let err_msg = val
+            .get("error")
+            .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+            .unwrap_or(err_code);
+        let low = format!("{err_code} {err_msg}").to_ascii_lowercase();
+        if low.contains("timeout") || low.contains("timed_out") {
+            return OrcaWaitOutcome::TimedOut;
+        }
+        if low.contains("exit") || low.contains("closed") || low.contains("not_found") {
+            return OrcaWaitOutcome::Exited;
+        }
+        return OrcaWaitOutcome::Unavailable(err_msg.to_string());
+    }
+
+    let result = val.get("result");
+    if result
+        .and_then(|r| r.get("timedOut").or_else(|| r.get("timeout")))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return OrcaWaitOutcome::TimedOut;
+    }
+    if result
+        .and_then(|r| r.get("satisfied"))
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
+        return OrcaWaitOutcome::TimedOut;
+    }
+    let status = result
+        .and_then(|r| {
+            r.get("status")
+                .or_else(|| r.get("terminal").and_then(|t| t.get("status")))
+        })
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if status == "exited" || status == "closed" {
+        return OrcaWaitOutcome::Exited;
+    }
+    OrcaWaitOutcome::Idle
+}
+
+fn parse_orca_read_tail(val: &serde_json::Value) -> String {
+    let Some(term) = val.get("result").and_then(|r| r.get("terminal")) else {
+        return String::new();
+    };
+    if let Some(lines) = term.get("tail").and_then(|t| t.as_array()) {
+        return lines
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    term.get("tail")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Reads the rendered screen (with fallback to stream tail) of a live Orca terminal.
+pub async fn read_orca_terminal_tail(handle: &str, max_lines: usize) -> Result<String> {
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args([
+        "terminal",
+        "read",
+        "--terminal",
+        handle,
+        "--screen",
+        "--limit",
+        &max_lines.clamp(10, 120).to_string(),
+        "--json",
+    ]);
+    let output = run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca terminal read`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca terminal read failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(parse_orca_read_tail(&val))
+}
+
+/// Asks Orca to show the specified terminal tab/pane.
+pub async fn switch_to_orca_terminal(handle: &str) -> Result<bool> {
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["terminal", "switch", "--terminal", handle, "--json"]);
+    let output =
+        run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca terminal switch`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca terminal switch failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(false);
+        }
+        if let Some(nav) = val
+            .get("result")
+            .and_then(|r| r.get("focus"))
+            .and_then(|f| f.get("navigated"))
+            .and_then(|v| v.as_bool())
+        {
+            return Ok(nav);
+        }
+    }
+    Ok(true)
+}
+
+fn strip_ansi_sequences(raw: &str) -> String {
+    if !raw.contains('\x1b') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for c in chars.by_ref() {
+                        if c == '\x07' || (prev_esc && c == '\\') {
+                            break;
+                        }
+                        prev_esc = c == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => break,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_box_or_divider_line(line: &str) -> bool {
+    line.is_empty()
+        || line.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━'
+                    | '═'
+                    | '│'
+                    | '┃'
+                    | '┌'
+                    | '┐'
+                    | '└'
+                    | '┘'
+                    | '├'
+                    | '┤'
+                    | '┬'
+                    | '┴'
+                    | '┼'
+                    | '╭'
+                    | '╮'
+                    | '╰'
+                    | '╯'
+                    | '-'
+                    | '='
+                    | '_'
+                    | '*'
+                    | ' '
+            )
+        })
+}
+
+fn is_tui_chrome_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if is_box_or_divider_line(trimmed) {
+        return true;
+    }
+    // Bare shell / agent prompt markers with no message content.
+    if matches!(trimmed, ">" | "❯" | "›" | "$" | "%" | "»" | "λ") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("? for shortcuts")
+        || lower.contains("esc to interrupt")
+        || lower.contains("shift+tab")
+        || lower.contains("ctrl+c to")
+        || lower.contains("bypass permissions on")
+        || lower.contains("auto-accept edits")
+        || lower.contains("context left")
+        || (lower.contains("tokens") && (lower.contains("ctrl+") || lower.contains("·")))
+}
+
+fn is_fence_delimiter(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+/// Extracts non-code prose lines from an assistant message or terminal tail, preserving
+/// paragraph breaks (`None`) and gracefully handling truncated tails that begin mid-fence.
+fn extract_prose_blocks(cleaned: &str) -> Vec<Option<String>> {
+    let raw_lines: Vec<&str> = cleaned.lines().collect();
+    let fence_count = raw_lines.iter().filter(|l| is_fence_delimiter(l)).count();
+    // If an odd number of fences appears in a truncated tail, assume we entered mid-code-block
+    // so the first fence closes the truncated block and subsequent prose is preserved.
+    let mut in_fence = fence_count % 2 == 1
+        && raw_lines
+            .iter()
+            .rposition(|l| is_fence_delimiter(l))
+            .is_some_and(|idx| idx + 1 < raw_lines.len());
+
+    let mut blocks: Vec<Option<String>> = Vec::new();
+    for raw in raw_lines {
+        if is_fence_delimiter(raw) {
+            in_fence = !in_fence;
+            blocks.push(None);
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            blocks.push(None);
+            continue;
+        }
+        if is_tui_chrome_line(trimmed) {
+            continue;
+        }
+        blocks.push(Some(trimmed.to_string()));
+    }
+    blocks
+}
+
+fn strip_markdown_and_list_prefix(line: &str) -> String {
+    let mut s = line.trim();
+    loop {
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("• "))
+            .or_else(|| s.strip_prefix("> "))
+            .or_else(|| s.strip_prefix("❯ "))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        // Numbered list prefix like `1. ` or `2) `
+        let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 && digit_len <= 2 {
+            let after_digits = &s[digit_len..];
+            if let Some(rest) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+            {
+                s = rest.trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    s.replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .trim()
+        .to_string()
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        current.push(ch);
+        if matches!(ch, '?' | '!' | '.') {
+            let next_is_boundary = chars
+                .get(idx + 1)
+                .is_none_or(|n| n.is_whitespace() || matches!(n, '"' | '\'' | ')' | ']'));
+            // Avoid splitting abbreviations/numbers like `v1.2` or `App.tsx` on `.`.
+            let dot_in_identifier = ch == '.'
+                && chars
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_ascii_alphanumeric());
+            if next_is_boundary && !dot_in_identifier {
+                let s = current.trim().to_string();
+                if !s.is_empty() {
+                    sentences.push(s);
+                }
+                current.clear();
+            }
+        }
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_string());
+    }
+    sentences
+}
+
+fn has_explicit_choice_or_preference_signal(q_lower: &str) -> bool {
+    let direct_choice = q_lower.contains("which ")
+        || q_lower.contains("do you prefer")
+        || q_lower.contains("would you prefer")
+        || q_lower.contains("what do you prefer")
+        || q_lower.contains("what would you prefer")
+        || q_lower.contains("would you rather")
+        || q_lower.contains("how should i ")
+        || q_lower.contains("how should we ")
+        || q_lower.contains("how would you like")
+        || q_lower.contains("what should i ")
+        || q_lower.contains("what should we ")
+        || q_lower.contains("where should i ")
+        || q_lower.contains("where should we ")
+        || q_lower.contains("option a")
+        || q_lower.contains("option 1");
+    if direct_choice {
+        return true;
+    }
+
+    // Explicit A-vs-B decision question (`should we use X or Y?`), excluding boilerplate
+    // optional post-completion pairs like `commit or push`.
+    if q_lower.contains(" or ")
+        && (q_lower.contains("should i ")
+            || q_lower.contains("should we ")
+            || q_lower.contains("do you want ")
+            || q_lower.contains("would you like ")
+            || q_lower.contains("prefer ")
+            || q_lower.contains("instead of"))
+    {
+        let trivial_signoff_pair = q_lower.contains("commit or push")
+            || q_lower.contains("commit and/or push")
+            || q_lower.contains("anything else");
+        return !trivial_signoff_pair;
+    }
+
+    false
+}
+
+fn is_optional_signoff_question(q_lower: &str) -> bool {
+    if has_explicit_choice_or_preference_signal(q_lower) {
+        return false;
+    }
+    if q_lower.contains("anything else")
+        || q_lower.contains("is there anything")
+        || q_lower.contains("can i help")
+        || q_lower.contains("let me know if")
+        || q_lower.contains("feel free to")
+    {
+        return true;
+    }
+    let normalized = q_lower
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_start_matches("also ")
+        .trim_start_matches("just ");
+    normalized.starts_with("would you like me to ")
+        || normalized.starts_with("do you want me to ")
+        || normalized.starts_with("want me to ")
+        || normalized.starts_with("shall i ")
+        || normalized.starts_with("should i go ahead")
+        || normalized.starts_with("would you like any ")
+        || normalized.starts_with("do you want any ")
+        || normalized.starts_with("would you like to commit")
+        || normalized.starts_with("would you like to push")
+        || normalized.starts_with("would you like to review")
+        || normalized.starts_with("would you like to test")
+        || normalized.starts_with("would you like to try")
+        || normalized.starts_with("want to commit")
+        || normalized.starts_with("want to push")
+        || normalized.starts_with("want to try")
+        || normalized.starts_with("want to test")
+        || normalized.starts_with("ready to commit")
+        || normalized.starts_with("ready to push")
+        || normalized.starts_with("ready to merge")
+}
+
+fn has_explicit_blocker_request(trailing_lower: &str) -> bool {
+    const BLOCKER_PHRASES: &[&str] = &[
+        "before i proceed",
+        "before proceeding",
+        "before we proceed",
+        "before i continue",
+        "before i make",
+        "before making",
+        "before editing",
+        "before running",
+        "before implementing",
+        "could you clarify",
+        "can you clarify",
+        "please clarify",
+        "need clarification",
+        "could you confirm",
+        "can you confirm",
+        "please confirm",
+        "could you provide",
+        "can you provide",
+        "please provide",
+        "could you share",
+        "can you share",
+        "please share",
+        "need your input",
+        "need your decision",
+        "need your approval",
+        "waiting for your",
+        "waiting on your",
+        "blocked on",
+        "let me know which",
+        "tell me which",
+        "reply with",
+        "choose one",
+        "pick one",
+    ];
+    BLOCKER_PHRASES.iter().any(|p| trailing_lower.contains(p))
+}
+
+fn looks_like_concluded_summary(full_prose_lower: &str) -> bool {
+    const COMPLETION_SIGNALS: &[&str] = &[
+        "what changed",
+        "changes made",
+        "files modified",
+        "files updated",
+        "verification",
+        "test results",
+        "all tests pass",
+        "tests passed",
+        "tests pass",
+        "0 failed",
+        "typecheck passed",
+        "build succeeded",
+        "clippy clean",
+        "successfully committed",
+        "committed as",
+        "pushed to",
+        "i've updated",
+        "i have updated",
+        "i've implemented",
+        "i have implemented",
+        "i've fixed",
+        "i have fixed",
+        "done!",
+        "all set",
+        "summary:",
+        "### summary",
+        "## summary",
+    ];
+    COMPLETION_SIGNALS
+        .iter()
+        .any(|sig| full_prose_lower.contains(sig))
+}
+
+/// Pure, zero-LLM structural classifier that returns `true` only when an agent's output is
+/// genuinely asking the user a blocking question, decision, or clarification request — and
+/// returns `false` for completed summaries and polite optional sign-offs (e.g. "Want me to push?").
+pub fn text_asks_blocking_question(raw_text: &str) -> bool {
+    let cleaned = strip_ansi_sequences(raw_text);
+    let blocks = extract_prose_blocks(&cleaned);
+    let all_prose: Vec<String> = blocks
+        .iter()
+        .filter_map(|b| b.as_deref().map(strip_markdown_and_list_prefix))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if all_prose.is_empty() {
+        return false;
+    }
+
+    // Collect the trailing paragraph (up to 6 lines, stopping at a blank break or heading once
+    // we have collected at least one line) so earlier quoted/explained questions don't false-fire.
+    let mut trailing_rev: Vec<String> = Vec::new();
+    for entry in blocks.iter().rev() {
+        match entry {
+            None => {
+                if !trailing_rev.is_empty() {
+                    break;
+                }
+            }
+            Some(raw_line) => {
+                if raw_line.starts_with('#') && !trailing_rev.is_empty() {
+                    break;
+                }
+                let cleaned_line = strip_markdown_and_list_prefix(raw_line);
+                if !cleaned_line.is_empty() {
+                    trailing_rev.push(cleaned_line);
+                    if trailing_rev.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    trailing_rev.reverse();
+    if trailing_rev.is_empty() {
+        return false;
+    }
+
+    let trailing_joined = trailing_rev.join(" ");
+    let trailing_lower = trailing_joined.to_ascii_lowercase();
+    if has_explicit_blocker_request(&trailing_lower) {
+        return true;
+    }
+
+    let question_sentences: Vec<String> = trailing_rev
+        .iter()
+        .flat_map(|line| split_sentences(line))
+        .filter(|s| s.trim_end_matches(['"', '\'', ')', ']']).ends_with('?'))
+        .collect();
+
+    if question_sentences.is_empty() {
+        return false;
+    }
+
+    let substantive_questions: Vec<String> = question_sentences
+        .into_iter()
+        .filter(|q| !is_optional_signoff_question(&q.to_ascii_lowercase()))
+        .collect();
+    if substantive_questions.is_empty() {
+        return false;
+    }
+
+    // Explicit choice/preference questions always need the user's answer, even after partial work.
+    if substantive_questions
+        .iter()
+        .any(|q| has_explicit_choice_or_preference_signal(&q.to_ascii_lowercase()))
+    {
+        return true;
+    }
+
+    // Otherwise stay conservative: if the turn already looks like a completed summary/verification
+    // report, treat a casual closing `?` ("Does this look good?") as non-blocking.
+    let full_prose_lower = all_prose.join("\n").to_ascii_lowercase();
+    !looks_like_concluded_summary(&full_prose_lower)
+}
+
+/// Deterministic classifier for agent/terminal output:
+/// - Approval / permission prompts -> `Blocked` ("Waiting for approval")
+/// - Unresolved build/test/runtime failures -> `Urgent` ("Finished with error")
+/// - Blocking questions / decision requests -> `Blocked` ("Asking a question")
+/// - Clean completions & polite sign-offs -> `Ready` ("Finished turn")
+pub fn classify_orca_terminal_tail(
+    raw_tail: &str,
+) -> (shared_types::AttentionPriority, &'static str, String) {
+    let cleaned = strip_ansi_sequences(raw_tail);
+    let meaningful: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !is_tui_chrome_line(line))
+        .collect();
+
+    let preview_lines: Vec<&str> = meaningful
+        .iter()
+        .rev()
+        .take(4)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let preview = if preview_lines.is_empty() {
+        "Thread is idle and ready for your next prompt.".to_string()
+    } else {
+        preview_lines.join("\n")
+    };
+
+    let recent_lower = meaningful
+        .iter()
+        .rev()
+        .take(10)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+
+    let is_blocked = recent_lower.contains("do you want to proceed")
+        || recent_lower.contains("allow once")
+        || recent_lower.contains("allow for this session")
+        || recent_lower.contains("approve this command")
+        || recent_lower.contains("permission required")
+        || recent_lower.contains("trust this folder")
+        || recent_lower.contains("press enter to confirm")
+        || recent_lower.contains("approve plan")
+        || recent_lower.contains("awaiting approval")
+        || recent_lower.contains("waiting for your approval")
+        || recent_lower.contains("enter to select")
+        || recent_lower.contains("[y/n]")
+        || recent_lower.contains("(y/n)");
+    if is_blocked {
+        return (
+            shared_types::AttentionPriority::Blocked,
+            "Waiting for approval",
+            preview,
+        );
+    }
+
+    let has_error_marker = |s: &str| {
+        s.contains("error:")
+            || s.contains("panicked at")
+            || s.contains("test result: failed")
+            || s.contains("command failed")
+            || s.contains("exit status 1")
+            || s.contains("err_pnpm_")
+            || s.contains("build failed")
+            || s.contains("compilation failed")
+    };
+    let last_line_lower = meaningful
+        .last()
+        .copied()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tail_two_lower = meaningful
+        .iter()
+        .rev()
+        .take(2)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    let resolved_in_tail = !has_error_marker(&last_line_lower)
+        && (tail_two_lower.contains("0 failed")
+            || tail_two_lower.contains("all tests pass")
+            || tail_two_lower.contains("tests passed")
+            || tail_two_lower.contains("build succeeded")
+            || tail_two_lower.contains("fixed"));
+
+    if has_error_marker(&recent_lower) && !resolved_in_tail {
+        return (
+            shared_types::AttentionPriority::Urgent,
+            "Finished with error",
+            preview,
+        );
+    }
+
+    if text_asks_blocking_question(&cleaned) {
+        return (
+            shared_types::AttentionPriority::Blocked,
+            "Asking a question",
+            preview,
+        );
+    }
+
+    (
+        shared_types::AttentionPriority::Ready,
+        "Finished turn",
+        preview,
+    )
+}
+
+/// Live Orca agent session (`chat` or `terminal`) returned by `orca agent list --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcaAgentSession {
+    pub orca_session_id: String,
+    pub kind: String,
+    pub agent: String,
+    pub state: String,
+    pub worktree_id: String,
+    pub workspace: Option<String>,
+    pub repo: Option<String>,
+    pub pane_key: Option<String>,
+    pub terminal_handle: Option<String>,
+    pub title: Option<String>,
+    pub last_assistant_message: Option<String>,
+    pub updated_at: Option<u64>,
+}
+
+impl OrcaAgentSession {
+    pub fn is_working(&self) -> bool {
+        matches!(
+            self.state.trim().to_ascii_lowercase().as_str(),
+            "working" | "running" | "in_progress" | "streaming"
+        )
+    }
+
+    pub fn is_blocked_state(&self) -> bool {
+        let lower = self.state.trim().to_ascii_lowercase();
+        lower.contains("wait") || lower.contains("block") || lower.contains("approval") || lower.contains("permission")
+    }
+
+    pub fn is_folder_workspace(&self) -> bool {
+        self.worktree_id
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("folder:")
+    }
+
+    /// Returns `true` when Orca's CLI can navigate the UI directly to this agent's pane/worktree.
+    pub fn can_cli_focus(&self) -> bool {
+        self.terminal_handle
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
+            || (!self.worktree_id.trim().is_empty() && !self.is_folder_workspace())
+    }
+
+    pub fn context_key(&self) -> String {
+        match self.pane_key.as_deref().filter(|s| !s.is_empty()) {
+            Some(pk) => format!("orca:{}|pane:{pk}", self.worktree_id),
+            None => format!("orca:{}", self.worktree_id),
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.workspace
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Orca thread")
+            .to_string()
+    }
+
+    pub fn display_subtitle(&self) -> Option<String> {
+        let ws = self
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let repo = self
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (repo, ws) {
+            (Some(r), Some(w)) if !r.eq_ignore_ascii_case(w) => Some(format!("{r} · {w}")),
+            (Some(r), _) => Some(r.to_string()),
+            (None, Some(w)) => Some(w.to_string()),
+            (None, None) => None,
+        }
+    }
+}
+
+pub fn parse_orca_agent_list(raw: &str) -> Result<Vec<OrcaAgentSession>> {
+    let val: serde_json::Value = serde_json::from_str(raw)?;
+    let arr = val
+        .get("result")
+        .and_then(|r| r.get("agents"))
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| anyhow!("orca agent list missing result.agents"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(session_id) = item
+            .get("orcaSessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let state = item
+            .get("mainAgentState")
+            .or_else(|| item.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("terminal")
+            .trim()
+            .to_string();
+        let agent = item
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let worktree_id = item
+            .get("worktreeId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let opt_str = |key: &str| {
+            item.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        out.push(OrcaAgentSession {
+            orca_session_id: session_id.to_string(),
+            kind,
+            agent,
+            state,
+            worktree_id,
+            workspace: opt_str("workspace"),
+            repo: opt_str("repo"),
+            pane_key: opt_str("paneKey"),
+            terminal_handle: opt_str("terminalHandle"),
+            title: opt_str("title"),
+            last_assistant_message: opt_str("lastAssistantMessage"),
+            updated_at: item.get("updatedAt").and_then(|v| v.as_u64()),
+        });
+    }
+    Ok(out)
+}
+
+/// Lists all live Orca `chat` and `terminal` agent sessions in a single CLI call.
+pub async fn list_orca_agents() -> Result<Vec<OrcaAgentSession>> {
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["agent", "list", "--json"]);
+    let output =
+        run_cmd_with_timeout(cmd, Duration::from_secs(6), "`orca agent list`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca agent list failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_orca_agent_list(&raw)
+}
+
+/// Asks Orca to activate a Git worktree in the UI (folder workspaces are not yet supported by Orca CLI).
+pub async fn activate_orca_worktree(worktree_id: &str) -> Result<bool> {
+    let trimmed = worktree_id.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if trimmed.to_ascii_lowercase().starts_with("folder:") {
+        return Err(anyhow!(
+            "Folder workspaces cannot be focused from Orca CLI yet — open it from the Orca sidebar or use inline Reply."
+        ));
+    }
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let selector = if trimmed.starts_with("id:") {
+        trimmed.to_string()
+    } else {
+        format!("id:{trimmed}")
+    };
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["worktree", "activate", "--worktree", &selector, "--json"]);
+    let output =
+        run_cmd_with_timeout(cmd, Duration::from_secs(6), "`orca worktree activate`").await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "orca worktree activate failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn merge_orca_cache_update(
     prev: Option<&OrcaActiveWorktree>,
     mut fetched: OrcaActiveWorktree,
@@ -2268,5 +3398,141 @@ mod tests {
         assert_eq!(wt2.active_pane_key, None);
         assert_eq!(wt2.active_terminal_handle.as_deref(), Some("term-fallback"));
         assert_eq!(handles2.len(), 1);
+    }
+
+    #[test]
+    fn classifies_orca_terminal_tail_and_parses_wait_outcomes() {
+        let (p_blocked, reason_b, _) =
+            classify_orca_terminal_tail("Run git push?\n1. Allow once\n2. Deny\n");
+        assert_eq!(p_blocked, shared_types::AttentionPriority::Blocked);
+        assert_eq!(reason_b, "Waiting for approval");
+
+        let (p_err, reason_e, _) =
+            classify_orca_terminal_tail("Compiling foo\nerror: cannot find value `x`\n");
+        assert_eq!(p_err, shared_types::AttentionPriority::Urgent);
+        assert_eq!(reason_e, "Finished with error");
+
+        let (p_ready, reason_r, preview) =
+            classify_orca_terminal_tail("────────\nAll 42 tests passed.\nDone!\n");
+        assert_eq!(p_ready, shared_types::AttentionPriority::Ready);
+        assert_eq!(reason_r, "Finished turn");
+        assert!(preview.contains("All 42 tests passed."));
+
+        assert_eq!(
+            parse_orca_wait_outcome(&serde_json::json!({"ok": true, "result": {"satisfied": true}}), true),
+            OrcaWaitOutcome::Idle
+        );
+        assert_eq!(
+            parse_orca_wait_outcome(&serde_json::json!({"ok": true, "result": {"timedOut": true}}), true),
+            OrcaWaitOutcome::TimedOut
+        );
+        assert_eq!(
+            parse_orca_wait_outcome(&serde_json::json!({"ok": false, "error": {"code": "timeout"}}), false),
+            OrcaWaitOutcome::TimedOut
+        );
+    }
+
+    #[test]
+    fn classifies_blocking_questions_separately_from_concluded_turns_and_polite_signoffs() {
+        // 1. Concluded work with polite optional sign-off -> Ready (NOT Blocked / NOT Auto-next)
+        for concluded in [
+            "Updated TranscriptDrawer and ran pnpm test:ui (185/185 passed).",
+            "Done! All 42 tests passed. Would you like me to commit and push?",
+            "### What Changed\n- Rebalanced layout\n### Verification\n- 22/22 test files passed\n\nWant me to open a PR?",
+            "I've implemented the cache optimization and verified benchmarks. Does this look good?",
+            "Fixed the build and committed as abc123. Let me know if you need anything else!",
+            "Here is the snippet:\n```rust\nlet x = foo()?;\n```\nAll tests pass.",
+            "Fixed the panic (error: expected `;`).\nAll 42 tests passed (0 failed).",
+        ] {
+            let (prio, reason, _) = classify_orca_terminal_tail(concluded);
+            assert_eq!(
+                prio,
+                shared_types::AttentionPriority::Ready,
+                "expected Ready for concluded message: {concluded}"
+            );
+            assert_eq!(reason, "Finished turn");
+        }
+
+        // 2. Real blocking questions, design decisions, and clarifications -> Blocked ("Asking a question")
+        for blocking in [
+            "Which approach do you prefer: keeping a single KV slot or adding a secondary slot?",
+            "### What Changed\n- Updated the schema.\n\nBefore I proceed with the UI, should we use a compact bar or a side drawer?",
+            "Could you clarify whether Auto-next should apply to browser tabs too?",
+            "I found two config files: dev.toml and prod.toml. Should I update both?",
+            "\x1b[36mBefore making changes, please confirm the target branch name.\x1b[0m\n────────\n❯\n? for shortcuts · shift+tab to cycle",
+        ] {
+            let (prio, reason, _) = classify_orca_terminal_tail(blocking);
+            assert_eq!(
+                prio,
+                shared_types::AttentionPriority::Blocked,
+                "expected Blocked for blocking question: {blocking}"
+            );
+            assert_eq!(reason, "Asking a question");
+        }
+    }
+
+    #[test]
+    fn parses_orca_agent_list_for_chats_and_terminals() {
+        let raw = serde_json::json!({
+            "ok": true,
+            "result": {
+                "agents": [
+                    {
+                        "orcaSessionId": "codex_1",
+                        "kind": "terminal",
+                        "agent": "codex",
+                        "state": "working",
+                        "mainAgentState": "working",
+                        "worktreeId": "repo::/tmp/w1",
+                        "workspace": "w1",
+                        "repo": "my-repo",
+                        "paneKey": "tab1:leaf1",
+                        "terminalHandle": "term_1",
+                        "title": "Audit loop",
+                        "lastAssistantMessage": null,
+                        "updatedAt": 100
+                    },
+                    {
+                        "orcaSessionId": "chat_1",
+                        "kind": "chat",
+                        "agent": "claude",
+                        "state": "done",
+                        "mainAgentState": "done",
+                        "worktreeId": "folder:abc",
+                        "workspace": "Job investigator",
+                        "paneKey": "structured-agent-session-chat_1:leaf2",
+                        "title": "Job investigator",
+                        "lastAssistantMessage": "All done.",
+                        "updatedAt": 200
+                    },
+                    {
+                        "orcaSessionId": "chat_2",
+                        "kind": "chat",
+                        "agent": "claude",
+                        "state": "done",
+                        "worktreeId": "repo::/tmp/pr681",
+                        "workspace": "PR 681",
+                        "repo": "research",
+                        "title": "PR 681 review",
+                        "lastAssistantMessage": "Regression test passes."
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let sessions = parse_orca_agent_list(&raw).unwrap();
+        assert_eq!(sessions.len(), 3);
+        assert!(sessions[0].is_working());
+        assert!(sessions[0].can_cli_focus());
+        assert_eq!(sessions[0].display_subtitle().as_deref(), Some("my-repo · w1"));
+
+        assert!(!sessions[1].is_working());
+        assert!(sessions[1].is_folder_workspace());
+        assert!(!sessions[1].can_cli_focus());
+
+        assert!(!sessions[2].is_folder_workspace());
+        assert!(sessions[2].can_cli_focus());
+        assert_eq!(sessions[2].display_subtitle().as_deref(), Some("research · PR 681"));
     }
 }
