@@ -4,6 +4,7 @@ import {
   AmbientInsightCard,
   AmbientSuggestionStrip,
 } from "../components/AmbientInsightCard";
+import { DashcamToolRail } from "../dashcam/DashcamHeader";
 import {
   cardMatchesFocusedContext,
   computeAutoMorphCompact,
@@ -446,6 +447,80 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
       width: 340,
       height: 104,
     });
+
+    expect(
+      computeCompactHudMetrics({ ...base, showAttentionBadge: true })
+    ).toEqual({
+      hasBody: false,
+      width: 332,
+      height: 44,
+    });
+
+    expect(
+      computeCompactHudMetrics({
+        ...base,
+        pinnedSessionActive: true,
+        showAttentionBadge: true,
+      })
+    ).toEqual({
+      hasBody: false,
+      width: 372,
+      height: 44,
+    });
+
+    expect(
+      computeCompactHudMetrics({ ...base, showClickThroughStrip: true })
+    ).toEqual({
+      hasBody: true,
+      width: 280,
+      height: 66,
+    });
+
+    expect(
+      computeCompactHudMetrics({ ...base, showAutoNextToast: true })
+    ).toEqual({
+      hasBody: true,
+      width: 380,
+      height: 70,
+    });
+
+    expect(
+      computeCompactHudMetrics({
+        ...base,
+        showSubmitFeedbackStrip: true,
+        submitFeedbackExpanded: true,
+      })
+    ).toEqual({
+      hasBody: true,
+      width: 430,
+      height: 72,
+    });
+
+    expect(
+      computeCompactHudMetrics({
+        ...base,
+        showDictationStrip: true,
+        dictationHasQuickActions: true,
+        dictationHasAlert: true,
+      })
+    ).toEqual({
+      hasBody: true,
+      width: 460,
+      height: 90,
+    });
+
+    expect(
+      computeCompactHudMetrics({
+        ...base,
+        showDictationStrip: true,
+        showSubmitFeedbackStrip: true,
+        showClickThroughStrip: true,
+      })
+    ).toEqual({
+      hasBody: true,
+      width: 360,
+      height: 144,
+    });
   });
 
   it("suppresses redundant status-dot window titles like '● Orca' while keeping real sub-contexts", () => {
@@ -687,5 +762,94 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
       secondary: undefined,
       full: "Visual Studio Code · engine.rs",
     });
+  });
+});
+
+describe("DashcamToolRail save popover viewport clamping", () => {
+  it("clamps the Save Clip popover inside short windows so it never clips off the bottom", () => {
+    const origInnerHeight = window.innerHeight;
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      value: 360,
+    });
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 420,
+    });
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.dataset?.testid === "dashcam-save-popover") {
+          return {
+            x: 68,
+            y: 220,
+            top: 220,
+            left: 68,
+            right: 276,
+            bottom: 464,
+            width: 208,
+            height: 244,
+            toJSON: () => ({}),
+          } as DOMRect;
+        }
+        return {
+          x: 4,
+          y: 220,
+          top: 220,
+          left: 4,
+          right: 64,
+          bottom: 264,
+          width: 60,
+          height: 44,
+          toJSON: () => ({}),
+        } as DOMRect;
+      });
+
+    try {
+      render(
+        <DashcamToolRail
+          dashcamStatus={null}
+          toolRoute={null}
+          callSpeechActive={false}
+          voiceState="idle"
+          dictateArmed={false}
+          transcriptOpen={false}
+          shortcutBadgesVisible={false}
+          saveMenuOpen={true}
+          onSaveMenuOpenChange={vi.fn()}
+          hotkeyLabels={{
+            ptt: "⌥Space",
+            toggleVoiceMute: "⌥⇧M",
+            modeInput: "⌥1",
+            modeCall: "⌥3",
+            toggleQueue: "⌥Q",
+            saveClip: "⌘⇧S",
+          }}
+          onToggleDictateTool={vi.fn()}
+          onToggleTranscriptTool={vi.fn()}
+          onSaveRetroactiveClip={vi.fn().mockResolvedValue(undefined)}
+          onStartDashcamSession={vi.fn().mockResolvedValue(undefined)}
+          onStopDashcamSession={vi.fn().mockResolvedValue(undefined)}
+        />
+      );
+
+      const popover = screen.getByTestId("dashcam-save-popover");
+      expect(popover.className).toContain("fixed");
+      expect(popover.className).toContain("overflow-y-auto");
+      // 360 - 244 - 8 = 108px max top so bottom stays 8px inside the 360px window
+      expect(popover.style.top).toBe("108px");
+      expect(popover.style.left).toBe("70px");
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        value: origInnerHeight,
+      });
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: origInnerWidth,
+      });
+    }
   });
 });

@@ -24,7 +24,10 @@ use whisper_rs::{
     WhisperSysContext, WhisperSysState, WhisperTokenData,
 };
 
-pub const DEFAULT_WHISPER_MODEL_ID: &str = "large-v3-turbo-q8_0";
+/// Default built-in local speech-to-text model (single-model NVIDIA Parakeet TDT 0.6B v2).
+pub const DEFAULT_WHISPER_MODEL_ID: &str = crate::parakeet::PARAKEET_TDT_V2_MODEL_ID;
+/// Default GGML Whisper model used when the user explicitly selects the Whisper engine.
+pub const DEFAULT_GGML_WHISPER_MODEL_ID: &str = "large-v3-turbo-q8_0";
 
 /// Immutable Hugging Face commit for `ggerganov/whisper.cpp` (never floats on `/resolve/main/`).
 const HF_MODEL_BASE_URL: &str =
@@ -157,7 +160,7 @@ const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     },
     ModelCatalogEntry {
         id: "large-v3-turbo-q8_0",
-        label: "Turbo High Accuracy (Multilingual) — Recommended (~834 MB)",
+        label: "Turbo High Accuracy (Multilingual) — Recommended Whisper (~834 MB)",
         filename: "ggml-large-v3-turbo-q8_0.bin",
         sha256: "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
         size_mb: 834,
@@ -327,6 +330,7 @@ pub fn clear_whisper_cache() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     crate::silero_vad::clear_silero_vad_cache();
     crate::smart_turn::clear_smart_turn_cache();
+    crate::parakeet::clear_parakeet_cache();
     // Wait for any in-flight model load to finish so it cannot repopulate the cache after clear.
     let _load_guard = load_lock().lock();
     if let Some(cache) = CONTEXT_CACHE.get() {
@@ -346,23 +350,27 @@ pub fn clear_whisper_cache() {
 /// Returns the filenames/IDs of Whisper models currently loaded in Metal/GGML RAM
 /// (non-blocking `try_lock` so UI telemetry never stalls active dictation).
 pub fn loaded_whisper_models() -> Vec<String> {
-    let Some(cache) = CONTEXT_CACHE.get() else {
-        return Vec::new();
-    };
-    let Some(guard) = cache.try_lock() else {
-        return Vec::new();
-    };
-    guard
-        .iter()
-        .map(|engine| {
-            engine
-                .model_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.trim_start_matches("ggml-").trim_end_matches(".bin").to_string())
-                .unwrap_or_else(|| engine.model_path.to_string_lossy().to_string())
+    let mut loaded: Vec<String> = CONTEXT_CACHE
+        .get()
+        .and_then(|cache| cache.try_lock())
+        .map(|guard| {
+            guard
+                .iter()
+                .map(|engine| {
+                    engine
+                        .model_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.trim_start_matches("ggml-").trim_end_matches(".bin").to_string())
+                        .unwrap_or_else(|| engine.model_path.to_string_lossy().to_string())
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default();
+    if let Some(parakeet) = crate::parakeet::loaded_parakeet_model() {
+        loaded.push(parakeet);
+    }
+    loaded
 }
 
 /// Evicts cached Whisper Metal/GGML engines that have been idle for at least `idle_after`
@@ -376,8 +384,9 @@ pub fn evict_idle_whisper_engines(idle_after: Duration, keep_fast_streaming: boo
     if SHUTTING_DOWN.load(Ordering::Relaxed) {
         return 0;
     }
+    let mut total_evicted = crate::parakeet::evict_idle_parakeet_engine(idle_after, keep_fast_streaming);
     let Some(cache) = CONTEXT_CACHE.get() else {
-        return 0;
+        return total_evicted;
     };
     let now_ms = monotonic_ms();
     let idle_ms = idle_after.as_millis() as u64;
@@ -412,7 +421,61 @@ pub fn evict_idle_whisper_engines(idle_after: Duration, keep_fast_streaming: boo
     }
     // Drop evicted Metal/GGML engines outside `context_cache()` lock.
     drop(evicted);
-    count
+    total_evicted += count;
+    total_evicted
+}
+
+/// Immediately releases any cached local STT engine (GGML Whisper or Parakeet ONNX) that is no
+/// longer selected as either the primary or streaming model in `config`, without interrupting
+/// in-flight inference or marking the runtime as shutting down.
+pub fn evict_unselected_stt_engines(config: &SttConfig) -> usize {
+    if SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let (primary_path, primary_id) = resolve_whisper_model_path_only(config);
+    let (streaming_path, streaming_id) = resolve_streaming_whisper_model_path_only(config);
+    let keep_parakeet = config.provider == shared_types::SttProviderKind::LocalWhisper
+        && (crate::parakeet::is_parakeet_model_id(&primary_id)
+            || crate::parakeet::is_parakeet_model_id(&streaming_id));
+
+    let mut total_evicted = 0;
+    if !keep_parakeet {
+        total_evicted += crate::parakeet::evict_idle_parakeet_engine(Duration::ZERO, false);
+    }
+
+    let Some(cache) = CONTEXT_CACHE.get() else {
+        return total_evicted;
+    };
+    let evicted: Vec<Arc<CachedWhisperEngine>> = {
+        let mut guard = cache.lock();
+        let mut kept = Vec::with_capacity(guard.len());
+        let mut removed = Vec::new();
+        for engine in guard.drain(..) {
+            let is_selected = config.provider == shared_types::SttProviderKind::LocalWhisper
+                && (engine.model_path == primary_path || engine.model_path == streaming_path);
+            let can_evict = !is_selected
+                && Arc::strong_count(&engine) == 1
+                && engine.state.try_lock().is_some();
+            if can_evict {
+                removed.push(engine);
+            } else {
+                kept.push(engine);
+            }
+        }
+        *guard = kept;
+        removed
+    };
+    let count = evicted.len();
+    if count > 0 {
+        tracing::info!(
+            evicted = count,
+            primary = %primary_id,
+            streaming = %streaming_id,
+            "stt: evicted unselected Whisper engine(s) after model switch"
+        );
+    }
+    drop(evicted);
+    total_evicted + count
 }
 
 fn is_engine_cached(model_path: &std::path::Path) -> bool {
@@ -442,6 +505,10 @@ pub fn normalize_model_id(raw: &str) -> &'static str {
         .strip_suffix(".bin")
         .unwrap_or_else(|| trimmed.strip_prefix("ggml-").unwrap_or(trimmed));
 
+    if crate::parakeet::is_parakeet_model_id(stripped) {
+        return crate::parakeet::PARAKEET_TDT_V2_MODEL_ID;
+    }
+
     if let Some(entry) = MODEL_CATALOG
         .iter()
         .find(|e| e.id.eq_ignore_ascii_case(stripped) || e.filename.eq_ignore_ascii_case(trimmed))
@@ -457,7 +524,11 @@ fn find_catalog_entry(model_id: &str) -> &'static ModelCatalogEntry {
     MODEL_CATALOG
         .iter()
         .find(|e| e.id == normalized)
-        .or_else(|| MODEL_CATALOG.iter().find(|e| e.id == DEFAULT_WHISPER_MODEL_ID))
+        .or_else(|| {
+            MODEL_CATALOG
+                .iter()
+                .find(|e| e.id == DEFAULT_GGML_WHISPER_MODEL_ID)
+        })
         .unwrap_or(&MODEL_CATALOG[0])
 }
 
@@ -499,7 +570,7 @@ fn is_valid_catalog_model_file(path: &Path, expected_size_mb: u64) -> bool {
 
 pub fn list_whisper_models() -> Vec<WhisperModelInfo> {
     let dir = whisper_models_dir();
-    MODEL_CATALOG
+    let mut models: Vec<WhisperModelInfo> = MODEL_CATALOG
         .iter()
         .map(|entry| {
             let path = dir.join(entry.filename);
@@ -514,10 +585,16 @@ pub fn list_whisper_models() -> Vec<WhisperModelInfo> {
                 path: path.to_string_lossy().into_owned(),
             }
         })
-        .collect()
+        .collect();
+    models.push(crate::parakeet::parakeet_model_info());
+    models
 }
 
 pub fn delete_whisper_model(model_id: &str) -> Result<Vec<WhisperModelInfo>> {
+    if crate::parakeet::is_parakeet_model_id(model_id) {
+        crate::parakeet::delete_parakeet_model()?;
+        return Ok(list_whisper_models());
+    }
     // Prevent racing against an in-flight download that may be writing/renaming the same model.
     let _dl_guard = download_lock()
         .try_lock()
@@ -575,7 +652,16 @@ pub fn resolve_whisper_model_target(config: &SttConfig) -> (PathBuf, bool, Strin
         return (path, false, config.model.clone());
     }
 
-    let entry = find_catalog_entry(&config.model);
+    let normalized = normalize_model_id(&config.model);
+    if crate::parakeet::is_parakeet_model_id(normalized) {
+        return (
+            crate::parakeet::parakeet_model_dir(),
+            !crate::parakeet::is_parakeet_downloaded(),
+            crate::parakeet::PARAKEET_TDT_V2_MODEL_ID.to_string(),
+        );
+    }
+
+    let entry = find_catalog_entry(normalized);
     let path = whisper_models_dir().join(entry.filename);
     let needs_download = !is_valid_catalog_model_file(&path, entry.size_mb);
     (path, needs_download, entry.id.to_string())
@@ -590,6 +676,117 @@ fn is_english_language(raw: &str) -> bool {
     base.eq_ignore_ascii_case("en")
 }
 
+/// An already-downloaded built-in local STT model that can serve speech immediately while a
+/// newly configured or auto-upgraded default model downloads in the background (or while offline).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DownloadedFallbackModel {
+    Parakeet,
+    Whisper { path: PathBuf, model_id: String },
+}
+
+fn select_downloaded_fallback_model<F>(
+    models_dir: &Path,
+    exclude_model_id: &str,
+    streaming: bool,
+    language: &str,
+    parakeet_ready: bool,
+    is_entry_downloaded: F,
+) -> Option<DownloadedFallbackModel>
+where
+    F: Fn(&ModelCatalogEntry) -> bool,
+{
+    let requires_multilingual = !is_english_language(language);
+
+    if !requires_multilingual
+        && !crate::parakeet::is_parakeet_model_id(exclude_model_id)
+        && parakeet_ready
+    {
+        return Some(DownloadedFallbackModel::Parakeet);
+    }
+
+    const STREAMING_PREFERENCE: &[&str] = &[
+        "small.en-q5_1",
+        "small-q5_1",
+        "base.en-q5_1",
+        "base-q5_1",
+        "small.en",
+        "small",
+        "base.en",
+        "base",
+        "large-v3-turbo-q5_0",
+        "large-v3-turbo-q8_0",
+    ];
+    const PRIMARY_PREFERENCE: &[&str] = &[
+        "large-v3-turbo-q8_0",
+        "large-v3-turbo-q5_0",
+        "large-v3-turbo",
+        "large-v3-q5_0",
+        "small.en",
+        "small",
+        "small.en-q5_1",
+        "small-q5_1",
+    ];
+    let preference = if streaming {
+        STREAMING_PREFERENCE
+    } else {
+        PRIMARY_PREFERENCE
+    };
+
+    let mut best: Option<(&ModelCatalogEntry, usize)> = None;
+    for entry in MODEL_CATALOG {
+        if entry.id.eq_ignore_ascii_case(exclude_model_id) {
+            continue;
+        }
+        if requires_multilingual && !entry.multilingual {
+            continue;
+        }
+        if !is_entry_downloaded(entry) {
+            continue;
+        }
+        let rank = preference
+            .iter()
+            .position(|&id| id == entry.id)
+            .unwrap_or(preference.len());
+        let is_better = match best {
+            None => true,
+            Some((prev, prev_rank)) => {
+                rank < prev_rank
+                    || (rank == prev_rank
+                        && if streaming {
+                            entry.size_mb < prev.size_mb
+                        } else {
+                            entry.size_mb > prev.size_mb
+                        })
+            }
+        };
+        if is_better {
+            best = Some((entry, rank));
+        }
+    }
+
+    best.map(|(entry, _)| DownloadedFallbackModel::Whisper {
+        path: models_dir.join(entry.filename),
+        model_id: entry.id.to_string(),
+    })
+}
+
+fn find_downloaded_fallback_model(
+    exclude_model_id: &str,
+    streaming: bool,
+    language: &str,
+) -> Option<DownloadedFallbackModel> {
+    let dir = whisper_models_dir();
+    let parakeet_ready = crate::parakeet::is_parakeet_downloaded();
+    select_downloaded_fallback_model(
+        &dir,
+        exclude_model_id,
+        streaming,
+        language,
+        parakeet_ready,
+        |entry| is_valid_catalog_model_file(&dir.join(entry.filename), entry.size_mb),
+    )
+}
+
 fn is_fast_streaming_model_id(id: &str) -> bool {
     matches!(
         id,
@@ -601,6 +798,7 @@ fn is_fast_streaming_model_id(id: &str) -> bool {
             | "base-q5_1"
             | "small.en-q5_1"
             | "small-q5_1"
+            | crate::parakeet::PARAKEET_TDT_V2_MODEL_ID
     )
 }
 
@@ -625,6 +823,13 @@ pub fn resolve_streaming_whisper_model_target(config: &SttConfig) -> (PathBuf, b
             return primary;
         }
         if !raw.eq_ignore_ascii_case("auto") {
+            if crate::parakeet::is_parakeet_model_id(raw) {
+                return (
+                    crate::parakeet::parakeet_model_dir(),
+                    !crate::parakeet::is_parakeet_downloaded(),
+                    crate::parakeet::PARAKEET_TDT_V2_MODEL_ID.to_string(),
+                );
+            }
             let entry = find_catalog_entry(raw);
             let path = whisper_models_dir().join(entry.filename);
             let needs_download = !is_valid_catalog_model_file(&path, entry.size_mb);
@@ -662,7 +867,14 @@ fn resolve_whisper_model_path_only(config: &SttConfig) -> (PathBuf, String) {
     {
         return (expand_tilde(custom), config.model.clone());
     }
-    let entry = find_catalog_entry(&config.model);
+    let normalized = normalize_model_id(&config.model);
+    if crate::parakeet::is_parakeet_model_id(normalized) {
+        return (
+            crate::parakeet::parakeet_model_dir(),
+            crate::parakeet::PARAKEET_TDT_V2_MODEL_ID.to_string(),
+        );
+    }
+    let entry = find_catalog_entry(normalized);
     (whisper_models_dir().join(entry.filename), entry.id.to_string())
 }
 
@@ -679,6 +891,12 @@ fn resolve_streaming_whisper_model_path_only(config: &SttConfig) -> (PathBuf, St
             return primary;
         }
         if !raw.eq_ignore_ascii_case("auto") {
+            if crate::parakeet::is_parakeet_model_id(raw) {
+                return (
+                    crate::parakeet::parakeet_model_dir(),
+                    crate::parakeet::PARAKEET_TDT_V2_MODEL_ID.to_string(),
+                );
+            }
             let entry = find_catalog_entry(raw);
             return (
                 whisper_models_dir().join(entry.filename),
@@ -722,7 +940,10 @@ pub fn is_dual_model_active(config: &SttConfig) -> bool {
 /// Used by mid-utterance pause-polish to avoid triggering a multi-second cold disk/Metal reload
 /// while the user is actively dictating after an idle eviction.
 pub fn is_primary_whisper_model_cached(config: &SttConfig) -> bool {
-    let (primary_path, _) = resolve_whisper_model_path_only(config);
+    let (primary_path, model_id) = resolve_whisper_model_path_only(config);
+    if crate::parakeet::is_parakeet_model_id(&model_id) {
+        return crate::parakeet::is_parakeet_cached();
+    }
     is_engine_cached(&primary_path)
 }
 
@@ -755,6 +976,9 @@ pub async fn download_whisper_model<F>(model_id: &str, mut on_progress: F) -> Re
 where
     F: FnMut(DownloadProgress) + Send,
 {
+    if crate::parakeet::is_parakeet_model_id(model_id) {
+        return crate::parakeet::download_parakeet_model(on_progress).await;
+    }
     let entry = find_catalog_entry(model_id);
     let dir = whisper_models_dir();
     let final_path = dir.join(entry.filename);
@@ -1287,8 +1511,11 @@ fn count_active_speech_frames(slice: &[f32]) -> usize {
 /// Pre-warms ONLY the fast streaming Whisper model (e.g. `base.en-q5_1` / `small.en-q5_1`) so
 /// Pass 1 of live dictation has zero cold-start lag without blocking on the larger primary model.
 pub fn prewarm_streaming_whisper_model(config: &SttConfig) -> Result<()> {
+    let (stream_path, stream_needs_dl, stream_id) = resolve_streaming_whisper_model_target(config);
+    if crate::parakeet::is_parakeet_model_id(&stream_id) {
+        return crate::parakeet::prewarm_parakeet_model();
+    }
     let warmup_pcm = vec![0.0f32; 4_000]; // 0.25s silence to warm Metal compute pipelines
-    let (stream_path, stream_needs_dl, _) = resolve_streaming_whisper_model_target(config);
     if !stream_needs_dl && !is_engine_cached(&stream_path) && is_valid_model_file(&stream_path) {
         let engine = load_or_get_engine(&stream_path)?;
         let _ = run_whisper_inference_inner(
@@ -1309,8 +1536,11 @@ pub fn prewarm_streaming_whisper_model(config: &SttConfig) -> Result<()> {
 /// Pre-warms the primary (high-accuracy polish / finalization) Whisper model if it differs from
 /// an already-cached streaming model.
 pub fn prewarm_primary_whisper_model(config: &SttConfig) -> Result<()> {
+    let (primary_path, primary_needs_dl, primary_id) = resolve_whisper_model_target(config);
+    if crate::parakeet::is_parakeet_model_id(&primary_id) {
+        return crate::parakeet::prewarm_parakeet_model();
+    }
     let warmup_pcm = vec![0.0f32; 4_000]; // 0.25s silence to warm Metal compute pipelines
-    let (primary_path, primary_needs_dl, _) = resolve_whisper_model_target(config);
     if !primary_needs_dl && !is_engine_cached(&primary_path) && is_valid_model_file(&primary_path) {
         let engine = load_or_get_engine(&primary_path)?;
         let _ = run_whisper_inference_inner(
@@ -1958,6 +2188,7 @@ where
         resolve_whisper_model_path_only(config)
     };
 
+    // Fast-path skip on empty audio or canceled pass before touching disk or model locks.
     if pcm_16k.is_empty()
         || abort_flag
             .as_deref()
@@ -1975,9 +2206,47 @@ where
         });
     }
 
-    // Fast path: when the Metal/GGML engine is already hot in CONTEXT_CACHE, skip all
-    // blocking filesystem validation syscalls on the async Tokio runtime.
-    let model_path = if is_engine_cached(&model_path) {
+    let prefer_streaming_fallback = use_streaming_model || streaming_mode;
+    let mut model_id = model_id;
+
+    let model_path = if crate::parakeet::is_parakeet_model_id(&model_id) {
+        if crate::parakeet::is_parakeet_cached() || crate::parakeet::is_parakeet_downloaded() {
+            return crate::parakeet::transcribe_parakeet_pcm(
+                pcm_16k,
+                abort_flag,
+                on_download_progress,
+            )
+            .await;
+        }
+        // Parakeet isn't on disk yet (e.g. silent background upgrade in flight or offline).
+        // If another compatible local model is already cached on disk, serve speech immediately
+        // instead of stalling dictation on a 616 MB download or failing offline.
+        if let Some(DownloadedFallbackModel::Whisper {
+            path: fallback_path,
+            model_id: fallback_id,
+        }) = find_downloaded_fallback_model(
+            &model_id,
+            prefer_streaming_fallback,
+            &config.language,
+        ) {
+            tracing::info!(
+                target_model = %model_id,
+                fallback_model = %fallback_id,
+                "target STT model not yet downloaded; serving immediately via cached fallback model"
+            );
+            model_id = fallback_id;
+            fallback_path
+        } else {
+            return crate::parakeet::transcribe_parakeet_pcm(
+                pcm_16k,
+                abort_flag,
+                on_download_progress,
+            )
+            .await;
+        }
+    } else if is_engine_cached(&model_path) {
+        // Fast path: when the Metal/GGML engine is already hot in CONTEXT_CACHE, skip all
+        // blocking filesystem validation syscalls on the async Tokio runtime.
         model_path
     } else {
         let (resolved_path, needs_download, resolved_id) = if use_streaming_model {
@@ -1986,14 +2255,49 @@ where
             resolve_whisper_model_target(config)
         };
         if needs_download {
-            download_whisper_model(&resolved_id, on_download_progress).await?;
+            match find_downloaded_fallback_model(
+                &resolved_id,
+                prefer_streaming_fallback,
+                &config.language,
+            ) {
+                Some(DownloadedFallbackModel::Parakeet) => {
+                    tracing::info!(
+                        target_model = %resolved_id,
+                        fallback_model = crate::parakeet::PARAKEET_TDT_V2_MODEL_ID,
+                        "target Whisper model not yet downloaded; serving immediately via cached Parakeet model"
+                    );
+                    return crate::parakeet::transcribe_parakeet_pcm(
+                        pcm_16k,
+                        abort_flag,
+                        on_download_progress,
+                    )
+                    .await;
+                }
+                Some(DownloadedFallbackModel::Whisper {
+                    path: fallback_path,
+                    model_id: fallback_id,
+                }) => {
+                    tracing::info!(
+                        target_model = %resolved_id,
+                        fallback_model = %fallback_id,
+                        "target Whisper model not yet downloaded; serving immediately via cached fallback model"
+                    );
+                    model_id = fallback_id;
+                    fallback_path
+                }
+                None => {
+                    download_whisper_model(&resolved_id, on_download_progress).await?;
+                    resolved_path
+                }
+            }
         } else if !is_valid_model_file(&resolved_path) {
             return Err(anyhow!(
                 "Custom Whisper model not found at {}. Clear the custom path in Settings -> Voice to auto-download a built-in model.",
                 resolved_path.display()
             ));
+        } else {
+            resolved_path
         }
-        resolved_path
     };
 
     let lang_cfg = config.language.clone();
@@ -2288,7 +2592,15 @@ pub async fn transcribe_embedded_whisper_with_prompt<F>(
 where
     F: FnMut(DownloadProgress) + Send,
 {
-    let (model_path_only, _) = resolve_whisper_model_path_only(config);
+    let (model_path_only, model_id_only) = resolve_whisper_model_path_only(config);
+    if crate::parakeet::is_parakeet_model_id(&model_id_only) {
+        let wav_owned = wav_bytes.to_vec();
+        let pcm = tokio::task::spawn_blocking(move || decode_wav_to_f32_mono_16k(&wav_owned))
+            .await
+            .map_err(|e| anyhow!("Parakeet WAV decode task panicked: {e}"))??;
+        let res = crate::parakeet::transcribe_parakeet_pcm(pcm, None, on_download_progress).await?;
+        return Ok(res.text);
+    }
     let model_path = if is_engine_cached(&model_path_only) {
         model_path_only
     } else {
@@ -3163,5 +3475,147 @@ mod tests {
         let digest = finalize_sha256_hex(h);
         assert!(verify_sha256_digest(&digest, &digest, "test.bin").is_ok());
         assert!(verify_sha256_digest(&digest, &"0".repeat(64), "test.bin").is_err());
+    }
+
+    #[test]
+    fn parakeet_model_routing_and_single_vs_dual_model_invariants() {
+        use crate::parakeet::PARAKEET_TDT_V2_MODEL_ID;
+
+        assert_eq!(DEFAULT_WHISPER_MODEL_ID, PARAKEET_TDT_V2_MODEL_ID);
+        assert_eq!(
+            normalize_model_id("parakeet-tdt-0.6b-v2"),
+            PARAKEET_TDT_V2_MODEL_ID
+        );
+        assert_eq!(normalize_model_id("parakeet"), PARAKEET_TDT_V2_MODEL_ID);
+        assert_eq!(normalize_model_id(""), PARAKEET_TDT_V2_MODEL_ID);
+        assert_eq!(normalize_model_id("on-device"), PARAKEET_TDT_V2_MODEL_ID);
+        assert!(is_fast_streaming_model_id(PARAKEET_TDT_V2_MODEL_ID));
+
+        let listed = list_whisper_models();
+        let pk_info = listed
+            .iter()
+            .find(|m| m.id == PARAKEET_TDT_V2_MODEL_ID)
+            .expect("list_whisper_models must expose Parakeet TDT v2");
+        assert!(pk_info.recommended);
+
+        // Fresh default SttConfig must use single-model Parakeet with zero Whisper downloads.
+        let mut cfg = SttConfig::default();
+        assert_eq!(cfg.model, PARAKEET_TDT_V2_MODEL_ID);
+        assert!(
+            !is_dual_model_active(&cfg),
+            "Default Parakeet config must be single-model (no secondary Whisper download)"
+        );
+        let (primary_path, _, primary_id) = resolve_whisper_model_target(&cfg);
+        let (stream_path, _, stream_id) = resolve_streaming_whisper_model_target(&cfg);
+        assert_eq!(primary_id, PARAKEET_TDT_V2_MODEL_ID);
+        assert_eq!(stream_id, PARAKEET_TDT_V2_MODEL_ID);
+        assert_eq!(primary_path, stream_path);
+
+        // Legacy empty / "on-device" model IDs also resolve cleanly to single-model Parakeet.
+        cfg.model = "on-device".to_string();
+        assert!(!is_dual_model_active(&cfg));
+        assert_eq!(resolve_whisper_model_target(&cfg).2, PARAKEET_TDT_V2_MODEL_ID);
+
+        cfg.model = PARAKEET_TDT_V2_MODEL_ID.to_string();
+        cfg.streaming_model = Some("same".to_string());
+        assert!(!is_dual_model_active(&cfg));
+
+        // Explicit dual-model opt-in (Whisper live + Parakeet final) must remain supported.
+        cfg.streaming_model = Some("small.en-q5_1".to_string());
+        assert!(is_dual_model_active(&cfg));
+        let (_, _, dual_stream_id) = resolve_streaming_whisper_model_target(&cfg);
+        assert_eq!(dual_stream_id, "small.en-q5_1");
+    }
+
+    #[test]
+    fn seamless_downloaded_fallback_serves_cached_model_while_upgrading_or_offline() {
+        use crate::parakeet::PARAKEET_TDT_V2_MODEL_ID;
+        let dir = Path::new("/tmp/test-models");
+
+        // Cold first-run (nothing downloaded): returns None so dictation downloads the target model.
+        assert_eq!(
+            select_downloaded_fallback_model(
+                dir,
+                PARAKEET_TDT_V2_MODEL_ID,
+                true,
+                "en",
+                false,
+                |_| false
+            ),
+            None
+        );
+
+        // Existing English user upgrading from old Dual-Model Whisper default to Parakeet:
+        // streaming passes use cached `small.en-q5_1`, final passes use cached `large-v3-turbo-q8_0`.
+        let old_default_downloaded =
+            |entry: &ModelCatalogEntry| matches!(entry.id, "small.en-q5_1" | "large-v3-turbo-q8_0");
+        assert_eq!(
+            select_downloaded_fallback_model(
+                dir,
+                PARAKEET_TDT_V2_MODEL_ID,
+                true,
+                "en",
+                false,
+                old_default_downloaded
+            ),
+            Some(DownloadedFallbackModel::Whisper {
+                path: dir.join("ggml-small.en-q5_1.bin"),
+                model_id: "small.en-q5_1".to_string(),
+            })
+        );
+        assert_eq!(
+            select_downloaded_fallback_model(
+                dir,
+                PARAKEET_TDT_V2_MODEL_ID,
+                false,
+                "en",
+                false,
+                old_default_downloaded
+            ),
+            Some(DownloadedFallbackModel::Whisper {
+                path: dir.join("ggml-large-v3-turbo-q8_0.bin"),
+                model_id: "large-v3-turbo-q8_0".to_string(),
+            })
+        );
+
+        // Switching from Parakeet -> an uncached Whisper model on English reuses cached Parakeet.
+        assert_eq!(
+            select_downloaded_fallback_model(
+                dir,
+                "large-v3-turbo-q8_0",
+                true,
+                "en",
+                true,
+                |_| false
+            ),
+            Some(DownloadedFallbackModel::Parakeet)
+        );
+
+        // Negative guard: non-English languages NEVER fall back to English-only Parakeet or `.en` models.
+        assert_eq!(
+            select_downloaded_fallback_model(
+                dir,
+                "large-v3-turbo-q8_0",
+                true,
+                "es",
+                true,
+                |entry| entry.id == "small.en-q5_1"
+            ),
+            None
+        );
+        assert_eq!(
+            select_downloaded_fallback_model(
+                dir,
+                "large-v3-turbo-q8_0",
+                true,
+                "es",
+                true,
+                |entry| matches!(entry.id, "small.en-q5_1" | "small-q5_1")
+            ),
+            Some(DownloadedFallbackModel::Whisper {
+                path: dir.join("ggml-small-q5_1.bin"),
+                model_id: "small-q5_1".to_string(),
+            })
+        );
     }
 }

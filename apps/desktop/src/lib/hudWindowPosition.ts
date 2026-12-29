@@ -3,6 +3,8 @@ export interface PhysicalMonitorBounds {
   y: number;
   width: number;
   height: number;
+  /** Display DPI scale factor (e.g. 2 on Retina, 1 on 1080p external). */
+  scaleFactor?: number;
 }
 
 export interface SavedWindowPosition {
@@ -15,6 +17,9 @@ export interface SavedWindowPosition {
 }
 
 export type HudWindowPositionSlot = "compact" | "expanded";
+
+export const COMPACT_WINDOW_MIN_SIZE = { width: 220, height: 38 } as const;
+export const EXPANDED_WINDOW_MIN_SIZE = { width: 380, height: 360 } as const;
 
 const STORAGE_KEYS: Record<HudWindowPositionSlot, string> = {
   compact: "computerHud.windowPosition.compact.v1",
@@ -143,6 +148,67 @@ export function buildSavedWindowPosition(
   };
 }
 
+export interface ResolveTargetMonitorInput {
+  compact: boolean;
+  currentPos: { x: number; y: number } | null;
+  currentSize: { width: number; height: number };
+  savedCompact: SavedWindowPosition | null;
+  savedExpanded: SavedWindowPosition | null;
+  monitors: readonly PhysicalMonitorBounds[];
+  currentMonitor: PhysicalMonitorBounds | null;
+}
+
+/**
+ * Resolves which monitor the window will occupy after `setCompactMode`, so
+ * callers can compute physical dimensions using the destination monitor's DPI
+ * scale factor instead of the source monitor's scale factor.
+ */
+export function resolveTargetMonitor({
+  compact,
+  currentPos,
+  currentSize,
+  savedCompact,
+  savedExpanded,
+  monitors,
+  currentMonitor,
+}: ResolveTargetMonitorInput): PhysicalMonitorBounds | null {
+  if (compact && savedCompact) {
+    return pickMonitorForPoint(
+      savedCompact.x + (savedCompact.width ?? currentSize.width) / 2,
+      savedCompact.y + 20,
+      monitors,
+      currentMonitor
+    );
+  }
+  if (!compact && savedExpanded) {
+    return pickMonitorForPoint(
+      savedExpanded.x + (savedExpanded.width ?? currentSize.width) / 2,
+      savedExpanded.y + 20,
+      monitors,
+      currentMonitor
+    );
+  }
+  if (!currentPos) return currentMonitor;
+  return pickMonitorForPoint(
+    currentPos.x + currentSize.width / 2,
+    currentPos.y + 20,
+    monitors,
+    currentMonitor
+  );
+}
+
+/**
+ * Guards position persistence so transitional mid-resize frames never save an
+ * expanded window's width/height into the `"compact"` slot (or vice versa).
+ */
+export function isWindowSizeValidForSlot(
+  slot: HudWindowPositionSlot,
+  logicalHeight: number
+): boolean {
+  if (!Number.isFinite(logicalHeight) || logicalHeight <= 0) return false;
+  return slot === "compact" ? logicalHeight <= 220 : logicalHeight > 180;
+}
+
 export interface ComputeTargetPositionInput {
   compact: boolean;
   currentPos: { x: number; y: number } | null;
@@ -233,4 +299,89 @@ export function computeTargetWindowPosition({
     return null;
   }
   return clamped;
+}
+
+export interface ComputeResizedWindowGeometryInput {
+  currentPos: { x: number; y: number } | null;
+  currentSize: { width: number; height: number };
+  desiredLogicalSize: { width: number; height: number };
+  scale: number;
+  monitors: readonly PhysicalMonitorBounds[];
+  currentMonitor: PhysicalMonitorBounds | null;
+  minLogicalSize?: { width: number; height: number };
+}
+
+/**
+ * Computes monitor-safe logical size and physical `(x, y)` position when growing
+ * or shrinking the expanded window in-place (e.g., Settings → Expand / Compact),
+ * preserving right-edge anchoring and keeping the window inside the monitor work area.
+ */
+export function computeResizedWindowGeometry({
+  currentPos,
+  currentSize,
+  desiredLogicalSize,
+  scale,
+  monitors,
+  currentMonitor,
+  minLogicalSize = EXPANDED_WINDOW_MIN_SIZE,
+}: ComputeResizedWindowGeometryInput): {
+  logicalSize: { width: number; height: number };
+  targetPos: { x: number; y: number } | null;
+} {
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const mon = currentPos
+    ? pickMonitorForPoint(
+        currentPos.x + currentSize.width / 2,
+        currentPos.y + 20,
+        monitors,
+        currentMonitor
+      )
+    : currentMonitor;
+
+  let width = Math.max(minLogicalSize.width, Math.round(desiredLogicalSize.width));
+  let height = Math.max(
+    minLogicalSize.height,
+    Math.round(desiredLogicalSize.height)
+  );
+  if (mon && mon.width > 0 && mon.height > 0) {
+    const monLogicalW = Math.floor(mon.width / safeScale);
+    const monLogicalH = Math.floor(mon.height / safeScale);
+    if (monLogicalW > 0) {
+      width = Math.min(width, monLogicalW);
+    }
+    if (monLogicalH > 0) {
+      height = Math.min(height, monLogicalH);
+    }
+  }
+
+  if (!currentPos) {
+    return { logicalSize: { width, height }, targetPos: null };
+  }
+
+  const targetPhysWidth = Math.round(width * safeScale);
+  const targetPhysHeight = Math.round(height * safeScale);
+  const anchorRight =
+    mon !== null &&
+    mon.width > 0 &&
+    currentPos.x + currentSize.width / 2 > mon.x + mon.width / 2;
+
+  const rawX =
+    anchorRight && targetPhysWidth !== currentSize.width
+      ? currentPos.x + (currentSize.width - targetPhysWidth)
+      : currentPos.x;
+
+  const clamped = clampWindowToMonitor(
+    rawX,
+    currentPos.y,
+    targetPhysWidth,
+    targetPhysHeight,
+    mon
+  );
+  const targetPos =
+    clamped.x === currentPos.x && clamped.y === currentPos.y ? null : clamped;
+
+  return {
+    logicalSize: { width, height },
+    targetPos,
+  };
 }

@@ -7,6 +7,7 @@ pub mod linux_a11y;
 #[cfg(target_os = "macos")]
 pub mod macos_ffi;
 pub mod ocr;
+pub mod parakeet;
 pub mod platform_window;
 pub mod process_tree;
 pub mod qos;
@@ -39,6 +40,30 @@ pub use capture::{
     CaptureProbe, CapturedFrame, DefaultScreenCapturer, ExcludedWindow, ScreenCapturer,
     WindowCaptureOutcome,
 };
+
+/// Returns the single process-wide ONNX Runtime [`ort::environment::Environment`].
+///
+/// `ort 2.0` enforces a strict single-environment-per-process invariant via a process-global
+/// `OnceLock<Weak<EnvironmentInner>>`: calling `ort::init().build()` a second time fails with
+/// `"only one environment is allowed per process"`, and dropping the last strong `Environment`
+/// handle permanently poisons that `OnceLock` for future session loads (e.g. after idle eviction).
+/// Keeping one strong handle in a `OnceLock` lets Smart Turn, Parakeet TDT, and any future ONNX
+/// sessions coexist and reload cleanly across idle evictions.
+pub(crate) fn shared_ort_environment() -> anyhow::Result<ort::environment::Environment> {
+    use std::sync::OnceLock;
+    static ORT_ENV: OnceLock<std::result::Result<ort::environment::Environment, String>> =
+        OnceLock::new();
+    match ORT_ENV.get_or_init(|| {
+        let name = format!("{}-onnx", shared_types::brand::APP_SLUG);
+        ort::init()
+            .with_name(&name)
+            .build()
+            .map_err(|e| format!("failed to initialize shared ONNX Runtime environment: {e}"))
+    }) {
+        Ok(env) => Ok(env.clone()),
+        Err(msg) => Err(anyhow::anyhow!("{msg}")),
+    }
+}
 
 /// Returns `true` when the OS currently has Secure Event Input enabled (macOS password fields,
 /// `SecurityAgent` prompts, 1Password unlock, `sudo` with Secure Keyboard Entry).
@@ -73,6 +98,7 @@ pub use ghost_cursor::{
     is_human_takeover_abort, resolve_ghost_cursor_binary, GhostCursorError, GhostCursorSidecar,
 };
 pub use ocr::{DefaultOcrEngine, OcrEngine};
+pub use parakeet::{is_parakeet_model_id, PARAKEET_TDT_V2_MODEL_ID};
 pub use process_tree::{
     detect_running_terminal_apps, format_terminal_cwd_context, inspect_terminal_process_cached,
     is_known_terminal_app, TerminalProcessInfo, KNOWN_TERMINAL_APPS,
@@ -115,7 +141,8 @@ pub use voice_prompt::{
 };
 pub use whisper::{
     clear_whisper_cache, delete_whisper_model, download_whisper_model,
-    evict_idle_whisper_engines, is_dual_model_active, is_primary_whisper_model_cached,
+    evict_idle_whisper_engines, evict_unselected_stt_engines, is_dual_model_active,
+    is_primary_whisper_model_cached,
     list_whisper_models, loaded_whisper_models, prewarm_primary_whisper_model,
     prewarm_streaming_whisper_model,
     prewarm_whisper_model, resolve_streaming_whisper_model_target, resolve_whisper_model_target,

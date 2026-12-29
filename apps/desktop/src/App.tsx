@@ -2279,6 +2279,33 @@ export default function App() {
     );
   }, [handleSaveSettings]);
 
+  const handleChangeOnboardingSpeechLanguage = useCallback(
+    (mode: "english" | "multilingual") => {
+      const current = settingsRef.current;
+      if (!current) return;
+      const nextStt =
+        mode === "english"
+          ? {
+              ...current.stt,
+              language: "en",
+              model: "parakeet-tdt-0.6b-v2",
+              streamingModel: null,
+            }
+          : {
+              ...current.stt,
+              language: "auto",
+              model: "large-v3-turbo-q8_0",
+              streamingModel: null,
+            };
+      const updated: AppSettings = { ...current, stt: nextStt };
+      setSettings(updated);
+      void handleSaveSettings(updated, { close: false, silent: true }).catch(
+        () => {}
+      );
+    },
+    [handleSaveSettings]
+  );
+
   const handleReplayWelcome = useCallback(() => {
     const current = settingsRef.current;
     setShowSettings(false);
@@ -3949,15 +3976,32 @@ export default function App() {
       (activeAskListeningCard || activeAutoSendCard)
   );
   const compactPinnedSessionActive = Boolean(dashcamStatus?.activeSessionId);
+  const compactShowClickThroughStrip = Boolean(
+    compact && settings?.clickThrough
+  );
+  const compactShowAttentionBadge = Boolean(
+    compact && attentionQueue.totalCount > 0
+  );
 
   const compactMetrics = computeCompactHudMetrics({
     showDictationStrip: showCompactDictationStrip,
     dictationHasQuickActions: compactDictationHasQuickActions,
+    dictationHasAlert: Boolean(
+      showCompactDictationStrip &&
+        !activeAskListeningCard &&
+        latestDictationCard &&
+        compactDictationHasAlert &&
+        !(compactFlagSaved || latestDictationCard.metadata?.dictationFlaggedPath)
+    ),
     showAmbientStrip: showCompactAmbientStrip,
     showVoiceFlagStrip: showCompactVoiceFlagStrip,
     voiceFlagTranscribing: devFlagCapture?.phase === "transcribing",
     showSubmitFeedbackStrip: showCompactSubmitFeedbackStrip,
-    showBannerStrip: showCompactBannerStrip || showCompactAutoNextToast,
+    submitFeedbackExpanded: Boolean(recentSubmittedFeedback?.expandedDown),
+    showAutoNextToast: showCompactAutoNextToast,
+    showBannerStrip: showCompactBannerStrip,
+    showClickThroughStrip: compactShowClickThroughStrip,
+    showAttentionBadge: compactShowAttentionBadge,
     pinnedSessionActive: compactPinnedSessionActive,
   });
   const compactHasBody = compactMetrics.hasBody;
@@ -4023,7 +4067,9 @@ export default function App() {
     <div
       data-tauri-drag-region={compact ? "deep" : undefined}
       className={`flex h-full w-full select-none ${
-        compact ? "flex-col p-1 cursor-grab active:cursor-grabbing" : "flex-row gap-1.5 p-1.5"
+        compact
+          ? "flex-col justify-start p-1 cursor-grab active:cursor-grabbing"
+          : "flex-row gap-1.5 p-1.5"
       }`}
     >
       {/* Floating Vertical Tool Boxes on the left of the entire HUD box */}
@@ -4057,10 +4103,10 @@ export default function App() {
       )}
 
       <div
-        className={`relative flex min-w-0 flex-1 flex-col overflow-hidden border bg-[#0c0f16]/[0.97] transition-colors ${
+        className={`relative flex min-w-0 flex-col overflow-hidden border bg-[#0c0f16]/[0.97] transition-colors ${
           compact
-            ? "rounded-xl shadow-[0_2px_6px_rgba(0,0,0,0.42)]"
-            : "rounded-2xl shadow-2xl"
+            ? "flex-none rounded-xl shadow-[0_2px_6px_rgba(0,0,0,0.42)]"
+            : "flex-1 rounded-2xl shadow-2xl"
         } ${
           voiceState === "listening"
             ? "border-rose-400/55"
@@ -4328,7 +4374,7 @@ export default function App() {
         {showCompactDictationStrip && (
           <div
             data-testid="compact-dictation-strip"
-            className={`relative flex min-h-0 flex-1 items-center gap-2 border-t px-2.5 py-1.5 transition-colors ${
+            className={`relative flex h-[48px] shrink-0 items-center gap-2 border-t px-2.5 py-1.5 transition-colors ${
               voiceState === "listening"
                 ? activeAskListeningCard
                   ? "border-sky-400/30 bg-sky-950/45 text-sky-50"
@@ -4511,7 +4557,7 @@ export default function App() {
                 </span>
               </div>
             ) : recentSubmittedFeedback.expandedDown ? (
-              <div className="flex min-w-0 flex-1 items-center gap-1">
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 {POST_SUBMIT_QUICK_FEEDBACK_OPTIONS.map((opt) => (
                   <button
                     key={opt.id}
@@ -4519,7 +4565,7 @@ export default function App() {
                     title={opt.hint}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => void handleQuickSubmitFeedback(opt.id)}
-                    className="shrink-0 rounded-full border border-white/12 bg-white/[0.05] px-2 py-[1px] font-medium text-slate-200 transition hover:border-amber-400/50 hover:bg-amber-500/20 hover:text-amber-100"
+                    className="shrink-0 whitespace-nowrap rounded-full border border-white/12 bg-white/[0.05] px-2 py-[1px] font-medium text-slate-200 transition hover:border-amber-400/50 hover:bg-amber-500/20 hover:text-amber-100"
                   >
                     {opt.label}
                   </button>
@@ -4529,7 +4575,7 @@ export default function App() {
                   title="Edit transcript, pick more tags, or add a manual note"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => void handleOpenManualFeedbackFromCompact()}
-                  className="shrink-0 rounded-full border border-white/12 bg-white/[0.04] px-2 py-[1px] font-medium text-slate-300 transition hover:border-white/25 hover:bg-white/10 hover:text-white"
+                  className="shrink-0 whitespace-nowrap rounded-full border border-white/12 bg-white/[0.04] px-2 py-[1px] font-medium text-slate-300 transition hover:border-white/25 hover:bg-white/10 hover:text-white"
                 >
                   More…
                 </button>
@@ -4589,14 +4635,14 @@ export default function App() {
           </Suspense>
         )}
 
-        {/* High-Contrast 2-Column Keyboard Shortcuts Panel (toggled by ⌥/ or holding ⌥) */}
+        {/* High-Contrast Responsive Keyboard Shortcuts Panel (toggled by ⌥/ or holding ⌥) */}
         {shortcutBadgesVisible && !compact && !showSettings && (
           <div
             data-testid="shortcut-legend-strip"
-            className="shrink-0 border-b border-white/15 bg-[#0f1522] px-3 py-3"
+            className="hud-scroll max-h-[45vh] shrink-0 overflow-y-auto border-b border-white/15 bg-[#0f1522] px-3 py-2.5"
           >
-            <div className="mb-2.5 flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+              <span className="shrink-0 text-[11px] font-semibold uppercase tracking-wider text-slate-200">
                 Keyboard Shortcuts
               </span>
               <span className="text-[11px] text-slate-300">
@@ -4607,7 +4653,7 @@ export default function App() {
                 or Esc to close
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(170px,1fr))] gap-2">
               {(
                 [
                   ...(alwaysOnVoice?.enabled
@@ -4777,7 +4823,12 @@ export default function App() {
                         {item.label}
                       </span>
                     </span>
-                    <Keycap label={item.hotkey} size="sm" tone={item.tone} />
+                    <Keycap
+                      label={item.hotkey}
+                      size="sm"
+                      tone={item.tone}
+                      className="shrink-0"
+                    />
                   </button>
                 ) : (
                   <div
@@ -4787,7 +4838,12 @@ export default function App() {
                     <span className="truncate text-[12px] font-medium text-slate-100">
                       {item.label}
                     </span>
-                    <Keycap label={item.hotkey} size="sm" tone={item.tone} />
+                    <Keycap
+                      label={item.hotkey}
+                      size="sm"
+                      tone={item.tone}
+                      className="shrink-0"
+                    />
                   </div>
                 )
               )}
@@ -4797,8 +4853,17 @@ export default function App() {
 
         {/* Click-through hint */}
         {settings?.clickThrough && (
-          <div className="bg-purple-500/20 px-3 py-1 text-center text-[10px] font-medium text-purple-200">
-            Click-through active · {hotkeyLabels.clickThrough}
+          <div
+            data-testid="click-through-strip"
+            className={
+              compact
+                ? "flex h-[24px] shrink-0 items-center justify-center border-t border-purple-400/25 bg-purple-500/20 px-2.5 text-[10px] font-medium text-purple-200"
+                : "shrink-0 bg-purple-500/20 px-3 py-1 text-center text-[10px] font-medium text-purple-200"
+            }
+          >
+            <span className="truncate">
+              Click-through active · {hotkeyLabels.clickThrough}
+            </span>
           </div>
         )}
 
@@ -4918,9 +4983,7 @@ export default function App() {
         {showCompactAutoNextToast && autoNextToast && (
           <div
             data-testid="auto-next-toast"
-            className={`flex min-h-[28px] items-center justify-between gap-1.5 border-t border-emerald-400/25 bg-emerald-500/14 px-2.5 py-1 text-[10.5px] text-emerald-100 ${
-              showCompactAmbientStrip ? "shrink-0" : "flex-1"
-            }`}
+            className="flex h-[28px] shrink-0 items-center justify-between gap-1.5 border-t border-emerald-400/25 bg-emerald-500/14 px-2.5 py-1 text-[10.5px] text-emerald-100"
           >
             <div
               className="flex min-w-0 flex-1 items-center gap-1.5"
@@ -4941,7 +5004,7 @@ export default function App() {
                 void handleSetAutoNextForApp(false, autoNextToast.appLabel)
               }
               title={`Turn off Auto-next${autoNextToast.appLabel ? ` for ${autoNextToast.appLabel}` : ""} (${hotkeyLabels.toggleAutoNext})`}
-              className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-300/35 bg-emerald-500/20 px-1.5 py-[1px] text-[9.5px] font-medium text-emerald-50 transition hover:bg-emerald-500/35"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-emerald-300/35 bg-emerald-500/20 px-1.5 py-[1px] text-[9.5px] font-medium text-emerald-50 transition hover:bg-emerald-500/35"
             >
               <span>Turn off</span>
               <kbd className="rounded bg-black/30 px-1 font-mono text-[9px] text-emerald-200">
@@ -4963,9 +5026,7 @@ export default function App() {
         {showCompactBannerStrip && compactBannerMessage && (
           <div
             data-testid="compact-banner-strip"
-            className={`flex min-h-[28px] items-center justify-between gap-2 border-t px-2.5 py-1 text-[10.5px] ${
-              showCompactAmbientStrip ? "shrink-0" : "flex-1"
-            } ${
+            className={`flex h-[28px] shrink-0 items-center justify-between gap-2 border-t px-2.5 py-1 text-[10.5px] ${
               errorToastActive || voiceState === "error"
                 ? "border-rose-400/25 bg-rose-500/18 text-rose-100"
                 : "border-sky-400/20 bg-sky-500/12 text-sky-100"
@@ -5085,7 +5146,11 @@ export default function App() {
             data-testid="voice-flag-capture-pill"
             className={`flex items-center gap-1.5 bg-amber-500/[0.12] text-amber-100 ${
               compact
-                ? "min-h-[34px] flex-1 flex-nowrap border-t border-amber-400/30 px-2.5 py-1.5 text-[10.5px]"
+                ? `${
+                    devFlagCapture.phase === "transcribing"
+                      ? "h-[34px]"
+                      : "h-[36px]"
+                  } shrink-0 flex-nowrap border-t border-amber-400/30 px-2.5 py-1.5 text-[10.5px]`
                 : "flex-wrap border-b border-amber-400/30 px-3 py-1.5 text-[11px]"
             }`}
           >
@@ -5895,9 +5960,13 @@ export default function App() {
                       <LazyWelcomeFlow
                         permissions={permissions}
                         primaryNeedsApiKey={primaryNeedsApiKey}
+                        sttLanguage={settings?.stt.language}
                         sttModelId={settings?.stt.model}
                         sttStreamingModelId={settings?.stt.streamingModel}
                         embeddedLlmModelId={settings?.anchorPill?.localModel?.model}
+                        onChangeSpeechLanguageMode={
+                          handleChangeOnboardingSpeechLanguage
+                        }
                         onRequestPermission={handleRequestPermission}
                         onRestartApp={handleRestartApp}
                         onOpenModelSettings={handleOpenModelSettings}

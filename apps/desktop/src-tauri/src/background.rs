@@ -16,20 +16,19 @@ pub(crate) fn emit_whisper_download_progress(
     });
 
     if update_voice_banner {
+        let engine_label = if is_parakeet_model_id(&progress.model_id) {
+            "Parakeet"
+        } else {
+            "Whisper"
+        };
         let msg = if progress.done {
-            "Transcribing with Whisper...".to_string()
+            format!("Transcribing with {engine_label}...")
         } else if let Some(total) = progress.total_bytes.filter(|&t| t > 0) {
             let pct = ((progress.downloaded_bytes as f64 / total as f64) * 100.0).min(100.0);
-            format!(
-                "Downloading Whisper {} ({pct:.0}%)...",
-                progress.model_id
-            )
+            format!("Downloading {engine_label} ({pct:.0}%)...")
         } else {
             let mb = progress.downloaded_bytes as f64 / (1024.0 * 1024.0);
-            format!(
-                "Downloading Whisper {} ({mb:.1} MB)...",
-                progress.model_id
-            )
+            format!("Downloading {engine_label} ({mb:.1} MB)...")
         };
         let _ = events_tx.send(HudEvent::VoiceStateChanged {
             state: VoiceState::Transcribing,
@@ -243,41 +242,55 @@ pub(crate) fn spawn_whisper_preload(state: AppState, delay_startup: bool) {
             let wait_ms = if to_download.is_empty() { 150 } else { 1500 };
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
         }
+        let mut all_downloads_ok = true;
         for model_id in to_download {
-            tracing::info!(model = %model_id, "starting background Whisper model pre-download");
+            tracing::info!(model = %model_id, "starting background STT model pre-download");
             let tx = events_tx.clone();
             if let Err(err) = perception_download_whisper_model(&model_id, move |p| {
                 emit_whisper_download_progress(&tx, p, false);
             })
             .await
             {
-                tracing::warn!(model = %model_id, %err, "background Whisper model pre-download failed");
+                all_downloads_ok = false;
+                tracing::warn!(model = %model_id, %err, "background STT model pre-download failed");
             }
         }
-        // Step 1: Pre-warm the fast streaming Whisper model FIRST so Pass 1 of live dictation
-        // has 0ms cold-start latency and never blocks behind the ~1.5 GB primary polish model.
+        // Step 1: Pre-warm the fast streaming STT model FIRST so Pass 1 of live dictation
+        // has 0ms cold-start latency and never blocks behind a heavier primary polish model.
         let stream_cfg = stt_cfg.clone();
         let _ = tokio::task::spawn_blocking(move || prewarm_streaming_whisper_model(&stream_cfg))
             .await;
+
+        // If the configured model is ready on disk, evict any temporary fallback engine that
+        // may have served dictation while the background upgrade download was in flight.
+        if all_downloads_ok {
+            let evict_cfg = stt_cfg.clone();
+            let _ = tokio::task::spawn_blocking(move || evict_unselected_stt_engines(&evict_cfg))
+                .await;
+        }
 
         // Step 2: Ensure lightweight CPU helpers (Silero VAD + Smart Turn).
         if let Err(err) = ensure_silero_vad_model().await {
             tracing::warn!(%err, "background Silero VAD model setup skipped (falling back to energy VAD)");
         }
-        if stt_cfg.ask_auto_send_enabled {
+        if stt_cfg.ask_auto_send_enabled || stt_cfg.dictation_auto_submit_enabled {
             if let Err(err) = ensure_smart_turn_model().await {
                 tracing::warn!(%err, "background Smart Turn model setup skipped (falling back to linguistic scoring)");
             }
         }
 
-        // Step 3: Pre-warm the larger primary polish model ONLY when dictation is idle so it
-        // never acquires Whisper's global load lock or contends on Metal during live speech.
-        while state_bg.audio.is_recording() || state_bg.live_dictation.lock().is_some() {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // Step 3: In Dual-Model mode, pre-warm the larger primary polish model ONLY when dictation
+        // is idle so it never acquires Whisper's global load lock or contends on Metal during live
+        // speech. Single-model mode (including default Parakeet TDT) is already hot from Step 1.
+        if is_dual_model_active(&stt_cfg) {
+            while state_bg.audio.is_recording() || state_bg.live_dictation.lock().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            }
+            let primary_cfg = stt_cfg.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || prewarm_primary_whisper_model(&primary_cfg))
+                    .await;
         }
-        let primary_cfg = stt_cfg.clone();
-        let _ = tokio::task::spawn_blocking(move || prewarm_primary_whisper_model(&primary_cfg))
-            .await;
     });
     *guard = Some(handle);
 }

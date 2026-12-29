@@ -2348,7 +2348,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       {/* Compact Live Transcript Header */}
       <div
         data-testid="transcript-drawer-header"
-        className="flex shrink-0 items-center justify-between gap-2"
+        className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1"
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <AudioLevelBars
@@ -2380,13 +2380,13 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-1">
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setShowHistory((prev) => !prev)}
             aria-label="Toggle saved transcript history"
-            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
               showHistory
                 ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
                 : "border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200"
@@ -2397,7 +2397,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 : "Browse past meetings and video transcripts"
             }
           >
-            <History className="h-2.5 w-2.5" />
+            <History className="h-2.5 w-2.5 shrink-0" />
             <span>
               {historyCount > 0 ? `History · ${historyCount}` : "History"}
             </span>
@@ -2408,7 +2408,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setTimerMenuOpen((prev) => !prev)}
             aria-label="Timed recording and page context capture"
-            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
               timerEndsAtMs !== null
                 ? "border-amber-400/50 bg-amber-500/18 text-amber-100"
                 : timerMenuOpen
@@ -2421,7 +2421,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 : "Record transcript + page context for a set duration and auto-save"
             }
           >
-            <Timer className="h-2.5 w-2.5" />
+            <Timer className="h-2.5 w-2.5 shrink-0" />
             <span
               className={
                 timerEndsAtMs !== null ? "font-mono tabular-nums" : ""
@@ -2440,7 +2440,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             onMouseDown={(e) => e.preventDefault()}
             onClick={onToggleAutoAnswer}
             aria-label="Toggle automatic question answering"
-            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
               autoAnswer
                 ? "border-sky-400/40 bg-sky-500/15 text-sky-200"
                 : "border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200"
@@ -2451,7 +2451,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                 : "Auto-assist OFF (recommended): only calls AI when you ask or click an action"
             }
           >
-            <Zap className="h-2.5 w-2.5" />
+            <Zap className="h-2.5 w-2.5 shrink-0" />
             <span>Auto</span>
           </button>
 
@@ -2460,7 +2460,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             onMouseDown={(e) => e.preventDefault()}
             onClick={onToggleMic}
             aria-label="Toggle transcribing your microphone while recording"
-            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
               micActive
                 ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
                 : "border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200"
@@ -2472,9 +2472,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             }
           >
             {micActive ? (
-              <Mic className="h-2.5 w-2.5" />
+              <Mic className="h-2.5 w-2.5 shrink-0" />
             ) : (
-              <MicOff className="h-2.5 w-2.5" />
+              <MicOff className="h-2.5 w-2.5 shrink-0" />
             )}
             <span>Mic</span>
           </button>

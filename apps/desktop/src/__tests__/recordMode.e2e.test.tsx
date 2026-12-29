@@ -70,6 +70,8 @@ describe("Record Mode End-to-End UI Workflows", () => {
       "Can we cut Redis p99 latency before the Friday release?"
     );
     expect(screen.getByText("1 section")).toBeInTheDocument();
+    const transcriptHeader = screen.getByTestId("transcript-drawer-header");
+    expect(transcriptHeader.className).toContain("flex-wrap");
     expect(
       screen.getByRole("button", { name: "Copy full transcript" })
     ).toBeEnabled();

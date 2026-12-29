@@ -1400,6 +1400,323 @@ fn is_incomplete_trailing_that(clause: &[String]) -> bool {
     false
 }
 
+/// Returns `true` when trailing `"before"` functions as a complete retrospective temporal
+/// adverb (or comparative/prepositional closure) rather than a hanging temporal subordinator
+/// or preposition awaiting an event/NP (`"Let's run the tests before"`, `"We should check
+/// the logs before"`, `"It crashed right before"`).
+///
+/// English `"before"` is a complete sentence-final adverb in two structural environments:
+/// 1. **Comparative / prepositional closure**: immediately preceded by `"than"`, `"like"`,
+///    `"as"`, `"from"`, or `[compared|comparing|compare|prior|relative|similar|back|close, "to"]`
+///    (e.g. `"faster than before."`, `"just like before."`, `"compared to before."`).
+/// 2. **Retrospective / experiential clause**: the clause establishes past, perfect, or
+///    experiential temporal reference (finite past auxiliary/copula, experiential adverb,
+///    unambiguous irregular past/participle verb, or regular `-ed` past/participle verb)
+///    without a degree/measure modifier directly preceding `"before"` (`"right before"`,
+///    `"minutes before"`), without a prenominal determiner turning the participle into an
+///    NP adjective (`"the updated config before"`, `"the broken test before"`), and without
+///    a prospective/irrealis modal appearing after the last past marker (`"I said we should
+///    check the logs before"`).
+fn is_complete_adverbial_before(clause: &[String]) -> bool {
+    let n = clause.len();
+    if n < 2 {
+        return false;
+    }
+
+    let prev = clause[n - 2].as_str();
+
+    // 1. Direct degree or temporal-measure modifiers immediately preceding "before"
+    //    strongly project a following event/NP ("It crashed right before [the release]",
+    //    "It failed minutes before [launch]", "not long before [that]").
+    if matches!(
+        prev,
+        "right"
+            | "just"
+            | "shortly"
+            | "immediately"
+            | "long"
+            | "soon"
+            | "seconds"
+            | "minutes"
+            | "hours"
+            | "days"
+            | "weeks"
+            | "months"
+            | "years"
+            | "even"
+            | "well"
+    ) {
+        return false;
+    }
+
+    // 2. Comparative & prepositional nominalizations of "before":
+    //    "faster than before", "just like before", "same as before", "from before",
+    //    "compared to before", "go back to before".
+    if matches!(prev, "than" | "like" | "as" | "from") {
+        return true;
+    }
+    if n >= 3
+        && prev == "to"
+        && matches!(
+            clause[n - 3].as_str(),
+            "compared"
+                | "comparing"
+                | "compare"
+                | "prior"
+                | "relative"
+                | "similar"
+                | "back"
+                | "close"
+        )
+    {
+        return true;
+    }
+
+    // 3. Retrospective / experiential clause tense check across words preceding "before".
+    let prefix = &clause[..n - 1];
+    let mut last_past_idx: Option<usize> = None;
+
+    for (i, token) in prefix.iter().enumerate() {
+        let w = token.as_str();
+        let next = prefix.get(i + 1).map(|s| s.as_str());
+        let preceded_by_det = i > 0
+            && matches!(
+                prefix[i - 1].as_str(),
+                "a" | "an"
+                    | "the"
+                    | "my"
+                    | "your"
+                    | "our"
+                    | "their"
+                    | "his"
+                    | "her"
+                    | "its"
+                    | "every"
+                    | "each"
+                    | "some"
+                    | "any"
+                    | "no"
+            );
+
+        // Past-tense auxiliaries/copulas & experiential adverbs.
+        // Exclude bare "have"/"has" (possessive "We have a meeting before" and deontic
+        // "We have to test this before") — genuine present-perfect clauses carry a past
+        // participle or experiential adverb ("Have we seen this before?", "I've never...").
+        // Exclude deontic "had to" ("We had to stop before [merging]").
+        let is_past_aux_or_adv = matches!(
+            w,
+            "was"
+                | "were"
+                | "wasn't"
+                | "weren't"
+                | "did"
+                | "didn't"
+                | "hadn't"
+                | "never"
+                | "ever"
+                | "already"
+                | "previously"
+                | "earlier"
+                | "formerly"
+                | "once"
+        ) || (w == "had" && next != Some("to"));
+
+        if is_past_aux_or_adv {
+            last_past_idx = Some(i);
+            continue;
+        }
+
+        // Prenominal determiner + participle ("the broken test", "the updated config",
+        // "my approved PR") is an NP modifier rather than a past-tense clause predicate.
+        if preceded_by_det {
+            continue;
+        }
+
+        // Prospective / deontic past verbs taking an infinitive complement ("I wanted to
+        // verify this before", "We needed to check this before", "I forgot to save before")
+        // frequently introduce a hanging temporal subordinator.
+        if next == Some("to")
+            && matches!(
+                w,
+                "wanted"
+                    | "needed"
+                    | "planned"
+                    | "expected"
+                    | "supposed"
+                    | "intended"
+                    | "meant"
+                    | "forgot"
+            )
+        {
+            continue;
+        }
+
+        // Unambiguous irregular past-tense & past-participle verbs (omitting base/imperative
+        // homographs like "let", "set", "put", "read", "cut", "hit", "run", "come").
+        let is_irregular_past = matches!(
+            w,
+            "been"
+                | "done"
+                | "seen"
+                | "saw"
+                | "heard"
+                | "said"
+                | "told"
+                | "made"
+                | "built"
+                | "wrote"
+                | "written"
+                | "ran"
+                | "went"
+                | "gone"
+                | "came"
+                | "got"
+                | "gotten"
+                | "took"
+                | "taken"
+                | "gave"
+                | "given"
+                | "found"
+                | "known"
+                | "knew"
+                | "thought"
+                | "felt"
+                | "kept"
+                | "left"
+                | "met"
+                | "paid"
+                | "sent"
+                | "shown"
+                | "spoke"
+                | "spoken"
+                | "spent"
+                | "stood"
+                | "understood"
+                | "won"
+                | "lost"
+                | "broke"
+                | "broken"
+                | "chosen"
+                | "chose"
+                | "driven"
+                | "drove"
+                | "eaten"
+                | "ate"
+                | "fallen"
+                | "fell"
+                | "forgotten"
+                | "forgot"
+                | "held"
+                | "led"
+                | "meant"
+                | "proven"
+                | "shook"
+                | "shaken"
+                | "slept"
+                | "sold"
+                | "taught"
+                | "thrown"
+                | "threw"
+                | "worn"
+                | "wore"
+                | "caught"
+                | "brought"
+                | "bought"
+                | "fought"
+                | "stuck"
+                | "struck"
+                | "began"
+                | "begun"
+                | "flew"
+                | "flown"
+                | "grew"
+                | "grown"
+                | "drew"
+                | "drawn"
+        );
+
+        let is_regular_past = w.len() >= 4
+            && w.ends_with("ed")
+            && !matches!(
+                w,
+                "need"
+                    | "feed"
+                    | "seed"
+                    | "speed"
+                    | "bleed"
+                    | "breed"
+                    | "heed"
+                    | "weed"
+                    | "steed"
+                    | "creed"
+                    | "greed"
+                    | "proceed"
+                    | "succeed"
+                    | "exceed"
+                    | "indeed"
+                    | "shed"
+                    | "sled"
+                    | "embed"
+                    | "hundred"
+                    | "naked"
+                    | "wicked"
+                    | "sacred"
+                    | "beloved"
+                    | "hatred"
+                    | "kindred"
+            );
+
+        if is_irregular_past || is_regular_past {
+            last_past_idx = Some(i);
+        }
+    }
+
+    let Some(past_idx) = last_past_idx else {
+        return false;
+    };
+
+    // If a future/irrealis/deontic modal appears *after* the last past marker (e.g.,
+    // "I said we should check the logs before", "He told me we need to test this before"),
+    // the trailing clause is prospective rather than retrospective.
+    let trailing = &prefix[past_idx + 1..];
+    for (j, token) in trailing.iter().enumerate() {
+        let w = token.as_str();
+        let next = trailing.get(j + 1).map(|s| s.as_str());
+        if matches!(
+            w,
+            "will"
+                | "won't"
+                | "would"
+                | "wouldn't"
+                | "should"
+                | "shouldn't"
+                | "must"
+                | "shall"
+                | "can"
+                | "can't"
+                | "cannot"
+                | "could"
+                | "couldn't"
+                | "let's"
+                | "need"
+                | "needs"
+                | "want"
+                | "wants"
+                | "wanna"
+                | "going"
+                | "gonna"
+                | "plan"
+                | "planning"
+                | "gotta"
+        ) || (matches!(w, "have" | "has") && next == Some("to"))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Checks whether a trailing word from `AMBIGUOUS_TRAILING_WORDS` forms a genuinely complete
 /// English clause ending (embedded/direct wh-clause stranding, phrasal verb particle, preference
 /// predicate, or elliptical pro-form).
@@ -1807,6 +2124,24 @@ fn is_valid_ambiguous_ending(
             final_sentence
         };
         if !is_incomplete_trailing_that(that_clause) {
+            return true;
+        }
+    }
+
+    // 6. Temporal adverb / comparative closure "before":
+    //    e.g. "...how this compares with the other things that we were using before.",
+    //    "Have we seen this before?", "It worked fine before.", "This is faster than before.",
+    //    "Do it just like before."
+    //    Still hold when "before" is a hanging subordinator/preposition in prospective,
+    //    imperative, deontic, or degree-modified clauses ("Let's run the tests before",
+    //    "We should check the logs before", "We have to test this before", "It crashed right before").
+    if last == "before" {
+        let before_clause = if final_comma_clause.len() >= 2 {
+            final_comma_clause
+        } else {
+            final_sentence
+        };
+        if is_complete_adverbial_before(before_clause) {
             return true;
         }
     }
@@ -4401,6 +4736,120 @@ mod tests {
             "I need one that",
             "Show me things that",
             "Find someone that",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete utterance `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete}`, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_before_distinguishes_temporal_adverb_from_incomplete_subordinator() {
+        let signals = TurnContextSignals {
+            has_selected_text: false,
+            idle_keyboard_secs: 1.5,
+            focused_element_editable: false,
+            in_active_call: false,
+            speech_duration_secs: 5.0,
+        };
+
+        // 1. Exact flag-20261229-075452 repro + generalizable retrospective / comparative
+        //    temporal-adverb "before" endings: must score as complete clauses (>= 0.70 when
+        //    punctuated, >= 0.60 when unpunctuated) and unblock under sustained silence even
+        //    when Smart Turn acoustic p_eou is hesitant.
+        let flagged = "how this compares with the other things that we were using before.";
+        let eval_flagged_low = compute_adaptive_turn_score(Some(0.05), flagged, &signals);
+        assert_eq!(eval_flagged_low.suppressed_reason, None);
+        assert!(
+            eval_flagged_low.syntactic_score >= 0.70,
+            "expected complete punctuated score >= 0.70 for `{flagged}`, got {}",
+            eval_flagged_low.syntactic_score
+        );
+        let unblocked = apply_sustained_silence_override(eval_flagged_low, 2_450);
+        assert!(
+            matches!(unblocked.decision, TurnDecision::WaitMs(_)),
+            "expected sustained silence to unblock `{flagged}`, got {unblocked:?}"
+        );
+
+        for complete in [
+            flagged,
+            "Have we seen this before?",
+            "I've never tried that before.",
+            "It worked fine before.",
+            "This is much faster than before.",
+            "Do it just like before.",
+            "Use the config from before.",
+            "This is way better compared to before.",
+            "What did we use before?",
+            "We should have caught this before.",
+        ] {
+            let eval_high = compute_adaptive_turn_score(Some(0.85), complete, &signals);
+            assert_eq!(
+                eval_high.suppressed_reason, None,
+                "complete utterance `{complete}` must not be suppressed, got {eval_high:?}"
+            );
+            assert!(
+                eval_high.syntactic_score >= 0.64,
+                "expected syntactic >= 0.64 for `{complete}`, got {}",
+                eval_high.syntactic_score
+            );
+            assert!(
+                matches!(eval_high.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for `{complete}`, got {eval_high:?}"
+            );
+
+            let eval_low = compute_adaptive_turn_score(Some(0.05), complete, &signals);
+            let override_eval = apply_sustained_silence_override(eval_low, 2_650);
+            assert!(
+                matches!(override_eval.decision, TurnDecision::WaitMs(_)),
+                "sustained silence must unblock `{complete}`, got {override_eval:?}"
+            );
+        }
+
+        // Unpunctuated long retrospective clause ending in "before" must also score >= 0.60
+        // and unblock after sustained unpunctuated declarative silence.
+        let unpunct_flagged = "how this compares with the other things that we were using before";
+        let eval_unpunct = compute_adaptive_turn_score(Some(0.05), unpunct_flagged, &signals);
+        assert!(
+            eval_unpunct.syntactic_score >= 0.60,
+            "expected unpunctuated syntactic >= 0.60 for `{unpunct_flagged}`, got {}",
+            eval_unpunct.syntactic_score
+        );
+        let unpunct_override = apply_sustained_silence_override(eval_unpunct, 2_650);
+        assert!(
+            matches!(unpunct_override.decision, TurnDecision::WaitMs(_)),
+            "sustained silence must unblock unpunctuated `{unpunct_flagged}`, got {unpunct_override:?}"
+        );
+
+        // 2. Negative guards: prospective, imperative, deontic, possessive, prenominal-participle,
+        //    embedded-modal, and degree-modified clauses ending in "before" must still Hold even
+        //    at high acoustic p_eou.
+        for incomplete in [
+            "Let's run the tests before",
+            "We should check the logs before",
+            "Make sure you commit before",
+            "We have to test this before",
+            "We have a meeting before",
+            "We had to stop before",
+            "I wanted to verify this before",
+            "I forgot to save before",
+            "I said we should check the logs before",
+            "We need to check the updated config before",
+            "Let's fix the broken test before",
+            "Can we embed this before",
+            "Set the flag before",
+            "It crashed right before",
+            "It failed minutes before",
+            "Can we check before",
+            "Before",
         ] {
             let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
             assert_eq!(

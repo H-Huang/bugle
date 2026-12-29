@@ -264,4 +264,50 @@ describe("PromptBar focus-aware voice dictation", () => {
     });
     expect(input.value).toBe("Follow-up dictated prompt");
   });
+
+  it("enables clean wrapping and preserves input min-width when shortcut badges are visible", () => {
+    const { rerender } = render(
+      <PromptBar
+        voiceState="idle"
+        callActive={false}
+        isStreaming={false}
+        shortcutBadgesVisible={false}
+        pttHotkeyLabel="⌥Space"
+        captureAskHotkeyLabel="⌘⇧A"
+        copyBriefHotkeyLabel="⌘⇧B"
+        onCopyAgentBrief={vi.fn().mockResolvedValue(true)}
+        codePresets={[]}
+        onToggleVoice={vi.fn()}
+        onSubmitPrompt={vi.fn().mockResolvedValue(undefined)}
+        onCancelStream={vi.fn()}
+        onSelectPreset={vi.fn()}
+      />
+    );
+
+    const input = screen.getByLabelText("Prompt input");
+    const form = input.closest("form")!;
+    expect(form.className).not.toContain("flex-wrap");
+    expect(input.className).toContain("min-w-0");
+
+    rerender(
+      <PromptBar
+        voiceState="idle"
+        callActive={false}
+        isStreaming={false}
+        shortcutBadgesVisible={true}
+        pttHotkeyLabel="⌥Space"
+        captureAskHotkeyLabel="⌘⇧A"
+        copyBriefHotkeyLabel="⌘⇧B"
+        onCopyAgentBrief={vi.fn().mockResolvedValue(true)}
+        codePresets={[]}
+        onToggleVoice={vi.fn()}
+        onSubmitPrompt={vi.fn().mockResolvedValue(undefined)}
+        onCancelStream={vi.fn()}
+        onSelectPreset={vi.fn()}
+      />
+    );
+
+    expect(form.className).toContain("flex-wrap");
+    expect(input.className).toContain("min-w-[140px]");
+  });
 });

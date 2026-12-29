@@ -17,6 +17,7 @@ const mockApi = vi.hoisted(() => ({
   uninstallMcpClient: vi.fn(),
   setMcpRuleEnabled: vi.fn(),
   listWhisperModels: vi.fn(),
+  deleteWhisperModel: vi.fn(),
   listAudioInputDevices: vi.fn(),
   getVoiceDatasetStats: vi.fn(),
   getPersonalLoraStatus: vi.fn(),
@@ -1551,6 +1552,181 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     await waitFor(() => {
       const saved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
       expect(saved.stt.language).toBe("en");
+    });
+  });
+
+  it("toggles between Whisper and Parakeet TDT local speech engines and restores prior Whisper model", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    mockApi.listWhisperModels.mockResolvedValue([
+      {
+        id: "large-v3-turbo-q8_0",
+        label: "Large v3 Turbo Q8_0",
+        filename: "ggml-large-v3-turbo-q8_0.bin",
+        sizeMb: 874,
+        downloaded: true,
+        recommended: true,
+      },
+      {
+        id: "parakeet-tdt-0.6b-v2",
+        label: "Parakeet TDT 0.6B v2 (Fast CPU · English)",
+        filename: "parakeet-tdt-0.6b-v2-int8",
+        sizeMb: 616,
+        downloaded: true,
+        recommended: false,
+      },
+    ]);
+
+    const settings = createSettings();
+    settings.stt.provider = "localWhisper";
+    settings.stt.model = "large-v3-turbo-q8_0";
+    settings.stt.streamingModel = "small.en-q5_1";
+
+    render(
+      <SettingsDrawer
+        settings={settings}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: true,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    const searchBox = screen.getByLabelText("Search settings");
+    await user.type(searchBox, "speech-to-text");
+    await user.click(
+      await screen.findByText(/Speech-to-Text provider, language/i)
+    );
+
+    const parakeetRadio = await screen.findByRole("radio", {
+      name: "Parakeet TDT",
+    });
+    await user.click(parakeetRadio);
+
+    await waitFor(() => {
+      const saved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
+      expect(saved.stt.model).toBe("parakeet-tdt-0.6b-v2");
+      expect(saved.stt.streamingModel).toBe("same");
+    });
+
+    // While on Parakeet with a downloaded Whisper model on disk, Settings offers 1-click cleanup.
+    expect(
+      screen.getByText(/1 unused Whisper model on disk/i)
+    ).toBeInTheDocument();
+
+    // Flipping back to Whisper restores the prior Whisper primary & streaming model.
+    const whisperRadio = screen.getByRole("radio", { name: "Whisper" });
+    await user.click(whisperRadio);
+
+    await waitFor(() => {
+      const saved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
+      expect(saved.stt.model).toBe("large-v3-turbo-q8_0");
+      expect(saved.stt.streamingModel).toBe("small.en-q5_1");
+    });
+  });
+
+  it("removes unused downloaded Whisper models in one click when using Parakeet", async () => {
+    const user = userEvent.setup({ delay: null });
+    const parakeetOnly = [
+      {
+        id: "parakeet-tdt-0.6b-v2",
+        label: "Parakeet TDT 0.6B v2 (English) — Recommended (~616 MB)",
+        filename: "parakeet-tdt-0.6b-v2-int8",
+        sizeMb: 616,
+        downloaded: true,
+        recommended: true,
+      },
+      {
+        id: "small.en-q5_1",
+        label: "Small Compact",
+        filename: "ggml-small.en-q5_1.bin",
+        sizeMb: 181,
+        downloaded: false,
+        recommended: false,
+      },
+      {
+        id: "large-v3-turbo-q8_0",
+        label: "Large v3 Turbo Q8_0",
+        filename: "ggml-large-v3-turbo-q8_0.bin",
+        sizeMb: 834,
+        downloaded: false,
+        recommended: true,
+      },
+    ];
+    mockApi.listWhisperModels.mockResolvedValue([
+      parakeetOnly[0],
+      { ...parakeetOnly[1], downloaded: true },
+      { ...parakeetOnly[2], downloaded: true },
+    ]);
+    mockApi.deleteWhisperModel.mockResolvedValue(parakeetOnly);
+
+    const settings = createSettings();
+    settings.stt.provider = "localWhisper";
+    settings.stt.model = "parakeet-tdt-0.6b-v2";
+    settings.stt.streamingModel = null;
+
+    render(
+      <SettingsDrawer
+        settings={settings}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: true,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    const searchBox = screen.getByLabelText("Search settings");
+    await user.type(searchBox, "speech-to-text");
+    await user.click(
+      await screen.findByText(/Speech-to-Text provider, language/i)
+    );
+
+    expect(
+      await screen.findByText(/2 unused Whisper models on disk/i)
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Remove unused/i }));
+
+    await waitFor(() => {
+      expect(mockApi.deleteWhisperModel).toHaveBeenCalledWith("small.en-q5_1");
+      expect(mockApi.deleteWhisperModel).toHaveBeenCalledWith(
+        "large-v3-turbo-q8_0"
+      );
     });
   });
 });

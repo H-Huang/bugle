@@ -1093,8 +1093,10 @@ mod tests {
         let Some(bin) = resolve_ghost_cursor_binary(None) else {
             return;
         };
-        let mut settings = GhostCursorSettings::default();
-        settings.enabled = true;
+        let settings = GhostCursorSettings {
+            enabled: true,
+            ..Default::default()
+        };
 
         let sidecar = GhostCursorSidecar::with_binary(bin).with_timeout(Duration::from_secs(5));
         let hide_resp = sidecar
@@ -1131,8 +1133,10 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn sidecar_reports_unsupported_platform_when_enabled_on_non_macos() {
-        let mut settings = GhostCursorSettings::default();
-        settings.enabled = true;
+        let settings = GhostCursorSettings {
+            enabled: true,
+            ..Default::default()
+        };
         let sidecar = GhostCursorSidecar::new();
         let err = sidecar
             .list_controls(&settings, Some("Orca".into()), None)

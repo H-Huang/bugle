@@ -41,7 +41,7 @@ export const AmbientSuggestionStrip = memo(function AmbientSuggestionStrip({
       data-testid={isCompact ? "compact-ambient-strip" : "expanded-ambient-banner"}
       className={
         isCompact
-          ? "flex min-h-[34px] flex-1 items-center justify-between gap-2 border-t border-indigo-400/20 bg-indigo-950/35 px-2.5 py-1.5"
+          ? "flex h-[34px] shrink-0 items-center justify-between gap-2 border-t border-indigo-400/20 bg-indigo-950/35 px-2.5 py-1.5"
           : "flex items-center justify-between gap-2 rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-3 py-2"
       }
     >

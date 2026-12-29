@@ -877,7 +877,7 @@ impl Default for SttConfig {
     fn default() -> Self {
         Self {
             provider: SttProviderKind::LocalWhisper,
-            model: "large-v3-turbo-q8_0".to_string(),
+            model: "parakeet-tdt-0.6b-v2".to_string(),
             streaming_model: None,
             base_url: None,
             whisper_bin_path: None,
@@ -2396,7 +2396,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 12,
+            settings_version: 13,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),

@@ -159,6 +159,7 @@ describe("AnchorPillApp", () => {
         lens: "custom",
       });
     });
+    await screen.findByText(/dedup_overlap_prefix/i);
 
     fireEvent.click(screen.getByText("Open in HUD"));
     expect(mockedApi.anchorPillSendToHud).toHaveBeenCalledWith(

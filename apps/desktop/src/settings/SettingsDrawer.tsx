@@ -748,6 +748,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   );
   const [verifyingStealth, setVerifyingStealth] = useState(false);
   const refreshedModelDoneRef = useRef<string | null>(null);
+  const lastWhisperModelRef = useRef<string | null>(null);
+  const lastWhisperStreamingModelRef = useRef<string | null | undefined>(
+    undefined
+  );
 
   const isMac = detectIsMac(permissions?.platform);
   const pasteKey = pasteShortcutLabel(isMac);
@@ -1551,6 +1555,22 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     try {
       const updated = await api.deleteWhisperModel(modelId);
       setWhisperModels(updated);
+    } catch (err) {
+      setWhisperError(String(err));
+    }
+  };
+
+  const handleDeleteWhisperModelsBatch = async (modelIds: string[]) => {
+    if (modelIds.length === 0) return;
+    setWhisperError(null);
+    try {
+      let latest: WhisperModelInfo[] | null = null;
+      for (const modelId of modelIds) {
+        latest = await api.deleteWhisperModel(modelId);
+      }
+      if (latest) {
+        setWhisperModels(latest);
+      }
     } catch (err) {
       setWhisperError(String(err));
     }
@@ -2999,7 +3019,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   settingId="voice-stt-provider"
                   highlighted={highlightedSettingId === "voice-stt-provider"}
                   title="Speech-to-Text Engine"
-                  description="Local Whisper runs completely on your device with no API key."
+                  description="Runs 100% locally on your device with no API key (Parakeet TDT by default, or Whisper for multilingual)."
                   vertical
                 >
                   <div className="space-y-2.5">
@@ -3018,7 +3038,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 provider,
                                 model:
                                   provider === "localWhisper"
-                                    ? "large-v3-turbo-q8_0"
+                                    ? "parakeet-tdt-0.6b-v2"
                                     : provider === "appleSpeech"
                                       ? "on-device"
                                       : provider === "deepgram"
@@ -3026,12 +3046,16 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                         : provider === "localWhisperCli"
                                           ? "ggml-base.en"
                                           : "whisper-1",
+                                streamingModel:
+                                  provider === "localWhisper"
+                                    ? null
+                                    : prev.stt.streamingModel,
                               },
                             }));
                           }}
                         >
                           <option value="localWhisper">
-                            Local Whisper (Built-in, Offline)
+                            Built-in Local (Offline — Parakeet / Whisper)
                           </option>
                           <option value="openAiCompatible">
                             OpenAI / Groq / Whisper HTTP
@@ -3161,10 +3185,132 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     </div>
 
                     {draft.stt.provider === "localWhisper" ? (
+                      (() => {
+                        const PARAKEET_TDT_V2_ID = "parakeet-tdt-0.6b-v2";
+                        const isParakeetId = (id?: string | null) =>
+                          Boolean(
+                            id && id.trim().toLowerCase().startsWith("parakeet")
+                          );
+                        const usingParakeet = isParakeetId(draft.stt.model);
+                        const visibleModels = whisperModels.filter((m) =>
+                          usingParakeet ? isParakeetId(m.id) : !isParakeetId(m.id)
+                        );
+                        const activeStreamingId = draft.stt.streamingModel?.trim() || "";
+                        const unusedOtherEngineModels = whisperModels.filter(
+                          (m) =>
+                            m.downloaded &&
+                            (usingParakeet ? !isParakeetId(m.id) : isParakeetId(m.id)) &&
+                            m.id !== activeStreamingId
+                        );
+                        const unusedOtherEngineMb = unusedOtherEngineModels.reduce(
+                          (sum, m) => sum + (m.sizeMb || 0),
+                          0
+                        );
+                        const rawLang = (draft.stt.language || "en").trim().toLowerCase();
+                        const isEnglishLang =
+                          !rawLang ||
+                          rawLang === "en" ||
+                          rawLang.startsWith("en-") ||
+                          rawLang.startsWith("en_");
+                        const handleSwitchLocalEngine = (nextEngine: string) => {
+                          if (nextEngine === "parakeet") {
+                            if (!isParakeetId(draft.stt.model) && draft.stt.model) {
+                              lastWhisperModelRef.current = draft.stt.model;
+                              lastWhisperStreamingModelRef.current =
+                                draft.stt.streamingModel ?? null;
+                            }
+                            commitDraft((prev) => ({
+                              ...prev,
+                              stt: {
+                                ...prev.stt,
+                                model: PARAKEET_TDT_V2_ID,
+                                whisperModelPath: null,
+                                streamingModel: "same",
+                              },
+                            }));
+                          } else {
+                            const nonParakeet = whisperModels.filter(
+                              (m) => !isParakeetId(m.id)
+                            );
+                            const preferredDownloaded =
+                              nonParakeet.find(
+                                (m) =>
+                                  m.downloaded && m.id === "large-v3-turbo-q8_0"
+                              ) ??
+                              nonParakeet.find((m) => m.downloaded);
+                            const fallbackWhisperModel =
+                              lastWhisperModelRef.current ||
+                              preferredDownloaded?.id ||
+                              "large-v3-turbo-q8_0";
+                            const restoredStreaming =
+                              lastWhisperStreamingModelRef.current !== undefined
+                                ? lastWhisperStreamingModelRef.current
+                                : draft.stt.streamingModel === "same"
+                                  ? null
+                                  : (draft.stt.streamingModel ?? null);
+                            commitDraft((prev) => ({
+                              ...prev,
+                              stt: {
+                                ...prev.stt,
+                                model: fallbackWhisperModel,
+                                streamingModel: restoredStreaming,
+                              },
+                            }));
+                          }
+                        };
+                        return (
                       <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-slate-950/60 px-2.5 py-2">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium text-slate-100">
+                              Local Speech Engine
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {usingParakeet
+                                ? "NVIDIA Parakeet TDT (default — fast local CPU, single-model)"
+                                : "Built-in Whisper (local GPU, multilingual)"}
+                            </div>
+                          </div>
+                          <SegmentedControl
+                            size="xs"
+                            ariaLabel="Local Speech Engine"
+                            value={usingParakeet ? "parakeet" : "whisper"}
+                            options={[
+                              { value: "parakeet", label: "Parakeet TDT" },
+                              { value: "whisper", label: "Whisper" },
+                            ]}
+                            onChange={handleSwitchLocalEngine}
+                          />
+                        </div>
+
+                        {usingParakeet && !isEnglishLang && (
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-100">
+                            <span>
+                              Parakeet TDT is English-only. Switch to Whisper for non-English dictation.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleSwitchLocalEngine("whisper")}
+                              className="shrink-0 rounded-md border border-amber-300/35 bg-amber-400/15 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-400/25"
+                            >
+                              Switch to Whisper
+                            </button>
+                          </div>
+                        )}
+
+                        {usingParakeet && (
+                          <div className="rounded-lg border border-sky-400/25 bg-sky-500/[0.08] px-2.5 py-1.5 text-[10px] leading-relaxed text-sky-100/90">
+                            100% local on CPU (English, automatic punctuation &amp;
+                            casing). Handles both live streaming and final polish in a
+                            single ~616 MB model with zero GPU contention.
+                          </div>
+                        )}
+
                         <div className="flex items-center justify-between">
                           <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
-                            Built-in Whisper Models
+                            {usingParakeet
+                              ? "Built-in Parakeet Model"
+                              : "Built-in Whisper Models"}
                           </span>
                           <button
                             type="button"
@@ -3182,7 +3328,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         </div>
 
                         <div className="space-y-1">
-                          {whisperModels.map((m) => {
+                          {visibleModels.map((m) => {
                             const isSelected = draft.stt.model === m.id;
                             const isDownloading = downloadingModelId === m.id;
                             const pct =
@@ -3283,6 +3429,34 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           })}
                         </div>
 
+                        {unusedOtherEngineModels.length > 0 && (
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-slate-950/50 px-2.5 py-1.5 text-[10px] text-slate-300">
+                            <span>
+                              {unusedOtherEngineModels.length} unused{" "}
+                              {usingParakeet ? "Whisper" : "Parakeet"}{" "}
+                              {unusedOtherEngineModels.length === 1 ? "model" : "models"} on
+                              disk (~
+                              {unusedOtherEngineMb >= 1000
+                                ? `${(unusedOtherEngineMb / 1024).toFixed(1)} GB`
+                                : `${Math.round(unusedOtherEngineMb)} MB`}
+                              )
+                            </span>
+                            <button
+                              type="button"
+                              disabled={downloadingModelId !== null}
+                              onClick={() =>
+                                void handleDeleteWhisperModelsBatch(
+                                  unusedOtherEngineModels.map((m) => m.id)
+                                )
+                              }
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/12 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-500/22 disabled:opacity-50"
+                            >
+                              <Trash2 className="h-2.5 w-2.5" />
+                              Remove unused
+                            </button>
+                          </div>
+                        )}
+
                         {whisperError && (
                           <div className="rounded-lg border border-rose-400/30 bg-rose-500/15 p-1.5 text-[10px] text-rose-200">
                             {whisperError}
@@ -3312,72 +3486,92 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                               }));
                             }}
                           >
-                            <option value="auto">
-                              Auto (Fast live model → Primary final model)
-                            </option>
-                            <option value="small.en-q5_1">
-                              Small Compact English (181 MB) — Recommended Live
-                            </option>
-                            <option value="small-q5_1">
-                              Small Compact Multilingual (181 MB) — Multilingual Live
-                            </option>
-                            <option value="base.en-q5_1">
-                              Base Compact English (57 MB) — Fast & Light
-                            </option>
-                            <option value="base-q5_1">
-                              Base Compact Multilingual (57 MB) — Compact Multilingual
-                            </option>
-                            <option value="tiny.en-q5_1">
-                              Tiny Compact English (31 MB) — Ultra-Light Live
-                            </option>
-                            <option value="tiny.en">
-                              Tiny Standard English (75 MB)
-                            </option>
-                            <option value="base.en">
-                              Base Standard English (142 MB)
-                            </option>
-                            <option value="base">
-                              Base Standard Multilingual (142 MB)
-                            </option>
-                            <option value="same">
-                              Same as Primary Model
-                            </option>
+                            {usingParakeet ? (
+                              <>
+                                <option value="same">
+                                  Same as Parakeet TDT (Recommended — Single Model)
+                                </option>
+                                <option value="auto">
+                                  Auto (Single-model Parakeet TDT)
+                                </option>
+                                <option value="small.en-q5_1">
+                                  Small Compact English (181 MB) — Whisper Live → Parakeet Final
+                                </option>
+                              </>
+                            ) : (
+                              <>
+                                <option value="auto">
+                                  Auto (Fast live model → Primary final model)
+                                </option>
+                                <option value="small.en-q5_1">
+                                  Small Compact English (181 MB) — Recommended Live
+                                </option>
+                                <option value="small-q5_1">
+                                  Small Compact Multilingual (181 MB) — Multilingual Live
+                                </option>
+                                <option value="base.en-q5_1">
+                                  Base Compact English (57 MB) — Fast & Light
+                                </option>
+                                <option value="base-q5_1">
+                                  Base Compact Multilingual (57 MB) — Compact Multilingual
+                                </option>
+                                <option value="tiny.en-q5_1">
+                                  Tiny Compact English (31 MB) — Ultra-Light Live
+                                </option>
+                                <option value="tiny.en">
+                                  Tiny Standard English (75 MB)
+                                </option>
+                                <option value="base.en">
+                                  Base Standard English (142 MB)
+                                </option>
+                                <option value="base">
+                                  Base Standard Multilingual (142 MB)
+                                </option>
+                                <option value="same">
+                                  Same as Primary Model
+                                </option>
+                              </>
+                            )}
                           </select>
                         </div>
 
-                        <CollapsibleSection
-                          title="Custom Local Model File"
-                          badge={
-                            draft.stt.whisperModelPath ? (
-                              <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] text-sky-200">
-                                Custom
-                              </span>
-                            ) : (
-                              <span className="text-[9.5px] text-slate-500">
-                                Optional
-                              </span>
-                            )
-                          }
-                        >
-                          <PathPickerRow
-                            kind="file"
-                            prompt="Select custom Whisper model file (.bin)"
-                            value={draft.stt.whisperModelPath || ""}
-                            placeholder="Leave blank to use selected built-in model"
-                            onChange={(nextPath) =>
-                              commitDraft((prev) => ({
-                                ...prev,
-                                stt: {
-                                  ...prev.stt,
-                                  whisperModelPath: nextPath.trim() || null,
-                                },
-                              }))
+                        {!usingParakeet && (
+                          <CollapsibleSection
+                            title="Custom Local Model File"
+                            badge={
+                              draft.stt.whisperModelPath ? (
+                                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] text-sky-200">
+                                  Custom
+                                </span>
+                              ) : (
+                                <span className="text-[9.5px] text-slate-500">
+                                  Optional
+                                </span>
+                              )
                             }
-                            onPick={api.pickLocalPath}
-                            onReveal={api.revealLocalPath}
-                          />
-                        </CollapsibleSection>
+                          >
+                            <PathPickerRow
+                              kind="file"
+                              prompt="Select custom Whisper model file (.bin)"
+                              value={draft.stt.whisperModelPath || ""}
+                              placeholder="Leave blank to use selected built-in model"
+                              onChange={(nextPath) =>
+                                commitDraft((prev) => ({
+                                  ...prev,
+                                  stt: {
+                                    ...prev.stt,
+                                    whisperModelPath: nextPath.trim() || null,
+                                  },
+                                }))
+                              }
+                              onPick={api.pickLocalPath}
+                              onReveal={api.revealLocalPath}
+                            />
+                          </CollapsibleSection>
+                        )}
                       </div>
+                        );
+                      })()
                     ) : draft.stt.provider === "appleSpeech" ? (
                       <div className="rounded-lg border border-amber-400/20 bg-amber-500/10 p-2 text-[10px] text-amber-200">
                         Uses macOS Speech Recognition. Enable Dictation or Siri in
