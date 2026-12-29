@@ -83,6 +83,9 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         attention_queue: Arc::new(RwLock::new(shared_types::AttentionQueueState::new())),
         thread_watches: Arc::new(crate::attention::ThreadWatchManager::new()),
         voice_dataset,
+        user_profile: Arc::new(desktop_core::user_profile::UserProfileStore::new(
+            tmp_dir.to_path_buf(),
+        )),
         personal_lora: Arc::new(crate::personal_lora::PersonalLoraManager::new()),
         cards: Arc::new(RwLock::new(Vec::new())),
         secrets: agent_bus::SecretStore,
@@ -175,6 +178,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         voice_flag: Arc::new(Mutex::new(None)),
         tts_active_card_id: Arc::new(Mutex::new(None)),
         tts_watch_gen: Arc::new(AtomicU64::new(0)),
+        instance_lock: Arc::new(Mutex::new(None)),
     }
 }
 

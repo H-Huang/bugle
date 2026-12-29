@@ -25,9 +25,12 @@ import {
 import { api } from "../lib/ipc";
 import { BRAND } from "../lib/brand";
 import type {
+  AdaptiveUserProfile,
   AppSettings,
+  InferredDomainProfile,
   MyDataOverview,
   MyDataTimelineItem,
+  UserProfileOverrides,
 } from "../types";
 import { SettingCard, SettingRow, ToggleSwitch } from "./controls";
 
@@ -145,6 +148,7 @@ export function MyDataTab({
 
   const [confirmClearId, setConfirmClearId] = useState<string | null>(null);
   const [clearingId, setClearingId] = useState<string | null>(null);
+  const [profileBusy, setProfileBusy] = useState(false);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [accountPreviewTick, setAccountPreviewTick] = useState(0);
@@ -327,11 +331,111 @@ export function MyDataTab({
     [clearingId, confirmClearId, loadTimeline, timelineFilter, debouncedQuery]
   );
 
+  const applyAdaptiveProfileUpdate = useCallback(
+    (nextProfile: AdaptiveUserProfile, banner?: string) => {
+      setOverview((prev) =>
+        prev ? { ...prev, adaptiveProfile: nextProfile } : prev
+      );
+      if (banner) {
+        setActionBanner(banner);
+      }
+    },
+    []
+  );
+
+  const handleRefreshAdaptiveProfile = useCallback(async () => {
+    if (profileBusy || typeof api.refreshAdaptiveProfile !== "function") return;
+    setProfileBusy(true);
+    setOverviewError(null);
+    try {
+      const next = await api.refreshAdaptiveProfile();
+      if (!mountedRef.current) return;
+      applyAdaptiveProfileUpdate(next, "Updated your Adaptive Profile from local history.");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setOverviewError(
+        err instanceof Error ? err.message : String(err ?? "Failed to update Adaptive Profile")
+      );
+    } finally {
+      if (mountedRef.current) {
+        setProfileBusy(false);
+      }
+    }
+  }, [applyAdaptiveProfileUpdate, profileBusy]);
+
+  const handleUpdateAdaptiveOverrides = useCallback(
+    async (nextOverrides: UserProfileOverrides, banner?: string) => {
+      if (profileBusy || typeof api.updateAdaptiveProfileOverrides !== "function") return;
+      setProfileBusy(true);
+      setOverviewError(null);
+      try {
+        const next = await api.updateAdaptiveProfileOverrides(nextOverrides);
+        if (!mountedRef.current) return;
+        applyAdaptiveProfileUpdate(next, banner);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setOverviewError(
+          err instanceof Error ? err.message : String(err ?? "Failed to save Adaptive Profile")
+        );
+      } finally {
+        if (mountedRef.current) {
+          setProfileBusy(false);
+        }
+      }
+    },
+    [applyAdaptiveProfileUpdate, profileBusy]
+  );
+
+  const handleResetAdaptiveProfile = useCallback(async () => {
+    if (profileBusy || typeof api.resetAdaptiveProfile !== "function") return;
+    setProfileBusy(true);
+    setOverviewError(null);
+    try {
+      const next = await api.resetAdaptiveProfile();
+      if (!mountedRef.current) return;
+      applyAdaptiveProfileUpdate(next, "Reset Adaptive Profile overrides.");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setOverviewError(
+        err instanceof Error ? err.message : String(err ?? "Failed to reset Adaptive Profile")
+      );
+    } finally {
+      if (mountedRef.current) {
+        setProfileBusy(false);
+      }
+    }
+  }, [applyAdaptiveProfileUpdate, profileBusy]);
+
+  const handleToggleDomainPack = useCallback(
+    (domain: InferredDomainProfile, current: AdaptiveUserProfile) => {
+      const pinned = new Set(current.overrides.pinnedDomains);
+      const muted = new Set(current.overrides.mutedDomains);
+      if (domain.active && !domain.muted) {
+        // Mute an active domain pack so its vocabulary stays off.
+        pinned.delete(domain.id);
+        muted.add(domain.id);
+      } else {
+        // Re-enable or pin an inactive/muted domain pack.
+        muted.delete(domain.id);
+        if (domain.confidence < 0.25) {
+          pinned.add(domain.id);
+        }
+      }
+      void handleUpdateAdaptiveOverrides({
+        ...current.overrides,
+        pinnedDomains: Array.from(pinned),
+        mutedDomains: Array.from(muted),
+      });
+    },
+    [handleUpdateAdaptiveOverrides]
+  );
+
   const autoLearnVocab = draft.stt.autoLearnVocabulary ?? true;
   const voiceCollectionOn =
     (draft.stt.dataCollection?.mode ?? "off") === "localOnly";
   const maxStorageMb = draft.stt.dataCollection?.maxStorageMb ?? 500;
   const personalization = overview?.personalization;
+  const adaptiveProfile = overview?.adaptiveProfile ?? null;
 
   return (
     <div className="space-y-3">
@@ -424,6 +528,216 @@ export function MyDataTab({
           </div>
         )}
       </section>
+
+      {/* Adaptive User Profile */}
+      {adaptiveProfile && (
+        <SettingCard
+          title="Adaptive Profile"
+          description="Learns your work domains, active projects, and speaking pace on-device so dictation vocabulary and turn timing fit how you work."
+          icon={<Sparkles className="h-3.5 w-3.5 text-sky-300" />}
+          right={
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={profileBusy}
+                onClick={() => void handleRefreshAdaptiveProfile()}
+                className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
+                title="Re-analyze local history to update your Adaptive Profile"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${profileBusy ? "animate-spin" : ""}`}
+                />
+                Re-analyze
+              </button>
+              <button
+                type="button"
+                disabled={profileBusy}
+                onClick={() => void handleResetAdaptiveProfile()}
+                className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-300 transition hover:border-rose-400/35 hover:text-rose-200 disabled:opacity-50"
+                title="Reset custom domain overrides and re-analyze"
+              >
+                Reset
+              </button>
+            </div>
+          }
+        >
+          <SettingRow
+            settingId="data-adaptive-profile"
+            highlighted={highlightedSettingId === "data-adaptive-profile"}
+            title="Adapt vocabulary and turn timing from local history"
+            description="Automatically activate matching domain vocabulary, project terms, and speaking pace adjustments."
+            badge={
+              adaptiveProfile.overrides.enabled ? (
+                <span className="rounded-full border border-sky-400/30 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-medium text-sky-200">
+                  Adaptive On
+                </span>
+              ) : (
+                <span className="rounded-full border border-white/10 bg-white/[0.05] px-1.5 py-0.5 text-[9px] text-slate-400">
+                  Paused
+                </span>
+              )
+            }
+          >
+            <ToggleSwitch
+              tone="sky"
+              checked={adaptiveProfile.overrides.enabled}
+              ariaLabel="Enable Adaptive Profile"
+              onChange={(checked) =>
+                void handleUpdateAdaptiveOverrides({
+                  ...adaptiveProfile.overrides,
+                  enabled: checked,
+                })
+              }
+            />
+          </SettingRow>
+
+          <div data-testid="adaptive-profile-panel" className="space-y-2.5 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[9.5px] text-slate-400">
+              <span>
+                Analyzed {adaptiveProfile.analyzedUtterances.toLocaleString()} utterances ·{" "}
+                {adaptiveProfile.analyzedActivities.toLocaleString()} activities ·{" "}
+                {adaptiveProfile.analyzedFlags.toLocaleString()} flags
+              </span>
+              {adaptiveProfile.generatedAt && (
+                <span>Updated {formatTimelineTime(adaptiveProfile.generatedAt)}</span>
+              )}
+            </div>
+
+            {/* Inferred Domain Packs */}
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-medium text-slate-300">
+                  Inferred Work Domains
+                </span>
+                <span className="text-[9px] text-slate-500">
+                  Click any domain to toggle its vocabulary pack
+                </span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {adaptiveProfile.domains.map((domain) => {
+                  const pct = Math.round(domain.confidence * 100);
+                  const chipStyle = domain.muted
+                    ? "border-white/10 bg-white/[0.02] text-slate-500 line-through"
+                    : domain.active
+                      ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-100"
+                      : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-sky-400/30";
+                  return (
+                    <button
+                      key={domain.id}
+                      type="button"
+                      disabled={profileBusy}
+                      data-testid={`adaptive-domain-${domain.id}`}
+                      onClick={() => handleToggleDomainPack(domain, adaptiveProfile)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[10px] transition disabled:opacity-50 ${chipStyle}`}
+                      title={
+                        domain.evidence.length > 0
+                          ? `Signals: ${domain.evidence.join(", ")}`
+                          : `${domain.packTermCount} vocabulary terms`
+                      }
+                    >
+                      <span className="font-medium">{domain.label}</span>
+                      <span className="font-mono text-[9px] opacity-80">
+                        {domain.pinned ? "Pinned" : `${pct}%`}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Active Workspace Projects & Scoped Vocabulary */}
+            {adaptiveProfile.projects.length > 0 && (
+              <div className="border-t border-white/[0.05] pt-2">
+                <div className="text-[10px] font-medium text-slate-300">
+                  Active Projects &amp; Scoped Vocabulary
+                </div>
+                <div className="mt-1.5 space-y-1.5">
+                  {adaptiveProfile.projects.slice(0, 4).map((proj) => (
+                    <div
+                      key={proj.project}
+                      className="rounded-lg border border-white/[0.06] bg-slate-950/55 px-2 py-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[10px] font-medium text-slate-100">
+                          {proj.project}
+                        </span>
+                        <span className="text-[9px] text-slate-400">
+                          {proj.utteranceCount} voice · {proj.activityCount} views
+                        </span>
+                      </div>
+                      {proj.topTerms.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {proj.topTerms.slice(0, 6).map((term) => (
+                            <span
+                              key={term}
+                              className="rounded border border-sky-400/20 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9px] text-sky-200"
+                            >
+                              {term}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Speaking Cadence & App Workflow Habits */}
+            <div className="grid grid-cols-1 gap-2 border-t border-white/[0.05] pt-2 sm:grid-cols-2">
+              <div className="rounded-lg border border-white/[0.06] bg-slate-950/55 px-2.5 py-2">
+                <div className="text-[9.5px] font-medium text-slate-400">
+                  Speaking Pace &amp; Turn Timing
+                </div>
+                <div className="mt-1 flex items-baseline justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-100">
+                    {adaptiveProfile.cadence.styleLabel}
+                  </span>
+                  {adaptiveProfile.cadence.sampleCount > 0 && (
+                    <span className="font-mono text-[10px] text-sky-300">
+                      {Math.round(adaptiveProfile.cadence.estimatedWpm)} WPM
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1 text-[9.5px] text-slate-400">
+                  {adaptiveProfile.cadence.countdownBiasMs > 0
+                    ? `+${adaptiveProfile.cadence.countdownBiasMs} ms extra pause room before auto-submit`
+                    : adaptiveProfile.cadence.countdownBiasMs < 0
+                      ? `${adaptiveProfile.cadence.countdownBiasMs} ms snappier auto-submit timing`
+                      : "Standard auto-submit timing"}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-white/[0.06] bg-slate-950/55 px-2.5 py-2">
+                <div className="text-[9.5px] font-medium text-slate-400">
+                  Top App Workflows
+                </div>
+                {adaptiveProfile.apps.length > 0 ? (
+                  <div className="mt-1 space-y-1">
+                    {adaptiveProfile.apps.slice(0, 3).map((app) => (
+                      <div
+                        key={app.appName}
+                        className="flex items-center justify-between gap-2 text-[9.5px]"
+                      >
+                        <span className="truncate font-medium text-slate-200">
+                          {app.appName}
+                        </span>
+                        <span className="shrink-0 rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[8.5px] text-slate-300">
+                          {app.primaryMode}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-1 text-[9.5px] text-slate-500">
+                    App habits appear after a few sessions.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        </SettingCard>
+      )}
 
       {/* Local Speech & Model Personalization */}
       <SettingCard

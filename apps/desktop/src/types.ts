@@ -1590,11 +1590,78 @@ export interface PersonalizationProfileSummary {
   datasetDir: string;
 }
 
+export type DomainPackId =
+  | "softwareEngineering"
+  | "mlAiResearch"
+  | "productWriting"
+  | "dataAnalytics";
+
+export interface InferredDomainProfile {
+  id: DomainPackId;
+  label: string;
+  confidence: number;
+  active: boolean;
+  muted: boolean;
+  pinned: boolean;
+  evidence: string[];
+  packTermCount: number;
+}
+
+export interface WorkspaceProjectProfile {
+  project: string;
+  utteranceCount: number;
+  activityCount: number;
+  topTerms: string[];
+  lastSeenAt?: string | null;
+}
+
+export interface AppWorkflowProfile {
+  appName: string;
+  eventCount: number;
+  dictationUtterances: number;
+  callUtterances: number;
+  primaryMode: string;
+}
+
+export interface SpeechCadenceProfile {
+  sampleCount: number;
+  avgWordsPerUtterance: number;
+  avgAudioSecs: number;
+  estimatedWpm: number;
+  shortUtteranceRatio: number;
+  longUtteranceRatio: number;
+  missedSubmitCount: number;
+  heavyBackspaceCount: number;
+  countdownBiasMs: number;
+  styleLabel: string;
+}
+
+export interface UserProfileOverrides {
+  enabled: boolean;
+  pinnedDomains: DomainPackId[];
+  mutedDomains: DomainPackId[];
+  mutedTerms: string[];
+}
+
+export interface AdaptiveUserProfile {
+  schemaVersion: number;
+  generatedAt: string;
+  analyzedActivities: number;
+  analyzedUtterances: number;
+  analyzedFlags: number;
+  domains: InferredDomainProfile[];
+  projects: WorkspaceProjectProfile[];
+  apps: AppWorkflowProfile[];
+  cadence: SpeechCadenceProfile;
+  overrides: UserProfileOverrides;
+}
+
 export interface MyDataOverview {
   dataRootDir: string;
   totalBytes: number;
   stores: DataStoreSummary[];
   personalization: PersonalizationProfileSummary;
+  adaptiveProfile?: AdaptiveUserProfile | null;
 }
 
 export interface MyDataTimelineItem {

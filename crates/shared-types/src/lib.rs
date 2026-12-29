@@ -552,6 +552,145 @@ pub struct PersonalizationProfileSummary {
     pub dataset_dir: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum DomainPackId {
+    SoftwareEngineering,
+    MlAiResearch,
+    ProductWriting,
+    DataAnalytics,
+    General,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InferredDomainProfile {
+    pub id: DomainPackId,
+    pub label: String,
+    pub confidence: f32,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    pub active: bool,
+    pub muted: bool,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceProjectProfile {
+    pub project: String,
+    pub app_name: String,
+    pub utterance_count: usize,
+    pub activity_count: usize,
+    #[serde(default)]
+    pub top_terms: Vec<String>,
+    pub last_seen: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppWorkflowProfile {
+    pub app_name: String,
+    pub event_count: usize,
+    pub utterance_count: usize,
+    pub primary_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechCadenceProfile {
+    pub sample_count: usize,
+    pub avg_words_per_utterance: f32,
+    pub avg_audio_secs: f32,
+    pub estimated_wpm: f32,
+    pub auto_submit_rate: f32,
+    pub idle_standby_rate: f32,
+    pub flag_rate: f32,
+    pub style_label: String,
+    pub countdown_bias_ms: i64,
+}
+
+impl Default for SpeechCadenceProfile {
+    fn default() -> Self {
+        Self {
+            sample_count: 0,
+            avg_words_per_utterance: 0.0,
+            avg_audio_secs: 0.0,
+            estimated_wpm: 0.0,
+            auto_submit_rate: 0.0,
+            idle_standby_rate: 0.0,
+            flag_rate: 0.0,
+            style_label: "Calibrating".to_string(),
+            countdown_bias_ms: 0,
+        }
+    }
+}
+
+fn default_adaptive_profile_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UserProfileOverrides {
+    #[serde(default = "default_adaptive_profile_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub muted_domains: Vec<DomainPackId>,
+    #[serde(default)]
+    pub pinned_domains: Vec<DomainPackId>,
+    #[serde(default)]
+    pub muted_terms: Vec<String>,
+}
+
+impl Default for UserProfileOverrides {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            muted_domains: Vec::new(),
+            pinned_domains: Vec::new(),
+            muted_terms: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdaptiveUserProfile {
+    pub version: u32,
+    pub generated_at: String,
+    pub analyzed_utterances: usize,
+    pub analyzed_activities: usize,
+    pub analyzed_flags: usize,
+    #[serde(default)]
+    pub domains: Vec<InferredDomainProfile>,
+    #[serde(default)]
+    pub projects: Vec<WorkspaceProjectProfile>,
+    #[serde(default)]
+    pub apps: Vec<AppWorkflowProfile>,
+    #[serde(default)]
+    pub cadence: SpeechCadenceProfile,
+    #[serde(default)]
+    pub overrides: UserProfileOverrides,
+}
+
+impl Default for AdaptiveUserProfile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            generated_at: String::new(),
+            analyzed_utterances: 0,
+            analyzed_activities: 0,
+            analyzed_flags: 0,
+            domains: Vec::new(),
+            projects: Vec::new(),
+            apps: Vec::new(),
+            cadence: SpeechCadenceProfile::default(),
+            overrides: UserProfileOverrides::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MyDataOverview {
@@ -559,6 +698,8 @@ pub struct MyDataOverview {
     pub total_bytes: u64,
     pub stores: Vec<DataStoreSummary>,
     pub personalization: PersonalizationProfileSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_profile: Option<AdaptiveUserProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

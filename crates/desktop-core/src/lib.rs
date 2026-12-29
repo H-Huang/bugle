@@ -9,4 +9,5 @@ pub mod my_data;
 pub mod personal_lora;
 pub mod settings_migration;
 pub mod text_helpers;
+pub mod user_profile;
 pub mod voice_flag;

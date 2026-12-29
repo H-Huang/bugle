@@ -163,9 +163,27 @@ pub fn external_dictation_remaining_ms(
     combined_score: f32,
     elapsed_silence_ms: u64,
 ) -> Option<u64> {
-    let target = external_dictation_countdown_ms(decision, combined_score)?;
+    external_dictation_remaining_ms_with_bias(decision, combined_score, elapsed_silence_ms, 0)
+}
+
+/// Computes the remaining visible countdown duration (ms) for external app auto-submit with an
+/// optional adaptive cadence bias (clamped to `[-250, +450]` ms), while still preserving at least
+/// `EXTERNAL_MIN_COUNTDOWN_MS` so the user can always cancel by speaking or pressing Esc.
+pub fn external_dictation_remaining_ms_with_bias(
+    decision: TurnDecision,
+    combined_score: f32,
+    elapsed_silence_ms: u64,
+    countdown_bias_ms: i64,
+) -> Option<u64> {
+    let base_target = external_dictation_countdown_ms(decision, combined_score)?;
+    let clamped_bias = countdown_bias_ms.clamp(-250, 450);
+    let adjusted_target = if clamped_bias >= 0 {
+        base_target.saturating_add(clamped_bias as u64)
+    } else {
+        base_target.saturating_sub(clamped_bias.unsigned_abs())
+    };
     Some(
-        target
+        adjusted_target
             .saturating_sub(elapsed_silence_ms)
             .max(EXTERNAL_MIN_COUNTDOWN_MS),
     )
@@ -255,12 +273,18 @@ const PURE_FILLER_PHRASES: &[&str] = &[
 /// comfortably above 0.70.
 pub const AUTO_ARMED_MIN_TOKEN_PROB: f32 = 0.52;
 
-/// Pure non-directive vocalizations / coughs / throat-clears / nonsense sounds that should NEVER
-/// trigger auto-submit (whether Always-On or manual dictation).
-const NON_DIRECTIVE_VOCALIZATIONS: &[&str] = &[
-    "ahem", "hem", "cough", "bleh", "blah", "oof", "oops", "whoa", "woah", "ouch", "ow", "ugh",
-    "argh", "yikes", "huh", "haha", "hahaha", "hehe", "lol", "phew", "shh", "psst", "oi", "yo",
+/// Conversational exclamations / throat-clears / laugh tokens (in addition to the canonical
+/// `hallucination::is_non_speech_vocalization_token` backchannel/grunt/filler set) that should
+/// never seed an Always-On utterance or trigger Auto-Submit on their own.
+const EXTRA_NON_DIRECTIVE_VOCALIZATIONS: &[&str] = &[
+    "ahem", "hem", "cough", "blah", "oof", "oops", "whoa", "woah", "ouch", "ow", "argh", "yikes",
+    "haha", "hahaha", "hehe", "lol", "phew", "psst", "oi", "yo",
 ];
+
+fn is_non_directive_vocalization_word(word: &str) -> bool {
+    crate::hallucination::is_non_speech_vocalization_token(word)
+        || EXTRA_NON_DIRECTIVE_VOCALIZATIONS.contains(&word)
+}
 
 /// Short conversational / room-transition self-talk phrases that frequently trigger accidental
 /// Always-On auto-submits ("There we go.", "Here we go.", "Oh boy", etc.) when spoken aloud at
@@ -319,10 +343,10 @@ pub fn auto_submit_accidental_guard_reason(
 
     let joined = words.join(" ");
 
-    // Reject pure vocalizations / repeated nonsense tokens ("Ahem.", "BLEH BLEH BLEH", "Oh").
+    // Reject pure vocalizations / backchannels / grunts ("Mm-hmm.", "Hmm.", "Ahem.", "BLEH BLEH BLEH").
     if words
         .iter()
-        .all(|w| NON_DIRECTIVE_VOCALIZATIONS.contains(&w.as_str()))
+        .all(|w| is_non_directive_vocalization_word(w))
     {
         return Some("non_directive_vocalization");
     }
@@ -384,11 +408,12 @@ pub fn should_suppress_low_confidence_ambient_start(
             return true;
         }
     }
-    // Never seed an Always-On session with a lone vocalization ("Huh?", "Ahem.", "Ugh", "Haha").
-    words.len() <= 2
+    // Never seed an Always-On session with a lone vocalization / grunt / backchannel
+    // ("Mm-hmm.", "Mm hmm", "Uh-huh", "Hmm...", "Huh?", "Ahem.", "Ugh", "Haha").
+    words.len() <= 3
         && words
             .iter()
-            .all(|w| NON_DIRECTIVE_VOCALIZATIONS.contains(&w.as_str()))
+            .all(|w| is_non_directive_vocalization_word(w))
 }
 
 /// Detects Whisper's off-mic stitching glitch where terminal punctuation is immediately followed
@@ -3381,6 +3406,60 @@ mod tests {
             external_dictation_remaining_ms(TurnDecision::Hold, 0.3, 1_000),
             None
         );
+
+        // Adaptive speech cadence bias adjusts external countdown cleanly within [-250, +450] ms
+        // and always preserves `EXTERNAL_MIN_COUNTDOWN_MS`.
+        assert_eq!(
+            external_dictation_remaining_ms_with_bias(
+                TurnDecision::WaitMs(FAST_SEND_WAIT_MS),
+                0.90,
+                400,
+                200,
+            ),
+            Some(EXTERNAL_FAST_SEND_WAIT_MS + 200 - 400)
+        );
+        assert_eq!(
+            external_dictation_remaining_ms_with_bias(
+                TurnDecision::WaitMs(FAST_SEND_WAIT_MS),
+                0.90,
+                200,
+                -200,
+            ),
+            Some(EXTERNAL_FAST_SEND_WAIT_MS - 200 - 200)
+        );
+        // Extreme biases are clamped to [-250, +450] ms.
+        assert_eq!(
+            external_dictation_remaining_ms_with_bias(
+                TurnDecision::WaitMs(FAST_SEND_WAIT_MS),
+                0.90,
+                400,
+                2_000,
+            ),
+            Some(EXTERNAL_FAST_SEND_WAIT_MS + 450 - 400)
+        );
+        assert_eq!(
+            external_dictation_remaining_ms_with_bias(
+                TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS),
+                0.65,
+                400,
+                -2_000,
+            ),
+            Some(EXTERNAL_BREATHING_ROOM_WAIT_MS - 250 - 400)
+        );
+        // Negative bias never drops below EXTERNAL_MIN_COUNTDOWN_MS.
+        assert_eq!(
+            external_dictation_remaining_ms_with_bias(
+                TurnDecision::WaitMs(FAST_SEND_WAIT_MS),
+                0.90,
+                1_800,
+                -250,
+            ),
+            Some(EXTERNAL_MIN_COUNTDOWN_MS)
+        );
+        assert_eq!(
+            external_dictation_remaining_ms_with_bias(TurnDecision::Hold, 0.3, 1_000, 250),
+            None
+        );
     }
 
     #[test]
@@ -3713,6 +3792,30 @@ mod tests {
         assert!(should_suppress_low_confidence_ambient_start(
             true,
             false,
+            "Mm-hmm.",
+            Some(0.92)
+        ));
+        assert!(should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "Mm hmm.",
+            Some(0.88)
+        ));
+        assert!(should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "Uh-huh.",
+            Some(0.90)
+        ));
+        assert!(should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "Hmmmm...",
+            Some(0.86)
+        ));
+        assert!(should_suppress_low_confidence_ambient_start(
+            true,
+            false,
             "so kind of",
             Some(0.38)
         ));
@@ -3723,6 +3826,30 @@ mod tests {
             "Huh? What happened to the build?",
             Some(0.86)
         ));
+        assert!(!should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "Mm-hmm, go ahead and merge that PR.",
+            Some(0.91)
+        ));
+        // Real short directives ("Yes.", "Ok.", "Run.") are never suppressed.
+        assert!(!should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "Yes.",
+            Some(0.92)
+        ));
+        assert!(!should_suppress_low_confidence_ambient_start(
+            true,
+            false,
+            "Ok.",
+            Some(0.90)
+        ));
+        // Idle standby also auto-discards stray vocalizations if any ever slip through.
+        assert_eq!(
+            ambient_idle_standby_discard_reason("Mm-hmm.", 8.8, Some(0.90)),
+            Some("non_directive_vocalization")
+        );
         // Manual Push-to-Talk (auto_armed=false) and non-empty utterances are never suppressed.
         assert!(!should_suppress_low_confidence_ambient_start(
             false,

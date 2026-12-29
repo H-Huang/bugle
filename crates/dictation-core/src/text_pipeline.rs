@@ -454,9 +454,23 @@ impl DictationTextPipeline {
         learned_terms: &[String],
         screen_terms: &[String],
     ) -> Self {
+        Self::with_adaptive_vocabulary(remove_fillers, user_vocabulary, learned_terms, &[], screen_terms)
+    }
+
+    /// Builds a text pipeline layered with adaptive user-profile vocabulary (`profile_terms` —
+    /// active workspace/project terms + active inferred domain packs) between user-learned terms
+    /// and structural screen identifiers.
+    pub fn with_adaptive_vocabulary(
+        remove_fillers: bool,
+        user_vocabulary: &[String],
+        learned_terms: &[String],
+        profile_terms: &[String],
+        screen_terms: &[String],
+    ) -> Self {
         let mut merged_entries: Vec<VocabEntry> = Vec::with_capacity(
             user_vocabulary.len()
                 + learned_terms.len()
+                + profile_terms.len()
                 + screen_terms.len()
                 + BUILTIN_TECH_VOCABULARY.len(),
         );
@@ -529,6 +543,19 @@ impl DictationTextPipeline {
                     term: parsed.term,
                     heard_as: safe_aliases,
                 });
+            }
+        }
+        for term in profile_terms {
+            let trimmed = term.trim();
+            if is_safe_auto_pipeline_term(trimmed) {
+                let key = trimmed.to_ascii_lowercase();
+                if let std::collections::hash_map::Entry::Vacant(slot) = idx_by_lower.entry(key) {
+                    slot.insert(merged_entries.len());
+                    merged_entries.push(VocabEntry {
+                        term: trimmed.to_string(),
+                        heard_as: Vec::new(),
+                    });
+                }
             }
         }
         for term in screen_terms {
@@ -2326,6 +2353,29 @@ mod tests {
         assert_eq!(
             pipe_screen.apply("Keep auto-save, auto-test, and long necks untouched."),
             "Keep auto-save, auto-test, and long necks untouched."
+        );
+    }
+
+    #[test]
+    fn adaptive_profile_terms_apply_safely_with_expected_precedence() {
+        // Profile terms (domain pack + active project terms) should normalize technical vocabulary
+        // and hyphenated compounds while respecting user/learned precedence and rejecting common
+        // English prose words.
+        let pipe = DictationTextPipeline::with_adaptive_vocabulary(
+            true,
+            &["CustomBrand".to_string()],
+            &[],
+            &[
+                "Bugle".to_string(),
+                "auto-next".to_string(),
+                "torchtitan_bump".to_string(),
+                "Project".to_string(), // common English word — must not force capitalization
+            ],
+            &[],
+        );
+        assert_eq!(
+            pipe.apply("Check bugle auto-necks and torchtitan_bump on this project for custombrand."),
+            "Check Bugle auto-next and torchtitan_bump on this project for CustomBrand."
         );
     }
 }
