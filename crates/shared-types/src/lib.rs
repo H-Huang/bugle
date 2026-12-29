@@ -4,9 +4,9 @@ pub mod redact;
 
 pub use ghost_cursor::{
     default_ghost_cursor_allowed_apps, GhostAbortReason, GhostActionOutcome, GhostAxControl,
-    GhostAxDiff, GhostAxSnapshot, GhostAxValueChange, GhostControlRiskTier, GhostCursorPacing,
-    GhostCursorSettings, GhostExecutionTiming, GhostRect, GhostSidecarCommand, GhostSidecarRequest,
-    GhostSidecarResponse, GhostTone,
+    GhostAxDiff, GhostAxSnapshot, GhostAxValueChange, GhostAxWindow, GhostControlRiskTier,
+    GhostCursorPacing, GhostCursorSettings, GhostExecutionTiming, GhostRect, GhostSidecarCommand,
+    GhostSidecarRequest, GhostSidecarResponse, GhostTone,
 };
 
 use chrono::{DateTime, Utc};

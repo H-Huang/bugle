@@ -135,10 +135,29 @@ pub struct GhostAxControl {
     pub secure: bool,
 }
 
+/// Structured Accessibility window metadata for multi-window / duplicate-app disambiguation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostAxWindow {
+    pub window_id: u32,
+    pub pid: i32,
+    pub app_name: String,
+    pub window_title: String,
+    pub bounds: GhostRect,
+    #[serde(default)]
+    pub display_index: u32,
+    #[serde(default)]
+    pub is_focused: bool,
+    #[serde(default)]
+    pub is_minimized: bool,
+}
+
 /// Structured Accessibility window snapshot emitted by `snapshot_ax`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GhostAxSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u32>,
     pub pid: i32,
     pub app_name: String,
     pub window_title: String,
@@ -226,6 +245,7 @@ pub enum GhostActionOutcome {
     BlockedRisky,
     BlockedForbidden,
     TargetMissing,
+    AmbiguousTarget,
     TargetDrifted,
     AxError,
     InvalidRequest,
@@ -248,9 +268,24 @@ pub struct GhostExecutionTiming {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum GhostSidecarCommand {
     #[serde(rename_all = "camelCase")]
+    ListWindows {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<i32>,
+    },
+    #[serde(rename_all = "camelCase")]
     ListControls {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_nodes: Option<u32>,
     },
@@ -259,12 +294,24 @@ pub enum GhostSidecarCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         max_nodes: Option<u32>,
     },
     #[serde(rename_all = "camelCase")]
     Preview {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +335,12 @@ pub enum GhostSidecarCommand {
     Act {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +397,10 @@ pub struct GhostSidecarResponse {
     #[serde(default)]
     pub timing: GhostExecutionTiming,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<GhostAxWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<GhostAxWindow>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<GhostAxSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controls: Option<Vec<GhostAxControl>>,
@@ -397,6 +454,9 @@ mod tests {
             id: "req-1".to_string(),
             command: GhostSidecarCommand::Act {
                 app_name: Some("Orca".to_string()),
+                window_id: Some(4182),
+                window_title: None,
+                pid: None,
                 target: Some("Toggle sidebar".to_string()),
                 control_id: None,
                 intent: Some("Toggle sidebar".to_string()),
@@ -443,5 +503,27 @@ mod tests {
         assert_eq!(resp.abort_reason, Some(GhostAbortReason::MouseMoved));
         assert_eq!(resp.timing.elapsed_ms, 140);
         assert_eq!(resp.control.as_ref().unwrap().label, "Toggle sidebar");
+
+        let ambig_json = serde_json::json!({
+            "id": "req-2",
+            "cmd": "act",
+            "ok": false,
+            "outcome": "ambiguous_target",
+            "error": "Matched 2 windows",
+            "timing": { "elapsedMs": 10 },
+            "windows": [{
+                "windowId": 4182,
+                "pid": 1001,
+                "appName": "Antigravity",
+                "windowTitle": "computer-hud",
+                "bounds": { "x": 0.0, "y": 25.0, "width": 1440.0, "height": 875.0 },
+                "displayIndex": 1,
+                "isFocused": false,
+                "isMinimized": false
+            }]
+        });
+        let ambig: GhostSidecarResponse = serde_json::from_value(ambig_json).unwrap();
+        assert_eq!(ambig.outcome, GhostActionOutcome::AmbiguousTarget);
+        assert_eq!(ambig.windows.as_ref().unwrap()[0].window_id, 4182);
     }
 }

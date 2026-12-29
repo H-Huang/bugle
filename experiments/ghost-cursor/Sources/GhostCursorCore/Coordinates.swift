@@ -53,6 +53,36 @@ public enum ScreenCoordinates {
         )
         return quartzRectToAppKit(quartzRect, primaryDisplayHeight: primaryDisplayHeight)
     }
+
+    /// Returns the 1-based display index containing the largest area of `quartzRect`.
+    public static func displayIndex(
+        forQuartzRect quartzRect: CGRect,
+        screenFramesAppKit: [CGRect],
+        primaryDisplayHeight: CGFloat
+    ) -> Int {
+        guard !screenFramesAppKit.isEmpty else { return 1 }
+        let appKitRect = quartzRectToAppKit(quartzRect, primaryDisplayHeight: primaryDisplayHeight)
+        var bestIndex = 1
+        var bestArea: CGFloat = -1
+        for (idx, frame) in screenFramesAppKit.enumerated() {
+            let intersection = frame.intersection(appKitRect)
+            if !intersection.isNull {
+                let area = intersection.width * intersection.height
+                if area > bestArea {
+                    bestArea = area
+                    bestIndex = idx + 1
+                }
+            }
+        }
+        if bestArea > 0 {
+            return bestIndex
+        }
+        let center = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
+        if let hit = screenFramesAppKit.firstIndex(where: { $0.contains(center) }) {
+            return hit + 1
+        }
+        return 1
+    }
 }
 
 /// Conservative label matching & risky-control classification shared by CLI and tests.

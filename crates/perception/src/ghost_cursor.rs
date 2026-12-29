@@ -615,6 +615,23 @@ impl GhostCursorSidecar {
         Ok(spawned)
     }
 
+    pub fn list_windows(
+        &self,
+        settings: &GhostCursorSettings,
+        app_name: Option<String>,
+        window_title: Option<String>,
+        pid: Option<i32>,
+    ) -> Result<GhostSidecarResponse, GhostCursorError> {
+        self.send_command(
+            settings,
+            GhostSidecarCommand::ListWindows {
+                app_name,
+                window_title,
+                pid,
+            },
+        )
+    }
+
     pub fn list_controls(
         &self,
         settings: &GhostCursorSettings,
@@ -625,6 +642,9 @@ impl GhostCursorSidecar {
             settings,
             GhostSidecarCommand::ListControls {
                 app_name,
+                window_id: None,
+                window_title: None,
+                pid: None,
                 max_nodes,
             },
         )
@@ -640,6 +660,9 @@ impl GhostCursorSidecar {
             settings,
             GhostSidecarCommand::SnapshotAx {
                 app_name,
+                window_id: None,
+                window_title: None,
+                pid: None,
                 max_nodes,
             },
         )
@@ -661,6 +684,9 @@ impl GhostCursorSidecar {
             settings,
             GhostSidecarCommand::Preview {
                 app_name,
+                window_id: None,
+                window_title: None,
+                pid: None,
                 target,
                 control_id,
                 intent,
@@ -689,6 +715,9 @@ impl GhostCursorSidecar {
             settings,
             GhostSidecarCommand::Act {
                 app_name,
+                window_id: None,
+                window_title: None,
+                pid: None,
                 target,
                 control_id,
                 intent,
@@ -831,6 +860,7 @@ mod tests {
         controls: Vec<GhostAxControl>,
     ) -> GhostAxSnapshot {
         GhostAxSnapshot {
+            window_id: Some(4182),
             pid: 4242,
             app_name: "Orca".to_string(),
             window_title: title.to_string(),
@@ -1081,6 +1111,18 @@ mod tests {
         assert!(abort_resp.ok);
         assert_eq!(abort_resp.outcome, GhostActionOutcome::Aborted);
         assert_eq!(abort_resp.abort_reason, Some(GhostAbortReason::ExplicitAbort));
+
+        let list_win_resp = sidecar
+            .list_windows(&settings, None, None, None)
+            .expect("list_windows should round-trip");
+        assert!(
+            matches!(
+                list_win_resp.outcome,
+                GhostActionOutcome::Ok | GhostActionOutcome::AxError
+            ),
+            "unexpected list_windows outcome: {:?}",
+            list_win_resp.outcome
+        );
 
         sidecar.shutdown();
         assert!(!sidecar.is_running());
