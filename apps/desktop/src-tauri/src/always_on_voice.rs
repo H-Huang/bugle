@@ -51,8 +51,9 @@ const WAKE_WORD_PROBE_MAX_SAMPLES: usize = 40_000;
 
 /// Seconds of zero OS keyboard/mouse/scroll input before Always-On Voice automatically pauses
 /// ("Away from keyboard"). Any mouse move, scroll, click, or keypress immediately re-arms it,
-/// preventing accidental dictation when the user steps away or turns to speak to someone in the room.
-pub const DEFAULT_ALWAYS_ON_AFK_DISARM_SECS: f64 = 30.0;
+/// preventing accidental dictation when the user steps away while leaving plenty of time (2 min)
+/// to read an agent response or code diff before speaking.
+pub const DEFAULT_ALWAYS_ON_AFK_DISARM_SECS: f64 = 120.0;
 
 /// Duration (in seconds) that Always-On Voice pauses after Owner Voice Lock rejects live
 /// non-owner room speech (not system-audio speaker bleed), preventing the user's immediate reply
@@ -1100,6 +1101,29 @@ fn capture_always_on_fingerprint(state: &AppState) -> AlwaysOnWatcherFingerprint
     }
 }
 
+/// Signature identifying the focus & arming state for which a standby speech epoch was already
+/// evaluated. Including `armed` ensures that returning from AFK or clearing a room-conversation
+/// cooldown inside the *same* editable input immediately re-evaluates active speech instead of
+/// leaving the epoch silently blacklisted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WakeCheckSignature {
+    pub pid: Option<u32>,
+    pub editable: Option<bool>,
+    pub prompt_bar_focused: bool,
+    pub armed: bool,
+}
+
+/// Returns `true` when standby wake polling can safely skip re-checking `epoch` because the exact
+/// same `(epoch, focus, armed)` signature was already evaluated and dismissed.
+pub(crate) fn should_skip_checked_wake_epoch(
+    epoch: u64,
+    last_checked_epoch: u64,
+    current_sig: WakeCheckSignature,
+    last_checked_sig: WakeCheckSignature,
+) -> bool {
+    epoch == last_checked_epoch && current_sig == last_checked_sig
+}
+
 /// Background standby watcher:
 /// - Tracks status transitions cleanly for the HUD pill (no polling spam).
 /// - On Silero-verified speech onset while focused on an eligible editable text input,
@@ -1110,8 +1134,10 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
         let mut last_fingerprint: Option<AlwaysOnWatcherFingerprint> = None;
         let mut last_status_computed_at: Option<std::time::Instant> = None;
         let mut last_checked_epoch: u64 = 0;
-        let mut last_checked_window_sig: (Option<u32>, Option<bool>, bool) = (None, None, false);
+        let mut last_checked_window_sig = WakeCheckSignature::default();
         let mut last_wake_probe_epoch: u64 = 0;
+        let mut consecutive_wake_vp_rejects: u8 = 0;
+        let mut last_wake_vp_reject_at: Option<std::time::Instant> = None;
         let mut next_sleep_ms: u64 = 65;
 
         loop {
@@ -1169,16 +1195,28 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 continue;
             }
 
-            // Re-check within the same speech epoch only if the focused window/editability changed.
+            // Re-check within the same speech epoch if the focused window, editability, or
+            // arming state (e.g. returning from AFK or room-conversation cooldown) changed.
             let cached_pb_focused = crate::is_prompt_bar_dictation_target_active(&state);
             let cached_sig = {
                 let guard = state.focused_window.read();
-                guard
+                let (pid, editable) = guard
                     .as_ref()
-                    .map(|w| (w.pid, w.focused_element_editable, cached_pb_focused))
-                    .unwrap_or((None, None, cached_pb_focused))
+                    .map(|w| (w.pid, w.focused_element_editable))
+                    .unwrap_or((None, None));
+                WakeCheckSignature {
+                    pid,
+                    editable,
+                    prompt_bar_focused: cached_pb_focused,
+                    armed: status.armed,
+                }
             };
-            if epoch == last_checked_epoch && cached_sig == last_checked_window_sig {
+            if should_skip_checked_wake_epoch(
+                epoch,
+                last_checked_epoch,
+                cached_sig,
+                last_checked_window_sig,
+            ) {
                 continue;
             }
 
@@ -1199,11 +1237,27 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             };
 
             let live_pb_focused = crate::is_prompt_bar_dictation_target_active(&state);
-            let live_sig = (live_win.pid, live_win.focused_element_editable, live_pb_focused);
             let live_status = compute_always_on_voice_status(&state, Some(&live_win));
+            let live_sig = WakeCheckSignature {
+                pid: live_win.pid,
+                editable: live_win.focused_element_editable,
+                prompt_bar_focused: live_pb_focused,
+                armed: live_status.armed,
+            };
             let wake_word_standby_only =
                 !live_status.armed && is_wake_word_standby_eligible_for_window(&state, &live_win);
             if !live_status.armed && !wake_word_standby_only {
+                // Log once per blacklisted epoch when speech was skipped due to a pause guard
+                // (AFK, room cooldown, active meeting, Privacy Guard) so missed wakes are visible.
+                if live_status.reason.starts_with("Paused") {
+                    tracing::info!(
+                        epoch,
+                        app = %live_win.app_name,
+                        reason = %live_status.reason,
+                        active_samples,
+                        "always-on skipped standby speech epoch while paused"
+                    );
+                }
                 last_checked_epoch = epoch;
                 last_checked_window_sig = live_sig;
                 continue;
@@ -1249,12 +1303,23 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             let state_for_gate = state.clone();
             let gate_res = tokio::task::spawn_blocking(move || {
                 let snap_len = wake_snap.pcm_16k.len();
-                if !perception::passes_always_on_wake_gate_with_stats(
+                let raw_peak_rms = wake_snap.raw_peak_rms;
+                let noise_floor_rms = wake_snap.noise_floor_rms;
+                let learned_speech_rms = wake_snap.learned_speech_rms;
+                if let Err(reject_reason) = perception::evaluate_always_on_wake_gate_with_stats(
                     &wake_snap,
                     vad_threshold,
                     strict_bleed_guard,
                 ) {
-                    return (false, None, snap_len, None);
+                    return (
+                        Err(reject_reason),
+                        None,
+                        snap_len,
+                        None,
+                        raw_peak_rms,
+                        noise_floor_rms,
+                        learned_speech_rms,
+                    );
                 }
                 let outcome = if check_owner_vp {
                     crate::owner_voice::verify_owner_pcm(
@@ -1271,16 +1336,51 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 } else {
                     None
                 };
-                (true, outcome, snap_len, probe_pcm)
+                (
+                    Ok(()),
+                    outcome,
+                    snap_len,
+                    probe_pcm,
+                    raw_peak_rms,
+                    noise_floor_rms,
+                    learned_speech_rms,
+                )
             })
             .await
-            .unwrap_or((false, None, 0, None));
+            .unwrap_or((
+                Err(perception::AlwaysOnWakeGateRejection::WakeRms),
+                None,
+                0,
+                None,
+                0.0,
+                None,
+                None,
+            ));
 
-            let (is_human_speech, owner_outcome, snap_len, probe_pcm) = gate_res;
-            if !is_human_speech {
+            let (
+                gate_outcome,
+                owner_outcome,
+                snap_len,
+                probe_pcm,
+                raw_peak_rms,
+                noise_floor_rms,
+                learned_speech_rms,
+            ) = gate_res;
+            if let Err(reject_reason) = gate_outcome {
                 // Only defer until more samples arrive if it's a very short transient; once we've
-                // inspected >0.8s of non-speech in this epoch, ignore the rest of the epoch.
+                // inspected >0.8s of non-speech in this epoch, log once and ignore the epoch.
                 if active_samples >= 12_800 {
+                    tracing::info!(
+                        epoch,
+                        reason = reject_reason.as_str(),
+                        snap_len,
+                        raw_peak_rms = format!("{raw_peak_rms:.5}"),
+                        noise_floor_rms = ?noise_floor_rms,
+                        learned_speech_rms = ?learned_speech_rms,
+                        strict_bleed_guard,
+                        app = %live_win.app_name,
+                        "always-on wake gate rejected standby speech epoch"
+                    );
                     last_checked_epoch = epoch;
                     last_checked_window_sig = live_sig;
                 }
@@ -1289,31 +1389,53 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             if check_owner_vp {
                 if let Some(outcome) = owner_outcome {
                     if !outcome.is_accepted() {
-                        if should_defer_wake_voice_lock_reject(snap_len, outcome.rival_similarity())
-                        {
-                            // Short opening (< 1.5s) may be dominated by a soft start or breath:
-                            // wait for more speech in the VAD ring before blacklisting this epoch.
+                        if should_defer_wake_voice_lock_reject(
+                            snap_len,
+                            outcome.similarity(),
+                            vp_threshold,
+                            outcome.rival_similarity(),
+                        ) {
+                            // Short opening or borderline miss without a strong rival: wait for
+                            // more speech in the VAD ring before blacklisting this epoch.
                             continue;
                         }
+                        if last_wake_vp_reject_at
+                            .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(20))
+                        {
+                            consecutive_wake_vp_rejects = 0;
+                        }
+                        consecutive_wake_vp_rejects =
+                            consecutive_wake_vp_rejects.saturating_add(1);
+                        last_wake_vp_reject_at = Some(std::time::Instant::now());
+                        let trigger_cooldown =
+                            desktop_core::dictation_policy::should_trigger_room_conversation_cooldown(
+                                outcome.similarity(),
+                                vp_threshold,
+                                outcome.rival_similarity(),
+                                system_audio_speaking,
+                                consecutive_wake_vp_rejects,
+                            );
                         tracing::info!(
                             similarity = format!("{:.3}", outcome.similarity()),
                             rival = ?outcome.rival_similarity(),
                             threshold = format!("{:.2}", vp_threshold),
+                            rejects = consecutive_wake_vp_rejects,
+                            trigger_cooldown,
                             system_audio_speaking,
                             "always-on voice lock rejected non-owner speech before wake"
                         );
-                        // When a live human speaker in the room (not system-audio YouTube/media
-                        // speaker bleed) triggers Voice Lock rejection, pause Always-On briefly so
-                        // the owner's immediate reply in a side conversation does not wake dictation.
-                        let strong_media_rival =
-                            outcome.rival_similarity().is_some_and(|r| r >= 0.42);
-                        if !system_audio_speaking && !strong_media_rival {
+                        // Only arm the 18 s room-conversation pause on decisive non-owner speech
+                        // (clearly non-owner or repeat rejection) so a single borderline owner
+                        // miss never deafens Always-On for 18 seconds.
+                        if trigger_cooldown {
                             trigger_room_conversation_cooldown(&state);
                         }
                         last_checked_epoch = epoch;
                         last_checked_window_sig = live_sig;
                         continue;
                     }
+                    consecutive_wake_vp_rejects = 0;
+                    last_wake_vp_reject_at = None;
                 } else if snap_len < dictation_core::OWNER_VERIFY_MIN_SAMPLES {
                     // Wait ~100–250ms for 0.5s of speech to accumulate in the VAD ring so ANE
                     // verification runs before waking (start_from_vad preserves full pre-roll).
@@ -1483,14 +1605,22 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
     });
 }
 
-/// Defers short (< 1.5s) non-rival Voice Lock rejections during always-on wake so a leading
-/// breath/inhale or soft opening syllable doesn't permanently blacklist the current speech epoch.
+/// Defers short (< 1.5s) or borderline (< 2.5s) non-rival Voice Lock rejections during always-on
+/// wake so a leading breath/inhale, soft opening syllable, or brief cadence dip doesn't
+/// permanently blacklist the current speech epoch.
 pub(crate) fn should_defer_wake_voice_lock_reject(
     snap_len: usize,
+    similarity: f32,
+    threshold: f32,
     rival_similarity: Option<f32>,
 ) -> bool {
     let strong_rival = rival_similarity.is_some_and(|r| r >= 0.42);
-    !strong_rival && snap_len < 24_000
+    if strong_rival {
+        return false;
+    }
+    let borderline = similarity >= (threshold - 0.12).max(0.0);
+    let max_defer_samples = if borderline { 40_000 } else { 24_000 };
+    snap_len < max_defer_samples
 }
 
 #[cfg(test)]
@@ -1648,16 +1778,20 @@ mod tests {
         hud_prompt_room.room_conversation_cooldown = true;
         assert!(!evaluate_always_on_voice_eligibility(&hud_prompt_room).0);
 
-        // Away from keyboard (>= 30s idle) -> pauses automatically until next input
+        // Away from keyboard (>= 120s idle) -> pauses automatically until next input
         let mut afk = base_input(&apps);
-        afk.user_idle_secs = Some(31.0);
+        afk.user_idle_secs = Some(121.0);
         let (armed, reason) = evaluate_always_on_voice_eligibility(&afk);
         assert!(!armed);
         assert!(reason.contains("Away from keyboard"));
 
-        // Just under threshold (29s idle) -> stays armed
+        // Reading an agent reply for 45s (or 119s) without touching mouse/keyboard stays armed
+        let mut reading_pause = base_input(&apps);
+        reading_pause.user_idle_secs = Some(45.0);
+        assert!(evaluate_always_on_voice_eligibility(&reading_pause).0);
+
         let mut active_user = base_input(&apps);
-        active_user.user_idle_secs = Some(29.0);
+        active_user.user_idle_secs = Some(119.0);
         assert!(evaluate_always_on_voice_eligibility(&active_user).0);
     }
 
@@ -1707,7 +1841,7 @@ mod tests {
         assert!(!is_wake_word_standby_eligible(&room_cd, true, "bugle"));
 
         let mut afk = chrome_reading.clone();
-        afk.user_idle_secs = Some(35.0);
+        afk.user_idle_secs = Some(125.0);
         assert!(!is_wake_word_standby_eligible(&afk, true, "bugle"));
     }
 
@@ -1763,14 +1897,49 @@ mod tests {
     }
 
     #[test]
-    fn wake_voice_lock_defers_short_non_rival_rejects_without_blacklisting_epoch() {
-        // Short (< 1.5s = 24,000 samples) opening without a strong rival -> defer.
-        assert!(should_defer_wake_voice_lock_reject(17_728, None));
-        assert!(should_defer_wake_voice_lock_reject(23_999, Some(0.30)));
-        // Once >= 1.5s accumulated -> reject & blacklist non-owner epoch.
-        assert!(!should_defer_wake_voice_lock_reject(24_000, None));
+    fn wake_voice_lock_defers_short_and_borderline_non_rival_rejects_without_blacklisting_epoch() {
+        // Short (< 1.5s = 24,000 samples) opening without a strong rival -> defer even if low.
+        assert!(should_defer_wake_voice_lock_reject(17_728, 0.15, 0.38, None));
+        assert!(should_defer_wake_voice_lock_reject(
+            23_999,
+            0.15,
+            0.38,
+            Some(0.30)
+        ));
+        // Clearly non-owner (< threshold - 0.12 = 0.26) rejects once >= 1.5s accumulated.
+        assert!(!should_defer_wake_voice_lock_reject(24_000, 0.18, 0.38, None));
+        // Borderline miss (e.g. 0.29 at threshold 0.38, rival=None) defers up to 2.5s (40,000)
+        // so soft/off-axis owner speech gets another half-second of voiced context before reject.
+        assert!(should_defer_wake_voice_lock_reject(28_000, 0.29, 0.38, None));
+        assert!(!should_defer_wake_voice_lock_reject(40_000, 0.29, 0.38, None));
         // Strong rival (>= 0.42) rejects immediately even on a short wake slice.
-        assert!(!should_defer_wake_voice_lock_reject(12_000, Some(0.42)));
+        assert!(!should_defer_wake_voice_lock_reject(
+            12_000,
+            0.35,
+            0.38,
+            Some(0.42)
+        ));
+    }
+
+    #[test]
+    fn wake_check_signature_re_evaluates_same_epoch_when_armed_state_recovers() {
+        let paused_sig = WakeCheckSignature {
+            pid: Some(1234),
+            editable: Some(true),
+            prompt_bar_focused: false,
+            armed: false,
+        };
+        let armed_sig = WakeCheckSignature {
+            armed: true,
+            ..paused_sig
+        };
+        // Same epoch & same paused signature stays skipped to avoid polling spam.
+        assert!(should_skip_checked_wake_epoch(42, 42, paused_sig, paused_sig));
+        // Moving the mouse / clicking in the SAME text box flips `armed: false -> true`:
+        // MUST NOT skip so the active speech epoch wakes immediately!
+        assert!(!should_skip_checked_wake_epoch(42, 42, armed_sig, paused_sig));
+        // Advancing to a new speech epoch always re-evaluates even with identical focus.
+        assert!(!should_skip_checked_wake_epoch(43, 42, armed_sig, armed_sig));
     }
 
     #[test]

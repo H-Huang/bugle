@@ -187,10 +187,41 @@ fn normalize_rep_word(word: &str) -> String {
 }
 
 /// Pure non-speech vocalization / sound-effect tokens frequently hallucinated by quantized
-/// Whisper models over speaker bleed, sighs, coughs, or room noise.
+/// Whisper models over speaker bleed, sighs, coughs, grunts, backchannels, or room noise.
+///
+/// Normalizes internal hyphens (`"mm-hmm"` -> `"mmhmm"`, `"uh-huh"` -> `"uhhuh"`) and
+/// repeated letter runs (`"hmmmm"`, `"uhhhh"`, `"mmmm"`) so elongated variants are caught
+/// structurally without ever colliding with real short English words (`"of"`, `"ok"`, `"yes"`, `"m"`).
 pub fn is_non_speech_vocalization_token(norm: &str) -> bool {
-    matches!(
-        norm,
+    let stripped: String = norm
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if stripped.is_empty() {
+        return false;
+    }
+
+    // Collapse runs of 3+ identical characters down to 2 (keeps `"mm"` distinct from `"m"`,
+    // `"oof"` distinct from `"of"`, `"grr"` distinct from `"gr"`).
+    let mut triple_collapsed = String::with_capacity(stripped.len());
+    let mut prev: Option<char> = None;
+    let mut run = 0usize;
+    for ch in stripped.chars() {
+        if prev == Some(ch) {
+            run += 1;
+            if run <= 2 {
+                triple_collapsed.push(ch);
+            }
+        } else {
+            prev = Some(ch);
+            run = 1;
+            triple_collapsed.push(ch);
+        }
+    }
+
+    if matches!(
+        triple_collapsed.as_str(),
         "bleh"
             | "ugh"
             | "uh"
@@ -201,24 +232,56 @@ pub fn is_non_speech_vocalization_token(norm: &str) -> bool {
             | "hmm"
             | "huh"
             | "mm"
-            | "mmm"
-            | "mm-hmm"
+            | "mmhmm"
             | "mhm"
+            | "uhhuh"
+            | "uhuh"
+            | "nuhuh"
+            | "hmph"
             | "ah"
             | "ahh"
             | "eh"
+            | "ehh"
             | "oh"
             | "ohh"
             | "shh"
-            | "shhh"
             | "pff"
             | "tsk"
             | "grr"
             | "brr"
-            | "brrr"
             | "beep"
             | "boop"
             | "bark"
+    ) {
+        return true;
+    }
+
+    // Collapse all runs of 2+ identical characters to 1 ONLY for unambiguous non-word patterns
+    // (none of these can match a real English word or coding identifier).
+    let mut single_collapsed = String::with_capacity(stripped.len());
+    let mut last: Option<char> = None;
+    for ch in stripped.chars() {
+        if last != Some(ch) {
+            single_collapsed.push(ch);
+            last = Some(ch);
+        }
+    }
+    matches!(
+        single_collapsed.as_str(),
+        "hm" | "mhm"
+            | "uh"
+            | "um"
+            | "uhuh"
+            | "nuhuh"
+            | "ah"
+            | "eh"
+            | "oh"
+            | "ugh"
+            | "argh"
+            | "huh"
+            | "hmph"
+            | "tsk"
+            | "bleh"
     )
 }
 
@@ -939,6 +1002,19 @@ mod tests {
         assert!(is_short_noise_filler_hallucination("Oh Ugh."));
         assert!(is_short_noise_filler_hallucination("Ugh."));
         assert!(is_short_noise_filler_hallucination("Mmm."));
+        assert!(is_short_noise_filler_hallucination("Mm-hmm."));
+        assert!(is_short_noise_filler_hallucination("Mm hmm."));
+        assert!(is_short_noise_filler_hallucination("Uh-huh."));
+        assert!(is_short_noise_filler_hallucination("Hmmmm..."));
+        assert!(is_short_noise_filler_hallucination("Grrrr."));
+        // Negative guards: real short words must never be misclassified as vocalizations.
+        assert!(!is_non_speech_vocalization_token("of"));
+        assert!(!is_non_speech_vocalization_token("ok"));
+        assert!(!is_non_speech_vocalization_token("yes"));
+        assert!(!is_non_speech_vocalization_token("no"));
+        assert!(!is_non_speech_vocalization_token("m"));
+        assert!(!is_non_speech_vocalization_token("run"));
+        assert!(!is_non_speech_vocalization_token("fix"));
         assert!(!is_hallucinated_blank("test test one two three"));
         assert!(!is_hallucinated_blank("NO NO NO"));
         assert!(!is_hallucinated_blank("GO GO GO"));
