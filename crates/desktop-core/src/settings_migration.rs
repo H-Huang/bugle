@@ -1,8 +1,17 @@
-//! Idempotent schema migrations (v1 -> v12) and startup safety resets for `AppSettings`.
+//! Idempotent schema migrations (v1 -> v13) and startup safety resets for `AppSettings`.
 
 use shared_types::{AppSettings, PromptPreset, SttProviderKind};
 
-/// Applies idempotent schema migrations (v1 -> v2 -> ... -> v12) and startup
+fn is_english_stt_language(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let base = trimmed.split(['-', '_']).next().unwrap_or(trimmed);
+    base.eq_ignore_ascii_case("en")
+}
+
+/// Applies idempotent schema migrations (v1 -> v2 -> ... -> v13) and startup
 /// safety resets to a loaded `AppSettings` instance. Returns `true` if any field was modified.
 pub fn migrate_settings_in_place_with_model(
     settings: &mut AppSettings,
@@ -222,6 +231,45 @@ pub fn migrate_settings_in_place_with_model(
         dirty = true;
     }
 
+    // One-time migration for v13: upgrade untouched English installs on the old Dual-Model
+    // Whisper default (`large-v3-turbo-q8_0` + `auto`/`small.en-q5_1`) to single-model
+    // Parakeet TDT (`default_whisper_model_id`), while preserving non-English languages,
+    // custom Whisper model choices, custom LoRA `whisper_model_path` overrides, and cloud STT.
+    if settings.settings_version < 13 {
+        let has_custom_path = settings
+            .stt
+            .whisper_model_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        let is_old_default_model = matches!(
+            settings.stt.model.trim().to_ascii_lowercase().as_str(),
+            "" | "on-device" | "large-v3-turbo-q8_0"
+        );
+        let is_old_default_streaming = matches!(
+            settings
+                .stt
+                .streaming_model
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            None | Some("") | Some("auto") | Some("small.en-q5_1")
+        );
+        if settings.stt.provider == SttProviderKind::LocalWhisper
+            && !has_custom_path
+            && is_english_stt_language(&settings.stt.language)
+            && is_old_default_model
+            && is_old_default_streaming
+        {
+            settings.stt.model = default_whisper_model_id.to_string();
+            settings.stt.streaming_model = None;
+        }
+        settings.settings_version = 13;
+        dirty = true;
+    }
+
     if !settings.presets.iter().any(|p| p.id == "call-copilot") {
         settings.presets.push(PromptPreset {
             id: "call-copilot".to_string(),
@@ -245,7 +293,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrates_v1_through_v12_and_is_idempotent_afterward() {
+    fn migrates_v1_through_v13_and_is_idempotent_afterward() {
         let mut s = AppSettings {
             settings_version: 1,
             click_through: true,
@@ -273,16 +321,17 @@ mod tests {
         assert!(migrate_settings_in_place_with_model(
             &mut s,
             false,
-            "large-v3-turbo-q8_0"
+            "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(s.settings_version, 12);
+        assert_eq!(s.settings_version, 13);
         assert!(!s.click_through);
         assert!(!s.speak_agent_replies);
         assert_eq!(s.active_preset_id, "general");
         assert!(!s.presets.iter().any(|p| p.id == "interview"));
         assert!(!s.trigger_rules.iter().any(|r| r.id == "interview-question"));
         assert_eq!(s.stt.provider, SttProviderKind::LocalWhisper);
-        assert_eq!(s.stt.model, "large-v3-turbo-q8_0");
+        assert_eq!(s.stt.model, "parakeet-tdt-0.6b-v2");
+        assert_eq!(s.stt.streaming_model, None);
         assert_eq!(s.hotkeys.toggle_hud, "CommandOrControl+Shift+Space");
         assert_eq!(s.hotkeys.toggle_shortcut_hints, "Alt+S");
         assert!(s.hotkeys.paste_screenshot.is_empty());
@@ -298,16 +347,20 @@ mod tests {
             .as_str();
         assert!(general_prompt.contains("Skip filler preambles"));
 
-        // Second pass is a strict no-op, even after explicit user opt-in at v12.
+        // Second pass is a strict no-op, even after explicit user opt-in / Whisper switch at v13.
         s.speak_agent_replies = true;
         s.hotkeys.next_attention_item = "Alt+Shift+N".to_string();
+        s.stt.model = "large-v3-turbo-q8_0".to_string();
+        s.stt.streaming_model = Some("small.en-q5_1".to_string());
         assert!(!migrate_settings_in_place_with_model(
             &mut s,
             false,
-            "large-v3-turbo-q8_0"
+            "parakeet-tdt-0.6b-v2"
         ));
         assert!(s.speak_agent_replies);
         assert_eq!(s.hotkeys.next_attention_item, "Alt+Shift+N");
+        assert_eq!(s.stt.model, "large-v3-turbo-q8_0");
+        assert_eq!(s.stt.streaming_model.as_deref(), Some("small.en-q5_1"));
 
         // Stale v9 installs stuck on `"debugger"` migrate cleanly to `"general"`, while custom
         // user presets are preserved untouched.
@@ -319,9 +372,9 @@ mod tests {
         assert!(migrate_settings_in_place_with_model(
             &mut stale_debugger,
             false,
-            "large-v3-turbo-q8_0"
+            "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(stale_debugger.settings_version, 12);
+        assert_eq!(stale_debugger.settings_version, 13);
         assert_eq!(stale_debugger.active_preset_id, "general");
 
         let mut custom_preset = AppSettings {
@@ -338,9 +391,9 @@ mod tests {
         assert!(migrate_settings_in_place_with_model(
             &mut custom_preset,
             false,
-            "large-v3-turbo-q8_0"
+            "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(custom_preset.settings_version, 12);
+        assert_eq!(custom_preset.settings_version, 13);
         assert_eq!(custom_preset.active_preset_id, "my-custom");
 
         // v10 installs on legacy `qwen2.5-1.5b-q4` upgrade to the Qwen3.5 default, while
@@ -354,9 +407,9 @@ mod tests {
         assert!(migrate_settings_in_place_with_model(
             &mut v10_legacy,
             false,
-            "large-v3-turbo-q8_0"
+            "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(v10_legacy.settings_version, 12);
+        assert_eq!(v10_legacy.settings_version, 13);
         assert_eq!(
             v10_legacy.anchor_pill.local_model.model,
             shared_types::default_anchor_local_model().model
@@ -371,7 +424,7 @@ mod tests {
         assert!(migrate_settings_in_place_with_model(
             &mut v10_ultralight,
             false,
-            "large-v3-turbo-q8_0"
+            "parakeet-tdt-0.6b-v2"
         ));
         assert_eq!(v10_ultralight.anchor_pill.local_model.model, "qwen3.5-0.8b-q4");
 
@@ -385,10 +438,72 @@ mod tests {
         assert!(migrate_settings_in_place_with_model(
             &mut v11_custom_hotkeys,
             false,
-            "large-v3-turbo-q8_0"
+            "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(v11_custom_hotkeys.settings_version, 12);
+        assert_eq!(v11_custom_hotkeys.settings_version, 13);
         assert_eq!(v11_custom_hotkeys.hotkeys.next_attention_item, "Alt+J");
         assert_eq!(v11_custom_hotkeys.hotkeys.toggle_auto_next, "Alt+A");
+
+        // v12 untouched English Whisper Dual-Model default migrates to single-model Parakeet TDT.
+        let mut v12_default_en = AppSettings {
+            settings_version: 12,
+            ..Default::default()
+        };
+        v12_default_en.stt.model = "large-v3-turbo-q8_0".to_string();
+        v12_default_en.stt.streaming_model = Some("small.en-q5_1".to_string());
+        v12_default_en.stt.language = "en".to_string();
+        assert!(migrate_settings_in_place_with_model(
+            &mut v12_default_en,
+            false,
+            "parakeet-tdt-0.6b-v2"
+        ));
+        assert_eq!(v12_default_en.settings_version, 13);
+        assert_eq!(v12_default_en.stt.model, "parakeet-tdt-0.6b-v2");
+        assert_eq!(v12_default_en.stt.streaming_model, None);
+
+        // v12 non-English installs stay on multilingual Whisper.
+        let mut v12_multilingual = AppSettings {
+            settings_version: 12,
+            ..Default::default()
+        };
+        v12_multilingual.stt.model = "large-v3-turbo-q8_0".to_string();
+        v12_multilingual.stt.language = "es".to_string();
+        assert!(migrate_settings_in_place_with_model(
+            &mut v12_multilingual,
+            false,
+            "parakeet-tdt-0.6b-v2"
+        ));
+        assert_eq!(v12_multilingual.settings_version, 13);
+        assert_eq!(v12_multilingual.stt.model, "large-v3-turbo-q8_0");
+
+        // v12 custom Whisper model or custom LoRA path is preserved untouched.
+        let mut v12_custom_lora = AppSettings {
+            settings_version: 12,
+            ..Default::default()
+        };
+        v12_custom_lora.stt.model = "large-v3-turbo-q8_0".to_string();
+        v12_custom_lora.stt.whisper_model_path = Some("/tmp/my-lora.bin".to_string());
+        assert!(migrate_settings_in_place_with_model(
+            &mut v12_custom_lora,
+            false,
+            "parakeet-tdt-0.6b-v2"
+        ));
+        assert_eq!(v12_custom_lora.stt.model, "large-v3-turbo-q8_0");
+        assert_eq!(
+            v12_custom_lora.stt.whisper_model_path.as_deref(),
+            Some("/tmp/my-lora.bin")
+        );
+
+        let mut v12_custom_model = AppSettings {
+            settings_version: 12,
+            ..Default::default()
+        };
+        v12_custom_model.stt.model = "base.en-q5_1".to_string();
+        assert!(migrate_settings_in_place_with_model(
+            &mut v12_custom_model,
+            false,
+            "parakeet-tdt-0.6b-v2"
+        ));
+        assert_eq!(v12_custom_model.stt.model, "base.en-q5_1");
     }
 }

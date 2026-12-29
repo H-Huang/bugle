@@ -13,9 +13,14 @@ import { getHudWindowSizeDimensions } from "./hudSurface";
 import {
   buildSavedWindowPosition,
   clampWindowToMonitor,
+  COMPACT_WINDOW_MIN_SIZE,
+  computeResizedWindowGeometry,
   computeTargetWindowPosition,
+  EXPANDED_WINDOW_MIN_SIZE,
+  isWindowSizeValidForSlot,
   loadSavedWindowPosition,
   pickMonitorForPoint,
+  resolveTargetMonitor,
   saveWindowPosition,
   type PhysicalMonitorBounds,
   type SavedWindowPosition,
@@ -134,6 +139,8 @@ let defaultExpandedSize: { width: number; height: number } =
   getHudWindowSizeDimensions("standard");
 let savedExpandedSize: { width: number; height: number } | null = null;
 let savedPreSettingsSize: { width: number; height: number } | null = null;
+let savedPreSettingsPos: { x: number; y: number } | null = null;
+let expandedSettingsPos: { x: number; y: number } | null = null;
 let settingsExpandPending = false;
 let windowGeomSeq = 0;
 let savedCompactPosition: SavedWindowPosition | null =
@@ -197,22 +204,27 @@ async function getMonitorLayout(
 
 function toMonitorBounds(mon: Monitor | null): PhysicalMonitorBounds | null {
   if (!mon) return null;
+  const rawScale = (mon as { scaleFactor?: unknown }).scaleFactor;
   return {
     x: mon.position.x,
     y: mon.position.y,
     width: mon.size.width,
     height: mon.size.height,
+    scaleFactor:
+      typeof rawScale === "number" && Number.isFinite(rawScale) && rawScale > 0
+        ? rawScale
+        : undefined,
   };
 }
 
 function beginProgrammaticMove(): void {
   programmaticMoveDepth += 1;
-  programmaticMoveIgnoreUntilMs = Date.now() + 260;
+  programmaticMoveIgnoreUntilMs = Date.now() + 360;
 }
 
 function endProgrammaticMove(): void {
   programmaticMoveDepth = Math.max(0, programmaticMoveDepth - 1);
-  programmaticMoveIgnoreUntilMs = Date.now() + 260;
+  programmaticMoveIgnoreUntilMs = Date.now() + 360;
 }
 
 function isProgrammaticMoveActive(): boolean {
@@ -765,17 +777,25 @@ export const api = {
         if (disposed || isProgrammaticMoveActive()) return;
         try {
           const win = getCurrentWindow();
-          const [physSize, curMon, allMons] = await Promise.all([
+          const [physSize, scale, curMon, allMons] = await Promise.all([
             win.innerSize(),
+            win.scaleFactor().catch(() => 1),
             currentMonitor().catch(() => null),
             availableMonitors().catch(() => [] as Monitor[]),
           ]);
           if (disposed || isProgrammaticMoveActive()) return;
+          const slot = isCompactGetter() ? "compact" : "expanded";
+          const safeScale =
+            typeof scale === "number" && Number.isFinite(scale) && scale > 0
+              ? scale
+              : 1;
+          if (!isWindowSizeValidForSlot(slot, physSize.height / safeScale)) {
+            return;
+          }
           const monitors = allMons
             .map(toMonitorBounds)
             .filter((m): m is PhysicalMonitorBounds => m !== null);
           const fallback = toMonitorBounds(curMon);
-          const slot = isCompactGetter() ? "compact" : "expanded";
           const saved = buildSavedWindowPosition(
             pos,
             physSize.width,
@@ -872,6 +892,8 @@ export const api = {
     const preSettingsSize = compact ? savedPreSettingsSize : null;
     if (compact) {
       savedPreSettingsSize = null;
+      savedPreSettingsPos = null;
+      expandedSettingsPos = null;
     }
     try {
       const win = getCurrentWindow();
@@ -887,17 +909,59 @@ export const api = {
 
       beginProgrammaticMove();
       try {
+        const destMon = resolveTargetMonitor({
+          compact,
+          currentPos: physPos ? { x: physPos.x, y: physPos.y } : null,
+          currentSize: { width: physSize.width, height: physSize.height },
+          savedCompact: savedCompactPosition,
+          savedExpanded: savedExpandedPosition,
+          monitors,
+          currentMonitor: fallbackMon,
+        });
+        const destScale =
+          destMon?.scaleFactor && destMon.scaleFactor > 0
+            ? destMon.scaleFactor
+            : scale;
+        const crossingMonitorOrDpi = Boolean(
+          destMon &&
+            fallbackMon &&
+            (destMon.x !== fallbackMon.x ||
+              destMon.y !== fallbackMon.y ||
+              destScale !== scale)
+        );
+        const setWindowConstraintsSafe = async (
+          resizable: boolean,
+          minSize?: { width: number; height: number }
+        ) => {
+          try {
+            await invoke<void>("set_main_window_resizable", {
+              resizable,
+              ...(minSize
+                ? { minWidth: minSize.width, minHeight: minSize.height }
+                : {}),
+            });
+          } catch {
+            // Ignore in non-Tauri browser preview or mocked unit tests.
+          }
+        };
+
         if (compact) {
           if (preSettingsSize) {
             savedExpandedSize = preSettingsSize;
           } else if (logicalHeight > 220) {
             savedExpandedSize = { width: logicalWidth, height: logicalHeight };
           }
-          const targetWidth = Math.max(220, Math.round(compactWidth));
-          const targetHeight = Math.max(38, Math.round(compactHeight));
+          const targetWidth = Math.max(
+            COMPACT_WINDOW_MIN_SIZE.width,
+            Math.round(compactWidth)
+          );
+          const targetHeight = Math.max(
+            COMPACT_WINDOW_MIN_SIZE.height,
+            Math.round(compactHeight)
+          );
           const targetPhysSize = {
-            width: Math.round(targetWidth * scale),
-            height: Math.round(targetHeight * scale),
+            width: Math.round(targetWidth * destScale),
+            height: Math.round(targetHeight * destScale),
           };
           const targetPos = computeTargetWindowPosition({
             compact: true,
@@ -909,29 +973,56 @@ export const api = {
             monitors,
             currentMonitor: fallbackMon,
           });
-          await win.setSize(new LogicalSize(targetWidth, targetHeight));
-          if (reqId !== windowGeomSeq) return;
-          if (
+          const needsMove = Boolean(
             targetPos &&
-            (!physPos ||
-              targetPos.x !== physPos.x ||
-              targetPos.y !== physPos.y)
-          ) {
+              (!physPos ||
+                targetPos.x !== physPos.x ||
+                targetPos.y !== physPos.y)
+          );
+          const growing =
+            targetPhysSize.width > physSize.width ||
+            targetPhysSize.height > physSize.height;
+
+          // Relax min-size to compact bounds before shrinking, and lock
+          // borderless resize handles while collapsed so dragging near the
+          // edge of the 44px mini bar can never accidentally stretch it.
+          await setWindowConstraintsSafe(false, COMPACT_WINDOW_MIN_SIZE);
+          if (reqId !== windowGeomSeq) return;
+
+          if (needsMove && targetPos && (growing || crossingMonitorOrDpi)) {
             await win.setPosition(
               new PhysicalPosition(targetPos.x, targetPos.y)
             );
+            if (crossingMonitorOrDpi) {
+              cachedMonitorLayout = null;
+            }
+            if (reqId !== windowGeomSeq) return;
+            await win.setSize(new LogicalSize(targetWidth, targetHeight));
+          } else {
+            await win.setSize(new LogicalSize(targetWidth, targetHeight));
+            if (reqId !== windowGeomSeq) return;
+            if (needsMove && targetPos) {
+              await win.setPosition(
+                new PhysicalPosition(targetPos.x, targetPos.y)
+              );
+              if (crossingMonitorOrDpi) {
+                cachedMonitorLayout = null;
+              }
+            }
           }
         } else {
           const targetWidth = Math.max(
-            360,
+            EXPANDED_WINDOW_MIN_SIZE.width,
             savedExpandedSize?.width ??
               Math.max(logicalWidth, defaultExpandedSize.width)
           );
-          const targetHeight =
-            savedExpandedSize?.height ?? defaultExpandedSize.height;
+          const targetHeight = Math.max(
+            EXPANDED_WINDOW_MIN_SIZE.height,
+            savedExpandedSize?.height ?? defaultExpandedSize.height
+          );
           const targetPhysSize = {
-            width: Math.round(targetWidth * scale),
-            height: Math.round(targetHeight * scale),
+            width: Math.round(targetWidth * destScale),
+            height: Math.round(targetHeight * destScale),
           };
           const targetPos = computeTargetWindowPosition({
             compact: false,
@@ -943,6 +1034,8 @@ export const api = {
             monitors,
             currentMonitor: fallbackMon,
           });
+          await setWindowConstraintsSafe(true);
+          if (reqId !== windowGeomSeq) return;
           if (
             targetPos &&
             (!physPos ||
@@ -952,9 +1045,14 @@ export const api = {
             await win.setPosition(
               new PhysicalPosition(targetPos.x, targetPos.y)
             );
+            if (crossingMonitorOrDpi) {
+              cachedMonitorLayout = null;
+            }
             if (reqId !== windowGeomSeq) return;
           }
           await win.setSize(new LogicalSize(targetWidth, targetHeight));
+          if (reqId !== windowGeomSeq) return;
+          await setWindowConstraintsSafe(true, EXPANDED_WINDOW_MIN_SIZE);
         }
       } finally {
         endProgrammaticMove();
@@ -971,12 +1069,16 @@ export const api = {
         (!savedPreSettingsSize && !settingsExpandPending)
       ) {
         savedPreSettingsSize = null;
+        savedPreSettingsPos = null;
+        expandedSettingsPos = null;
         settingsExpandPending = false;
         return;
       }
       if (!savedPreSettingsSize) {
         // Cancel an in-flight expand before it finishes awaiting window metrics.
         ++windowGeomSeq;
+        savedPreSettingsPos = null;
+        expandedSettingsPos = null;
         settingsExpandPending = false;
         return;
       }
@@ -985,30 +1087,115 @@ export const api = {
     settingsExpandPending = expanded;
     try {
       const win = getCurrentWindow();
-      const [physSize, scale] = await Promise.all([
+      const [physSize, physPos, layout] = await Promise.all([
         win.innerSize(),
-        win.scaleFactor(),
+        win.outerPosition().catch(() => null),
+        getMonitorLayout(win),
       ]);
       if (reqId !== windowGeomSeq) return;
       if (!expanded && lastKnownCompactMode) {
         savedPreSettingsSize = null;
+        savedPreSettingsPos = null;
+        expandedSettingsPos = null;
         return;
       }
-      const logicalWidth = Math.max(360, Math.round(physSize.width / scale));
-      const logicalHeight = Math.max(240, Math.round(physSize.height / scale));
+      const { scale, monitors, fallbackMon } = layout;
+      const logicalWidth = Math.max(
+        EXPANDED_WINDOW_MIN_SIZE.width,
+        Math.round(physSize.width / scale)
+      );
+      const logicalHeight = Math.max(
+        EXPANDED_WINDOW_MIN_SIZE.height,
+        Math.round(physSize.height / scale)
+      );
       beginProgrammaticMove();
       try {
         if (expanded) {
           if (!savedPreSettingsSize) {
             savedPreSettingsSize = { width: logicalWidth, height: logicalHeight };
+            savedPreSettingsPos = physPos ? { x: physPos.x, y: physPos.y } : null;
           }
-          const targetWidth = Math.max(logicalWidth, 740);
-          const targetHeight = Math.max(logicalHeight, 640);
-          await win.setSize(new LogicalSize(targetWidth, targetHeight));
+          const geom = computeResizedWindowGeometry({
+            currentPos: physPos ? { x: physPos.x, y: physPos.y } : null,
+            currentSize: { width: physSize.width, height: physSize.height },
+            desiredLogicalSize: {
+              width: Math.max(logicalWidth, 740),
+              height: Math.max(logicalHeight, 640),
+            },
+            scale,
+            monitors,
+            currentMonitor: fallbackMon,
+          });
+          expandedSettingsPos = geom.targetPos
+            ? { ...geom.targetPos }
+            : physPos
+              ? { x: physPos.x, y: physPos.y }
+              : null;
+          if (geom.targetPos) {
+            await win.setPosition(
+              new PhysicalPosition(geom.targetPos.x, geom.targetPos.y)
+            );
+            if (reqId !== windowGeomSeq) return;
+          }
+          await win.setSize(
+            new LogicalSize(geom.logicalSize.width, geom.logicalSize.height)
+          );
         } else if (savedPreSettingsSize) {
           const restore = savedPreSettingsSize;
+          const prevPos = savedPreSettingsPos;
+          const expectedExpandedPos = expandedSettingsPos;
           savedPreSettingsSize = null;
-          await win.setSize(new LogicalSize(restore.width, restore.height));
+          savedPreSettingsPos = null;
+          expandedSettingsPos = null;
+
+          const geom = computeResizedWindowGeometry({
+            currentPos: physPos ? { x: physPos.x, y: physPos.y } : null,
+            currentSize: { width: physSize.width, height: physSize.height },
+            desiredLogicalSize: restore,
+            scale,
+            monitors,
+            currentMonitor: fallbackMon,
+          });
+          // If the user didn't drag the expanded Settings window elsewhere,
+          // restore the exact pre-Settings anchor position (clamped to monitor).
+          const userDraggedWhileExpanded = Boolean(
+            physPos &&
+              expectedExpandedPos &&
+              (Math.abs(physPos.x - expectedExpandedPos.x) > 8 ||
+                Math.abs(physPos.y - expectedExpandedPos.y) > 8)
+          );
+          let restorePos = geom.targetPos;
+          if (prevPos && !userDraggedWhileExpanded) {
+            const restorePhysW = Math.round(geom.logicalSize.width * scale);
+            const restorePhysH = Math.round(geom.logicalSize.height * scale);
+            const mon = pickMonitorForPoint(
+              prevPos.x + restorePhysW / 2,
+              prevPos.y + 20,
+              monitors,
+              fallbackMon
+            );
+            const clamped = clampWindowToMonitor(
+              prevPos.x,
+              prevPos.y,
+              restorePhysW,
+              restorePhysH,
+              mon
+            );
+            restorePos =
+              !physPos || clamped.x !== physPos.x || clamped.y !== physPos.y
+                ? clamped
+                : null;
+          }
+
+          await win.setSize(
+            new LogicalSize(geom.logicalSize.width, geom.logicalSize.height)
+          );
+          if (reqId !== windowGeomSeq) return;
+          if (restorePos) {
+            await win.setPosition(
+              new PhysicalPosition(restorePos.x, restorePos.y)
+            );
+          }
         }
       } finally {
         endProgrammaticMove();

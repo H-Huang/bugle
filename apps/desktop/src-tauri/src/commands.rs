@@ -1042,6 +1042,8 @@ pub(crate) async fn update_settings(
         || prev.stt.whisper_model_path != fresh_settings.stt.whisper_model_path
         || prev.stt.language != fresh_settings.stt.language;
     if stt_model_changed {
+        let evict_cfg = fresh_settings.stt.clone();
+        let _ = tokio::task::spawn_blocking(move || evict_unselected_stt_engines(&evict_cfg)).await;
         spawn_whisper_preload(state.inner().clone(), false);
     }
 
@@ -2645,6 +2647,26 @@ pub(crate) fn toggle_stealth(app: AppHandle, state: State<'_, AppState>) -> Resu
         .events_tx
         .send(HudEvent::SettingsUpdated(Box::new(settings.clone())));
     Ok(settings.exclude_from_capture)
+}
+
+#[tauri::command]
+pub(crate) async fn set_main_window_resizable(
+    app: AppHandle,
+    resizable: bool,
+    min_width: Option<f64>,
+    min_height: Option<f64>,
+) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        if let (Some(w), Some(h)) = (min_width, min_height) {
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                win.set_min_size(Some(tauri::LogicalSize::new(w, h)))
+                    .map_err(|e| format!("failed to set main window min size ({w}x{h}): {e}"))?;
+            }
+        }
+        win.set_resizable(resizable)
+            .map_err(|e| format!("failed to set main window resizable={resizable}: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -40,6 +40,17 @@
   overflow-anchor: none;
 }
 
+/* Hide native scrollbars in ultra-compact strips while preserving trackpad/wheel scroll */
+.hud-scroll-hidden {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.hud-scroll-hidden::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 /* Crisp markdown styling inside HUD cards */
 .hud-markdown {
   overflow-wrap: anywhere;

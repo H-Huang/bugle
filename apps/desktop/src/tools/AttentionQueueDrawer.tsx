@@ -486,14 +486,16 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
                 disabled={flowBusy}
                 onClick={handleToggleFlow}
                 title={flowTooltip}
-                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${
+                className={`inline-flex min-w-0 max-w-full shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${
                   flowEnabled
                     ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
                     : "border-white/12 bg-white/[0.04] text-zinc-400 hover:bg-white/[0.1] hover:text-zinc-200"
                 }`}
               >
                 <FastForward className="h-3 w-3 shrink-0" />
-                <span>{flowAppLabel ? `Auto-next · ${flowAppLabel}` : "Auto-next"}</span>
+                <span className="max-w-[160px] truncate">
+                  {flowAppLabel ? `Auto-next · ${flowAppLabel}` : "Auto-next"}
+                </span>
               </button>
             )}
             {onWatchOrca && (
@@ -527,11 +529,14 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
 
       {/* Optional source filter strip when multiple producers are queued */}
       {sources.length > 1 && (
-        <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-white/8 bg-[#0e121c] px-3 py-1.5">
+        <div
+          data-testid="attention-source-filters"
+          className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-white/8 bg-[#0e121c] px-3 py-1.5"
+        >
           <button
             type="button"
             onClick={() => setSourceFilter("all")}
-            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+            className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
               effectiveSourceFilter === "all"
                 ? "border-white/25 bg-white/15 text-white"
                 : "border-white/10 bg-white/[0.03] text-zinc-400 hover:text-zinc-200"
@@ -546,7 +551,7 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
                 key={id}
                 type="button"
                 onClick={() => setSourceFilter(id)}
-                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
                   effectiveSourceFilter === id
                     ? "border-white/25 bg-white/15 text-white"
                     : "border-white/10 bg-white/[0.03] text-zinc-400 hover:text-zinc-200"

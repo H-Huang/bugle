@@ -727,6 +727,11 @@ function buildRuntimeEnvForApp() {
   if (process.platform === "darwin") {
     const key = "DYLD_FALLBACK_LIBRARY_PATH";
     env[key] = [...extraDirs, env[key]].filter(Boolean).join(":");
+    // Reclaim freed large/small malloc blocks promptly on macOS Apple Silicon (prevents
+    // 500-750 MB of empty dirty MALLOC_LARGE slabs from lingering after ONNX/Whisper passes).
+    if (!env.MallocSpaceEfficient) {
+      env.MallocSpaceEfficient = "1";
+    }
   } else if (process.platform === "linux") {
     const key = "LD_LIBRARY_PATH";
     env[key] = [...extraDirs, env[key]].filter(Boolean).join(":");

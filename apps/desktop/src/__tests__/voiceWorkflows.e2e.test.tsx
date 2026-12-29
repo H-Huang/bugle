@@ -380,6 +380,68 @@ describe("Voice, Compact Pill & PromptBar End-to-End UI Workflows", () => {
       expect(screen.queryByTestId("compact-banner-strip")).toBeNull();
       expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 44, 248);
     });
+
+    // When an Attention Queue item arrives while collapsed, the pill widens to fit the badge
+    // without crushing the app indicator or clipping right-side icons.
+    mockApi.setCompactMode.mockClear();
+    act(() => {
+      emitHudEvent({
+        type: "attentionQueueUpdated",
+        data: {
+          items: [
+            {
+              id: "attn-compact-1",
+              dedupeKey: "orca:term-compact-1",
+              sourceId: "orca",
+              sourceLabel: "Orca",
+              priority: "blocked",
+              reason: "Needs approval",
+              title: "Codex needs input",
+              subtitle: "computer-hud · main",
+              preview: "Approve PR diff",
+              focusTarget: {
+                kind: "adapterTarget",
+                adapterId: "orca",
+                payload: { handle: "term-compact-1" },
+              },
+              autoResolve: { contextKeyPrefix: "orca:wt-1" },
+              snoozedUntil: null,
+              createdAt: "2026-12-29T00:00:00Z",
+              updatedAt: "2026-12-29T00:00:00Z",
+              expiresAt: null,
+            },
+          ],
+          totalCount: 1,
+          snoozedCount: 0,
+          activeWatches: 1,
+          flowAutoAdvance: true,
+        },
+      });
+    });
+
+    expect(await screen.findByTestId("compact-attention-badge")).toHaveTextContent(
+      /1.*blocked/i
+    );
+    await waitFor(() => {
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 44, 332);
+    });
+
+    // Enabling click-through while collapsed accounts for the 24px hint strip height.
+    mockApi.setCompactMode.mockClear();
+    act(() => {
+      emitHudEvent({
+        type: "settingsUpdated",
+        data: {
+          ...createBootstrap().settings,
+          clickThrough: true,
+        },
+      });
+    });
+
+    expect(await screen.findByTestId("click-through-strip")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(mockApi.setCompactMode).toHaveBeenCalledWith(true, 66, 332);
+    });
   });
 
   it("keeps the PromptBar mic button available on the YouTube Transcript page to ask questions by voice", async () => {

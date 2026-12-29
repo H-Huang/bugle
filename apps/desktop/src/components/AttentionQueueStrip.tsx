@@ -151,9 +151,9 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
     return (
       <div
         data-testid="attention-watch-bar"
-        className="mx-3 mt-1.5 mb-0.5 flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-zinc-300"
+        className="mx-3 mt-1.5 mb-0.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-zinc-300"
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <Eye className="h-3.5 w-3.5 shrink-0 text-emerald-300/80" />
           <span className="truncate">
             {activeWatches > 0
@@ -161,7 +161,7 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
               : "Orca thread active"}
           </span>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
           {onToggleFlowAutoAdvance && (
             <button
               type="button"
@@ -177,14 +177,16 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
                 }
               }}
               title={flowTooltip}
-              className={`inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition disabled:opacity-50 ${
+              className={`inline-flex min-w-0 max-w-full shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition disabled:opacity-50 ${
                 flowEnabled
                   ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
                   : "border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/[0.1] hover:text-zinc-200"
               }`}
             >
               <FastForward className="h-2.5 w-2.5 shrink-0" />
-              <span>{flowAppLabel ? `Auto-next · ${flowAppLabel}` : "Auto-next"}</span>
+              <span className="max-w-[140px] truncate">
+                {flowAppLabel ? `Auto-next · ${flowAppLabel}` : "Auto-next"}
+              </span>
             </button>
           )}
           {isFocusedOnOrca && onWatchOrca && (
@@ -192,7 +194,7 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
               type="button"
               disabled={busyAction !== null}
               onClick={handleWatch}
-              className="shrink-0 rounded-md border border-white/15 bg-white/[0.07] px-2 py-0.5 text-[10px] font-medium text-zinc-100 transition hover:bg-white/[0.14] disabled:opacity-50"
+              className="shrink-0 whitespace-nowrap rounded-md border border-white/15 bg-white/[0.07] px-2 py-0.5 text-[10px] font-medium text-zinc-100 transition hover:bg-white/[0.14] disabled:opacity-50"
             >
               {busyAction === "watch" ? "Arming…" : "Watch thread"}
             </button>
@@ -337,7 +339,10 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
       )}
 
       {/* Action row */}
-      <div className="mt-2 flex items-center gap-1.5">
+      <div
+        data-testid="attention-strip-actions"
+        className="mt-2 flex flex-wrap items-center gap-1.5"
+      >
         <button
           type="button"
           disabled={busyAction !== null}
@@ -366,7 +371,7 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
           )}
         </button>
 
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
           {onToggleFlowAutoAdvance && (
             <button
               type="button"
@@ -382,14 +387,16 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
                 }
               }}
               title={flowTooltip}
-              className={`inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md border px-1.5 py-1 text-[10px] font-medium transition disabled:opacity-50 ${
+              className={`inline-flex min-w-0 max-w-full shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md border px-1.5 py-1 text-[10px] font-medium transition disabled:opacity-50 ${
                 flowEnabled
                   ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25"
                   : "border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/[0.1] hover:text-zinc-200"
               }`}
             >
               <FastForward className="h-2.5 w-2.5 shrink-0" />
-              <span>{flowAppLabel ? `Auto-next · ${flowAppLabel}` : "Auto-next"}</span>
+              <span className="max-w-[140px] truncate">
+                {flowAppLabel ? `Auto-next · ${flowAppLabel}` : "Auto-next"}
+              </span>
             </button>
           )}
           <button

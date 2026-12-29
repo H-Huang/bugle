@@ -1,4 +1,11 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { BRAND } from "../lib/brand";
 import {
   Bookmark,
@@ -244,6 +251,38 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   }, []);
 
   const conversationActive = !dashcamPaused && (callSpeechActive || callAudioHot);
+
+  const savePopoverRef = useRef<HTMLDivElement | null>(null);
+  const [savePopoverPos, setSavePopoverPos] = useState<{
+    top: number;
+    left: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!saveMenuOpen) {
+      setSavePopoverPos(null);
+      return;
+    }
+    const updatePopoverPosition = () => {
+      const anchor = saveMenuRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const popRect = savePopoverRef.current?.getBoundingClientRect();
+      const popHeight = popRect && popRect.height > 0 ? popRect.height : 244;
+      const popWidth = popRect && popRect.width > 0 ? popRect.width : 208;
+      const margin = 8;
+      const maxTop = Math.max(margin, window.innerHeight - popHeight - margin);
+      const top = Math.max(margin, Math.min(rect.top, maxTop));
+      const maxLeft = Math.max(margin, window.innerWidth - popWidth - margin);
+      const left = Math.max(margin, Math.min(rect.right + 6, maxLeft));
+      setSavePopoverPos({ top: Math.round(top), left: Math.round(left) });
+    };
+    updatePopoverPosition();
+    window.addEventListener("resize", updatePopoverPosition);
+    return () => {
+      window.removeEventListener("resize", updatePopoverPosition);
+    };
+  }, [saveMenuOpen, pinnedSessionActive, Boolean(dashcamStatus)]);
 
   useEffect(() => {
     if (!saveMenuOpen) return;
@@ -608,8 +647,16 @@ export const DashcamToolRail = memo(function DashcamToolRail({
 
         {saveMenuOpen && (
           <div
+            ref={savePopoverRef}
             data-testid="dashcam-save-popover"
-            className="absolute left-full top-0 z-50 ml-1.5 w-52 rounded-xl border border-white/15 bg-[#121722] p-1.5 text-[11px] shadow-2xl"
+            style={
+              savePopoverPos
+                ? { top: savePopoverPos.top, left: savePopoverPos.left }
+                : undefined
+            }
+            className={`${
+              savePopoverPos ? "fixed" : "absolute left-full top-0 ml-1.5"
+            } hud-scroll z-50 max-h-[calc(100vh-16px)] w-52 overflow-y-auto rounded-xl border border-white/15 bg-[#121722] p-1.5 text-[11px] shadow-2xl`}
           >
             <div className="px-2 py-1 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
               Retroactive Dashcam Save
@@ -745,8 +792,8 @@ export const DashcamHeader = memo(function DashcamHeader({
       data-tauri-drag-region="deep"
       className={`relative z-30 flex min-w-0 items-center ${
         compact
-          ? `cursor-grab active:cursor-grabbing gap-1 px-1.5 ${
-              compactHasBody ? "h-8 shrink-0" : "flex-1"
+          ? `cursor-grab active:cursor-grabbing gap-1 px-1.5 shrink-0 ${
+              compactHasBody ? "h-8" : "h-[34px]"
             }`
           : "shrink-0 gap-1 border-b border-white/10 px-2 py-1.5"
       }`}
@@ -851,7 +898,7 @@ export const DashcamHeader = memo(function DashcamHeader({
               onClick={onOpenAttention}
               aria-label={`${attentionCount} item${attentionCount === 1 ? "" : "s"} need attention`}
               title="Open Attention Queue"
-              className={`inline-flex h-[22px] shrink-0 items-center gap-1 rounded-md border px-1.5 text-[10px] font-semibold transition ${
+              className={`inline-flex h-[22px] shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 text-[10px] font-semibold transition ${
                 attentionTopPriority === "blocked"
                   ? "border-amber-400/45 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
                   : attentionTopPriority === "urgent"
@@ -922,14 +969,8 @@ export const DashcamHeader = memo(function DashcamHeader({
                   ) : (
                     <Mic className="h-3 w-3 shrink-0" />
                   )}
-                  {!alwaysOnVoice.muted && (compactListening || alwaysOnVoice.armed) && (
-                    <span
-                      className={`pointer-events-none absolute right-[2px] top-[2px] h-1.5 w-1.5 rounded-full ${
-                        compactListening
-                          ? "bg-rose-400 animate-pulse"
-                          : "bg-emerald-400 shadow-[0_0_5px_#34d399]"
-                      }`}
-                    />
+                  {!alwaysOnVoice.muted && !compactListening && alwaysOnVoice.armed && (
+                    <span className="pointer-events-none absolute right-[2px] top-[2px] h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_5px_#34d399]" />
                   )}
                 </button>
               );

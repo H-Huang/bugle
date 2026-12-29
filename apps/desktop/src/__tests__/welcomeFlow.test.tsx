@@ -38,6 +38,16 @@ const BASE_WHISPER_MODELS: WhisperModelInfo[] = [
     downloaded: false,
     path: "/tmp/ggml-large-v3-turbo-q8_0.bin",
   },
+  {
+    id: "parakeet-tdt-0.6b-v2",
+    label: "Parakeet TDT 0.6B v2",
+    filename: "parakeet-tdt-0.6b-v2-int8",
+    sizeMb: 616,
+    multilingual: false,
+    recommended: true,
+    downloaded: false,
+    path: "/tmp/parakeet-tdt-0.6b-v2-int8",
+  },
 ];
 
 const BASE_EMBEDDED_MODELS: EmbeddedLlmModelInfo[] = [
@@ -310,5 +320,89 @@ describe("WelcomeFlow Setup Checklist", () => {
 
     fireEvent.click(screen.getByTestId("setup-open-model-settings"));
     expect(props.onOpenModelSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("defaults cold first-run onboarding to single-model Parakeet with zero Whisper downloads", async () => {
+    const dlWhisper = vi
+      .spyOn(api, "downloadWhisperModel")
+      .mockResolvedValue({ ...BASE_WHISPER_MODELS[2], downloaded: true });
+
+    const props = makeProps({
+      primaryNeedsApiKey: false,
+      sttModelId: undefined,
+      sttStreamingModelId: undefined,
+    });
+    render(<WelcomeFlow {...props} />);
+
+    // 3 macOS permissions + 1 Parakeet speech model = 4 required (no Whisper streaming/final models).
+    await waitFor(() => {
+      expect(screen.getByTestId("setup-progress-pill")).toHaveTextContent("0 / 4 ready");
+    });
+    expect(screen.getByTestId("setup-model-parakeet-tdt-0.6b-v2")).toBeInTheDocument();
+    expect(screen.queryByTestId("setup-model-small.en-q5_1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("setup-model-large-v3-turbo-q8_0")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("setup-download-all"));
+
+    await waitFor(() => {
+      expect(dlWhisper).toHaveBeenCalledTimes(1);
+      expect(dlWhisper).toHaveBeenCalledWith("parakeet-tdt-0.6b-v2");
+    });
+
+    // Onboarding uses plain language selection ("English" default, muted "Non-English") without exposing model names.
+    expect(screen.getByTestId("setup-lang-english")).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    expect(screen.getByTestId("setup-lang-non-english")).toHaveAttribute(
+      "aria-pressed",
+      "false"
+    );
+    expect(screen.queryByText(/parakeet|whisper/i)).not.toBeInTheDocument();
+  });
+
+  it("lets users toggle between English and Non-English to select the right local speech models automatically", async () => {
+    const onChangeSpeechLanguageMode = vi.fn();
+    const { rerender } = render(
+      <WelcomeFlow
+        {...makeProps({
+          primaryNeedsApiKey: false,
+          sttLanguage: "en",
+          sttModelId: "parakeet-tdt-0.6b-v2",
+          sttStreamingModelId: null,
+          onChangeSpeechLanguageMode,
+        })}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("setup-lang-non-english"));
+    expect(onChangeSpeechLanguageMode).toHaveBeenCalledWith("multilingual");
+
+    rerender(
+      <WelcomeFlow
+        {...makeProps({
+          primaryNeedsApiKey: false,
+          sttLanguage: "auto",
+          sttModelId: "large-v3-turbo-q8_0",
+          sttStreamingModelId: null,
+          onChangeSpeechLanguageMode,
+        })}
+      />
+    );
+
+    expect(screen.getByTestId("setup-lang-non-english")).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    expect(screen.getByTestId("setup-model-small-q5_1")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("setup-model-large-v3-turbo-q8_0")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("setup-model-parakeet-tdt-0.6b-v2")
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("setup-lang-english"));
+    expect(onChangeSpeechLanguageMode).toHaveBeenCalledWith("english");
   });
 });

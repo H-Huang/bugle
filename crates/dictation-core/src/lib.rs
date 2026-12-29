@@ -2,6 +2,7 @@ pub mod auto_submit;
 pub mod dsp;
 pub mod engine;
 pub mod hallucination;
+pub mod nemo_mel;
 pub mod session;
 pub mod text_pipeline;
 pub mod turn_detector;
@@ -31,6 +32,10 @@ pub use hallucination::{
     should_drop_decode_loop_segment_with_speech_confirmation,
     should_drop_low_confidence_hallucination, should_drop_standalone_outro_segment,
     strip_trailing_hallucinated_outro, text_compression_ratio, SttNoiseProfile,
+};
+pub use nemo_mel::{
+    extract_nemo_128_mel_features, NEMO_FRAME_MS, NEMO_HOP_LENGTH, NEMO_N_MELS,
+    NEMO_SUBSAMPLING_FACTOR,
 };
 pub use session::{
     AskAmendWindow, AskAutoSendCountdown, AutoSubmitStateMachine, ClearedCountdowns,

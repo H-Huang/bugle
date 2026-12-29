@@ -110,12 +110,14 @@ pub(crate) use perception::{
     dedup_overlap_prefix, delete_whisper_model as perception_delete_whisper_model,
     download_whisper_model as perception_download_whisper_model, encode_pcm_16khz_to_wav,
     enrich_granular_context, ensure_silero_vad_model,
-    ensure_smart_turn_model, evict_idle_whisper_engines, extract_correction_new_terms,
+    ensure_smart_turn_model, evict_idle_whisper_engines, evict_unselected_stt_engines,
+    extract_correction_new_terms,
     extract_rare_spoken_terms,
     extract_screen_terms, extract_window_terms, focus_app_window_by_title, inspect_clicked_element,
     inspect_focused_element_editable, inspect_focused_window_basic,
     inspect_focused_window_for_privacy, inspect_selected_text, invalidate_context_enricher_for,
-    is_dual_model_active, is_primary_whisper_model_cached, is_record_stt_noise,
+    is_dual_model_active, is_parakeet_model_id, is_primary_whisper_model_cached,
+    is_record_stt_noise,
     is_smart_turn_available, list_input_devices as perception_list_input_devices,
     list_whisper_models as perception_list_whisper_models, matched_context_enricher_id,
     paste_into_focused_app, predict_smart_turn_eou, press_submit_key_in_app,
@@ -1039,6 +1041,9 @@ pub fn run() {
             // Configure native floating HUD window behavior
             if let Some(win) = app.get_webview_window("main") {
                 let cfg = setup_state.settings.read().clone();
+                // The app boots expanded; enforce expanded min-size so manual drags
+                // cannot crush drawers/toolbars down to the compact 220x38 floor.
+                let _ = win.set_min_size(Some(tauri::LogicalSize::new(380.0_f64, 360.0_f64)));
                 window_state::restore_main_window_position(&win);
                 apply_window_platform_flags(&handle, &win, &cfg);
             }
@@ -1258,6 +1263,7 @@ pub fn run() {
             commands::restart_app,
             commands::toggle_stealth,
             commands::verify_stealth,
+            commands::set_main_window_resizable,
             commands::set_call_mode,
             commands::toggle_call_mic,
             commands::set_call_auto_answer,

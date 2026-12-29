@@ -21,16 +21,19 @@ import { api } from "../lib/ipc";
 import { BRAND } from "../lib/brand";
 import { OwnerVoiceEnrollment } from "./OwnerVoiceEnrollment";
 
-const DEFAULT_PRIMARY_WHISPER_ID = "large-v3-turbo-q8_0";
-const DEFAULT_STREAMING_WHISPER_ID = "small.en-q5_1";
+const DEFAULT_PRIMARY_STT_ID = "parakeet-tdt-0.6b-v2";
+const DEFAULT_STREAMING_WHISPER_EN_ID = "small.en-q5_1";
+const DEFAULT_STREAMING_WHISPER_MULTI_ID = "small-q5_1";
 const DEFAULT_EMBEDDED_LLM_ID = "qwen3.5-4b-q4";
 
 interface WelcomeFlowProps {
   permissions: PermissionStatus | null;
   primaryNeedsApiKey: boolean;
+  sttLanguage?: string;
   sttModelId?: string;
   sttStreamingModelId?: string | null;
   embeddedLlmModelId?: string | null;
+  onChangeSpeechLanguageMode?: (mode: "english" | "multilingual") => void;
   onRequestPermission: (kind: string) => void;
   onRestartApp: () => void;
   onOpenModelSettings: () => void;
@@ -67,15 +70,27 @@ function formatSizeMb(sizeMb: number | null): string {
   return `~${Math.round(sizeMb)} MB`;
 }
 
+function isEnglishSpeechLanguage(language: string | null | undefined): boolean {
+  const trimmed = language?.trim();
+  if (!trimmed) return true;
+  const base = trimmed.split(/[-_]/)[0] ?? trimmed;
+  return base.toLowerCase() === "en";
+}
+
 function resolveStreamingWhisperId(
   primaryId: string,
-  streamingSetting: string | null | undefined
+  streamingSetting: string | null | undefined,
+  sttLanguage: string | null | undefined
 ): string | null {
   const trimmed = streamingSetting?.trim();
   if (!trimmed || trimmed.toLowerCase() === "auto") {
-    return primaryId === DEFAULT_STREAMING_WHISPER_ID
+    const defaultStreamingId = isEnglishSpeechLanguage(sttLanguage)
+      ? DEFAULT_STREAMING_WHISPER_EN_ID
+      : DEFAULT_STREAMING_WHISPER_MULTI_ID;
+    return primaryId === defaultStreamingId ||
+      primaryId.toLowerCase().startsWith("parakeet")
       ? null
-      : DEFAULT_STREAMING_WHISPER_ID;
+      : defaultStreamingId;
   }
   if (
     trimmed.toLowerCase() === "same" ||
@@ -90,9 +105,11 @@ function resolveStreamingWhisperId(
 export const WelcomeFlow = memo(function WelcomeFlow({
   permissions,
   primaryNeedsApiKey,
+  sttLanguage,
   sttModelId,
   sttStreamingModelId,
   embeddedLlmModelId,
+  onChangeSpeechLanguageMode,
   onRequestPermission,
   onRestartApp,
   onOpenModelSettings,
@@ -202,12 +219,18 @@ export const WelcomeFlow = memo(function WelcomeFlow({
     };
   }, [refreshModels]);
 
+  const isNonEnglish = !isEnglishSpeechLanguage(sttLanguage);
+
   const modelItems = useMemo<ChecklistModelItem[]>(() => {
     const primaryId =
       sttModelId?.trim() && sttModelId.trim() !== "on-device"
         ? sttModelId.trim()
-        : DEFAULT_PRIMARY_WHISPER_ID;
-    const streamingId = resolveStreamingWhisperId(primaryId, sttStreamingModelId);
+        : DEFAULT_PRIMARY_STT_ID;
+    const streamingId = resolveStreamingWhisperId(
+      primaryId,
+      sttStreamingModelId,
+      sttLanguage
+    );
 
     const findWhisper = (id: string) => whisperModels.find((m) => m.id === id);
     const items: ChecklistModelItem[] = [];
@@ -219,8 +242,10 @@ export const WelcomeFlow = memo(function WelcomeFlow({
         id: streamingId,
         kind: "whisper",
         title: "Live Speech",
-        subtitle: "Fast streaming voice typing",
-        sizeMb: info?.sizeMb ?? 190,
+        subtitle: isNonEnglish
+          ? "Fast multilingual streaming voice typing"
+          : "Fast streaming voice typing",
+        sizeMb: info?.sizeMb ?? 181,
         downloaded: Boolean(info?.downloaded || (dl?.done && !dl.error)),
         required: true,
       });
@@ -232,8 +257,12 @@ export const WelcomeFlow = memo(function WelcomeFlow({
       id: primaryId,
       kind: "whisper",
       title: streamingId ? "Accurate Speech" : "Speech Recognition",
-      subtitle: "High-accuracy dictation & call captions",
-      sizeMb: primaryInfo?.sizeMb ?? 874,
+      subtitle: isNonEnglish
+        ? "High-accuracy multilingual dictation & call captions"
+        : "Fast, accurate English dictation & call captions",
+      sizeMb:
+        primaryInfo?.sizeMb ??
+        (primaryId.toLowerCase().startsWith("parakeet") ? 616 : 834),
       downloaded: Boolean(
         primaryInfo?.downloaded || (primaryDl?.done && !primaryDl.error)
       ),
@@ -268,7 +297,9 @@ export const WelcomeFlow = memo(function WelcomeFlow({
     downloads,
     embeddedLlmModelId,
     embeddedModels,
+    isNonEnglish,
     primaryNeedsApiKey,
+    sttLanguage,
     sttModelId,
     sttStreamingModelId,
     whisperModels,
@@ -529,6 +560,44 @@ export const WelcomeFlow = memo(function WelcomeFlow({
               </span>
             </button>
           )}
+        </div>
+
+        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5">
+          <span className="text-[10.5px] font-medium text-slate-300">
+            Speech language
+          </span>
+          <div
+            role="group"
+            aria-label="Speech language"
+            className="inline-flex items-center rounded-md border border-white/10 bg-[#0d1118] p-0.5"
+          >
+            <button
+              type="button"
+              data-testid="setup-lang-english"
+              aria-pressed={!isNonEnglish}
+              onClick={() => onChangeSpeechLanguageMode?.("english")}
+              className={`rounded px-2 py-0.5 text-[10px] font-medium transition ${
+                !isNonEnglish
+                  ? "bg-white/14 text-white shadow-sm"
+                  : "text-slate-500 hover:text-slate-300"
+              }`}
+            >
+              English
+            </button>
+            <button
+              type="button"
+              data-testid="setup-lang-non-english"
+              aria-pressed={isNonEnglish}
+              onClick={() => onChangeSpeechLanguageMode?.("multilingual")}
+              className={`rounded px-2 py-0.5 text-[10px] font-medium transition ${
+                isNonEnglish
+                  ? "bg-white/14 text-white shadow-sm"
+                  : "text-slate-500 hover:text-slate-300"
+              }`}
+            >
+              Non-English
+            </button>
+          </div>
         </div>
 
         <div className="mt-2 flex flex-col gap-1.5">

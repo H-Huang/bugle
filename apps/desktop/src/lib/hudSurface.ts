@@ -245,11 +245,16 @@ export function getHudWindowSizeDimensions(
 export interface CompactHudLayoutInput {
   showDictationStrip: boolean;
   dictationHasQuickActions: boolean;
+  dictationHasAlert?: boolean;
   showAmbientStrip: boolean;
   showVoiceFlagStrip: boolean;
   voiceFlagTranscribing: boolean;
   showSubmitFeedbackStrip?: boolean;
+  submitFeedbackExpanded?: boolean;
+  showAutoNextToast?: boolean;
   showBannerStrip: boolean;
+  showClickThroughStrip?: boolean;
+  showAttentionBadge?: boolean;
   pinnedSessionActive: boolean;
 }
 
@@ -265,27 +270,38 @@ export interface CompactHudMetrics {
  * gaps or clipped controls.
  *
  * Chrome budget: outer `p-1` (8px) + card `border` (2px) = 10px vertical.
- * Header: 34px when standalone (`flex-1`), 32px (`h-8`) when stacked with body strips.
+ * Header: 34px when standalone (`h-[34px]`), 32px (`h-8`) when stacked with body strips.
  */
 export function computeCompactHudMetrics(
   input: CompactHudLayoutInput
 ): CompactHudMetrics {
+  const showAutoNextToast = Boolean(input.showAutoNextToast);
+  const showClickThroughStrip = Boolean(input.showClickThroughStrip);
   const hasBody = Boolean(
     input.showDictationStrip ||
       input.showAmbientStrip ||
       input.showVoiceFlagStrip ||
       input.showSubmitFeedbackStrip ||
-      input.showBannerStrip
+      showAutoNextToast ||
+      input.showBannerStrip ||
+      showClickThroughStrip
   );
   const headerHeight = hasBody ? 32 : 34;
   const bodyHeight =
-    (input.showDictationStrip ? 48 : 0) +
+    (input.showDictationStrip ? 52 : 0) +
     (input.showAmbientStrip ? 34 : 0) +
     (input.showVoiceFlagStrip ? (input.voiceFlagTranscribing ? 34 : 36) : 0) +
     (input.showSubmitFeedbackStrip ? 30 : 0) +
-    (input.showBannerStrip ? 28 : 0);
+    (showAutoNextToast ? 28 : 0) +
+    (input.showBannerStrip ? 28 : 0) +
+    (showClickThroughStrip ? 24 : 0);
 
-  let width = input.pinnedSessionActive ? 288 : 248;
+  let width =
+    (input.pinnedSessionActive ? 288 : 248) +
+    (input.showAttentionBadge ? 84 : 0);
+  if (showClickThroughStrip) {
+    width = Math.max(width, 280);
+  }
   if (input.showBannerStrip) {
     width = Math.max(width, 300);
   }
@@ -293,13 +309,23 @@ export function computeCompactHudMetrics(
     width = Math.max(width, 340);
   }
   if (input.showSubmitFeedbackStrip) {
-    width = Math.max(width, 360);
+    width = Math.max(width, input.submitFeedbackExpanded ? 430 : 360);
+  }
+  if (showAutoNextToast) {
+    width = Math.max(width, 380);
   }
   if (input.showVoiceFlagStrip) {
     width = Math.max(width, input.voiceFlagTranscribing ? 340 : 380);
   }
   if (input.showDictationStrip) {
-    width = Math.max(width, input.dictationHasQuickActions ? 400 : 360);
+    const dictationMinWidth = input.dictationHasQuickActions
+      ? input.dictationHasAlert
+        ? 460
+        : 400
+      : input.dictationHasAlert
+        ? 410
+        : 360;
+    width = Math.max(width, dictationMinWidth);
   }
 
   return {

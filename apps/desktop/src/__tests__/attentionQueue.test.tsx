@@ -660,7 +660,11 @@ describe("Auto-next toast notification", () => {
 
     // Open Leader Key / Shortcut Palette via global event (Alt+S)
     emitHudEvent({ type: "shortcutHintsToggled" });
-    expect(await screen.findByTestId("shortcut-legend-strip")).toBeInTheDocument();
+    const shortcutStrip = await screen.findByTestId("shortcut-legend-strip");
+    expect(shortcutStrip).toBeInTheDocument();
+    // Must stay vertically bounded & scrollable so short HUD windows never clip the PromptBar
+    expect(shortcutStrip.className).toContain("overflow-y-auto");
+    expect(shortcutStrip.className).toContain("max-h-[45vh]");
     expect(screen.getByTestId("leader-key-A")).toHaveTextContent("A");
     expect(screen.getByTestId("leader-key-N")).toHaveTextContent("N");
 
@@ -685,10 +689,71 @@ describe("Auto-next toast notification", () => {
     await waitFor(() =>
       expect(mockApi.focusNextAttentionItem).toHaveBeenCalledTimes(1)
     );
-    expect(mockApi.recordShortcutUsage).toHaveBeenCalledWith(
-      "next_attention_item",
-      "leader_key",
-      "Alt+S -> N"
+    await waitFor(() =>
+      expect(mockApi.recordShortcutUsage).toHaveBeenCalledWith(
+        "next_attention_item",
+        "leader_key",
+        "Alt+S -> N"
+      )
     );
+  });
+
+  it("wraps narrow Attention Queue strip rows and keeps drawer filter pills single-line scrollable", () => {
+    const { unmount } = render(
+      <AttentionQueueStrip
+        snapshot={{
+          ...makeSnapshot([makeItem()], 2),
+          flowAutoAdvance: true,
+          flowAutoAdvanceApp: "Visual Studio Code",
+        }}
+        nextHotkeyLabel="⌥N"
+        onToggleFlowAutoAdvance={vi.fn()}
+        onFocusItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onDismissItem={vi.fn()}
+      />
+    );
+
+    const actionRow = screen.getByTestId("attention-strip-actions");
+    expect(actionRow.className).toContain("flex-wrap");
+    const flowBtn = screen.getByTestId("attention-strip-flow-toggle");
+    expect(flowBtn.querySelector("span")?.className).toContain("truncate");
+    unmount();
+
+    render(
+      <AttentionQueueDrawer
+        snapshot={{
+          ...makeSnapshot(
+            [
+              makeItem({ id: "orca-1", sourceId: "orca", sourceLabel: "Orca" }),
+              makeItem({
+                id: "slack-1",
+                sourceId: "slack",
+                sourceLabel: "Slack Direct Messages",
+              }),
+            ],
+            1
+          ),
+          flowAutoAdvance: true,
+          flowAutoAdvanceApp: "Visual Studio Code",
+        }}
+        onToggleFlowAutoAdvance={vi.fn()}
+        onFocusNext={vi.fn()}
+        onFocusItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onDismissItem={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+
+    const filterStrip = screen.getByTestId("attention-source-filters");
+    const filterButtons = Array.from(filterStrip.querySelectorAll("button"));
+    expect(filterButtons.length).toBeGreaterThanOrEqual(3);
+    for (const btn of filterButtons) {
+      expect(btn.className).toContain("shrink-0");
+      expect(btn.className).toContain("whitespace-nowrap");
+    }
+    const drawerFlowBtn = screen.getByTestId("attention-flow-toggle");
+    expect(drawerFlowBtn.querySelector("span")?.className).toContain("truncate");
   });
 });

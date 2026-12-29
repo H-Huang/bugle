@@ -1019,6 +1019,61 @@ pub fn compute_safe_tail_diff_detailed(
         }
     };
 
+    // Reject backward anchors (`candidate_end < target_end`) whose proposed suffix
+    // `desired_norm[candidate_end..]` repeats words already typed inside the skipped region
+    // `already_norm[candidate_end..target_end]`. Legitimate backward anchors occur when an
+    // earlier section shrank (e.g. filler removal), leaving genuinely new words after the anchor;
+    // false matches on an earlier occurrence of a repeated phrase (e.g. `"you know"`, `"and then"`)
+    // immediately echo the skipped clause.
+    let would_rewind_duplicate_skipped_words =
+        |candidate_end: usize, target_end: usize| -> bool {
+            if candidate_end >= target_end || candidate_end >= desired_norm.len() {
+                return false;
+            }
+            let skipped = &already_norm[candidate_end..target_end.min(already_norm.len())];
+            let proposed = &desired_norm[candidate_end..];
+            if skipped.is_empty() || proposed.is_empty() {
+                return false;
+            }
+            // 1. Immediate continuation echo: first appended word matches first skipped word.
+            if skipped.len() >= 2 && !skipped[0].is_empty() && proposed[0] == skipped[0] {
+                return true;
+            }
+            let lookahead_len = proposed.len().min(skipped.len() + 4);
+            let proposed_window = &proposed[..lookahead_len];
+            // 2. Shared consecutive 2-word bigram between skipped span and proposed suffix.
+            if skipped.len() >= 2 && proposed_window.len() >= 2 {
+                for sw in skipped.windows(2) {
+                    if sw[0].is_empty() || sw[1].is_empty() {
+                        continue;
+                    }
+                    if proposed_window.windows(2).any(|pw| pw == sw) {
+                        return true;
+                    }
+                }
+            }
+            // 3. >= 50% ordered word overlap across >= 3 skipped words.
+            if skipped.len() >= 3 {
+                let mut matched = 0usize;
+                let mut non_empty = 0usize;
+                let mut p_idx = 0usize;
+                for sw in skipped {
+                    if sw.is_empty() {
+                        continue;
+                    }
+                    non_empty += 1;
+                    if let Some(rel) = proposed_window[p_idx..].iter().position(|pw| pw == sw) {
+                        matched += 1;
+                        p_idx += rel + 1;
+                    }
+                }
+                if non_empty >= 3 && matched * 2 >= non_empty {
+                    return true;
+                }
+            }
+            false
+        };
+
     let find_tail_anchor = |anchor_lens: &[usize]| -> Option<usize> {
         for &anchor_len in anchor_lens {
             if already_norm.len() < anchor_len || desired_norm.len() < anchor_len {
@@ -1043,7 +1098,10 @@ pub fn compute_safe_tail_diff_detailed(
                 if &desired_norm[start..start + anchor_len] == anchor {
                     let end = start + anchor_len;
                     let dist = end.abs_diff(target_end);
-                    if dist <= max_dist && best.map(|(_, d)| dist < d).unwrap_or(true) {
+                    if dist <= max_dist
+                        && !would_rewind_duplicate_skipped_words(end, target_end)
+                        && best.map(|(_, d)| dist < d).unwrap_or(true)
+                    {
                         best = Some((end, dist));
                     }
                 }
@@ -1109,6 +1167,7 @@ pub fn compute_safe_tail_diff_detailed(
                         let end = start + anchor_len;
                         let dist = end.abs_diff(penult_end);
                         if dist <= max_penult_dist
+                            && !would_rewind_duplicate_skipped_words(end, penult_end)
                             && best.map(|(_, d)| dist < d).unwrap_or(true)
                         {
                             best = Some((end, dist));
@@ -6462,5 +6521,92 @@ mod tests {
         );
         engine.commit_pause_polish(&polish_plan, true);
         assert_eq!(engine.typed_text, polished);
+    }
+
+    #[test]
+    fn tail_anchor_rejects_backward_rewind_into_earlier_repeated_bigram_clause() {
+        // Real live Parakeet trace scenario: user repeats a conversational bigram ("you know"),
+        // then the next pass drops the trailing filler while revising an earlier contraction
+        // ("wanna" -> "want to") beyond the live backspace budget. `find_tail_anchor` MUST NOT
+        // rewind 16 words to the earlier "You know" and re-type the entire intermediate clause.
+        let already = "I want you to work overnight and optimize these two things and see how those work over time. You know, try it with different test cases and stuff like that. I wanna actually nail down you know";
+        let desired_dropped = "I want you to work overnight and optimize these two things and see how those work over time. You know, try it with different test cases and stuff like that. I want to actually nail down";
+
+        let diff_dropped = compute_safe_tail_diff_detailed(already, desired_dropped, MAX_LIVE_BACKSPACES);
+        if let Some(d) = diff_dropped {
+            let result = apply_tail_edit(already, d.backspaces, &d.insert);
+            assert_eq!(
+                result.matches("different test cases").count(),
+                1,
+                "must never duplicate earlier clause when trailing repeated bigram drops: {result}"
+            );
+        }
+
+        // Next pass adds new words after the dropped trailing bigram: penultimate tail replace
+        // should cleanly swap "you know" -> "how much memory we use" with zero duplication.
+        let desired_continued = "I want you to work overnight and optimize these two things and see how those work over time. You know, try it with different test cases and stuff like that. I want to actually nail down how much memory we use.";
+        let diff_cont = compute_safe_tail_diff_detailed(already, desired_continued, MAX_LIVE_BACKSPACES)
+            .expect("should advance cleanly once new words arrive");
+        let after = apply_tail_edit(already, diff_cont.backspaces, &diff_cont.insert);
+        assert_eq!(
+            after.matches("different test cases").count(),
+            1,
+            "must never re-insert intermediate clause: {after}"
+        );
+        assert!(
+            after.ends_with("nail down how much memory we use."),
+            "expected clean tail replacement after 'nail down', got: {after}"
+        );
+
+        // Neighboring repeated-bigram case ("and then") with locked earlier edit:
+        // - Live mode with 1 new word ("cleanly.") must NEVER rewind and duplicate the earlier clause.
+        let already_neighbor = "First we compile the crate and then we run the benchmark suite and then";
+        let desired_neighbor_short =
+            "First we compile the workspace crate and then we run the benchmark suite cleanly.";
+        if let Some(d) = compute_safe_tail_diff_detailed(
+            already_neighbor,
+            desired_neighbor_short,
+            MAX_LIVE_BACKSPACES,
+        ) {
+            let after_short = apply_tail_edit(already_neighbor, d.backspaces, &d.insert);
+            assert_eq!(after_short.matches("benchmark suite").count(), 1);
+        }
+        // - Final mode (or live mode once >= 2 new words arrive) cleanly replaces "and then" with
+        //   zero duplication.
+        let desired_neighbor_cont = "First we compile the workspace crate and then we run the benchmark suite cleanly right now.";
+        let diff_neighbor = compute_safe_tail_diff_detailed(
+            already_neighbor,
+            desired_neighbor_cont,
+            MAX_LIVE_BACKSPACES,
+        )
+        .expect("should replace trailing repeated bigram cleanly once new words arrive");
+        let after_neighbor =
+            apply_tail_edit(already_neighbor, diff_neighbor.backspaces, &diff_neighbor.insert);
+        assert_eq!(
+            after_neighbor.matches("benchmark suite").count(),
+            1,
+            "neighbor repeated bigram must not duplicate clause: {after_neighbor}"
+        );
+        assert!(
+            after_neighbor.ends_with("benchmark suite cleanly right now."),
+            "expected clean tail replacement, got: {after_neighbor}"
+        );
+    }
+
+    #[test]
+    fn tail_anchor_preserves_legitimate_backward_shift_when_earlier_fillers_shrink() {
+        // Negative guard: when earlier filler words are removed (shrinking `desired` by 3 words),
+        // the true tail anchor shifts backward (`end < target_end`), and the proposed append has
+        // genuinely NEW words (zero overlap with the skipped region). Anchor append MUST still fire.
+        let already = "So um like I uh really want to check the latency benchmark";
+        let desired = "So I really want to check the latency benchmark right now.";
+        let diff = compute_safe_tail_diff_detailed(already, desired, MAX_LIVE_BACKSPACES)
+            .expect("legitimate backward anchor after filler removal must still append");
+        assert_eq!(diff.backspaces, 0);
+        assert_eq!(diff.strategy, DiffStrategy::LockedPrefixAnchorAppend);
+        assert_eq!(
+            apply_tail_edit(already, diff.backspaces, &diff.insert),
+            "So um like I uh really want to check the latency benchmark right now."
+        );
     }
 }
