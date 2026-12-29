@@ -1207,6 +1207,7 @@ pub fn run() {
             commands::verify_stealth,
             commands::set_call_mode,
             commands::toggle_call_mic,
+            commands::set_call_mic_active,
             commands::set_call_auto_answer,
             commands::ask_call_copilot,
             commands::inspect_call_transcript,

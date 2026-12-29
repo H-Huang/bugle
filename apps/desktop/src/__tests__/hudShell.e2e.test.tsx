@@ -830,10 +830,13 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
       },
     });
     await waitFor(() => {
-      expect(screen.getByTestId("rail-voice-type-btn")).toHaveAttribute(
+      const tile = screen.getByTestId("rail-voice-type-btn");
+      expect(tile).toHaveAttribute(
         "title",
         expect.stringContaining("Paused · Active meeting")
       );
+      expect(tile).toHaveAttribute("data-mic-state", "paused");
+      expect(tile).toHaveTextContent("Paused");
     });
 
     emitHudEvent({
@@ -852,8 +855,8 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
         "title",
         expect.stringContaining("Paused · Transcript mic active")
       );
-      expect(tile).toHaveAttribute("data-mic-state", "unmuted");
-      expect(tile).toHaveTextContent("Mic On");
+      expect(tile).toHaveAttribute("data-mic-state", "paused");
+      expect(tile).toHaveTextContent("Paused");
     });
 
     // 5. Actively listening shows unmistakable LIVE waveform state (never MicOff)
@@ -939,5 +942,180 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
 
     fireEvent.keyDown(window, { altKey: true, code: "KeyB", key: "∫" });
     expect(await screen.findByTestId("dashcam-save-popover")).toBeInTheDocument();
+  });
+
+  it("opens and closes Transcript via rail button and Alt+3 without pausing Always-On Voice Type, and reconciles desynced close", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.setCallMode.mockImplementation(async (enabled: boolean) => enabled);
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: false,
+        callMicActive: false,
+        alwaysOnVoice: {
+          enabled: true,
+          muted: false,
+          armed: true,
+          active: false,
+          reason: "Armed · Antigravity",
+        },
+      })
+    );
+
+    render(<App />);
+    const voiceTile = await screen.findByTestId("rail-voice-type-btn");
+    expect(voiceTile).toHaveTextContent("Mic On");
+    expect(voiceTile).toHaveAttribute("data-mic-state", "unmuted");
+
+    // 1. Click Transcript rail button -> opens drawer with "You" mic off while Voice Type stays Mic On
+    const transcriptBtn = screen.getByTestId("rail-transcript-btn");
+    await user.click(transcriptBtn);
+    await screen.findByTestId("transcript-drawer-root");
+    expect(mockApi.setCallMode).toHaveBeenCalledWith(true);
+    expect(screen.getByTestId("transcript-you-mic-btn")).toHaveAttribute(
+      "aria-pressed",
+      "false"
+    );
+    expect(
+      screen.queryByTestId("transcript-mic-paused-banner")
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("rail-voice-type-btn")).toHaveAttribute(
+      "data-mic-state",
+      "unmuted"
+    );
+    expect(screen.getByTestId("rail-voice-type-btn")).toHaveTextContent("Mic On");
+
+    // 2. Toggle off via global ⌥3 (`transcriptToggled`) -> closes drawer and calls setCallMode(false)
+    emitHudEvent({ type: "transcriptToggled" });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("transcript-drawer-root")
+      ).not.toBeInTheDocument();
+      expect(mockApi.setCallMode).toHaveBeenCalledWith(false);
+    });
+
+    // 3. Open via ⌥3, then simulate backend callActive diverging to false before closing ->
+    //    closing must STILL call setCallMode(false) to reconcile backend state cleanly.
+    mockApi.setCallMode.mockClear();
+    emitHudEvent({ type: "transcriptToggled" });
+    await screen.findByTestId("transcript-drawer-root");
+
+    emitHudEvent({
+      type: "callStateChanged",
+      data: {
+        active: false,
+        micActive: false,
+        autoAnswer: false,
+        level: 0,
+        message: null,
+      },
+    });
+    emitHudEvent({ type: "transcriptToggled" });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("transcript-drawer-root")
+      ).not.toBeInTheDocument();
+      expect(mockApi.setCallMode).toHaveBeenCalledWith(false);
+    });
+  });
+
+  it("shows amber Paused state when Transcript You mic is enabled and reclaims mic in 1 click from the Voice rail tile", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.toggleCallMic.mockResolvedValueOnce(true);
+    mockApi.setCallMicActive.mockResolvedValueOnce(false);
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: true,
+        callMicActive: false,
+        alwaysOnVoice: {
+          enabled: true,
+          muted: false,
+          armed: true,
+          active: false,
+          reason: "Armed · Antigravity",
+        },
+      })
+    );
+
+    render(<App />);
+    await screen.findByTestId("transcript-drawer-root");
+
+    // Enable explicit "You" mic inside Transcript drawer
+    const youMicBtn = screen.getByTestId("transcript-you-mic-btn");
+    await user.click(youMicBtn);
+    expect(mockApi.toggleCallMic).toHaveBeenCalledTimes(1);
+
+    // Backend notifies callMicActive=true and Always-On paused for Transcript mic
+    emitHudEvent({
+      type: "callStateChanged",
+      data: {
+        active: true,
+        micActive: true,
+        autoAnswer: false,
+        level: 0,
+        message: "Also transcribing your mic (You)",
+      },
+    });
+    emitHudEvent({
+      type: "alwaysOnVoiceStatusChanged",
+      data: {
+        enabled: true,
+        muted: false,
+        armed: false,
+        active: false,
+        reason: "Paused · Transcript mic active",
+      },
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("transcript-mic-paused-banner")
+      ).toHaveTextContent(/Voice Type paused/i);
+      const voiceTile = screen.getByTestId("rail-voice-type-btn");
+      expect(voiceTile).toHaveTextContent("Paused");
+      expect(voiceTile).toHaveAttribute("data-mic-state", "paused");
+      expect(voiceTile.className).toContain("border-amber-400");
+      expect(voiceTile).toHaveAttribute(
+        "title",
+        expect.stringContaining("Paused · Transcript mic active")
+      );
+    });
+
+    // Clicking the amber Paused Voice rail tile reclaims the mic (setCallMicActive(false))
+    // instead of muting Always-On Voice Type!
+    await user.click(screen.getByTestId("rail-voice-type-btn"));
+    expect(mockApi.setCallMicActive).toHaveBeenCalledWith(false);
+    expect(mockApi.toggleAlwaysOnVoiceMute).not.toHaveBeenCalled();
+
+    // Backend confirms reclaim -> rail returns to green Mic On while Transcript drawer stays open
+    emitHudEvent({
+      type: "callStateChanged",
+      data: {
+        active: true,
+        micActive: false,
+        autoAnswer: false,
+        level: 0,
+        message: "Listening to call audio only (Them)",
+      },
+    });
+    emitHudEvent({
+      type: "alwaysOnVoiceStatusChanged",
+      data: {
+        enabled: true,
+        muted: false,
+        armed: true,
+        active: false,
+        reason: "Armed · Antigravity",
+      },
+    });
+
+    await waitFor(() => {
+      const voiceTile = screen.getByTestId("rail-voice-type-btn");
+      expect(voiceTile).toHaveTextContent("Mic On");
+      expect(voiceTile).toHaveAttribute("data-mic-state", "unmuted");
+      expect(
+        screen.queryByTestId("transcript-mic-paused-banner")
+      ).not.toBeInTheDocument();
+      expect(screen.getByTestId("transcript-drawer-root")).toBeInTheDocument();
+    });
   });
 });

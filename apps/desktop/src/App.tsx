@@ -3258,6 +3258,16 @@ export default function App() {
     }
   }, [notify]);
 
+  const handleReclaimVoiceMic = useCallback(async () => {
+    try {
+      await api.setCallMicActive(false);
+      setCallMicActive(false);
+      notify("Reclaimed mic for Voice Type");
+    } catch (err) {
+      notify(`Failed to reclaim mic: ${String(err)}`);
+    }
+  }, [notify]);
+
   const handleToggleDictateVoice = useCallback(async () => {
     setShowSettings(false);
     if (voiceStateRef.current === "listening") {
@@ -3453,32 +3463,32 @@ export default function App() {
       }
     } else {
       handleCloseInspect();
-      if (callActiveRef.current || callToggleInFlightRef.current) {
-        callToggleInFlightRef.current = true;
-        void api
-          .setCallMode(false)
-          .then((active) => {
-            if (reqId !== callToggleReqIdRef.current) return;
-            callToggleInFlightRef.current = false;
-            callActiveRef.current = Boolean(active);
-            setCallActive(Boolean(active));
-          })
-          .catch((err) => {
-            if (reqId !== callToggleReqIdRef.current) return;
-            callToggleInFlightRef.current = false;
-            const reverted: ToolOverrides = {
-              ...toolOverridesRef.current,
-              transcriptDrawer: true,
-            };
-            toolOverridesRef.current = reverted;
-            transcriptOpenRef.current = true;
-            setToolOverrides(reverted);
-            void api.setToolOverrides(reverted).catch(() => {});
-            notify(
-              `Record Mode failed to stop: ${err instanceof Error ? err.message : String(err)}`
-            );
-          });
-      }
+      // Always reconcile with the backend on close even if toolOverrides.transcriptDrawer
+      // and callActive diverged, so stale call_mode_active / call_mic_active cannot linger.
+      callToggleInFlightRef.current = true;
+      void api
+        .setCallMode(false)
+        .then((active) => {
+          if (reqId !== callToggleReqIdRef.current) return;
+          callToggleInFlightRef.current = false;
+          callActiveRef.current = Boolean(active);
+          setCallActive(Boolean(active));
+        })
+        .catch((err) => {
+          if (reqId !== callToggleReqIdRef.current) return;
+          callToggleInFlightRef.current = false;
+          const reverted: ToolOverrides = {
+            ...toolOverridesRef.current,
+            transcriptDrawer: true,
+          };
+          toolOverridesRef.current = reverted;
+          transcriptOpenRef.current = true;
+          setToolOverrides(reverted);
+          void api.setToolOverrides(reverted).catch(() => {});
+          notify(
+            `Record Mode failed to stop: ${err instanceof Error ? err.message : String(err)}`
+          );
+        });
     }
   }, [handleCloseInspect, notify]);
   toggleTranscriptToolRef.current = handleToggleTranscriptTool;
@@ -3689,6 +3699,10 @@ export default function App() {
   const handleToggleAlwaysOnMuteClick = useCallback(() => {
     void handleToggleAlwaysOnMute();
   }, [handleToggleAlwaysOnMute]);
+
+  const handleReclaimVoiceMicClick = useCallback(() => {
+    void handleReclaimVoiceMic();
+  }, [handleReclaimVoiceMic]);
 
   const isReadingAppFocused = useMemo(
     () => isReadingAppName(focusedAppName),
@@ -4010,10 +4024,20 @@ export default function App() {
     onNextAttentionItem: () => void api.focusNextAttentionItem(),
     onToggleAutoNext: () =>
       void handleSetAutoNextForApp(!(attentionQueue.flowAutoAdvance ?? true)),
-    onToggleVoiceMuteOrPtt: () =>
-      alwaysOnVoice?.enabled
-        ? void handleToggleAlwaysOnMute()
-        : void handleToggleVoice(),
+    onToggleVoiceMuteOrPtt: () => {
+      if (
+        alwaysOnVoice?.enabled &&
+        !alwaysOnVoice.muted &&
+        (callMicActive ||
+          Boolean(alwaysOnVoice.reason?.toLowerCase().includes("transcript mic")))
+      ) {
+        void handleReclaimVoiceMic();
+      } else if (alwaysOnVoice?.enabled) {
+        void handleToggleAlwaysOnMute();
+      } else {
+        void handleToggleVoice();
+      }
+    },
     onToggleAttentionQueue: () => handleToggleAttentionTool(),
     onToggleTranscript: () => handleToggleTranscriptTool(),
     onToggleStealth: () => void handleToggleStealth(),
@@ -4032,6 +4056,7 @@ export default function App() {
           dashcamStatus={dashcamStatus}
           toolRoute={toolRoute}
           alwaysOnVoice={alwaysOnVoice}
+          callMicActive={callMicActive}
           voiceState={voiceState}
           dictateArmed={dictateArmed}
           transcriptOpen={transcriptOpen}
@@ -4048,6 +4073,7 @@ export default function App() {
           onSaveMenuOpenChange={setSaveMenuOpen}
           onToggleDictateTool={handleToggleDictateToolClick}
           onToggleAlwaysOnMute={handleToggleAlwaysOnMuteClick}
+          onReclaimVoiceMic={handleReclaimVoiceMicClick}
           onToggleTranscriptTool={handleToggleTranscriptTool}
           onToggleAttentionTool={handleToggleAttentionTool}
           onSaveRetroactiveClip={handleSaveRetroactiveClip}
@@ -4078,6 +4104,7 @@ export default function App() {
           settings={settings}
           dashcamStatus={dashcamStatus}
           alwaysOnVoice={alwaysOnVoice}
+          callMicActive={callMicActive}
           voiceState={voiceState}
           dictateArmed={dictateArmed}
           compact={compact}
@@ -4098,6 +4125,7 @@ export default function App() {
           hotkeyLabels={hotkeyLabels}
           onToggleDashcamPause={handleToggleDashcamPause}
           onToggleAlwaysOnMute={handleToggleAlwaysOnMuteClick}
+          onReclaimVoiceMic={handleReclaimVoiceMicClick}
           onToggleVoice={handleToggleVoice}
           onCompactPrimaryAction={handleCompactPrimaryAction}
           onToggleShortcutHints={handleToggleShortcutHints}

@@ -926,8 +926,15 @@ pub async fn set_always_on_voice_muted(
 pub async fn toggle_always_on_voice_mute(
     state: State<'_, AppState>,
 ) -> Result<AlwaysOnVoiceStatus, String> {
-    let next = !state.always_on_voice_muted.load(Ordering::Relaxed);
-    set_always_on_voice_muted_internal(state.inner(), next).await
+    let currently_muted = state.always_on_voice_muted.load(Ordering::Relaxed);
+    if !currently_muted && state.call_mic_active.load(Ordering::Relaxed) {
+        return crate::disable_call_mic_internal(state.inner()).await;
+    }
+    if !currently_muted && is_room_conversation_cooldown_active(state.inner(), None) {
+        clear_room_conversation_cooldown(state.inner());
+        return Ok(emit_always_on_voice_status(state.inner()));
+    }
+    set_always_on_voice_muted_internal(state.inner(), !currently_muted).await
 }
 
 /// Low-frequency (~1.5 s) background OS activity watcher (all visible windows across displays,

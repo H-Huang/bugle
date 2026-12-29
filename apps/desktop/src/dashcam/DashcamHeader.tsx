@@ -3,12 +3,12 @@ import { BRAND } from "../lib/brand";
 import {
   Bookmark,
   Camera,
+  Captions,
   ChevronDown,
   ChevronUp,
   Circle,
   Ghost,
   GripVertical,
-  Headphones,
   Inbox,
   Keyboard,
   Loader2,
@@ -45,6 +45,7 @@ export interface DashcamHeaderProps {
   settings: AppSettings | null;
   dashcamStatus: DashcamStatus | null;
   alwaysOnVoice?: AlwaysOnVoiceStatus | null;
+  callMicActive?: boolean;
   voiceState: VoiceState;
   dictateArmed: boolean;
   compact: boolean;
@@ -73,6 +74,7 @@ export interface DashcamHeaderProps {
   };
   onToggleDashcamPause: () => Promise<void>;
   onToggleAlwaysOnMute?: () => void;
+  onReclaimVoiceMic?: () => void;
   onToggleVoice: () => void;
   onCompactPrimaryAction: () => void;
   onToggleShortcutHints: () => void;
@@ -86,6 +88,7 @@ export interface DashcamToolRailProps {
   dashcamStatus: DashcamStatus | null;
   toolRoute: ToolRouteState | null;
   alwaysOnVoice?: AlwaysOnVoiceStatus | null;
+  callMicActive?: boolean;
   voiceState: VoiceState;
   dictateArmed: boolean;
   transcriptOpen: boolean;
@@ -107,6 +110,7 @@ export interface DashcamToolRailProps {
   onSaveMenuOpenChange?: (open: boolean) => void;
   onToggleDictateTool: () => void;
   onToggleAlwaysOnMute?: () => void;
+  onReclaimVoiceMic?: () => void;
   onToggleTranscriptTool: () => void;
   onToggleAttentionTool?: () => void;
   onSaveRetroactiveClip: (lastMinutes: number) => Promise<void>;
@@ -162,6 +166,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   dashcamStatus,
   toolRoute,
   alwaysOnVoice,
+  callMicActive = false,
   voiceState,
   dictateArmed,
   transcriptOpen,
@@ -176,6 +181,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   onSaveMenuOpenChange,
   onToggleDictateTool,
   onToggleAlwaysOnMute,
+  onReclaimVoiceMic,
   onToggleTranscriptTool,
   onToggleAttentionTool,
   onSaveRetroactiveClip,
@@ -306,7 +312,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
       aria-orientation="vertical"
       className="relative z-40 flex w-[60px] shrink-0 flex-col gap-1.5 py-0.5"
     >
-      {/* Primary Mic Status & Mute Switch — unmistakable Live / Mic On / Muted indicator */}
+      {/* Primary Mic Status & Mute Switch — unmistakable Live / Mic On / Paused / Muted indicator */}
       {(() => {
         const alwaysOn = Boolean(alwaysOnVoice?.enabled);
         const alwaysOnMuted = alwaysOn && Boolean(alwaysOnVoice?.muted);
@@ -314,56 +320,86 @@ export const DashcamToolRail = memo(function DashcamToolRail({
         const listening =
           voiceState === "listening" || (alwaysOn && Boolean(alwaysOnVoice?.active));
         const manualRecordingWhileMuted = alwaysOnMuted && voiceState === "listening";
-        const useMuteToggle = alwaysOn && Boolean(onToggleAlwaysOnMute) && !manualRecordingWhileMuted;
+        const pausedForTranscriptMic =
+          alwaysOn &&
+          !alwaysOnMuted &&
+          !listening &&
+          (Boolean(callMicActive) ||
+            Boolean(alwaysOnVoice?.reason?.toLowerCase().includes("transcript mic")));
+        const alwaysOnPaused =
+          alwaysOn &&
+          !alwaysOnMuted &&
+          !listening &&
+          !alwaysOnArmed &&
+          (pausedForTranscriptMic ||
+            Boolean(alwaysOnVoice?.reason?.startsWith("Paused")));
+        const canReclaimMic = pausedForTranscriptMic && Boolean(onReclaimVoiceMic);
+        const useMuteToggle =
+          alwaysOn &&
+          Boolean(onToggleAlwaysOnMute) &&
+          !manualRecordingWhileMuted &&
+          !canReclaimMic;
         const micState = listening
           ? "listening"
           : voiceState === "transcribing"
             ? "transcribing"
             : alwaysOnMuted
               ? "muted"
-              : alwaysOn
-                ? "unmuted"
-                : "idle";
+              : alwaysOnPaused
+                ? "paused"
+                : alwaysOn
+                  ? "unmuted"
+                  : "idle";
         const handleVoiceTileClick = () => {
-          if (useMuteToggle && onToggleAlwaysOnMute) {
+          if (canReclaimMic && onReclaimVoiceMic) {
+            onReclaimVoiceMic();
+          } else if (useMuteToggle && onToggleAlwaysOnMute) {
             onToggleAlwaysOnMute();
           } else {
             onToggleDictateTool();
           }
         };
-        const ariaLabel = useMuteToggle
-          ? alwaysOnMuted
-            ? `Unmute Voice Type (${hotkeyLabels.ptt})`
-            : `Mute Voice Type (${hotkeyLabels.ptt})`
-          : listening
-            ? `Stop Voice Type (${hotkeyLabels.ptt})`
-            : `Voice Type tool (${hotkeyLabels.ptt})`;
-        const title = manualRecordingWhileMuted
-          ? `Manual Voice Type active while Always-On is muted (click or tap ${hotkeyLabels.ptt} to stop)`
+        const ariaLabel = canReclaimMic
+          ? `Reclaim mic for Voice Type (${hotkeyLabels.ptt})`
           : useMuteToggle
             ? alwaysOnMuted
-              ? `Mic muted (closed) · Click or press ${hotkeyLabels.ptt} to unmute`
-              : listening
-                ? `Listening — click or press ${hotkeyLabels.ptt} to mute & close mic`
-                : `Mic unmuted (${alwaysOnVoice?.reason ?? "ready"}) · Click or press ${hotkeyLabels.ptt} to mute (closes mic)`
+              ? `Unmute Voice Type (${hotkeyLabels.ptt})`
+              : `Mute Voice Type (${hotkeyLabels.ptt})`
             : listening
-              ? `Voice Type active — typing into focused app (click or tap ${hotkeyLabels.ptt} to stop)`
-              : voiceState === "transcribing"
-                ? "Finalizing Voice Type..."
-                : `Start Voice Type — stream your voice straight into the focused input (${hotkeyLabels.ptt} · ${toolRoute?.reason ?? "ready"})`;
+              ? `Stop Voice Type (${hotkeyLabels.ptt})`
+              : `Voice Type tool (${hotkeyLabels.ptt})`;
+        const title = manualRecordingWhileMuted
+          ? `Manual Voice Type active while Always-On is muted (click or tap ${hotkeyLabels.ptt} to stop)`
+          : canReclaimMic
+            ? `${alwaysOnVoice?.reason ?? "Paused · Transcript mic active"} · Click or press ${hotkeyLabels.ptt} to reclaim mic for Voice Type`
+            : useMuteToggle
+              ? alwaysOnMuted
+                ? `Mic muted (closed) · Click or press ${hotkeyLabels.ptt} to unmute`
+                : listening
+                  ? `Listening — click or press ${hotkeyLabels.ptt} to mute & close mic`
+                  : alwaysOnPaused
+                    ? `${alwaysOnVoice?.reason ?? "Paused"} · Click or press ${hotkeyLabels.ptt} to mute (closes mic)`
+                    : `Mic unmuted (${alwaysOnVoice?.reason ?? "ready"}) · Click or press ${hotkeyLabels.ptt} to mute (closes mic)`
+              : listening
+                ? `Voice Type active — typing into focused app (click or tap ${hotkeyLabels.ptt} to stop)`
+                : voiceState === "transcribing"
+                  ? "Finalizing Voice Type..."
+                  : `Start Voice Type — stream your voice straight into the focused input (${hotkeyLabels.ptt} · ${toolRoute?.reason ?? "ready"})`;
         const tileStyle = listening
           ? "border-rose-400/80 bg-gradient-to-b from-rose-500/25 to-[#251019]/[0.97] text-rose-50 shadow-[0_0_16px_rgba(244,63,94,0.3)]"
           : voiceState === "transcribing"
             ? "border-amber-400/50 bg-[#1f180c]/[0.96] text-amber-100"
             : alwaysOnMuted
               ? "border-rose-400/30 bg-[#171015]/[0.95] text-rose-200/80 hover:border-emerald-400/45 hover:text-emerald-200"
-              : alwaysOnArmed
-                ? "border-emerald-400/65 bg-gradient-to-b from-emerald-500/20 to-[#0c1d17]/[0.97] text-emerald-50 shadow-[0_0_12px_rgba(16,185,129,0.22)] hover:border-rose-400/50 hover:text-rose-100"
-                : alwaysOn
-                  ? "border-emerald-400/30 bg-[#0c1715]/[0.94] text-emerald-100/85 hover:border-rose-400/45 hover:text-rose-100"
-                  : dictateArmed
-                    ? "border-amber-400/35 bg-[#18140c]/[0.95] text-amber-100/90 hover:border-rose-400/45 hover:text-rose-100"
-                    : "border-white/12 bg-[#0c0f16]/[0.95] text-slate-400 hover:border-rose-400/40 hover:text-rose-100";
+              : alwaysOnPaused
+                ? "border-amber-400/60 bg-gradient-to-b from-amber-500/20 to-[#1f170b]/[0.97] text-amber-100 shadow-[0_0_12px_rgba(245,158,11,0.2)] hover:border-emerald-400/55 hover:text-emerald-100"
+                : alwaysOnArmed
+                  ? "border-emerald-400/65 bg-gradient-to-b from-emerald-500/20 to-[#0c1d17]/[0.97] text-emerald-50 shadow-[0_0_12px_rgba(16,185,129,0.22)] hover:border-rose-400/50 hover:text-rose-100"
+                  : alwaysOn
+                    ? "border-emerald-400/30 bg-[#0c1715]/[0.94] text-emerald-100/85 hover:border-rose-400/45 hover:text-rose-100"
+                    : dictateArmed
+                      ? "border-amber-400/35 bg-[#18140c]/[0.95] text-amber-100/90 hover:border-rose-400/45 hover:text-rose-100"
+                      : "border-white/12 bg-[#0c0f16]/[0.95] text-slate-400 hover:border-rose-400/40 hover:text-rose-100";
         return (
           <button
             type="button"
@@ -372,7 +408,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
             onMouseDown={(e) => e.preventDefault()}
             onClick={handleVoiceTileClick}
             disabled={voiceState === "transcribing"}
-            aria-pressed={alwaysOn ? !alwaysOnMuted : listening}
+            aria-pressed={alwaysOn ? !alwaysOnMuted && !alwaysOnPaused : listening}
             aria-label={ariaLabel}
             title={title}
             className={`relative flex w-full flex-col items-center justify-center gap-0.5 rounded-xl border px-1 py-2.5 text-[9px] font-medium leading-tight shadow-lg transition disabled:opacity-60 ${tileStyle}`}
@@ -413,6 +449,14 @@ export const DashcamToolRail = memo(function DashcamToolRail({
                   Muted
                 </span>
               </>
+            ) : alwaysOnPaused ? (
+              <>
+                <MicOff className="h-4 w-4 shrink-0 text-amber-300" />
+                <span className="mt-0.5 text-[8.5px] font-semibold tracking-tight text-amber-100">
+                  Paused
+                </span>
+                <span className="pointer-events-none absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24]" />
+              </>
             ) : alwaysOn ? (
               <>
                 <Mic
@@ -452,6 +496,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
       {/* Secondary Utility: Live Transcript Drawer */}
       <button
         type="button"
+        data-testid="rail-transcript-btn"
         onMouseDown={(e) => e.preventDefault()}
         onClick={onToggleTranscriptTool}
         aria-pressed={transcriptOpen}
@@ -482,7 +527,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
             title="Live conversation audio"
           />
         ) : (
-          <Headphones className="h-3.5 w-3.5 shrink-0" />
+          <Captions className="h-3.5 w-3.5 shrink-0" />
         )}
         <span className="text-[8px] tracking-tight">Transcript</span>
         {shortcutBadgesVisible && (
@@ -685,6 +730,7 @@ export const DashcamHeader = memo(function DashcamHeader({
   settings,
   dashcamStatus,
   alwaysOnVoice,
+  callMicActive = false,
   voiceState,
   dictateArmed,
   compact,
@@ -700,6 +746,7 @@ export const DashcamHeader = memo(function DashcamHeader({
   hotkeyLabels,
   onToggleDashcamPause,
   onToggleAlwaysOnMute,
+  onReclaimVoiceMic,
   onToggleVoice,
   onCompactPrimaryAction,
   onToggleShortcutHints,
@@ -730,15 +777,32 @@ export const DashcamHeader = memo(function DashcamHeader({
   };
 
   const stealthOn = Boolean(settings?.excludeFromCapture);
+  const compactPausedForTranscriptMic =
+    Boolean(alwaysOnVoice?.enabled) &&
+    !alwaysOnVoice?.muted &&
+    voiceState !== "listening" &&
+    !alwaysOnVoice?.active &&
+    (Boolean(callMicActive) ||
+      Boolean(alwaysOnVoice?.reason?.toLowerCase().includes("transcript mic")));
+  const compactAlwaysOnPaused =
+    Boolean(alwaysOnVoice?.enabled) &&
+    !alwaysOnVoice?.muted &&
+    !alwaysOnVoice?.armed &&
+    voiceState !== "listening" &&
+    !alwaysOnVoice?.active &&
+    (compactPausedForTranscriptMic ||
+      Boolean(alwaysOnVoice?.reason?.startsWith("Paused")));
   const compactDotClass = focusedWindowRedacted
     ? "bg-amber-400"
     : voiceState === "listening" || Boolean(alwaysOnVoice?.active)
       ? "bg-rose-400 animate-pulse"
-      : alwaysOnVoice?.enabled && alwaysOnVoice.armed && !alwaysOnVoice.muted
-        ? "bg-emerald-400"
-        : dictateArmed
-          ? "bg-amber-400/90"
-          : "bg-sky-400/80";
+      : compactAlwaysOnPaused
+        ? "bg-amber-400"
+        : alwaysOnVoice?.enabled && alwaysOnVoice.armed && !alwaysOnVoice.muted
+          ? "bg-emerald-400"
+          : dictateArmed
+            ? "bg-amber-400/90"
+            : "bg-sky-400/80";
 
   return (
     <div
@@ -876,35 +940,56 @@ export const DashcamHeader = memo(function DashcamHeader({
                 voiceState === "listening" || Boolean(alwaysOnVoice.active);
               const compactManualWhileMuted =
                 alwaysOnVoice.muted && voiceState === "listening";
+              const compactCanReclaim =
+                compactPausedForTranscriptMic && Boolean(onReclaimVoiceMic);
               return (
                 <button
                   type="button"
                   data-testid="compact-always-on-mute-btn"
+                  data-mic-state={
+                    compactListening
+                      ? "listening"
+                      : alwaysOnVoice.muted
+                        ? "muted"
+                        : compactAlwaysOnPaused
+                          ? "paused"
+                          : "unmuted"
+                  }
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={
-                    compactManualWhileMuted ? onToggleVoice : onToggleAlwaysOnMute
+                    compactManualWhileMuted
+                      ? onToggleVoice
+                      : compactCanReclaim && onReclaimVoiceMic
+                        ? onReclaimVoiceMic
+                        : onToggleAlwaysOnMute
                   }
-                  aria-pressed={!alwaysOnVoice.muted}
+                  aria-pressed={!alwaysOnVoice.muted && !compactAlwaysOnPaused}
                   aria-label={
                     compactManualWhileMuted
                       ? "Stop recording"
-                      : alwaysOnVoice.muted
-                        ? "Unmute Always-On Voice"
-                        : "Mute Always-On Voice"
+                      : compactCanReclaim
+                        ? "Reclaim mic for Voice Type"
+                        : alwaysOnVoice.muted
+                          ? "Unmute Always-On Voice"
+                          : "Mute Always-On Voice"
                   }
                   title={
                     compactManualWhileMuted
                       ? `Stop manual dictation (${hotkeyLabels.ptt})`
-                      : `${alwaysOnVoice.reason} · Click or press ${hotkeyLabels.ptt} to ${alwaysOnVoice.muted ? "unmute Always-On Voice" : "mute Always-On Voice (closes mic)"}`
+                      : compactCanReclaim
+                        ? `${alwaysOnVoice.reason} · Click or press ${hotkeyLabels.ptt} to reclaim mic for Voice Type`
+                        : `${alwaysOnVoice.reason} · Click or press ${hotkeyLabels.ptt} to ${alwaysOnVoice.muted ? "unmute Always-On Voice" : "mute Always-On Voice (closes mic)"}`
                   }
                   className={`relative inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md border transition ${
                     compactListening
                       ? "border-rose-400/70 bg-rose-500/25 text-rose-100 shadow-[0_0_8px_rgba(244,63,94,0.3)]"
                       : alwaysOnVoice.muted
                         ? "border-rose-400/25 bg-rose-500/10 text-rose-300/80 hover:border-emerald-400/35 hover:text-emerald-200"
-                        : alwaysOnVoice.armed
-                          ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:border-rose-400/35 hover:text-rose-200"
-                          : "border-emerald-400/25 bg-emerald-500/10 text-emerald-200/80 hover:border-rose-400/35 hover:text-rose-200"
+                        : compactAlwaysOnPaused
+                          ? "border-amber-400/55 bg-amber-500/20 text-amber-200 hover:border-emerald-400/45 hover:text-emerald-200"
+                          : alwaysOnVoice.armed
+                            ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:border-rose-400/35 hover:text-rose-200"
+                            : "border-emerald-400/25 bg-emerald-500/10 text-emerald-200/80 hover:border-rose-400/35 hover:text-rose-200"
                   }`}
                 >
                   {compactListening ? (
@@ -917,20 +1002,23 @@ export const DashcamHeader = memo(function DashcamHeader({
                       barClassName="w-[2px] origin-center rounded-full bg-rose-200 transition-transform duration-75"
                       title="Live microphone input"
                     />
-                  ) : alwaysOnVoice.muted ? (
+                  ) : alwaysOnVoice.muted || compactAlwaysOnPaused ? (
                     <MicOff className="h-3 w-3 shrink-0" />
                   ) : (
                     <Mic className="h-3 w-3 shrink-0" />
                   )}
-                  {!alwaysOnVoice.muted && (compactListening || alwaysOnVoice.armed) && (
-                    <span
-                      className={`pointer-events-none absolute right-[2px] top-[2px] h-1.5 w-1.5 rounded-full ${
-                        compactListening
-                          ? "bg-rose-400 animate-pulse"
-                          : "bg-emerald-400 shadow-[0_0_5px_#34d399]"
-                      }`}
-                    />
-                  )}
+                  {!alwaysOnVoice.muted &&
+                    (compactListening || alwaysOnVoice.armed || compactAlwaysOnPaused) && (
+                      <span
+                        className={`pointer-events-none absolute right-[2px] top-[2px] h-1.5 w-1.5 rounded-full ${
+                          compactListening
+                            ? "bg-rose-400 animate-pulse"
+                            : compactAlwaysOnPaused
+                              ? "bg-amber-400 shadow-[0_0_5px_#fbbf24]"
+                              : "bg-emerald-400 shadow-[0_0_5px_#34d399]"
+                        }`}
+                      />
+                    )}
                 </button>
               );
             })()

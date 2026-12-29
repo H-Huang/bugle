@@ -17,6 +17,19 @@ pub fn migrate_settings_in_place_with_model(
         dirty = true;
     }
 
+    // Legacy `"call"` is no longer a persistent top-level HUD mode; normalize on load so
+    // existing settings.json files never restore into Call mode.
+    if settings.last_hud_mode.as_deref() == Some("call") {
+        settings.last_hud_mode = Some(
+            if settings.active_target.kind == shared_types::AgentTargetKind::DirectVlm {
+                "ask".to_string()
+            } else {
+                "input".to_string()
+            },
+        );
+        dirty = true;
+    }
+
     // One-time migration for pre-v2 configs so existing users get non-colliding hotkeys
     // and screenshot-friendly default visibility.
     if settings.settings_version < 2 {
@@ -390,5 +403,21 @@ mod tests {
         assert_eq!(v11_custom_hotkeys.settings_version, 12);
         assert_eq!(v11_custom_hotkeys.hotkeys.next_attention_item, "Alt+J");
         assert_eq!(v11_custom_hotkeys.hotkeys.toggle_auto_next, "Alt+A");
+
+        // Legacy settings.json with `"lastHudMode": "call"` loads cleanly and normalizes away
+        // from Call mode while preserving the user's active_target preference.
+        let mut legacy_json = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy_json["lastHudMode"] = serde_json::json!("call");
+        legacy_json["activeTarget"]["kind"] = serde_json::json!("focusedAppPaste");
+        let mut legacy_call: AppSettings =
+            serde_json::from_value(legacy_json).expect("deserialize legacy call mode settings");
+        assert!(migrate_settings_in_place_with_model(
+            &mut legacy_call,
+            false,
+            "large-v3-turbo-q8_0"
+        ));
+        assert_eq!(legacy_call.last_hud_mode.as_deref(), Some("input"));
+        assert_eq!(legacy_call.effective_hud_mode(), "input");
+        assert!(!legacy_call.stt.call_mic_default_on);
     }
 }

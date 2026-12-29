@@ -130,6 +130,14 @@ pub(crate) async fn toggle_call_mic(state: State<'_, AppState>) -> Result<bool, 
 }
 
 #[tauri::command]
+pub(crate) async fn set_call_mic_active(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    set_call_mic_active_internal(state.inner(), enabled).await
+}
+
+#[tauri::command]
 pub(crate) fn set_call_auto_answer(state: State<'_, AppState>, enabled: bool) -> bool {
     state.call_auto_answer.store(enabled, Ordering::Relaxed);
     emit_call_state(&state, state.sys_audio.current_level(), None);
@@ -864,14 +872,13 @@ pub(crate) async fn update_settings(
     state: State<'_, AppState>,
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let call_active_now = state.call_mode_active.load(Ordering::Relaxed);
-    settings.last_hud_mode = Some(if call_active_now {
-        "call".to_string()
-    } else if settings.active_target.kind == AgentTargetKind::DirectVlm {
-        "ask".to_string()
-    } else {
-        "input".to_string()
-    });
+    settings.last_hud_mode = Some(
+        if settings.active_target.kind == AgentTargetKind::DirectVlm {
+            "ask".to_string()
+        } else {
+            "input".to_string()
+        },
+    );
     let settings_lock = state.settings.clone();
     let (prev, settings) = tokio::task::spawn_blocking(move || -> Result<(AppSettings, AppSettings)> {
         let _io_guard = SETTINGS_IO_LOCK.get_or_init(|| Mutex::new(())).lock();
@@ -2902,6 +2909,9 @@ pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<
         return Ok(());
     }
     let _start_guard = AtomicBoolResetGuard(state.ptt_start_in_flight.clone());
+    if state.call_mic_active.load(Ordering::Relaxed) {
+        let _ = crate::disable_call_mic_internal(state.inner()).await;
+    }
     state.stop_tts_playback();
     crate::anchor_pill::cancel_inflight_ambient_llm(state.inner());
     state.ptt_release_pending.store(false, Ordering::SeqCst);

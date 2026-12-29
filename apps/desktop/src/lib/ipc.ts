@@ -506,6 +506,8 @@ export const api = {
     invoke<InstalledAdapter[]>("create_starter_adapter"),
   setCallMode: (enabled: boolean) => invoke<boolean>("set_call_mode", { enabled }),
   toggleCallMic: () => invoke<boolean>("toggle_call_mic"),
+  setCallMicActive: (enabled: boolean) =>
+    invoke<boolean>("set_call_mic_active", { enabled }),
   setCallAutoAnswer: (enabled: boolean) =>
     invoke<boolean>("set_call_auto_answer", { enabled }),
   askCallCopilot: (mode: RecordAssistMode, flaggedExcerpts?: string[]) =>

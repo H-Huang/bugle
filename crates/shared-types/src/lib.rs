@@ -639,9 +639,10 @@ pub struct SttConfig {
     /// Opt-in confidence-gated LLM polish using screen context and past user Fix examples on low-confidence passes.
     #[serde(default)]
     pub smart_polish: bool,
-    /// Automatically enable the user's microphone ("You") when entering Record Mode so both sides
-    /// of a call are captured and attributed by default (persisted when toggled).
-    #[serde(default = "default_true")]
+    /// Automatically enable the user's microphone ("You") when entering Record Mode.
+    /// Defaults to `false` so opening the Transcript drawer outside a meeting stays system-audio
+    /// only and never pauses Always-On Voice Type; detected meetings still auto-capture the mic.
+    #[serde(default)]
     pub call_mic_default_on: bool,
     /// Enable configurable hands-free wake word (default `"bugle"`) to address Ask HUD directly
     /// from any app (both outside text inputs and by hot-pivoting away from typing inside inputs).
@@ -744,7 +745,7 @@ impl Default for SttConfig {
             auto_learn_vocabulary: true,
             final_pass_beam_size: default_final_pass_beam_size(),
             smart_polish: false,
-            call_mic_default_on: true,
+            call_mic_default_on: false,
             wake_word_enabled: true,
             wake_word: default_wake_word(),
             ask_send_keyword_enabled: true,
@@ -2227,11 +2228,11 @@ impl AppSettings {
     pub fn trace_sharing_effectively_enabled(&self) -> bool {
         self.trace_sharing.opt_in_enabled && self.connected_user_id().is_some()
     }
-    /// Returns the canonical top-level HUD mode ("input" | "ask" | "call") to restore.
-    /// Falls back to `active_target.kind` for legacy settings files that predate `last_hud_mode`.
+    /// Returns the canonical top-level HUD mode ("input" | "ask") to restore.
+    /// Legacy `settings.json` files with `"lastHudMode": "call"` (or without `last_hud_mode`)
+    /// fall back to `active_target.kind` so restarts never get stuck in legacy Call mode.
     pub fn effective_hud_mode(&self) -> &'static str {
         match self.last_hud_mode.as_deref() {
-            Some("call") => "call",
             Some("ask") => "ask",
             Some("input") => "input",
             _ => match self.active_target.kind {
@@ -2461,21 +2462,28 @@ mod tests {
         s.active_target.kind = AgentTargetKind::DirectVlm;
         assert_eq!(s.effective_hud_mode(), "ask");
 
-        // Explicit persisted modes take precedence (including Record / "call")
+        // Legacy persisted `"call"` falls back to active_target.kind instead of sticking in Call mode
         s.last_hud_mode = Some("call".to_string());
-        assert_eq!(s.effective_hud_mode(), "call");
+        assert_eq!(s.effective_hud_mode(), "ask");
+        s.active_target.kind = AgentTargetKind::FocusedAppPaste;
+        assert_eq!(s.effective_hud_mode(), "input");
 
         s.last_hud_mode = Some("input".to_string());
         assert_eq!(s.effective_hud_mode(), "input");
 
         // Unknown values fall back gracefully to active_target.kind
+        s.active_target.kind = AgentTargetKind::DirectVlm;
         s.last_hud_mode = Some("unknown".to_string());
         assert_eq!(s.effective_hud_mode(), "ask");
 
-        // Round-trips camelCase in settings.json
-        s.last_hud_mode = Some("call".to_string());
-        let json = serde_json::to_value(&s).unwrap();
-        assert_eq!(json["lastHudMode"], "call");
+        // Deserializes legacy settings.json with `"lastHudMode": "call"` without failing
+        let mut legacy_json = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy_json["lastHudMode"] = serde_json::json!("call");
+        legacy_json["activeTarget"]["kind"] = serde_json::json!("focusedAppPaste");
+        let legacy: AppSettings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.last_hud_mode.as_deref(), Some("call"));
+        assert_eq!(legacy.effective_hud_mode(), "input");
+        assert!(!legacy.stt.call_mic_default_on);
     }
 
     #[test]

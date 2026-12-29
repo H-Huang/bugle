@@ -749,3 +749,44 @@ async fn tool_process_supervisor_spawns_reconciles_and_revokes_tokens_and_leases
 
     state.tool_supervisor.stop_all(&state);
 }
+
+#[tokio::test]
+async fn disable_call_mic_reclaims_mic_for_always_on_without_muting() {
+    let tmp = TempTestDir::new("reclaim-call-mic");
+    let state = make_isolated_test_app_state(tmp.path());
+
+    // Disable global VAD so configure_vad(false, _) stays a clean no-op without opening OS mic.
+    {
+        let mut s = state.settings.write();
+        s.stt.always_on_voice_type = true;
+        s.stt.enable_vad = false;
+    }
+    *state.focused_window.write() = Some(ActiveWindowInfo {
+        app_name: "Antigravity".to_string(),
+        window_title: "main.rs".to_string(),
+        pid: Some(4242),
+        focused_element_editable: Some(true),
+        ..Default::default()
+    });
+
+    // While Transcript "You" mic is active, Always-On Voice Type reports Paused.
+    state.call_mic_active.store(true, Ordering::SeqCst);
+    state.meeting_auto_mic_active.store(true, Ordering::SeqCst);
+    let paused = crate::always_on_voice::compute_always_on_voice_status(&state, None);
+    assert!(paused.enabled);
+    assert!(!paused.muted);
+    assert!(!paused.armed);
+    assert_eq!(paused.reason, "Paused · Transcript mic active");
+
+    // Reclaiming the mic disables call_mic_active, clears meeting_auto_mic_active,
+    // and keeps Always-On unmuted (armed for Antigravity).
+    let reclaimed = crate::disable_call_mic_internal(&state)
+        .await
+        .expect("reclaim call mic");
+    assert!(!state.call_mic_active.load(Ordering::SeqCst));
+    assert!(!state.meeting_auto_mic_active.load(Ordering::SeqCst));
+    assert!(!state.always_on_voice_muted.load(Ordering::SeqCst));
+    assert!(!reclaimed.muted);
+    assert!(reclaimed.armed);
+    assert_eq!(reclaimed.reason, "Armed · Antigravity");
+}

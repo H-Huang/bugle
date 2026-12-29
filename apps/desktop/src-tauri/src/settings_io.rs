@@ -869,6 +869,33 @@ mod tests {
     }
 
     #[test]
+    fn load_settings_normalizes_legacy_call_last_hud_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hud-settings-legacy-call-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let path = tmp.join("settings.json");
+
+        let mut legacy_json = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy_json["lastHudMode"] = json!("call");
+        legacy_json["activeTarget"]["kind"] = json!("focusedAppPaste");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&legacy_json).expect("serialize legacy settings"),
+        )
+        .expect("write legacy settings.json");
+
+        let (loaded, should_save) = load_settings_from_path(&path, false);
+        assert!(should_save);
+        assert_eq!(loaded.last_hud_mode.as_deref(), Some("input"));
+        assert_eq!(loaded.effective_hud_mode(), "input");
+        assert!(!loaded.stt.call_mic_default_on);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn privacy_needs_browser_metadata_respects_incognito_even_without_url_patterns() {
         let mut privacy = shared_types::PrivacyConfig::default();
         privacy.blocked_url_patterns.clear();

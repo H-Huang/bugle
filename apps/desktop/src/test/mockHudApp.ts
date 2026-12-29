@@ -181,6 +181,7 @@ export const mockApi = {
   createStarterTool: vi.fn(),
   setCallMode: vi.fn(),
   toggleCallMic: vi.fn(),
+  setCallMicActive: vi.fn(),
   setCallAutoAnswer: vi.fn(),
   askCallCopilot: vi.fn(),
   inspectCallTranscript: vi.fn(),
@@ -624,6 +625,7 @@ export function resetHudAppMocks() {
   });
   mockApi.startNewTranscriptSession.mockResolvedValue(null);
   mockApi.setCallMode.mockResolvedValue(false);
+  mockApi.setCallMicActive.mockResolvedValue(false);
   mockApi.cancelCallInspect.mockResolvedValue(undefined);
   mockApi.copyToClipboard.mockResolvedValue(undefined);
   mockApi.setCompactMode.mockResolvedValue(undefined);

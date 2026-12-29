@@ -2457,18 +2457,20 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
 
           <button
             type="button"
+            data-testid="transcript-you-mic-btn"
             onMouseDown={(e) => e.preventDefault()}
             onClick={onToggleMic}
+            aria-pressed={micActive}
             aria-label="Toggle transcribing your microphone while recording"
             className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
               micActive
-                ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                ? "border-emerald-400/45 bg-emerald-500/18 text-emerald-100"
                 : "border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200"
             }`}
             title={
               micActive
-                ? "Transcribing your mic too"
-                : "Also transcribe your mic"
+                ? "Transcribing your mic (You) — Always-On Voice Type is paused while enabled. Click to turn off."
+                : "Also transcribe your mic (You) — pauses Always-On Voice Type while enabled"
             }
           >
             {micActive ? (
@@ -2476,7 +2478,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             ) : (
               <MicOff className="h-2.5 w-2.5" />
             )}
-            <span>Mic</span>
+            <span>You</span>
           </button>
 
           <button
@@ -2604,6 +2606,25 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   Resumed ×{activeSession.resumedCount}
                 </span>
               )}
+            </div>
+          )}
+
+          {micActive && (
+            <div
+              data-testid="transcript-mic-paused-banner"
+              className="mt-1 flex shrink-0 items-center justify-between gap-2 rounded-md border border-amber-400/35 bg-amber-500/12 px-2 py-1 text-[10px] text-amber-100"
+            >
+              <span className="min-w-0 truncate">
+                &ldquo;You&rdquo; mic active · Voice Type paused
+              </span>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={onToggleMic}
+                className="shrink-0 rounded border border-amber-300/35 bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-50 transition hover:bg-amber-500/30"
+              >
+                Resume Voice Type
+              </button>
             </div>
           )}
 

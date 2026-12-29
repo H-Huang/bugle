@@ -1492,6 +1492,17 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                         tauri::async_runtime::spawn(async move {
                             let currently_muted =
                                 st_mute.always_on_voice_muted.load(Ordering::Relaxed);
+                            if !currently_muted && st_mute.call_mic_active.load(Ordering::Relaxed) {
+                                // Pressing ⌥Space while Voice Type is paused by the Transcript
+                                // "You" mic reclaims the mic immediately instead of muting.
+                                if let Err(err) = crate::disable_call_mic_internal(&st_mute).await {
+                                    tracing::warn!(
+                                        %err,
+                                        "⌥Space failed to reclaim mic from transcript"
+                                    );
+                                }
+                                return;
+                            }
                             if !currently_muted
                                 && crate::always_on_voice::is_room_conversation_cooldown_active(
                                     &st_mute,
@@ -1552,6 +1563,9 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                 let app_bg = app_h.clone();
                 tauri::async_runtime::spawn(async move {
                     let _start_guard = AtomicBoolResetGuard(st_bg.ptt_start_in_flight.clone());
+                    if st_bg.call_mic_active.load(Ordering::Relaxed) {
+                        let _ = crate::disable_call_mic_internal(&st_bg).await;
+                    }
                     let audio = st_bg.audio.clone();
                     let (start_res, target_win) = tokio::task::spawn_blocking(move || {
                         // Always inspect the current focused window directly (~1ms) so rapid
