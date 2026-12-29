@@ -23,20 +23,30 @@ final class HumanTakeoverMonitor {
         stop()
     }
 
-    func start(onAbort: @escaping (GhostAbortReason) -> Void) {
+    func start(graceMs: Int = 0, onAbort: @escaping (GhostAbortReason) -> Void) {
         stop()
         self.aborted = false
         self.abortReason = nil
         self.onAbort = onAbort
         self.startMouseLocation = NSEvent.mouseLocation
+        let startNanos = DispatchTime.now().uptimeNanoseconds
+        let graceNanos = UInt64(max(0, graceMs)) * 1_000_000
+        let inGraceWindow: () -> Bool = {
+            guard graceNanos > 0 else { return false }
+            let now = DispatchTime.now().uptimeNanoseconds
+            return now >= startNanos && (now - startNanos) < graceNanos
+        }
 
         keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            // keyCode 53 == Escape on macOS; any other key also yields immediate human takeover.
+            // keyCode 53 == Escape on macOS: ALWAYS yields immediate human takeover.
             if event.keyCode == 53 {
                 self?.triggerAbort(.escPressed)
-            } else {
-                self?.triggerAbort(.keyPressed)
+                return
             }
+            if inGraceWindow() {
+                return
+            }
+            self?.triggerAbort(.keyPressed)
         }
 
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -48,10 +58,18 @@ final class HumanTakeoverMonitor {
                 self.triggerAbort(.userClicked)
                 return
             case .scrollWheel:
+                if inGraceWindow() {
+                    return
+                }
                 self.triggerAbort(.userScrolled)
                 return
             default:
                 break
+            }
+            if inGraceWindow() {
+                // Re-baseline mouse position while user's hand settles right after pressing Enter.
+                self.startMouseLocation = NSEvent.mouseLocation
+                return
             }
             guard let origin = self.startMouseLocation else { return }
             let cur = NSEvent.mouseLocation

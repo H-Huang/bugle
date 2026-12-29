@@ -53,7 +53,9 @@ enum AXEngine {
         "AXToolbarButton",
         "AXMenuItem",
         "AXMenuButton",
+        "AXMenuBarItem",
         "AXTab",
+        "AXTabButton",
         "AXRadioButton",
         "AXCheckBox",
         "AXPopUpButton",
@@ -62,8 +64,127 @@ enum AXEngine {
         "AXComboBox",
         "AXSearchField",
         "AXTextField",
-        "AXSecureTextField"
+        "AXTextArea",
+        "AXSecureTextField",
+        "AXSegmentedControl",
+        "AXSlider",
+        "AXIncrementor"
     ]
+
+    /// Roles that are leaf interactive controls: once recorded (with child-text label harvested),
+    /// we do not need to walk their decorative inner spans/SVGs.
+    private static let leafInteractiveRoles: Set<String> = [
+        "AXButton",
+        "AXToolbarButton",
+        "AXMenuItem",
+        "AXMenuButton",
+        "AXMenuBarItem",
+        "AXTab",
+        "AXTabButton",
+        "AXRadioButton",
+        "AXCheckBox",
+        "AXPopUpButton",
+        "AXDisclosureTriangle",
+        "AXLink",
+        "AXComboBox",
+        "AXSearchField",
+        "AXTextField",
+        "AXSecureTextField",
+        "AXSlider",
+        "AXIncrementor"
+    ]
+
+    /// Structural landmark roles that increment semantic depth. Pure layout wrappers
+    /// (`AXGroup`, `AXGenericElement`, `AXUnknown`, `AXLayoutArea`) do NOT consume semantic
+    /// depth so deep Electron/Chromium DOMs (20–40 wrapper layers) are traversed cleanly.
+    private static let landmarkRoles: Set<String> = [
+        "AXWindow",
+        "AXScrollArea",
+        "AXSplitGroup",
+        "AXWebArea",
+        "AXList",
+        "AXOutline",
+        "AXTable",
+        "AXToolbar",
+        "AXTabGroup",
+        "AXSheet",
+        "AXPopover",
+        "AXDrawer"
+    ]
+
+    /// High-priority chrome & navigation roles explored before dense scrolling text bodies
+    /// so giant chat transcripts never starve sidebars, toolbars, tabs, or model pickers.
+    private static let highPriorityRoles: Set<String> = [
+        "AXToolbar",
+        "AXTabGroup",
+        "AXNavigation",
+        "AXOutline",
+        "AXSplitGroup",
+        "AXWebArea",
+        "AXSheet",
+        "AXPopover",
+        "AXButton",
+        "AXToolbarButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXTextField",
+        "AXTextArea",
+        "AXSearchField",
+        "AXComboBox",
+        "AXTab",
+        "AXTabButton"
+    ]
+
+    /// Scrollable list/table containers where `AXVisibleChildren` accurately filters off-screen
+    /// virtualized rows. For non-scroll containers (`AXWindow`, `AXWebArea`, `AXGroup`), we use
+    /// `AXChildren` because Chromium often omits nested webview controls from `AXVisibleChildren`.
+    private static let visibleChildrenPreferredRoles: Set<String> = [
+        "AXScrollArea",
+        "AXTable",
+        "AXOutline",
+        "AXList"
+    ]
+
+    private static let interactiveSubroles: Set<String> = [
+        "AXCloseButton",
+        "AXMinimizeButton",
+        "AXZoomButton",
+        "AXFullScreenButton",
+        "AXTabButton",
+        "AXSearchField",
+        "AXSwitch",
+        "AXToggle",
+        "AXTextLink"
+    ]
+
+    private static let interactiveActions: Set<String> = [
+        kAXPressAction as String,
+        kAXShowMenuAction as String,
+        kAXConfirmAction as String,
+        "AXPick"
+    ]
+
+    static func friendlySubroleLabel(_ subrole: String?) -> String? {
+        guard let subrole else { return nil }
+        switch subrole {
+        case "AXCloseButton": return "Close Window"
+        case "AXMinimizeButton": return "Minimize Window"
+        case "AXFullScreenButton": return "Full Screen"
+        case "AXZoomButton": return "Zoom Window"
+        default: return nil
+        }
+    }
+
+    static func isVisibleInWindow(_ rect: CGRect, windowBounds: CGRect) -> Bool {
+        guard rect.width > 0, rect.height > 0 else { return false }
+        guard windowBounds.width > 20, windowBounds.height > 20 else { return true }
+        return rect.intersects(windowBounds.insetBy(dx: -40, dy: -40))
+    }
+
+    private static func isOversizedContainer(_ rect: CGRect, windowBounds: CGRect) -> Bool {
+        guard windowBounds.width > 40, windowBounds.height > 40 else { return false }
+        return rect.width >= windowBounds.width * 0.90 && rect.height >= windowBounds.height * 0.80
+    }
 
     static func isTrusted() -> Bool {
         AXIsProcessTrusted()
@@ -134,56 +255,235 @@ enum AXEngine {
         )
     }
 
-    /// Breadth-first enumerate interactive controls inside `target.windowElement`.
-    static func listControls(in target: TargetAppWindow, maxNodes: Int = 550) -> [AXControl] {
-        var results: [AXControl] = []
-        var queue: [(AXUIElement, Int)] = [(target.windowElement, 0)]
-        var visited = 0
-        var head = 0
-        let limit = max(1, min(maxNodes, 2000))
+    /// Adaptive, capability-based, time-budgeted enumeration of visible interactive controls
+    /// inside `target.windowElement`. Collapses transparent layout wrapper layers (`AXGroup`, etc.)
+    /// so deep Electron/Chromium apps (Antigravity, VS Code, Orca, Slack) are discovered alongside
+    /// native macOS window chrome without shallow hardcoded depth walls.
+    static func listControls(
+        in target: TargetAppWindow,
+        maxNodes: Int = 4000,
+        maxDurationMs: Int = 320
+    ) -> [AXControl] {
+        var attempt = scanControlsOnce(
+            in: target,
+            maxNodes: maxNodes,
+            maxDurationMs: maxDurationMs
+        )
 
-        while head < queue.count && visited < limit {
-            let (node, depth) = queue[head]
-            head += 1
+        // Adaptive Electron/Chromium warm-up: if `AXManualAccessibility` just triggered an
+        // asynchronous webview AX tree build, retry briefly only when an empty AXWebArea is seen
+        // (native macOS apps pay 0 ms).
+        var retries = 0
+        while attempt.sawEmptyWebArea && retries < 4 {
+            usleep(50_000)
+            retries += 1
+            attempt = scanControlsOnce(
+                in: target,
+                maxNodes: maxNodes,
+                maxDurationMs: maxDurationMs
+            )
+        }
+        return attempt.controls
+    }
+
+    private static func scanControlsOnce(
+        in target: TargetAppWindow,
+        maxNodes: Int,
+        maxDurationMs: Int
+    ) -> (controls: [AXControl], sawEmptyWebArea: Bool) {
+        var results: [AXControl] = []
+        collectWindowChromeButtons(in: target, into: &results)
+
+        let startNanos = DispatchTime.now().uptimeNanoseconds
+        let maxDurationNanos = UInt64(max(50, maxDurationMs)) * 1_000_000
+        let nodeLimit = max(200, min(maxNodes, 8000))
+        let maxControls = 400
+
+        // Two-bucket BFS: window chrome, split panes, toolbars, sidebars/outlines, tabs, and
+        // web areas are explored before dense scrollable message/text lists.
+        var priorityQueue: [(AXUIElement, Int, Int)] = [(target.windowElement, 0, 0)]
+        var normalQueue: [(AXUIElement, Int, Int)] = []
+        var pHead = 0
+        var nHead = 0
+        var visited = 0
+        var sawEmptyWebArea = false
+
+        while (pHead < priorityQueue.count || nHead < normalQueue.count)
+            && visited < nodeLimit
+            && results.count < maxControls
+        {
+            if (visited & 15) == 0 {
+                let nowNanos = DispatchTime.now().uptimeNanoseconds
+                if nowNanos >= startNanos && (nowNanos - startNanos) >= maxDurationNanos {
+                    break
+                }
+            }
+
+            let node: AXUIElement
+            let semanticDepth: Int
+            let rawDepth: Int
+            if pHead < priorityQueue.count {
+                (node, semanticDepth, rawDepth) = priorityQueue[pHead]
+                pHead += 1
+            } else {
+                (node, semanticDepth, rawDepth) = normalQueue[nHead]
+                nHead += 1
+            }
             visited += 1
 
             let role = copyStringAttr(node, kAXRoleAttribute as CFString) ?? ""
-            if clickableRoles.contains(role), let rect = copyRect(node), rect.width >= 4, rect.height >= 4 {
-                let secure = TargetMatcher.isForbiddenRole(role)
-                let label = primaryLabel(for: node, secure: secure)
-                if !label.isEmpty || secure {
-                    let enabled = copyBoolAttr(node, kAXEnabledAttribute as CFString) ?? true
-                    let actions = secure ? [] : copyActionNames(node)
-                    let supportsPress = !secure && actions.contains(kAXPressAction as String)
-                    let value = secure ? nil : safeValueAttr(for: node, role: role)
-                    results.append(
-                        AXControl(
-                            role: role,
+            let rect = copyRect(node)
+
+            // Prune zero-size or completely off-screen subtrees (e.g. scrolled-away rows).
+            if rawDepth > 0, let r = rect, !isVisibleInWindow(r, windowBounds: target.windowBounds) {
+                continue
+            }
+
+            let secure = TargetMatcher.isForbiddenRole(role)
+            let isKnownRole = clickableRoles.contains(role)
+            let subrole = copyStringAttr(node, kAXSubroleAttribute as CFString)
+            let isKnownSubrole = subrole.map { interactiveSubroles.contains($0) } ?? false
+
+            let skipActionCheckForContainer =
+                !isKnownRole && !isKnownSubrole
+                && (role == "AXWindow" || role == "AXWebArea" || role == "AXScrollArea" || role == "AXSplitGroup")
+
+            if let r = rect,
+               r.width >= 4,
+               r.height >= 4,
+               !isOversizedContainer(r, windowBounds: target.windowBounds),
+               !skipActionCheckForContainer
+            {
+                let largeGenericPanel = !isKnownRole && !isKnownSubrole && r.width > 650 && r.height > 200
+                let actions = (secure || largeGenericPanel) ? [] : copyActionNames(node)
+                let hasInteractiveAction = !secure && !largeGenericPanel && actions.contains(where: { interactiveActions.contains($0) })
+                if isKnownRole || isKnownSubrole || hasInteractiveAction {
+                    let label = primaryLabel(for: node, secure: secure, subrole: subrole)
+                    if !label.isEmpty || secure {
+                        let enabled = copyBoolAttr(node, kAXEnabledAttribute as CFString) ?? true
+                        let supportsPress = !secure && actions.contains(kAXPressAction as String)
+                        let value = secure ? nil : safeValueAttr(for: node, role: role)
+                        let ctrl = AXControl(
+                            role: role.isEmpty ? "AXUnknown" : role,
                             label: label.isEmpty ? "Secure field" : label,
                             value: value,
-                            bounds: rect,
+                            bounds: r,
                             enabled: enabled,
                             supportsPress: supportsPress,
                             secure: secure,
                             element: node
                         )
-                    )
+                        appendUniqueControl(ctrl, into: &results)
+                    }
                 }
             }
 
-            if depth < 14 {
-                for child in copyChildren(node) {
-                    queue.append((child, depth + 1))
+            if leafInteractiveRoles.contains(role) {
+                continue
+            }
+            if rawDepth >= 80 || semanticDepth >= 24 {
+                continue
+            }
+
+            let children = copyChildren(node, role: role)
+            if role == "AXWebArea" && children.isEmpty {
+                sawEmptyWebArea = true
+            }
+            if children.isEmpty {
+                continue
+            }
+
+            let nextSemantic = landmarkRoles.contains(role) ? semanticDepth + 1 : semanticDepth
+            let nextRaw = rawDepth + 1
+            let isScrollContainer = visibleChildrenPreferredRoles.contains(role)
+            let childSlice = isScrollContainer ? Array(children.prefix(140)) : children
+            let enqueueHighPriority =
+                rawDepth <= 3
+                || highPriorityRoles.contains(role)
+                || role == "AXWindow"
+
+            if enqueueHighPriority {
+                for child in childSlice {
+                    priorityQueue.append((child, nextSemantic, nextRaw))
+                }
+            } else {
+                for child in childSlice {
+                    normalQueue.append((child, nextSemantic, nextRaw))
                 }
             }
         }
 
-        return results
+        return (results, sawEmptyWebArea)
+    }
+
+    private static func collectWindowChromeButtons(
+        in target: TargetAppWindow,
+        into results: inout [AXControl]
+    ) {
+        let chromeAttrs: [(CFString, String)] = [
+            (kAXCloseButtonAttribute as CFString, "Close Window"),
+            (kAXMinimizeButtonAttribute as CFString, "Minimize Window"),
+            ("AXFullScreenButton" as CFString, "Full Screen"),
+            (kAXZoomButtonAttribute as CFString, "Zoom Window")
+        ]
+        for (attr, fallbackLabel) in chromeAttrs {
+            var obj: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(target.windowElement, attr, &obj) == .success,
+                  let raw = obj,
+                  CFGetTypeID(raw) == AXUIElementGetTypeID()
+            else {
+                continue
+            }
+            let el = (raw as! AXUIElement)
+            guard let rect = copyRect(el), rect.width >= 4, rect.height >= 4 else { continue }
+            let role = copyStringAttr(el, kAXRoleAttribute as CFString) ?? "AXButton"
+            let subrole = copyStringAttr(el, kAXSubroleAttribute as CFString)
+            let extracted = primaryLabel(for: el, secure: false, subrole: subrole)
+            let label = extracted.isEmpty ? fallbackLabel : extracted
+            let enabled = copyBoolAttr(el, kAXEnabledAttribute as CFString) ?? true
+            let actions = copyActionNames(el)
+            let supportsPress = actions.contains(kAXPressAction as String)
+            let ctrl = AXControl(
+                role: role,
+                label: label,
+                value: nil,
+                bounds: rect,
+                enabled: enabled,
+                supportsPress: supportsPress,
+                secure: false,
+                element: el
+            )
+            appendUniqueControl(ctrl, into: &results)
+        }
+    }
+
+    private static func appendUniqueControl(_ candidate: AXControl, into results: inout [AXControl]) {
+        let normLabel = TargetMatcher.normalize(candidate.label)
+        let candidateSpecific = clickableRoles.contains(candidate.role)
+        for idx in results.indices {
+            let existing = results[idx]
+            let samePos = abs(existing.center.x - candidate.center.x) <= 6
+                && abs(existing.center.y - candidate.center.y) <= 6
+                && abs(existing.bounds.width - candidate.bounds.width) <= 14
+                && abs(existing.bounds.height - candidate.bounds.height) <= 14
+            if samePos && TargetMatcher.normalize(existing.label) == normLabel {
+                let existingSpecific = clickableRoles.contains(existing.role)
+                if candidateSpecific && !existingSpecific {
+                    results[idx] = candidate
+                }
+                return
+            }
+        }
+        results.append(candidate)
     }
 
     /// Capture a full structured Accessibility snapshot for pre/post diffing.
-    static func snapshotWindow(in target: TargetAppWindow, maxNodes: Int = 550) -> GhostAxSnapshotPayload {
-        let controls = listControls(in: target, maxNodes: maxNodes)
+    static func snapshotWindow(
+        in target: TargetAppWindow,
+        maxNodes: Int = 4000,
+        maxDurationMs: Int = 320
+    ) -> GhostAxSnapshotPayload {
+        let controls = listControls(in: target, maxNodes: maxNodes, maxDurationMs: maxDurationMs)
         let focusedPayload = inspectFocusedControl(pid: target.pid, windowBounds: target.windowBounds)
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
         return GhostAxSnapshotPayload(
@@ -371,15 +671,18 @@ enum AXEngine {
         return arr
     }
 
-    private static func copyChildren(_ el: AXUIElement) -> [AXUIElement] {
+    private static func copyChildren(_ el: AXUIElement, role: String = "") -> [AXUIElement] {
         var value: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXVisibleChildrenAttribute as CFString, &value) == .success,
-           let list = value as? [AXUIElement], !list.isEmpty {
+        if visibleChildrenPreferredRoles.contains(role),
+           AXUIElementCopyAttributeValue(el, kAXVisibleChildrenAttribute as CFString, &value) == .success,
+           let list = value as? [AXUIElement], !list.isEmpty
+        {
             return list
         }
         value = nil
         if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &value) == .success,
-           let list = value as? [AXUIElement] {
+           let list = value as? [AXUIElement]
+        {
             return list
         }
         return []
@@ -402,7 +705,11 @@ enum AXEngine {
         return CGRect(origin: pt, size: sz)
     }
 
-    private static func primaryLabel(for el: AXUIElement, secure: Bool) -> String {
+    private static func primaryLabel(
+        for el: AXUIElement,
+        secure: Bool,
+        subrole: String? = nil
+    ) -> String {
         var attrs: [CFString] = [
             kAXTitleAttribute as CFString,
             kAXDescriptionAttribute as CFString,
@@ -416,6 +723,80 @@ enum AXEngine {
                 return s
             }
         }
+        if !secure {
+            var titleElObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXTitleUIElementAttribute as CFString, &titleElObj) == .success,
+               let raw = titleElObj,
+               CFGetTypeID(raw) == AXUIElementGetTypeID()
+            {
+                let titleEl = (raw as! AXUIElement)
+                for attr in [kAXTitleAttribute as CFString, kAXValueAttribute as CFString, kAXDescriptionAttribute as CFString] {
+                    if let s = copyStringAttr(titleEl, attr), s.count <= 120 {
+                        return s
+                    }
+                }
+            }
+
+            let resolvedSubrole = subrole ?? copyStringAttr(el, kAXSubroleAttribute as CFString)
+            if let friendly = friendlySubroleLabel(resolvedSubrole) {
+                return friendly
+            }
+
+            let childText = collectDescendantText(from: el, maxDepth: 4, maxNodes: 16)
+            if !childText.isEmpty {
+                return childText
+            }
+        }
         return ""
+    }
+
+    /// Harvest visible text from immediate descendant spans/static-text nodes (fixes React/Electron
+    /// `<button><span>Projects</span></button>` where the outer button has an empty `AXTitle`).
+    private static func collectDescendantText(
+        from root: AXUIElement,
+        maxDepth: Int,
+        maxNodes: Int
+    ) -> String {
+        var parts: [String] = []
+        var queue: [(AXUIElement, Int)] = copyChildren(root).map { ($0, 1) }
+        var head = 0
+        var visited = 0
+
+        while head < queue.count && visited < maxNodes {
+            let (node, depth) = queue[head]
+            head += 1
+            visited += 1
+
+            let role = copyStringAttr(node, kAXRoleAttribute as CFString) ?? ""
+            if TargetMatcher.isForbiddenRole(role) {
+                continue
+            }
+
+            let textCandidate =
+                copyStringAttr(node, kAXTitleAttribute as CFString)
+                ?? copyStringAttr(node, kAXValueAttribute as CFString)
+                ?? copyStringAttr(node, kAXDescriptionAttribute as CFString)
+
+            if let t = textCandidate, !t.isEmpty, t.count <= 80 {
+                if parts.last != t {
+                    parts.append(t)
+                }
+                if parts.count >= 3 {
+                    break
+                }
+            }
+
+            if depth < maxDepth {
+                for child in copyChildren(node) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+
+        let joined = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if joined.count > 120 {
+            return String(joined.prefix(120))
+        }
+        return joined
     }
 }
