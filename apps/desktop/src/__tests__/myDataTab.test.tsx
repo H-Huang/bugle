@@ -9,6 +9,9 @@ import type {
 
 const mockApi = vi.hoisted(() => ({
   getMyDataOverview: vi.fn(),
+  refreshAdaptiveProfile: vi.fn(),
+  updateAdaptiveProfileOverrides: vi.fn(),
+  resetAdaptiveProfile: vi.fn(),
   queryMyDataTimeline: vi.fn(),
   clearMyDataStore: vi.fn(),
   openMyDataPath: vi.fn(),
@@ -1024,5 +1027,130 @@ describe("MyDataTab", () => {
     expect(panel).toHaveTextContent("toggle auto next");
     expect(panel).toHaveTextContent("Alt+S -> A");
     expect(panel).toHaveTextContent("Shorten? (3 keys)");
+  });
+
+  it("renders Adaptive Profile domains, scoped projects, cadence, and supports mute/refresh", async () => {
+    const user = userEvent.setup();
+    const baseProfile = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-28T16:00:00Z",
+      analyzedActivities: 420,
+      analyzedUtterances: 85,
+      analyzedFlags: 3,
+      domains: [
+        {
+          id: "softwareEngineering" as const,
+          label: "Software Engineering",
+          confidence: 0.92,
+          active: true,
+          muted: false,
+          pinned: false,
+          evidence: ["Orca", "github.com"],
+          packTermCount: 30,
+        },
+        {
+          id: "mlAiResearch" as const,
+          label: "ML & AI Research",
+          confidence: 0.48,
+          active: true,
+          muted: false,
+          pinned: false,
+          evidence: ["arXiv"],
+          packTermCount: 25,
+        },
+      ],
+      projects: [
+        {
+          project: "computer-hud",
+          utteranceCount: 62,
+          activityCount: 190,
+          topTerms: ["Bugle", "auto-next", "worktree"],
+          lastSeenAt: "2026-12-28T15:55:00Z",
+        },
+      ],
+      apps: [
+        {
+          appName: "Orca",
+          eventCount: 240,
+          dictationUtterances: 58,
+          callUtterances: 0,
+          primaryMode: "AI & Coding",
+        },
+      ],
+      cadence: {
+        sampleCount: 60,
+        avgWordsPerUtterance: 14.2,
+        avgAudioSecs: 7.4,
+        estimatedWpm: 115,
+        shortUtteranceRatio: 0.25,
+        longUtteranceRatio: 0.3,
+        missedSubmitCount: 2,
+        heavyBackspaceCount: 1,
+        countdownBiasMs: 150,
+        styleLabel: "Measured",
+      },
+      overrides: {
+        enabled: true,
+        pinnedDomains: [],
+        mutedDomains: [],
+        mutedTerms: [],
+      },
+    };
+
+    mockApi.getMyDataOverview.mockResolvedValue({
+      ...SAMPLE_OVERVIEW,
+      adaptiveProfile: baseProfile,
+    });
+    mockApi.updateAdaptiveProfileOverrides.mockResolvedValue({
+      ...baseProfile,
+      domains: baseProfile.domains.map((d) =>
+        d.id === "softwareEngineering" ? { ...d, active: false, muted: true } : d
+      ),
+      overrides: {
+        ...baseProfile.overrides,
+        mutedDomains: ["softwareEngineering"],
+      },
+    });
+    mockApi.refreshAdaptiveProfile.mockResolvedValue({
+      ...baseProfile,
+      analyzedUtterances: 91,
+    });
+
+    render(
+      <MyDataTab
+        draft={makeSettings()}
+        commitDraft={vi.fn()}
+        highlightedSettingId={null}
+      />
+    );
+
+    const panel = await screen.findByTestId("adaptive-profile-panel");
+    expect(panel).toHaveTextContent("85 utterances");
+    expect(panel).toHaveTextContent("Software Engineering");
+    expect(panel).toHaveTextContent("computer-hud");
+    expect(panel).toHaveTextContent("Bugle");
+    expect(panel).toHaveTextContent("auto-next");
+    expect(panel).toHaveTextContent("Measured");
+    expect(panel).toHaveTextContent("115 WPM");
+    expect(panel).toHaveTextContent("+150 ms extra pause room");
+    expect(panel).toHaveTextContent("AI & Coding");
+
+    await user.click(screen.getByTestId("adaptive-domain-softwareEngineering"));
+    await waitFor(() => {
+      expect(mockApi.updateAdaptiveProfileOverrides).toHaveBeenCalledWith({
+        enabled: true,
+        pinnedDomains: [],
+        mutedDomains: ["softwareEngineering"],
+        mutedTerms: [],
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: /Re-analyze/i }));
+    await waitFor(() => {
+      expect(mockApi.refreshAdaptiveProfile).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("adaptive-profile-panel")).toHaveTextContent(
+        "91 utterances"
+      );
+    });
   });
 });

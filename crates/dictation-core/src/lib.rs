@@ -49,6 +49,7 @@ pub use turn_detector::{
     ambient_idle_standby_discard_reason, apply_sustained_silence_override,
     auto_submit_accidental_guard_reason, compute_adaptive_turn_score,
     external_dictation_countdown_ms, external_dictation_remaining_ms,
+    external_dictation_remaining_ms_with_bias,
     extract_smart_turn_mel_features, has_mid_sentence_restart, is_filler_or_empty,
     next_hold_retry_silence_ms, should_suppress_low_confidence_ambient_start,
     slice_smart_turn_audio_window, syntactic_closure_score,

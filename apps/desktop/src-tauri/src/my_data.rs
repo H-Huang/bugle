@@ -13,8 +13,9 @@ use desktop_core::my_data::{
     hud_data_root_dir, read_activity_log_tail, validate_path_inside_hud_roots,
 };
 use shared_types::{
-    DataStoreSummary, LearnedCorrectionSummary, MyDataOverview, MyDataTimelineItem,
-    PersonalizationProfileSummary, VoiceDataCollectionMode,
+    AdaptiveUserProfile, DataStoreSummary, LearnedCorrectionSummary, MyDataOverview,
+    MyDataTimelineItem, PersonalizationProfileSummary, UserProfileOverrides,
+    VoiceDataCollectionMode,
 };
 use tauri::State;
 
@@ -185,11 +186,18 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         dataset_dir: voice_stats.dataset_dir,
     };
 
+    let adaptive_profile = if state.user_profile.is_stale(3_600) {
+        state.user_profile.refresh_from_disk()
+    } else {
+        state.user_profile.profile()
+    };
+
     MyDataOverview {
         data_root_dir: root.to_string_lossy().to_string(),
         total_bytes,
         stores,
         personalization,
+        adaptive_profile: Some(adaptive_profile),
     }
 }
 
@@ -336,6 +344,7 @@ pub async fn clear_my_data_store(
                 st.voice_dataset
                     .clear_learned_profile()
                     .map_err(|e| format!("failed to clear learned profile: {e}"))?;
+                st.user_profile.refresh_from_disk();
             }
             "dictationTraces" => {
                 let p = root.join("dictation-traces.jsonl");
@@ -1300,4 +1309,35 @@ pub async fn export_my_data_work_traces(
     .await;
 
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn refresh_adaptive_profile(
+    state: State<'_, AppState>,
+) -> Result<AdaptiveUserProfile, String> {
+    let store = state.user_profile.clone();
+    tokio::task::spawn_blocking(move || store.refresh_from_disk())
+        .await
+        .map_err(|e| format!("adaptive profile refresh worker error: {e}"))
+}
+
+#[tauri::command]
+pub async fn update_adaptive_profile_overrides(
+    state: State<'_, AppState>,
+    overrides: UserProfileOverrides,
+) -> Result<AdaptiveUserProfile, String> {
+    let store = state.user_profile.clone();
+    tokio::task::spawn_blocking(move || store.update_overrides(overrides))
+        .await
+        .map_err(|e| format!("adaptive profile update worker error: {e}"))
+}
+
+#[tauri::command]
+pub async fn reset_adaptive_profile(
+    state: State<'_, AppState>,
+) -> Result<AdaptiveUserProfile, String> {
+    let store = state.user_profile.clone();
+    tokio::task::spawn_blocking(move || store.reset())
+        .await
+        .map_err(|e| format!("adaptive profile reset worker error: {e}"))
 }

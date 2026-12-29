@@ -267,6 +267,9 @@ export const mockApi = {
   setPersonalLoraSchedule: vi.fn(),
   onPersonalLoraStatus: vi.fn(),
   getMyDataOverview: vi.fn(),
+  refreshAdaptiveProfile: vi.fn(),
+  updateAdaptiveProfileOverrides: vi.fn(),
+  resetAdaptiveProfile: vi.fn(),
   queryMyDataTimeline: vi.fn(),
   clearMyDataStore: vi.fn(),
   openMyDataPath: vi.fn(),
@@ -758,6 +761,9 @@ export function resetHudAppMocks() {
   mockApi.setPersonalLoraSchedule.mockResolvedValue(null);
   mockApi.onPersonalLoraStatus.mockResolvedValue(() => {});
   mockApi.getMyDataOverview.mockResolvedValue(null);
+  mockApi.refreshAdaptiveProfile.mockResolvedValue(null);
+  mockApi.updateAdaptiveProfileOverrides.mockResolvedValue(null);
+  mockApi.resetAdaptiveProfile.mockResolvedValue(null);
   mockApi.queryMyDataTimeline.mockResolvedValue([]);
   mockApi.clearMyDataStore.mockResolvedValue(null);
   mockApi.openMyDataPath.mockResolvedValue(undefined);

@@ -160,6 +160,7 @@ pub struct AppState {
     pub settings: Arc<RwLock<AppSettings>>,
     pub store: Arc<ContextStore>,
     pub voice_dataset: Arc<VoiceDatasetStore>,
+    pub user_profile: Arc<desktop_core::user_profile::UserProfileStore>,
     pub personal_lora: Arc<personal_lora::PersonalLoraManager>,
     pub cards: Arc<RwLock<Vec<HudCard>>>,
     pub attention_queue: Arc<RwLock<shared_types::AttentionQueueState>>,
@@ -278,6 +279,7 @@ pub struct AppState {
     pub voice_flag: Arc<Mutex<Option<crate::voice_flag::ActiveVoiceFlagSession>>>,
     tts_active_card_id: Arc<Mutex<Option<String>>>,
     tts_watch_gen: Arc<AtomicU64>,
+    pub(crate) instance_lock: Arc<Mutex<Option<std::fs::File>>>,
 }
 
 impl AppState {
@@ -837,6 +839,28 @@ pub fn run() {
     // One-time migration of legacy config/data/cache directories if brand.json slug changed.
     shared_types::brand::migrate_legacy_app_dirs();
 
+    // Enforce a single desktop instance per data directory (prevents duplicate dev/release
+    // launches from fighting over global hotkeys, mic capture, SQLite, and MCP ports while
+    // keeping cold-onboarding sandboxes isolated via their own HOME).
+    let instance_lock_file = match settings_io::try_acquire_instance_lock_at(
+        &settings_io::instance_lock_path(),
+        std::time::Duration::from_millis(1500),
+    ) {
+        settings_io::InstanceLockOutcome::Acquired(file) => Some(file),
+        settings_io::InstanceLockOutcome::AlreadyRunning { existing_pid } => {
+            tracing::warn!(
+                existing_pid = ?existing_pid,
+                "another {} instance is already running for this data directory; exiting duplicate launch",
+                shared_types::brand::APP_NAME
+            );
+            return;
+        }
+        settings_io::InstanceLockOutcome::IoError(err) => {
+            tracing::warn!(%err, "failed to acquire single-instance lock; continuing startup");
+            None
+        }
+    };
+
     let secrets = SecretStore;
     let settings = load_settings(&secrets);
     let adapter_registry = init_adapter_registry_verified(
@@ -894,6 +918,9 @@ pub fn run() {
         settings: Arc::new(RwLock::new(settings)),
         store: persistent_store.clone(),
         voice_dataset: Arc::new(VoiceDatasetStore::default()),
+        user_profile: Arc::new(desktop_core::user_profile::UserProfileStore::new(
+            desktop_core::my_data::hud_data_root_dir(),
+        )),
         personal_lora: Arc::new(personal_lora::PersonalLoraManager::new()),
         cards: Arc::new(RwLock::new(initial_cards)),
         attention_queue: Arc::new(RwLock::new(shared_types::AttentionQueueState::new())),
@@ -988,6 +1015,7 @@ pub fn run() {
         voice_flag: Arc::new(Mutex::new(None)),
         tts_active_card_id: Arc::new(Mutex::new(None)),
         tts_watch_gen: Arc::new(AtomicU64::new(0)),
+        instance_lock: Arc::new(Mutex::new(instance_lock_file)),
     };
 
     let setup_state = app_state.clone();
@@ -1030,6 +1058,18 @@ pub fn run() {
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
+                }
+            });
+
+            // Lazily refresh the local Adaptive User Profile in the background if stale (>30 min)
+            // so domain/project vocabulary and cadence tuning stay fresh without slowing startup.
+            let profile_store = setup_state.user_profile.clone();
+            tauri::async_runtime::spawn(async move {
+                if profile_store.is_stale(1_800) {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        profile_store.refresh_from_disk();
+                    })
+                    .await;
                 }
             });
 
@@ -1162,6 +1202,19 @@ pub fn run() {
                         scale,
                     );
                 }
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                // Keep `"main"` recoverable instead of destroying it while hidden `"anchor-pill"`
+                // keeps the process alive with no visible window; Cmd+Q / Tray Quit still exits
+                // via `RunEvent::ExitRequested`.
+                window_state::flush_main_window_bounds(window.app_handle());
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            tauri::WindowEvent::Destroyed if window.label() == "main" => {
+                // Safety net: never allow hidden `"anchor-pill"` to keep a headless process alive
+                // if the OS destroys `"main"`.
+                window.app_handle().exit(0);
             }
             _ => {}
         })
@@ -1296,6 +1349,9 @@ pub fn run() {
             anchor_pill::anchor_pill_dismiss,
             anchor_pill::anchor_pill_send_to_hud,
             my_data::get_my_data_overview,
+            my_data::refresh_adaptive_profile,
+            my_data::update_adaptive_profile_overrides,
+            my_data::reset_adaptive_profile,
             my_data::query_my_data_timeline,
             my_data::clear_my_data_store,
             my_data::open_my_data_path,

@@ -9,7 +9,8 @@ pub(crate) use desktop_core::dictation_policy::{
     live_snapshot_poll_delta_samples, peak_frame_rms, repro_window_start_sample,
     should_auto_clear_short_accidental_prefix_on_voice_lock, should_defer_live_voice_lock_reject,
     should_hard_reject_mid_session_voice_lock, should_pace_live_streaming_pass,
-    should_run_mid_session_voice_lock, slice_live_utterance_pcm, trim_pcm_vec_in_place,
+    should_run_mid_session_voice_lock, should_trigger_room_conversation_cooldown,
+    slice_live_utterance_pcm, trim_pcm_vec_in_place,
     user_interacted_after_injection, window_matches_live_context, DictationWhisperPassKind,
     RecentSpeechFastPath, StreamingPreviewPoll, StreamingPreviewPoller,
     BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES, MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES,
@@ -422,8 +423,9 @@ pub(crate) fn build_active_whisper_prompt(
 
 /// Builds the zero-latency deterministic post-processing pipeline for dictation by layering
 /// user-pinned `custom_vocabulary` first, followed by auto-learned personal terms, active
-/// window/screen terms, and unambiguous built-in developer/AI proper nouns (`ChatGPT`, `Claude`,
-/// `GitLab`, `Antigravity`, `TypeScript`, etc.) without adding Whisper `initial_prompt` latency.
+/// Adaptive User Profile terms (inferred domain packs + active workspace/project vocabulary),
+/// active window/screen terms, and unambiguous built-in proper nouns without adding Whisper
+/// `initial_prompt` latency.
 pub(crate) fn build_active_text_pipeline(
     state: &AppState,
     stt_cfg: &SttConfig,
@@ -434,10 +436,40 @@ pub(crate) fn build_active_text_pipeline(
     } else {
         Vec::new()
     };
-    dictation_core::DictationTextPipeline::with_context_vocabulary(
+    let focused = state.focused_window.read().clone();
+    let is_blocked = focused.as_ref().is_some_and(|win| {
+        let blocked = &state.settings.read().privacy.blocked_apps;
+        let app_lower = win.app_name.to_ascii_lowercase();
+        blocked
+            .iter()
+            .any(|b| !b.trim().is_empty() && app_lower.contains(&b.trim().to_ascii_lowercase()))
+    });
+    let combined_context = if is_blocked {
+        None
+    } else {
+        focused.as_ref().map(|w| match w.context_label.as_deref() {
+            Some(lbl) if !lbl.trim().is_empty() => format!("{} {}", w.window_title, lbl),
+            _ => w.window_title.clone(),
+        })
+    };
+    let profile_terms = state.user_profile.active_vocabulary_for_context(
+        if is_blocked {
+            None
+        } else {
+            focused.as_ref().map(|w| w.app_name.as_str())
+        },
+        combined_context.as_deref(),
+        if is_blocked {
+            None
+        } else {
+            focused.as_ref().and_then(|w| w.url.as_deref())
+        },
+    );
+    dictation_core::DictationTextPipeline::with_adaptive_vocabulary(
         stt_cfg.remove_filler_words,
         &stt_cfg.custom_vocabulary,
         &learned_terms,
+        &profile_terms,
         screen_terms,
     )
 }
@@ -895,6 +927,7 @@ pub(crate) fn maybe_start_live_dictation(
         let mut mid_session_voice_lock_episode_start: usize = 0;
         let mut last_mid_session_voice_lock_sample: usize = 0;
         let mut mid_session_voice_lock_rejects: u8 = 0;
+        let mut pre_whisper_voice_lock_rejects: u8 = 0;
         let mut pending_standalone_wake_word: Option<(String, std::time::Instant)> = None;
         let mut episode_start_sample: usize = 0;
         let mut last_sample_count: usize = 0;
@@ -3024,11 +3057,13 @@ pub(crate) fn maybe_start_live_dictation(
                                         raw_eval,
                                         effective_silence_ms,
                                     );
+                                    let cadence_bias_ms = st.user_profile.countdown_bias_ms();
                                     let remaining_ms_opt =
-                                        dictation_core::external_dictation_remaining_ms(
+                                        dictation_core::external_dictation_remaining_ms_with_bias(
                                             eval.decision,
                                             eval.combined_score,
                                             effective_silence_ms,
+                                            cadence_bias_ms,
                                         );
                                     trace_clone.lock().record_turn_eval(
                                         &pending.candidate,
@@ -4042,20 +4077,29 @@ pub(crate) fn maybe_start_live_dictation(
                                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                                 continue;
                             }
+                            pre_whisper_voice_lock_rejects =
+                                pre_whisper_voice_lock_rejects.saturating_add(1);
                             let sys_speaking =
                                 crate::always_on_voice::is_system_audio_recently_speaking(&st);
-                            let strong_media_rival =
-                                outcome.rival_similarity().is_some_and(|r| r >= 0.42);
+                            let trigger_cooldown = should_trigger_room_conversation_cooldown(
+                                outcome.similarity(),
+                                vp_threshold,
+                                outcome.rival_similarity(),
+                                sys_speaking,
+                                pre_whisper_voice_lock_rejects,
+                            );
                             tracing::info!(
                                 similarity = format!("{:.3}", outcome.similarity()),
                                 rival = ?outcome.rival_similarity(),
                                 threshold = format!("{:.2}", vp_threshold),
                                 window_secs = format!("{:.2}", pcm_window.len() as f32 / 16_000.0),
+                                rejects = pre_whisper_voice_lock_rejects,
                                 auto_armed,
                                 sys_speaking,
+                                trigger_cooldown,
                                 "owner voice lock rejected non-owner utterance before Whisper"
                             );
-                            if auto_armed && !sys_speaking && !strong_media_rival {
+                            if auto_armed && trigger_cooldown {
                                 crate::always_on_voice::trigger_room_conversation_cooldown(&st);
                                 st.dismiss_card(&current_card_id);
                                 stop_clone.store(true, Ordering::Relaxed);
@@ -4073,6 +4117,7 @@ pub(crate) fn maybe_start_live_dictation(
                         verified_owner_window_start = Some(engine.window_start_sample);
                         last_mid_session_voice_lock_sample = sample_count;
                         mid_session_voice_lock_rejects = 0;
+                        pre_whisper_voice_lock_rejects = 0;
                     }
                 } else if should_run_mid_session_voice_lock(
                     enforce_owner_lock,
@@ -4117,8 +4162,13 @@ pub(crate) fn maybe_start_live_dictation(
                             ) {
                                 let sys_speaking =
                                     crate::always_on_voice::is_system_audio_recently_speaking(&st);
-                                let strong_media_rival =
-                                    outcome.rival_similarity().is_some_and(|r| r >= 0.42);
+                                let trigger_cooldown = should_trigger_room_conversation_cooldown(
+                                    outcome.similarity(),
+                                    vp_threshold,
+                                    outcome.rival_similarity(),
+                                    sys_speaking,
+                                    mid_session_voice_lock_rejects,
+                                );
                                 tracing::info!(
                                     similarity = format!("{:.3}", outcome.similarity()),
                                     rival = ?outcome.rival_similarity(),
@@ -4126,6 +4176,7 @@ pub(crate) fn maybe_start_live_dictation(
                                     rejects = mid_session_voice_lock_rejects,
                                     typed_words,
                                     sys_speaking,
+                                    trigger_cooldown,
                                     "mid-session owner voice lock rejected non-owner speech"
                                 );
                                 let typed_trim = engine.typed_text.trim().to_string();
@@ -4167,7 +4218,7 @@ pub(crate) fn maybe_start_live_dictation(
                                         Some(typed_trim),
                                     );
                                 }
-                                if !sys_speaking && !strong_media_rival {
+                                if trigger_cooldown {
                                     crate::always_on_voice::trigger_room_conversation_cooldown(&st);
                                 }
                                 stop_clone.store(true, Ordering::Relaxed);
@@ -7500,6 +7551,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
         let live_was_ask_mode = live_session
             .as_ref()
             .is_some_and(|s| s.ask_mode_active.load(Ordering::SeqCst));
+        let live_was_auto_armed = live_session.as_ref().is_some_and(|s| s.auto_armed);
         if let Some(ref session) = live_session {
             // Immediately triggers the whisper.cpp abort callback so stale passes stop in milliseconds.
             session.stop_flag.store(true, Ordering::Relaxed);
@@ -8383,7 +8435,14 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                                 message: None,
                             });
                         }
-                        if is_ptt_noise(&cleaned_final_text) {
+                        if is_ptt_noise(&cleaned_final_text)
+                            || dictation_core::should_suppress_low_confidence_ambient_start(
+                                live_was_auto_armed,
+                                !already_typed.trim().is_empty(),
+                                &cleaned_final_text,
+                                outcome.avg_prob,
+                            )
+                        {
                             if !superseded {
                                 let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
                                     state: VoiceState::Idle,
@@ -8454,7 +8513,14 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                 Ok(outcome) => {
                     let raw_final_text = outcome.text.trim().to_string();
                     let cleaned_final_text = text_pipeline.apply(&raw_final_text);
-                    if is_ptt_noise(&cleaned_final_text) {
+                    if is_ptt_noise(&cleaned_final_text)
+                        || dictation_core::should_suppress_low_confidence_ambient_start(
+                            live_was_auto_armed,
+                            !already_typed.trim().is_empty(),
+                            &cleaned_final_text,
+                            outcome.avg_prob,
+                        )
+                    {
                         if !is_dictation_privacy_paused(&state) {
                             trace_recorder.lock().flush_to_disk(
                                 "stop_noise",

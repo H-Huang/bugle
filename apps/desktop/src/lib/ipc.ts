@@ -53,11 +53,13 @@ import type {
   McpInstallResult,
   McpUsageStats,
   PipelinePerfReport,
+  AdaptiveUserProfile,
   MyDataDbTableName,
   MyDataOverview,
   MyDataTablePage,
   MyDataTelemetryAnalytics,
   MyDataTimelineItem,
+  UserProfileOverrides,
   TraceExportPreview,
   TraceExportResult,
   TraceSharingConfig,
@@ -344,6 +346,14 @@ export const api = {
   clearDevRecorderClips: () =>
     invoke<DevRecorderStats>("clear_dev_recorder_clips"),
   getMyDataOverview: () => invoke<MyDataOverview>("get_my_data_overview"),
+  refreshAdaptiveProfile: () =>
+    invoke<AdaptiveUserProfile>("refresh_adaptive_profile"),
+  updateAdaptiveProfileOverrides: (overrides: UserProfileOverrides) =>
+    invoke<AdaptiveUserProfile>("update_adaptive_profile_overrides", {
+      overrides,
+    }),
+  resetAdaptiveProfile: () =>
+    invoke<AdaptiveUserProfile>("reset_adaptive_profile"),
   queryMyDataTimeline: (args?: {
     filter?: string | null;
     query?: string | null;
