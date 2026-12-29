@@ -129,6 +129,13 @@ export default defineConfig({
             },
           ],
         },
+        {
+          label: "Privacy & Legal",
+          items: [
+            { label: "Privacy Policy", slug: "privacy" },
+            { label: "Terms of Use", slug: "terms" },
+          ],
+        },
       ],
     }),
     react(),
