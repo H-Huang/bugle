@@ -181,6 +181,77 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat = bg_sub.add_parser("status", help="Show background schedule, last run state, and promoted model.")
     p_stat.add_argument("--work-dir", type=Path, default=None)
 
+    # Stage 2 Parakeet TDT frozen-encoder decoder_joint LoRA (cross-platform: macOS/Windows/Linux)
+    p_pk = sub.add_parser(
+        "parakeet",
+        help="Stage 2 Parakeet TDT decoder_joint LoRA + KL-anchor trainer (CPU/CUDA/MPS).",
+    )
+    pk_sub = p_pk.add_subparsers(dest="pk_command", required=True)
+
+    pk_inspect = pk_sub.add_parser(
+        "inspect",
+        help="Check Parakeet ONNX assets, personal overlay status, and dataset readiness.",
+    )
+    _add_dataset_args(pk_inspect)
+    pk_inspect.add_argument("--model-dir", type=Path, default=None)
+
+    pk_train = pk_sub.add_parser(
+        "train",
+        help="Train Parakeet decoder_joint LoRA with KL anti-forgetting anchor and export INT8 ONNX.",
+    )
+    _add_dataset_args(pk_train)
+    pk_train.add_argument("--output-dir", type=Path, required=True)
+    pk_train.add_argument("--model-dir", type=Path, default=None)
+    pk_train.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
+    pk_train.add_argument("--rank", type=int, default=8)
+    pk_train.add_argument("--alpha", type=float, default=16.0)
+    pk_train.add_argument("--epochs", type=int, default=6)
+    pk_train.add_argument("--lr", type=float, default=1.5e-3)
+    pk_train.add_argument("--grad-accum", type=int, default=4)
+    pk_train.add_argument(
+        "--kl-beta",
+        type=float,
+        default=0.35,
+        help="KL-divergence anchor weight against frozen base decoder logits (default: 0.35).",
+    )
+    pk_train.add_argument("--val-ratio", type=float, default=0.15)
+    pk_train.add_argument("--canary-manifest", type=Path, default=None)
+    pk_train.add_argument("--background", action="store_true")
+    pk_train.add_argument("--force", action="store_true")
+    pk_train.add_argument(
+        "--promote",
+        action="store_true",
+        help="Install decoder_joint-personal.int8.onnx into Bugle's cache if WER gate passes.",
+    )
+    pk_train.add_argument(
+        "--progress-jsonl",
+        action="store_true",
+        help="Emit live JSON progress lines to stderr for desktop progress bars.",
+    )
+    pk_train.add_argument(
+        "--work-dir",
+        type=Path,
+        default=None,
+        help="Optional work dir for persisting parakeet-latest.json status metadata.",
+    )
+
+    pk_eval = pk_sub.add_parser(
+        "eval",
+        help="Run 3-bucket benchmark (personal fixes, clean speech, OSS canary) on Parakeet.",
+    )
+    _add_dataset_args(pk_eval)
+    pk_eval.add_argument("--model-dir", type=Path, default=None)
+    pk_eval.add_argument("--cache-dir", type=Path, default=None)
+    pk_eval.add_argument("--canary-manifest", type=Path, default=None)
+    pk_eval.add_argument("--output-json", type=Path, default=None)
+    pk_eval.add_argument("--progress-jsonl", action="store_true")
+
+    pk_revert = pk_sub.add_parser(
+        "revert",
+        help="Remove personalized decoder_joint-personal.int8.onnx and restore stock Parakeet.",
+    )
+    pk_revert.add_argument("--model-dir", type=Path, default=None)
+
     return parser
 
 
@@ -331,6 +402,82 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.bg_command == "status":
             print(json.dumps(launchd_status(args.work_dir), indent=2))
+            return 0
+
+    if args.command == "parakeet":
+        from .dataset import load_custom_manifest
+        from .parakeet_train import (
+            ParakeetTrainConfig,
+            evaluate_parakeet_benchmark,
+            inspect_parakeet_readiness,
+            revert_personal_decoder_onnx,
+            train_parakeet_decoder_lora,
+        )
+
+        if args.pk_command == "inspect":
+            samples = collect_samples(
+                hud_dir=args.hud_dir,
+                include_dev_recorder=args.include_dev_recorder,
+                include_system_audio=args.include_system_audio,
+                extra_manifests=args.extra_manifest,
+                min_pseudo_prob=args.min_pseudo_prob,
+            )
+            print(json.dumps(inspect_parakeet_readiness(samples, model_dir=args.model_dir), indent=2))
+            return 0
+
+        if args.pk_command == "train":
+            samples = collect_samples(
+                hud_dir=args.hud_dir,
+                include_dev_recorder=args.include_dev_recorder,
+                include_system_audio=args.include_system_audio,
+                extra_manifests=args.extra_manifest,
+                min_pseudo_prob=args.min_pseudo_prob,
+            )
+            canary = load_custom_manifest(args.canary_manifest) if args.canary_manifest else []
+            cfg = ParakeetTrainConfig(
+                output_dir=args.output_dir,
+                model_dir=args.model_dir,
+                device=args.device,
+                rank=args.rank,
+                alpha=args.alpha,
+                epochs=args.epochs,
+                learning_rate=args.lr,
+                grad_accum=args.grad_accum,
+                kl_beta=args.kl_beta,
+                val_ratio=args.val_ratio,
+                background=args.background,
+                force=args.force,
+                promote=args.promote,
+                progress_jsonl=args.progress_jsonl,
+                work_dir=args.work_dir,
+            )
+            summary = train_parakeet_decoder_lora(samples=samples, cfg=cfg, canary_samples=canary)
+            print(json.dumps(summary, indent=2))
+            return 0
+
+        if args.pk_command == "eval":
+            samples = collect_samples(
+                hud_dir=args.hud_dir,
+                include_dev_recorder=args.include_dev_recorder,
+                include_system_audio=args.include_system_audio,
+                extra_manifests=args.extra_manifest,
+                min_pseudo_prob=args.min_pseudo_prob,
+            )
+            canary = load_custom_manifest(args.canary_manifest) if args.canary_manifest else []
+            report = evaluate_parakeet_benchmark(
+                samples=samples,
+                model_dir=args.model_dir,
+                cache_dir=args.cache_dir,
+                canary_samples=canary,
+                output_json=args.output_json,
+                progress_jsonl=args.progress_jsonl,
+            )
+            print(json.dumps(report, indent=2))
+            return 0
+
+        if args.pk_command == "revert":
+            removed = revert_personal_decoder_onnx(model_dir=args.model_dir)
+            print(json.dumps({"reverted": removed}, indent=2))
             return 0
 
     parser.error(f"Unknown command: {args.command}")

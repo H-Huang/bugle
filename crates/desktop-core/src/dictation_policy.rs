@@ -391,6 +391,41 @@ pub fn is_active_user_input_during_pass(
         && idle_secs.is_some_and(|idle| idle < 0.40 || idle < pass_elapsed_secs + 0.05)
 }
 
+/// Maximum 16 kHz buffered audio (1.5 s, including pre-roll) to wait when Owner Voice Lock
+/// returns `None` (typically because Silero VAD stripped leading pre-roll silence and fewer than
+/// `OWNER_VERIFY_MIN_SAMPLES` (0.5 s) of voiced speech have accumulated so far).
+pub const OWNER_VERIFY_UNVERIFIED_WAIT_MAX_SAMPLES: usize = 24_000;
+
+/// Action to take when Owner Voice Lock is active (`check_owner_vp == true`) but
+/// `verify_owner_pcm` returned `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnverifiedVoiceLockAction {
+    /// Wait for more voiced speech to accumulate in the ring so CAM++ can score before waking
+    /// or running Whisper (pre-roll is preserved, so zero opening syllables are lost).
+    WaitForMoreSpeech,
+    /// Reject unverifiable mic audio while system audio is actively speaking (prevents faint
+    /// remote-speaker or YouTube acoustic bleed from bypassing Voice Lock).
+    RejectSystemAudioBleed,
+    /// Allow fallback after waiting >= 1.5 s in a quiet room so an unexpected embedder error
+    /// never blocks the user from dictating.
+    AllowFallback,
+}
+
+/// Decides how standby wake and pre-Whisper live Voice Lock should handle `verify_owner_pcm`
+/// returning `None` when an enrolled owner voiceprint is active.
+pub fn evaluate_unverified_voice_lock_action(
+    buffered_samples: usize,
+    system_audio_speaking: bool,
+) -> UnverifiedVoiceLockAction {
+    if buffered_samples < OWNER_VERIFY_UNVERIFIED_WAIT_MAX_SAMPLES {
+        UnverifiedVoiceLockAction::WaitForMoreSpeech
+    } else if system_audio_speaking {
+        UnverifiedVoiceLockAction::RejectSystemAudioBleed
+    } else {
+        UnverifiedVoiceLockAction::AllowFallback
+    }
+}
+
 /// Returns `true` when a live Voice Lock rejection on a short (`< 2.0s`) still-speaking window
 /// should be deferred without touching Whisper or resetting `window_start_sample`.
 ///
@@ -1485,5 +1520,44 @@ mod tests {
         assert!(from_nan.is_finite() && (0.008..=0.04).contains(&from_nan));
         let from_neg_inf = dictation_speech_gate(f32::NEG_INFINITY);
         assert!(from_neg_inf.is_finite() && (0.008..=0.04).contains(&from_neg_inf));
+    }
+
+    #[test]
+    fn unverified_voice_lock_waits_past_preroll_and_blocks_system_audio_bleed() {
+        // 0.6s total buffer (e.g. 0.35s pre-roll + 0.25s voiced onset): must keep waiting for
+        // Silero to accumulate >= 0.5s of voiced speech instead of bypassing CAM++.
+        assert_eq!(
+            evaluate_unverified_voice_lock_action(9_600, false),
+            UnverifiedVoiceLockAction::WaitForMoreSpeech
+        );
+        assert_eq!(
+            evaluate_unverified_voice_lock_action(9_600, true),
+            UnverifiedVoiceLockAction::WaitForMoreSpeech
+        );
+        assert_eq!(
+            evaluate_unverified_voice_lock_action(
+                OWNER_VERIFY_UNVERIFIED_WAIT_MAX_SAMPLES - 1,
+                true
+            ),
+            UnverifiedVoiceLockAction::WaitForMoreSpeech
+        );
+
+        // Once >= 1.5s buffered and still unverifiable:
+        // - Reject if system audio is actively speaking (faint speaker bleed).
+        assert_eq!(
+            evaluate_unverified_voice_lock_action(
+                OWNER_VERIFY_UNVERIFIED_WAIT_MAX_SAMPLES,
+                true
+            ),
+            UnverifiedVoiceLockAction::RejectSystemAudioBleed
+        );
+        // - Fall back to allowing dictation in a quiet room so an embedder hiccup never stalls.
+        assert_eq!(
+            evaluate_unverified_voice_lock_action(
+                OWNER_VERIFY_UNVERIFIED_WAIT_MAX_SAMPLES,
+                false
+            ),
+            UnverifiedVoiceLockAction::AllowFallback
+        );
     }
 }

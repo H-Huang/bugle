@@ -6,7 +6,8 @@ pub(crate) use desktop_core::dictation_policy::{
     adaptive_live_streaming_pass_delta_samples, classify_recent_speech_fast_path,
     detect_recent_dictation_speech_with_vad, dictation_speech_gate,
     dictation_whisper_pass_policy_spec, effective_entry_voice_lock_threshold,
-    effective_human_idle_secs, is_active_user_input_during_pass, is_post_pass_keyword_tail_quiet,
+    effective_human_idle_secs, evaluate_unverified_voice_lock_action,
+    is_active_user_input_during_pass, is_post_pass_keyword_tail_quiet,
     live_snapshot_poll_delta_samples,
     mid_session_voice_lock_probe_len, mid_session_voice_lock_threshold, peak_frame_rms,
     repro_window_start_sample, should_auto_clear_short_accidental_prefix_on_voice_lock,
@@ -14,7 +15,7 @@ pub(crate) use desktop_core::dictation_policy::{
     should_pace_live_streaming_pass, should_run_mid_session_voice_lock,
     should_trigger_room_conversation_cooldown, slice_live_utterance_pcm, trim_pcm_vec_in_place,
     user_interacted_after_injection, window_matches_live_context, DictationWhisperPassKind,
-    RecentSpeechFastPath, StreamingPreviewPoll, StreamingPreviewPoller,
+    RecentSpeechFastPath, StreamingPreviewPoll, StreamingPreviewPoller, UnverifiedVoiceLockAction,
     BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES, MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES,
     MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES, PREVIEW_MIN_NEW_SAMPLES, PREVIEW_MIN_POLL_DELTA_SAMPLES,
     PREVIEW_WINDOW_SAMPLES,
@@ -370,20 +371,20 @@ pub(crate) fn build_active_whisper_prompt(
     state: &AppState,
     stt_cfg: &SttConfig,
 ) -> (Option<String>, Vec<String>) {
+    let focused = state.focused_window.read().clone();
+    let is_blocked = focused.as_ref().is_some_and(|win| {
+        let blocked = &state.settings.read().privacy.blocked_apps;
+        let app_lower = win.app_name.to_ascii_lowercase();
+        blocked
+            .iter()
+            .any(|b| !b.trim().is_empty() && app_lower.contains(&b.trim().to_ascii_lowercase()))
+    });
     let screen_terms = if stt_cfg.use_screen_context_prompt {
         let mut terms = Vec::new();
         let mut seen = std::collections::HashSet::new();
         // Always check the live focused window's `context_label` / `window_title` first so
         // `use_screen_context_prompt` still provides workspace/repo/thread domain terms even when
         // periodic screen Watching is off (honoring privacy blocked apps).
-        let focused = state.focused_window.read().clone();
-        let is_blocked = focused.as_ref().is_some_and(|win| {
-            let blocked = &state.settings.read().privacy.blocked_apps;
-            let app_lower = win.app_name.to_ascii_lowercase();
-            blocked
-                .iter()
-                .any(|b| !b.trim().is_empty() && app_lower.contains(&b.trim().to_ascii_lowercase()))
-        });
         if !is_blocked {
             for t in extract_window_terms(focused.as_ref(), 8) {
                 if seen.insert(t.to_ascii_lowercase()) {
@@ -405,12 +406,65 @@ pub(crate) fn build_active_whisper_prompt(
         Vec::new()
     };
     let canonical_vocab = dictation_core::extract_canonical_terms(&stt_cfg.custom_vocabulary);
-    // Distilled 4-layer Whisper decoders (`large-v3-turbo*`) and fast streaming models suffer a
-    // 2-3x latency hit and acoustic prior drift (e.g. "worktree" -> "park tree"/"ParcTree") when
-    // passive window-title or auto-learned words are prepended as `initial_prompt` on every pass.
-    // Only send `initial_prompt` when the user has explicitly pinned `custom_vocabulary` terms;
-    // keep `screen_terms` for downstream `smart_polish` where they have zero acoustic-decoder cost.
-    let prompt = if canonical_vocab.is_empty() {
+    // Parakeet TDT uses acoustically-gated decoder-level shallow-fusion biasing (~0 ms overhead,
+    // no KV-cache slowdown and no acoustic prior drift on unrelated frames), so we can safely feed
+    // pinned custom terms + auto-learned terms + active Adaptive User Profile terms + screen terms
+    // even when `custom_vocabulary` is empty.
+    //
+    // By contrast, distilled 4-layer Whisper decoders (`large-v3-turbo*`) and fast streaming models
+    // suffer a 2-3x latency hit and acoustic prior drift (e.g. "worktree" -> "park tree"/"ParcTree")
+    // when passive window-title or auto-learned words are prepended as `initial_prompt` on every
+    // pass, so Whisper only receives `initial_prompt` when `custom_vocabulary` is explicitly pinned.
+    let has_custom_whisper_path = stt_cfg
+        .whisper_model_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let prompt = if !has_custom_whisper_path
+        && perception::parakeet::is_parakeet_model_id(&stt_cfg.model)
+    {
+        let learned_terms = if stt_cfg.auto_learn_vocabulary {
+            state.voice_dataset.top_learned_terms(16)
+        } else {
+            Vec::new()
+        };
+        let combined_context = if is_blocked {
+            None
+        } else {
+            focused.as_ref().map(|w| match w.context_label.as_deref() {
+                Some(lbl) if !lbl.trim().is_empty() => format!("{} {}", w.window_title, lbl),
+                _ => w.window_title.clone(),
+            })
+        };
+        let profile_terms = state.user_profile.active_vocabulary_for_context(
+            if is_blocked {
+                None
+            } else {
+                focused.as_ref().map(|w| w.app_name.as_str())
+            },
+            combined_context.as_deref(),
+            if is_blocked {
+                None
+            } else {
+                focused.as_ref().and_then(|w| w.url.as_deref())
+            },
+        );
+        let mut combined = Vec::new();
+        combined.extend(canonical_vocab.iter().cloned());
+        combined.extend(learned_terms);
+        combined.extend(profile_terms);
+        combined.extend(screen_terms.iter().cloned());
+        let hotwords = dictation_core::extract_context_bias_terms(
+            None,
+            &combined,
+            dictation_core::DEFAULT_MAX_BIAS_TERMS,
+        );
+        if hotwords.is_empty() {
+            None
+        } else {
+            Some(format!("Context terms: {}.", hotwords.join(", ")))
+        }
+    } else if canonical_vocab.is_empty() {
         None
     } else {
         let learned_terms = if stt_cfg.auto_learn_vocabulary {
@@ -2005,6 +2059,8 @@ pub(crate) fn maybe_start_live_dictation(
                                 last_sample_count,
                                 initial_prompt_clone.lock().clone(),
                                 voice_ds_pcm,
+                                engine.last_avg_token_prob,
+                                engine.last_min_token_prob,
                             );
                             let switch_meta = switch_submit_meta.take().or_else(|| {
                                 Some(DevSubmitDecisionMeta {
@@ -2174,21 +2230,17 @@ pub(crate) fn maybe_start_live_dictation(
                     )
                     .await;
                     if delivered {
+                        let submitted_card_id = current_card_id.clone();
                         if !final_text.is_empty() && final_text != engine.typed_text.trim() {
                             engine.typed_text = final_text.clone();
                         }
-                        crate::attention::maybe_auto_advance_within_app_after_submit(
-                            st.clone(),
-                            current_win.clone(),
-                            Some(current_card_id.clone()),
-                        );
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
                         cancel_pending_turn_eval(&mut pending_turn_eval);
                         auto_fsm.reset_external_episode();
                         let send_now_prompt = initial_prompt_clone.lock().clone();
                         let manual_submit_meta = Some(DevSubmitDecisionMeta {
-                            episode_id: Some(current_card_id.clone()),
+                            episode_id: Some(submitted_card_id.clone()),
                             submit_trigger: Some("manual_shortcut".to_string()),
                             turn_score: None,
                             used_smart_turn: None,
@@ -2215,6 +2267,11 @@ pub(crate) fn maybe_start_live_dictation(
                                 st.clone(),
                                 stop_clone.clone(),
                             );
+                            crate::attention::maybe_auto_advance_within_app_after_submit(
+                                st.clone(),
+                                current_win.clone(),
+                                Some(submitted_card_id),
+                            );
                             break;
                         }
                         seal_submitted_dictation_and_open_next(
@@ -2234,6 +2291,11 @@ pub(crate) fn maybe_start_live_dictation(
                             send_now_prompt,
                             None,
                             manual_submit_meta,
+                        );
+                        crate::attention::maybe_auto_advance_within_app_after_submit(
+                            st.clone(),
+                            current_win.clone(),
+                            Some(submitted_card_id),
                         );
                         episode_start_sample = last_sample_count;
                         continue;
@@ -2937,11 +2999,7 @@ pub(crate) fn maybe_start_live_dictation(
                     )
                     .await;
                     if delivered {
-                        crate::attention::maybe_auto_advance_within_app_after_submit(
-                            st.clone(),
-                            current_win.clone(),
-                            Some(current_card_id.clone()),
-                        );
+                        let submitted_card_id = current_card_id.clone();
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
                         cancel_pending_turn_eval(&mut pending_turn_eval);
@@ -2960,7 +3018,7 @@ pub(crate) fn maybe_start_live_dictation(
                         );
                         let kw_prompt = initial_prompt_clone.lock().clone();
                         let kw_submit_meta = Some(DevSubmitDecisionMeta {
-                            episode_id: Some(current_card_id.clone()),
+                            episode_id: Some(submitted_card_id.clone()),
                             submit_trigger: Some("keyword".to_string()),
                             turn_score: None,
                             used_smart_turn: None,
@@ -2987,6 +3045,11 @@ pub(crate) fn maybe_start_live_dictation(
                                 st.clone(),
                                 stop_clone.clone(),
                             );
+                            crate::attention::maybe_auto_advance_within_app_after_submit(
+                                st.clone(),
+                                current_win.clone(),
+                                Some(submitted_card_id),
+                            );
                             break;
                         }
                         seal_submitted_dictation_and_open_next(
@@ -3006,6 +3069,11 @@ pub(crate) fn maybe_start_live_dictation(
                             kw_prompt,
                             kw_pcm,
                             kw_submit_meta,
+                        );
+                        crate::attention::maybe_auto_advance_within_app_after_submit(
+                            st.clone(),
+                            current_win.clone(),
+                            Some(submitted_card_id),
                         );
                         episode_start_sample = sample_count;
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -3040,14 +3108,10 @@ pub(crate) fn maybe_start_live_dictation(
                     )
                     .await;
                     if delivered {
+                        let submitted_card_id = current_card_id.clone();
                         if let Some((_, _, updated_typed)) = punct_flush {
                             engine.typed_text = updated_typed;
                         }
-                        crate::attention::maybe_auto_advance_within_app_after_submit(
-                            st.clone(),
-                            current_win.clone(),
-                            Some(current_card_id.clone()),
-                        );
                         let final_submitted = if !engine.typed_text.trim().is_empty() {
                             engine.typed_text.trim().to_string()
                         } else {
@@ -3070,7 +3134,7 @@ pub(crate) fn maybe_start_live_dictation(
                         );
                         let auto_prompt = initial_prompt_clone.lock().clone();
                         let timed_submit_meta = Some(DevSubmitDecisionMeta {
-                            episode_id: Some(current_card_id.clone()),
+                            episode_id: Some(submitted_card_id.clone()),
                             submit_trigger: Some("timed_countdown".to_string()),
                             turn_score: Some(fired.score),
                             used_smart_turn: Some(fired.used_smart_turn),
@@ -3097,6 +3161,11 @@ pub(crate) fn maybe_start_live_dictation(
                                 st.clone(),
                                 stop_clone.clone(),
                             );
+                            crate::attention::maybe_auto_advance_within_app_after_submit(
+                                st.clone(),
+                                current_win.clone(),
+                                Some(submitted_card_id),
+                            );
                             break;
                         }
                         seal_submitted_dictation_and_open_next(
@@ -3116,6 +3185,11 @@ pub(crate) fn maybe_start_live_dictation(
                             auto_prompt,
                             auto_pcm,
                             timed_submit_meta,
+                        );
+                        crate::attention::maybe_auto_advance_within_app_after_submit(
+                            st.clone(),
+                            current_win.clone(),
+                            Some(submitted_card_id),
                         );
                         episode_start_sample = sample_count;
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -3615,6 +3689,8 @@ pub(crate) fn maybe_start_live_dictation(
                                     sample_count,
                                     initial_prompt_clone.lock().clone(),
                                     dev_idle_pcm,
+                                    engine.last_avg_token_prob,
+                                    engine.last_min_token_prob,
                                 );
                             }
                         }
@@ -4011,6 +4087,8 @@ pub(crate) fn maybe_start_live_dictation(
                                         && !polished_cleaned.trim().is_empty()
                                     {
                                         auto_fsm.last_avg_token_prob = res.avg_token_prob;
+                                        engine.last_avg_token_prob = res.avg_token_prob;
+                                        engine.last_min_token_prob = res.min_token_prob;
                                     }
                                     *typed_clone.lock() = engine.typed_text.clone();
                                     *engine_snapshot_clone.lock() = engine.clone();
@@ -4250,6 +4328,24 @@ pub(crate) fn maybe_start_live_dictation(
                     pending_standalone_wake_word = None;
                 }
                 let has_typed_text = !engine.typed_text.trim().is_empty();
+                // If a background meeting became active before an auto-armed session typed anything,
+                // return to Always-On standby instead of transcribing remote call speakers into the
+                // focused app. Manual `⌥Space` dictation is never interrupted here.
+                if auto_armed
+                    && !has_typed_text
+                    && crate::always_on_voice::is_active_meeting_for_current_focus(&st)
+                {
+                    tracing::info!(
+                        "returning auto-armed live dictation to standby: active meeting detected before first typed word"
+                    );
+                    st.dismiss_card(&current_card_id);
+                    stop_clone.store(true, Ordering::Relaxed);
+                    crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                        st.clone(),
+                        stop_clone.clone(),
+                    );
+                    break;
+                }
                 if enforce_owner_lock
                     && !has_typed_text
                     && verified_owner_window_start != Some(engine.window_start_sample)
@@ -4333,6 +4429,31 @@ pub(crate) fn maybe_start_live_dictation(
                         last_mid_session_voice_lock_sample = sample_count;
                         mid_session_voice_lock_rejects = 0;
                         pre_whisper_voice_lock_rejects = 0;
+                    } else if auto_armed || sys_audio_active_for_vp {
+                        let sys_speaking =
+                            crate::always_on_voice::is_system_audio_recently_speaking(&st);
+                        match evaluate_unverified_voice_lock_action(pcm_window.len(), sys_speaking)
+                        {
+                            UnverifiedVoiceLockAction::WaitForMoreSpeech => {
+                                // Wait for Silero to accumulate >= 0.5 s of voiced speech (past
+                                // leading pre-roll) so CAM++ verifies before Whisper types.
+                                *engine_snapshot_clone.lock() = engine.clone();
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                continue;
+                            }
+                            UnverifiedVoiceLockAction::RejectSystemAudioBleed => {
+                                tracing::info!(
+                                    window_secs = format!("{:.2}", pcm_window.len() as f32 / 16_000.0),
+                                    auto_armed,
+                                    "owner voice lock dropped unverifiable mic audio during active system audio before Whisper"
+                                );
+                                engine.reset_for_context_switch(sample_count);
+                                episode_start_sample = sample_count;
+                                *engine_snapshot_clone.lock() = engine.clone();
+                                continue;
+                            }
+                            UnverifiedVoiceLockAction::AllowFallback => {}
+                        }
                     }
                 } else if should_run_mid_session_voice_lock(
                     enforce_owner_lock,
@@ -4574,12 +4695,20 @@ pub(crate) fn maybe_start_live_dictation(
                 tracing::warn!(%err, "live dictation streaming Whisper pass failed");
             }
             Ok(stt) => {
-                let (transcript, infer_ms, whisper_timings, model_used, pass_avg_token_prob) = (
+                let (
+                    transcript,
+                    infer_ms,
+                    whisper_timings,
+                    model_used,
+                    pass_avg_token_prob,
+                    pass_min_token_prob,
+                ) = (
                     stt.text,
                     stt.inference_ms,
                     stt.timings,
                     stt.model_id,
                     stt.avg_token_prob,
+                    stt.min_token_prob,
                 );
                 *infer_ms_clone.lock() = Some(infer_ms);
                 *model_id_clone.lock() = Some(model_used.clone());
@@ -4816,6 +4945,8 @@ pub(crate) fn maybe_start_live_dictation(
                     );
                     if pass_avg_token_prob.is_some() && !cleaned_transcript.trim().is_empty() {
                         auto_fsm.last_avg_token_prob = pass_avg_token_prob;
+                        engine.last_avg_token_prob = pass_avg_token_prob;
+                        engine.last_min_token_prob = pass_min_token_prob;
                     }
                     if typed_ok || !cleaned_transcript.trim().is_empty() {
                         auto_armed_last_activity_at = std::time::Instant::now();
@@ -5171,11 +5302,7 @@ pub(crate) fn maybe_start_live_dictation(
                                         )
                                         .await;
                                         if delivered {
-                                            crate::attention::maybe_auto_advance_within_app_after_submit(
-                                                st.clone(),
-                                                current_win.clone(),
-                                                Some(current_card_id.clone()),
-                                            );
+                                            let submitted_card_id = current_card_id.clone();
                                             last_injected_at = Some(std::time::Instant::now());
                                             last_word_injected_at = None;
                                             auto_fsm.reset_external_episode();
@@ -5193,7 +5320,7 @@ pub(crate) fn maybe_start_live_dictation(
                                             let post_kw_prompt =
                                                 initial_prompt_clone.lock().clone();
                                             let post_kw_meta = Some(DevSubmitDecisionMeta {
-                                                episode_id: Some(current_card_id.clone()),
+                                                episode_id: Some(submitted_card_id.clone()),
                                                 submit_trigger: Some("keyword".to_string()),
                                                 turn_score: None,
                                                 used_smart_turn: None,
@@ -5220,6 +5347,11 @@ pub(crate) fn maybe_start_live_dictation(
                                                     st.clone(),
                                                     stop_clone.clone(),
                                                 );
+                                                crate::attention::maybe_auto_advance_within_app_after_submit(
+                                                    st.clone(),
+                                                    current_win.clone(),
+                                                    Some(submitted_card_id),
+                                                );
                                                 break;
                                             }
                                             seal_submitted_dictation_and_open_next(
@@ -5239,6 +5371,11 @@ pub(crate) fn maybe_start_live_dictation(
                                                 post_kw_prompt,
                                                 post_kw_pcm,
                                                 post_kw_meta,
+                                            );
+                                            crate::attention::maybe_auto_advance_within_app_after_submit(
+                                                st.clone(),
+                                                current_win.clone(),
+                                                Some(submitted_card_id),
                                             );
                                             episode_start_sample = sample_count;
                                         }
@@ -5475,6 +5612,8 @@ pub(crate) fn spawn_live_dictation_voice_dataset_recording(
     sample_count: usize,
     initial_prompt_used: Option<String>,
     pcm_override: Option<Vec<f32>>,
+    avg_token_prob: Option<f32>,
+    min_token_prob: Option<f32>,
 ) {
     let trimmed = final_text.trim().to_string();
     if trimmed.is_empty() {
@@ -5505,8 +5644,8 @@ pub(crate) fn spawn_live_dictation_voice_dataset_recording(
             Some(trimmed.clone()),
             trimmed,
             None,
-            None,
-            None,
+            avg_token_prob,
+            min_token_prob,
             initial_prompt_used,
         );
         return;
@@ -5527,8 +5666,8 @@ pub(crate) fn spawn_live_dictation_voice_dataset_recording(
             Some(trimmed.clone()),
             trimmed,
             None,
-            None,
-            None,
+            avg_token_prob,
+            min_token_prob,
             initial_prompt_used,
         );
         return;
@@ -5577,8 +5716,8 @@ pub(crate) fn spawn_live_dictation_voice_dataset_recording(
             Some(trimmed.clone()),
             trimmed,
             None,
-            None,
-            None,
+            avg_token_prob,
+            min_token_prob,
             initial_prompt_used,
         );
     });
@@ -5707,6 +5846,8 @@ pub(crate) fn seal_submitted_dictation_card_only(
         sample_count,
         initial_prompt_used,
         utterance_pcm,
+        engine.last_avg_token_prob,
+        engine.last_min_token_prob,
     );
 }
 
@@ -5793,6 +5934,8 @@ pub(crate) fn seal_submitted_dictation_and_open_next(
         reset_sample_count,
         initial_prompt_used,
         utterance_pcm,
+        engine.last_avg_token_prob,
+        engine.last_min_token_prob,
     );
 
     let mut next_card = HudCard::new(
@@ -5816,6 +5959,9 @@ pub(crate) fn seal_submitted_dictation_and_open_next(
     engine.reset_for_context_switch(reset_sample_count);
     typed_shared.lock().clear();
     *engine_snapshot_shared.lock() = engine.clone();
+    if let Some(sess) = state.live_dictation.lock().as_ref() {
+        sess.user_touched_after_inject.store(false, Ordering::Relaxed);
+    }
 }
 
 pub(crate) async fn execute_external_dictation_submit(

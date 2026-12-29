@@ -432,7 +432,7 @@ export function MyDataTab({
 
   const autoLearnVocab = draft.stt.autoLearnVocabulary ?? true;
   const voiceCollectionOn =
-    (draft.stt.dataCollection?.mode ?? "off") === "localOnly";
+    (draft.stt.dataCollection?.mode ?? "localOnly") === "localOnly";
   const maxStorageMb = draft.stt.dataCollection?.maxStorageMb ?? 500;
   const personalization = overview?.personalization;
   const adaptiveProfile = overview?.adaptiveProfile ?? null;
@@ -811,7 +811,7 @@ export function MyDataTab({
                   stt: {
                     ...prev.stt,
                     dataCollection: {
-                      mode: prev.stt.dataCollection?.mode ?? "off",
+                      mode: prev.stt.dataCollection?.mode ?? "localOnly",
                       maxStorageMb: parseInt(e.target.value, 10) || 500,
                       speakerId: prev.stt.dataCollection?.speakerId ?? "",
                     },

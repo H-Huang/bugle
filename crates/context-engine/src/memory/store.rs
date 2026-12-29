@@ -1466,6 +1466,7 @@ impl ContextStore {
         let mut expired_transcript_ids = std::collections::HashSet::<String>::new();
         let mut frame_cleared_snap_ids = std::collections::HashSet::<String>::new();
         let mut frames_to_delete: Vec<(String, u64)> = Vec::new();
+        let mut referenced_frame_names = std::collections::HashSet::<String>::new();
         let mut latest_refresh: Option<(u64, bool, Option<String>)> = None;
 
         {
@@ -1702,6 +1703,21 @@ impl ContextStore {
                 // frame-bearing row, unlink `frames/latest.jpg` so the hard-linked image dies.
                 latest_refresh = Some((0, true, None));
             }
+
+            // Collect currently referenced frame filenames so we can sweep any orphaned
+            // JPEGs left behind in `frames_dir` by prior crashes/restarts outside the DB lock.
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT frame_path FROM snapshots WHERE frame_path IS NOT NULL")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for path in rows.flatten() {
+                        if let Some(name) = Path::new(&path).file_name().and_then(|n| n.to_str()) {
+                            referenced_frame_names.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+            drop(conn);
         }
 
         // Delete evicted frame files outside the SQLite lock.
@@ -1711,6 +1727,15 @@ impl ContextStore {
                 report.freed_bytes += bytes;
             }
         }
+
+        // Sweep unreferenced orphaned frame files older than 60s (leaving a grace window for
+        // any in-flight capture that wrote its JPEG just before inserting its SQLite row).
+        let (orphan_files, orphan_bytes) = self.sweep_orphaned_frame_files_with_grace(
+            &referenced_frame_names,
+            std::time::Duration::from_secs(60),
+        );
+        report.deleted_frame_files += orphan_files;
+        report.freed_bytes += orphan_bytes;
 
         if let Some((prune_seq, unlink_latest_jpg, newest_remaining_json)) = latest_refresh {
             if unlink_latest_jpg {
@@ -1760,6 +1785,65 @@ impl ContextStore {
             )?;
             Ok(())
         });
+    }
+
+    fn sweep_orphaned_frame_files_with_grace(
+        &self,
+        referenced_frame_names: &std::collections::HashSet<String>,
+        grace: std::time::Duration,
+    ) -> (usize, u64) {
+        let Ok(entries) = std::fs::read_dir(&self.frames_dir) else {
+            return (0, 0);
+        };
+        let now = std::time::SystemTime::now();
+        let mut deleted = 0usize;
+        let mut freed = 0u64;
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == "latest.jpg" || referenced_frame_names.contains(name) {
+                continue;
+            }
+            let is_image = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "jpg" | "jpeg" | "png" | "webp"
+                    )
+                });
+            if !is_image {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !grace.is_zero() {
+                let too_fresh = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_none_or(|age| age < grace);
+                if too_fresh {
+                    continue;
+                }
+            }
+            let bytes = meta.len();
+            if self.delete_if_inside_frames_dir(&path.to_string_lossy()) {
+                deleted += 1;
+                freed = freed.saturating_add(bytes);
+            }
+        }
+        (deleted, freed)
     }
 
     fn delete_if_inside_frames_dir(&self, path_str: &str) -> bool {
@@ -4418,6 +4502,50 @@ mod tests {
             .prune_dev_telemetry_older_than(90)
             .expect("prune aged mcp events");
         assert_eq!(store.memory_db_table_counts().mcp_tool_events, 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_frame_sweep_deletes_stale_unreferenced_jpegs_and_preserves_referenced_and_fresh() {
+        let dir = std::env::temp_dir().join(format!("hud-orphan-sweep-{}", Uuid::new_v4()));
+        let frames_dir = dir.join("frames");
+        let store = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            frames_dir.clone(),
+            dir.join("latest.json"),
+        )
+        .expect("open store");
+
+        let keep_path = frames_dir.join("snap-keep.jpg");
+        let orphan_path = frames_dir.join("snap-orphan.jpg");
+        let latest_path = frames_dir.join("latest.jpg");
+        std::fs::write(&keep_path, vec![1u8; 256]).expect("write keep");
+        std::fs::write(&orphan_path, vec![2u8; 512]).expect("write orphan");
+        std::fs::write(&latest_path, vec![3u8; 128]).expect("write latest");
+
+        let mut referenced = std::collections::HashSet::new();
+        referenced.insert("snap-keep.jpg".to_string());
+
+        // With a 60s grace window, a brand-new unreferenced file (in-flight capture) is preserved.
+        let (deleted_fresh, freed_fresh) = store.sweep_orphaned_frame_files_with_grace(
+            &referenced,
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(deleted_fresh, 0);
+        assert_eq!(freed_fresh, 0);
+        assert!(orphan_path.exists());
+
+        // Once outside the grace window, the orphan is deleted while referenced + latest.jpg survive.
+        let (deleted, freed) = store.sweep_orphaned_frame_files_with_grace(
+            &referenced,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(deleted, 1);
+        assert_eq!(freed, 512);
+        assert!(!orphan_path.exists());
+        assert!(keep_path.exists());
+        assert!(latest_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

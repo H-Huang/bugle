@@ -85,6 +85,66 @@ const MEETING_APP_KEYWORDS: &[&str] = &[
     "gotomeeting",
 ];
 
+const DEDICATED_MEETING_BUNDLE_KEYWORDS: &[&str] = &[
+    "us.zoom.xos",
+    "us.zoom.aomhost",
+    "us.zoom.caphost",
+    "zoom.us",
+    "microsoft.teams",
+    "apple.facetime",
+    "webex",
+    "app.tuple",
+    "amazon.chime",
+    "bluejeans",
+    "gotomeeting",
+];
+
+/// Returns `true` for dedicated video/voice conferencing apps (Zoom, FaceTime, Teams, Webex,
+/// Tuple, etc.) whose active CoreAudio output stream unambiguously indicates a live call —
+/// strictly excluding general-purpose browsers (Chrome, Safari, Arc, Firefox) and general chat
+/// apps (Slack, Discord) that play non-meeting media or notification chimes.
+pub fn is_dedicated_meeting_audio_app(app_name: &str, bundle_id: Option<&str>) -> bool {
+    let app = app_name.trim().to_ascii_lowercase();
+    let bundle = bundle_id.unwrap_or("").trim().to_ascii_lowercase();
+
+    if MEETING_APP_KEYWORDS.iter().any(|k| app.contains(k))
+        || app == "aomhost"
+        || app == "caphost"
+    {
+        return true;
+    }
+    DEDICATED_MEETING_BUNDLE_KEYWORDS
+        .iter()
+        .any(|k| bundle.contains(k))
+}
+
+/// Returns `true` for apps capable of hosting a call/meeting audio stream (dedicated meeting apps,
+/// browsers for Google Meet / web calls, Slack Huddles, and Discord voice). Used to distinguish a
+/// live meeting session from unrelated media players (e.g., Spotify, Music, VLC) after a call ends.
+pub fn is_meeting_compatible_audio_app(app_name: &str, bundle_id: Option<&str>) -> bool {
+    if is_dedicated_meeting_audio_app(app_name, bundle_id) {
+        return true;
+    }
+    let lower = app_name.trim().to_ascii_lowercase();
+    let bundle = bundle_id.unwrap_or("").trim().to_ascii_lowercase();
+    lower.contains("chrome")
+        || lower.contains("safari")
+        || lower.contains("arc")
+        || lower.contains("firefox")
+        || lower.contains("brave")
+        || lower.contains("edge")
+        || lower.contains("slack")
+        || lower.contains("discord")
+        || bundle.contains("google.chrome")
+        || bundle.contains("apple.safari")
+        || bundle.contains("thebrowser.browser")
+        || bundle.contains("mozilla.firefox")
+        || bundle.contains("brave.browser")
+        || bundle.contains("microsoft.edgemac")
+        || bundle.contains("tinyspeck.slackmacgap")
+        || bundle.contains("hnc.discord")
+}
+
 const MEETING_URL_KEYWORDS: &[&str] = &[
     "meet.google.com",
     "zoom.us",
@@ -127,6 +187,9 @@ pub fn is_meeting_window(win: &ActiveWindowInfo) -> bool {
     let title = win.window_title.to_ascii_lowercase();
     let url = win.url.as_deref().unwrap_or("").to_ascii_lowercase();
 
+    if is_dedicated_meeting_audio_app(&win.app_name, win.bundle_id.as_deref()) {
+        return true;
+    }
     if MEETING_APP_KEYWORDS.iter().any(|k| app.contains(k)) {
         return true;
     }
@@ -141,7 +204,6 @@ pub fn is_meeting_window(win: &ActiveWindowInfo) -> bool {
 
 /// Returns true if a visible on-screen window on any display looks like a meeting/call surface.
 pub fn is_visible_meeting_window(win: &VisibleWindowSummary) -> bool {
-    let app = win.app_name.to_ascii_lowercase();
     let title = win.window_title.to_ascii_lowercase();
     let bundle = win
         .bundle_id
@@ -149,15 +211,10 @@ pub fn is_visible_meeting_window(win: &VisibleWindowSummary) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if MEETING_APP_KEYWORDS.iter().any(|k| app.contains(k)) {
+    if is_dedicated_meeting_audio_app(&win.app_name, win.bundle_id.as_deref()) {
         return true;
     }
-    if bundle.contains("zoom.us")
-        || bundle.contains("microsoft.teams")
-        || bundle.contains("apple.facetime")
-        || bundle.contains("webex")
-        || bundle.contains("hnc.discord")
-    {
+    if bundle.contains("hnc.discord") {
         return true;
     }
     if title.contains("huddle")
@@ -219,16 +276,7 @@ pub fn detect_active_meeting_from_activity(snapshot: &ComputerActivitySnapshot) 
         if let Some(audio_app) = snapshot.active_audio_apps.iter().find(|a| {
             a.is_running_output && !is_system_audio_helper(&a.app_name, a.bundle_id.as_deref())
         }) {
-            let lower = audio_app.app_name.to_ascii_lowercase();
-            if MEETING_APP_KEYWORDS.iter().any(|k| lower.contains(k))
-                || lower.contains("chrome")
-                || lower.contains("safari")
-                || lower.contains("arc")
-                || lower.contains("firefox")
-                || lower.contains("brave")
-                || lower.contains("edge")
-                || lower.contains("slack")
-                || lower.contains("discord")
+            if is_meeting_compatible_audio_app(&audio_app.app_name, audio_app.bundle_id.as_deref())
             {
                 return Some(audio_app.app_name.clone());
             }
@@ -255,6 +303,19 @@ pub fn detect_active_meeting_from_activity(snapshot: &ComputerActivitySnapshot) 
         if mw_playing_audio {
             return Some(mw.app_name.clone());
         }
+    }
+
+    // 4. Dedicated meeting/call app (Zoom, FaceTime, Teams, Webex, Tuple, etc. — never a general
+    //    browser or chat app) actively playing audio output even when its window is minimized, on
+    //    another Space, occluded behind a full-screen app like Orca, or collapsed to a floating
+    //    mini PiP window (layer != 0). Once the user leaves the call, the app stops CoreAudio
+    //    output immediately so idle leftover meeting windows stay unblocked.
+    if let Some(meeting_audio) = snapshot.active_audio_apps.iter().find(|a| {
+        a.is_running_output
+            && !is_system_audio_helper(&a.app_name, a.bundle_id.as_deref())
+            && is_dedicated_meeting_audio_app(&a.app_name, a.bundle_id.as_deref())
+    }) {
+        return Some(meeting_audio.app_name.clone());
     }
 
     None
@@ -880,6 +941,79 @@ mod tests {
             detect_active_meeting_from_activity(&zoom_cam_only).as_deref(),
             Some("zoom.us")
         );
+
+        // 6. Muted + camera-off Zoom minimized / on another Space / floating PiP behind Orca
+        //    (no layer-0 Zoom window in visible_windows) while actively playing call audio ->
+        //    still detected as active meeting!
+        let occluded_zoom = ComputerActivitySnapshot {
+            visible_windows: vec![VisibleWindowSummary {
+                app_name: "Orca".into(),
+                window_title: "computer-hud".into(),
+                pid: Some(100),
+                ..Default::default()
+            }],
+            active_audio_apps: vec![ActiveAudioApp {
+                app_name: "Zoom".into(),
+                bundle_id: Some("us.zoom.xos".into()),
+                pid: 300,
+                is_running_input: false,
+                is_running_output: true,
+            }],
+            external_mic_in_use: false,
+            camera_in_use: false,
+        };
+        assert_eq!(
+            detect_active_meeting_from_activity(&occluded_zoom).as_deref(),
+            Some("Zoom")
+        );
+
+        // 7. Zoom audio host helper (aomhost) playing call audio with no visible layer-0 window ->
+        //    still detected as active meeting!
+        let zoom_helper_audio = ComputerActivitySnapshot {
+            visible_windows: vec![],
+            active_audio_apps: vec![ActiveAudioApp {
+                app_name: "aomhost".into(),
+                bundle_id: Some("us.zoom.aomhost".into()),
+                pid: 301,
+                is_running_input: false,
+                is_running_output: true,
+            }],
+            external_mic_in_use: false,
+            camera_in_use: false,
+        };
+        assert_eq!(
+            detect_active_meeting_from_activity(&zoom_helper_audio).as_deref(),
+            Some("aomhost")
+        );
+
+        // 8. Negative guard: Slack notification chime or Spotify playback (not a dedicated meeting
+        //    app, no mic, no camera, no visible Huddle window) must NOT pause dictation!
+        let slack_chime = ComputerActivitySnapshot {
+            visible_windows: vec![VisibleWindowSummary {
+                app_name: "Orca".into(),
+                window_title: "computer-hud".into(),
+                pid: Some(100),
+                ..Default::default()
+            }],
+            active_audio_apps: vec![ActiveAudioApp {
+                app_name: "Slack".into(),
+                bundle_id: Some("com.tinyspeck.slackmacgap".into()),
+                pid: 400,
+                is_running_input: false,
+                is_running_output: true,
+            }],
+            external_mic_in_use: false,
+            camera_in_use: false,
+        };
+        assert_eq!(detect_active_meeting_from_activity(&slack_chime), None);
+
+        // 9. `us.zoom.xos` bundle ID identifies visible meeting windows even with empty title.
+        assert!(is_visible_meeting_window(&VisibleWindowSummary {
+            app_name: "Workplace".into(),
+            bundle_id: Some("us.zoom.xos".into()),
+            window_title: String::new(),
+            pid: Some(300),
+        }));
     }
 
     #[test]

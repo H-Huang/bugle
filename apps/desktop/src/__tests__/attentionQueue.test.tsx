@@ -397,6 +397,57 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     );
   });
 
+  it("switches Auto-next mode between Follow-ups and All waiting from the drawer header", async () => {
+    const onChangeFlowAutoAdvanceMode = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(
+      <AttentionQueueDrawer
+        snapshot={{
+          ...makeSnapshot([makeItem()], 1),
+          flowAutoAdvance: true,
+          flowAutoAdvanceApp: "Orca",
+          flowAutoAdvanceMode: "needsInput",
+        }}
+        onToggleFlowAutoAdvance={vi.fn()}
+        onChangeFlowAutoAdvanceMode={onChangeFlowAutoAdvanceMode}
+        onFocusItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onDismissItem={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+
+    const modeBtn = screen.getByTestId("attention-flow-mode-toggle");
+    expect(modeBtn).toHaveTextContent("Follow-ups");
+    fireEvent.click(modeBtn);
+    await waitFor(() =>
+      expect(onChangeFlowAutoAdvanceMode).toHaveBeenCalledWith("allWaiting")
+    );
+
+    rerender(
+      <AttentionQueueDrawer
+        snapshot={{
+          ...makeSnapshot([makeItem()], 1),
+          flowAutoAdvance: true,
+          flowAutoAdvanceApp: "Orca",
+          flowAutoAdvanceMode: "allWaiting",
+        }}
+        onToggleFlowAutoAdvance={vi.fn()}
+        onChangeFlowAutoAdvanceMode={onChangeFlowAutoAdvanceMode}
+        onFocusItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onDismissItem={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+
+    const allWaitingBtn = screen.getByTestId("attention-flow-mode-toggle");
+    expect(allWaitingBtn).toHaveTextContent("All waiting");
+    fireEvent.click(allWaitingBtn);
+    await waitFor(() =>
+      expect(onChangeFlowAutoAdvanceMode).toHaveBeenCalledWith("needsInput")
+    );
+  });
+
   it("shows Open Orca for folder-workspace chats with canCliFocus=false", async () => {
     const folderChat = makeItem({
       id: "attn-folder-chat",

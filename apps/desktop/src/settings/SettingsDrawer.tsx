@@ -156,9 +156,9 @@ const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
   enabled: true,
   paused: false,
   autoSystemAudio: true,
-  retentionHours: 4,
+  retentionHours: 8,
   textRetentionDays: 14,
-  maxDiskMb: 500,
+  maxDiskMb: 2048,
   ignoredAudioApps: ["Spotify", "Music", "Apple Music", "Tidal"],
   clipsDir: null,
   saveRawAudioInClips: false,
@@ -2681,7 +2681,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         <div className="flex gap-1">
                           {[2, 4, 8, 24].map((hrs) => {
                             const active =
-                              (draft.dashcam?.retentionHours ?? 4) === hrs;
+                              (draft.dashcam?.retentionHours ?? 8) === hrs;
                             return (
                               <button
                                 key={hrs}
@@ -2750,9 +2750,9 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           Disk cap (MB)
                         </label>
                         <div className="flex gap-1">
-                          {[250, 500, 1024].map((mb) => {
+                          {[500, 1024, 2048, 4096].map((mb) => {
                             const active =
-                              (draft.dashcam?.maxDiskMb ?? 500) === mb;
+                              (draft.dashcam?.maxDiskMb ?? 2048) === mb;
                             return (
                               <button
                                 key={mb}
@@ -2774,7 +2774,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                     : "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200"
                                 }`}
                               >
-                                {mb >= 1024 ? "1 GB" : `${mb}`}
+                                {mb >= 1024 ? `${mb / 1024} GB` : `${mb}`}
                               </button>
                             );
                           })}
@@ -4628,6 +4628,60 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       </div>
                     </div>
                   )}
+                </SettingRow>
+
+                <SettingRow
+                  settingId="voice-auto-next-mode"
+                  highlighted={highlightedSettingId === "voice-auto-next-mode"}
+                  title="Auto-next After Submit"
+                  description="Controls which waiting threads in the same app Auto-next jumps to after you submit a voice prompt. Blocked approvals, errors, and questions always jump first."
+                  vertical
+                >
+                  <div className="grid grid-cols-2 gap-1.5 pt-1">
+                    {(
+                      [
+                        {
+                          value: "needsInput" as const,
+                          label: "Needs input & follow-ups",
+                          hint: "Approvals, errors, questions & next-step proposals",
+                        },
+                        {
+                          value: "allWaiting" as const,
+                          label: "All waiting tabs",
+                          hint: "Also jumps to completed Ready turns in the same app",
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active =
+                        (draft.attentionAutoNextMode ?? "needsInput") ===
+                        opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          data-testid={`settings-auto-next-mode-${opt.value}`}
+                          onClick={() =>
+                            commitDraft((prev) => ({
+                              ...prev,
+                              attentionAutoNextMode: opt.value,
+                            }))
+                          }
+                          className={`rounded-md border px-2 py-1.5 text-left transition ${
+                            active
+                              ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
+                              : "border-white/10 bg-black/20 text-slate-300 hover:bg-white/[0.06]"
+                          }`}
+                        >
+                          <div className="text-[10.5px] font-medium">
+                            {opt.label}
+                          </div>
+                          <div className="text-[9.5px] text-slate-400">
+                            {opt.hint}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </SettingRow>
 
                 <SettingRow
@@ -8018,7 +8072,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   <SegmentedControl
                     size="xs"
                     ariaLabel="Local Voice Dataset Mode"
-                    value={draft.stt.dataCollection?.mode ?? "off"}
+                    value={draft.stt.dataCollection?.mode ?? "localOnly"}
                     options={[
                       { value: "off", label: "Off" },
                       { value: "localOnly", label: "Save Locally" },
@@ -8086,7 +8140,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           stt: {
                             ...prev.stt,
                             dataCollection: {
-                              mode: prev.stt.dataCollection?.mode ?? "off",
+                              mode: prev.stt.dataCollection?.mode ?? "localOnly",
                               maxStorageMb: parseInt(e.target.value, 10) || 500,
                               speakerId:
                                 prev.stt.dataCollection?.speakerId ?? "",

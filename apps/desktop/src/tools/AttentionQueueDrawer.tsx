@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AttentionAutoNextMode,
   AttentionItem,
   AttentionPriority,
   AttentionQueueSnapshot,
@@ -26,6 +27,7 @@ export interface AttentionQueueDrawerProps {
   toggleAutoNextHotkeyLabel?: string;
   onFocusNext?: () => Promise<void> | void;
   onToggleFlowAutoAdvance?: (enabled: boolean) => Promise<void> | void;
+  onChangeFlowAutoAdvanceMode?: (mode: AttentionAutoNextMode) => Promise<void> | void;
   onWatchOrca?: () => Promise<void> | void;
   onFocusItem: (id: string) => Promise<void> | void;
   onSnoozeItem: (id: string) => Promise<void> | void;
@@ -260,6 +262,7 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
   toggleAutoNextHotkeyLabel,
   onFocusNext,
   onToggleFlowAutoAdvance,
+  onChangeFlowAutoAdvanceMode,
   onWatchOrca,
   onFocusItem,
   onSnoozeItem,
@@ -269,15 +272,21 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
   const { items, activeWatches, snoozedCount } = snapshot;
   const flowEnabled = snapshot.flowAutoAdvance ?? true;
   const flowAppLabel = snapshot.flowAutoAdvanceApp?.trim() || null;
+  const flowMode: AttentionAutoNextMode =
+    snapshot.flowAutoAdvanceMode ?? "needsInput";
+  const flowModeSummary =
+    flowMode === "allWaiting"
+      ? "jumps to any waiting tab including Ready turns"
+      : "jumps to approvals, errors, questions & follow-up proposals";
   const shortcutHint = toggleAutoNextHotkeyLabel
     ? ` (${toggleAutoNextHotkeyLabel})`
     : "";
   const flowTooltip = flowAppLabel
     ? flowEnabled
-      ? `Auto-next is ON for ${flowAppLabel} (only jumps to threads waiting on approval, errors, or a question) — click or press${shortcutHint || " shortcut"} to turn off`
-      : `Auto-next is OFF for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to auto-advance within ${flowAppLabel} when another thread needs your answer or approval`
+      ? `Auto-next is ON for ${flowAppLabel} (${flowModeSummary}) — click or press${shortcutHint || " shortcut"} to turn off`
+      : `Auto-next is OFF for ${flowAppLabel} — click or press${shortcutHint || " shortcut"} to auto-advance within ${flowAppLabel} after submitting`
     : flowEnabled
-      ? `Auto-next is ON for the current app (only jumps to threads waiting on approval, errors, or a question) — click or press${shortcutHint || " shortcut"} to turn off`
+      ? `Auto-next is ON for the current app (${flowModeSummary}) — click or press${shortcutHint || " shortcut"} to turn off`
       : `Auto-next is OFF for the current app — click or press${shortcutHint || " shortcut"} to enable`;
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -495,6 +504,38 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
                 <FastForward className="h-3 w-3 shrink-0" />
                 <span className="max-w-[160px] truncate">
                   {flowAppLabel ? `Auto-next · ${flowAppLabel}` : "Auto-next"}
+                </span>
+              </button>
+            )}
+            {flowEnabled && onChangeFlowAutoAdvanceMode && (
+              <button
+                type="button"
+                data-testid="attention-flow-mode-toggle"
+                disabled={flowBusy}
+                onClick={async () => {
+                  if (flowBusy) return;
+                  setFlowBusy(true);
+                  try {
+                    const nextMode: AttentionAutoNextMode =
+                      flowMode === "allWaiting" ? "needsInput" : "allWaiting";
+                    await onChangeFlowAutoAdvanceMode(nextMode);
+                  } finally {
+                    setFlowBusy(false);
+                  }
+                }}
+                title={
+                  flowMode === "allWaiting"
+                    ? "Auto-next mode: All waiting tabs (includes Ready turns). Click to switch to Needs input & follow-ups only."
+                    : "Auto-next mode: Needs input & follow-ups (approvals, errors, questions & next-step proposals). Click to also include Ready turns."
+                }
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${
+                  flowMode === "allWaiting"
+                    ? "border-sky-400/40 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25"
+                    : "border-white/12 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.1] hover:text-zinc-100"
+                }`}
+              >
+                <span>
+                  {flowMode === "allWaiting" ? "All waiting" : "Follow-ups"}
                 </span>
               </button>
             )}

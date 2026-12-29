@@ -4,9 +4,10 @@ pub mod ghost_cursor;
 pub mod redact;
 
 pub use attention::{
-    is_safe_attention_url, sanitize_attention_request, AttentionAutoResolve, AttentionFocusTarget,
-    AttentionHistoryEntry, AttentionItem, AttentionPriority, AttentionQueueSnapshot,
-    AttentionQueueState, PushAttentionItemRequest, MAX_ATTENTION_HISTORY, MAX_ATTENTION_ITEMS,
+    is_safe_attention_url, sanitize_attention_request, AttentionAutoNextMode, AttentionAutoResolve,
+    AttentionFocusTarget, AttentionHistoryEntry, AttentionItem, AttentionPriority,
+    AttentionQueueSnapshot, AttentionQueueState, PushAttentionItemRequest, MAX_ATTENTION_HISTORY,
+    MAX_ATTENTION_ITEMS,
 };
 pub use ghost_cursor::{
     default_ghost_cursor_allowed_apps, GhostAbortReason, GhostActionOutcome, GhostAxControl,
@@ -400,8 +401,8 @@ pub struct AudioInputDeviceInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum VoiceDataCollectionMode {
-    #[default]
     Off,
+    #[default]
     LocalOnly,
 }
 
@@ -446,7 +447,7 @@ pub struct VoiceDataCollectionConfig {
 impl Default for VoiceDataCollectionConfig {
     fn default() -> Self {
         Self {
-            mode: VoiceDataCollectionMode::Off,
+            mode: VoiceDataCollectionMode::LocalOnly,
             max_storage_mb: default_max_voice_storage_mb(),
             speaker_id: String::new(),
         }
@@ -1550,13 +1551,13 @@ fn default_dashcam_auto_system_audio() -> bool {
     true
 }
 fn default_dashcam_retention_hours() -> u32 {
-    4
+    8
 }
 fn default_dashcam_text_retention_days() -> u32 {
     14
 }
 fn default_dashcam_max_disk_mb() -> u32 {
-    500
+    2048
 }
 fn default_ignored_audio_apps() -> Vec<String> {
     vec![
@@ -2057,6 +2058,11 @@ pub struct AppSettings {
     /// Empty = default ON for every app (opt-out per app).
     #[serde(default)]
     pub attention_auto_next_disabled_apps: Vec<String>,
+    /// Eligibility policy for within-app Attention Queue `Auto-next`:
+    /// `"needsInput"` (default: approvals, errors, questions & follow-up proposals) or
+    /// `"allWaiting"` (also advance to completed `Ready` turns in the same app).
+    #[serde(default)]
+    pub attention_auto_next_mode: AttentionAutoNextMode,
     /// Whether the conversational first-run welcome flow has been completed or skipped.
     /// Defaults to `true` when deserializing existing settings files that predate this field,
     /// and `false` for brand-new installs (`AppSettings::default()`).
@@ -2476,6 +2482,7 @@ impl Default for AppSettings {
             approved_adapter_hashes: HashMap::new(),
             disabled_adapters: Vec::new(),
             attention_auto_next_disabled_apps: Vec::new(),
+            attention_auto_next_mode: AttentionAutoNextMode::NeedsInput,
             onboarding_completed: false,
             speak_agent_replies: false,
             hud_window_size: HudWindowSizePreset::Standard,

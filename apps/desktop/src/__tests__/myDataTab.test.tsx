@@ -491,6 +491,37 @@ describe("MyDataTab", () => {
     expect(current.stt.autoLearnVocabulary).toBe(false);
   });
 
+  it("defaults local voice dataset collection to ON when unset and allows turning it OFF", async () => {
+    const user = userEvent.setup({ delay: null });
+    const base = makeSettings();
+    const { dataCollection: _omitted, ...sttWithoutCollection } = base.stt;
+    let current: AppSettings = { ...base, stt: sttWithoutCollection };
+    const commitDraft = vi.fn((updater: (prev: AppSettings) => AppSettings) => {
+      current = updater(current);
+    });
+
+    render(
+      <MyDataTab
+        draft={current}
+        commitDraft={commitDraft}
+        highlightedSettingId={null}
+      />
+    );
+
+    await waitFor(() => {
+      expect(mockApi.getMyDataOverview).toHaveBeenCalled();
+    });
+
+    const toggle = screen.getByRole("switch", {
+      name: "Save local voice training clips",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+
+    await user.click(toggle);
+    expect(commitDraft).toHaveBeenCalledTimes(1);
+    expect(current.stt.dataCollection?.mode).toBe("off");
+  });
+
   it("requires two-click confirmation before clearing a store and refreshes overview", async () => {
     const user = userEvent.setup({ delay: null });
     render(

@@ -1033,6 +1033,147 @@ fn has_explicit_choice_or_preference_signal(q_lower: &str) -> bool {
     false
 }
 
+fn strip_offer_question_prefix(q_lower: &str) -> Option<&str> {
+    let normalized = q_lower
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_start_matches("also ")
+        .trim_start_matches("just ")
+        .trim_start_matches("next ")
+        .trim_start_matches("now ")
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    const OFFER_PREFIXES: &[&str] = &[
+        "would you like me to ",
+        "do you want me to ",
+        "want me to ",
+        "ready for me to ",
+        "should i go ahead and ",
+        "should i go ahead ",
+        "can i go ahead and ",
+        "shall i go ahead and ",
+        "shall i ",
+        "should i ",
+        "should we ",
+        "would you like to ",
+        "do you want to ",
+        "want to ",
+        "ready to ",
+        "can i ",
+        "may i ",
+        "mind if i ",
+    ];
+    OFFER_PREFIXES
+        .iter()
+        .find_map(|prefix| normalized.strip_prefix(prefix))
+}
+
+/// Returns `true` when the proposed action after an offer lead-in ("Want me to ...",
+/// "Would you like me to ...", "Ready to ...") is strictly a trivial git/PR housekeeping
+/// wrap-up (e.g. "commit and push", "open a PR", "merge") with no substantive follow-up work
+/// or secondary design question attached.
+fn is_trivial_git_wrapup_action(action_lower: &str) -> bool {
+    let trimmed = action_lower.trim().trim_end_matches(['?', '!', '.', '"', '\'', ')', ']']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Compound multi-clause questions (e.g. "implement this — and would you like ...?") are never
+    // trivial wrap-ups.
+    if trimmed.contains("—")
+        || trimmed.contains(" -- ")
+        || trimmed.contains("would you ")
+        || trimmed.contains("do you ")
+        || trimmed.contains("should ")
+    {
+        return false;
+    }
+
+    const GIT_WRAPUP_WORDS: &[&str] = &[
+        "commit",
+        "commits",
+        "push",
+        "merge",
+        "pr",
+        "prs",
+        "pull",
+        "request",
+        "stash",
+        "stage",
+        "amend",
+        "tag",
+        "git",
+    ];
+    const WRAPUP_VERBS_AND_FILLER: &[&str] = &[
+        "go",
+        "ahead",
+        "open",
+        "create",
+        "file",
+        "submit",
+        "draft",
+        "make",
+        "prepare",
+        "and",
+        "or",
+        "a",
+        "an",
+        "the",
+        "this",
+        "that",
+        "these",
+        "those",
+        "it",
+        "them",
+        "my",
+        "your",
+        "our",
+        "to",
+        "for",
+        "you",
+        "up",
+        "now",
+        "just",
+        "also",
+        "please",
+        "change",
+        "changes",
+        "diff",
+        "work",
+        "code",
+        "branch",
+        "origin",
+        "main",
+        "remote",
+        "all",
+        "everything",
+        "here",
+        "with",
+        "on",
+        "into",
+    ];
+
+    let mut saw_git_word = false;
+    for raw_word in trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '/') {
+        if raw_word.is_empty() {
+            continue;
+        }
+        // Handle "and/or" as filler.
+        if raw_word == "and/or" {
+            continue;
+        }
+        if GIT_WRAPUP_WORDS.contains(&raw_word) {
+            saw_git_word = true;
+            continue;
+        }
+        if WRAPUP_VERBS_AND_FILLER.contains(&raw_word) {
+            continue;
+        }
+        // Any other domain or implementation word (e.g. "implement", "build", "watch", "fallback",
+        // "benchmark", "test", "publish") means this is a real next-step proposal.
+        return false;
+    }
+
+    saw_git_word
+}
+
 fn is_optional_signoff_question(q_lower: &str) -> bool {
     if has_explicit_choice_or_preference_signal(q_lower) {
         return false;
@@ -1040,8 +1181,10 @@ fn is_optional_signoff_question(q_lower: &str) -> bool {
     if q_lower.contains("anything else")
         || q_lower.contains("is there anything")
         || q_lower.contains("can i help")
+        || q_lower.contains("how can i help")
         || q_lower.contains("let me know if")
         || q_lower.contains("feel free to")
+        || q_lower.contains("any other questions")
     {
         return true;
     }
@@ -1049,25 +1192,26 @@ fn is_optional_signoff_question(q_lower: &str) -> bool {
         .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
         .trim_start_matches("also ")
         .trim_start_matches("just ");
-    normalized.starts_with("would you like me to ")
-        || normalized.starts_with("do you want me to ")
-        || normalized.starts_with("want me to ")
-        || normalized.starts_with("shall i ")
-        || normalized.starts_with("should i go ahead")
-        || normalized.starts_with("would you like any ")
-        || normalized.starts_with("do you want any ")
-        || normalized.starts_with("would you like to commit")
-        || normalized.starts_with("would you like to push")
-        || normalized.starts_with("would you like to review")
-        || normalized.starts_with("would you like to test")
-        || normalized.starts_with("would you like to try")
-        || normalized.starts_with("want to commit")
-        || normalized.starts_with("want to push")
-        || normalized.starts_with("want to try")
-        || normalized.starts_with("want to test")
-        || normalized.starts_with("ready to commit")
-        || normalized.starts_with("ready to push")
-        || normalized.starts_with("ready to merge")
+    if normalized.starts_with("would you like any ") || normalized.starts_with("do you want any ") {
+        return true;
+    }
+    if let Some(action) = strip_offer_question_prefix(q_lower) {
+        return is_trivial_git_wrapup_action(action);
+    }
+    false
+}
+
+/// Returns `true` when the question proposes a concrete, non-trivial next action for the agent to
+/// take pending the user's go-ahead (e.g. "Want me to build X and run the benchmark?",
+/// "Should I go ahead and implement this?", "Want me to watch the logs until it finishes?").
+fn is_actionable_followup_proposal(q_lower: &str) -> bool {
+    let Some(action) = strip_offer_question_prefix(q_lower) else {
+        return false;
+    };
+    let trimmed = action
+        .trim()
+        .trim_end_matches(['?', '!', '.', '"', '\'', ')', ']']);
+    !trimmed.is_empty() && !is_trivial_git_wrapup_action(trimmed)
 }
 
 fn has_explicit_blocker_request(trailing_lower: &str) -> bool {
@@ -1212,11 +1356,12 @@ pub fn text_asks_blocking_question(raw_text: &str) -> bool {
         return false;
     }
 
-    // Explicit choice/preference questions always need the user's answer, even after partial work.
-    if substantive_questions
-        .iter()
-        .any(|q| has_explicit_choice_or_preference_signal(&q.to_ascii_lowercase()))
-    {
+    // Explicit choice/preference questions and concrete next-step follow-up proposals always need
+    // the user's answer/go-ahead, even if earlier sections summarized completed findings or Phase 1.
+    if substantive_questions.iter().any(|q| {
+        let lower = q.to_ascii_lowercase();
+        has_explicit_choice_or_preference_signal(&lower) || is_actionable_followup_proposal(&lower)
+    }) {
         return true;
     }
 
@@ -3434,13 +3579,16 @@ mod tests {
 
     #[test]
     fn classifies_blocking_questions_separately_from_concluded_turns_and_polite_signoffs() {
-        // 1. Concluded work with polite optional sign-off -> Ready (NOT Blocked / NOT Auto-next)
+        // 1. Concluded work with polite optional sign-off or passive status -> Ready (NOT Blocked / NOT Auto-next)
         for concluded in [
             "Updated TranscriptDrawer and ran pnpm test:ui (185/185 passed).",
             "Done! All 42 tests passed. Would you like me to commit and push?",
+            "All tests green. Want me to push?",
             "### What Changed\n- Rebalanced layout\n### Verification\n- 22/22 test files passed\n\nWant me to open a PR?",
+            "Ready to commit and push these changes to origin?",
             "I've implemented the cache optimization and verified benchmarks. Does this look good?",
             "Fixed the build and committed as abc123. Let me know if you need anything else!",
+            "PR #673 CI is all green and job-51d38102 is running on Dialga. Checking back in ~10 minutes.",
             "Here is the snippet:\n```rust\nlet x = foo()?;\n```\nAll tests pass.",
             "Fixed the panic (error: expected `;`).\nAll 42 tests passed (0 failed).",
         ] {
@@ -3453,13 +3601,19 @@ mod tests {
             assert_eq!(reason, "Finished turn");
         }
 
-        // 2. Real blocking questions, design decisions, and clarifications -> Blocked ("Asking a question")
+        // 2. Real blocking questions, design decisions, and actionable next-step follow-up proposals -> Blocked ("Asking a question")
         for blocking in [
             "Which approach do you prefer: keeping a single KV slot or adding a secondary slot?",
             "### What Changed\n- Updated the schema.\n\nBefore I proceed with the UI, should we use a compact bar or a side drawer?",
             "Could you clarify whether Auto-next should apply to browser tabs too?",
             "I found two config files: dev.toml and prod.toml. Should I update both?",
             "\x1b[36mBefore making changes, please confirm the target branch name.\x1b[0m\n────────\n❯\n? for shortcuts · shift+tab to cycle",
+            "Should I go ahead and implement this — and would you like **manual** speaker renames to stay session-only too?",
+            "Want me to build `whisper-lora parakeet eval` and run the first baseline vs Stage 1 benchmark on your local data?",
+            "*(Status: submitted only—training checks have not been observed yet.)* Want me to watch the CI logs until it finishes and publish the smoke report?",
+            "---\n\nWant me to add the token fallback to `scripts/ci_runner.py` and live-test it from your laptop right now?",
+            "### Summary\n- Stage 1 tests passed (163/163).\n\nWould you like me to wire up Stage 2 training and run the eval suite next?",
+            "Would you like me to commit and push, or wait for CI first?",
         ] {
             let (prio, reason, _) = classify_orca_terminal_tail(blocking);
             assert_eq!(

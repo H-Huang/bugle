@@ -1,4 +1,5 @@
 pub mod auto_submit;
+pub mod context_bias;
 pub mod dsp;
 pub mod engine;
 pub mod hallucination;
@@ -14,6 +15,10 @@ pub use auto_submit::{
     plan_switch_submit_dispatch, resolve_dictation_submit_policy,
     resolve_dictation_submit_policy_with_adapter, AdapterSubmitHint, DictationSubmitPolicy,
     DictationSubmitResolution, SubmitKeyKind, SwitchSubmitDispatch, VoiceFlagPhraseMatch,
+};
+pub use context_bias::{
+    extract_context_bias_terms, BpeTokenizer, ContextBiasConfig, ContextBiasTrie,
+    DEFAULT_MAX_BIAS_TERMS,
 };
 pub use dsp::{
     compute_rms, dedup_overlap_prefix, finish_process_mic_pcm_from_hpf, process_mic_pcm,

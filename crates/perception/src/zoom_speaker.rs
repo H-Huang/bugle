@@ -49,6 +49,9 @@ pub struct AxWindowTexts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSpeakerSource {
     ZoomAccessibility,
+    /// Zoom Workplace Speaker View slot-0 + duplicated-thumbnail heuristic (can lag 1–3 s during
+    /// speaker handoffs or hold a pinned participant, so auto-labeling requires stronger consensus).
+    ZoomSpeakerViewAccessibility,
     ZoomVisualBorderOcr,
     ZoomVisualFloatingOcr,
     MeetingAccessibility,
@@ -524,7 +527,7 @@ pub fn clean_speaker_name(raw: &str, local_user_name: Option<&str>) -> Option<St
     // Collapse internal whitespace.
     let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let char_len = collapsed.chars().count();
-    if !(2..=40).contains(&char_len) {
+    if !(2..=64).contains(&char_len) {
         return None;
     }
 
@@ -551,6 +554,125 @@ pub fn clean_speaker_name(raw: &str, local_user_name: Option<&str>) -> Option<St
     }
 
     Some(collapsed)
+}
+
+/// Returns `true` when a meeting participant tile name looks like a shared conference room,
+/// Zoom Room, or room AV hardware endpoint rather than an individual person's name.
+///
+/// Used as an immediate prior so even the first voice from an obvious conference room is labeled
+/// `<Room> · Speaker 1` (while non-obvious room names like `"Yosemite"` are still detected
+/// automatically via multi-voice acoustic clustering in [`MeetingSpeakerAutoLabeler`]).
+pub fn is_likely_conference_room_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    let collapsed: String = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    const ROOM_PHRASES: &[&str] = &[
+        "zoom room",
+        "conference room",
+        "conf room",
+        "conf. room",
+        "meeting room",
+        "board room",
+        "boardroom",
+        "huddle room",
+        "war room",
+        "training room",
+        "briefing room",
+        "focus room",
+        "phone booth",
+        "auditorium",
+        "all hands",
+        "all-hands",
+        "town hall",
+        "av room",
+        "telepresence",
+        "polycom",
+        "neat bar",
+        "neat board",
+        "neat pad",
+        "logitech rally",
+        "crestron",
+        "cisco room",
+        "webex room",
+        "yealink",
+        "lifesize",
+        "meeting owl",
+        "owl labs",
+    ];
+    if ROOM_PHRASES.iter().any(|p| collapsed.contains(p)) {
+        return true;
+    }
+
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    const ROOM_EXACT_TOKENS: &[&str] = &[
+        "room",
+        "conf",
+        "conference",
+        "boardroom",
+        "dten",
+        "polycom",
+        "crestron",
+        "bldg",
+        "building",
+    ];
+    if tokens.iter().any(|t| ROOM_EXACT_TOKENS.contains(t)) {
+        return true;
+    }
+
+    // "Rm 4B" / "Rm 301" (require a digit-bearing sibling token so initials like "RM Smith" never match).
+    if tokens.contains(&"rm")
+        && tokens
+            .iter()
+            .any(|t| *t != "rm" && t.chars().any(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+
+    // Corporate office/floor room-code prefix: e.g. "HQ-12-Cedar", "HQ 4F Redwood", "HQ-3-Acadia".
+    if tokens.len() >= 3 {
+        let t0 = tokens[0];
+        let t1 = tokens[1];
+        let first_is_site_code =
+            (2..=4).contains(&t0.len()) && t0.chars().all(|c| c.is_ascii_alphabetic());
+        let second_is_floor_or_num = t1.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && t1.len() <= 4
+            && t1.chars().all(|c| c.is_ascii_alphanumeric());
+        if first_is_site_code && second_is_floor_or_num {
+            return true;
+        }
+    }
+
+    // Trailing room seat-capacity badge such as "Yosemite (8)", "Cedar (12p)", or "Sequoia [10]".
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some(open_idx) = trimmed.rfind(open) {
+            if trimmed.ends_with(close) && open_idx > 0 {
+                let inside = trimmed[open_idx + 1..trimmed.len() - 1]
+                    .trim()
+                    .to_ascii_lowercase();
+                let num_part = inside
+                    .strip_suffix(" seats")
+                    .or_else(|| inside.strip_suffix("ppl"))
+                    .or_else(|| inside.strip_suffix('p'))
+                    .unwrap_or(&inside)
+                    .trim();
+                if let Ok(cap) = num_part.parse::<u32>() {
+                    if (2..=500).contains(&cap) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Returns `true` if `label` is an auto-generated placeholder like `"Speaker 1"` or `"Them"`.
@@ -766,8 +888,8 @@ pub fn extract_meeting_snapshot_from_ax(
     } else if let Some(name) = zoom_speaker_view_active_candidate {
         Some(DetectedActiveSpeaker {
             name,
-            source: ActiveSpeakerSource::ZoomAccessibility,
-            confidence: 0.90,
+            source: ActiveSpeakerSource::ZoomSpeakerViewAccessibility,
+            confidence: 0.85,
         })
     } else if roster.len() == 1
         && (declared_participant_count == Some(2)
@@ -1348,13 +1470,41 @@ where
     None
 }
 
-/// Conservative per-session consensus engine that binds Zoom active-speaker detections to
+/// A single speaker-label assignment emitted by [`MeetingSpeakerAutoLabeler::observe_updates`].
+///
+/// Usually contains one update for the currently observed cluster, or two updates when a second
+/// distinct voice speaking under the same meeting tile retroactively promotes that tile to a
+/// shared conference room (e.g. `spk-1` -> `"Yosemite · Speaker 1"`, `spk-2` -> `"Yosemite · Speaker 2"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeakerLabelUpdate {
+    pub speaker_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+struct SharedRoomState {
+    display_name: String,
+    members: Vec<String>,
+}
+
+/// Conservative per-session consensus engine that binds meeting active-speaker detections to
 /// anonymous diarizer clusters (`Speaker 1`, `Speaker 2`, ...) without ever overwriting manual
-/// renames or colliding two clusters onto the same person's name.
+/// renames, while automatically handling multi-person conference rooms (`<Room> · Speaker N`).
 #[derive(Debug, Default)]
 pub struct MeetingSpeakerAutoLabeler {
     votes: HashMap<String, HashMap<String, (String, u32)>>,
-    locked_speakers: HashSet<String>,
+    /// Separate per-speaker vote counter for already-owned tiles (`norm_tile_key -> (display, count)`),
+    /// kept out of `votes` so a single handoff frame from an already-owned participant never blocks
+    /// a newly arriving speaker from locking onto their own unowned tile name.
+    room_promotion_votes: HashMap<String, HashMap<String, (String, u32)>>,
+    /// Speakers manually renamed by the user (or already non-generic outside auto-labeling).
+    manually_locked: HashSet<String>,
+    /// Auto-labeled speakers mapped to their normalized meeting tile key.
+    auto_assigned: HashMap<String, String>,
+    /// Single-speaker auto-labeled tiles: `norm_tile_key -> (speaker_id, display_name)`.
+    tile_owner: HashMap<String, (String, String)>,
+    /// Multi-speaker / conference-room tiles: `norm_tile_key -> room state`.
+    shared_rooms: HashMap<String, SharedRoomState>,
 }
 
 impl MeetingSpeakerAutoLabeler {
@@ -1362,42 +1512,191 @@ impl MeetingSpeakerAutoLabeler {
         Self::default()
     }
 
-    /// Clears all per-call votes and locks (call on Record Mode reset / new call).
+    /// Clears all per-call votes, locks, and room assignments (call on session boundary / new call).
     pub fn reset(&mut self) {
         self.votes.clear();
-        self.locked_speakers.clear();
+        self.room_promotion_votes.clear();
+        self.manually_locked.clear();
+        self.auto_assigned.clear();
+        self.tile_owner.clear();
+        self.shared_rooms.clear();
     }
 
-    /// Marks a speaker as manually renamed so auto-labeling will never touch it.
+    /// Marks a speaker as manually renamed so auto-labeling (and retroactive room promotion)
+    /// will never touch it.
     pub fn mark_locked(&mut self, speaker_id: &str) {
-        self.locked_speakers.insert(speaker_id.to_string());
+        self.manually_locked.insert(speaker_id.to_string());
         self.votes.remove(speaker_id);
+        self.room_promotion_votes.remove(speaker_id);
+        if let Some(prev_tile) = self.auto_assigned.remove(speaker_id) {
+            if self
+                .tile_owner
+                .get(&prev_tile)
+                .is_some_and(|(owner, _)| owner == speaker_id)
+            {
+                self.tile_owner.remove(&prev_tile);
+            }
+        }
     }
 
-    /// Records an active-speaker observation for `speaker_id` and returns `Some(label)` once
-    /// consensus is reached and safe to apply.
-    pub fn observe(
+    /// Cleans up state for a merged-away `source_id` cluster.
+    pub fn on_speaker_merged(&mut self, source_id: &str, _target_id: &str) {
+        self.votes.remove(source_id);
+        self.room_promotion_votes.remove(source_id);
+        self.manually_locked.remove(source_id);
+        if let Some(tile_key) = self.auto_assigned.remove(source_id) {
+            if self
+                .tile_owner
+                .get(&tile_key)
+                .is_some_and(|(owner, _)| owner == source_id)
+            {
+                self.tile_owner.remove(&tile_key);
+            }
+            if let Some(room) = self.shared_rooms.get_mut(&tile_key) {
+                room.members.retain(|m| m != source_id);
+            }
+        }
+    }
+
+    fn format_room_speaker_label(room_display: &str, slot_one_based: usize) -> String {
+        format!("{room_display} · Speaker {slot_one_based}")
+    }
+
+    fn consensus_ready(
+        source: ActiveSpeakerSource,
+        count: u32,
+        rival_votes: u32,
+        turn_dur_secs: f32,
+        chosen: &str,
+    ) -> bool {
+        match source {
+            ActiveSpeakerSource::ZoomAccessibility | ActiveSpeakerSource::MeetingAccessibility => {
+                (count >= 1 && rival_votes == 0 && turn_dur_secs >= 1.5)
+                    || count >= rival_votes.saturating_add(2)
+            }
+            ActiveSpeakerSource::ZoomSpeakerViewAccessibility => {
+                (count >= 2 && count > rival_votes)
+                    || (count == 1 && rival_votes == 0 && turn_dur_secs >= 3.5)
+            }
+            ActiveSpeakerSource::MeetingRosterElimination => {
+                count >= 1 && rival_votes == 0 && turn_dur_secs >= 0.8
+            }
+            ActiveSpeakerSource::ZoomVisualBorderOcr
+            | ActiveSpeakerSource::ZoomVisualFloatingOcr
+            | ActiveSpeakerSource::MeetingVisualBorderOcr => {
+                (count >= 2 && count > rival_votes)
+                    || (count == 1
+                        && rival_votes == 0
+                        && turn_dur_secs >= 2.5
+                        && chosen.contains(' '))
+            }
+        }
+    }
+
+    /// Records an active-speaker observation for `speaker_id` and returns any resulting session
+    /// label updates (including retroactive `<Room> · Speaker 1` relabeling when a second distinct
+    /// voice proves a tile is a shared conference room).
+    pub fn observe_updates(
         &mut self,
         speaker_id: &str,
         current_label: &str,
         other_speaker_labels: &[String],
         detected: &DetectedActiveSpeaker,
         turn_dur_secs: f32,
-    ) -> Option<String> {
-        if self.locked_speakers.contains(speaker_id) || !is_generic_speaker_label(current_label) {
-            self.locked_speakers.insert(speaker_id.to_string());
-            return None;
+    ) -> Vec<SpeakerLabelUpdate> {
+        if self.manually_locked.contains(speaker_id) || self.auto_assigned.contains_key(speaker_id)
+        {
+            return Vec::new();
+        }
+        if !is_generic_speaker_label(current_label) {
+            self.manually_locked.insert(speaker_id.to_string());
+            self.votes.remove(speaker_id);
+            return Vec::new();
         }
 
-        let name = clean_speaker_name(&detected.name, None)?;
+        let Some(name) = clean_speaker_name(&detected.name, None) else {
+            return Vec::new();
+        };
         let norm_key = name.to_lowercase();
 
-        // Never assign a name already held by another speaker cluster in the same session.
-        if other_speaker_labels
-            .iter()
-            .any(|other| other.trim().to_lowercase() == norm_key)
-        {
-            return None;
+        // Check whether this tile is already known to be a shared conference room (either by prior
+        // multi-voice detection or by room/hardware naming pattern).
+        let is_known_or_pattern_room =
+            self.shared_rooms.contains_key(&norm_key) || is_likely_conference_room_name(&name);
+
+        // If another speaker holds this exact label *without* being an auto-assigned tile owner
+        // (e.g. the user manually renamed another speaker to this name), never collide on it.
+        let held_by_auto_owner = self
+            .tile_owner
+            .get(&norm_key)
+            .filter(|(owner_id, _)| {
+                owner_id != speaker_id && !self.manually_locked.contains(owner_id)
+            })
+            .cloned();
+        let held_externally = !is_known_or_pattern_room
+            && held_by_auto_owner.is_none()
+            && other_speaker_labels
+                .iter()
+                .any(|other| other.trim().to_lowercase() == norm_key);
+        if held_externally {
+            return Vec::new();
+        }
+
+        // Case 2: Another auto-labeled voice cluster already owns this non-obvious tile name
+        // (e.g., a room named "Yosemite"). Track votes in `room_promotion_votes` (separate from
+        // `votes`) so a single handoff frame from an already-owned tile never blocks this speaker
+        // from locking onto their own unowned tile name, while >= 2 consistent observations under
+        // the same owned tile (beating any unowned rival votes) cleanly promote it to a room.
+        if !is_known_or_pattern_room {
+            if let Some((owner_id, owner_display)) = held_by_auto_owner {
+                let promo_per_speaker = self
+                    .room_promotion_votes
+                    .entry(speaker_id.to_string())
+                    .or_default();
+                let promo_entry = promo_per_speaker
+                    .entry(norm_key.clone())
+                    .or_insert_with(|| (name.clone(), 0));
+                promo_entry.1 = promo_entry.1.saturating_add(1);
+                if name.len() >= promo_entry.0.len() {
+                    promo_entry.0 = name;
+                }
+                let promo_count = promo_entry.1;
+                let promo_chosen = promo_entry.0.clone();
+
+                let unowned_rival_votes: u32 = self
+                    .votes
+                    .get(speaker_id)
+                    .map(|m| m.values().map(|(_, c)| *c).max().unwrap_or(0))
+                    .unwrap_or(0);
+                if !(promo_count >= 2 && promo_count > unowned_rival_votes) {
+                    return Vec::new();
+                }
+
+                self.tile_owner.remove(&norm_key);
+                let display = if promo_chosen.len() > owner_display.len() {
+                    promo_chosen
+                } else {
+                    owner_display
+                };
+                let room = SharedRoomState {
+                    display_name: display.clone(),
+                    members: vec![owner_id.clone(), speaker_id.to_string()],
+                };
+                self.shared_rooms.insert(norm_key.clone(), room);
+                self.auto_assigned.insert(speaker_id.to_string(), norm_key);
+                self.votes.remove(speaker_id);
+                self.room_promotion_votes.remove(speaker_id);
+                return vec![
+                    SpeakerLabelUpdate {
+                        speaker_id: owner_id,
+                        label: Self::format_room_speaker_label(&display, 1),
+                    },
+                    SpeakerLabelUpdate {
+                        speaker_id: speaker_id.to_string(),
+                        label: Self::format_room_speaker_label(&display, 2),
+                    },
+                ];
+            }
         }
 
         let per_speaker = self.votes.entry(speaker_id.to_string()).or_default();
@@ -1420,32 +1719,70 @@ impl MeetingSpeakerAutoLabeler {
             .max()
             .unwrap_or(0);
 
-        let ready = match detected.source {
-            ActiveSpeakerSource::ZoomAccessibility | ActiveSpeakerSource::MeetingAccessibility => {
-                (count >= 1 && rival_votes == 0 && turn_dur_secs >= 1.0)
-                    || count >= rival_votes.saturating_add(2)
+        // Case 1: Tile is already a shared conference room or matches room naming patterns.
+        if is_known_or_pattern_room {
+            if !Self::consensus_ready(detected.source, count, rival_votes, turn_dur_secs, &chosen) {
+                return Vec::new();
             }
-            ActiveSpeakerSource::MeetingRosterElimination => {
-                count >= 1 && rival_votes == 0 && turn_dur_secs >= 0.8
+            let room = self
+                .shared_rooms
+                .entry(norm_key.clone())
+                .or_insert_with(|| SharedRoomState {
+                    display_name: chosen.clone(),
+                    members: Vec::new(),
+                });
+            if chosen.len() > room.display_name.len() {
+                room.display_name = chosen;
             }
-            ActiveSpeakerSource::ZoomVisualBorderOcr
-            | ActiveSpeakerSource::ZoomVisualFloatingOcr
-            | ActiveSpeakerSource::MeetingVisualBorderOcr => {
-                (count >= 2 && count > rival_votes)
-                    || (count == 1
-                        && rival_votes == 0
-                        && turn_dur_secs >= 2.5
-                        && chosen.contains(' '))
-            }
-        };
-
-        if ready {
-            self.locked_speakers.insert(speaker_id.to_string());
+            room.members.push(speaker_id.to_string());
+            let slot = room.members.len();
+            let label = Self::format_room_speaker_label(&room.display_name, slot);
+            self.auto_assigned.insert(speaker_id.to_string(), norm_key);
             self.votes.remove(speaker_id);
-            Some(chosen)
-        } else {
-            None
+            self.room_promotion_votes.remove(speaker_id);
+            return vec![SpeakerLabelUpdate {
+                speaker_id: speaker_id.to_string(),
+                label,
+            }];
         }
+
+        // Case 3: Normal individual participant tile.
+        if Self::consensus_ready(detected.source, count, rival_votes, turn_dur_secs, &chosen) {
+            self.auto_assigned
+                .insert(speaker_id.to_string(), norm_key.clone());
+            self.tile_owner
+                .insert(norm_key, (speaker_id.to_string(), chosen.clone()));
+            self.votes.remove(speaker_id);
+            self.room_promotion_votes.remove(speaker_id);
+            vec![SpeakerLabelUpdate {
+                speaker_id: speaker_id.to_string(),
+                label: chosen,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Convenience wrapper around [`Self::observe_updates`] returning the new label assigned to
+    /// `speaker_id`, if any.
+    pub fn observe(
+        &mut self,
+        speaker_id: &str,
+        current_label: &str,
+        other_speaker_labels: &[String],
+        detected: &DetectedActiveSpeaker,
+        turn_dur_secs: f32,
+    ) -> Option<String> {
+        self.observe_updates(
+            speaker_id,
+            current_label,
+            other_speaker_labels,
+            detected,
+            turn_dur_secs,
+        )
+        .into_iter()
+        .find(|u| u.speaker_id == speaker_id)
+        .map(|u| u.label)
     }
 }
 
@@ -2261,5 +2598,147 @@ mod tests {
 
         // Equal 50/50 split across a handoff window must return None rather than guess.
         assert!(timeline.dominant_speaker_for_window(11_100, 12_500).is_none());
+    }
+
+    #[test]
+    fn conference_room_name_detector_matches_rooms_and_never_flags_human_names() {
+        // Explicit room / hardware / corporate office-floor codes / capacity badges -> true
+        for room in [
+            "HQ-12-Cedar",
+            "HQ 4F Redwood",
+            "WEST-8-Pine",
+            "Zoom Room B",
+            "Conf Room 4B",
+            "Conference Room Alpha",
+            "Boardroom",
+            "Rm 301",
+            "Yosemite (8)",
+            "Cedar [12p]",
+            "Neat Bar - 5th Floor",
+            "Polycom Studio",
+        ] {
+            assert!(
+                is_likely_conference_room_name(room),
+                "expected room name to match: {room}"
+            );
+        }
+
+        // Normal human names (including substrings like Broom/Armstrong/initials/dept tags) -> false
+        for person in [
+            "Taylor Brooks",
+            "Alice Chen",
+            "Jordan Marie Taylor",
+            "Ben Broom",
+            "Neil Armstrong",
+            "RM Smith",
+            "Dr. Patel",
+            "Sarah Lin (Engineering)",
+            "John Smith (1)",
+        ] {
+            assert!(
+                !is_likely_conference_room_name(person),
+                "human name must not be classified as a conference room: {person}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_labeler_handles_obvious_and_non_obvious_conference_rooms_and_speaker_view_consensus() {
+        let mut labeler = MeetingSpeakerAutoLabeler::new();
+
+        // 1. Zoom Speaker View slot-0 heuristic must NOT lock on a single short 1.2s handoff turn.
+        let slot0_alex = DetectedActiveSpeaker {
+            name: "Alex Rivera".into(),
+            source: ActiveSpeakerSource::ZoomSpeakerViewAccessibility,
+            confidence: 0.85,
+        };
+        assert!(labeler
+            .observe_updates("spk-1", "Speaker 1", &[], &slot0_alex, 1.2)
+            .is_empty());
+        assert_eq!(
+            labeler.observe_updates("spk-1", "Speaker 1", &[], &slot0_alex, 1.3),
+            vec![SpeakerLabelUpdate {
+                speaker_id: "spk-1".into(),
+                label: "Alex Rivera".into(),
+            }]
+        );
+
+        // 2. Obvious conference room name immediately labels from the very first speaker.
+        let hq_room = DetectedActiveSpeaker {
+            name: "HQ-12-Cedar".into(),
+            source: ActiveSpeakerSource::ZoomAccessibility,
+            confidence: 0.95,
+        };
+        assert_eq!(
+            labeler.observe_updates("spk-2", "Speaker 2", &["Alex Rivera".into()], &hq_room, 1.8),
+            vec![SpeakerLabelUpdate {
+                speaker_id: "spk-2".into(),
+                label: "HQ-12-Cedar · Speaker 1".into(),
+            }]
+        );
+        assert_eq!(
+            labeler.observe_updates(
+                "spk-3",
+                "Speaker 3",
+                &["Alex Rivera".into(), "HQ-12-Cedar · Speaker 1".into()],
+                &hq_room,
+                1.8
+            ),
+            vec![SpeakerLabelUpdate {
+                speaker_id: "spk-3".into(),
+                label: "HQ-12-Cedar · Speaker 2".into(),
+            }]
+        );
+
+        // 3. Non-obvious conference room name ("Yosemite"):
+        //    - First speaker starts as "Yosemite"
+        //    - A single stray handoff on spk-5 does NOT promote it yet
+        //    - Once spk-5 has 2 consistent observations under "Yosemite", BOTH spk-4 and spk-5
+        //      retroactively promote to "Yosemite · Speaker 1" and "Yosemite · Speaker 2"!
+        let yosemite = DetectedActiveSpeaker {
+            name: "Yosemite".into(),
+            source: ActiveSpeakerSource::ZoomAccessibility,
+            confidence: 0.95,
+        };
+        assert_eq!(
+            labeler.observe_updates("spk-4", "Speaker 4", &[], &yosemite, 2.0),
+            vec![SpeakerLabelUpdate {
+                speaker_id: "spk-4".into(),
+                label: "Yosemite".into(),
+            }]
+        );
+        assert!(labeler
+            .observe_updates("spk-5", "Speaker 5", &["Yosemite".into()], &yosemite, 1.8)
+            .is_empty());
+        assert_eq!(
+            labeler.observe_updates("spk-5", "Speaker 5", &["Yosemite".into()], &yosemite, 1.8),
+            vec![
+                SpeakerLabelUpdate {
+                    speaker_id: "spk-4".into(),
+                    label: "Yosemite · Speaker 1".into(),
+                },
+                SpeakerLabelUpdate {
+                    speaker_id: "spk-5".into(),
+                    label: "Yosemite · Speaker 2".into(),
+                },
+            ]
+        );
+        // 3rd voice in Yosemite immediately becomes Speaker 3 upon consensus.
+        assert_eq!(
+            labeler.observe_updates(
+                "spk-6",
+                "Speaker 6",
+                &[
+                    "Yosemite · Speaker 1".into(),
+                    "Yosemite · Speaker 2".into()
+                ],
+                &yosemite,
+                2.0
+            ),
+            vec![SpeakerLabelUpdate {
+                speaker_id: "spk-6".into(),
+                label: "Yosemite · Speaker 3".into(),
+            }]
+        );
     }
 }

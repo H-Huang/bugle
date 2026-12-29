@@ -387,6 +387,8 @@ pub(crate) fn maybe_detect_background_media_scope(
             .call_diarizer
             .lock()
             .set_source_scope(Some(next_scope.key.clone()));
+        state.call_speaker_labeler.lock().reset();
+        state.meeting_speaker_timeline.lock().clear();
         tracing::info!(
             media_scope = %next_scope.key,
             media_label = next_scope.label.as_deref().unwrap_or(""),
@@ -418,6 +420,17 @@ pub(crate) fn tick_session_lifecycle(
             if now.duration_since(since) >= MEETING_ENDED_SEAL_DELAY {
                 tracker.was_meeting_active = false;
                 tracker.meeting_inactive_since = None;
+                {
+                    let mut scope = state.active_media_scope.write();
+                    if scope
+                        .as_ref()
+                        .is_some_and(|s| s.key.starts_with("meeting:"))
+                    {
+                        *scope = None;
+                    }
+                }
+                state.call_speaker_labeler.lock().reset();
+                state.meeting_speaker_timeline.lock().clear();
                 if let Some(active) = state.store.active_transcript_session() {
                     let idle_ms = (Utc::now().timestamp_millis() - active.summary.ended_at_ms).max(0);
                     if active.summary.source_kind == TranscriptSessionSourceKind::Meeting
