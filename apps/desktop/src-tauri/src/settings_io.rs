@@ -505,6 +505,73 @@ pub(crate) fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
+pub(crate) fn instance_lock_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(shared_types::brand::APP_SLUG)
+        .join("app.instance.lock")
+}
+
+#[derive(Debug)]
+pub(crate) enum InstanceLockOutcome {
+    Acquired(std::fs::File),
+    AlreadyRunning { existing_pid: Option<u32> },
+    IoError(std::io::Error),
+}
+
+/// Acquires a cross-platform OS advisory exclusive lock (`flock` / `LockFileEx`) so two
+/// desktop instances sharing the same data directory (e.g. duplicate `pnpm dev` launches)
+/// never run simultaneously. Retries briefly across `wait_budget` so `app.restart()`
+/// cleanly hands off while the previous process is still exiting.
+pub(crate) fn try_acquire_instance_lock_at(
+    path: &std::path::Path,
+    wait_budget: std::time::Duration,
+) -> InstanceLockOutcome {
+    use std::io::{Seek, SeekFrom, Write};
+
+    if let Some(parent) = path.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            return InstanceLockOutcome::IoError(err);
+        }
+    }
+
+    // Open WITHOUT `.truncate(true)` before locking so a blocked duplicate launch never
+    // clobbers the active instance's recorded PID.
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(err) => return InstanceLockOutcome::IoError(err),
+    };
+
+    let deadline = std::time::Instant::now() + wait_budget;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                return InstanceLockOutcome::Acquired(file);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    let existing_pid = std::fs::read_to_string(path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok());
+                    return InstanceLockOutcome::AlreadyRunning { existing_pid };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return InstanceLockOutcome::IoError(err),
+        }
+    }
+}
+
 /// Marker file written by `scripts/test-cold-onboarding.sh` so `Bugle Debug.app`
 /// stays attached to its isolated sandbox `HOME` even when macOS System Settings
 /// ("Quit & Reopen" after granting Screen Recording) or `Restart HUD` relaunches the
@@ -1019,6 +1086,50 @@ mod tests {
         assert_eq!(with_switches.len(), 3);
         assert_eq!(with_switches[1].id, "switch-1");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_lock_blocks_duplicate_process_and_releases_cleanly_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-instance-lock-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let lock_a = dir.join("app.instance.lock");
+        let lock_b = dir.join("sandbox").join("app.instance.lock");
+
+        let first = match try_acquire_instance_lock_at(&lock_a, std::time::Duration::from_millis(50))
+        {
+            InstanceLockOutcome::Acquired(file) => file,
+            other => panic!("expected first acquire to succeed, got {other:?}"),
+        };
+
+        // Second acquire on the same path must report AlreadyRunning with the recorded PID
+        // without clobbering the PID file.
+        match try_acquire_instance_lock_at(&lock_a, std::time::Duration::from_millis(60)) {
+            InstanceLockOutcome::AlreadyRunning { existing_pid } => {
+                assert_eq!(existing_pid, Some(std::process::id()));
+            }
+            other => panic!("expected duplicate acquire to block, got {other:?}"),
+        }
+
+        // An isolated sandbox data dir must acquire independently.
+        let sandbox =
+            match try_acquire_instance_lock_at(&lock_b, std::time::Duration::from_millis(50)) {
+                InstanceLockOutcome::Acquired(file) => file,
+                other => panic!("expected independent sandbox acquire to succeed, got {other:?}"),
+            };
+
+        // Dropping the first guard (shutdown_cleanup / process exit) must release immediately.
+        drop(first);
+        let reacquired =
+            match try_acquire_instance_lock_at(&lock_a, std::time::Duration::from_millis(50)) {
+                InstanceLockOutcome::Acquired(file) => file,
+                other => panic!("expected re-acquire after drop to succeed, got {other:?}"),
+            };
+
+        drop(reacquired);
+        drop(sandbox);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

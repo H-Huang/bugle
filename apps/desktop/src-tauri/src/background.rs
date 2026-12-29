@@ -201,6 +201,7 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
     }
     embedded_llm::clear_embedded_llm_cache();
     clear_whisper_cache();
+    let _ = state.instance_lock.lock().take();
 }
 
 pub(crate) fn spawn_whisper_preload(state: AppState, delay_startup: bool) {

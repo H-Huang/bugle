@@ -845,7 +845,7 @@ pub fn passes_silero_speech_gate(pcm_16k: &[f32]) -> bool {
 
 /// Pure near-field RMS & continuity check for Focus-Armed Always-On standby wake.
 ///
-/// Rejects brief single-frame clicks/coughs (`< 3` active 32 ms frames normal; `< 6` during
+/// Rejects brief clicks/coughs/grunts (`< 4` active 32 ms frames = 128 ms normal; `< 6` during
 /// active system audio) and quiet across-the-room or laptop-speaker bleed so only sustained
 /// close-mic speech wakes Always-On Live Dictation.
 /// When `system_audio_active` is `true` (e.g. YouTube/video playing without Owner Voice Lock),
@@ -856,7 +856,7 @@ pub fn check_always_on_wake_rms(
     system_audio_active: bool,
 ) -> bool {
     const FRAME: usize = crate::silero_vad::SILERO_VAD_FRAME_SAMPLES; // 512 samples = 32 ms
-    let min_active_frames = if system_audio_active { 6usize } else { 3usize };
+    let min_active_frames = if system_audio_active { 6usize } else { 4usize };
     if pcm_16k.len() < FRAME * min_active_frames {
         return false;
     }
@@ -906,7 +906,7 @@ pub fn evaluate_always_on_wake_gate(
     let (prob_threshold, min_frames) = if system_audio_active {
         (0.55_f32, 6usize)
     } else {
-        (0.40_f32, 3usize)
+        (0.45_f32, 4usize)
     };
     match crate::silero_vad::has_human_speech(pcm_16k, prob_threshold, min_frames) {
         Some(false) => {
@@ -4661,9 +4661,9 @@ mod tests {
         let room_noise = vec![0.005_f32; 8_000];
         assert!(!check_always_on_wake_rms(&room_noise, 0.025, false));
 
-        // 2. Short 2-frame (~64 ms) cough/click spike is rejected (needs >= 4 active 32 ms frames).
+        // 2. Short 3-frame (~96 ms) grunt/cough/click spike is rejected (needs >= 4 active 32 ms frames).
         let mut click = vec![0.0_f32; 8_000];
-        for s in &mut click[1_024..2_048] {
+        for s in &mut click[1_024..2_560] {
             *s = 0.08;
         }
         assert!(!check_always_on_wake_rms(&click, 0.025, false));

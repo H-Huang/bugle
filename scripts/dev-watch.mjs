@@ -11,6 +11,7 @@ const DESKTOP_TAURI_DIR = path.join(ROOT_DIR, "apps", "desktop", "src-tauri");
 process.chdir(ROOT_DIR);
 
 const AUTOFIX_ENABLED = process.env.DEV_AUTOFIX !== "0";
+const KEEP_ALIVE_ON_QUIT = process.env.DEV_KEEP_ALIVE_ON_QUIT === "1";
 const MAX_FIX_ATTEMPTS = Number.parseInt(process.env.DEV_MAX_FIX_ATTEMPTS || "3", 10);
 const SETTLE_MS = Number.parseInt(process.env.DEV_SETTLE_MS || "10000", 10);
 const QUIET_WINDOW_MS = Number.parseInt(process.env.DEV_QUIET_WINDOW_MS || "12000", 10);
@@ -38,6 +39,7 @@ const DESKTOP_BIN_NAME =
     ? "computer-hud-desktop.exe"
     : "computer-hud-desktop";
 const DESKTOP_BIN_PATH = path.join(TARGET_DIR, "debug", DESKTOP_BIN_NAME);
+const SUPERVISOR_PID_FILE = path.join(TARGET_DIR, ".dev-watch.pid.json");
 const LLM_WORKER_BIN_NAME =
   process.platform === "win32"
     ? "bugle-llm.exe"
@@ -440,7 +442,7 @@ function runAutoFix(reason, { allowWhileAppRunning = false } = {}) {
 }
 
 function killProcessTree(child, signal = "SIGTERM") {
-  if (!child || child.killed) return;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform !== "win32" && typeof child.pid === "number") {
     try {
       process.kill(-child.pid, signal);
@@ -457,6 +459,233 @@ function killProcessTree(child, signal = "SIGTERM") {
 }
 
 const DETACHED_OPT = process.platform !== "win32" ? { detached: true } : {};
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function readProcessArgs(pid) {
+  if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 1) {
+    return null;
+  }
+  const res = spawnSync("ps", ["-o", "args=", "-p", String(pid)], {
+    encoding: "utf8",
+    timeout: 2000,
+  });
+  if (res.status !== 0) return null;
+  const out = (res.stdout || "").trim();
+  return out || null;
+}
+
+function readProcessCwd(pid) {
+  if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 1) {
+    return null;
+  }
+  if (process.platform === "linux") {
+    try {
+      return fs.readlinkSync(`/proc/${pid}/cwd`);
+    } catch {
+      return null;
+    }
+  }
+  const res = spawnSync("lsof", ["-a", "-d", "cwd", "-p", String(pid), "-Fn"], {
+    encoding: "utf8",
+    timeout: 2000,
+  });
+  if (res.status !== 0) return null;
+  for (const line of (res.stdout || "").split(/\r?\n/)) {
+    if (line.startsWith("n")) {
+      return line.slice(1).trim() || null;
+    }
+  }
+  return null;
+}
+
+async function waitForPidExit(pid, timeoutMs = 2500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await sleep(50);
+  }
+  return !isPidAlive(pid);
+}
+
+function signalPidOrGroup(pid, signal, group) {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  if (group && process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Fall back to direct PID signal if process is not a group leader
+    }
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // ignore ESRCH
+  }
+}
+
+async function terminatePidGracefully(
+  pid,
+  { group = false, timeoutMs = 2500, label = "process" } = {}
+) {
+  if (!isPidAlive(pid)) return;
+  log(`Stopping ${label} (pid=${pid})...`);
+  signalPidOrGroup(pid, "SIGTERM", group);
+  if (await waitForPidExit(pid, timeoutMs)) return;
+  log(`${label} (pid=${pid}) did not exit after ${timeoutMs}ms — sending SIGKILL.`);
+  signalPidOrGroup(pid, "SIGKILL", group);
+  await waitForPidExit(pid, 400);
+}
+
+function listWorkspaceDevProcesses() {
+  if (process.platform === "win32") {
+    return { supervisors: [], desktopApps: [] };
+  }
+  const res = spawnSync("ps", ["-eo", "pid=,args="], {
+    encoding: "utf8",
+    timeout: 3000,
+  });
+  if (res.status !== 0) return { supervisors: [], desktopApps: [] };
+
+  const supervisors = [];
+  const desktopApps = [];
+  const ownAppPid = appChild?.pid ?? null;
+  const scriptPath = path.join(ROOT_DIR, "scripts", "dev-watch.mjs");
+
+  for (const rawLine of (res.stdout || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^(\d+)\s+(.+)$/.exec(line);
+    if (!match) continue;
+    const pid = Number.parseInt(match[1], 10);
+    const args = match[2];
+    if (!Number.isInteger(pid) || pid === process.pid) continue;
+
+    if (args.includes(DESKTOP_BIN_PATH)) {
+      if (pid !== ownAppPid) {
+        desktopApps.push(pid);
+      }
+      continue;
+    }
+
+    if (args.includes("dev-watch.mjs")) {
+      if (args.includes(scriptPath)) {
+        supervisors.push(pid);
+      } else {
+        const cwd = readProcessCwd(pid);
+        if (cwd && path.resolve(cwd) === ROOT_DIR) {
+          supervisors.push(pid);
+        }
+      }
+    }
+  }
+  return { supervisors, desktopApps };
+}
+
+function writeSupervisorPidFile() {
+  try {
+    fs.mkdirSync(path.dirname(SUPERVISOR_PID_FILE), { recursive: true });
+    const payload = JSON.stringify(
+      {
+        pid: process.pid,
+        rootDir: ROOT_DIR,
+        desktopBinPath: DESKTOP_BIN_PATH,
+        appPid: appChild?.pid ?? null,
+        vitePid: viteChild?.pid ?? null,
+        updatedAt: Date.now(),
+      },
+      null,
+      2
+    );
+    const tmp = `${SUPERVISOR_PID_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, payload, "utf8");
+    fs.renameSync(tmp, SUPERVISOR_PID_FILE);
+  } catch {
+    // Non-fatal
+  }
+}
+
+function removeSupervisorPidFile() {
+  try {
+    if (!fs.existsSync(SUPERVISOR_PID_FILE)) return;
+    const parsed = JSON.parse(fs.readFileSync(SUPERVISOR_PID_FILE, "utf8"));
+    if (parsed?.pid === process.pid) {
+      fs.unlinkSync(SUPERVISOR_PID_FILE);
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function terminateStrayDesktopBinaries() {
+  const { desktopApps } = listWorkspaceDevProcesses();
+  for (const pid of desktopApps) {
+    await terminatePidGracefully(pid, {
+      group: true,
+      timeoutMs: 2500,
+      label: "existing dev desktop app",
+    });
+  }
+}
+
+async function takeOverExistingSupervisorAndStrayApps() {
+  try {
+    if (fs.existsSync(SUPERVISOR_PID_FILE)) {
+      const prev = JSON.parse(fs.readFileSync(SUPERVISOR_PID_FILE, "utf8"));
+      if (
+        prev?.pid &&
+        prev.pid !== process.pid &&
+        isPidAlive(prev.pid) &&
+        readProcessArgs(prev.pid)?.includes("dev-watch.mjs")
+      ) {
+        await terminatePidGracefully(prev.pid, {
+          group: false,
+          timeoutMs: 3000,
+          label: "previous dev-watch supervisor",
+        });
+      }
+      if (
+        prev?.appPid &&
+        isPidAlive(prev.appPid) &&
+        readProcessArgs(prev.appPid)?.includes(DESKTOP_BIN_PATH)
+      ) {
+        await terminatePidGracefully(prev.appPid, {
+          group: true,
+          timeoutMs: 2500,
+          label: "previous dev desktop app",
+        });
+      }
+    }
+  } catch {
+    // Ignore malformed/stale PID file and fall through to process scan
+  }
+
+  const { supervisors, desktopApps } = listWorkspaceDevProcesses();
+  for (const pid of supervisors) {
+    await terminatePidGracefully(pid, {
+      group: false,
+      timeoutMs: 3000,
+      label: "previous dev-watch supervisor",
+    });
+  }
+  for (const pid of desktopApps) {
+    await terminatePidGracefully(pid, {
+      group: true,
+      timeoutMs: 2500,
+      label: "stray dev desktop app",
+    });
+  }
+  writeSupervisorPidFile();
+}
 
 function pruneStaleTargetDepsAsync() {
   const pruneScript = path.join(ROOT_DIR, "scripts", "prune-target.sh");
@@ -572,11 +801,15 @@ async function ensurePersistentVite() {
       ...DETACHED_OPT,
     });
     viteChild = child;
+    writeSupervisorPidFile();
 
     child.stdout.on("data", (chunk) => process.stdout.write(chunk));
     child.stderr.on("data", (chunk) => process.stderr.write(chunk));
     child.on("close", (code, signal) => {
-      if (viteChild === child) viteChild = null;
+      if (viteChild === child) {
+        viteChild = null;
+        writeSupervisorPidFile();
+      }
       if (!stopping) {
         log(
           `Persistent Vite exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}); restarting in 2s...`
@@ -632,7 +865,7 @@ function startViteHealthWatchdog() {
         log("Reloading desktop binary so WebView reconnects to fresh Vite server...");
         await stopAppGracefully();
         if (!stopping && !buildChild) {
-          launchDesktopBinary();
+          await launchDesktopBinary();
         }
       }
     } catch (err) {
@@ -882,11 +1115,12 @@ async function stopAppGracefully() {
       settled = true;
       if (appChild === child) appChild = null;
       appStoppingForSwap = false;
+      writeSupervisorPidFile();
       resolve();
     };
     const killTimer = setTimeout(() => {
       killProcessTree(child, "SIGKILL");
-      finish();
+      setTimeout(finish, 150);
     }, 2500);
     child.once("close", () => {
       clearTimeout(killTimer);
@@ -896,12 +1130,15 @@ async function stopAppGracefully() {
   });
 }
 
-function launchDesktopBinary() {
+async function launchDesktopBinary() {
   if (stopping) return;
   if (!fs.existsSync(DESKTOP_BIN_PATH)) {
     log(`Expected desktop binary not found at ${DESKTOP_BIN_PATH}.`);
     return;
   }
+
+  await terminateStrayDesktopBinaries();
+  if (stopping) return;
 
   const startTs = Date.now();
   log(`Launching ${path.relative(ROOT_DIR, DESKTOP_BIN_PATH)}...`);
@@ -912,6 +1149,7 @@ function launchDesktopBinary() {
     ...DETACHED_OPT,
   });
   appChild = child;
+  writeSupervisorPidFile();
   markAppHealthy();
 
   child.stdout.on("data", (chunk) => {
@@ -929,7 +1167,10 @@ function launchDesktopBinary() {
 
   child.on("close", async (code, signal) => {
     const wasSwap = appStoppingForSwap;
-    if (appChild === child) appChild = null;
+    if (appChild === child) {
+      appChild = null;
+      writeSupervisorPidFile();
+    }
     clearHealthyTimer();
     appRunning = false;
 
@@ -943,9 +1184,27 @@ function launchDesktopBinary() {
       code === 130 ||
       code === 143
     ) {
+      // Distinguish explicit user Quit (no replacement app running) from in-app
+      // `app.restart()` (which spawns a successor binary right before exiting).
+      await sleep(250);
+      if (stopping) return;
+      const { desktopApps } = listWorkspaceDevProcesses();
+      if (desktopApps.length > 0) {
+        log(
+          `Desktop app restarted itself (pid=${desktopApps.join(",")}); keeping Vite and Rust watcher alive.`
+        );
+        return;
+      }
+      if (KEEP_ALIVE_ON_QUIT) {
+        log(
+          `Desktop app exited cleanly (code=${code ?? "null"}, signal=${signal ?? "null"}); keeping watcher alive (DEV_KEEP_ALIVE_ON_QUIT=1) — save any Rust file or press Ctrl+C to quit.`
+        );
+        return;
+      }
       log(
-        `Desktop app exited cleanly (code=${code ?? "null"}, signal=${signal ?? "null"}); keeping watcher alive — save any Rust file or press Ctrl+C to quit.`
+        `Desktop app exited cleanly (code=${code ?? "null"}, signal=${signal ?? "null"}); shutting down dev supervisor.`
       );
+      await shutdown("SIGTERM");
       return;
     }
 
@@ -960,7 +1219,7 @@ function launchDesktopBinary() {
     if (AUTOFIX_ENABLED && !fixerRunning && fixAttempts < MAX_FIX_ATTEMPTS) {
       const fixed = await runAutoFix(`desktop app exited with code ${code}`);
       if (fixed && !stopping) {
-        scheduleDebouncedBuild("post-crash autofix", 500);
+        scheduleDebouncedBuild("post-autofix", 500);
         return;
       }
     }
@@ -970,7 +1229,7 @@ function launchDesktopBinary() {
     await sleep(backoffSecs * 1000);
     backoffSecs = Math.min(MAX_BACKOFF_SECS, backoffSecs * 2);
     if (!stopping && !buildChild && !appChild) {
-      launchDesktopBinary();
+      await launchDesktopBinary();
     }
   });
 
@@ -1062,7 +1321,7 @@ function runDebouncedBuild(reason) {
         await ensurePersistentVite();
         await stopAppGracefully();
         if (!stopping) {
-          launchDesktopBinary();
+          await launchDesktopBinary();
         }
       }
       if (buildQueued && !stopping) {
@@ -1095,8 +1354,18 @@ function runDebouncedBuild(reason) {
   });
 }
 
-function shutdown(signal) {
-  if (stopping) return;
+async function shutdown(signal) {
+  const managedChildren = () =>
+    [currentFixer, buildChild, appChild, viteChild, currentChild].filter(Boolean);
+
+  if (stopping) {
+    // Second Ctrl+C / signal forces immediate teardown of all child process groups.
+    for (const child of managedChildren()) {
+      killProcessTree(child, "SIGKILL");
+    }
+    removeSupervisorPidFile();
+    process.exit(130);
+  }
   stopping = true;
   cancelPendingFix();
   clearHealthyTimer();
@@ -1119,15 +1388,56 @@ function shutdown(signal) {
   }
   watchers = [];
 
-  for (const child of [currentFixer, buildChild, appChild, viteChild, currentChild]) {
-    if (!child) continue;
-    killProcessTree(child, signal);
+  const children = managedChildren();
+  // Always use SIGTERM for detached child process groups (even when triggered by
+  // SIGINT/SIGHUP) so macOS NSApplication / Vite / Cargo shut down reliably.
+  for (const child of children) {
+    killProcessTree(child, "SIGTERM");
   }
+
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    const anyAlive = children.some(
+      (child) =>
+        child.exitCode === null &&
+        child.signalCode === null &&
+        typeof child.pid === "number" &&
+        isPidAlive(child.pid)
+    );
+    if (!anyAlive) break;
+    await sleep(50);
+  }
+
+  let escalated = false;
+  for (const child of children) {
+    if (
+      child.exitCode === null &&
+      child.signalCode === null &&
+      typeof child.pid === "number" &&
+      isPidAlive(child.pid)
+    ) {
+      killProcessTree(child, "SIGKILL");
+      escalated = true;
+    }
+  }
+  if (escalated) {
+    await sleep(150);
+  }
+
+  removeSupervisorPidFile();
   process.exit(0);
 }
 
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGHUP", () => void shutdown("SIGHUP"));
+process.on("exit", () => {
+  for (const child of [currentFixer, buildChild, appChild, viteChild, currentChild]) {
+    if (!child) continue;
+    killProcessTree(child, "SIGTERM");
+  }
+  removeSupervisorPidFile();
+});
 
 async function runLegacyTauriOnce() {
   logLines = [];
@@ -1246,6 +1556,7 @@ async function main() {
   log(
     `Starting Computer HUD dev supervisor: ${modeLabel} | ${dylibLabel} | ${fixLabel}`
   );
+  await takeOverExistingSupervisorAndStrayApps();
   // Defer stale artifact pruning past initial startup so synchronous stat scans
   // never block Vite/Cargo launch.
   setTimeout(pruneStaleTargetDepsAsync, 5000).unref();
