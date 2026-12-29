@@ -1,11 +1,18 @@
 pub mod attention;
 pub mod brand;
+pub mod ghost_cursor;
 pub mod redact;
 
 pub use attention::{
     is_safe_attention_url, sanitize_attention_request, AttentionAutoResolve, AttentionFocusTarget,
     AttentionItem, AttentionPriority, AttentionQueueSnapshot, AttentionQueueState,
     PushAttentionItemRequest, MAX_ATTENTION_ITEMS,
+};
+pub use ghost_cursor::{
+    default_ghost_cursor_allowed_apps, GhostAbortReason, GhostActionOutcome, GhostAxControl,
+    GhostAxDiff, GhostAxSnapshot, GhostAxValueChange, GhostAxWindow, GhostControlRiskTier,
+    GhostCursorPacing, GhostCursorSettings, GhostExecutionTiming, GhostRect, GhostSidecarCommand,
+    GhostSidecarRequest, GhostSidecarResponse, GhostTone,
 };
 
 use chrono::{DateTime, Utc};
@@ -1931,6 +1938,9 @@ pub struct AppSettings {
     /// In-app auto-updater channel, background check cadence, and optional custom endpoint.
     #[serde(default)]
     pub updater: UpdaterSettings,
+    /// Feature-gated Ghost Cursor sidecar & visual action settings (off by default).
+    #[serde(default)]
+    pub ghost_cursor: GhostCursorSettings,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -2331,6 +2341,7 @@ impl Default for AppSettings {
             account: None,
             trace_sharing: TraceSharingConfig::default(),
             updater: UpdaterSettings::default(),
+            ghost_cursor: GhostCursorSettings::default(),
         }
     }
 }

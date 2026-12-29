@@ -2,6 +2,7 @@ pub mod audio;
 pub mod capture;
 pub mod diarization;
 pub mod fast_action;
+pub mod ghost_cursor;
 pub mod linux_a11y;
 #[cfg(target_os = "macos")]
 pub mod macos_ffi;
@@ -65,6 +66,11 @@ pub use fast_action::{
     FastActionTier, LocalTargetResolution, MouseButtonKind, OcrTextBox, ResolvedVisualTarget,
     ScreenRect, StrictAxMatch, AUTO_EXECUTE_MIN_CONFIDENCE, AUTO_ROUTE_MIN_CONFIDENCE,
     SUGGEST_MIN_CONFIDENCE,
+};
+pub use ghost_cursor::{
+    classify_control_risk, control_fingerprint, diff_ax_snapshots, is_app_allowed_by_settings,
+    is_forbidden_ghost_app, is_forbidden_ghost_window, is_ghost_cursor_supported_platform,
+    is_human_takeover_abort, resolve_ghost_cursor_binary, GhostCursorError, GhostCursorSidecar,
 };
 pub use ocr::{DefaultOcrEngine, OcrEngine};
 pub use process_tree::{
