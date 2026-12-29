@@ -830,34 +830,39 @@ case "click":
 
     runAppKit { overlay, finish in
         let tone: GhostTone = shouldClick ? .emerald : .amber
+        let ttl = shouldClick ? 4.0 : max(4.0, opts.seconds + 0.8)
         if !opts.noBorder {
-            overlay.showWindowBorder(quartzWindowRect: win.windowBounds, tone: tone, ttlSeconds: 4.0)
+            overlay.showWindowBorder(quartzWindowRect: win.windowBounds, tone: tone, ttlSeconds: ttl)
         }
-        overlay.highlightTarget(quartzRect: ctrl.bounds, tone: tone, dashed: !shouldClick, pulsing: true, ttlSeconds: 4.0)
+        overlay.highlightTarget(quartzRect: ctrl.bounds, tone: tone, dashed: !shouldClick, pulsing: true, ttlSeconds: ttl)
         overlay.moveCursor(
             to: ctrl.center,
             label: shouldClick ? "Clicking \"\(ctrl.label)\"" : "Preview: \(ctrl.label)",
             tone: tone,
             durationMs: 240,
-            ttlSeconds: 4.0
+            ttlSeconds: ttl
         )
 
         let monitor = HumanTakeoverMonitor()
-        monitor.start { reason in
-            print("ABORTED before click: \(reason.humanLabel)")
-            overlay.highlightTarget(quartzRect: ctrl.bounds, tone: .rose, dashed: false, pulsing: false, ttlSeconds: 1.0)
-            overlay.moveCursor(to: ctrl.center, label: "Paused: \(reason.humanLabel)", tone: .rose, durationMs: 60, ttlSeconds: 1.0)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+        monitor.start(graceMs: shouldClick ? 0 : 250) { reason in
+            print(shouldClick ? "ABORTED before click: \(reason.humanLabel)" : "Dismissed early: \(reason.humanLabel)")
+            if shouldClick {
+                overlay.highlightTarget(quartzRect: ctrl.bounds, tone: .rose, dashed: false, pulsing: false, ttlSeconds: 1.0)
+                overlay.moveCursor(to: ctrl.center, label: "Paused: \(reason.humanLabel)", tone: .rose, durationMs: 60, ttlSeconds: 1.0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                    finish()
+                }
+            } else {
                 finish()
             }
         }
 
-        // Pre-click anticipation beat (~380 ms) so the human can see intent and abort if needed.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) {
-            if monitor.aborted { return }
-            monitor.stop()
+        if shouldClick {
+            // Pre-click anticipation beat (~380 ms) so the human can see intent and abort if needed.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) {
+                if monitor.aborted { return }
+                monitor.stop()
 
-            if shouldClick {
                 guard AXEngine.verifyNotDrifted(ctrl) else {
                     print("ABORTED before click: target control moved or changed.")
                     overlay.moveCursor(to: ctrl.center, label: "Target moved", tone: .rose, durationMs: 60, ttlSeconds: 1.0)
@@ -884,10 +889,11 @@ case "click":
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                     finish()
                 }
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + opts.seconds) {
-                    finish()
-                }
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + opts.seconds) {
+                monitor.stop()
+                finish()
             }
         }
     }
@@ -1158,7 +1164,7 @@ case "watch", "sidecar":
                         overlay.hideAll()
                         respond(
                             ok: false,
-                            outcome: .humanAbort,
+                            outcome: reason == .explicitAbort ? .aborted : .humanAbort,
                             abortReason: reason,
                             error: reason.humanLabel,
                             glideMs: UInt64(glideMs),
@@ -1293,7 +1299,7 @@ case "watch", "sidecar":
                     }
                     respond(
                         ok: false,
-                        outcome: .humanAbort,
+                        outcome: reason == .explicitAbort ? .aborted : .humanAbort,
                         abortReason: reason,
                         error: reason.humanLabel,
                         glideMs: UInt64(glideMs),
@@ -1398,15 +1404,13 @@ case "watch", "sidecar":
                 DispatchQueue.main.asyncAfter(deadline: .now() + waitSec, execute: item)
 
             case "abort":
-                let hadActive = activeOperation != nil
                 activeOperation?.cancel(reason: .explicitAbort)
                 activeOperation = nil
                 overlay.hideAll()
                 respond(
                     ok: true,
                     outcome: .aborted,
-                    abortReason: .explicitAbort,
-                    error: hadActive ? nil : nil
+                    abortReason: .explicitAbort
                 )
 
             case "hide":

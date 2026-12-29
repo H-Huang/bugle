@@ -366,7 +366,8 @@ enum AXEngine {
 
         // When multiple processes match (e.g. two separate Antigravity instances, or an unfiltered
         // `windows` listing), only the system frontmost app's focused window counts as focused.
-        let singleProcessScope = candidateApps.count == 1 && !includeAllAppsWhenUnfiltered
+        let hasAppOrPidFilter = !(appNeedle?.isEmpty ?? true) || criteria.pid != nil || (criteria.windowId ?? 0) != 0
+        let singleProcessScope = candidateApps.count == 1 && (hasAppOrPidFilter || !includeAllAppsWhenUnfiltered)
 
         var rawWindows: [TargetAppWindow] = []
         for app in candidateApps {
