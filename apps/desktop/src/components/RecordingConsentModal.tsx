@@ -4,8 +4,8 @@ import { ExternalLink, ShieldAlert, X } from "lucide-react";
 import { BRAND } from "../lib/brand";
 
 export const LEGAL_DOC_URLS = {
-  privacy: "https://github.com/H-Huang/bugle/blob/main/PRIVACY.md",
-  terms: "https://github.com/H-Huang/bugle/blob/main/TERMS.md",
+  privacy: "https://h-huang.github.io/bugle/guide/privacy/",
+  terms: "https://h-huang.github.io/bugle/guide/terms/",
   notices: "https://github.com/H-Huang/bugle/blob/main/THIRD_PARTY_NOTICES.md",
   license: "https://github.com/H-Huang/bugle/blob/main/LICENSE",
 } as const;

@@ -147,4 +147,4 @@ Customize all shortcuts anytime in **Settings → Shortcuts**.
 - **[Website & Interactive Demo](https://h-huang.github.io/bugle/)** · **[User Guide](https://h-huang.github.io/bugle/guide/)**
 - **[Voice Pipeline Architecture](VOICE_PIPELINE.md)** — how capture, DSP, Voice Lock, Parakeet TDT / Whisper, shallow-fusion biasing, and Smart Turn work
 - **[Contributing & Dev Guide](CONTRIBUTING.md)** — fast build/test commands, workspace map, and custom tool SDK (`examples/tools/`)
-- **[Privacy Policy](PRIVACY.md)** · **[Terms of Use](TERMS.md)** · **[Security](SECURITY.md)** · **[Third-Party Model Notices](THIRD_PARTY_NOTICES.md)** · **[MIT License](LICENSE)**
+- **[Privacy Policy](https://h-huang.github.io/bugle/guide/privacy/)** · **[Terms of Use](https://h-huang.github.io/bugle/guide/terms/)** · **[Security](SECURITY.md)** · **[Third-Party Model Notices](THIRD_PARTY_NOTICES.md)** · **[MIT License](LICENSE)**
