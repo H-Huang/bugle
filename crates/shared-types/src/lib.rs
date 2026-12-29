@@ -13,7 +13,11 @@ pub use ghost_cursor::{
     default_ghost_cursor_allowed_apps, GhostAbortReason, GhostActionOutcome, GhostAxControl,
     GhostAxDiff, GhostAxSnapshot, GhostAxValueChange, GhostAxWindow, GhostControlRiskTier,
     GhostCursorPacing, GhostCursorSettings, GhostExecutionTiming, GhostRect, GhostSidecarCommand,
-    GhostSidecarRequest, GhostSidecarResponse, GhostTone,
+    GhostSidecarRequest, GhostSidecarResponse, GhostTone, TrajectoryActionPrimitive,
+    TrajectoryAdapterContext, TrajectoryAxControl, TrajectoryAxSnapshot, TrajectoryEpisode,
+    TrajectoryEpisodeSummary, TrajectoryOutcome, TrajectoryOutcomeCounts, TrajectoryRecorderStats,
+    TrajectoryRecordingSettings, TrajectorySource, TrajectoryStepAction, TrajectoryStepRecord,
+    TRAJECTORY_SCHEMA_VERSION,
 };
 
 use chrono::{DateTime, Utc};

@@ -398,6 +398,23 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
   {
+    id: "data-trajectories",
+    tab: "data",
+    tabLabel: "My Data",
+    title: "Ghost Cursor trajectories & audit log",
+    description: "Inspect recorded local v1 Ghost Cursor action bundles, retention stats, and wipe all trajectories",
+    keywords: [
+      "trajectory",
+      "trajectories",
+      "ghost cursor",
+      "episodes",
+      "audit",
+      "ax-only",
+      "wipe",
+      "my data",
+    ],
+  },
+  {
     id: "data-timeline",
     tab: "data",
     tabLabel: "My Data",

@@ -1406,6 +1406,8 @@ pub fn run() {
             my_data::query_my_data_timeline,
             my_data::clear_my_data_store,
             my_data::open_my_data_path,
+            my_data::get_trajectory_recorder_stats,
+            my_data::clear_trajectory_episodes,
             my_data::get_my_data_friction_analytics,
             my_data::record_shortcut_usage,
             my_data::query_my_data_db_table,

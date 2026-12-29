@@ -17,6 +17,8 @@ const mockApi = vi.hoisted(() => ({
   openMyDataPath: vi.fn(),
   openLocalDataExplorer: vi.fn(),
   openVoiceDatasetInspector: vi.fn(),
+  getTrajectoryRecorderStats: vi.fn(),
+  clearTrajectoryEpisodes: vi.fn(),
   getMyDataFrictionAnalytics: vi.fn(),
   queryMyDataDbTable: vi.fn(),
   setFrictionSignalStatus: vi.fn(),
@@ -213,6 +215,75 @@ describe("MyDataTab", () => {
     mockApi.openMyDataPath.mockResolvedValue(undefined);
     mockApi.openLocalDataExplorer.mockResolvedValue(undefined);
     mockApi.openVoiceDatasetInspector.mockResolvedValue(undefined);
+    mockApi.getTrajectoryRecorderStats.mockResolvedValue({
+      storageDir: "/Users/test/Library/Application Support/bugle/trajectories",
+      enabled: true,
+      axOnly: true,
+      retentionDays: 14,
+      maxStorageMb: 200,
+      episodeCount: 2,
+      totalBytes: 24_576,
+      screenshotCount: 0,
+      outcomes: {
+        confirmedSuccess: 1,
+        noOp: 0,
+        humanAbort: 1,
+        humanCorrection: 0,
+        targetMissing: 0,
+        axError: 0,
+      },
+      recentEpisodes: [
+        {
+          episodeId: "ep-voice-01",
+          ts: "2026-12-28T18:05:00Z",
+          dateDir: "2026-12-28",
+          source: "ghost_cursor_voice",
+          intent: "Toggle sidebar in Orca",
+          app: "Orca",
+          windowTitle: "main — computer-hud",
+          outcome: "confirmed_success",
+          stepCount: 1,
+          hasScreenshots: false,
+          sizeBytes: 12_288,
+          bundleDir:
+            "/Users/test/Library/Application Support/bugle/trajectories/2026-12-28/ep-voice-01",
+        },
+        {
+          episodeId: "ep-mcp-02",
+          ts: "2026-12-28T17:50:00Z",
+          dateDir: "2026-12-28",
+          source: "ghost_cursor_mcp",
+          intent: "Click merge PR",
+          app: "Visual Studio Code",
+          windowTitle: "PR #42",
+          outcome: "human_abort",
+          stepCount: 1,
+          hasScreenshots: false,
+          sizeBytes: 12_288,
+          bundleDir:
+            "/Users/test/Library/Application Support/bugle/trajectories/2026-12-28/ep-mcp-02",
+        },
+      ],
+    });
+    mockApi.clearTrajectoryEpisodes.mockResolvedValue({
+      storageDir: "/Users/test/Library/Application Support/bugle/trajectories",
+      enabled: true,
+      axOnly: true,
+      retentionDays: 14,
+      maxStorageMb: 200,
+      episodeCount: 0,
+      totalBytes: 0,
+      screenshotCount: 0,
+      outcomes: {
+        confirmedSuccess: 0,
+        noOp: 0,
+        humanAbort: 0,
+        humanCorrection: 0,
+        targetMissing: 0,
+        axError: 0,
+      },
+      recentEpisodes: [],
+    });
     mockApi.getMyDataFrictionAnalytics.mockResolvedValue({
       dbPath:
         "/Users/test/Library/Application Support/computer-hud/dashcam/memory.db",
@@ -1201,5 +1272,44 @@ describe("MyDataTab", () => {
         "91 utterances"
       );
     });
+  });
+
+  it("renders Ghost Cursor trajectory stats, recent audit list, and supports one-click wipe", async () => {
+    const user = userEvent.setup();
+    render(
+      <MyDataTab
+        draft={makeSettings()}
+        commitDraft={vi.fn()}
+        highlightedSettingId={null}
+      />
+    );
+
+    expect(await screen.findByTestId("trajectory-episode-count")).toHaveTextContent(
+      "2"
+    );
+    expect(screen.getByTestId("trajectory-episode-ep-voice-01")).toBeInTheDocument();
+    expect(screen.getByText("Toggle sidebar in Orca")).toBeInTheDocument();
+    expect(screen.getByText("Human abort")).toBeInTheDocument();
+
+    const inspectBtn = within(
+      screen.getByTestId("trajectory-episode-ep-voice-01")
+    ).getByRole("button", { name: /Inspect/i });
+    await user.click(inspectBtn);
+    expect(mockApi.openMyDataPath).toHaveBeenCalledWith(
+      "/Users/test/Library/Application Support/bugle/trajectories/2026-12-28/ep-voice-01"
+    );
+
+    const wipeBtn = screen.getByRole("button", {
+      name: /Wipe all trajectory episodes/i,
+    });
+    await user.click(wipeBtn);
+
+    await waitFor(() => {
+      expect(mockApi.clearTrajectoryEpisodes).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("trajectory-episode-count")).toHaveTextContent("0");
+    });
+    expect(
+      screen.getByText(/Wiped all Ghost Cursor trajectories/i)
+    ).toBeInTheDocument();
   });
 });

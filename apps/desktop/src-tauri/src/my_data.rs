@@ -14,8 +14,8 @@ use desktop_core::my_data::{
 };
 use shared_types::{
     AdaptiveUserProfile, DataStoreSummary, LearnedCorrectionSummary, MyDataOverview,
-    MyDataTimelineItem, PersonalizationProfileSummary, UserProfileOverrides,
-    VoiceDataCollectionMode,
+    MyDataTimelineItem, PersonalizationProfileSummary, TrajectoryRecorderStats,
+    UserProfileOverrides, VoiceDataCollectionMode,
 };
 use tauri::State;
 
@@ -43,9 +43,14 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
     let dev_rec_dir = crate::dashcam::dev_recorder::dev_recorder_dir();
     let voice_dir = state.voice_dataset.root_dir().to_path_buf();
 
-    let (dashcam_cfg, stt_cfg, dev_rec_cfg) = {
+    let (dashcam_cfg, stt_cfg, dev_rec_cfg, ghost_cursor_cfg) = {
         let s = state.settings.read();
-        (s.dashcam.clone(), s.stt.clone(), s.dev_recorder.clone())
+        (
+            s.dashcam.clone(),
+            s.stt.clone(),
+            s.dev_recorder.clone(),
+            s.ghost_cursor.clone(),
+        )
     };
     let dashcam_status = crate::dashcam::current_dashcam_status(state);
 
@@ -87,6 +92,8 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
     let personal_lora_dir = desktop_core::personal_lora::default_work_dir();
     let personal_lora_bytes = dir_size_bytes(&personal_lora_dir);
     let personal_lora_count = count_dir_entries(&personal_lora_dir);
+    let traj_recorder = context_engine::TrajectoryRecorder::default();
+    let traj_stats = traj_recorder.compute_stats(&ghost_cursor_cfg, 0);
 
     let stores = vec![
         DataStoreSummary {
@@ -201,6 +208,25 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             path: personal_lora_dir.to_string_lossy().to_string(),
             used_for_local_training: true,
             retention_note: "Opt-in local cache".to_string(),
+        },
+        DataStoreSummary {
+            id: "trajectories".to_string(),
+            label: "Ghost Cursor Trajectories".to_string(),
+            description: "Privacy-gated local v1 action bundles (scrubbed AX snapshots, diffs, and optional window crops).".to_string(),
+            item_count: traj_stats.episode_count as usize,
+            size_bytes: traj_stats.total_bytes,
+            path: traj_stats.storage_dir,
+            used_for_local_training: true,
+            retention_note: format!(
+                "{} · {}d / {} MB cap",
+                if ghost_cursor_cfg.trajectory.ax_only {
+                    "AX-only"
+                } else {
+                    "AX + PNG"
+                },
+                ghost_cursor_cfg.trajectory.retention_days,
+                ghost_cursor_cfg.trajectory.max_storage_mb
+            ),
         },
     ];
 
@@ -460,6 +486,11 @@ pub async fn clear_my_data_store(
                     }
                 }
             }
+            "trajectories" => {
+                context_engine::TrajectoryRecorder::default()
+                    .clear_all()
+                    .map_err(|e| format!("failed to clear trajectories: {e}"))?;
+            }
             other => {
                 return Err(format!("unknown data store: {other}"));
             }
@@ -468,6 +499,36 @@ pub async fn clear_my_data_store(
     })
     .await
     .map_err(|e| format!("clear data store worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_trajectory_recorder_stats(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<TrajectoryRecorderStats, String> {
+    let ghost_cfg = state.settings.read().ghost_cursor.clone();
+    let clamped = limit.unwrap_or(25).clamp(1, 200);
+    tokio::task::spawn_blocking(move || {
+        context_engine::TrajectoryRecorder::default().compute_stats(&ghost_cfg, clamped)
+    })
+    .await
+    .map_err(|e| format!("trajectory stats worker error: {e}"))
+}
+
+#[tauri::command]
+pub async fn clear_trajectory_episodes(
+    state: State<'_, AppState>,
+) -> Result<TrajectoryRecorderStats, String> {
+    let ghost_cfg = state.settings.read().ghost_cursor.clone();
+    tokio::task::spawn_blocking(move || -> Result<TrajectoryRecorderStats, String> {
+        let recorder = context_engine::TrajectoryRecorder::default();
+        recorder
+            .clear_all()
+            .map_err(|e| format!("failed to clear trajectory episodes: {e}"))?;
+        Ok(recorder.compute_stats(&ghost_cfg, 25))
+    })
+    .await
+    .map_err(|e| format!("clear trajectory episodes worker error: {e}"))?
 }
 
 #[tauri::command]

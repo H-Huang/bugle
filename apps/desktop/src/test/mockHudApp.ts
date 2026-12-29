@@ -293,6 +293,8 @@ export const mockApi = {
   queryMyDataTimeline: vi.fn(),
   clearMyDataStore: vi.fn(),
   openMyDataPath: vi.fn(),
+  getTrajectoryRecorderStats: vi.fn(),
+  clearTrajectoryEpisodes: vi.fn(),
   getMyDataFrictionAnalytics: vi.fn(),
   recordShortcutUsage: vi.fn(),
   queryMyDataDbTable: vi.fn(),
@@ -800,6 +802,44 @@ export function resetHudAppMocks() {
   mockApi.queryMyDataTimeline.mockResolvedValue([]);
   mockApi.clearMyDataStore.mockResolvedValue(null);
   mockApi.openMyDataPath.mockResolvedValue(undefined);
+  mockApi.getTrajectoryRecorderStats.mockResolvedValue({
+    storageDir: "/tmp/trajectories",
+    enabled: false,
+    axOnly: true,
+    retentionDays: 14,
+    maxStorageMb: 200,
+    episodeCount: 0,
+    totalBytes: 0,
+    screenshotCount: 0,
+    outcomes: {
+      confirmedSuccess: 0,
+      noOp: 0,
+      humanAbort: 0,
+      humanCorrection: 0,
+      targetMissing: 0,
+      axError: 0,
+    },
+    recentEpisodes: [],
+  });
+  mockApi.clearTrajectoryEpisodes.mockResolvedValue({
+    storageDir: "/tmp/trajectories",
+    enabled: false,
+    axOnly: true,
+    retentionDays: 14,
+    maxStorageMb: 200,
+    episodeCount: 0,
+    totalBytes: 0,
+    screenshotCount: 0,
+    outcomes: {
+      confirmedSuccess: 0,
+      noOp: 0,
+      humanAbort: 0,
+      humanCorrection: 0,
+      targetMissing: 0,
+      axError: 0,
+    },
+    recentEpisodes: [],
+  });
   mockApi.getMyDataFrictionAnalytics.mockResolvedValue(null);
   mockApi.recordShortcutUsage.mockResolvedValue(undefined);
   mockApi.queryMyDataDbTable.mockResolvedValue(null);

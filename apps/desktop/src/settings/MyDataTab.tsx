@@ -37,6 +37,7 @@ import type {
   UserProfileOverrides,
 } from "../types";
 import { SettingCard, SettingRow, ToggleSwitch } from "./controls";
+import { TrajectoryAuditCard } from "./TrajectoryAuditCard";
 
 const LazyAccountOptInCard = lazy(() =>
   import("./AccountOptInCard").then((m) => ({ default: m.AccountOptInCard }))
@@ -1098,6 +1099,17 @@ export function MyDataTab({
           )}
         </div>
       </SettingCard>
+
+      {/* Ghost Cursor Local Trajectories Audit & One-Click Wipe */}
+      <TrajectoryAuditCard
+        highlighted={highlightedSettingId === "data-trajectories"}
+        refreshSignal={refreshTick}
+        onOpenPath={(p) => void handleOpenPath(p)}
+        onCleared={() => {
+          setActionBanner("Wiped all Ghost Cursor trajectories.");
+          void loadOverview();
+        }}
+      />
 
       {/* Account-Gated Opt-In Trace Sharing & Scrubbed Export */}
       <Suspense fallback={null}>

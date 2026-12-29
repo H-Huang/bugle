@@ -4,6 +4,16 @@ fn default_true() -> bool {
     true
 }
 
+fn default_trajectory_retention_days() -> u32 {
+    14
+}
+
+fn default_trajectory_max_storage_mb() -> u32 {
+    200
+}
+
+pub const TRAJECTORY_SCHEMA_VERSION: u32 = 1;
+
 pub fn default_ghost_cursor_allowed_apps() -> Vec<String> {
     vec![
         "Orca".to_string(),
@@ -41,6 +51,36 @@ impl GhostCursorPacing {
     }
 }
 
+/// Local trajectory recording settings nested under [`GhostCursorSettings`].
+/// Completely inert whenever `GhostCursorSettings::enabled` is `false`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryRecordingSettings {
+    /// Master toggle for writing local v1 trajectory bundles (strictly `false` by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// When `true` (default), persist structured AX trees and diffs only (omit PNG crops).
+    #[serde(default = "default_true")]
+    pub ax_only: bool,
+    /// Retention TTL in days before older episodes are pruned (default 14).
+    #[serde(default = "default_trajectory_retention_days")]
+    pub retention_days: u32,
+    /// Maximum on-disk footprint in MB for `trajectories/` before FIFO pruning (default 200).
+    #[serde(default = "default_trajectory_max_storage_mb")]
+    pub max_storage_mb: u32,
+}
+
+impl Default for TrajectoryRecordingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ax_only: true,
+            retention_days: default_trajectory_retention_days(),
+            max_storage_mb: default_trajectory_max_storage_mb(),
+        }
+    }
+}
+
 /// Feature-gated settings for Ghost Cursor visual actions and sidecar lifecycle.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +100,9 @@ pub struct GhostCursorSettings {
     /// Explicitly allowlisted application names when `allowlist_only` is enabled.
     #[serde(default = "default_ghost_cursor_allowed_apps")]
     pub allowed_apps: Vec<String>,
+    /// Local privacy-gated trajectory recording settings (always inert when `enabled == false`).
+    #[serde(default)]
+    pub trajectory: TrajectoryRecordingSettings,
 }
 
 impl Default for GhostCursorSettings {
@@ -70,6 +113,7 @@ impl Default for GhostCursorSettings {
             preview_only: false,
             allowlist_only: true,
             allowed_apps: default_ghost_cursor_allowed_apps(),
+            trajectory: TrajectoryRecordingSettings::default(),
         }
     }
 }
@@ -408,6 +452,204 @@ pub struct GhostSidecarResponse {
     pub control: Option<GhostAxControl>,
 }
 
+/// Provenance source for a recorded v1 trajectory episode.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectorySource {
+    GhostCursorVoice,
+    GhostCursorMcp,
+    PassiveHuman,
+}
+
+/// Terminal outcome classification for a recorded v1 trajectory episode.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectoryOutcome {
+    ConfirmedSuccess,
+    NoOp,
+    HumanAbort,
+    HumanCorrection,
+    TargetMissing,
+    AxError,
+}
+
+/// Action primitive executed or attempted during a trajectory step.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectoryActionPrimitive {
+    AxPress,
+    FocusWindow,
+    TypeText,
+    PressKey,
+    Guide,
+}
+
+/// Optional adapter-provided workspace/thread provenance attached to a trajectory episode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryAdapterContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+/// Scrubbed, window-relative AX control persisted inside `step-XX-{pre,post}-ax.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryAxControl {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub relative_bounds: GhostRect,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub supports_press: bool,
+    #[serde(default)]
+    pub risky: bool,
+}
+
+/// Scrubbed, pruned interactive AX snapshot written to `step-XX-{pre,post}-ax.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryAxSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u32>,
+    pub app_name: String,
+    pub window_title: String,
+    pub window_bounds: GhostRect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_control: Option<TrajectoryAxControl>,
+    #[serde(default)]
+    pub controls: Vec<TrajectoryAxControl>,
+    #[serde(default)]
+    pub captured_at_ms: u64,
+}
+
+/// Action metadata captured for one step inside `episode.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryStepAction {
+    pub primitive: TrajectoryActionPrimitive,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_control_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
+    pub risk_tier: GhostControlRiskTier,
+    pub pacing: GhostCursorPacing,
+    #[serde(default)]
+    pub glide_ms: u64,
+    #[serde(default)]
+    pub anticipation_ms: u64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_reason: Option<GhostAbortReason>,
+}
+
+/// One aligned `(s_t, a_t, s_{t+1})` transition record inside `episode.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryStepRecord {
+    pub step_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_ax_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_ax_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_image_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_image_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_image_hash: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_image_hash: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_hash_delta: Option<u32>,
+    #[serde(default)]
+    pub settle_ms: u64,
+    pub action: TrajectoryStepAction,
+    pub diff: GhostAxDiff,
+}
+
+/// Top-level v1 trajectory bundle manifest persisted to `trajectories/<YYYY-MM-DD>/<episode-id>/episode.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryEpisode {
+    pub schema_version: u32,
+    pub episode_id: String,
+    pub ts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head: Option<String>,
+    pub source: TrajectorySource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    pub app: String,
+    pub window_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_context: Option<TrajectoryAdapterContext>,
+    #[serde(default = "default_true")]
+    pub ax_only: bool,
+    #[serde(default)]
+    pub steps: Vec<TrajectoryStepRecord>,
+    pub outcome: TrajectoryOutcome,
+}
+
+/// Per-outcome episode counts surfaced in My Data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryOutcomeCounts {
+    pub confirmed_success: u64,
+    pub no_op: u64,
+    pub human_abort: u64,
+    pub human_correction: u64,
+    pub target_missing: u64,
+    pub ax_error: u64,
+}
+
+/// Concise audit row for a recorded trajectory episode shown in My Data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryEpisodeSummary {
+    pub episode_id: String,
+    pub ts: String,
+    pub date_dir: String,
+    pub source: TrajectorySource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    pub app: String,
+    pub window_title: String,
+    pub outcome: TrajectoryOutcome,
+    pub step_count: usize,
+    pub has_screenshots: bool,
+    pub size_bytes: u64,
+    pub bundle_dir: String,
+}
+
+/// Aggregated local trajectory storage & audit summary returned to My Data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrajectoryRecorderStats {
+    pub storage_dir: String,
+    pub enabled: bool,
+    pub ax_only: bool,
+    pub retention_days: u32,
+    pub max_storage_mb: u32,
+    pub episode_count: u64,
+    pub total_bytes: u64,
+    pub screenshot_count: u64,
+    pub outcomes: TrajectoryOutcomeCounts,
+    #[serde(default)]
+    pub recent_episodes: Vec<TrajectoryEpisodeSummary>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +662,10 @@ mod tests {
         assert_eq!(settings.ghost_cursor.pacing, GhostCursorPacing::Balanced);
         assert!(!settings.ghost_cursor.preview_only);
         assert!(settings.ghost_cursor.allowlist_only);
+        assert!(!settings.ghost_cursor.trajectory.enabled);
+        assert!(settings.ghost_cursor.trajectory.ax_only);
+        assert_eq!(settings.ghost_cursor.trajectory.retention_days, 14);
+        assert_eq!(settings.ghost_cursor.trajectory.max_storage_mb, 200);
         assert!(settings
             .ghost_cursor
             .allowed_apps
@@ -431,6 +677,10 @@ mod tests {
         assert_eq!(json["ghostCursor"]["pacing"], "balanced");
         assert_eq!(json["ghostCursor"]["previewOnly"], false);
         assert_eq!(json["ghostCursor"]["allowlistOnly"], true);
+        assert_eq!(json["ghostCursor"]["trajectory"]["enabled"], false);
+        assert_eq!(json["ghostCursor"]["trajectory"]["axOnly"], true);
+        assert_eq!(json["ghostCursor"]["trajectory"]["retentionDays"], 14);
+        assert_eq!(json["ghostCursor"]["trajectory"]["maxStorageMb"], 200);
 
         // Legacy settings JSON without `ghostCursor` deserializes safely with `enabled: false`.
         let mut legacy = json.as_object().unwrap().clone();

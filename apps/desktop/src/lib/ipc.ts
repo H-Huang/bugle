@@ -71,6 +71,7 @@ import type {
   TraceExportPreview,
   TraceExportResult,
   TraceSharingConfig,
+  TrajectoryRecorderStats,
   WorkEpisodeDetail,
   WorkEpisodeRow,
   WorkEpisodeShareState,
@@ -437,6 +438,12 @@ export const api = {
   clearMyDataStore: (storeId: string) =>
     invoke<MyDataOverview>("clear_my_data_store", { storeId }),
   openMyDataPath: (path: string) => invoke<void>("open_my_data_path", { path }),
+  getTrajectoryRecorderStats: (args?: { limit?: number | null }) =>
+    invoke<TrajectoryRecorderStats>("get_trajectory_recorder_stats", {
+      limit: args?.limit ?? null,
+    }),
+  clearTrajectoryEpisodes: () =>
+    invoke<TrajectoryRecorderStats>("clear_trajectory_episodes"),
   getMyDataFrictionAnalytics: (args?: {
     sinceDays?: number | null;
     recentLimit?: number | null;

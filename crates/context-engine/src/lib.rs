@@ -3,6 +3,7 @@ pub mod memory;
 pub mod perf;
 pub mod privacy;
 pub mod routing;
+pub mod trajectory_recorder;
 pub mod triggers;
 
 pub use diff::{compute_added_lines, token_change_ratio, ChangeDetector};
@@ -33,6 +34,10 @@ pub use memory::{
     MCP_SLOW_CALL_ANALYTICS_THRESHOLD_MS,
 };
 pub use privacy::PrivacyGuard;
+pub use trajectory_recorder::{
+    trajectories_dir, RecordedTrajectoryBundle, TrajectoryCaptureBlock, TrajectoryEpisodeInput,
+    TrajectoryRecordResult, TrajectoryRecorder, TrajectoryStepInput,
+};
 pub use routing::context_router as router;
 pub use routing::context_router::{
     build_ollama_router_prompt, extract_workspace_project, is_coding_agent_input_window,

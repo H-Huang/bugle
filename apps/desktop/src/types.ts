@@ -804,12 +804,70 @@ export interface ThreadCatchupCard {
 
 export type GhostCursorPacing = "cautious" | "balanced" | "fast";
 
+export interface TrajectoryRecordingSettings {
+  enabled: boolean;
+  axOnly: boolean;
+  retentionDays: number;
+  maxStorageMb: number;
+}
+
 export interface GhostCursorSettings {
   enabled: boolean;
   pacing: GhostCursorPacing;
   previewOnly: boolean;
   allowlistOnly: boolean;
   allowedApps: string[];
+  trajectory?: TrajectoryRecordingSettings;
+}
+
+export type TrajectorySource =
+  | "ghost_cursor_voice"
+  | "ghost_cursor_mcp"
+  | "passive_human";
+
+export type TrajectoryOutcome =
+  | "confirmed_success"
+  | "no_op"
+  | "human_abort"
+  | "human_correction"
+  | "target_missing"
+  | "ax_error";
+
+export interface TrajectoryOutcomeCounts {
+  confirmedSuccess: number;
+  noOp: number;
+  humanAbort: number;
+  humanCorrection: number;
+  targetMissing: number;
+  axError: number;
+}
+
+export interface TrajectoryEpisodeSummary {
+  episodeId: string;
+  ts: string;
+  dateDir: string;
+  source: TrajectorySource;
+  intent?: string | null;
+  app: string;
+  windowTitle: string;
+  outcome: TrajectoryOutcome;
+  stepCount: number;
+  hasScreenshots: boolean;
+  sizeBytes: number;
+  bundleDir: string;
+}
+
+export interface TrajectoryRecorderStats {
+  storageDir: string;
+  enabled: boolean;
+  axOnly: boolean;
+  retentionDays: number;
+  maxStorageMb: number;
+  episodeCount: number;
+  totalBytes: number;
+  screenshotCount: number;
+  outcomes: TrajectoryOutcomeCounts;
+  recentEpisodes: TrajectoryEpisodeSummary[];
 }
 
 export interface AppResourceUsage {

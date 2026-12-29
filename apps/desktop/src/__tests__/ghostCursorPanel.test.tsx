@@ -79,4 +79,89 @@ describe("GhostCursorPanel", () => {
       screen.queryByLabelText(/Ghost Cursor allowed apps/i)
     ).not.toBeInTheDocument();
   });
+
+  it("exposes trajectory recording controls with AX-only default and retention/cap selectors", () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <GhostCursorPanel
+        value={{ ...DEFAULT_GHOST_CURSOR_SETTINGS, enabled: true }}
+        onChange={onChange}
+      />
+    );
+
+    const recordToggle = screen.getByRole("switch", {
+      name: /Record local action trajectories/i,
+    });
+    expect(recordToggle).toHaveAttribute("aria-checked", "false");
+    expect(
+      screen.queryByRole("switch", { name: /AX-only trajectory capture/i })
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(recordToggle);
+    expect(onChange).toHaveBeenCalledWith({
+      trajectory: {
+        enabled: true,
+        axOnly: true,
+        retentionDays: 14,
+        maxStorageMb: 200,
+      },
+    });
+
+    rerender(
+      <GhostCursorPanel
+        value={{
+          ...DEFAULT_GHOST_CURSOR_SETTINGS,
+          enabled: true,
+          trajectory: {
+            enabled: true,
+            axOnly: true,
+            retentionDays: 14,
+            maxStorageMb: 200,
+          },
+        }}
+        onChange={onChange}
+      />
+    );
+
+    const axOnlyToggle = screen.getByRole("switch", {
+      name: /AX-only trajectory capture/i,
+    });
+    expect(axOnlyToggle).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(axOnlyToggle);
+    expect(onChange).toHaveBeenCalledWith({
+      trajectory: {
+        enabled: true,
+        axOnly: false,
+        retentionDays: 14,
+        maxStorageMb: 200,
+      },
+    });
+
+    fireEvent.change(
+      screen.getByRole("combobox", { name: /Trajectory retention days/i }),
+      { target: { value: "30" } }
+    );
+    expect(onChange).toHaveBeenCalledWith({
+      trajectory: {
+        enabled: true,
+        axOnly: true,
+        retentionDays: 30,
+        maxStorageMb: 200,
+      },
+    });
+
+    fireEvent.change(
+      screen.getByRole("combobox", { name: /Trajectory max storage MB/i }),
+      { target: { value: "500" } }
+    );
+    expect(onChange).toHaveBeenCalledWith({
+      trajectory: {
+        enabled: true,
+        axOnly: true,
+        retentionDays: 14,
+        maxStorageMb: 500,
+      },
+    });
+  });
 });
