@@ -52,7 +52,7 @@ pub(crate) use desktop_core::text_helpers::{
     normalize_base_segment_id, recent_dictation_hint_from_cards,
     replace_excerpt_in_text, resolve_call_inspect_lens, resolve_preset,
     resolve_vad_call_session_id, resolve_voice_start_target,
-    should_abort_mic_on_call_mode_start, should_trigger_ask_keyword_submit,
+    should_trigger_ask_keyword_submit,
     should_use_record_qa_prompt, AskKeywordStripOutcome, CallInspectLensSpec,
     LiveContextTransition, MediaSourceScope, PttPressAction,
 };

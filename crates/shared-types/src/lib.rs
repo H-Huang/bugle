@@ -580,6 +580,16 @@ pub enum AlwaysOnVoiceScope {
     AiAndCodingAppsOnly,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AlwaysOnPauseReason {
+    TranscriptMic,
+    ActiveMeeting,
+    PrivacyGuard,
+    RoomConversation,
+    AwayFromKeyboard,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AlwaysOnVoiceStatus {
@@ -587,6 +597,8 @@ pub struct AlwaysOnVoiceStatus {
     pub muted: bool,
     pub armed: bool,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<AlwaysOnPauseReason>,
     pub reason: String,
 }
 
@@ -639,9 +651,9 @@ pub struct SttConfig {
     /// Opt-in confidence-gated LLM polish using screen context and past user Fix examples on low-confidence passes.
     #[serde(default)]
     pub smart_polish: bool,
-    /// Automatically enable the user's microphone ("You") when entering Record Mode.
-    /// Defaults to `false` so opening the Transcript drawer outside a meeting stays system-audio
-    /// only and never pauses Always-On Voice Type; detected meetings still auto-capture the mic.
+    /// Legacy setting retained for backward-compatible `settings.json` deserialization.
+    /// Opening the Transcript drawer outside a meeting stays system-audio only; detected meetings
+    /// automatically capture the user's mic via `sync_meeting_auto_mic`.
     #[serde(default)]
     pub call_mic_default_on: bool,
     /// Enable configurable hands-free wake word (default `"bugle"`) to address Ask HUD directly

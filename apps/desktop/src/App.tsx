@@ -41,7 +41,11 @@ import {
 import { HudCardItem } from "./cards/HudCardItem";
 import { AutoSendRing } from "./components/AutoSendRing";
 import { AttentionQueueDrawer } from "./tools/AttentionQueueDrawer";
-import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
+import {
+  DashcamHeader,
+  DashcamToolRail,
+  deriveVoiceMicUiState,
+} from "./dashcam/DashcamHeader";
 import { setAudioLevel } from "./lib/audioLevelStore";
 import { getContextPalette } from "./lib/contextColor";
 import { formatShortTime, useTransientFlag } from "./lib/hooks";
@@ -4025,14 +4029,10 @@ export default function App() {
     onToggleAutoNext: () =>
       void handleSetAutoNextForApp(!(attentionQueue.flowAutoAdvance ?? true)),
     onToggleVoiceMuteOrPtt: () => {
-      if (
-        alwaysOnVoice?.enabled &&
-        !alwaysOnVoice.muted &&
-        (callMicActive ||
-          Boolean(alwaysOnVoice.reason?.toLowerCase().includes("transcript mic")))
-      ) {
+      const micUi = deriveVoiceMicUiState(alwaysOnVoice, voiceState, callMicActive);
+      if (micUi.pausedForTranscriptMic) {
         void handleReclaimVoiceMic();
-      } else if (alwaysOnVoice?.enabled) {
+      } else if (micUi.alwaysOn) {
         void handleToggleAlwaysOnMute();
       } else {
         void handleToggleVoice();
@@ -5568,6 +5568,9 @@ export default function App() {
                       active={transcriptOpen}
                       expandToFill={transcriptOpen && !onboardingActive}
                       micActive={callMicActive}
+                      alwaysOnVoiceActive={Boolean(
+                        alwaysOnVoice?.enabled && !alwaysOnVoice.muted
+                      )}
                       autoAnswer={callAutoAnswer}
                       message={callMessage}
                       recordingContext={

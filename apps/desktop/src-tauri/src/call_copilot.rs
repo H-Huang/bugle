@@ -1924,15 +1924,17 @@ pub(crate) async fn drain_call_mic_before_disable(state: &AppState) {
     state.audio.set_external_sys_rms(0.0);
 }
 
-pub(crate) async fn set_call_mode_unlocked(state: &AppState, enabled: bool) -> Result<bool, String> {
-    set_call_mode_unlocked_with_mic_policy(state, enabled, false).await
+/// Drains any in-progress call-mic VAD sentence, disables `call_mic_active`, restores the
+/// effective OS mic VAD state for Always-On Voice Type, and clears the user interim caption.
+/// Caller must hold `state.mode_lock`.
+async fn disable_call_mic_locked(state: &AppState) -> Result<(), String> {
+    drain_call_mic_before_disable(state).await;
+    let res = crate::always_on_voice::sync_effective_mic_vad(state).await;
+    emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+    res
 }
 
-pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
-    state: &AppState,
-    enabled: bool,
-    allow_auto_mic: bool,
-) -> Result<bool, String> {
+pub(crate) async fn set_call_mode_unlocked(state: &AppState, enabled: bool) -> Result<bool, String> {
     if !enabled {
         let keep_dashcam_bg = {
             let cfg = &state.settings.read().dashcam;
@@ -1940,31 +1942,15 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
         };
         let was_active = state.call_mode_active.swap(false, Ordering::SeqCst);
         let was_mic = state.call_mic_active.load(Ordering::SeqCst);
-        state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
+        let preserve_meeting_auto_mic =
+            keep_dashcam_bg && state.meeting_auto_mic_active.load(Ordering::SeqCst);
+        if !preserve_meeting_auto_mic {
+            state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
+        }
         state.cancel_call_inspect_internal();
 
-        if was_mic {
-            drain_call_mic_before_disable(state).await;
-            let (enable_vad, always_on, vad_threshold) = {
-                let s = state.settings.read();
-                (
-                    s.stt.enable_vad,
-                    s.stt.always_on_voice_type,
-                    s.stt.vad_threshold,
-                )
-            };
-            let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
-                enable_vad,
-                always_on,
-                state.always_on_voice_muted.load(Ordering::Relaxed),
-                false,
-            );
-            let audio = state.audio.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                audio.configure_vad(effective_vad, vad_threshold)
-            })
-            .await;
-            emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+        if was_mic && !preserve_meeting_auto_mic {
+            let _ = disable_call_mic_locked(state).await;
         }
 
         if keep_dashcam_bg && (was_active || state.sys_audio.is_active()) {
@@ -2068,33 +2054,6 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
     }
 
     let stt_cfg = state.settings.read().stt.clone();
-    let already_mic = state.call_mic_active.load(Ordering::SeqCst);
-    let will_take_mic = (allow_auto_mic && already_mic)
-        || should_abort_mic_on_call_mode_start(allow_auto_mic, stt_cfg.call_mic_default_on);
-
-    if will_take_mic && !already_mic {
-        abort_active_mic_dictation_for_call(state).await;
-    }
-
-    // Auto-enable the user's mic ("You") BEFORE starting the system audio tap so macOS CoreAudio
-    // initializes the physical input device prior to creating a Process Tap aggregate device.
-    // If mic access is unavailable, degrade gracefully to system-audio-only without failing Record Mode.
-    let mut mic_started = already_mic && allow_auto_mic;
-    if will_take_mic && !already_mic {
-        let audio = state.audio.clone();
-        let vad_threshold = stt_cfg.vad_threshold;
-        match tokio::task::spawn_blocking(move || audio.configure_vad(true, vad_threshold)).await {
-            Ok(Ok(())) => {
-                mic_started = true;
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(%err, "failed to auto-enable You mic on Record Mode start; continuing with system audio");
-            }
-            Err(err) => {
-                tracing::warn!(%err, "call mic worker error on Record Mode start; continuing with system audio");
-            }
-        }
-    }
 
     // Reuse an already-running background Dashcam system-audio tap seamlessly (zero CoreAudio
     // restart glitch), otherwise start a fresh system audio capture stream.
@@ -2106,20 +2065,6 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
             .await
             .map_err(|e| format!("call audio worker error: {e}"))?;
         if let Err(err) = start_res {
-            if mic_started {
-                let audio = state.audio.clone();
-                let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
-                    stt_cfg.enable_vad,
-                    stt_cfg.always_on_voice_type,
-                    state.always_on_voice_muted.load(Ordering::Relaxed),
-                    false,
-                );
-                let vad_threshold = stt_cfg.vad_threshold;
-                let _ = tokio::task::spawn_blocking(move || {
-                    audio.configure_vad(effective_vad, vad_threshold)
-                })
-                .await;
-            }
             let msg = format!("Call audio failed: {err}");
             emit_call_state(state, 0.0, Some(msg.clone()));
             return Err(msg);
@@ -2130,13 +2075,8 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
         state.call_session.lock().begin_session();
     }
 
-    let final_mic = if allow_auto_mic {
-        mic_started
-    } else {
-        already_mic
-    };
+    let final_mic = state.call_mic_active.load(Ordering::SeqCst);
     state.call_mode_active.store(true, Ordering::SeqCst);
-    state.call_mic_active.store(final_mic, Ordering::SeqCst);
     state.call_words_since_ai.store(0, Ordering::Relaxed);
     emit_call_state(
         state,
@@ -2210,27 +2150,7 @@ pub(crate) async fn stop_dashcam_background_audio_internal(state: &AppState) {
     if state.meeting_auto_mic_active.swap(false, Ordering::SeqCst)
         && state.call_mic_active.load(Ordering::SeqCst)
     {
-        drain_call_mic_before_disable(state).await;
-        let (enable_vad, always_on, vad_threshold) = {
-            let s = state.settings.read();
-            (
-                s.stt.enable_vad,
-                s.stt.always_on_voice_type,
-                s.stt.vad_threshold,
-            )
-        };
-        let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
-            enable_vad,
-            always_on,
-            state.always_on_voice_muted.load(Ordering::Relaxed),
-            false,
-        );
-        let audio = state.audio.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            audio.configure_vad(effective_vad, vad_threshold)
-        })
-        .await;
-        emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+        let _ = disable_call_mic_locked(state).await;
         crate::always_on_voice::emit_always_on_voice_status(state);
     }
     let draining_session = state.call_session.lock().begin_drain();
@@ -2382,17 +2302,21 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
     }
 }
 
+async fn sync_meeting_mic_if_detected(state: &AppState) {
+    let detected =
+        context_engine::detect_active_meeting_from_activity(&state.computer_activity.read());
+    if detected.is_some() {
+        sync_meeting_auto_mic(state, detected.as_deref()).await;
+    }
+}
+
 pub(crate) async fn set_call_mode_internal(state: &AppState, enabled: bool) -> Result<bool, String> {
     let active = {
         let _mode_guard = state.mode_lock.lock().await;
         set_call_mode_unlocked(state, enabled).await?
     };
     if active {
-        let detected =
-            context_engine::detect_active_meeting_from_activity(&state.computer_activity.read());
-        if detected.is_some() {
-            sync_meeting_auto_mic(state, detected.as_deref()).await;
-        }
+        sync_meeting_mic_if_detected(state).await;
     }
     let _ = crate::dashcam::emit_dashcam_status_async(state).await;
     Ok(active)
@@ -2412,11 +2336,7 @@ pub(crate) async fn switch_hud_mode_internal(state: &AppState, mode: &str) -> Re
             });
             settings
         };
-        let detected =
-            context_engine::detect_active_meeting_from_activity(&state.computer_activity.read());
-        if detected.is_some() {
-            sync_meeting_auto_mic(state, detected.as_deref()).await;
-        }
+        sync_meeting_mic_if_detected(state).await;
         return Ok(settings);
     }
 
@@ -2465,123 +2385,35 @@ pub(crate) async fn switch_hud_mode_internal(state: &AppState, mode: &str) -> Re
     }
 }
 
-pub(crate) async fn disable_call_mic_internal(
-    state: &AppState,
-) -> Result<shared_types::AlwaysOnVoiceStatus, String> {
-    let _mode_guard = state.mode_lock.lock().await;
-    if state.call_mic_active.load(Ordering::SeqCst) {
-        drain_call_mic_before_disable(state).await;
-        let (vad_threshold, enable_global_vad, always_on_voice) = {
-            let s = state.settings.read();
-            (
-                s.stt.vad_threshold,
-                s.stt.enable_vad,
-                s.stt.always_on_voice_type,
-            )
-        };
-        let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
-            enable_global_vad,
-            always_on_voice,
-            state.always_on_voice_muted.load(Ordering::Relaxed),
-            false,
-        );
-        let audio = state.audio.clone();
-        tokio::task::spawn_blocking(move || audio.configure_vad(effective_vad, vad_threshold))
-            .await
-            .map_err(|e| format!("audio worker error: {e}"))?
-            .map_err(|e| e.to_string())?;
-        let in_detected_meeting =
-            context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
-                .is_some();
-        state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
-        state
-            .meeting_mic_user_muted
-            .store(in_detected_meeting, Ordering::SeqCst);
-        emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
-        emit_call_state(
-            state,
-            state.sys_audio.current_level(),
-            Some("Listening to call audio only (Them)".to_string()),
-        );
+async fn apply_call_mic_locked(state: &AppState, next: bool) -> Result<bool, String> {
+    if next && !state.call_mode_active.load(Ordering::SeqCst) {
+        // Composable Mic tool: automatically spin up the transcript session so enabling
+        // "You" mic works anytime without needing to switch into a legacy mode first.
+        set_call_mode_unlocked(state, true).await?;
     }
-    Ok(crate::always_on_voice::emit_always_on_voice_status(state))
-}
-
-pub(crate) async fn set_call_mic_active_internal(
-    state: &AppState,
-    enabled: bool,
-) -> Result<bool, String> {
-    if !enabled {
-        disable_call_mic_internal(state).await?;
-        return Ok(false);
+    let current = state.call_mic_active.load(Ordering::SeqCst);
+    if next == current {
+        crate::always_on_voice::emit_always_on_voice_status(state);
+        return Ok(current);
     }
-    if state.call_mic_active.load(Ordering::SeqCst) {
-        return Ok(true);
-    }
-    toggle_call_mic_internal(state).await
-}
-
-pub(crate) async fn toggle_call_mic_internal(state: &AppState) -> Result<bool, String> {
-    let _mode_guard = state.mode_lock.lock().await;
-    if !state.call_mode_active.load(Ordering::SeqCst) {
-        // Composable Mic tool: automatically spin up the transcript session (without forcing mic yet)
-        // so clicking Mic works anytime without needing to switch into a legacy mode first.
-        set_call_mode_unlocked_with_mic_policy(state, true, false).await?;
-    }
-    let next = !state.call_mic_active.load(Ordering::SeqCst);
-    if next {
-        abort_active_mic_dictation_for_call(state).await;
-    }
-    let (vad_threshold, enable_global_vad, always_on_voice) = {
-        let s = state.settings.read();
-        (
-            s.stt.vad_threshold,
-            s.stt.enable_vad,
-            s.stt.always_on_voice_type,
-        )
-    };
-    let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
-        enable_global_vad,
-        always_on_voice,
-        state.always_on_voice_muted.load(Ordering::Relaxed),
-        next,
-    );
-    if !next {
-        // Flush any in-progress spoken sentence before muting `You` mic, keeping its drained
-        // epoch watermarked so `spawn_vad_consumer` never leaks it into Input/Ask mode.
-        drain_call_mic_before_disable(state).await;
-    }
-    let audio = state.audio.clone();
-    tokio::task::spawn_blocking(move || audio.configure_vad(effective_vad, vad_threshold))
-        .await
-        .map_err(|e| format!("audio worker error: {e}"))?
-        .map_err(|e| e.to_string())?;
     let in_detected_meeting =
         context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
             .is_some();
-    state.call_mic_active.store(next, Ordering::SeqCst);
-    // Explicit user toggle supersedes automatic meeting mic management for this meeting.
+    if next {
+        abort_active_mic_dictation_for_call(state).await;
+        state.call_mic_active.store(true, Ordering::SeqCst);
+        if let Err(err) = crate::always_on_voice::sync_effective_mic_vad(state).await {
+            state.call_mic_active.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+    } else {
+        disable_call_mic_locked(state).await?;
+    }
+    // Explicit user action supersedes automatic meeting mic management for this meeting.
     state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
     state
         .meeting_mic_user_muted
         .store(in_detected_meeting && !next, Ordering::SeqCst);
-    // Persist the user's mic preference so future Record Mode sessions remember it, except when
-    // muting mid-meeting (one-off mute during a call shouldn't permanently disable "You" capture
-    // for all future meetings).
-    if should_persist_call_mic_default_on(next, in_detected_meeting) {
-        let to_save = {
-            let mut s = state.settings.write();
-            s.stt.call_mic_default_on = next;
-            s.clone()
-        };
-        let _ = state
-            .events_tx
-            .send(HudEvent::SettingsUpdated(Box::new(to_save)));
-        spawn_save_settings(state.settings.clone());
-    }
-    if !next {
-        emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
-    }
     emit_call_state(
         state,
         state.sys_audio.current_level(),
@@ -2593,6 +2425,30 @@ pub(crate) async fn toggle_call_mic_internal(state: &AppState) -> Result<bool, S
     );
     crate::always_on_voice::emit_always_on_voice_status(state);
     Ok(next)
+}
+
+pub(crate) async fn disable_call_mic_internal(
+    state: &AppState,
+) -> Result<shared_types::AlwaysOnVoiceStatus, String> {
+    let _mode_guard = state.mode_lock.lock().await;
+    apply_call_mic_locked(state, false).await?;
+    Ok(crate::always_on_voice::compute_always_on_voice_status(
+        state, None,
+    ))
+}
+
+pub(crate) async fn set_call_mic_active_internal(
+    state: &AppState,
+    enabled: bool,
+) -> Result<bool, String> {
+    let _mode_guard = state.mode_lock.lock().await;
+    apply_call_mic_locked(state, enabled).await
+}
+
+pub(crate) async fn toggle_call_mic_internal(state: &AppState) -> Result<bool, String> {
+    let _mode_guard = state.mode_lock.lock().await;
+    let next = !state.call_mic_active.load(Ordering::SeqCst);
+    apply_call_mic_locked(state, next).await
 }
 
 /// Returns `true` when at least one remote diarizer cluster is still unnamed (or no remote
@@ -2628,10 +2484,6 @@ pub(crate) fn should_auto_enable_meeting_mic(
         && !mic_startup_deferred
 }
 
-pub(crate) fn should_persist_call_mic_default_on(next: bool, in_detected_meeting: bool) -> bool {
-    next || !in_detected_meeting
-}
-
 /// Automatically arms/disarms `call_mic_active` ("You") whenever a live video/audio meeting is
 /// detected alongside an active system-audio capture session (foreground Record Mode or passive
 /// Dashcam), so the user's own voice is captured alongside remote participants without requiring
@@ -2647,27 +2499,7 @@ pub(crate) async fn sync_meeting_auto_mic(state: &AppState, meeting_app: Option<
         if state.meeting_auto_mic_active.swap(false, Ordering::SeqCst)
             && state.call_mic_active.load(Ordering::SeqCst)
         {
-            drain_call_mic_before_disable(state).await;
-            let (enable_vad, always_on, vad_threshold) = {
-                let s = state.settings.read();
-                (
-                    s.stt.enable_vad,
-                    s.stt.always_on_voice_type,
-                    s.stt.vad_threshold,
-                )
-            };
-            let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
-                enable_vad,
-                always_on,
-                state.always_on_voice_muted.load(Ordering::Relaxed),
-                false,
-            );
-            let audio = state.audio.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                audio.configure_vad(effective_vad, vad_threshold)
-            })
-            .await;
-            emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+            let _ = disable_call_mic_locked(state).await;
             emit_call_state(state, state.sys_audio.current_level(), None);
             crate::always_on_voice::emit_always_on_voice_status(state);
             tracing::info!("disarmed auto-started meeting mic capture after meeting ended");
@@ -2696,25 +2528,7 @@ pub(crate) async fn sync_meeting_auto_mic(state: &AppState, meeting_app: Option<
         if state.meeting_auto_mic_active.swap(false, Ordering::SeqCst)
             && state.call_mic_active.load(Ordering::SeqCst)
         {
-            drain_call_mic_before_disable(state).await;
-            let (enable_vad, always_on, threshold) = {
-                let s = state.settings.read();
-                (
-                    s.stt.enable_vad,
-                    s.stt.always_on_voice_type,
-                    s.stt.vad_threshold,
-                )
-            };
-            let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
-                enable_vad,
-                always_on,
-                state.always_on_voice_muted.load(Ordering::Relaxed),
-                false,
-            );
-            let audio = state.audio.clone();
-            let _ = tokio::task::spawn_blocking(move || audio.configure_vad(effective_vad, threshold))
-                .await;
-            emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+            let _ = disable_call_mic_locked(state).await;
             emit_call_state(state, state.sys_audio.current_level(), None);
             crate::always_on_voice::emit_always_on_voice_status(state);
         }
@@ -2814,7 +2628,7 @@ mod egress_tests {
 
     #[test]
     fn meeting_auto_mic_policy_guards_privacy_mute_and_onboarding() {
-        use super::{should_auto_enable_meeting_mic, should_persist_call_mic_default_on};
+        use super::should_auto_enable_meeting_mic;
 
         // Active meeting + local system audio -> auto-enable You mic.
         assert!(should_auto_enable_meeting_mic(
@@ -2847,11 +2661,5 @@ mod egress_tests {
         assert!(!should_auto_enable_meeting_mic(
             true, true, false, false, false, false, false, true
         ));
-
-        // Muting mid-meeting should NOT permanently clobber `call_mic_default_on` for future meetings.
-        assert!(!should_persist_call_mic_default_on(false, true));
-        assert!(should_persist_call_mic_default_on(true, true));
-        assert!(should_persist_call_mic_default_on(false, false));
-        assert!(should_persist_call_mic_default_on(true, false));
     }
 }

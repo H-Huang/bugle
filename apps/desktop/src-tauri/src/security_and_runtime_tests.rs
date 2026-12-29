@@ -769,18 +769,22 @@ async fn disable_call_mic_reclaims_mic_for_always_on_without_muting() {
         ..Default::default()
     });
 
-    // While Transcript "You" mic is active, Always-On Voice Type reports Paused.
+    // While Transcript "You" mic is active, Always-On Voice Type reports structured Paused state.
     state.call_mic_active.store(true, Ordering::SeqCst);
     state.meeting_auto_mic_active.store(true, Ordering::SeqCst);
     let paused = crate::always_on_voice::compute_always_on_voice_status(&state, None);
     assert!(paused.enabled);
     assert!(!paused.muted);
     assert!(!paused.armed);
+    assert_eq!(
+        paused.pause_reason,
+        Some(shared_types::AlwaysOnPauseReason::TranscriptMic)
+    );
     assert_eq!(paused.reason, "Paused · Transcript mic active");
 
-    // Reclaiming the mic disables call_mic_active, clears meeting_auto_mic_active,
-    // and keeps Always-On unmuted (armed for Antigravity).
-    let reclaimed = crate::disable_call_mic_internal(&state)
+    // Reclaiming the mic via toggle_always_on_voice_mute_internal disables call_mic_active,
+    // clears meeting_auto_mic_active, and keeps Always-On unmuted (armed for Antigravity).
+    let reclaimed = crate::always_on_voice::toggle_always_on_voice_mute_internal(&state)
         .await
         .expect("reclaim call mic");
     assert!(!state.call_mic_active.load(Ordering::SeqCst));
@@ -788,5 +792,6 @@ async fn disable_call_mic_reclaims_mic_for_always_on_without_muting() {
     assert!(!state.always_on_voice_muted.load(Ordering::SeqCst));
     assert!(!reclaimed.muted);
     assert!(reclaimed.armed);
+    assert_eq!(reclaimed.pause_reason, None);
     assert_eq!(reclaimed.reason, "Armed · Antigravity");
 }

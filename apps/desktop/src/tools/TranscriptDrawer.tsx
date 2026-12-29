@@ -161,6 +161,7 @@ interface Props {
   /** When true (no answer cards below), expands the transcript viewport to fill the main HUD area. */
   expandToFill?: boolean;
   micActive: boolean;
+  alwaysOnVoiceActive?: boolean;
   autoAnswer: boolean;
   message: string | null;
   recordingContext?: string | null;
@@ -948,6 +949,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   active,
   expandToFill = false,
   micActive,
+  alwaysOnVoiceActive = false,
   autoAnswer,
   message,
   recordingContext,
@@ -2469,8 +2471,12 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             }`}
             title={
               micActive
-                ? "Transcribing your mic (You) — Always-On Voice Type is paused while enabled. Click to turn off."
-                : "Also transcribe your mic (You) — pauses Always-On Voice Type while enabled"
+                ? alwaysOnVoiceActive
+                  ? "Transcribing your mic (You) — Always-On Voice Type is paused while enabled. Click to turn off."
+                  : "Transcribing your mic (You) — click to turn off"
+                : alwaysOnVoiceActive
+                  ? "Also transcribe your mic (You) — pauses Always-On Voice Type while enabled"
+                  : "Also transcribe your mic (You)"
             }
           >
             {micActive ? (
@@ -2609,7 +2615,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             </div>
           )}
 
-          {micActive && (
+          {micActive && alwaysOnVoiceActive && (
             <div
               data-testid="transcript-mic-paused-banner"
               className="mt-1 flex shrink-0 items-center justify-between gap-2 rounded-md border border-amber-400/35 bg-amber-500/12 px-2 py-1 text-[10px] text-amber-100"

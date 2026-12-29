@@ -1490,41 +1490,15 @@ pub(crate) fn register_all_hotkeys(app: &AppHandle, state: AppState) {
                     PttPressAction::ToggleAlwaysOnMute => {
                         let st_mute = st.clone();
                         tauri::async_runtime::spawn(async move {
-                            let currently_muted =
-                                st_mute.always_on_voice_muted.load(Ordering::Relaxed);
-                            if !currently_muted && st_mute.call_mic_active.load(Ordering::Relaxed) {
-                                // Pressing ⌥Space while Voice Type is paused by the Transcript
-                                // "You" mic reclaims the mic immediately instead of muting.
-                                if let Err(err) = crate::disable_call_mic_internal(&st_mute).await {
-                                    tracing::warn!(
-                                        %err,
-                                        "⌥Space failed to reclaim mic from transcript"
-                                    );
-                                }
-                                return;
-                            }
-                            if !currently_muted
-                                && crate::always_on_voice::is_room_conversation_cooldown_active(
-                                    &st_mute,
-                                    None,
-                                )
-                            {
-                                // Pressing ⌥Space while paused for a room conversation immediately
-                                // resumes Always-On instead of muting it.
-                                crate::always_on_voice::clear_room_conversation_cooldown(&st_mute);
-                                crate::always_on_voice::emit_always_on_voice_status(&st_mute);
-                                return;
-                            }
-                            let next = !currently_muted;
                             if let Err(err) =
-                                crate::always_on_voice::set_always_on_voice_muted_internal(
-                                    &st_mute, next,
+                                crate::always_on_voice::toggle_always_on_voice_mute_internal(
+                                    &st_mute,
                                 )
                                 .await
                             {
                                 tracing::warn!(
                                     %err,
-                                    "⌥Space always-on voice mute toggle failed"
+                                    "⌥Space always-on voice mute/reclaim toggle failed"
                                 );
                             }
                         });

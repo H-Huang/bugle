@@ -224,11 +224,19 @@ export type DictationAutoSubmitMode = "timed" | "switchOnly";
 
 export type AlwaysOnVoiceScope = "allEditableInputs" | "aiAndCodingAppsOnly";
 
+export type AlwaysOnPauseReason =
+  | "transcriptMic"
+  | "activeMeeting"
+  | "privacyGuard"
+  | "roomConversation"
+  | "awayFromKeyboard";
+
 export interface AlwaysOnVoiceStatus {
   enabled: boolean;
   muted: boolean;
   armed: boolean;
   active: boolean;
+  pauseReason?: AlwaysOnPauseReason | null;
   reason: string;
 }
 

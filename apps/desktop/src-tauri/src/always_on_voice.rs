@@ -22,8 +22,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use perception::{inspect_focused_element_editable, inspect_focused_window_basic};
 use shared_types::{
-    ActiveWindowInfo, AlwaysOnVoiceScope, AlwaysOnVoiceStatus, HudCardStatus, HudEvent,
-    SttProviderKind, VoiceState,
+    ActiveWindowInfo, AlwaysOnPauseReason, AlwaysOnVoiceScope, AlwaysOnVoiceStatus, HudCardStatus,
+    HudEvent, SttProviderKind, VoiceState,
 };
 use tauri::State;
 
@@ -271,19 +271,25 @@ pub struct AlwaysOnEligibilityInput<'a> {
 }
 
 /// Pure eligibility gate deciding whether Always-On Voice Type is currently armed for the
-/// focused window & element. Returns `(armed, human_reason)`.
-pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>) -> (bool, String) {
+/// focused window & element. Returns `(armed, pause_reason, human_reason)`.
+pub fn evaluate_always_on_voice_eligibility_detailed(
+    input: &AlwaysOnEligibilityInput<'_>,
+) -> (bool, Option<AlwaysOnPauseReason>, String) {
     if !input.enabled {
-        return (false, "Always-On off".to_string());
+        return (false, None, "Always-On off".to_string());
     }
     if input.muted {
-        return (false, "Muted".to_string());
+        return (false, None, "Muted".to_string());
     }
     if !input.provider_supported {
-        return (false, "Requires Local Whisper".to_string());
+        return (false, None, "Requires Local Whisper".to_string());
     }
     if input.call_mic_active {
-        return (false, "Paused · Transcript mic active".to_string());
+        return (
+            false,
+            Some(AlwaysOnPauseReason::TranscriptMic),
+            "Paused · Transcript mic active".to_string(),
+        );
     }
     if input.active_meeting_context {
         let hint = if cfg!(target_os = "macos") {
@@ -291,16 +297,24 @@ pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>
         } else {
             "Paused · Active meeting (Alt+Space to talk)"
         };
-        return (false, hint.to_string());
+        return (
+            false,
+            Some(AlwaysOnPauseReason::ActiveMeeting),
+            hint.to_string(),
+        );
     }
     if input.anchor_pill_dictating {
-        return (false, "Anchor Pill dictating".to_string());
+        return (false, None, "Anchor Pill dictating".to_string());
     }
     if input.prompt_bar_dictating {
-        return (false, "Ask HUD dictating".to_string());
+        return (false, None, "Ask HUD dictating".to_string());
     }
     if input.window_redacted {
-        return (false, "Paused · Privacy Guard".to_string());
+        return (
+            false,
+            Some(AlwaysOnPauseReason::PrivacyGuard),
+            "Paused · Privacy Guard".to_string(),
+        );
     }
     if input.room_conversation_cooldown {
         let hint = if cfg!(target_os = "macos") {
@@ -308,26 +322,34 @@ pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>
         } else {
             "Paused · Room conversation (click or Alt+Space)"
         };
-        return (false, hint.to_string());
+        return (
+            false,
+            Some(AlwaysOnPauseReason::RoomConversation),
+            hint.to_string(),
+        );
     }
     if input.afk_disarm_secs > 0.0
         && input
             .user_idle_secs
             .is_some_and(|idle| idle >= input.afk_disarm_secs)
     {
-        return (false, "Paused · Away from keyboard".to_string());
+        return (
+            false,
+            Some(AlwaysOnPauseReason::AwayFromKeyboard),
+            "Paused · Away from keyboard".to_string(),
+        );
     }
     if input.hud_focused {
         if input.prompt_bar_focused {
-            return (true, "Armed · Ask HUD".to_string());
+            return (true, None, "Armed · Ask HUD".to_string());
         }
-        return (false, "Standby · HUD focused".to_string());
+        return (false, None, "Standby · HUD focused".to_string());
     }
     if !input.dictate_ready {
-        return (false, "Standby · App set to Ask HUD".to_string());
+        return (false, None, "Standby · App set to Ask HUD".to_string());
     }
     if input.focused_element_editable != Some(true) {
-        return (false, "Standby · Focus a text input".to_string());
+        return (false, None, "Standby · Focus a text input".to_string());
     }
     if input.scope == AlwaysOnVoiceScope::AiAndCodingAppsOnly {
         let eligible = match input.adapter_always_on_eligible {
@@ -340,17 +362,24 @@ pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>
             ),
         };
         if !eligible {
-            return (false, "Standby · AI & coding apps only".to_string());
+            return (false, None, "Standby · AI & coding apps only".to_string());
         }
     } else if input.adapter_always_on_eligible == Some(false) {
-        return (false, "Standby · Disabled by app adapter".to_string());
+        return (false, None, "Standby · Disabled by app adapter".to_string());
     }
     let app_label = input.app_name.trim();
     if app_label.is_empty() {
-        (true, "Armed".to_string())
+        (true, None, "Armed".to_string())
     } else {
-        (true, format!("Armed · {app_label}"))
+        (true, None, format!("Armed · {app_label}"))
     }
+}
+
+/// Pure eligibility gate deciding whether Always-On Voice Type is currently armed for the
+/// focused window & element. Returns `(armed, human_reason)`.
+pub fn evaluate_always_on_voice_eligibility(input: &AlwaysOnEligibilityInput<'_>) -> (bool, String) {
+    let (armed, _, reason) = evaluate_always_on_voice_eligibility_detailed(input);
+    (armed, reason)
 }
 
 /// Pure eligibility gate deciding whether standby wake-word spotting (e.g. `"Bugle, ..."`)
@@ -505,6 +534,7 @@ pub fn compute_always_on_voice_status(
             armed: false,
             muted,
             active,
+            pause_reason: None,
             reason,
         };
     }
@@ -598,35 +628,37 @@ pub fn compute_always_on_voice_status(
         is_room_conversation_cooldown_active(state, user_idle_secs)
     };
 
-    let (armed, reason) = evaluate_always_on_voice_eligibility(&AlwaysOnEligibilityInput {
-        enabled,
-        muted,
-        provider_supported,
-        call_mic_active,
-        active_meeting_context,
-        room_conversation_cooldown,
-        window_redacted,
-        hud_focused,
-        prompt_bar_focused,
-        anchor_pill_dictating,
-        prompt_bar_dictating,
-        dictate_ready,
-        focused_element_editable: focused_editable,
-        scope: always_on_voice_scope,
-        app_name: &app_name,
-        window_title: &window_title,
-        url: url.as_deref(),
-        auto_submit_apps: &dictation_auto_submit_apps,
-        adapter_always_on_eligible,
-        user_idle_secs,
-        afk_disarm_secs: DEFAULT_ALWAYS_ON_AFK_DISARM_SECS,
-    });
+    let (armed, pause_reason, reason) =
+        evaluate_always_on_voice_eligibility_detailed(&AlwaysOnEligibilityInput {
+            enabled,
+            muted,
+            provider_supported,
+            call_mic_active,
+            active_meeting_context,
+            room_conversation_cooldown,
+            window_redacted,
+            hud_focused,
+            prompt_bar_focused,
+            anchor_pill_dictating,
+            prompt_bar_dictating,
+            dictate_ready,
+            focused_element_editable: focused_editable,
+            scope: always_on_voice_scope,
+            app_name: &app_name,
+            window_title: &window_title,
+            url: url.as_deref(),
+            auto_submit_apps: &dictation_auto_submit_apps,
+            adapter_always_on_eligible,
+            user_idle_secs,
+            afk_disarm_secs: DEFAULT_ALWAYS_ON_AFK_DISARM_SECS,
+        });
 
     AlwaysOnVoiceStatus {
         enabled,
         muted,
         armed,
         active,
+        pause_reason: if active { None } else { pause_reason },
         reason: if active && (prompt_bar_auto_active || wake_word_ask_active) {
             "Listening · Ask HUD".to_string()
         } else if active && !app_name.trim().is_empty() {
@@ -922,19 +954,25 @@ pub async fn set_always_on_voice_muted(
     set_always_on_voice_muted_internal(state.inner(), muted).await
 }
 
+pub async fn toggle_always_on_voice_mute_internal(
+    state: &AppState,
+) -> Result<AlwaysOnVoiceStatus, String> {
+    let currently_muted = state.always_on_voice_muted.load(Ordering::Relaxed);
+    if !currently_muted && state.call_mic_active.load(Ordering::Relaxed) {
+        return crate::disable_call_mic_internal(state).await;
+    }
+    if !currently_muted && is_room_conversation_cooldown_active(state, None) {
+        clear_room_conversation_cooldown(state);
+        return Ok(emit_always_on_voice_status(state));
+    }
+    set_always_on_voice_muted_internal(state, !currently_muted).await
+}
+
 #[tauri::command]
 pub async fn toggle_always_on_voice_mute(
     state: State<'_, AppState>,
 ) -> Result<AlwaysOnVoiceStatus, String> {
-    let currently_muted = state.always_on_voice_muted.load(Ordering::Relaxed);
-    if !currently_muted && state.call_mic_active.load(Ordering::Relaxed) {
-        return crate::disable_call_mic_internal(state.inner()).await;
-    }
-    if !currently_muted && is_room_conversation_cooldown_active(state.inner(), None) {
-        clear_room_conversation_cooldown(state.inner());
-        return Ok(emit_always_on_voice_status(state.inner()));
-    }
-    set_always_on_voice_muted_internal(state.inner(), !currently_muted).await
+    toggle_always_on_voice_mute_internal(state.inner()).await
 }
 
 /// Low-frequency (~1.5 s) background OS activity watcher (all visible windows across displays,

@@ -10,7 +10,8 @@ use std::path::PathBuf;
 
 use crate::migrate_settings_in_place;
 use shared_types::{
-    AlwaysOnVoiceScope, AlwaysOnVoiceStatus, AnchorLocalModelStatus, AnchorPillMode,
+    AlwaysOnPauseReason, AlwaysOnVoiceScope, AlwaysOnVoiceStatus, AnchorLocalModelStatus,
+    AnchorPillMode,
     AnchorPillPayload, AppSettings, EmbeddedLlmModelInfo, HudEvent, ProviderKind, SttProviderKind,
 };
 
@@ -420,6 +421,7 @@ fn always_on_voice_type_json_contract_and_legacy_defaults_match_ts() {
         muted: false,
         armed: true,
         active: false,
+        pause_reason: None,
         reason: "Armed · Orca".to_string(),
     };
     let evt = serde_json::to_value(HudEvent::AlwaysOnVoiceStatusChanged(status)).unwrap();
@@ -428,7 +430,19 @@ fn always_on_voice_type_json_contract_and_legacy_defaults_match_ts() {
     assert_eq!(evt["data"]["muted"], false);
     assert_eq!(evt["data"]["armed"], true);
     assert_eq!(evt["data"]["active"], false);
+    assert!(evt["data"].get("pauseReason").is_none());
     assert_eq!(evt["data"]["reason"], "Armed · Orca");
+
+    let paused = AlwaysOnVoiceStatus {
+        enabled: true,
+        muted: false,
+        armed: false,
+        active: false,
+        pause_reason: Some(AlwaysOnPauseReason::TranscriptMic),
+        reason: "Paused · Transcript mic active".to_string(),
+    };
+    let paused_evt = serde_json::to_value(HudEvent::AlwaysOnVoiceStatusChanged(paused)).unwrap();
+    assert_eq!(paused_evt["data"]["pauseReason"], "transcriptMic");
 
     assert_eq!(
         serde_json::to_value(AlwaysOnVoiceScope::AllEditableInputs).unwrap(),

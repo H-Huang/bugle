@@ -826,6 +826,7 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
         muted: false,
         armed: false,
         active: false,
+        pauseReason: "activeMeeting",
         reason: "Paused · Active meeting",
       },
     });
@@ -846,6 +847,7 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
         muted: false,
         armed: false,
         active: false,
+        pauseReason: "transcriptMic",
         reason: "Paused · Transcript mic active",
       },
     });
@@ -1062,6 +1064,7 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
         muted: false,
         armed: false,
         active: false,
+        pauseReason: "transcriptMic",
         reason: "Paused · Transcript mic active",
       },
     });

@@ -41,6 +41,63 @@ const VOICE_COMPACT_WAVE_SCALES = [0.55, 1.0, 0.65] as const;
 const CONVERSATION_AUDIO_THRESHOLD = 0.015;
 const CONVERSATION_HOLD_MS = 1200;
 
+export function deriveVoiceMicUiState(
+  alwaysOnVoice: AlwaysOnVoiceStatus | null | undefined,
+  voiceState: VoiceState,
+  callMicActive: boolean
+) {
+  const alwaysOn = Boolean(alwaysOnVoice?.enabled);
+  const alwaysOnMuted = alwaysOn && Boolean(alwaysOnVoice?.muted);
+  const alwaysOnArmed =
+    alwaysOn && Boolean(alwaysOnVoice?.armed) && !alwaysOnMuted;
+  const listening =
+    voiceState === "listening" ||
+    (alwaysOn && Boolean(alwaysOnVoice?.active));
+  const manualRecordingWhileMuted =
+    alwaysOnMuted && voiceState === "listening";
+  const pauseReason = alwaysOnVoice?.pauseReason;
+  const pausedForTranscriptMic =
+    alwaysOn &&
+    !alwaysOnMuted &&
+    !listening &&
+    (Boolean(callMicActive) ||
+      pauseReason === "transcriptMic" ||
+      (pauseReason === undefined &&
+        Boolean(
+          alwaysOnVoice?.reason?.toLowerCase().includes("transcript mic")
+        )));
+  const alwaysOnPaused =
+    alwaysOn &&
+    !alwaysOnMuted &&
+    !listening &&
+    !alwaysOnArmed &&
+    (pausedForTranscriptMic ||
+      Boolean(pauseReason) ||
+      (pauseReason === undefined &&
+        Boolean(alwaysOnVoice?.reason?.startsWith("Paused"))));
+  const micState = listening
+    ? "listening"
+    : voiceState === "transcribing"
+      ? "transcribing"
+      : alwaysOnMuted
+        ? "muted"
+        : alwaysOnPaused
+          ? "paused"
+          : alwaysOn
+            ? "unmuted"
+            : "idle";
+  return {
+    alwaysOn,
+    alwaysOnMuted,
+    alwaysOnArmed,
+    listening,
+    manualRecordingWhileMuted,
+    pausedForTranscriptMic,
+    alwaysOnPaused,
+    micState,
+  } as const;
+}
+
 export interface DashcamHeaderProps {
   settings: AppSettings | null;
   dashcamStatus: DashcamStatus | null;
@@ -314,42 +371,22 @@ export const DashcamToolRail = memo(function DashcamToolRail({
     >
       {/* Primary Mic Status & Mute Switch — unmistakable Live / Mic On / Paused / Muted indicator */}
       {(() => {
-        const alwaysOn = Boolean(alwaysOnVoice?.enabled);
-        const alwaysOnMuted = alwaysOn && Boolean(alwaysOnVoice?.muted);
-        const alwaysOnArmed = alwaysOn && Boolean(alwaysOnVoice?.armed) && !alwaysOnMuted;
-        const listening =
-          voiceState === "listening" || (alwaysOn && Boolean(alwaysOnVoice?.active));
-        const manualRecordingWhileMuted = alwaysOnMuted && voiceState === "listening";
-        const pausedForTranscriptMic =
-          alwaysOn &&
-          !alwaysOnMuted &&
-          !listening &&
-          (Boolean(callMicActive) ||
-            Boolean(alwaysOnVoice?.reason?.toLowerCase().includes("transcript mic")));
-        const alwaysOnPaused =
-          alwaysOn &&
-          !alwaysOnMuted &&
-          !listening &&
-          !alwaysOnArmed &&
-          (pausedForTranscriptMic ||
-            Boolean(alwaysOnVoice?.reason?.startsWith("Paused")));
+        const {
+          alwaysOn,
+          alwaysOnMuted,
+          alwaysOnArmed,
+          listening,
+          manualRecordingWhileMuted,
+          pausedForTranscriptMic,
+          alwaysOnPaused,
+          micState,
+        } = deriveVoiceMicUiState(alwaysOnVoice, voiceState, callMicActive);
         const canReclaimMic = pausedForTranscriptMic && Boolean(onReclaimVoiceMic);
         const useMuteToggle =
           alwaysOn &&
           Boolean(onToggleAlwaysOnMute) &&
           !manualRecordingWhileMuted &&
           !canReclaimMic;
-        const micState = listening
-          ? "listening"
-          : voiceState === "transcribing"
-            ? "transcribing"
-            : alwaysOnMuted
-              ? "muted"
-              : alwaysOnPaused
-                ? "paused"
-                : alwaysOn
-                  ? "unmuted"
-                  : "idle";
         const handleVoiceTileClick = () => {
           if (canReclaimMic && onReclaimVoiceMic) {
             onReclaimVoiceMic();
@@ -777,28 +814,18 @@ export const DashcamHeader = memo(function DashcamHeader({
   };
 
   const stealthOn = Boolean(settings?.excludeFromCapture);
-  const compactPausedForTranscriptMic =
-    Boolean(alwaysOnVoice?.enabled) &&
-    !alwaysOnVoice?.muted &&
-    voiceState !== "listening" &&
-    !alwaysOnVoice?.active &&
-    (Boolean(callMicActive) ||
-      Boolean(alwaysOnVoice?.reason?.toLowerCase().includes("transcript mic")));
-  const compactAlwaysOnPaused =
-    Boolean(alwaysOnVoice?.enabled) &&
-    !alwaysOnVoice?.muted &&
-    !alwaysOnVoice?.armed &&
-    voiceState !== "listening" &&
-    !alwaysOnVoice?.active &&
-    (compactPausedForTranscriptMic ||
-      Boolean(alwaysOnVoice?.reason?.startsWith("Paused")));
+  const compactMicUi = deriveVoiceMicUiState(
+    alwaysOnVoice,
+    voiceState,
+    callMicActive
+  );
   const compactDotClass = focusedWindowRedacted
     ? "bg-amber-400"
-    : voiceState === "listening" || Boolean(alwaysOnVoice?.active)
+    : compactMicUi.listening
       ? "bg-rose-400 animate-pulse"
-      : compactAlwaysOnPaused
+      : compactMicUi.alwaysOnPaused
         ? "bg-amber-400"
-        : alwaysOnVoice?.enabled && alwaysOnVoice.armed && !alwaysOnVoice.muted
+        : compactMicUi.alwaysOnArmed
           ? "bg-emerald-400"
           : dictateArmed
             ? "bg-amber-400/90"
@@ -936,25 +963,20 @@ export const DashcamHeader = memo(function DashcamHeader({
           )}
           {alwaysOnVoice?.enabled && onToggleAlwaysOnMute ? (
             (() => {
-              const compactListening =
-                voiceState === "listening" || Boolean(alwaysOnVoice.active);
-              const compactManualWhileMuted =
-                alwaysOnVoice.muted && voiceState === "listening";
+              const {
+                listening: compactListening,
+                manualRecordingWhileMuted: compactManualWhileMuted,
+                pausedForTranscriptMic: compactPausedForTranscriptMic,
+                alwaysOnPaused: compactAlwaysOnPaused,
+                micState: compactMicState,
+              } = compactMicUi;
               const compactCanReclaim =
                 compactPausedForTranscriptMic && Boolean(onReclaimVoiceMic);
               return (
                 <button
                   type="button"
                   data-testid="compact-always-on-mute-btn"
-                  data-mic-state={
-                    compactListening
-                      ? "listening"
-                      : alwaysOnVoice.muted
-                        ? "muted"
-                        : compactAlwaysOnPaused
-                          ? "paused"
-                          : "unmuted"
-                  }
+                  data-mic-state={compactMicState}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={
                     compactManualWhileMuted
