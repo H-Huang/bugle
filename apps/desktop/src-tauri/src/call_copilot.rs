@@ -2360,6 +2360,161 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
         let state_for_dashcam = state.clone();
         let dashcam_status_cb: agent_bus::DashcamStatusCallback =
             Arc::new(move || crate::dashcam::current_dashcam_status(&state_for_dashcam));
+        let dev_voice_events_cb: agent_bus::DevVoiceEventsCallback =
+            Arc::new(|window_secs, since_ts_ms, kind, query, limit| {
+                read_recent_dev_events_since(
+                    &dev_recorder_dir(),
+                    window_secs,
+                    since_ts_ms,
+                    kind.as_deref(),
+                    query.as_deref(),
+                    limit,
+                )
+            });
+        let state_for_bundle = state.clone();
+        let dev_voice_bundle_cb: agent_bus::DevVoiceBundleCallback =
+            Arc::new(move |id, max_passes, max_log_lines| {
+                if let Some(found) = inspect_dev_voice_bundle(
+                    &dev_recorder_dir(),
+                    &id,
+                    max_passes,
+                    max_log_lines,
+                ) {
+                    return Some(found);
+                }
+                // Fallback: inspect recent in-RAM dictation repro episodes by card/episodeId
+                // even if the user never hit Flag on that utterance.
+                let trimmed = id.trim();
+                let repro = state_for_bundle
+                    .recent_dictation_repros
+                    .lock()
+                    .iter()
+                    .rev()
+                    .find(|r| r.card_id.eq_ignore_ascii_case(trimmed))
+                    .cloned();
+                repro.map(|r| {
+                    let scrubbed = r.trace.redacted();
+                    let trace_val = serde_json::to_value(&scrubbed).unwrap_or_else(|_| json!({}));
+                    json!({
+                        "bundleKind": "ram_repro",
+                        "episodeId": r.card_id,
+                        "audioSeconds": (r.pcm_16k.len() as f32 / 16_000.0 * 10.0).round() / 10.0,
+                        "traceSummary": summarize_dictation_trace_value(&trace_val, max_passes),
+                        "logsTail": snapshot_recent_log_lines(None, max_log_lines),
+                        "files": {},
+                    })
+                })
+            });
+        let dev_runtime_logs_cb: agent_bus::DevRuntimeLogsCallback =
+            Arc::new(|filter, limit| snapshot_recent_log_lines(filter.as_deref(), limit));
+        let state_for_runtime = state.clone();
+        let runtime_status_cb: agent_bus::RuntimeStatusCallback = Arc::new(move || {
+            let s = state_for_runtime.settings.read().clone();
+            let focused_raw = state_for_runtime.focused_window.read().clone();
+            let (focused_json, submit_policy_json, auto_next_for_focused) = match focused_raw {
+                Some(ref w) => {
+                    let redacted = state_for_runtime
+                        .focused_window_redaction
+                        .read()
+                        .is_some()
+                        || context_engine::PrivacyGuard::check(w, &s.privacy).is_some();
+                    let submit_res = crate::adapters_ext::resolve_dictation_submit_for_window(
+                        &state_for_runtime,
+                        w,
+                        &s.stt,
+                    );
+                    let adapter_target = state_for_runtime.adapter_registry.resolve(w);
+                    let auto_next_enabled =
+                        crate::attention::is_auto_next_enabled_for_window(&state_for_runtime, w);
+                    let win_json = if redacted {
+                        json!({
+                            "redacted": true,
+                            "appName": w.app_name,
+                        })
+                    } else {
+                        json!({
+                            "redacted": false,
+                            "appName": w.app_name,
+                            "windowTitle": shared_types::redact::redact_secrets_and_pii(&w.window_title),
+                            "url": w.url.as_deref().map(shared_types::redact::redact_url),
+                            "contextLabel": w.context_label,
+                            "contextKey": w.context_key,
+                            "pid": w.pid,
+                            "editable": w.focused_element_editable,
+                            "adapterId": adapter_target.adapter_id,
+                        })
+                    };
+                    (
+                        Some(win_json),
+                        Some(json!({
+                            "policy": format!("{:?}", submit_res.policy),
+                            "submitKey": format!("{:?}", submit_res.submit_key),
+                        })),
+                        Some(auto_next_enabled),
+                    )
+                }
+                None => (None, None, None),
+            };
+            let (vad_epoch, active_vad_samples) = state_for_runtime.audio.vad_progress();
+            let live_dictation_info = {
+                let guard = state_for_runtime.live_dictation.lock();
+                guard.as_ref().map(|sess| {
+                    json!({
+                        "active": !sess.stop_flag.load(Ordering::Relaxed),
+                        "autoArmed": sess.auto_armed,
+                        "cardId": sess.card_id.lock().clone(),
+                        "lastInferMs": *sess.last_infer_ms.lock(),
+                    })
+                })
+            };
+            let attention_snap = state_for_runtime.attention_queue.write().snapshot(
+                Utc::now(),
+                state_for_runtime.thread_watches.active_count(),
+            );
+            json!({
+                "appVersion": env!("CARGO_PKG_VERSION"),
+                "gitHead": current_git_head_cached(),
+                "stt": {
+                    "provider": s.stt.provider,
+                    "model": s.stt.model,
+                    "streamingModel": s.stt.streaming_model,
+                    "language": s.stt.language,
+                    "vadEnabled": s.stt.enable_vad,
+                    "vadThreshold": s.stt.vad_threshold,
+                    "smartTurnAvailable": is_smart_turn_available(),
+                    "dictationAutoSubmitEnabled": s.stt.dictation_auto_submit_enabled,
+                    "dictationAutoSubmitMode": s.stt.dictation_auto_submit_mode,
+                    "autoSubmitAccelerateOnSwitch": s.stt.auto_submit_accelerate_on_switch,
+                    "askAutoSendEnabled": s.stt.ask_auto_send_enabled,
+                    "alwaysOnVoiceType": s.stt.always_on_voice_type,
+                    "alwaysOnVoiceScope": s.stt.always_on_voice_scope,
+                    "alwaysOnMuted": state_for_runtime.always_on_voice_muted.load(Ordering::Relaxed),
+                    "ownerVoiceLockEnabled": s.stt.owner_voice_lock_enabled,
+                },
+                "audio": {
+                    "micRecording": state_for_runtime.audio.is_recording(),
+                    "devRingPrivacyPaused": state_for_runtime.audio.is_dev_ring_privacy_paused(),
+                    "vadEpoch": vad_epoch,
+                    "activeVadSamples": active_vad_samples,
+                    "callModeActive": state_for_runtime.call_mode_active.load(Ordering::Relaxed),
+                    "liveDictation": live_dictation_info,
+                },
+                "autoNext": {
+                    "flowAutoAdvance": state_for_runtime.thread_watches.flow_auto_advance(),
+                    "enabledForFocusedApp": auto_next_for_focused,
+                    "disabledApps": s.attention_auto_next_disabled_apps,
+                    "activeAttentionItems": attention_snap.total_count,
+                    "snoozedAttentionItems": attention_snap.snoozed_count,
+                    "activeWatches": attention_snap.active_watches,
+                },
+                "devRecorder": {
+                    "enabled": effective_dev_recorder_enabled(&s.dev_recorder),
+                    "dir": dev_recorder_dir().to_string_lossy().to_string(),
+                },
+                "focusedWindow": focused_json,
+                "focusedSubmitResolution": submit_policy_json,
+            })
+        });
         let bus_state = BusServerState::new(
             state.mcp_token.read().clone(),
             state.store.clone(),
@@ -2372,8 +2527,15 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
         .with_window_capture_callbacks(list_windows_cb, capture_window_cb)
         .with_visible_summary_callback(visible_summary_cb)
         .with_dashcam_status_callback(dashcam_status_cb)
+        .with_dev_telemetry_callbacks(
+            dev_voice_events_cb,
+            dev_voice_bundle_cb,
+            dev_runtime_logs_cb,
+            runtime_status_cb,
+        )
         .with_clips_dir(state.mcp_clips_dir.clone())
         .with_mcp_usage(state.mcp_usage.clone())
+        .with_git_head(current_git_head_cached())
         .with_attention_queue(
             state.attention_queue.clone(),
             state.thread_watches.active_count_arc(),

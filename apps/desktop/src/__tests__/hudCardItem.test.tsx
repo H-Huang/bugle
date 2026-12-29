@@ -657,22 +657,23 @@ describe("HudCardItem Ask HUD visibility", () => {
 
     const chips = await screen.findByTestId("dictation-feedback-chips");
     expect(chips).toHaveTextContent("Sent too early");
-    expect(chips).toHaveTextContent("Slow submit");
     expect(chips).toHaveTextContent("Wrong words");
+    expect(chips).toHaveTextContent("Didn't hear me");
+    expect(chips).not.toHaveTextContent("Slow submit");
 
-    fireEvent.click(screen.getByRole("button", { name: "Slow submit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Didn't hear me" }));
     fireEvent.click(screen.getByRole("button", { name: "Wrong words" }));
     fireEvent.change(screen.getByLabelText("Describe what went wrong"), {
-      target: { value: "waited 3s" },
+      target: { value: "missed start of sentence" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save Feedback" }));
 
     await waitFor(() =>
       expect(onFlagDrop).toHaveBeenCalledWith({
         cardId: "dict-submitted-1",
-        expectedNote: "waited 3s",
+        expectedNote: "missed start of sentence",
         correctedText: null,
-        feedbackTags: ["slow_submit", "wrong_words"],
+        feedbackTags: ["didnt_hear", "wrong_words"],
       })
     );
 
@@ -684,7 +685,7 @@ describe("HudCardItem Ask HUD visibility", () => {
           metadata: {
             ...submittedCard.metadata,
             dictationFlaggedPath: "/tmp/drop-1.json",
-            dictationFlaggedTags: ["slow_submit", "wrong_words"],
+            dictationFlaggedTags: ["didnt_hear", "wrong_words"],
             dictationFeedbackSentiment: "down",
             dictationFlaggedAudioSecs: 3.2,
           },
@@ -696,7 +697,7 @@ describe("HudCardItem Ask HUD visibility", () => {
       />
     );
     expect(
-      screen.getByText(/Reported · Slow submit, Wrong words · 3\.2s/)
+      screen.getByText(/Reported · Didn't hear me, Wrong words · 3\.2s/)
     ).toBeInTheDocument();
   });
 

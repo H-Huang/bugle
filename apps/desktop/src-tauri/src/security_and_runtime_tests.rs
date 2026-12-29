@@ -110,6 +110,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         voiceprints,
         owner_voiceprint: Arc::new(RwLock::new(None)),
         room_conversation_cooldown: Arc::new(Mutex::new(None)),
+        last_owner_verified_at: Arc::new(Mutex::new(None)),
         owner_enroll_capture_active: Arc::new(AtomicBool::new(false)),
         app_boot_instant: std::time::Instant::now(),
         last_call_ai_at: Arc::new(Mutex::new(None)),

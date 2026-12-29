@@ -81,6 +81,7 @@ pub(crate) fn should_clear_room_cooldown_for_input(
 /// Arms (or extends) the room-conversation Always-On pause and emits the updated HUD status.
 pub fn trigger_room_conversation_cooldown(state: &AppState) {
     let now = std::time::Instant::now();
+    state.clear_owner_verified();
     *state.room_conversation_cooldown.lock() = Some(RoomConversationCooldown {
         armed_at: now,
         expires_at: now + std::time::Duration::from_secs(ROOM_CONVERSATION_COOLDOWN_SECS),
@@ -1300,6 +1301,12 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             let check_owner_vp = vp_enabled && state.has_active_owner_voiceprint();
             let system_audio_speaking = is_system_audio_recently_speaking(&state);
             let strict_bleed_guard = system_audio_speaking && !check_owner_vp;
+            let entry_vp_threshold =
+                desktop_core::dictation_policy::effective_entry_voice_lock_threshold(
+                    vp_threshold,
+                    state.secs_since_owner_verified(),
+                    system_audio_speaking || state.is_any_system_audio_session_active(),
+                );
             let state_for_gate = state.clone();
             let gate_res = tokio::task::spawn_blocking(move || {
                 let snap_len = wake_snap.pcm_16k.len();
@@ -1325,7 +1332,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                     crate::owner_voice::verify_owner_pcm(
                         &state_for_gate,
                         &wake_snap.pcm_16k,
-                        vp_threshold,
+                        entry_vp_threshold,
                     )
                 } else {
                     None
@@ -1392,7 +1399,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                         if should_defer_wake_voice_lock_reject(
                             snap_len,
                             outcome.similarity(),
-                            vp_threshold,
+                            entry_vp_threshold,
                             outcome.rival_similarity(),
                         ) {
                             // Short opening or borderline miss without a strong rival: wait for
@@ -1436,6 +1443,9 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                     }
                     consecutive_wake_vp_rejects = 0;
                     last_wake_vp_reject_at = None;
+                    if outcome.similarity() >= vp_threshold {
+                        state.record_owner_verified_now();
+                    }
                 } else if snap_len < dictation_core::OWNER_VERIFY_MIN_SAMPLES {
                     // Wait ~100–250ms for 0.5s of speech to accumulate in the VAD ring so ANE
                     // verification runs before waking (start_from_vad preserves full pre-roll).

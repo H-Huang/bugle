@@ -42,7 +42,9 @@ pub use tools::{dictation_trace, live_dictation};
 
 pub(crate) use background::*;
 pub(crate) use call_copilot::*;
-pub(crate) use commands::spawn_dev_utterance_recording;
+pub(crate) use commands::{
+    spawn_dev_utterance_recording, spawn_dev_utterance_recording_with_meta,
+};
 pub(crate) use desktop_core::text_helpers::{
     active_ask_send_keyword, apply_ask_send_keyword_strip, classify_live_context_transition,
     combine_ask_amend_prompt, extract_correction_terms, extract_media_source_scope,
@@ -62,9 +64,12 @@ pub(crate) use settings_io::*;
 
 pub(crate) use crate::dashcam::dev_recorder::{
     clear_fifo_clips, compute_dev_recorder_stats, current_git_head_cached, dev_recorder_dir,
-    effective_dev_recorder_enabled, generate_dev_utterance_id, record_dev_utterance,
-    save_dev_flag_bundle, save_dev_signal_bundle, DevFlagInput, DevSignalInput, DevUtteranceInput,
-    LogRingLayer, DEFAULT_FLAG_AUDIO_SECONDS, DEFAULT_SIGNAL_AUDIO_SECONDS, MAX_FLAG_AUDIO_SECONDS,
+    effective_dev_recorder_enabled, generate_dev_utterance_id, inspect_dev_voice_bundle,
+    read_recent_dev_events_since, record_dev_auto_next_event, record_dev_utterance,
+    save_dev_flag_bundle, save_dev_signal_bundle, snapshot_recent_log_lines,
+    summarize_dictation_trace_value, DevAutoNextEventInput, DevFlagInput, DevSignalInput,
+    DevSubmitDecisionMeta, DevUtteranceInput, LogRingLayer, DEFAULT_FLAG_AUDIO_SECONDS,
+    DEFAULT_SIGNAL_AUDIO_SECONDS, MAX_FLAG_AUDIO_SECONDS,
 };
 
 pub(crate) use crate::tools::dictation_trace::{
@@ -199,6 +204,9 @@ pub struct AppState {
     /// preventing the owner's reply 2s later from waking dictation. Cleared by fresh user input or `⌥Space`.
     pub room_conversation_cooldown:
         Arc<Mutex<Option<always_on_voice::RoomConversationCooldown>>>,
+    /// Monotonic timestamp of the most recent full-threshold (`>= vp_threshold`) Owner Voice Lock
+    /// verification, enabling bounded continuity hysteresis for quiet follow-up phrases.
+    pub last_owner_verified_at: Arc<Mutex<Option<std::time::Instant>>>,
     /// True while Settings is capturing an enrollment / voice-test sample (pauses Always-On standby).
     pub owner_enroll_capture_active: Arc<AtomicBool>,
     app_boot_instant: std::time::Instant,
@@ -298,6 +306,20 @@ impl AppState {
             .read()
             .as_ref()
             .is_some_and(|vp| vp.backend_id == active_backend && !vp.embedding.is_empty())
+    }
+
+    pub(crate) fn record_owner_verified_now(&self) {
+        *self.last_owner_verified_at.lock() = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn clear_owner_verified(&self) {
+        *self.last_owner_verified_at.lock() = None;
+    }
+
+    pub(crate) fn secs_since_owner_verified(&self) -> Option<f64> {
+        self.last_owner_verified_at
+            .lock()
+            .map(|t| t.elapsed().as_secs_f64())
     }
 
     pub(crate) fn monotonic_ms(&self) -> u64 {
@@ -478,6 +500,12 @@ impl AppState {
         }
         let target_key = win.context_key.as_deref();
         let subtitle = match (trigger, clicked_label) {
+            ("auto_next", Some(lbl)) if !lbl.is_empty() => Some(format!("Auto-next · {lbl}")),
+            ("auto_next", _) => Some("Auto-next".to_string()),
+            ("attention_jump", Some(lbl)) if !lbl.is_empty() => {
+                Some(format!("Attention jump · {lbl}"))
+            }
+            ("attention_jump", _) => Some("Attention jump".to_string()),
             ("click", Some(lbl)) => Some(format!("Clicked \"{lbl}\"")),
             ("click", None) => Some("Clicked".to_string()),
             ("shortcut", _) => Some("Keyboard switch".to_string()),
@@ -949,6 +977,7 @@ pub fn run() {
         voiceprints,
         owner_voiceprint: Arc::new(RwLock::new(initial_owner_voiceprint)),
         room_conversation_cooldown: Arc::new(Mutex::new(None)),
+        last_owner_verified_at: Arc::new(Mutex::new(None)),
         owner_enroll_capture_active: Arc::new(AtomicBool::new(false)),
         app_boot_instant: std::time::Instant::now(),
         last_call_ai_at: Arc::new(Mutex::new(None)),
@@ -1310,6 +1339,7 @@ pub fn run() {
             commands::rotate_mcp_token,
             commands::get_mcp_clients_status,
             commands::get_mcp_usage_stats,
+            commands::get_mcp_usage_analytics,
             commands::get_pipeline_perf_stats,
             commands::reset_pipeline_perf_stats,
             commands::get_app_resource_usage,

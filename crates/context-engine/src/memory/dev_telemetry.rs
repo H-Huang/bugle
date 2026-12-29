@@ -8,9 +8,13 @@
 //!   `auto_missed_submit`) linked to `utterance_id` and rolling `signals/<id>/` audio bundles
 //! - `dev_flags`: explicit user-triggered bug reports (`flags/<id>/`), never auto-pruned
 
+use chrono::DateTime;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Threshold (ms) above which an MCP tool call is classified as slow in persistent analytics.
+pub const MCP_SLOW_CALL_ANALYTICS_THRESHOLD_MS: f64 = 500.0;
 
 /// Default retention window (days) for structured `dev_utterances` and `dev_friction_signals` rows.
 /// Explicit `dev_flags` rows are never auto-pruned.
@@ -147,6 +151,72 @@ pub struct ShortcutUsageAnalyticsSummary {
     pub by_action: Vec<ShortcutUsageBucketStats>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolEventRow {
+    pub id: String,
+    pub ts_ms: i64,
+    pub tool_name: String,
+    pub client_name: Option<String>,
+    pub ok: bool,
+    pub error_code: Option<i64>,
+    pub duration_ms: f64,
+    pub payload_bytes: usize,
+    pub git_head: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolUsageBucketStats {
+    pub tool_name: String,
+    pub calls: usize,
+    pub share: f64,
+    pub error_calls: usize,
+    pub error_rate: f64,
+    pub slow_calls: usize,
+    pub avg_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub avg_payload_bytes: usize,
+    pub max_payload_bytes: usize,
+    pub last_used_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpClientUsageStats {
+    pub client_name: String,
+    pub calls: usize,
+    pub share: f64,
+    pub error_calls: usize,
+    pub last_used_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpDailyUsageBucket {
+    pub day: String,
+    pub calls: usize,
+    pub error_calls: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolUsageAnalyticsSummary {
+    pub since_days: u32,
+    pub total_calls: usize,
+    pub error_calls: usize,
+    pub error_rate: f64,
+    pub slow_calls: usize,
+    pub total_payload_bytes: u64,
+    pub unique_tools_used: usize,
+    pub registered_tool_count: usize,
+    pub by_tool: Vec<McpToolUsageBucketStats>,
+    pub unused_tools: Vec<String>,
+    pub by_client: Vec<McpClientUsageStats>,
+    pub by_day: Vec<McpDailyUsageBucket>,
+}
+
 /// Counts the number of distinct key tokens in a shortcut chord or leader sequence
 /// (e.g. `"Alt+Space"` -> 2, `"Alt+S -> A"` -> 3, `"CommandOrControl+Alt+Shift+G"` -> 4).
 pub fn count_shortcut_keys(shortcut: &str) -> u32 {
@@ -176,6 +246,8 @@ pub struct MemoryDbTableCounts {
     pub dev_flags: usize,
     #[serde(default)]
     pub shortcut_usage_events: usize,
+    #[serde(default)]
+    pub mcp_tool_events: usize,
     pub work_episodes: usize,
     pub work_events: usize,
 }
@@ -269,7 +341,24 @@ pub(crate) fn init_dev_telemetry_schema(conn: &Connection) -> rusqlite::Result<(
         );
         CREATE INDEX IF NOT EXISTS idx_shortcut_usage_ts ON shortcut_usage_events(ts_ms);
         CREATE INDEX IF NOT EXISTS idx_shortcut_usage_action_ts
-            ON shortcut_usage_events(action_id, ts_ms);",
+            ON shortcut_usage_events(action_id, ts_ms);
+
+        CREATE TABLE IF NOT EXISTS mcp_tool_events (
+            id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            tool_name TEXT NOT NULL,
+            client_name TEXT,
+            ok INTEGER NOT NULL DEFAULT 1,
+            error_code INTEGER,
+            duration_ms REAL NOT NULL DEFAULT 0,
+            payload_bytes INTEGER NOT NULL DEFAULT 0,
+            git_head TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_mcp_tool_events_ts ON mcp_tool_events(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_mcp_tool_events_tool_ts
+            ON mcp_tool_events(tool_name, ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_mcp_tool_events_client_ts
+            ON mcp_tool_events(client_name, ts_ms);",
     )
 }
 
@@ -425,6 +514,10 @@ pub(crate) fn prune_dev_telemetry(
     )?;
     let _ = conn.execute(
         "DELETE FROM shortcut_usage_events WHERE ts_ms < ?1",
+        params![cutoff_ts_ms],
+    )?;
+    let _ = conn.execute(
+        "DELETE FROM mcp_tool_events WHERE ts_ms < ?1",
         params![cutoff_ts_ms],
     )?;
     Ok((pruned_utterances, pruned_signals))
@@ -671,6 +764,7 @@ pub(crate) fn query_memory_db_table_counts(conn: &Connection) -> MemoryDbTableCo
         dev_friction_signals: table_row_count(conn, "dev_friction_signals"),
         dev_flags: table_row_count(conn, "dev_flags"),
         shortcut_usage_events: table_row_count(conn, "shortcut_usage_events"),
+        mcp_tool_events: table_row_count(conn, "mcp_tool_events"),
         work_episodes: table_row_count(conn, "work_episodes"),
         work_events: table_row_count(conn, "work_events"),
     }
@@ -959,5 +1053,273 @@ pub(crate) fn query_shortcut_usage_analytics(
         since_days,
         total_events,
         by_action,
+    })
+}
+
+#[inline]
+fn round_tenth_ms(ms: f64) -> f64 {
+    (ms.max(0.0) * 10.0).round() / 10.0
+}
+
+pub(crate) fn insert_mcp_tool_event(
+    conn: &Connection,
+    row: &McpToolEventRow,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO mcp_tool_events (
+            id, ts_ms, tool_name, client_name, ok, error_code,
+            duration_ms, payload_bytes, git_head
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            row.id,
+            row.ts_ms,
+            row.tool_name,
+            row.client_name,
+            if row.ok { 1_i64 } else { 0_i64 },
+            row.error_code,
+            round_tenth_ms(row.duration_ms),
+            row.payload_bytes as i64,
+            row.git_head,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn list_mcp_tool_events(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<McpToolEventRow>> {
+    let clamped = limit.clamp(1, 200) as i64;
+    let pattern = like_pattern(query);
+    let mut stmt = conn.prepare(
+        "SELECT id, ts_ms, tool_name, client_name, ok, error_code,
+                duration_ms, payload_bytes, git_head
+         FROM mcp_tool_events
+         WHERE (?1 IS NULL
+                OR tool_name LIKE ?1 ESCAPE '\\'
+                OR COALESCE(client_name, '') LIKE ?1 ESCAPE '\\'
+                OR COALESCE(git_head, '') LIKE ?1 ESCAPE '\\')
+         ORDER BY ts_ms DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![pattern, clamped], |r| {
+        Ok(McpToolEventRow {
+            id: r.get(0)?,
+            ts_ms: r.get(1)?,
+            tool_name: r.get(2)?,
+            client_name: r.get(3)?,
+            ok: r.get::<_, i64>(4)? != 0,
+            error_code: r.get(5)?,
+            duration_ms: r.get::<_, f64>(6)?.max(0.0),
+            payload_bytes: r.get::<_, i64>(7)?.max(0) as usize,
+            git_head: r.get(8)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+pub(crate) fn query_mcp_tool_usage_analytics(
+    conn: &Connection,
+    since_ts_ms: i64,
+    since_days: u32,
+    registered_tools: &[String],
+) -> rusqlite::Result<McpToolUsageAnalyticsSummary> {
+    struct ToolAcc {
+        calls: usize,
+        error_calls: usize,
+        slow_calls: usize,
+        durations: Vec<f64>,
+        max_ms: f64,
+        total_payload_bytes: u64,
+        max_payload_bytes: usize,
+        last_used_ms: i64,
+    }
+
+    struct ClientAcc {
+        calls: usize,
+        error_calls: usize,
+        last_used_ms: i64,
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT ts_ms, tool_name, client_name, ok, duration_ms, payload_bytes
+         FROM mcp_tool_events
+         WHERE ts_ms >= ?1
+         ORDER BY ts_ms ASC",
+    )?;
+
+    let mut total_calls = 0usize;
+    let mut error_calls = 0usize;
+    let mut slow_calls = 0usize;
+    let mut total_payload_bytes = 0u64;
+    let mut tools: HashMap<String, ToolAcc> = HashMap::new();
+    let mut clients: HashMap<String, ClientAcc> = HashMap::new();
+    let mut days: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+    let rows = stmt.query_map(params![since_ts_ms], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)? != 0,
+            r.get::<_, f64>(4)?.max(0.0),
+            r.get::<_, i64>(5)?.max(0) as usize,
+        ))
+    })?;
+
+    for row in rows.flatten() {
+        let (ts_ms, tool_name, client_opt, ok, duration_ms, payload_bytes) = row;
+        total_calls += 1;
+        if !ok {
+            error_calls += 1;
+        }
+        let is_slow = duration_ms >= MCP_SLOW_CALL_ANALYTICS_THRESHOLD_MS;
+        if is_slow {
+            slow_calls += 1;
+        }
+        total_payload_bytes = total_payload_bytes.saturating_add(payload_bytes as u64);
+
+        let tool_entry = tools.entry(tool_name).or_insert_with(|| ToolAcc {
+            calls: 0,
+            error_calls: 0,
+            slow_calls: 0,
+            durations: Vec::new(),
+            max_ms: 0.0,
+            total_payload_bytes: 0,
+            max_payload_bytes: 0,
+            last_used_ms: ts_ms,
+        });
+        tool_entry.calls += 1;
+        if !ok {
+            tool_entry.error_calls += 1;
+        }
+        if is_slow {
+            tool_entry.slow_calls += 1;
+        }
+        tool_entry.durations.push(duration_ms);
+        if duration_ms > tool_entry.max_ms {
+            tool_entry.max_ms = duration_ms;
+        }
+        tool_entry.total_payload_bytes = tool_entry
+            .total_payload_bytes
+            .saturating_add(payload_bytes as u64);
+        if payload_bytes > tool_entry.max_payload_bytes {
+            tool_entry.max_payload_bytes = payload_bytes;
+        }
+        if ts_ms > tool_entry.last_used_ms {
+            tool_entry.last_used_ms = ts_ms;
+        }
+
+        let client_key = client_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let client_entry = clients.entry(client_key).or_insert_with(|| ClientAcc {
+            calls: 0,
+            error_calls: 0,
+            last_used_ms: ts_ms,
+        });
+        client_entry.calls += 1;
+        if !ok {
+            client_entry.error_calls += 1;
+        }
+        if ts_ms > client_entry.last_used_ms {
+            client_entry.last_used_ms = ts_ms;
+        }
+
+        if let Some(dt) = DateTime::from_timestamp_millis(ts_ms) {
+            let day_key = dt.format("%Y-%m-%d").to_string();
+            let day_entry = days.entry(day_key).or_insert((0, 0));
+            day_entry.0 += 1;
+            if !ok {
+                day_entry.1 += 1;
+            }
+        }
+    }
+
+    let mut used_names: HashSet<String> = HashSet::with_capacity(tools.len());
+    let mut by_tool: Vec<McpToolUsageBucketStats> = tools
+        .into_iter()
+        .map(|(tool_name, mut acc)| {
+            used_names.insert(tool_name.clone());
+            acc.durations.sort_by(|a, b| a.total_cmp(b));
+            let sum_ms: f64 = acc.durations.iter().copied().sum();
+            let avg_ms = round_tenth_ms(sum_ms / acc.durations.len().max(1) as f64);
+            let p95_idx = ((acc.durations.len().saturating_sub(1)) as f64 * 0.95).ceil() as usize;
+            let p95_ms = round_tenth_ms(acc.durations.get(p95_idx).copied().unwrap_or(0.0));
+            let avg_payload_bytes = (acc.total_payload_bytes / acc.calls.max(1) as u64) as usize;
+            McpToolUsageBucketStats {
+                tool_name,
+                calls: acc.calls,
+                share: compute_rate(acc.calls, total_calls),
+                error_calls: acc.error_calls,
+                error_rate: compute_rate(acc.error_calls, acc.calls),
+                slow_calls: acc.slow_calls,
+                avg_ms,
+                p95_ms,
+                max_ms: round_tenth_ms(acc.max_ms),
+                avg_payload_bytes,
+                max_payload_bytes: acc.max_payload_bytes,
+                last_used_ms: acc.last_used_ms,
+            }
+        })
+        .collect();
+    by_tool.sort_by(|a, b| {
+        b.calls
+            .cmp(&a.calls)
+            .then_with(|| b.last_used_ms.cmp(&a.last_used_ms))
+            .then_with(|| a.tool_name.cmp(&b.tool_name))
+    });
+
+    let mut unused_tools: Vec<String> = registered_tools
+        .iter()
+        .filter(|name| !used_names.contains(*name))
+        .cloned()
+        .collect();
+    unused_tools.sort();
+    unused_tools.dedup();
+
+    let mut by_client: Vec<McpClientUsageStats> = clients
+        .into_iter()
+        .map(|(client_name, acc)| McpClientUsageStats {
+            client_name,
+            calls: acc.calls,
+            share: compute_rate(acc.calls, total_calls),
+            error_calls: acc.error_calls,
+            last_used_ms: acc.last_used_ms,
+        })
+        .collect();
+    by_client.sort_by(|a, b| {
+        b.calls
+            .cmp(&a.calls)
+            .then_with(|| b.last_used_ms.cmp(&a.last_used_ms))
+            .then_with(|| a.client_name.cmp(&b.client_name))
+    });
+
+    let by_day: Vec<McpDailyUsageBucket> = days
+        .into_iter()
+        .map(|(day, (calls, errs))| McpDailyUsageBucket {
+            day,
+            calls,
+            error_calls: errs,
+        })
+        .collect();
+
+    Ok(McpToolUsageAnalyticsSummary {
+        since_days,
+        total_calls,
+        error_calls,
+        error_rate: compute_rate(error_calls, total_calls),
+        slow_calls,
+        total_payload_bytes,
+        unique_tools_used: by_tool.len(),
+        registered_tool_count: registered_tools.len(),
+        by_tool,
+        unused_tools,
+        by_client,
+        by_day,
     })
 }

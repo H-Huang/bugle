@@ -11,10 +11,11 @@ pub use providers::{
 pub use secrets::{generate_random_hex_token, load_or_create_mcp_token, rotate_mcp_token, SecretStore};
 pub use server::{
     build_router, capture_window_with_privacy, fire_webhook, list_visible_windows_with_privacy,
-    serve_local_server, start_local_server, BusServerState, CaptureActiveOptionsCallback,
-    CaptureCallback, CaptureWindowCallback, DashcamStatusCallback, ListWindowsCallback, McpSlowCall,
-    McpToolLatencyStats, McpUsageStats, PipelinePerfReport, TargetedWindowCaptureResult,
-    VisibleSummaryCallback,
+    mcp_registered_tool_names, serve_local_server, start_local_server, BusServerState,
+    CaptureActiveOptionsCallback, CaptureCallback, CaptureWindowCallback, DashcamStatusCallback,
+    DevRuntimeLogsCallback, DevVoiceBundleCallback, DevVoiceEventsCallback, ListWindowsCallback,
+    McpSlowCall, McpToolLatencyStats, McpUsageStats, PipelinePerfReport, RuntimeStatusCallback,
+    TargetedWindowCaptureResult, VisibleSummaryCallback,
 };
 pub use tools_api::{
     InvokeToolActionCallback, LlmCompleteCallback, ToolBusBridge, TranscriptionTransitionCallback,

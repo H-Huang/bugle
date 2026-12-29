@@ -45,10 +45,11 @@ pub use session::{
     SWITCH_GESTURE_GRACE_MS,
 };
 pub use text_pipeline::{
-    extract_canonical_terms, extract_focused_correction_window, extract_safe_correction_aliases,
-    format_send_keyword_options, is_common_english_word, is_safe_learned_alias,
-    match_trailing_send_keyword, parse_vocabulary_entry, primary_send_keyword, remove_filler_words,
-    DictationTextPipeline, TrailingKeywordMatch, VocabEntry,
+    collapse_spoken_disfluencies, extract_canonical_terms, extract_focused_correction_window,
+    extract_safe_correction_aliases, format_send_keyword_options, is_common_english_word,
+    is_safe_learned_alias, match_trailing_send_keyword, parse_vocabulary_entry,
+    primary_send_keyword, remove_filler_words, DictationTextPipeline, TrailingKeywordMatch,
+    VocabEntry,
 };
 pub use turn_detector::{
     ambient_idle_standby_discard_reason, apply_sustained_silence_override,
@@ -56,8 +57,9 @@ pub use turn_detector::{
     external_dictation_countdown_ms, external_dictation_remaining_ms,
     external_dictation_remaining_ms_with_bias,
     extract_smart_turn_mel_features, has_mid_sentence_restart, is_filler_or_empty,
-    next_hold_retry_silence_ms, should_suppress_low_confidence_ambient_start,
-    slice_smart_turn_audio_window, syntactic_closure_score,
+    next_hold_retry_silence_ms, plan_streaming_terminal_punct_flush,
+    should_suppress_low_confidence_ambient_start, slice_smart_turn_audio_window,
+    streaming_terminal_punct_suffix, syntactic_closure_score,
     transcript_with_streaming_terminal_punct, TurnContextSignals, TurnDecision, TurnEvaluation,
     AUTO_ARMED_EMPTY_START_MIN_TOKEN_PROB, AUTO_ARMED_MIN_TOKEN_PROB, BREATHING_ROOM_WAIT_MS,
     EXTERNAL_BREATHING_ROOM_WAIT_MS, EXTERNAL_FAST_SEND_WAIT_MS, EXTERNAL_MIN_COUNTDOWN_MS,

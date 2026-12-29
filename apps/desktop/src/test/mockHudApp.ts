@@ -216,6 +216,7 @@ export const mockApi = {
   rotateMcpToken: vi.fn(),
   getMcpClientsStatus: vi.fn(),
   getMcpUsageStats: vi.fn(),
+  getMcpUsageAnalytics: vi.fn(),
   getPipelinePerfStats: vi.fn(),
   resetPipelinePerfStats: vi.fn(),
   getAppResourceUsage: vi.fn(),
@@ -470,6 +471,7 @@ export function resetHudAppMocks() {
   mockApi.getMcpClientsStatus.mockResolvedValue([]);
   mockApi.getMcpUsageStats.mockResolvedValue({
     totalCalls: 0,
+    errorCalls: 0,
     lastCalledAt: null,
     lastTool: null,
     toolCounts: {},
@@ -477,6 +479,20 @@ export function resetHudAppMocks() {
     slowCalls: 0,
     toolLatencies: {},
     recentSlowCalls: [],
+  });
+  mockApi.getMcpUsageAnalytics.mockResolvedValue({
+    sinceDays: 30,
+    totalCalls: 0,
+    errorCalls: 0,
+    errorRate: 0,
+    slowCalls: 0,
+    totalPayloadBytes: 0,
+    uniqueToolsUsed: 0,
+    registeredToolCount: 26,
+    byTool: [],
+    unusedTools: [],
+    byClient: [],
+    byDay: [],
   });
   mockApi.getPipelinePerfStats.mockResolvedValue({
     contextPipeline: {

@@ -71,6 +71,14 @@ impl CaptureTrigger {
             force_ocr: true,
         }
     }
+
+    pub fn programmatic(kind: &str, label: Option<String>) -> Self {
+        Self {
+            kind: kind.to_string(),
+            label,
+            force_ocr: true,
+        }
+    }
 }
 
 /// Full in-RAM UI moment including encoded JPEG bytes for instant MCP vision / contact-sheet use.

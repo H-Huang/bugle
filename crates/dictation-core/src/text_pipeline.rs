@@ -71,6 +71,7 @@ pub fn extract_canonical_terms(raw_entries: &[String]) -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct DictationTextPipeline {
     pub remove_fillers: bool,
+    pub collapse_disfluencies: bool,
     entries: Vec<CompiledEntry>,
     aliases: Vec<CompiledAlias>,
     single_word_terms: Vec<CompiledNearMissTerm>,
@@ -702,6 +703,7 @@ impl DictationTextPipeline {
 
         Self {
             remove_fillers,
+            collapse_disfluencies: remove_fillers,
             entries,
             aliases,
             single_word_terms,
@@ -713,20 +715,34 @@ impl DictationTextPipeline {
         }
     }
 
-    pub fn is_noop(&self) -> bool {
-        !self.remove_fillers && self.entries.is_empty()
+    /// Explicitly enables or disables consecutive spoken disfluency collapse
+    /// (`let's let's` -> `let's`, `check the check the` -> `check the`) independently of
+    /// filler-word removal.
+    pub fn with_disfluency_collapse(mut self, enabled: bool) -> Self {
+        self.collapse_disfluencies = enabled;
+        self
     }
 
-    /// Applies filler removal, unambiguous built-in compound joins (`work tree` -> `worktree`),
-    /// and personal dictionary normalization in <1 ms.
+    pub fn is_noop(&self) -> bool {
+        !self.remove_fillers && !self.collapse_disfluencies && self.entries.is_empty()
+    }
+
+    /// Applies filler removal, consecutive spoken disfluency cleanup (`let's let's` -> `let's`,
+    /// `check the check the` -> `check the`), unambiguous built-in compound joins
+    /// (`work tree` -> `worktree`), and personal dictionary normalization in <1 ms.
     pub fn apply(&self, text: &str) -> String {
         if text.trim().is_empty() {
             return text.to_string();
         }
-        let step1 = if self.remove_fillers {
+        let without_fillers = if self.remove_fillers {
             remove_filler_words(text)
         } else {
             text.to_string()
+        };
+        let step1 = if self.collapse_disfluencies {
+            collapse_spoken_disfluencies(&without_fillers)
+        } else {
+            without_fillers
         };
         if step1.trim().is_empty() {
             return step1;
@@ -927,7 +943,15 @@ impl DictationTextPipeline {
                 continue;
             }
             let dist = levenshtein_ascii(word_lower, &candidate.lower);
-            let max_phonetic_dist = if candidate.lower.len() >= 8 { 3 } else { 2 };
+            // Require tighter edit distance on short (5-letter) terms so sound_key vowel collapse
+            // cannot rewrite unrelated 5-letter words at 40% edit distance (e.g. "makes" -> "macOS").
+            let max_phonetic_dist = if candidate.lower.len() >= 8 {
+                3
+            } else if candidate.lower.len() >= 6 {
+                2
+            } else {
+                1
+            };
             let phonetic_match = sound_eq && dist <= max_phonetic_dist;
             let voiced_match = voiced_stop_eq && dist <= 2;
             let strict_typo_match = can_be_strict_typo && dist == 1;
@@ -1200,6 +1224,324 @@ fn is_filler_token(lower: &str) -> bool {
         lower,
         "um" | "umm" | "ummm" | "uh" | "uhh" | "uhhh" | "er" | "erm" | "ah" | "ahh" | "hmm" | "hm"
     )
+}
+
+fn is_pure_horizontal_space(gap: &str) -> bool {
+    !gap.is_empty() && gap.bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+fn normalize_disfluency_token(lower: &str) -> String {
+    if lower.contains('’') {
+        lower.replace('’', "'")
+    } else {
+        lower.to_string()
+    }
+}
+
+fn is_spoken_number_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "zero"
+            | "oh"
+            | "one"
+            | "two"
+            | "three"
+            | "four"
+            | "five"
+            | "six"
+            | "seven"
+            | "eight"
+            | "nine"
+            | "ten"
+            | "eleven"
+            | "twelve"
+            | "thirteen"
+            | "fourteen"
+            | "fifteen"
+            | "sixteen"
+            | "seventeen"
+            | "eighteen"
+            | "nineteen"
+            | "twenty"
+            | "thirty"
+            | "forty"
+            | "fifty"
+            | "sixty"
+            | "seventy"
+            | "eighty"
+            | "ninety"
+            | "hundred"
+            | "thousand"
+            | "million"
+            | "billion"
+    )
+}
+
+/// Grammatically valid English adjacent doubles, emphatic reduplications, and expressive
+/// interjections that must NEVER be collapsed by single-word stutter cleanup.
+fn is_preserved_single_word_double(lower: &str) -> bool {
+    matches!(
+        lower,
+        // Grammatically valid English adjacent doubles ("that that", "had had", "is is",
+        // "log in in Chrome", "turn it on on Monday") and common clause-boundary pronouns
+        // when STT omits a period ("let's add this this sounds good", "send it it works").
+        "that"
+            | "this"
+            | "it"
+            | "had"
+            | "is"
+            | "was"
+            | "do"
+            | "does"
+            | "did"
+            | "can"
+            | "will"
+            | "in"
+            | "on"
+            | "out"
+            | "up"
+            | "off"
+            // Emphatic degree & evaluative reduplication ("very very", "really really",
+            // "tiny tiny", "good good", "great great").
+            | "very"
+            | "really"
+            | "so"
+            | "too"
+            | "much"
+            | "many"
+            | "far"
+            | "long"
+            | "way"
+            | "more"
+            | "super"
+            | "tiny"
+            | "big"
+            | "small"
+            | "little"
+            | "huge"
+            | "good"
+            | "great"
+            | "nice"
+            | "cool"
+            | "fine"
+            | "right"
+            // Expressive interjections, imperatives, and mic-check words.
+            | "no"
+            | "yes"
+            | "yeah"
+            | "yep"
+            | "nah"
+            | "ha"
+            | "haha"
+            | "bye"
+            | "go"
+            | "wait"
+            | "stop"
+            | "hey"
+            | "whoa"
+            | "well"
+            | "okay"
+            | "ok"
+            | "sure"
+            | "please"
+            | "knock"
+            | "blah"
+            | "yada"
+            | "tsk"
+            | "tut"
+            | "boo"
+            | "ta"
+            | "choo"
+            | "ding"
+            | "beep"
+            | "bang"
+            | "boom"
+            | "oop"
+            | "oops"
+            | "hello"
+            | "hi"
+            | "test"
+    )
+}
+
+fn is_eligible_disfluency_token(raw: &str, norm_lower: &str) -> bool {
+    if raw.is_empty() || norm_lower.is_empty() {
+        return false;
+    }
+    // Preserve single-quoted tokens (`'foo'`).
+    if raw.starts_with(['\'', '’']) || raw.ends_with(['\'', '’']) {
+        return false;
+    }
+    // Preserve numbers, version tags, and spoken number words (`5 5`, `v2 v2`, `one two one two`).
+    if raw.chars().any(|c| c.is_ascii_digit()) || is_spoken_number_word(norm_lower) {
+        return false;
+    }
+    // Preserve ALL-CAPS acronyms/codes (`OK OK`, `AI AI`, `AB CD AB CD`).
+    if raw.chars().count() >= 2 && raw.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()) {
+        return false;
+    }
+    // Preserve spelled-out single letters (`b b`, `x x`) while allowing article/pronoun (`a a`, `I I`).
+    if raw.chars().count() == 1 && !matches!(norm_lower, "a" | "i") {
+        return false;
+    }
+    true
+}
+
+fn has_glued_compound_boundary(text: &str, start: usize, end: usize) -> bool {
+    let prev_char = text[..start].chars().next_back();
+    let next_char = text[end..].chars().next();
+    matches!(prev_char, Some('-' | '_' | '/' | '.')) || matches!(next_char, Some('-' | '_' | '/'))
+}
+
+fn collapse_spoken_disfluencies_once(text: &str) -> Option<String> {
+    let spans = scan_word_spans(text);
+    if spans.len() < 2 {
+        return None;
+    }
+    let norm: Vec<String> = spans
+        .iter()
+        .map(|s| normalize_disfluency_token(&s.lower))
+        .collect();
+    let n = spans.len();
+
+    // Try longest short-phrase restarts first (3-word, 2-word), then single-word stutters (1-word).
+    for gram in [3usize, 2, 1] {
+        if n < gram * 2 {
+            continue;
+        }
+        let mut skips: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i + gram * 2 <= n {
+            // Check exact normalized match between copy 1 (`i..i+gram`) and copy 2 (`i+gram..i+2*gram`).
+            let mut same = true;
+            for k in 0..gram {
+                if norm[i + k] != norm[i + gram + k] {
+                    same = false;
+                    break;
+                }
+            }
+            if !same {
+                i += 1;
+                continue;
+            }
+
+            // Require pure horizontal whitespace between every adjacent token inside and between both copies
+            // so we never cross commas, sentence boundaries, quotes, hyphens, or newlines.
+            let mut pure_spaces = true;
+            for k in 0..(gram * 2 - 1) {
+                if !is_pure_horizontal_space(&text[spans[i + k].end..spans[i + k + 1].start]) {
+                    pure_spaces = false;
+                    break;
+                }
+            }
+            if !pure_spaces {
+                i += 1;
+                continue;
+            }
+
+            // Never touch tokens glued to hyphenated/slashed/dotted compounds (`auto-submit submit`, `.env .env`).
+            let lhs_start = spans[i].start;
+            let lhs_end = spans[i + gram - 1].end;
+            let rhs_end = spans[i + gram * 2 - 1].end;
+            if has_glued_compound_boundary(text, lhs_start, rhs_end) {
+                i += 1;
+                continue;
+            }
+
+            // Every token in the repeated span must be eligible (no digits, number words, acronyms, etc.).
+            let all_eligible = (0..gram).all(|k| {
+                let raw1 = &text[spans[i + k].start..spans[i + k].end];
+                let raw2 = &text[spans[i + gram + k].start..spans[i + gram + k].end];
+                is_eligible_disfluency_token(raw1, &norm[i + k])
+                    && is_eligible_disfluency_token(raw2, &norm[i + gram + k])
+            });
+            if !all_eligible {
+                i += 1;
+                continue;
+            }
+
+            if gram == 1 {
+                if is_preserved_single_word_double(&norm[i]) {
+                    i += 1;
+                    continue;
+                }
+            } else {
+                // Multi-word phrase must contain at least 2 distinct words so `foo foo foo foo`
+                // cannot bypass the single-word 3+ repetition guard.
+                if (1..gram).all(|k| norm[i + k] == norm[i]) {
+                    i += 1;
+                    continue;
+                }
+            }
+
+            // Exact 2x run guard: preserve deliberate 3+ consecutive repetitions (`foo foo foo`).
+            let preceded_by_copy = i >= gram
+                && (0..gram).all(|k| norm[i - gram + k] == norm[i + k])
+                && (0..gram).all(|k| {
+                    is_pure_horizontal_space(&text[spans[i - gram + k].end..spans[i - gram + k + 1].start])
+                });
+            let followed_by_copy = i + gram * 3 <= n
+                && (0..gram).all(|k| norm[i + gram * 2 + k] == norm[i + k])
+                && (0..gram).all(|k| {
+                    is_pure_horizontal_space(
+                        &text[spans[i + gram * 2 - 1 + k].end..spans[i + gram * 2 + k].start],
+                    )
+                });
+            if preceded_by_copy || followed_by_copy {
+                i += 1;
+                continue;
+            }
+
+            // Keep copy 1's exact text/casing (preserving sentence-initial capitalization like
+            // "Or or" -> "Or" and "What do you what do you" -> "What do you") and drop the gap + copy 2
+            // (preserving any trailing punctuation attached after `rhs_end`).
+            skips.push((lhs_end, rhs_end));
+            i += gram * 2;
+        }
+
+        if !skips.is_empty() {
+            let mut out = String::with_capacity(text.len());
+            let mut cursor = 0usize;
+            for (skip_start, skip_end) in skips {
+                out.push_str(&text[cursor..skip_start]);
+                cursor = skip_end;
+            }
+            out.push_str(&text[cursor..]);
+            return Some(out);
+        }
+    }
+
+    None
+}
+
+/// Collapses verbatim consecutive spoken stutters and short-phrase restarts (`"let's let's"` ->
+/// `"let's"`, `"scope scope"` -> `"scope"`, `"check the check the"` -> `"check the"`,
+/// `"What do you what do you think?"` -> `"What do you think?"`) that acoustic-faithful STT
+/// transducers (such as Parakeet TDT) emit verbatim and that can remain after filler removal
+/// (`"let's, um, let's"` -> `"let's"`).
+///
+/// Strictly preserves grammatically valid English doubles (`"that that"`, `"had had"`, `"is is"`,
+/// `"log in in Chrome"`), emphatic reduplications (`"very very"`, `"really really"`, `"tiny tiny"`),
+/// interjections (`"no no"`, `"yes yes"`, `"wait wait"`), numbers/digits/acronyms, punctuated
+/// boundaries (`"No, no"`, `"Done. Done"`), hyphenated compounds, and deliberate 3+ repetitions.
+pub fn collapse_spoken_disfluencies(text: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+    let mut current = text.to_string();
+    // Bounded multi-pass (at most 4 iterations) handles nested restarts like
+    // `"I don't know I don't I don't know"` -> `"I don't know I don't know"` -> `"I don't know"`
+    // and sentences with both a phrase restart and a separate single-word stutter.
+    for _ in 0..4 {
+        let Some(next) = collapse_spoken_disfluencies_once(&current) else {
+            break;
+        };
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
 }
 
 #[derive(Debug, Clone)]
@@ -1673,11 +2015,152 @@ fn normalize_builtin_compounds(text: &str) -> String {
     out
 }
 
-/// Curated set of common English words that phonetic near-miss matching must NEVER rewrite,
-/// and that passive vocabulary extraction must not treat as rare jargon.
+fn in_common_words_table(candidate: &str) -> bool {
+    COMMON_ENGLISH_WORDS.binary_search(&candidate).is_ok()
+}
+
+fn is_ascii_consonant(b: u8) -> bool {
+    b.is_ascii_lowercase() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+fn matches_common_stem_with_e_or_double(stem: &str) -> bool {
+    if stem.len() >= 4 && in_common_words_table(stem) {
+        return true;
+    }
+    if stem.len() >= 3 {
+        let mut with_e = String::with_capacity(stem.len() + 1);
+        with_e.push_str(stem);
+        with_e.push('e');
+        if in_common_words_table(&with_e) {
+            return true;
+        }
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 5
+        && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+        && is_ascii_consonant(bytes[bytes.len() - 1])
+        && in_common_words_table(&stem[..stem.len() - 1])
+    {
+        return true;
+    }
+    false
+}
+
+/// Curated set of common English words (plus their regular English morphological inflections)
+/// that phonetic near-miss matching must NEVER rewrite, and that passive vocabulary extraction
+/// must not treat as rare jargon.
 /// Explicit `heard_as` aliases still override if the user intentionally asks for them.
 pub fn is_common_english_word(word: &str) -> bool {
-    COMMON_ENGLISH_WORDS.binary_search(&word).is_ok()
+    if in_common_words_table(word) {
+        return true;
+    }
+    if word.len() < 5 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+
+    // Regular plurals & 3rd-person singular verbs (`makes`, `macros`, `codes`, `matches`, `retries`)
+    if let Some(stem) = word.strip_suffix("ies") {
+        if stem.len() >= 3 {
+            let mut with_y = String::with_capacity(stem.len() + 1);
+            with_y.push_str(stem);
+            with_y.push('y');
+            if in_common_words_table(&with_y) {
+                return true;
+            }
+        }
+    }
+    if let Some(stem) = word.strip_suffix("es") {
+        if stem.len() >= 4 && in_common_words_table(stem) {
+            return true;
+        }
+    }
+    if !word.ends_with("ss") {
+        if let Some(stem) = word.strip_suffix('s') {
+            if stem.len() >= 4 && in_common_words_table(stem) {
+                return true;
+            }
+        }
+    }
+
+    // Regular past tense & past participles (`checked`, `scoped`, `shipped`, `retried`)
+    if let Some(stem) = word.strip_suffix("ied") {
+        if stem.len() >= 3 {
+            let mut with_y = String::with_capacity(stem.len() + 1);
+            with_y.push_str(stem);
+            with_y.push('y');
+            if in_common_words_table(&with_y) {
+                return true;
+            }
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ed") {
+        if matches_common_stem_with_e_or_double(stem) {
+            return true;
+        }
+    }
+
+    // Regular participles & gerunds (`checking`, `making`, `shipping`)
+    if let Some(stem) = word.strip_suffix("ing") {
+        if matches_common_stem_with_e_or_double(stem) {
+            return true;
+        }
+    }
+
+    // Regular agent nouns & comparatives/superlatives (`makers`, `coders`, `cleaner`, `heavier`, `tightest`)
+    if let Some(stem) = word.strip_suffix("ier") {
+        if stem.len() >= 3 {
+            let mut with_y = String::with_capacity(stem.len() + 1);
+            with_y.push_str(stem);
+            with_y.push('y');
+            if in_common_words_table(&with_y) {
+                return true;
+            }
+        }
+    }
+    if let Some(stem) = word.strip_suffix("iest") {
+        if stem.len() >= 3 {
+            let mut with_y = String::with_capacity(stem.len() + 1);
+            with_y.push_str(stem);
+            with_y.push('y');
+            if in_common_words_table(&with_y) {
+                return true;
+            }
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ers") {
+        if matches_common_stem_with_e_or_double(stem) {
+            return true;
+        }
+    }
+    if let Some(stem) = word.strip_suffix("er") {
+        if matches_common_stem_with_e_or_double(stem) {
+            return true;
+        }
+    }
+    if let Some(stem) = word.strip_suffix("est") {
+        if matches_common_stem_with_e_or_double(stem) {
+            return true;
+        }
+    }
+
+    // Regular `-ly` / `-ily` adverbs (`tightly`, `cleanly`, `happily`, `strictly`)
+    if let Some(stem) = word.strip_suffix("ily") {
+        if stem.len() >= 3 {
+            let mut with_y = String::with_capacity(stem.len() + 1);
+            with_y.push_str(stem);
+            with_y.push('y');
+            if in_common_words_table(&with_y) {
+                return true;
+            }
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ly") {
+        if stem.len() >= 4 && in_common_words_table(stem) {
+            return true;
+        }
+    }
+
+    false
 }
 
 // Keep strictly sorted for O(log N) binary_search!
@@ -2376,6 +2859,181 @@ mod tests {
         assert_eq!(
             pipe.apply("Check bugle auto-necks and torchtitan_bump on this project for custombrand."),
             "Check Bugle auto-next and torchtitan_bump on this project for CustomBrand."
+        );
+    }
+
+    #[test]
+    fn collapse_spoken_disfluencies_cleans_stutters_and_restarts_while_preserving_valid_doubles() {
+        // 1. Single-word spoken micro-stutters (including contractions, mixed apostrophes,
+        //    sentence-initial capitalization, trailing punctuation, and post-filler duplicates).
+        assert_eq!(
+            collapse_spoken_disfluencies("Yes, let's let's do this"),
+            "Yes, let's do this"
+        );
+        assert_eq!(
+            collapse_spoken_disfluencies("Yes, let’s let's do this."),
+            "Yes, let’s do this."
+        );
+        assert_eq!(
+            collapse_spoken_disfluencies("Yes, let's let's."),
+            "Yes, let's."
+        );
+        assert_eq!(
+            collapse_spoken_disfluencies("Yeah, let's scope scope out a small PR."),
+            "Yeah, let's scope out a small PR."
+        );
+        assert_eq!(
+            collapse_spoken_disfluencies("Or or maybe this should be specified or or not."),
+            "Or maybe this should be specified or not."
+        );
+        assert_eq!(
+            collapse_spoken_disfluencies("I I think a a quick check helps."),
+            "I think a quick check helps."
+        );
+
+        // 2. Short-phrase restarts (2-word, 3-word, nested, and combined with single-word stutter).
+        assert_eq!(
+            collapse_spoken_disfluencies("Yeah, check the check the Bugle app and and see how to fix it"),
+            "Yeah, check the Bugle app and see how to fix it"
+        );
+        assert_eq!(
+            collapse_spoken_disfluencies("What do you what do you think? Or or maybe later."),
+            "What do you think? Or maybe later."
+        );
+        assert_eq!(
+            collapse_spoken_disfluencies("So I don't know I don't I don't know how much we can tune"),
+            "So I don't know how much we can tune"
+        );
+
+        // 3. Pipeline integration: filler removal + disfluency collapse composes cleanly,
+        //    and opting out (`remove_fillers = false`) preserves verbatim text.
+        let pipe_clean = DictationTextPipeline::new(true, &[]);
+        assert_eq!(
+            pipe_clean.apply("Yes, let's, um, let's do this."),
+            "Yes, let's do this."
+        );
+        assert_eq!(
+            pipe_clean.apply("The, uh, the file is ready."),
+            "The file is ready."
+        );
+        let pipe_verbatim = DictationTextPipeline::new(false, &[]);
+        assert_eq!(
+            pipe_verbatim.apply("Yes, let's let's do this."),
+            "Yes, let's let's do this."
+        );
+        let pipe_fillers_only =
+            DictationTextPipeline::new(true, &[]).with_disfluency_collapse(false);
+        assert_eq!(
+            pipe_fillers_only.apply("Um, yes, let's let's do this."),
+            "Yes, let's let's do this."
+        );
+
+        // 4. Negative guards — grammatically valid English doubles and unpunctuated
+        //    clause-boundary pronouns (`this this`, `it it`) MUST stay intact.
+        for valid in [
+            "I know that that works.",
+            "Let's add this this sounds good.",
+            "Send it it kind of works.",
+            "She had had enough already.",
+            "What it is is clear.",
+            "What it was was unexpected.",
+            "What we do do is verify it.",
+            "Please log in in Chrome first.",
+            "Turn it on on Monday morning.",
+            "Find out out there.",
+            "Bring it up up front.",
+        ] {
+            assert_eq!(
+                collapse_spoken_disfluencies(valid),
+                valid,
+                "grammatical English double must be preserved: {valid}"
+            );
+        }
+
+        // 5. Negative guards — emphatic reduplications, interjections, numbers, acronyms,
+        //    punctuated boundaries, compounds, and deliberate 3+ repetitions MUST stay intact.
+        for preserved in [
+            "It is very very fast and really really clean.",
+            "A tiny tiny 10 megabyte model.",
+            "Good good, great great chatting with you.",
+            "No no, wait wait, yes yes!",
+            "No, no, I meant the other branch.",
+            "Come on, come on!",
+            "Done. Done.",
+            "I don't know. I don't know how they do it.",
+            "The code is five five zero zero and 1 2 1 2.",
+            "Press 5 5 then OK OK.",
+            "Spell b b and x x carefully.",
+            "Check auto-submit submit and .env .env files.",
+            "Check 'let's' 'let's' in quotes.",
+            "Echo echo echo on the mic.",
+            "Echo echo echo echo four times.",
+            "Test test right now.",
+        ] {
+            assert_eq!(
+                collapse_spoken_disfluencies(preserved),
+                preserved,
+                "preserved negative-guard case was modified: {preserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn morphological_common_word_protection_and_short_term_near_miss_guard() {
+        // Regular English inflections of common roots are protected automatically.
+        for common in [
+            "makes", "macros", "makers", "takes", "gives", "codes", "clouds", "modes", "matches",
+            "retries", "retried", "scoped", "shipped", "checking", "making", "shipping", "cleaner",
+            "tightest", "heavier", "tightly", "cleanly", "happily",
+        ] {
+            assert!(
+                is_common_english_word(common),
+                "expected regular English inflection `{common}` to be recognized as common"
+            );
+        }
+        // Genuine technical jargon and proper terms remain unprotected so normalization works.
+        for jargon in [
+            "kubernetes",
+            "worktrees",
+            "macos",
+            "codex",
+            "tauri",
+            "bugle",
+            "postgres",
+            "parakeet",
+            "silero",
+        ] {
+            assert!(
+                !is_common_english_word(jargon),
+                "technical term `{jargon}` must not be misclassified as a common English word"
+            );
+        }
+
+        // Real regression (`flag-20261229-163531`): "makes" must NEVER rewrite to "macOS",
+        // nor "codes"/"clouds"/"macros" to short 5-letter technical terms.
+        let pipe = DictationTextPipeline::with_context_vocabulary(
+            true,
+            &["macOS".to_string(), "Codex".to_string(), "Tauri".to_string()],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            pipe.apply("I think keeping it scoped tightly makes sense to me."),
+            "I think keeping it scoped tightly makes sense to me."
+        );
+        assert_eq!(
+            pipe.apply("Our makers write macros and codes across modes cleanly."),
+            "Our makers write macros and codes across modes cleanly."
+        );
+        // Short 5-letter terms still normalize exact matches and genuine 1-edit phonetic typos,
+        // while rejecting distant 2-edit non-common collisions (`mikes` -> not `macOS`).
+        assert_eq!(
+            pipe.apply("Build on macos with makos, kodex, and touri."),
+            "Build on macOS with macOS, Codex, and Tauri."
+        );
+        assert_eq!(
+            pipe.apply("Two mikes on stage."),
+            "Two mikes on stage."
         );
     }
 }

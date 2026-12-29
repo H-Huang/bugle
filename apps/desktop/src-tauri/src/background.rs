@@ -845,6 +845,7 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                             );
                             if !redacted {
                                 crate::attention::handle_focused_window_changed(&state, &scrubbed);
+                                crate::attention::check_undo_auto_next_jump(&state, &scrubbed);
                             }
                             last_key = Some(key);
 
@@ -863,14 +864,31 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                     last_logged_display = Some(display);
                                 } else if last_logged_ctx_key.as_deref() != Some(ctx_key.as_str()) {
                                     let now = tokio::time::Instant::now();
-                                    let (trigger, clicked_label) = recent_trigger
-                                        .as_ref()
-                                        .filter(|(_, _, ts)| {
-                                            now.saturating_duration_since(*ts)
-                                                <= std::time::Duration::from_secs(2)
-                                        })
-                                        .map(|(t, lbl, _)| (t.clone(), lbl.clone()))
-                                        .unwrap_or_else(|| ("focus".to_string(), None));
+                                    let (trigger, clicked_label) = if let Some((prog_trig, prog_lbl)) =
+                                        state.thread_watches.take_recent_programmatic_focus_trigger(
+                                            std::time::Duration::from_secs(3),
+                                        )
+                                    {
+                                        spawn_ui_moment_burst(
+                                            &state,
+                                            &mut moment_burst_task,
+                                            context_engine::CaptureTrigger::programmatic(
+                                                prog_trig,
+                                                prog_lbl.clone(),
+                                            ),
+                                            &[120],
+                                        );
+                                        (prog_trig.to_string(), prog_lbl)
+                                    } else {
+                                        recent_trigger
+                                            .as_ref()
+                                            .filter(|(_, _, ts)| {
+                                                now.saturating_duration_since(*ts)
+                                                    <= std::time::Duration::from_secs(2)
+                                            })
+                                            .map(|(t, lbl, _)| (t.clone(), lbl.clone()))
+                                            .unwrap_or_else(|| ("focus".to_string(), None))
+                                    };
                                     pending_log = Some(PendingContextLog {
                                         window: scrubbed,
                                         ctx_key,

@@ -14,7 +14,7 @@ use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::Layer;
 
-const MAX_LOG_RING_LINES: usize = 300;
+const MAX_LOG_RING_LINES: usize = 600;
 const MAX_TIMELINE_DAYS: u64 = 14;
 /// Default flag capture length: last 60 seconds of 16 kHz mono audio.
 pub const DEFAULT_FLAG_AUDIO_SECONDS: u32 = 60;
@@ -154,6 +154,30 @@ pub fn snapshot_recent_logs() -> String {
         out.push('\n');
     }
     out
+}
+
+/// Returns up to `limit` most recent backend tracing lines from the in-RAM ring buffer
+/// (already secret/PII-redacted), optionally filtered by a case-insensitive substring.
+pub fn snapshot_recent_log_lines(filter: Option<&str>, limit: usize) -> Vec<String> {
+    let cap = limit.clamp(1, MAX_LOG_RING_LINES);
+    let needle = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let guard = log_ring().lock();
+    let mut matched: Vec<String> = guard
+        .iter()
+        .rev()
+        .filter(|line| {
+            needle
+                .as_deref()
+                .is_none_or(|q| line.to_ascii_lowercase().contains(q))
+        })
+        .take(cap)
+        .cloned()
+        .collect();
+    matched.reverse();
+    matched
 }
 
 pub fn env_dev_recorder_override() -> Option<bool> {
@@ -305,6 +329,25 @@ pub fn current_git_head_cached() -> Option<String> {
     current_git_head()
 }
 
+/// Optional Smart Turn / Auto-Submit decision metadata attached to an utterance timeline entry
+/// so agents and developers can immediately diagnose why a submission fired or waited.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevSubmitDecisionMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submit_trigger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_smart_turn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub countdown_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub infer_ms: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DevUtteranceInput<'a> {
     pub id_override: Option<&'a str>,
@@ -320,6 +363,7 @@ pub struct DevUtteranceInput<'a> {
     pub anomalies: &'a [String],
     pub raw_pcm_16k: Option<&'a [f32]>,
     pub processed_pcm_16k: Option<&'a [f32]>,
+    pub submit_meta: Option<DevSubmitDecisionMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +406,8 @@ struct DevTimelineUtterance<'a> {
     clip_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     git_head: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    submit_meta: Option<DevSubmitDecisionMeta>,
 }
 
 /// Persists an unflagged utterance into the rolling FIFO `clips/` pool and appends a searchable
@@ -429,6 +475,7 @@ pub fn record_dev_utterance(
         audio_secs,
         clip_dir: rel_clip_dir.clone(),
         git_head: git_head.clone(),
+        submit_meta: input.submit_meta,
     };
 
     let mut written_clip_bytes = 0u64;
@@ -469,6 +516,348 @@ pub fn record_dev_utterance(
         processed_rms: proc_rms,
         git_head,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct DevAutoNextEventInput<'a> {
+    pub outcome: &'a str,
+    pub episode_id: Option<&'a str>,
+    pub app: &'a str,
+    pub from_context: Option<&'a str>,
+    pub to_item_id: Option<&'a str>,
+    pub to_title: Option<&'a str>,
+    pub prune_ms: Option<u64>,
+    pub elapsed_ms: u64,
+    pub abort_reason: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DevTimelineAutoNext<'a> {
+    ts: String,
+    kind: &'static str,
+    outcome: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    episode_id: Option<&'a str>,
+    app: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from_context: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to_item_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to_title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prune_ms: Option<u64>,
+    elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abort_reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git_head: Option<String>,
+}
+
+/// Appends a structured `"kind": "auto_next"` decision line (`jumped`, `aborted`, or `undo_jump`)
+/// into today's searchable `dev-recorder/YYYY-MM-DD.jsonl` timeline.
+pub fn record_dev_auto_next_event(
+    base_dir: &Path,
+    input: DevAutoNextEventInput<'_>,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(base_dir)?;
+    let now = Utc::now();
+    let scrubbed_from = input
+        .from_context
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_to = input
+        .to_title
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let entry = DevTimelineAutoNext {
+        ts: now.to_rfc3339(),
+        kind: "auto_next",
+        outcome: input.outcome,
+        episode_id: input.episode_id,
+        app: input.app,
+        from_context: scrubbed_from.as_deref(),
+        to_item_id: input.to_item_id,
+        to_title: scrubbed_to.as_deref(),
+        prune_ms: input.prune_ms,
+        elapsed_ms: input.elapsed_ms,
+        abort_reason: input.abort_reason,
+        git_head: current_git_head(),
+    };
+    let timeline_path = timeline_path_for(base_dir, now);
+    append_jsonl_line(&timeline_path, &entry)
+}
+
+/// Reads recent structured events (`utterance`, `auto_next`, `flag`, `signal`) from
+/// `dev-recorder/YYYY-MM-DD.jsonl` within the last `window_secs` seconds (spanning UTC midnight),
+/// optionally filtered by `kind` and a case-insensitive substring `query`, returning up to
+/// `limit` newest entries in chronological order.
+pub fn read_recent_dev_events(
+    base_dir: &Path,
+    window_secs: u64,
+    kind_filter: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    read_recent_dev_events_since(base_dir, window_secs, None, kind_filter, query, limit)
+}
+
+/// Same as [`read_recent_dev_events`], plus an optional strict `since_ts_ms` cursor (Unix epoch
+/// milliseconds) so agents can tail only newer events without re-reading prior entries.
+pub fn read_recent_dev_events_since(
+    base_dir: &Path,
+    window_secs: u64,
+    since_ts_ms: Option<i64>,
+    kind_filter: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    let now = Utc::now();
+    let cutoff = now - chrono::Duration::seconds(window_secs.clamp(10, 86_400 * 7) as i64);
+    let cap = limit.clamp(1, 200);
+    let kind_norm = kind_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
+    let query_norm = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    // Scan yesterday + today (plus up to 7 days if window_secs spans multiple days).
+    let days_back = ((window_secs / 86_400) + 1).clamp(1, 7);
+    let mut events: Vec<(DateTime<Utc>, serde_json::Value)> = Vec::new();
+    for offset in (0..=days_back).rev() {
+        let day = now - chrono::Duration::days(offset as i64);
+        let path = timeline_path_for(base_dir, day);
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ref q) = query_norm {
+                if !trimmed.to_ascii_lowercase().contains(q) {
+                    continue;
+                }
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if let Some(ref kf) = kind_norm {
+                let kind = val
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !kind.eq_ignore_ascii_case(kf) {
+                    continue;
+                }
+            }
+            let Some(ts_str) = val.get("ts").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(ts) = DateTime::parse_from_rfc3339(ts_str).map(|d| d.with_timezone(&Utc)) else {
+                continue;
+            };
+            if ts < cutoff {
+                continue;
+            }
+            if let Some(cursor_ms) = since_ts_ms {
+                if ts.timestamp_millis() <= cursor_ms {
+                    continue;
+                }
+            }
+            events.push((ts, val));
+        }
+    }
+
+    events.sort_by_key(|(ts, _)| *ts);
+    if events.len() > cap {
+        let start = events.len() - cap;
+        events.drain(0..start);
+    }
+    events.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Builds a compact, redacted diagnostic summary from a `DictationTraceRecord` JSON object
+/// (keeping the most recent `max_passes` passes plus turn evaluations and rollovers).
+pub fn summarize_dictation_trace_value(
+    trace_val: &serde_json::Value,
+    max_passes: usize,
+) -> serde_json::Value {
+    let pass_cap = max_passes.clamp(1, 50);
+    let passes_all = trace_val
+        .get("passes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let pass_count = passes_all.len();
+    let tail_start = pass_count.saturating_sub(pass_cap);
+    let passes_tail = passes_all[tail_start..].to_vec();
+
+    let rollovers = trace_val
+        .get("rollovers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let turn_evals = trace_val
+        .get("turnEvals")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    serde_json::json!({
+        "sessionId": trace_val.get("sessionId"),
+        "appName": trace_val.get("appName"),
+        "model": trace_val.get("model"),
+        "streamingModel": trace_val.get("streamingModel"),
+        "typedText": trace_val.get("typedText"),
+        "lastTranscript": trace_val.get("lastTranscript"),
+        "droppedWords": trace_val.get("droppedWords").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "anomalies": trace_val.get("anomalies").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "passCount": pass_count,
+        "passesReturned": passes_tail.len(),
+        "passes": passes_tail,
+        "rolloverCount": rollovers.len(),
+        "rollovers": rollovers,
+        "turnEvals": turn_evals,
+    })
+}
+
+fn is_safe_bundle_lookup_token(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 160
+        && !s.contains("..")
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+}
+
+fn find_matching_bundle_dir(
+    base_dir: &Path,
+    subdir: &str,
+    manifest_name: &str,
+    query_id: &str,
+) -> Option<PathBuf> {
+    let parent = base_dir.join(subdir);
+    if !parent.is_dir() {
+        return None;
+    }
+    let exact = parent.join(query_id);
+    if exact.is_dir() {
+        return Some(exact);
+    }
+    let query_lower = query_id.to_ascii_lowercase();
+    let mut dirs: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&parent)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let p = entry.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    // Search newest bundles first (capped to 80 dirs so lookup stays sub-millisecond).
+    dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, dir) in dirs.into_iter().take(80) {
+        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+            if name.to_ascii_lowercase().contains(&query_lower) {
+                return Some(dir);
+            }
+        }
+        let manifest_path = dir.join(manifest_name);
+        if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                for field in ["id", "cardId", "episodeId", "utteranceId"] {
+                    if val
+                        .get(field)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| v.eq_ignore_ascii_case(query_id))
+                    {
+                        return Some(dir);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inspects a saved Dev Flight Recorder bundle (`flags/`, `signals/`, or `clips/`) by exact
+/// bundle ID, `cardId` / `episodeId`, or `utteranceId`, returning parsed redacted metadata,
+/// pass-by-pass `trace.json` summary, log tail, and existing WAV/artifact paths.
+pub fn inspect_dev_voice_bundle(
+    base_dir: &Path,
+    query_id: &str,
+    max_passes: usize,
+    max_log_lines: usize,
+) -> Option<serde_json::Value> {
+    let trimmed = query_id.trim();
+    if !is_safe_bundle_lookup_token(trimmed) {
+        return None;
+    }
+
+    let (bundle_kind, dir, manifest_name) =
+        if let Some(d) = find_matching_bundle_dir(base_dir, "flags", "manifest.json", trimmed) {
+            ("flag", d, "manifest.json")
+        } else if let Some(d) =
+            find_matching_bundle_dir(base_dir, "signals", "manifest.json", trimmed)
+        {
+            ("signal", d, "manifest.json")
+        } else {
+            let d = find_matching_bundle_dir(base_dir, "clips", "meta.json", trimmed)?;
+            ("clip", d, "meta.json")
+        };
+
+    let manifest_val = std::fs::read_to_string(dir.join(manifest_name))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+
+    let trace_summary = std::fs::read_to_string(dir.join("trace.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .map(|val| summarize_dictation_trace_value(&val, max_passes));
+
+    let log_cap = max_log_lines.clamp(1, 300);
+    let logs_tail: Vec<String> = std::fs::read_to_string(dir.join("logs.txt"))
+        .ok()
+        .map(|raw| {
+            let lines: Vec<String> = raw
+                .lines()
+                .map(shared_types::redact::redact_secrets_and_pii)
+                .collect();
+            let start = lines.len().saturating_sub(log_cap);
+            lines[start..].to_vec()
+        })
+        .unwrap_or_default();
+
+    let existing = |name: &str| -> Option<String> {
+        let p = dir.join(name);
+        p.is_file().then(|| p.to_string_lossy().to_string())
+    };
+
+    Some(serde_json::json!({
+        "bundleKind": bundle_kind,
+        "bundleDir": dir.to_string_lossy().to_string(),
+        "manifest": manifest_val,
+        "traceSummary": trace_summary,
+        "logsTail": logs_tail,
+        "files": {
+            "rawWav": existing("raw.wav"),
+            "processedWav": existing("processed.wav"),
+            "voiceNoteWav": existing("voice_note.wav"),
+            "traceJson": existing("trace.json"),
+            "logsTxt": existing("logs.txt"),
+        }
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -1191,6 +1580,7 @@ mod tests {
                 anomalies: &[],
                 raw_pcm_16k: Some(&pcm),
                 processed_pcm_16k: None,
+                submit_meta: None,
             },
         )
         .expect("record utterance");
@@ -1364,6 +1754,120 @@ mod tests {
             Path::new(&manual_flag.flag_dir).exists(),
             "manual flag bundle must remain untouched by signal pruning"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn records_auto_next_and_submit_meta_and_queries_recent_dev_events() {
+        let tmp = std::env::temp_dir().join(format!(
+            "computer-hud-dev-events-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = DevRecorderConfig {
+            enabled: true,
+            ..DevRecorderConfig::default()
+        };
+
+        record_dev_utterance(
+            &tmp,
+            &cfg,
+            DevUtteranceInput {
+                id_override: Some("utt-ep-1"),
+                source: "live_dictation_auto_submit",
+                app_name: "Orca",
+                context_label: Some("computer-hud / main"),
+                raw_transcript: "hello world",
+                typed_text: Some("hello world"),
+                final_text: "hello world",
+                model: "parakeet-tdt-0.6b-v2",
+                vad_threshold: 0.025,
+                dropped_words: &[],
+                anomalies: &[],
+                raw_pcm_16k: None,
+                processed_pcm_16k: None,
+                submit_meta: Some(DevSubmitDecisionMeta {
+                    episode_id: Some("ep-42".into()),
+                    submit_trigger: Some("timed_countdown".into()),
+                    turn_score: Some(0.87),
+                    used_smart_turn: Some(true),
+                    countdown_ms: Some(1400),
+                    infer_ms: Some(62.5),
+                }),
+            },
+        )
+        .expect("record utterance with submit meta");
+
+        record_dev_auto_next_event(
+            &tmp,
+            DevAutoNextEventInput {
+                outcome: "aborted",
+                episode_id: Some("ep-42"),
+                app: "Orca",
+                from_context: Some("computer-hud / main"),
+                to_item_id: None,
+                to_title: None,
+                prune_ms: Some(451),
+                elapsed_ms: 735,
+                abort_reason: Some("UserSpeakingOrDictating"),
+            },
+        )
+        .expect("record auto_next event");
+
+        let all = read_recent_dev_events(&tmp, 300, None, None, 20);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["kind"], "utterance");
+        assert_eq!(all[0]["episodeId"], "ep-42");
+        assert_eq!(all[0]["submitTrigger"], "timed_countdown");
+        assert_eq!(all[0]["usedSmartTurn"], true);
+        assert_eq!(all[1]["kind"], "auto_next");
+        assert_eq!(all[1]["outcome"], "aborted");
+        assert_eq!(all[1]["abortReason"], "UserSpeakingOrDictating");
+        assert_eq!(all[1]["pruneMs"], 451);
+
+        let only_auto_next =
+            read_recent_dev_events(&tmp, 300, Some("auto_next"), Some("speaking"), 10);
+        assert_eq!(only_auto_next.len(), 1);
+        assert_eq!(only_auto_next[0]["episodeId"], "ep-42");
+
+        // Verify sinceTsMs cursor excludes already-seen events.
+        let future_ms = (Utc::now() + chrono::Duration::seconds(5)).timestamp_millis();
+        let after_cursor =
+            read_recent_dev_events_since(&tmp, 300, Some(future_ms), None, None, 20);
+        assert!(after_cursor.is_empty());
+
+        // Verify inspect_dev_voice_bundle resolves flag bundles by cardId and rejects traversal.
+        let settings = AppSettings::default();
+        let flag = save_dev_flag_bundle(
+            &tmp,
+            DevFlagInput {
+                trigger: "hotkey",
+                note: Some("auto-next jumped"),
+                window: None,
+                settings: &settings,
+                trace: None,
+                raw_pcm_16k: None,
+                fallback_processed_pcm_16k: None,
+                voice_note_pcm_16k: None,
+                logs_override: Some("line-1\nline-2\nline-3\n"),
+                card_id: Some("ep-42"),
+                card_text: Some("hello world"),
+                corrected_text: None,
+                edit_diff: None,
+            },
+        )
+        .expect("save flag");
+
+        assert!(inspect_dev_voice_bundle(&tmp, "../etc/passwd", 10, 20).is_none());
+        let inspected_by_card =
+            inspect_dev_voice_bundle(&tmp, "ep-42", 10, 2).expect("inspect by cardId");
+        assert_eq!(inspected_by_card["bundleKind"], "flag");
+        assert_eq!(inspected_by_card["manifest"]["id"], flag.id);
+        assert_eq!(
+            inspected_by_card["logsTail"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(inspected_by_card["logsTail"][1], "line-3");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

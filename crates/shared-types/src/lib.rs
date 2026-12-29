@@ -5,8 +5,8 @@ pub mod redact;
 
 pub use attention::{
     is_safe_attention_url, sanitize_attention_request, AttentionAutoResolve, AttentionFocusTarget,
-    AttentionItem, AttentionPriority, AttentionQueueSnapshot, AttentionQueueState,
-    PushAttentionItemRequest, MAX_ATTENTION_ITEMS,
+    AttentionHistoryEntry, AttentionItem, AttentionPriority, AttentionQueueSnapshot,
+    AttentionQueueState, PushAttentionItemRequest, MAX_ATTENTION_HISTORY, MAX_ATTENTION_ITEMS,
 };
 pub use ghost_cursor::{
     default_ghost_cursor_allowed_apps, GhostAbortReason, GhostActionOutcome, GhostAxControl,
