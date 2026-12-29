@@ -51,6 +51,15 @@ Shared `UiActionRequest` fields:
 - `steps`: bounded step list (1 step in Phase 1; up to 3 in Phase 2)
 - `risk_mode`: `preview_only` | `standard` | `require_confirm`
 
+### Dictation vs. UI Action Disambiguation (Never Guess Inside a Text Input)
+- **Default stays typing:** When the cursor is inside an editable text field (e.g., Antigravity, Slack, editor prompt boxes), speech always goes to **Live Dictation** and types the prompt. Never infer a UI click action from bare spoken dictation (phrases like *"click the submit button"* or *"close that tab"* are common prompt text).
+- **Wake word gate inside text inputs:** Triggering a spoken UI action while focused in a text box requires the explicit wake word prefix (e.g., *"Bugle, click run"* / *"Hey Bugle, ..."*), reusing the existing wake-word hot-pivot path.
+- **Outside a text input:** When no editable text field is focused, spoken UI commands can route to the HUD / Ghost Cursor without a wake word.
+- **Optional dedicated hotkey:** Support an optional separate action hotkey distinct from the normal talk-to-type hotkey (`⌥Space`) so dictation and UI actions never collide.
+- **Agent-driven (MCP) option:** Users can keep strictly dictating prompts to an AI agent while the agent itself drives Ghost Cursor via MCP (`ui_guide`, `ui_preview`, `ui_act`) instead of speaking click commands.
+- **Always cancellable before execution:** Every action shows the Ghost Cursor glide + anticipation hold before clicking; moving/clicking/typing in the target window or pressing `Esc` cancels it (with double-tap `Esc` as the global hard stop).
+- **Risky actions always confirm:** Mutating/external controls (`Delete`, `Send`, `Merge`, `Deploy`, `Purchase`) pause for explicit confirmation before clicking.
+
 ---
 
 ## 4. Clean Trajectory Schema (v1)
