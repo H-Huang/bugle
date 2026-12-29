@@ -241,6 +241,27 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     description: "Attach smart HUD context trailer after dictation in coding apps",
     keywords: ["post-dictation", "context", "trailer", "coding apps", "screenshot", "auto"],
   },
+  {
+    id: "agents-ghost-cursor",
+    tab: "agents",
+    tabLabel: "Agents & MCP",
+    title: "Ghost Cursor (Beta)",
+    description: "Visual cursor glide, anticipation pacing, dry-run preview mode, and app allowlist for desktop UI actions",
+    keywords: [
+      "ghost cursor",
+      "cursor",
+      "computer use",
+      "axpress",
+      "pacing",
+      "cautious",
+      "balanced",
+      "fast",
+      "preview",
+      "dry-run",
+      "allowlist",
+      "sidecar",
+    ],
+  },
   // Models & Keys
   {
     id: "models-resource-usage",

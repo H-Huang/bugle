@@ -53,6 +53,36 @@ public enum ScreenCoordinates {
         )
         return quartzRectToAppKit(quartzRect, primaryDisplayHeight: primaryDisplayHeight)
     }
+
+    /// Returns the 1-based display index containing the largest area of `quartzRect`.
+    public static func displayIndex(
+        forQuartzRect quartzRect: CGRect,
+        screenFramesAppKit: [CGRect],
+        primaryDisplayHeight: CGFloat
+    ) -> Int {
+        guard !screenFramesAppKit.isEmpty else { return 1 }
+        let appKitRect = quartzRectToAppKit(quartzRect, primaryDisplayHeight: primaryDisplayHeight)
+        var bestIndex = 1
+        var bestArea: CGFloat = -1
+        for (idx, frame) in screenFramesAppKit.enumerated() {
+            let intersection = frame.intersection(appKitRect)
+            if !intersection.isNull {
+                let area = intersection.width * intersection.height
+                if area > bestArea {
+                    bestArea = area
+                    bestIndex = idx + 1
+                }
+            }
+        }
+        if bestArea > 0 {
+            return bestIndex
+        }
+        let center = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
+        if let hit = screenFramesAppKit.firstIndex(where: { $0.contains(center) }) {
+            return hit + 1
+        }
+        return 1
+    }
 }
 
 /// Conservative label matching & risky-control classification shared by CLI and tests.
@@ -138,5 +168,39 @@ public enum TargetMatcher {
             return true
         }
         return riskyPhrases.contains(where: { norm.contains($0) })
+    }
+
+    private static let forbiddenApps: Set<String> = [
+        "system settings",
+        "system preferences",
+        "keychain access",
+        "securityagent",
+        "coreservicesuiagent",
+        "localauthenticationuiagent",
+        "1password",
+        "bitwarden",
+        "dashlane",
+        "keepassxc",
+        "lastpass",
+        "passwords"
+    ]
+
+    /// True if the AX role is a hard-blocked sensitive input (e.g. password field).
+    public static func isForbiddenRole(_ role: String) -> Bool {
+        role == "AXSecureTextField"
+    }
+
+    /// True if the application is a non-overridable system security or credential surface.
+    public static func isForbiddenApp(_ appName: String) -> Bool {
+        let norm = normalize(appName)
+        if norm.isEmpty { return false }
+        if forbiddenApps.contains(norm) {
+            return true
+        }
+        return norm.contains("keychain")
+            || norm.contains("securityagent")
+            || norm.contains("1password")
+            || norm.contains("system settings")
+            || norm.contains("system preferences")
     }
 }
