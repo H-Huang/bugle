@@ -1580,7 +1580,7 @@ struct OllamaRouterResponse {
 }
 
 /// Build the ultra-compact (~180 token) system + user prompt for a tiny local Ollama router
-/// model (e.g., `qwen2.5:0.5b` / `qwen2.5:1.5b`).
+/// model (e.g., `qwen3.5:0.8b` / `qwen3.5:2b`).
 pub fn build_ollama_router_prompt(input: &ContextRouteInput) -> (String, String) {
     let system = format!("You are a fast local context router for a desktop coding HUD. Given the user's prompt and open windows, output ONLY valid JSON with keys: {{\"window\":\"none\"|\"focused\"|\"hud\"|\"w1\"...,\"screenshot\":bool,\"transcript\":\"none\"|\"flagged\"|\"recent\"|\"full\",\"agent_session\":string|null,\"confidence\":0..1,\"reason\":string}}. Pick \"hud\" if the prompt is about {} itself (its recording/UI/buttons). Pick a recent window id if the prompt refers to that app/tab. Set screenshot=true only if seeing pixels helps. Set window=\"none\" for self-contained coding questions.", shared_types::brand::APP_NAME);
 

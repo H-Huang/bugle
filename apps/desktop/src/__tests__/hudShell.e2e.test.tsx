@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createBootstrap,
+  createDefaultSettings,
   emitHudEvent,
   isoAt,
   mockApi,
@@ -1073,5 +1074,51 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     expect(
       screen.getByRole("button", { name: "Thumbs down or edit dictation" })
     ).toBeInTheDocument();
+  });
+
+  it("gates Record Mode behind Call Recording Consent modal when unacknowledged and starts after confirmation", async () => {
+    const user = userEvent.setup({ delay: null });
+    const baseSettings = createDefaultSettings();
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: false,
+        settings: {
+          ...baseSettings,
+          dashcam: {
+            ...baseSettings.dashcam!,
+            autoSystemAudio: false,
+            recordingConsentAcknowledged: false,
+            recordingConsentAcknowledgedAt: null,
+          },
+        },
+      })
+    );
+    mockApi.setCallMode.mockClear();
+
+    render(<App />);
+    const recordBtn = await screen.findByRole("button", {
+      name: /Transcript tool/i,
+    });
+    await user.click(recordBtn);
+
+    expect(
+      await screen.findByTestId("recording-consent-modal")
+    ).toBeInTheDocument();
+    expect(mockApi.setCallMode).not.toHaveBeenCalledWith(true);
+    expect(screen.getByTestId("recording-consent-confirm")).toBeDisabled();
+
+    await user.click(screen.getByTestId("recording-consent-checkbox"));
+    await user.click(screen.getByTestId("recording-consent-confirm"));
+
+    await waitFor(() => {
+      expect(mockApi.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dashcam: expect.objectContaining({
+            recordingConsentAcknowledged: true,
+          }),
+        })
+      );
+      expect(mockApi.setCallMode).toHaveBeenCalledWith(true);
+    });
   });
 });

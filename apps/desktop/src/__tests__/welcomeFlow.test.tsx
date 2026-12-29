@@ -405,4 +405,14 @@ describe("WelcomeFlow Setup Checklist", () => {
     fireEvent.click(screen.getByTestId("setup-lang-english"));
     expect(onChangeSpeechLanguageMode).toHaveBeenCalledWith("english");
   });
+
+  it("renders local data and legal links disclosure during onboarding", async () => {
+    render(<WelcomeFlow {...makeProps()} />);
+    const legal = screen.getByTestId("welcome-legal-disclosure");
+    expect(legal).toHaveTextContent("100% local by default");
+    expect(legal).toHaveTextContent("HuggingFace");
+    expect(legal).toHaveTextContent("Privacy Policy");
+    expect(legal).toHaveTextContent("Terms of Use");
+    expect(legal).toHaveTextContent("MIT License");
+  });
 });

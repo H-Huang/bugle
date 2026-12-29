@@ -853,7 +853,7 @@ fn local_setup_markdown(cfg: &ModelConfig, status: &AnchorLocalModelStatus) -> S
         );
     }
     let model = if cfg.model.trim().is_empty() {
-        "qwen2.5:3b"
+        "qwen3.5:4b"
     } else {
         cfg.model.trim()
     };
@@ -2804,6 +2804,18 @@ pub fn spawn_embedded_llm_preload(state: AppState, delay_startup: bool) {
 
         if !state_bg.settings.read().local_chatbot_enabled {
             return;
+        }
+
+        if embedded_llm::is_model_downloaded(&model_id) {
+            // Reclaim retired legacy Qwen2.5 GGUF/tokenizer files on upgrading installs once a
+            // Qwen3.5 model is already present on disk.
+            if let Ok(pruned) =
+                tokio::task::spawn_blocking(embedded_llm::prune_retired_legacy_model_files).await
+            {
+                if pruned > 0 {
+                    tracing::info!(pruned, "pruned retired legacy local LLM files");
+                }
+            }
         }
 
         if !embedded_llm::is_model_downloaded(&model_id) {

@@ -1905,10 +1905,7 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
     allow_auto_mic: bool,
 ) -> Result<bool, String> {
     if !enabled {
-        let keep_dashcam_bg = {
-            let cfg = &state.settings.read().dashcam;
-            cfg.enabled && !cfg.paused && cfg.auto_system_audio
-        };
+        let keep_dashcam_bg = state.settings.read().dashcam.allows_auto_system_audio();
         let was_active = state.call_mode_active.swap(false, Ordering::SeqCst);
         let was_mic = state.call_mic_active.load(Ordering::SeqCst);
         state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
@@ -2146,7 +2143,7 @@ pub(crate) async fn persist_last_hud_mode_unlocked(state: &AppState, mode: &str)
 /// completely unaffected while Dashcam buffers system speech in the background.
 pub(crate) async fn ensure_dashcam_system_audio(state: &AppState) -> Result<bool, String> {
     let cfg = state.settings.read().dashcam.clone();
-    if !cfg.enabled || cfg.paused || !cfg.auto_system_audio {
+    if !cfg.allows_auto_system_audio() {
         return Ok(false);
     }
     if !perception::DefaultSystemAudioCapturer.is_supported() {
@@ -2763,18 +2760,19 @@ pub(crate) async fn sync_meeting_auto_mic(state: &AppState, meeting_app: Option<
     let skip_sys_audio = crate::dashcam::should_skip_system_audio_transcription(state);
     let explicit_recording = state.call_mode_active.load(Ordering::Relaxed)
         || state.store.active_pinned_session().is_some();
-    let (passive_remote_cloud_stt, vad_threshold) = {
+    let (passive_blocked, vad_threshold) = {
         let s = state.settings.read();
         (
-            !explicit_recording && is_remote_cloud_stt(&s.stt),
+            !explicit_recording
+                && (is_remote_cloud_stt(&s.stt) || !s.dashcam.allows_auto_system_audio()),
             s.stt.vad_threshold,
         )
     };
 
-    // If system audio paused or switched to privacy-redacted/cloud-only mid-meeting, disarm any
-    // auto-started meeting mic promptly.
+    // If system audio paused or switched to privacy-redacted/unconsented/cloud-only mid-meeting,
+    // disarm any auto-started meeting mic promptly.
     if state.meeting_auto_mic_active.load(Ordering::Relaxed)
-        && (!sys_audio_active || skip_sys_audio || passive_remote_cloud_stt)
+        && (!sys_audio_active || skip_sys_audio || passive_blocked)
     {
         let _mode_guard = state.mode_lock.lock().await;
         if state.meeting_auto_mic_active.swap(false, Ordering::SeqCst)
@@ -2810,7 +2808,7 @@ pub(crate) async fn sync_meeting_auto_mic(state: &AppState, meeting_app: Option<
         true,
         sys_audio_active,
         skip_sys_audio,
-        passive_remote_cloud_stt,
+        passive_blocked,
         state.call_mic_active.load(Ordering::Relaxed),
         state.meeting_mic_user_muted.load(Ordering::Relaxed),
         mic_busy,
@@ -2826,7 +2824,7 @@ pub(crate) async fn sync_meeting_auto_mic(state: &AppState, meeting_app: Option<
         true,
         state.is_any_system_audio_session_active(),
         crate::dashcam::should_skip_system_audio_transcription(state),
-        passive_remote_cloud_stt,
+        passive_blocked,
         state.call_mic_active.load(Ordering::SeqCst),
         state.meeting_mic_user_muted.load(Ordering::SeqCst),
         mic_busy_locked,

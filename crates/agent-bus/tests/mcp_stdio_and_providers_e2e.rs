@@ -563,7 +563,7 @@ async fn ollama_ndjson_streaming_handles_split_utf8_and_midstream_errors() {
     let (addr, server) = spawn_mock_provider_server(router).await;
     let cfg = model_cfg(
         ProviderKind::Ollama,
-        "qwen2.5:7b",
+        "qwen3.5:4b",
         format!("http://{addr}"),
     );
 

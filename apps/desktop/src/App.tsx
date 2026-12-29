@@ -74,6 +74,7 @@ import { detectIsMac, formatHotkey } from "./lib/platform";
 import { PermissionsBanner } from "./settings/PermissionsBanner";
 import { PromptBar } from "./tools/PromptBar";
 import { Keycap } from "./components/Keycap";
+import { RecordingConsentModal } from "./components/RecordingConsentModal";
 import type { ActiveTranscriptInspect } from "./tools/TranscriptInspector";
 import type {
   ActiveWindowInfo,
@@ -3245,11 +3246,12 @@ export default function App() {
           ? {
               ...prev,
               dashcam: {
+                ...(prev.dashcam ?? {}),
                 enabled: prev.dashcam?.enabled ?? true,
-                autoSystemAudio: prev.dashcam?.autoSystemAudio ?? true,
-                retentionHours: prev.dashcam?.retentionHours ?? 4,
+                autoSystemAudio: prev.dashcam?.autoSystemAudio ?? false,
+                retentionHours: prev.dashcam?.retentionHours ?? 8,
                 textRetentionDays: prev.dashcam?.textRetentionDays ?? 14,
-                maxDiskMb: prev.dashcam?.maxDiskMb ?? 500,
+                maxDiskMb: prev.dashcam?.maxDiskMb ?? 2048,
                 ignoredAudioApps: prev.dashcam?.ignoredAudioApps ?? [],
                 clipsDir: prev.dashcam?.clipsDir ?? null,
                 saveRawAudioInClips: prev.dashcam?.saveRawAudioInClips ?? false,
@@ -3417,11 +3419,9 @@ export default function App() {
   }, [handleSetAttentionOpen]);
   toggleAttentionToolRef.current = handleToggleAttentionTool;
 
-  const handleToggleTranscriptTool = useCallback(() => {
-    const next =
-      compactRef.current || showSettingsRef.current
-        ? true
-        : !transcriptOpenRef.current;
+  const [recordingConsentOpen, setRecordingConsentOpen] = useState(false);
+
+  const applyToggleTranscriptTool = useCallback((next: boolean) => {
     const reqId = ++callToggleReqIdRef.current;
     showSettingsRef.current = false;
     setShowSettings(false);
@@ -3507,6 +3507,59 @@ export default function App() {
       }
     }
   }, [handleCloseInspect, notify]);
+
+  const handleToggleTranscriptTool = useCallback(() => {
+    const next =
+      compactRef.current || showSettingsRef.current
+        ? true
+        : !transcriptOpenRef.current;
+    if (
+      next &&
+      settingsRef.current &&
+      !settingsRef.current.dashcam?.recordingConsentAcknowledged
+    ) {
+      if (compactRef.current) {
+        shortcutsExpandedFromCompactRef.current = false;
+        markManualCompactOverrideRef.current();
+        compactRef.current = false;
+        setCompact(false);
+        void api.setCompactMode(false).catch(() => {});
+      }
+      setRecordingConsentOpen(true);
+      return;
+    }
+    applyToggleTranscriptTool(next);
+  }, [applyToggleTranscriptTool]);
+
+  const handleConfirmRecordingConsent = useCallback(() => {
+    setRecordingConsentOpen(false);
+    const cur = settingsRef.current;
+    if (cur) {
+      const acknowledgedAt = new Date().toISOString();
+      const nextSettings: AppSettings = {
+        ...cur,
+        dashcam: {
+          enabled: cur.dashcam?.enabled ?? true,
+          paused: cur.dashcam?.paused ?? false,
+          autoSystemAudio: cur.dashcam?.autoSystemAudio ?? false,
+          retentionHours: cur.dashcam?.retentionHours ?? 8,
+          textRetentionDays: cur.dashcam?.textRetentionDays ?? 14,
+          maxDiskMb: cur.dashcam?.maxDiskMb ?? 2048,
+          ignoredAudioApps: cur.dashcam?.ignoredAudioApps ?? [],
+          clipsDir: cur.dashcam?.clipsDir ?? null,
+          saveRawAudioInClips: cur.dashcam?.saveRawAudioInClips ?? false,
+          ...(cur.dashcam ?? {}),
+          recordingConsentAcknowledged: true,
+          recordingConsentAcknowledgedAt: acknowledgedAt,
+        },
+      };
+      settingsRef.current = nextSettings;
+      setSettings(nextSettings);
+      saveSettingsSeqRef.current += 1;
+      void api.updateSettings(nextSettings).catch(() => {});
+    }
+    applyToggleTranscriptTool(true);
+  }, [applyToggleTranscriptTool]);
   toggleTranscriptToolRef.current = handleToggleTranscriptTool;
 
   const handleSaveRetroactiveClip = useCallback(
@@ -6420,6 +6473,12 @@ export default function App() {
           </>
         )}
       </div>
+      <RecordingConsentModal
+        open={recordingConsentOpen}
+        actionLabel="Start Record Mode"
+        onConfirm={handleConfirmRecordingConsent}
+        onCancel={() => setRecordingConsentOpen(false)}
+      />
     </div>
   );
 }

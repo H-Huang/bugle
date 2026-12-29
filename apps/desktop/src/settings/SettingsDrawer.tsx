@@ -16,6 +16,7 @@ import {
   Cpu,
   Database,
   Download,
+  ExternalLink,
   Flag,
   FolderOpen,
   HardDrive,
@@ -45,6 +46,11 @@ import { HUD_WINDOW_SIZE_PRESETS } from "../lib/hudSurface";
 import { api } from "../lib/ipc";
 import { EnrolledVoiceClipsList } from "../components/EnrolledVoiceClipsList";
 import { LiveVoiceWaveform } from "../components/LiveVoiceWaveform";
+import {
+  LEGAL_DOC_URLS,
+  RecordingConsentModal,
+  openLegalUrl,
+} from "../components/RecordingConsentModal";
 import { detectIsMac, formatHotkey, pasteShortcutLabel } from "../lib/platform";
 import type {
   AgentTargetKind,
@@ -156,7 +162,9 @@ function formatResourceBytes(bytes: number): string {
 const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
   enabled: true,
   paused: false,
-  autoSystemAudio: true,
+  autoSystemAudio: false,
+  recordingConsentAcknowledged: false,
+  recordingConsentAcknowledgedAt: null,
   retentionHours: 8,
   textRetentionDays: 14,
   maxDiskMb: 2048,
@@ -174,11 +182,11 @@ const DEFAULT_ANCHOR_LOCAL_MODEL = {
 };
 
 const ANCHOR_LOCAL_MODEL_PRESETS = [
-  "qwen2.5:3b",
+  "qwen3.5:4b",
+  "qwen3.5:2b",
+  "qwen3-vl:4b",
   "qwen3:4b",
-  "llama3.2:3b",
   "gemma3:4b",
-  "qwen2.5:7b",
 ];
 
 const DEFAULT_ANCHOR_PILL_SETTINGS: AnchorPillSettings = {
@@ -215,7 +223,7 @@ const PRIMARY_MODEL_PRESETS: Record<ProviderKind, string[]> = {
   openAi: ["gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4o", "o4-mini"],
   anthropic: ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"],
   gemini: ["gemini-2.5-flash", "gemini-2.5-pro"],
-  ollama: ["qwen2.5vl:7b", "llama3.2-vision:11b"],
+  ollama: ["qwen3.5:4b", "qwen3.5:2b", "qwen3-vl:4b", "qwen3:4b", "llama3.2-vision:11b"],
   openAiCompatible: ["gpt-4o"],
   embedded: ["qwen3.5-4b-q4", "qwen3.5-2b-q4", "qwen3.5-0.8b-q4"],
 };
@@ -659,6 +667,9 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const [personalLoraFeedback, setPersonalLoraFeedback] = useState<string | null>(
     null
   );
+  const [consentModalMode, setConsentModalMode] = useState<
+    null | "autoSystemAudio" | "acknowledgeOnly"
+  >(null);
   const [clearingDataset, setClearingDataset] = useState(false);
   const [clearingLearnedVocab, setClearingLearnedVocab] = useState(false);
   const [devRecorderStats, setDevRecorderStats] =
@@ -2146,13 +2157,20 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   settingId="dashcam-auto-audio"
                   highlighted={highlightedSettingId === "dashcam-auto-audio"}
                   title="Auto-capture system audio when speech plays"
-                  description="Speech-gated locally. Microphone stays strictly on-demand (no permanent OS mic dot)."
+                  description="Off by default. Speech-gated locally; requires acknowledging local call-recording consent laws before enabling."
                 >
                   <ToggleSwitch
                     tone="emerald"
                     ariaLabel="Auto-capture system audio when speech plays"
-                    checked={draft.dashcam?.autoSystemAudio ?? true}
-                    onChange={(autoSystemAudio) =>
+                    checked={draft.dashcam?.autoSystemAudio ?? false}
+                    onChange={(autoSystemAudio) => {
+                      if (
+                        autoSystemAudio &&
+                        !draft.dashcam?.recordingConsentAcknowledged
+                      ) {
+                        setConsentModalMode("autoSystemAudio");
+                        return;
+                      }
                       commitDraft((prev) => ({
                         ...prev,
                         dashcam: {
@@ -2160,8 +2178,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           ...(prev.dashcam ?? {}),
                           autoSystemAudio,
                         },
-                      }))
-                    }
+                      }));
+                    }}
                   />
                 </SettingRow>
               </SettingCard>
@@ -2262,8 +2280,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 {(draft.anchorPill?.enabled ?? true) && (
                   <>
                     <SettingRow
-                      title="Highlight-to-Ask"
-                      description="Float a compact Explain / In context / Ask… pill above text you highlight or any word/element you right-click in any app."
+                      title="Highlight-to-Ask (Smart Reading Mode)"
+                      description="Float a compact Explain pill above read-only text and terminal output you highlight (articles, docs, messages, terminals) — automatically skips text inputs, code editors, and quick copy-paste, and fades away if untouched."
                     >
                       <ToggleSwitch
                         tone="purple"
@@ -2434,7 +2452,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                         model:
                                           localModel.model.endsWith("-q4") ||
                                           !localModel.model.trim()
-                                            ? "qwen2.5:3b"
+                                            ? "qwen3.5:4b"
                                             : localModel.model,
                                         baseUrl:
                                           nextProvider === "ollama"
@@ -2655,7 +2673,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                   onChange={(e) =>
                                     updateLocalModel({ model: e.target.value })
                                   }
-                                  placeholder="qwen2.5:3b"
+                                  placeholder="qwen3.5:4b"
                                   className="w-full rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 font-mono text-[11.5px] text-slate-100 placeholder-slate-500 outline-none focus:border-purple-400/60"
                                 />
                                 <div className="flex flex-wrap gap-1.5">
@@ -6454,7 +6472,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                   : provider === "gemini"
                                     ? "gemini-2.5-flash"
                                     : provider === "ollama"
-                                      ? "qwen2.5vl:7b"
+                                      ? "qwen3.5:4b"
                                       : "gpt-4o-mini";
                               const defaultBase =
                                 provider === "ollama"
@@ -6750,6 +6768,100 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       }))
                     }
                   />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="Legal, Privacy Policy & Open-Source Licenses"
+                description="Recording consent responsibility, local-only data guarantees, and third-party model & library attributions."
+                icon={<Shield className="h-3.5 w-3.5 text-sky-400" />}
+              >
+                <SettingRow
+                  settingId="privacy-recording-consent"
+                  highlighted={highlightedSettingId === "privacy-recording-consent"}
+                  title="Call Recording Consent Responsibility"
+                  description={
+                    draft.dashcam?.recordingConsentAcknowledged
+                      ? `Acknowledged${draft.dashcam.recordingConsentAcknowledgedAt ? ` on ${new Date(draft.dashcam.recordingConsentAcknowledgedAt).toLocaleDateString()}` : ""}. Remember to inform call participants where required by law.`
+                      : "Not yet acknowledged. Required once before Record Mode or Auto System Audio can run."
+                  }
+                >
+                  {draft.dashcam?.recordingConsentAcknowledged ? (
+                    <button
+                      type="button"
+                      data-testid="revoke-recording-consent-btn"
+                      onClick={() =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          dashcam: {
+                            ...DEFAULT_DASHCAM_SETTINGS,
+                            ...(prev.dashcam ?? {}),
+                            autoSystemAudio: false,
+                            recordingConsentAcknowledged: false,
+                            recordingConsentAcknowledgedAt: null,
+                          },
+                        }))
+                      }
+                      className="rounded-md border border-amber-400/35 bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/25"
+                    >
+                      Revoke
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="review-recording-consent-btn"
+                      onClick={() => setConsentModalMode("acknowledgeOnly")}
+                      className="rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-1 text-[10px] font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                    >
+                      Review &amp; Acknowledge
+                    </button>
+                  )}
+                </SettingRow>
+
+                <SettingRow
+                  settingId="privacy-legal-docs"
+                  highlighted={highlightedSettingId === "privacy-legal-docs"}
+                  title="Policies & Open-Source Attributions"
+                  description={`${BRAND.name} is MIT-licensed with zero user-data telemetry. Review the Privacy Policy, Terms of Use, MIT License, and full third-party model & library attributions.`}
+                  vertical
+                >
+                  <div
+                    data-testid="legal-docs-links"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openLegalUrl(LEGAL_DOC_URLS.privacy)}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
+                    >
+                      <span>Privacy Policy</span>
+                      <ExternalLink className="h-2.5 w-2.5 text-slate-400" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openLegalUrl(LEGAL_DOC_URLS.terms)}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
+                    >
+                      <span>Terms of Use</span>
+                      <ExternalLink className="h-2.5 w-2.5 text-slate-400" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openLegalUrl(LEGAL_DOC_URLS.notices)}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
+                    >
+                      <span>Third-Party Notices</span>
+                      <ExternalLink className="h-2.5 w-2.5 text-slate-400" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openLegalUrl(LEGAL_DOC_URLS.license)}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
+                    >
+                      <span>MIT License</span>
+                      <ExternalLink className="h-2.5 w-2.5 text-slate-400" />
+                    </button>
+                  </div>
                 </SettingRow>
               </SettingCard>
 
@@ -8607,6 +8719,30 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           Failed to save settings: {saveError}
         </div>
       )}
+
+      <RecordingConsentModal
+        open={consentModalMode !== null}
+        actionLabel={
+          consentModalMode === "autoSystemAudio"
+            ? "Enable Auto System Audio"
+            : "Acknowledge Call Recording Responsibility"
+        }
+        onCancel={() => setConsentModalMode(null)}
+        onConfirm={() => {
+          const mode = consentModalMode;
+          setConsentModalMode(null);
+          commitDraft((prev) => ({
+            ...prev,
+            dashcam: {
+              ...DEFAULT_DASHCAM_SETTINGS,
+              ...(prev.dashcam ?? {}),
+              recordingConsentAcknowledged: true,
+              recordingConsentAcknowledgedAt: new Date().toISOString(),
+              ...(mode === "autoSystemAudio" ? { autoSystemAudio: true } : {}),
+            },
+          }));
+        }}
+      />
     </div>
   );
 });

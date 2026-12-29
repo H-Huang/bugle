@@ -433,6 +433,22 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ["blocked", "1password", "bitwarden", "keychain", "incognito", "private", "redact", "ocr"],
   },
   {
+    id: "privacy-recording-consent",
+    tab: "privacy",
+    tabLabel: "Privacy",
+    title: "Call recording consent responsibility",
+    description: "Review or revoke acknowledgment of two-party/all-party call recording laws",
+    keywords: ["consent", "recording", "call", "two-party", "all-party", "wiretapping", "legal", "terms"],
+  },
+  {
+    id: "privacy-legal-docs",
+    tab: "privacy",
+    tabLabel: "Privacy",
+    title: "Privacy Policy, Terms & Open-Source Licenses",
+    description: "MIT License, third-party model attributions, biometric notice, and privacy policy",
+    keywords: ["privacy policy", "terms", "license", "mit", "notices", "attribution", "biometric", "legal"],
+  },
+  {
     id: "privacy-triggers",
     tab: "privacy",
     tabLabel: "Privacy",

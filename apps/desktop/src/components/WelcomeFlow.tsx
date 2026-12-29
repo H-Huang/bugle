@@ -19,6 +19,7 @@ import type {
 } from "../types";
 import { api } from "../lib/ipc";
 import { BRAND } from "../lib/brand";
+import { LEGAL_DOC_URLS, openLegalUrl } from "./RecordingConsentModal";
 import { OwnerVoiceEnrollment } from "./OwnerVoiceEnrollment";
 
 const DEFAULT_PRIMARY_STT_ID = "parakeet-tdt-0.6b-v2";
@@ -782,6 +783,53 @@ export const WelcomeFlow = memo(function WelcomeFlow({
               Configure
             </button>
           </div>
+        </div>
+      </div>
+
+      {/* Local Data & Legal Summary */}
+      <div
+        data-testid="welcome-legal-disclosure"
+        className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-2.5 py-2 text-[9.5px] leading-relaxed text-slate-400"
+      >
+        <p>
+          <strong className="text-slate-200">100% local by default:</strong> Screen memory,
+          voice clips, and transcripts stay on your device (with Privacy Guard blocking
+          password managers &amp; Incognito). Local ML models download from HuggingFace and
+          optional updates check GitHub Releases. Auto call-recording stays off until you opt
+          in and acknowledge local recording laws.
+        </p>
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-sky-300/90">
+          <button
+            type="button"
+            onClick={() => openLegalUrl(LEGAL_DOC_URLS.privacy)}
+            className="hover:underline"
+          >
+            Privacy Policy
+          </button>
+          <span className="text-slate-600">·</span>
+          <button
+            type="button"
+            onClick={() => openLegalUrl(LEGAL_DOC_URLS.terms)}
+            className="hover:underline"
+          >
+            Terms of Use
+          </button>
+          <span className="text-slate-600">·</span>
+          <button
+            type="button"
+            onClick={() => openLegalUrl(LEGAL_DOC_URLS.notices)}
+            className="hover:underline"
+          >
+            Open-Source Notices
+          </button>
+          <span className="text-slate-600">·</span>
+          <button
+            type="button"
+            onClick={() => openLegalUrl(LEGAL_DOC_URLS.license)}
+            className="hover:underline"
+          >
+            MIT License
+          </button>
         </div>
       </div>
 

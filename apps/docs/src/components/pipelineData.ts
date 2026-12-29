@@ -350,8 +350,8 @@ export const ACTION_SURFACES: PipelineNode[] = [
       {
         id: "surf-ask-llm",
         label: "Local Metal LLM & Isolation",
-        tag: "Qwen2.5 · <untrusted_context>",
-        what: "Runs local SHA-256-verified Qwen2.5 Metal GGUF out of the box (or BYO OpenAI/Anthropic/Gemini keys), scrubbing secrets and wrapping screen text in <untrusted_context> tags.",
+        tag: "Qwen3.5 · <untrusted_context>",
+        what: "Runs local SHA-256-verified Qwen3.5 Metal GGUF out of the box (or BYO OpenAI/Anthropic/Gemini/Ollama), scrubbing secrets and wrapping screen text in <untrusted_context> tags.",
         why: "Webpages and logs can contain hidden prompt injections or API keys — framing screen data as untrusted and redacting secrets prevents hijacking or leaks.",
         inputLabel: "Captured screen",
         before: "Browser page containing untrusted text + env vars",

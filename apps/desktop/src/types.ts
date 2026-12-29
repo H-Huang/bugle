@@ -354,6 +354,8 @@ export interface DashcamSettings {
   enabled: boolean;
   paused: boolean;
   autoSystemAudio: boolean;
+  recordingConsentAcknowledged?: boolean;
+  recordingConsentAcknowledgedAt?: string | null;
   retentionHours: number;
   textRetentionDays?: number;
   maxDiskMb: number;

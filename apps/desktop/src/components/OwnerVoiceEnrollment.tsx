@@ -48,6 +48,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
   const [captureMode, setCaptureMode] = useState<
     "idle" | "starting" | "enroll" | "test" | "saving"
   >("idle");
+  const [saveForTraining, setSaveForTraining] = useState(true);
   const captureModeRef = useRef(captureMode);
   captureModeRef.current = captureMode;
   const mountedRef = useRef(true);
@@ -155,7 +156,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     try {
       const res = await api.finishOwnerVoiceSample(
         OWNER_VOICE_PROMPTS[promptIdx],
-        true
+        saveForTraining
       );
       setStatus(res.status);
       onStatusChange?.(res.status);
@@ -321,6 +322,28 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
           ? "Your unique voiceprint is saved on-device to recognize only your voice and filter out background voices."
           : "Read 3 short sentences to create your personal voiceprint and filter out background voices."}
       </p>
+
+      <div
+        data-testid="owner-voice-biometric-notice"
+        className="mt-1.5 rounded-lg border border-white/8 bg-white/[0.025] px-2 py-1.5 text-[9.5px] leading-relaxed text-slate-400"
+      >
+        <span className="font-medium text-slate-200">Local Biometric Notice:</span>{" "}
+        Creates a 192-D speaker voiceprint stored strictly on your device (
+        <code className="text-slate-300">voiceprints.json</code>) and never uploaded.
+        Delete anytime here or in <strong className="text-slate-300">Settings → My Data</strong>.
+        {!completedRecommended && (
+          <label className="mt-1 flex cursor-pointer items-center gap-1.5 text-slate-300">
+            <input
+              type="checkbox"
+              data-testid="owner-voice-save-training-checkbox"
+              checked={saveForTraining}
+              onChange={(e) => setSaveForTraining(e.target.checked)}
+              className="h-3 w-3 accent-emerald-400"
+            />
+            <span>Also save enrollment WAV clips locally to improve personal STT</span>
+          </label>
+        )}
+      </div>
 
       {!completedRecommended && (
         <div className="mt-2 rounded-lg border border-white/8 bg-black/25 px-2.5 py-1.5 text-[10.5px] leading-snug text-slate-100">

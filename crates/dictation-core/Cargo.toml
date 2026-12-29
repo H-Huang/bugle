@@ -2,6 +2,8 @@
 name = "dictation-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
 
 # Intentionally zero third-party dependencies so inner-loop dictation engine & DSP
 # edits compile, link, and run all unit tests in <0.5s with no Tauri/Metal/C++ overhead.

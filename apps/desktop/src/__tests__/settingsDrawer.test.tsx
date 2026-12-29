@@ -68,7 +68,7 @@ function createSettings(): AppSettings {
     },
     watcherModel: {
       provider: "ollama",
-      model: "qwen2.5vl:7b",
+      model: "qwen3.5:4b",
       baseUrl: "http://127.0.0.1:11434",
       temperature: 0.1,
       maxTokens: 512,
@@ -1852,6 +1852,106 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       expect(mockApi.deleteWhisperModel).toHaveBeenCalledWith("small.en-q5_1");
       expect(mockApi.deleteWhisperModel).toHaveBeenCalledWith(
         "large-v3-turbo-q8_0"
+      );
+    });
+  });
+
+  it("gates Auto System Audio behind Call Recording Consent modal and exposes Legal & License controls in Privacy tab", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    const base = createSettings();
+    const initial = {
+      ...base,
+      dashcam: {
+        ...base.dashcam!,
+        autoSystemAudio: false,
+        recordingConsentAcknowledged: false,
+        recordingConsentAcknowledgedAt: null,
+      },
+    };
+
+    render(
+      <SettingsDrawer
+        settings={initial}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    // Toggling Auto System Audio ON without consent opens the responsibility gate.
+    const autoAudioToggle = screen.getByRole("switch", {
+      name: "Auto-capture system audio when speech plays",
+    });
+    await user.click(autoAudioToggle);
+
+    expect(screen.getByTestId("recording-consent-modal")).toBeInTheDocument();
+    const confirmBtn = screen.getByTestId("recording-consent-confirm");
+    expect(confirmBtn).toBeDisabled();
+    expect(onSaveSettings).not.toHaveBeenCalled();
+
+    // Cancel leaves Auto System Audio disabled and unacknowledged.
+    await user.click(screen.getByTestId("recording-consent-cancel"));
+    expect(
+      screen.queryByTestId("recording-consent-modal")
+    ).not.toBeInTheDocument();
+    expect(onSaveSettings).not.toHaveBeenCalled();
+
+    // Re-open, check responsibility box, and confirm -> persists both flags atomically.
+    await user.click(autoAudioToggle);
+    await user.click(screen.getByTestId("recording-consent-checkbox"));
+    expect(screen.getByTestId("recording-consent-confirm")).not.toBeDisabled();
+    await user.click(screen.getByTestId("recording-consent-confirm"));
+
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          dashcam: expect.objectContaining({
+            autoSystemAudio: true,
+            recordingConsentAcknowledged: true,
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+
+    // Privacy tab exposes Legal links and Revoke button (which also turns off autoSystemAudio).
+    await user.click(screen.getByRole("button", { name: /^Privacy$/i }));
+    const legalLinks = await screen.findByTestId("legal-docs-links");
+    expect(legalLinks).toHaveTextContent("Privacy Policy");
+    expect(legalLinks).toHaveTextContent("Terms of Use");
+    expect(legalLinks).toHaveTextContent("Third-Party Notices");
+    expect(legalLinks).toHaveTextContent("MIT License");
+
+    await user.click(screen.getByTestId("revoke-recording-consent-btn"));
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          dashcam: expect.objectContaining({
+            autoSystemAudio: false,
+            recordingConsentAcknowledged: false,
+          }),
+        }),
+        { close: false, silent: true }
       );
     });
   });

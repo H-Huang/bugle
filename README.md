@@ -19,10 +19,11 @@ Runs 100% on your machine — no API key, no meeting bots, and zero telemetry re
 
 ## What It Does
 
-- **Hands-Free Voice Typing:** Speak directly into any app with local Whisper (`whisper.cpp`), Voice Lock (ignores background speech), and Smart Auto-Submit for AI/coding apps.
+- **Hands-Free Voice Typing:** Speak directly into any app with local **Parakeet TDT** (default for English) or **Whisper** (`whisper.cpp` for multilingual & fallback), shallow-fusion hotword biasing, Voice Lock (ignores background speech), and Smart Auto-Submit for AI/coding apps.
+- **Attention Queue & Auto-Next:** Tracks waiting coding-agent threads across **Orca**, **Antigravity**, **Claude Code**, and **Codex**, surfacing approvals, errors, and follow-up questions so you can jump straight in and reply with your voice.
 - **Highlight to Explain:** Select text anywhere on your screen to float an instant **✨ Explain** pill powered by an embedded local GGUF model (Apple Metal / CPU).
 - **Private Screen & Audio Dashcam:** Rolling local SQLite memory of what you saw and heard, with 1-click **Save Clip**, **Privacy Guard** (auto-pauses on password managers & Incognito), and **Stealth Mode** (hidden from screen shares).
-- **Live Call & Meeting Copilot:** Local mic + system audio transcription with speaker diarization—no bots joining your calls.
+- **Live Call & Meeting Copilot:** Local mic + system audio transcription with speaker diarization and automatic Zoom/meeting active-speaker labeling—no bots joining your calls.
 - **1-Click Coding Agent Bridge (MCP):** Connect **Claude Code**, **Cursor**, **Codex**, or **Antigravity** so your agents can pull live screen, window, and transcript context automatically.
 
 ---
@@ -112,7 +113,7 @@ cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --featur
 
 ### 4. First Launch
 
-- **No API key required:** Local speech (Whisper) and on-device AI models download automatically on first launch. You can optionally add OpenAI, Anthropic, Gemini, or Ollama in **Settings → Models**.
+- **No API key required:** Local speech (**Parakeet TDT** for English or **Whisper** for multilingual) and on-device AI models download automatically on first launch. You can optionally add OpenAI, Anthropic, Gemini, or Ollama in **Settings → Models**.
 - **macOS Permissions:** Grant these when prompted in **System Settings → Privacy & Security**:
   1. **Microphone** — for voice typing & call transcription.
   2. **Accessibility** — to type into focused apps and read active window text.
@@ -144,6 +145,6 @@ Customize all shortcuts anytime in **Settings → Shortcuts**.
 ## Learn More
 
 - **[Website & Interactive Demo](https://h-huang.github.io/bugle/)** · **[User Guide](https://h-huang.github.io/bugle/guide/)**
-- **[Voice Pipeline Architecture](VOICE_PIPELINE.md)** — how capture, DSP, Voice Lock, Whisper, and Smart Turn work
+- **[Voice Pipeline Architecture](VOICE_PIPELINE.md)** — how capture, DSP, Voice Lock, Parakeet TDT / Whisper, shallow-fusion biasing, and Smart Turn work
 - **[Contributing & Dev Guide](CONTRIBUTING.md)** — fast build/test commands, workspace map, and custom tool SDK (`examples/tools/`)
-- **[Security & Privacy](SECURITY.md)** · **[Third-Party Model Notices](THIRD_PARTY_NOTICES.md)** · **[MIT License](LICENSE)**
+- **[Privacy Policy](PRIVACY.md)** · **[Terms of Use](TERMS.md)** · **[Security](SECURITY.md)** · **[Third-Party Model Notices](THIRD_PARTY_NOTICES.md)** · **[MIT License](LICENSE)**
