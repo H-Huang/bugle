@@ -197,6 +197,23 @@ export type PersonalLoraTier =
   | "small_standard"
   | "full_personal";
 
+export interface PersonalEvalBucket {
+  count: number;
+  baseWer?: number | null;
+  personalWer?: number | null;
+  deltaWer?: number | null;
+}
+
+export interface PersonalEvalReport {
+  evaluatedAt: string;
+  modelId: string;
+  hasPersonalModel: boolean;
+  elapsedSecs: number;
+  gold: PersonalEvalBucket;
+  clean: PersonalEvalBucket;
+  canary: PersonalEvalBucket;
+}
+
 export interface PersonalLoraStatus {
   toolAvailable: boolean;
   toolSource?: string | null;
@@ -218,6 +235,12 @@ export interface PersonalLoraStatus {
   personalBaseWer?: number | null;
   personalLoraWer?: number | null;
   usingPersonalModel: boolean;
+  backendKind?: "parakeet" | "whisper" | string;
+  activeJob?: "train" | "eval" | string | null;
+  progressPercent?: number | null;
+  progressPhase?: string | null;
+  progressMessage?: string | null;
+  evalReport?: PersonalEvalReport | null;
 }
 
 export type DictationAutoSubmitMode = "timed" | "switchOnly";

@@ -10,6 +10,7 @@ import {
 } from "react";
 import { BRAND, isSelfAppName } from "../lib/brand";
 import {
+  BarChart3,
   Check,
   Copy,
   Cpu,
@@ -1636,6 +1637,20 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     }
   };
 
+  const handleRunPersonalLoraEval = async () => {
+    if (typeof api.runPersonalLoraEval !== "function") return;
+    setPersonalLoraBusy(true);
+    setPersonalLoraFeedback(null);
+    try {
+      const status = await api.runPersonalLoraEval();
+      setPersonalLoraStatus(status);
+    } catch (err) {
+      setPersonalLoraFeedback(String(err));
+    } finally {
+      setPersonalLoraBusy(false);
+    }
+  };
+
   const handleCancelPersonalLora = async () => {
     if (typeof api.cancelPersonalLoraTraining !== "function") return;
     setPersonalLoraBusy(true);
@@ -1668,7 +1683,23 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     }
   };
 
-  const handleToggleUsePersonalLoraModel = (usePersonal: boolean) => {
+  const handleToggleUsePersonalLoraModel = async (usePersonal: boolean) => {
+    if (personalLoraStatus?.backendKind === "parakeet") {
+      if (!usePersonal && typeof api.revertPersonalParakeetModel === "function") {
+        setPersonalLoraBusy(true);
+        setPersonalLoraFeedback(null);
+        try {
+          const status = await api.revertPersonalParakeetModel();
+          setPersonalLoraStatus(status);
+          setPersonalLoraFeedback("Reverted to stock Parakeet model.");
+        } catch (err) {
+          setPersonalLoraFeedback(String(err));
+        } finally {
+          setPersonalLoraBusy(false);
+        }
+      }
+      return;
+    }
     const targetPath = usePersonal
       ? personalLoraStatus?.promotedModelPath ?? null
       : null;
@@ -8181,69 +8212,238 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   title="Personal Voice Model"
                   description={
                     personalLoraStatus ? (
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[9px] font-medium ${
-                              personalLoraStatus.trainable
-                                ? "bg-emerald-500/15 text-emerald-300 border border-emerald-400/25"
-                                : "bg-white/[0.06] text-slate-300 border border-white/10"
-                            }`}
-                          >
-                            {personalLoraStatus.tier === "vocab_only"
-                              ? `Vocab Only (${personalLoraStatus.clipCount}/50 clips)`
-                              : personalLoraStatus.tier === "small_conservative"
-                                ? "Starter Ready"
-                                : personalLoraStatus.tier === "small_standard"
-                                  ? "Standard Ready"
-                                  : "Full Model Ready"}
-                          </span>
-                          {!personalLoraStatus.toolAvailable && (
-                            <span className="text-[9px] text-amber-300/90">
-                              Trainer CLI not detected
-                            </span>
-                          )}
-                        </div>
-                        {!personalLoraStatus.trainable && (
-                          <div className="h-1 w-full max-w-[220px] overflow-hidden rounded-full bg-white/10">
-                            <div
-                              className="h-full rounded-full bg-emerald-400/70 transition-all"
-                              style={{
-                                width: `${Math.min(
-                                  100,
-                                  Math.round(
-                                    (personalLoraStatus.clipCount / 50) * 100
-                                  )
-                                )}%`,
-                              }}
-                            />
+                      (() => {
+                        const isParakeetBackend =
+                          personalLoraStatus.backendKind === "parakeet";
+                        const minClipsTarget = isParakeetBackend ? 15 : 50;
+                        const isEvalJob =
+                          personalLoraStatus.activeJob === "eval";
+                        const livePct = Math.max(
+                          0,
+                          Math.min(100, personalLoraStatus.progressPercent ?? 0)
+                        );
+                        const evalReport = personalLoraStatus.evalReport;
+                        const evalBuckets = evalReport
+                          ? [
+                              {
+                                key: "gold",
+                                label: "Personal Fixes",
+                                bucket: evalReport.gold,
+                              },
+                              {
+                                key: "clean",
+                                label: "Clean Speech",
+                                bucket: evalReport.clean,
+                              },
+                              {
+                                key: "canary",
+                                label: "General Canary",
+                                bucket: evalReport.canary,
+                              },
+                            ]
+                          : [];
+
+                        return (
+                          <div className="space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-flex items-center rounded px-1.5 py-0.5 text-[9px] font-medium ${
+                                  personalLoraStatus.trainable
+                                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-400/25"
+                                    : "bg-white/[0.06] text-slate-300 border border-white/10"
+                                }`}
+                              >
+                                {personalLoraStatus.tier === "vocab_only"
+                                  ? isParakeetBackend
+                                    ? `Vocab Only (${personalLoraStatus.clipCount}/${minClipsTarget} clips · ${personalLoraStatus.goldCount}/3 fixes)`
+                                    : `Vocab Only (${personalLoraStatus.clipCount}/${minClipsTarget} clips)`
+                                  : personalLoraStatus.tier ===
+                                      "small_conservative"
+                                    ? "Starter Ready"
+                                    : personalLoraStatus.tier ===
+                                        "small_standard"
+                                      ? "Standard Ready"
+                                      : "Full Model Ready"}
+                              </span>
+                              {!personalLoraStatus.toolAvailable && (
+                                <span className="text-[9px] text-amber-300/90">
+                                  Trainer CLI not detected
+                                </span>
+                              )}
+                            </div>
+
+                            {personalLoraStatus.running && (
+                              <div
+                                className="space-y-1 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-2"
+                                data-testid="personal-lora-progress"
+                              >
+                                <div className="flex items-center justify-between gap-2 text-[10px]">
+                                  <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
+                                    <Loader2 className="h-3 w-3 animate-spin text-emerald-300" />
+                                    {personalLoraStatus.progressPhase ??
+                                      (isEvalJob
+                                        ? "Running accuracy benchmark…"
+                                        : "Updating personal model…")}
+                                  </span>
+                                  <span className="font-mono text-[10px] tabular-nums text-slate-300">
+                                    {livePct}%
+                                  </span>
+                                </div>
+                                <div
+                                  role="progressbar"
+                                  aria-label={
+                                    isEvalJob
+                                      ? "Voice benchmark progress"
+                                      : "Personal model update progress"
+                                  }
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  aria-valuenow={livePct}
+                                  className="h-1.5 w-full overflow-hidden rounded-full bg-white/10"
+                                >
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-300 ease-out ${
+                                      isEvalJob
+                                        ? "bg-gradient-to-r from-cyan-400 to-sky-300"
+                                        : "bg-gradient-to-r from-emerald-500 to-teal-300"
+                                    } ${livePct < 100 ? "animate-pulse" : ""}`}
+                                    style={{ width: `${Math.max(4, livePct)}%` }}
+                                  />
+                                </div>
+                                {personalLoraStatus.progressMessage && (
+                                  <p className="text-[10px] text-slate-400">
+                                    {personalLoraStatus.progressMessage}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
+                            {!personalLoraStatus.running &&
+                              !personalLoraStatus.trainable && (
+                                <div className="h-1 w-full max-w-[220px] overflow-hidden rounded-full bg-white/10">
+                                  <div
+                                    className="h-full rounded-full bg-emerald-400/70 transition-all"
+                                    style={{
+                                      width: `${Math.min(
+                                        100,
+                                        Math.round(
+                                          (personalLoraStatus.clipCount /
+                                            minClipsTarget) *
+                                            100
+                                        )
+                                      )}%`,
+                                    }}
+                                  />
+                                </div>
+                              )}
+                            <p className="text-[10px] text-slate-400">
+                              {personalLoraStatus.tierReason}
+                            </p>
+                            {personalLoraStatus.promotedModelPath && (
+                              <p className="text-[10px] text-emerald-300/90">
+                                Personal model ready
+                                {personalLoraStatus.personalBaseWer != null &&
+                                personalLoraStatus.personalLoraWer != null
+                                  ? ` · Error rate ${(personalLoraStatus.personalBaseWer * 100).toFixed(1)}% → ${(personalLoraStatus.personalLoraWer * 100).toFixed(1)}%`
+                                  : ""}
+                                {personalLoraStatus.usingPersonalModel
+                                  ? " (Active)"
+                                  : ""}
+                              </p>
+                            )}
+                            {(personalLoraFeedback ||
+                              personalLoraStatus.lastMessage) && (
+                              <p className="text-[10px] text-slate-300/90">
+                                {personalLoraFeedback ??
+                                  personalLoraStatus.lastMessage}
+                              </p>
+                            )}
+
+                            {evalReport && (
+                              <div
+                                className="rounded-md border border-white/10 bg-white/[0.025] p-2 space-y-1.5"
+                                data-testid="personal-lora-eval-report"
+                              >
+                                <div className="flex items-center justify-between gap-2 text-[9px] text-slate-400">
+                                  <span className="font-medium uppercase tracking-wider text-slate-300">
+                                    3-Bucket Accuracy Benchmark (WER ↓)
+                                  </span>
+                                  <span>
+                                    {evalReport.hasPersonalModel
+                                      ? "Base → Personal"
+                                      : "Stock Baseline"}{" "}
+                                    · {evalReport.elapsedSecs.toFixed(1)}s
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  {evalBuckets.map(({ key, label, bucket }) => {
+                                    const basePct =
+                                      bucket.baseWer != null
+                                        ? `${(bucket.baseWer * 100).toFixed(1)}%`
+                                        : "—";
+                                    const persPct =
+                                      bucket.personalWer != null
+                                        ? `${(bucket.personalWer * 100).toFixed(1)}%`
+                                        : null;
+                                    const delta = bucket.deltaWer;
+                                    const deltaText =
+                                      delta != null
+                                        ? `${delta > 0 ? "+" : ""}${(delta * 100).toFixed(1)}%`
+                                        : null;
+                                    const deltaTone =
+                                      delta == null
+                                        ? "text-slate-400"
+                                        : delta < -0.001
+                                          ? "text-emerald-300"
+                                          : delta > 0.005
+                                            ? "text-amber-300"
+                                            : "text-slate-300";
+                                    return (
+                                      <div
+                                        key={key}
+                                        className="rounded border border-white/[0.07] bg-black/20 px-2 py-1.5"
+                                      >
+                                        <div className="flex items-center justify-between gap-1 text-[9px] text-slate-400">
+                                          <span className="truncate font-medium text-slate-300">
+                                            {label}
+                                          </span>
+                                          <span className="tabular-nums">
+                                            {bucket.count}
+                                          </span>
+                                        </div>
+                                        {bucket.count === 0 ? (
+                                          <div className="mt-0.5 text-[10px] text-slate-500">
+                                            No clips
+                                          </div>
+                                        ) : persPct ? (
+                                          <div className="mt-0.5 flex items-baseline justify-between gap-1">
+                                            <span className="font-mono text-[10px] tabular-nums text-slate-200">
+                                              {basePct} → {persPct}
+                                            </span>
+                                            {deltaText && (
+                                              <span
+                                                className={`font-mono text-[9px] tabular-nums ${deltaTone}`}
+                                              >
+                                                {deltaText}
+                                              </span>
+                                            )}
+                                          </div>
+                                        ) : (
+                                          <div className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-200">
+                                            {basePct} WER
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        )}
-                        <p className="text-[10px] text-slate-400">
-                          {personalLoraStatus.tierReason}
-                        </p>
-                        {personalLoraStatus.promotedModelPath && (
-                          <p className="text-[10px] text-emerald-300/90">
-                            Personal model ready
-                            {personalLoraStatus.personalBaseWer != null &&
-                            personalLoraStatus.personalLoraWer != null
-                              ? ` · Error rate ${(personalLoraStatus.personalBaseWer * 100).toFixed(1)}% → ${(personalLoraStatus.personalLoraWer * 100).toFixed(1)}%`
-                              : ""}
-                            {personalLoraStatus.usingPersonalModel
-                              ? " (Active)"
-                              : ""}
-                          </p>
-                        )}
-                        {(personalLoraFeedback ||
-                          personalLoraStatus.lastMessage) && (
-                          <p className="text-[10px] text-slate-300/90">
-                            {personalLoraFeedback ??
-                              personalLoraStatus.lastMessage}
-                          </p>
-                        )}
-                      </div>
+                        );
+                      })()
                     ) : (
-                      "Trains a personalized local voice model on demand (~1.6 GB peak memory) and activates it only if accuracy improves."
+                      "Trains and benchmarks a personalized local voice model on demand and activates it only if accuracy improves."
                     )
                   }
                   vertical
@@ -8257,40 +8457,63 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                         className="inline-flex items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
                       >
                         <Loader2 className="h-3 w-3 animate-spin" />
-                        Cancel Training
+                        {personalLoraStatus.activeJob === "eval"
+                          ? "Cancel Eval"
+                          : "Cancel Training"}
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        disabled={
-                          personalLoraBusy ||
-                          !personalLoraStatus?.toolAvailable ||
-                          !personalLoraStatus?.trainable
-                        }
-                        title={
-                          !personalLoraStatus?.toolAvailable
-                            ? "Requires tools/whisper-lora + uv (or whisper-lora on PATH)"
-                            : !personalLoraStatus?.trainable
-                              ? personalLoraStatus?.tierReason
-                              : "Train a personalized local voice model now"
-                        }
-                        onClick={() => void handleStartPersonalLora()}
-                        className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-1 text-[10px] text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-                      >
-                        <Sparkles className="h-3 w-3" />
-                        Train Personal Model
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={
+                            personalLoraBusy ||
+                            !personalLoraStatus?.toolAvailable ||
+                            !personalLoraStatus?.trainable
+                          }
+                          title={
+                            !personalLoraStatus?.toolAvailable
+                              ? "Requires tools/whisper-lora + uv (or whisper-lora on PATH)"
+                              : !personalLoraStatus?.trainable
+                                ? personalLoraStatus?.tierReason
+                                : "Train a personalized local voice model now"
+                          }
+                          onClick={() => void handleStartPersonalLora()}
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-1 text-[10px] text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          Train Personal Model
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={
+                            personalLoraBusy ||
+                            !personalLoraStatus?.toolAvailable
+                          }
+                          title={
+                            !personalLoraStatus?.toolAvailable
+                              ? "Requires tools/whisper-lora + uv (or whisper-lora on PATH)"
+                              : "Benchmark accuracy across personal fixes, clean speech, and the general-English canary set"
+                          }
+                          onClick={() => void handleRunPersonalLoraEval()}
+                          className="inline-flex items-center gap-1 rounded-md border border-cyan-400/30 bg-cyan-500/15 px-2 py-1 text-[10px] text-cyan-200 transition hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <BarChart3 className="h-3 w-3" />
+                          Run Eval
+                        </button>
+                      </>
                     )}
 
                     {personalLoraStatus?.promotedModelPath && (
                       <button
                         type="button"
+                        disabled={personalLoraBusy || personalLoraStatus.running}
                         onClick={() =>
-                          handleToggleUsePersonalLoraModel(
+                          void handleToggleUsePersonalLoraModel(
                             !personalLoraStatus.usingPersonalModel
                           )
                         }
-                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] transition ${
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] transition disabled:opacity-45 ${
                           personalLoraStatus.usingPersonalModel
                             ? "border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
                             : "border-cyan-400/30 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"

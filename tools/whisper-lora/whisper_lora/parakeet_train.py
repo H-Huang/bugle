@@ -25,11 +25,12 @@ import math
 import os
 import random
 import shutil
+import sys
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -65,6 +66,104 @@ def _apply_low_priority() -> None:
         except OSError:
             pass
 
+def emit_progress_jsonl(
+    enabled: bool,
+    *,
+    kind: str,
+    percent: int,
+    phase: str,
+    message: str,
+    step: int | None = None,
+    total: int | None = None,
+) -> None:
+    """Writes a single flushed JSON progress line to stderr for live desktop UI progress bars."""
+    if not enabled:
+        return
+    payload: dict[str, Any] = {
+        "event": "progress",
+        "kind": kind,
+        "percent": max(0, min(100, int(percent))),
+        "phase": phase,
+        "message": message,
+    }
+    if step is not None:
+        payload["step"] = int(step)
+    if total is not None:
+        payload["total"] = int(total)
+    sys.stderr.write(json.dumps(payload) + "\n")
+    sys.stderr.flush()
+
+
+def discover_builtin_oss_canary_samples(fixtures_dir: Path | None = None) -> list[VoiceSample]:
+    """Discovers committed OSS general-English audio fixtures (LibriSpeech + Kokoro Apache-2.0)
+    to serve as a zero-download catastrophic-forgetting canary suite."""
+    candidates: list[Path] = []
+    if fixtures_dir is not None:
+        candidates.append(Path(fixtures_dir))
+    else:
+        cur = Path(__file__).resolve().parent
+        for _ in range(6):
+            cand = cur / "apps" / "desktop" / "src-tauri" / "tests" / "fixtures"
+            if cand.is_dir():
+                candidates.append(cand)
+                break
+            cur = cur.parent
+
+    samples: list[VoiceSample] = []
+    for root in candidates:
+        if not root.is_dir():
+            continue
+        for wav in sorted(root.glob("librispeech_*.wav")):
+            txt = wav.with_suffix(".txt")
+            if not txt.is_file():
+                continue
+            ref = txt.read_text(encoding="utf-8").strip()
+            if not ref:
+                continue
+            samples.append(
+                VoiceSample(
+                    clip_id=f"canary-{wav.stem}",
+                    audio_path=str(wav),
+                    text=ref,
+                    quality="gold_user_edit",
+                    duration_secs=10.0,
+                    source="oss_canary",
+                )
+            )
+
+        voices_manifest = root / "voices" / "manifest.json"
+        if voices_manifest.is_file():
+            try:
+                entries = json.loads(voices_manifest.read_text(encoding="utf-8"))
+            except Exception:
+                entries = []
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    fname = str(entry.get("file") or "").strip()
+                    ref = str(entry.get("text") or "").strip()
+                    cid = str(entry.get("id") or fname)
+                    if not fname or not ref:
+                        continue
+                    wav = voices_manifest.parent / fname
+                    if not wav.is_file():
+                        continue
+                    samples.append(
+                        VoiceSample(
+                            clip_id=f"canary-{cid}",
+                            audio_path=str(wav),
+                            text=ref,
+                            quality="gold_user_edit",
+                            duration_secs=float(entry.get("duration_secs") or 4.0),
+                            source="oss_canary",
+                        )
+                    )
+        if samples:
+            break
+    return samples
+
+
 MIN_PARAKEET_LORA_CLIPS = 15
 MIN_PARAKEET_LORA_GOLD = 3
 
@@ -96,6 +195,8 @@ class ParakeetTrainConfig:
     force: bool = False
     promote: bool = False
     enc_threads: int = 4
+    progress_jsonl: bool = False
+    work_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -223,14 +324,20 @@ def _prepare_encoded_items(
     cache_dir: Path,
     background: bool = False,
     encoder_path: Path | None = None,
+    on_step: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    for sample in samples:
+    total = len(samples)
+    for idx, sample in enumerate(samples, start=1):
         target_ids = vocab.encode(sample.text)
         if not target_ids:
+            if on_step is not None:
+                on_step(idx, total)
             continue
         p = Path(sample.audio_path)
         if not p.is_file():
+            if on_step is not None:
+                on_step(idx, total)
             continue
         cache_file = cache_dir / f"{audio_cache_key(p, trim=True, encoder_path=encoder_path)}.npy"
         feats = load_cached_encoder_features(cache_file)
@@ -238,9 +345,13 @@ def _prepare_encoded_items(
             audio, _ = load_audio_16k_mono(p)
             audio = trim_silence(audio)
             if audio.size < 1600:  # < 0.1s
+                if on_step is not None:
+                    on_step(idx, total)
                 continue
             feats = precompute_encoder_features(encoder_sess, audio, cache_file)
         if feats.shape[2] == 0:
+            if on_step is not None:
+                on_step(idx, total)
             continue
         items.append(
             {
@@ -249,6 +360,8 @@ def _prepare_encoded_items(
                 "target_ids": target_ids,
             }
         )
+        if on_step is not None:
+            on_step(idx, total)
         if background:
             time.sleep(0.01)
     return items
@@ -435,10 +548,6 @@ def train_parakeet_decoder_lora(
         raise ValueError(f"Need at least 2 samples to train/validate (got {len(samples)})")
 
     mdir, enc_path, dec_path, vocab_path = _resolve_parakeet_assets(cfg.model_dir)
-    if not cfg.force:
-        readiness = inspect_parakeet_readiness(samples, model_dir=mdir)
-        if not readiness["trainable"]:
-            raise ValueError(readiness["reason"])
     vocab = ParakeetVocab.load(vocab_path)
     device = select_parakeet_device(cfg.device)
 
@@ -456,17 +565,44 @@ def train_parakeet_decoder_lora(
     write_manifest(val_samples, cfg.output_dir / "val_manifest.jsonl")
 
     # 1. Precompute frozen encoder features via ONNX Runtime CPU (cross-platform, zero VRAM).
+    if not canary_samples:
+        canary_samples = discover_builtin_oss_canary_samples()
+
+    emit_progress_jsonl(
+        cfg.progress_jsonl,
+        kind="train",
+        percent=3,
+        phase="Preparing dataset",
+        message=f"Encoding {len(train_samples)} train, {len(val_samples)} val, and {len(canary_samples)} canary clips…",
+    )
     t_enc0 = time.perf_counter()
     enc_sess = create_ort_cpu_session(enc_path, intra_threads=cfg.enc_threads)
+    total_enc_clips = max(1, len(train_samples) + len(val_samples) + len(canary_samples))
+    enc_done = 0
+
+    def _on_enc_step(_i: int, _n: int) -> None:
+        nonlocal enc_done
+        enc_done += 1
+        pct = 5 + int(round(20.0 * enc_done / float(total_enc_clips)))
+        emit_progress_jsonl(
+            cfg.progress_jsonl,
+            kind="train",
+            percent=pct,
+            phase="Extracting audio features",
+            message=f"Encoded {enc_done}/{total_enc_clips} clips (frozen FastConformer)…",
+            step=enc_done,
+            total=total_enc_clips,
+        )
+
     train_items = _prepare_encoded_items(
-        train_samples, enc_sess, vocab, feat_cache_dir, cfg.background, encoder_path=enc_path
+        train_samples, enc_sess, vocab, feat_cache_dir, cfg.background, encoder_path=enc_path, on_step=_on_enc_step
     )
     val_items = _prepare_encoded_items(
-        val_samples, enc_sess, vocab, feat_cache_dir, cfg.background, encoder_path=enc_path
+        val_samples, enc_sess, vocab, feat_cache_dir, cfg.background, encoder_path=enc_path, on_step=_on_enc_step
     )
     canary_items = (
         _prepare_encoded_items(
-            canary_samples, enc_sess, vocab, feat_cache_dir, cfg.background, encoder_path=enc_path
+            canary_samples, enc_sess, vocab, feat_cache_dir, cfg.background, encoder_path=enc_path, on_step=_on_enc_step
         )
         if canary_samples
         else []
@@ -608,6 +744,19 @@ def train_parakeet_decoder_lora(
                 "val_tdt_loss": round(val_loss, 5) if math.isfinite(val_loss) else None,
             }
         )
+        pct = 26 + int(round(52.0 * float(epoch + 1) / float(max(1, cfg.epochs))))
+        emit_progress_jsonl(
+            cfg.progress_jsonl,
+            kind="train",
+            percent=pct,
+            phase=f"Training epoch {epoch + 1}/{cfg.epochs}",
+            message=(
+                f"Epoch {epoch + 1}/{cfg.epochs} · TDT {sum_tdt / float(max(1, seen)):.2f} · "
+                f"KL {sum_kl / float(max(1, seen)):.3f}"
+            ),
+            step=epoch + 1,
+            total=cfg.epochs,
+        )
 
     # Restore best validation LoRA checkpoint before export.
     if best_lora_state is not None:
@@ -630,10 +779,24 @@ def train_parakeet_decoder_lora(
         adapter_path,
     )
 
+    emit_progress_jsonl(
+        cfg.progress_jsonl,
+        kind="train",
+        percent=82,
+        phase="Exporting INT8 model",
+        message="Merging LoRA weights into personal Parakeet ONNX decoder…",
+    )
     exported_onnx = cfg.output_dir / PARAKEET_PERSONAL_DECODER_FILENAME
     export_decoder_joint_to_onnx(model, dec_path, exported_onnx, update_lstm=False)
 
     # 5. Held-out ONNX Runtime WER promotion gate.
+    emit_progress_jsonl(
+        cfg.progress_jsonl,
+        kind="train",
+        percent=90,
+        phase="Evaluating accuracy & canary",
+        message=f"Scoring {len(val_items)} held-out clips and {len(canary_items)} general-English canary clips…",
+    )
     eval_report = evaluate_parakeet_decoder(
         base_decoder_onnx=dec_path,
         personal_decoder_onnx=exported_onnx,
@@ -674,4 +837,174 @@ def train_parakeet_decoder_lora(
     }
     summary_path = cfg.output_dir / "parakeet_lora_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    if cfg.work_dir is not None:
+        cfg.work_dir.mkdir(parents=True, exist_ok=True)
+        latest_payload = {
+            "updated_at": summary["trained_at"],
+            "model": "parakeet-tdt-0.6b-v2",
+            "promoted": bool(installed_path),
+            "model_path": installed_path,
+            "personal_base_wer": eval_report.base_wer,
+            "personal_lora_wer": eval_report.personal_wer,
+            "canary_base_wer": eval_report.canary_base_wer,
+            "canary_personal_wer": eval_report.canary_personal_wer,
+            "promotion_reason": eval_report.promotion_reason,
+        }
+        (cfg.work_dir / "parakeet-latest.json").write_text(
+            json.dumps(latest_payload, indent=2), encoding="utf-8"
+        )
+
+    emit_progress_jsonl(
+        cfg.progress_jsonl,
+        kind="train",
+        percent=100,
+        phase="Complete",
+        message=(
+            f"Promoted personal model (WER {eval_report.base_wer * 100:.1f}% → {eval_report.personal_wer * 100:.1f}%)."
+            if installed_path
+            else eval_report.promotion_reason
+        ),
+    )
     return summary
+
+
+def evaluate_parakeet_benchmark(
+    samples: Sequence[VoiceSample],
+    *,
+    model_dir: Path | None = None,
+    cache_dir: Path | None = None,
+    canary_samples: Sequence[VoiceSample] = (),
+    output_json: Path | None = None,
+    enc_threads: int = 4,
+    progress_jsonl: bool = False,
+) -> dict[str, Any]:
+    """Runs a 3-bucket benchmark (Personal Gold Fixes, Clean Everyday Speech, General-English
+    OSS Canary) comparing stock Parakeet vs. installed `decoder_joint-personal.int8.onnx`."""
+    t_start = time.perf_counter()
+    mdir, enc_path, dec_path, vocab_path = _resolve_parakeet_assets(model_dir)
+    personal_dec = mdir / PARAKEET_PERSONAL_DECODER_FILENAME
+    has_personal = personal_dec.is_file()
+    vocab = ParakeetVocab.load(vocab_path)
+
+    gold_samples = [s for s in samples if s.quality == "gold_user_edit"]
+    clean_samples = [s for s in samples if s.quality != "gold_user_edit"]
+    canary_list = list(canary_samples) if canary_samples else discover_builtin_oss_canary_samples()
+
+    total_clips = max(1, len(gold_samples) + len(clean_samples) + len(canary_list))
+    emit_progress_jsonl(
+        progress_jsonl,
+        kind="eval",
+        percent=4,
+        phase="Preparing benchmark",
+        message=(
+            f"Evaluating {len(gold_samples)} fixes, {len(clean_samples)} clean clips, "
+            f"and {len(canary_list)} canary clips…"
+        ),
+    )
+
+    feat_cache = cache_dir if cache_dir is not None else (mdir / ".eval_encoder_cache")
+    feat_cache.mkdir(parents=True, exist_ok=True)
+    enc_sess = create_ort_cpu_session(enc_path, intra_threads=enc_threads)
+    enc_done = 0
+
+    def _on_enc(_i: int, _n: int) -> None:
+        nonlocal enc_done
+        enc_done += 1
+        pct = 5 + int(round(40.0 * enc_done / float(total_clips)))
+        emit_progress_jsonl(
+            progress_jsonl,
+            kind="eval",
+            percent=pct,
+            phase="Extracting audio features",
+            message=f"Encoded {enc_done}/{total_clips} clips…",
+            step=enc_done,
+            total=total_clips,
+        )
+
+    gold_items = _prepare_encoded_items(
+        gold_samples, enc_sess, vocab, feat_cache, encoder_path=enc_path, on_step=_on_enc
+    )
+    clean_items = _prepare_encoded_items(
+        clean_samples, enc_sess, vocab, feat_cache, encoder_path=enc_path, on_step=_on_enc
+    )
+    canary_items = _prepare_encoded_items(
+        canary_list, enc_sess, vocab, feat_cache, encoder_path=enc_path, on_step=_on_enc
+    )
+    del enc_sess
+
+    base_sess = create_ort_cpu_session(dec_path, intra_threads=enc_threads)
+    pers_sess = create_ort_cpu_session(personal_dec, intra_threads=enc_threads) if has_personal else None
+
+    dec_total = max(1, len(gold_items) + len(clean_items) + len(canary_items))
+    dec_done = 0
+    examples: list[dict[str, str]] = []
+
+    def _score_bucket(label: str, items: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        nonlocal dec_done
+        if not items:
+            return {"count": 0, "baseWer": None, "personalWer": None, "werDelta": None}
+        refs: list[str] = []
+        base_hyps: list[str] = []
+        pers_hyps: list[str] = []
+        for item in items:
+            ref = item["sample"].text
+            feats = item["features"]
+            bh = greedy_tdt_decode_onnx(base_sess, feats, vocab)
+            refs.append(ref)
+            base_hyps.append(bh)
+            if pers_sess is not None:
+                ph = greedy_tdt_decode_onnx(pers_sess, feats, vocab)
+                pers_hyps.append(ph)
+                if len(examples) < 8 and _normalize_wer_text(bh) != _normalize_wer_text(ph):
+                    examples.append({"bucket": label, "ref": ref, "base": bh, "personal": ph})
+            dec_done += 1
+            pct = 46 + int(round(50.0 * dec_done / float(dec_total)))
+            emit_progress_jsonl(
+                progress_jsonl,
+                kind="eval",
+                percent=pct,
+                phase=f"Scoring {label}",
+                message=f"Decoded {dec_done}/{dec_total} clips ({label})…",
+                step=dec_done,
+                total=dec_total,
+            )
+        b_wer = round(compute_wer_pair(refs, base_hyps), 4)
+        p_wer = round(compute_wer_pair(refs, pers_hyps), 4) if pers_sess is not None else None
+        delta = round(p_wer - b_wer, 4) if p_wer is not None else None
+        return {
+            "count": len(items),
+            "baseWer": b_wer,
+            "personalWer": p_wer,
+            "werDelta": delta,
+        }
+
+    gold_res = _score_bucket("personal fixes", gold_items)
+    clean_res = _score_bucket("clean speech", clean_items)
+    canary_res = _score_bucket("general-English canary", canary_items)
+
+    report = {
+        "evaluatedAt": datetime.now(timezone.utc).isoformat(),
+        "model": "parakeet-tdt-0.6b-v2",
+        "hasPersonalModel": has_personal,
+        "elapsedSecs": round(time.perf_counter() - t_start, 2),
+        "gold": gold_res,
+        "clean": clean_res,
+        "canary": canary_res,
+        "examples": examples,
+    }
+
+    if output_json is not None:
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        tmp = output_json.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        tmp.replace(output_json)
+
+    emit_progress_jsonl(
+        progress_jsonl,
+        kind="eval",
+        percent=100,
+        phase="Complete",
+        message="Benchmark complete.",
+    )
+    return report

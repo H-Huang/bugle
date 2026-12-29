@@ -410,3 +410,43 @@ def test_load_voice_dataset_manifest_skips_excluded_pseudo_but_keeps_gold(tmp_pa
     ids = [s.clip_id for s in samples]
     assert ids == ["clean-pseudo", "gold-override"]
     assert samples[1].text == "Make sure things still work."
+
+
+def test_discover_builtin_oss_canary_samples_and_progress_jsonl(capsys):
+    import json
+
+    from whisper_lora.parakeet_train import (
+        discover_builtin_oss_canary_samples,
+        emit_progress_jsonl,
+    )
+
+    canary = discover_builtin_oss_canary_samples()
+    assert len(canary) >= 10
+    assert all(Path(s.audio_path).is_file() and s.text.strip() for s in canary)
+
+    emit_progress_jsonl(
+        enabled=True,
+        kind="eval",
+        percent=137.4,  # clamped to 100
+        phase="Scoring canary",
+        message="Canary 10/10",
+    )
+    emit_progress_jsonl(
+        enabled=False,
+        kind="eval",
+        percent=10,
+        phase="Silent",
+        message="Should not emit",
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    lines = [ln for ln in captured.err.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert payload == {
+        "event": "progress",
+        "kind": "eval",
+        "percent": 100,
+        "phase": "Scoring canary",
+        "message": "Canary 10/10",
+    }
