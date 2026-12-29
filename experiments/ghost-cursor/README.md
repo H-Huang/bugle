@@ -15,9 +15,18 @@ cd experiments/ghost-cursor
 swift build
 ```
 
-### 1. List interactive AX controls in an app (read-only)
+### 1. List matching windows or interactive AX controls (read-only)
 ```bash
+# List all windows for an app (shows stable CGWindowID, PID, title, frame, and display):
+.build/debug/ghost-cursor windows --app "Google Chrome"
+
+# List controls in an app (prints a sibling window header when >1 window matches):
 .build/debug/ghost-cursor list --app Orca
+
+# Target a specific window by CGWindowID, title substring, index, or inspect all windows:
+.build/debug/ghost-cursor list --app "Google Chrome" --window-id 4910
+.build/debug/ghost-cursor list --app "Google Chrome" --window "Bugle"
+.build/debug/ghost-cursor list --app "Google Chrome" --all-windows
 ```
 
 ### 2. Visual non-clicking tour (safest way to feel the overlay)

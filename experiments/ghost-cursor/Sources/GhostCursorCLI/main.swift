@@ -9,12 +9,28 @@ struct CLIOptions {
     var command: String = "help"
     var positional: [String] = []
     var appName: String? = nil
+    var windowId: UInt32? = nil
+    var windowTitle: String? = nil
+    var pid: Int32? = nil
+    var windowIndex: Int? = nil
+    var allWindows: Bool = false
     var live: Bool = false
+    var previewOnly: Bool = false
     var allowRisky: Bool = false
     var seconds: Double = 3.0
     var secondsProvided: Bool = false
     var limit: Int = 80
     var noBorder: Bool = false
+
+    var windowCriteria: WindowSelectionCriteria {
+        WindowSelectionCriteria(
+            appName: appName,
+            windowId: windowId,
+            windowTitle: windowTitle,
+            pid: pid,
+            windowIndex: windowIndex
+        )
+    }
 
     static func parse(_ args: [String]) -> CLIOptions {
         var opts = CLIOptions()
@@ -30,6 +46,32 @@ struct CLIOptions {
                     i += 2
                     continue
                 }
+            case "--window-id", "-w":
+                if i + 1 < args.count, let val = UInt32(args[i + 1]) {
+                    opts.windowId = val
+                    i += 2
+                    continue
+                }
+            case "--window", "--title":
+                if i + 1 < args.count {
+                    opts.windowTitle = args[i + 1]
+                    i += 2
+                    continue
+                }
+            case "--pid":
+                if i + 1 < args.count, let val = Int32(args[i + 1]) {
+                    opts.pid = val
+                    i += 2
+                    continue
+                }
+            case "--index", "-i":
+                if i + 1 < args.count, let val = Int(args[i + 1]) {
+                    opts.windowIndex = val
+                    i += 2
+                    continue
+                }
+            case "--all-windows":
+                opts.allWindows = true
             case "--seconds", "-s":
                 if i + 1 < args.count, let val = Double(args[i + 1]) {
                     opts.seconds = max(0.3, min(30.0, val))
@@ -45,6 +87,8 @@ struct CLIOptions {
                 }
             case "--live":
                 opts.live = true
+            case "--preview-only", "--dry-run":
+                opts.previewOnly = true
             case "--allow-risky":
                 opts.allowRisky = true
             case "--no-border":
@@ -119,33 +163,46 @@ private func printUsage() {
     let text = """
     ghost-cursor — Standalone macOS Ghost Cursor & Background AX Sidecar
 
-    Usage:
-      ghost-cursor list [--app <AppName>]
-          List interactive AX controls in the target window (enables Electron/Chrome AX).
+    Window Selectors (supported by windows, list, preview, click, demo):
+      --app, -a <AppName>      Filter by application name (exact, then substring)
+      --window-id, -w <wid>    Target an exact CGWindowID (unambiguous)
+      --window <Title>         Filter by window title (exact, then substring)
+      --pid <PID>              Filter by process ID (for duplicate app instances)
+      --index, -i <1..N>       Select the Nth matched window from the list
 
-      ghost-cursor preview <target> [--app <AppName>] [--seconds 3.5] [--no-border]
+    Usage:
+      ghost-cursor windows [--app <AppName>] [--window <Title>] [--pid <PID>]
+          List matching AX windows with stable window IDs, titles, bounds, and displays.
+
+      ghost-cursor list [--app <AppName>] [--window-id <wid>] [--window <Title>] [--all-windows]
+          List interactive AX controls in the target window (enables Electron/Chrome AX).
+          When multiple windows match, prints a disambiguation header showing all siblings.
+
+      ghost-cursor preview <target> [--app <AppName>] [--window-id <wid>] [--seconds 3.5] [--no-border]
           Glide ghost cursor + draw amber bounding-box around <target> without clicking
           or moving your real mouse.
 
-      ghost-cursor click <target> [--app <AppName>] [--live] [--allow-risky]
+      ghost-cursor click <target> [--app <AppName>] [--window-id <wid>] [--live] [--preview-only] [--allow-risky]
           Highlight <target> with pre-click anticipation (Esc, keypress, click, scroll,
           or mouse move > 42pt aborts!). Defaults to dry-run preview; pass --live to
           trigger background AXPress click without hijacking your physical cursor.
+          Honors Bugle's preview-only (dry-run) setting in settings.json and --preview-only / --dry-run.
 
-      ghost-cursor demo [--app <AppName>] [--no-border]
-          Purely visual (zero clicks) walkthrough across up to 3 real buttons in the
+      ghost-cursor demo [--app <AppName>] [--window-id <wid>] [--no-border]
+          Purely visual (zero clicks) walkthrough across up to 4 real buttons in the
           target window so you can evaluate the feel of the ghost cursor & window glow.
 
       ghost-cursor selftest
           Run built-in unit tests for multi-monitor coordinate conversion,
-          label scoring, risky/forbidden-control guards, and NDJSON protocol codecs.
+          window disambiguation, label scoring, risky/forbidden-control guards, and NDJSON codecs.
 
       ghost-cursor watch (alias: sidecar)
           Bidirectional NDJSON stdin/stdout sidecar protocol:
-            {"id":"1","cmd":"list_controls","appName":"Orca"}
-            {"id":"2","cmd":"snapshot_ax","appName":"Orca"}
-            {"id":"3","cmd":"preview","appName":"Orca","target":"Toggle sidebar","durationMs":220,"holdMs":600}
-            {"id":"4","cmd":"act","appName":"Orca","target":"Toggle sidebar","durationMs":220,"anticipationMs":380,"previewOnly":true}
+            {"id":"0","cmd":"list_windows","appName":"Google Chrome"}
+            {"id":"1","cmd":"list_controls","appName":"Orca","windowId":4182}
+            {"id":"2","cmd":"snapshot_ax","appName":"Orca","windowTitle":"computer-hud"}
+            {"id":"3","cmd":"preview","appName":"Orca","windowId":4182,"target":"Toggle sidebar","durationMs":220,"holdMs":600}
+            {"id":"4","cmd":"act","appName":"Orca","windowId":4182,"target":"Toggle sidebar","durationMs":220,"anticipationMs":380,"previewOnly":true}
             {"id":"5","cmd":"abort"}
             {"id":"6","cmd":"hide"}
           Legacy fire-and-forget overlay commands (move, highlight, border, pulse, quit) remain supported.
@@ -183,18 +240,130 @@ private func runAppKit(_ body: @escaping (OverlayController, @escaping () -> Voi
     exit(0)
 }
 
-private func requireTargetWindow(_ opts: CLIOptions) -> TargetAppWindow {
+private func formatFrame(_ rect: CGRect) -> String {
+    "(\(Int(rect.origin.x)), \(Int(rect.origin.y)), \(Int(rect.width))x\(Int(rect.height)))"
+}
+
+private func formatWindowLine(
+    index: Int,
+    win: TargetAppWindow,
+    showAppName: Bool,
+    showPid: Bool
+) -> String {
+    var cols: [String] = []
+    cols.append("  [\(index)]")
+    cols.append(win.windowId != 0 ? "wid=\(win.windowId)" : "wid=none")
+    if showAppName {
+        cols.append(win.appName)
+    }
+    if showPid {
+        cols.append("pid=\(win.pid)")
+    }
+    if win.isFocused {
+        cols.append("*focused")
+    } else if win.isMinimized {
+        cols.append("[minimized]")
+    }
+    let titleDisplay = win.windowTitle.isEmpty ? "(untitled)" : "\"\(String(win.windowTitle.prefix(48)))\""
+    cols.append(titleDisplay)
+    cols.append(formatFrame(win.windowBounds))
+    cols.append("Display \(win.displayIndex)")
+    return cols.joined(separator: "  ")
+}
+
+private func printWindowTable(
+    _ windows: [TargetAppWindow],
+    heading: String,
+    forceShowAppName: Bool = false,
+    toStderr: Bool = false
+) {
+    let uniqueApps = Set(windows.map(\.appName))
+    let uniquePids = Set(windows.map(\.pid))
+    let showAppName = forceShowAppName || uniqueApps.count > 1
+    let showPid = uniquePids.count > 1
+
+    let emit: (String) -> Void = { line in
+        if toStderr {
+            fputs(line + "\n", stderr)
+        } else {
+            print(line)
+        }
+    }
+
+    emit(heading)
+    for (idx, win) in windows.enumerated() {
+        emit(formatWindowLine(index: idx + 1, win: win, showAppName: showAppName, showPid: showPid))
+    }
+}
+
+private func describeSelector(_ opts: CLIOptions) -> String {
+    var parts: [String] = []
+    if let wid = opts.windowId { parts.append("--window-id \(wid)") }
+    if let app = opts.appName { parts.append("--app \"\(app)\"") }
+    if let title = opts.windowTitle { parts.append("--window \"\(title)\"") }
+    if let pid = opts.pid { parts.append("--pid \(pid)") }
+    if let idx = opts.windowIndex { parts.append("--index \(idx)") }
+    return parts.isEmpty ? "frontmost app" : parts.joined(separator: " ")
+}
+
+private func requireAccessibilityPermission() {
     guard AXEngine.isTrusted() else {
         fputs("Error: macOS Accessibility permission is not granted for this terminal/binary.\n", stderr)
         fputs("Enable it in System Settings → Privacy & Security → Accessibility.\n", stderr)
         exit(2)
     }
-    guard let win = AXEngine.resolveTargetWindow(appNameFilter: opts.appName) else {
-        let name = opts.appName ?? "frontmost app"
-        fputs("Error: Could not inspect AX window for \(name).\n", stderr)
+}
+
+private func requireTargetWindow(
+    _ opts: CLIOptions,
+    strictDisambiguation: Bool = true
+) -> (window: TargetAppWindow, siblings: [TargetAppWindow]) {
+    requireAccessibilityPermission()
+    switch AXEngine.resolveTargetWindow(
+        criteria: opts.windowCriteria,
+        strictDisambiguation: strictDisambiguation
+    ) {
+    case .selected(let win, let siblings):
+        return (win, siblings)
+    case .ambiguous(let candidates):
+        let uniquePids = Set(candidates.map(\.pid))
+        let procNote = uniquePids.count > 1 ? " across \(uniquePids.count) processes" : ""
+        printWindowTable(
+            candidates,
+            heading: "Error: Ambiguous target — matched \(candidates.count) windows\(procNote) for \(describeSelector(opts)):",
+            toStderr: true
+        )
+        fputs("Re-run with --window-id <wid>, --window \"<title>\", or --index <n>.\n", stderr)
+        exit(1)
+    case .notFound:
+        fputs("Error: Could not find matching AX window for \(describeSelector(opts)).\n", stderr)
         exit(1)
     }
-    return win
+}
+
+private func printControlsForWindow(_ win: TargetAppWindow, limit: Int) {
+    let scanStart = DispatchTime.now().uptimeNanoseconds
+    let controls = AXEngine.listControls(in: win)
+    let scanMs = elapsedMs(since: scanStart)
+    let widTag = win.windowId != 0 ? " · wid=\(win.windowId)" : ""
+    print("App: \(win.appName) (pid \(win.pid))\(widTag) · Window: \"\(win.windowTitle)\" · Frame: \(formatFrame(win.windowBounds)) · Display \(win.displayIndex)")
+    print("Found \(controls.count) interactive AX controls in \(scanMs) ms:\n")
+    for (idx, c) in controls.prefix(limit).enumerated() {
+        let flags = [
+            c.enabled ? "enabled" : "disabled",
+            c.supportsPress ? "AXPress" : "no-AXPress",
+            c.secure ? "SECURE" : nil,
+            TargetMatcher.isRiskyLabel(c.label) ? "RISKY" : nil
+        ].compactMap { $0 }.joined(separator: ",")
+        let num = String(format: "%2d", idx + 1)
+        let rolePad = c.role.padding(toLength: 18, withPad: " ", startingAt: 0)
+        let labelPad = String(c.label.prefix(34)).padding(toLength: 34, withPad: " ", startingAt: 0)
+        let coords = String(format: "(%4.0f, %4.0f) %3.0fx%-3.0f", c.center.x, c.center.y, c.bounds.width, c.bounds.height)
+        print("  \(num). [\(rolePad)] \"\(labelPad)\" @ \(coords)  (\(flags))")
+    }
+    if controls.count > limit {
+        print("\n… showing first \(limit) of \(controls.count) controls (pass --limit \(controls.count) to see all).")
+    }
 }
 
 // MARK: - Main Entrypoint
@@ -315,50 +484,291 @@ case "selftest":
     assertCheck(!AXEngine.isVisibleInWindow(CGRect(x: 200, y: 1200, width: 80, height: 28), windowBounds: sampleWin), "scrolled-off control pruned")
     assertCheck(!AXEngine.isVisibleInWindow(CGRect(x: 200, y: 200, width: 0, height: 28), windowBounds: sampleWin), "zero-width control pruned")
 
-    print("ghost-cursor selftest: all 26 checks passed.")
+    // 7. Multi-monitor display index & multi-window / duplicate-app disambiguation
+    let screens = [
+        CGRect(x: 0, y: 0, width: 1440, height: 900),
+        CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+    ]
+    assertCheck(
+        ScreenCoordinates.displayIndex(forQuartzRect: CGRect(x: 50, y: 40, width: 1000, height: 700), screenFramesAppKit: screens, primaryDisplayHeight: 900) == 1,
+        "displayIndex primary display"
+    )
+    assertCheck(
+        ScreenCoordinates.displayIndex(forQuartzRect: CGRect(x: 1500, y: 40, width: 1200, height: 800), screenFramesAppKit: screens, primaryDisplayHeight: 900) == 2,
+        "displayIndex secondary display"
+    )
+
+    let chrome1 = GhostAxWindowPayload(
+        windowId: 4182,
+        pid: 1001,
+        appName: "Google Chrome",
+        windowTitle: "GitHub - Pull Requests",
+        bounds: GhostRectPayload(x: 0, y: 25, width: 1440, height: 875),
+        displayIndex: 1,
+        isFocused: true,
+        isMinimized: false
+    )
+    let chrome2 = GhostAxWindowPayload(
+        windowId: 4910,
+        pid: 1001,
+        appName: "Google Chrome",
+        windowTitle: "localhost:5173 - Bugle",
+        bounds: GhostRectPayload(x: 1440, y: 25, width: 1920, height: 1055),
+        displayIndex: 2,
+        isFocused: false,
+        isMinimized: false
+    )
+    let ag1 = GhostAxWindowPayload(
+        windowId: 7104,
+        pid: 2001,
+        appName: "Antigravity",
+        windowTitle: "computer-hud",
+        bounds: GhostRectPayload(x: 0, y: 25, width: 1440, height: 875),
+        displayIndex: 1,
+        isFocused: false,
+        isMinimized: false
+    )
+    let ag2 = GhostAxWindowPayload(
+        windowId: 7399,
+        pid: 2002,
+        appName: "Antigravity",
+        windowTitle: "computer-hud",
+        bounds: GhostRectPayload(x: 1440, y: 25, width: 1920, height: 1055),
+        displayIndex: 2,
+        isFocused: false,
+        isMinimized: false
+    )
+    let allMockWindows = [chrome1, chrome2, ag1, ag2]
+
+    // Two Chrome windows (same PID, one focused): list & strict default both select focused + keep siblings.
+    if case .selected(let w, let siblings) = WindowSelector.select(
+        from: allMockWindows,
+        criteria: WindowSelectionCriteria(appName: "Google Chrome"),
+        strictDisambiguation: false
+    ) {
+        assertCheck(w.windowId == 4182 && siblings.count == 2, "chrome multi-window list picks focused and preserves siblings")
+    } else {
+        assertCheck(false, "chrome multi-window list expected .selected")
+    }
+
+    // Exact windowId picks second Chrome window unambiguously.
+    if case .selected(let w, let siblings) = WindowSelector.select(
+        from: allMockWindows,
+        criteria: WindowSelectionCriteria(windowId: 4910),
+        strictDisambiguation: true
+    ) {
+        assertCheck(w.windowId == 4910 && siblings.count == 1, "windowId exact selection")
+    } else {
+        assertCheck(false, "windowId exact selection expected .selected")
+    }
+
+    // Unknown windowId fails closed instead of falling back.
+    assertCheck(
+        WindowSelector.select(
+            from: allMockWindows,
+            criteria: WindowSelectionCriteria(appName: "Google Chrome", windowId: 9999),
+            strictDisambiguation: false
+        ) == .notFound,
+        "unknown windowId fails closed"
+    )
+
+    // Two Antigravity processes (different PIDs, neither frontmost): strict mode returns ambiguous, list picks first with siblings.
+    if case .ambiguous(let cands) = WindowSelector.select(
+        from: allMockWindows,
+        criteria: WindowSelectionCriteria(appName: "Antigravity"),
+        strictDisambiguation: true
+    ) {
+        assertCheck(cands.map(\.windowId) == [7104, 7399], "duplicate-PID apps strict mode returns ambiguous")
+    } else {
+        assertCheck(false, "duplicate-PID apps strict mode expected .ambiguous")
+    }
+
+    if case .selected(let w, let siblings) = WindowSelector.select(
+        from: allMockWindows,
+        criteria: WindowSelectionCriteria(appName: "Antigravity"),
+        strictDisambiguation: false
+    ) {
+        assertCheck(w.windowId == 7104 && siblings.count == 2, "duplicate-PID apps list mode picks top window with siblings")
+    } else {
+        assertCheck(false, "duplicate-PID apps list mode expected .selected")
+    }
+
+    // Duplicate-PID disambiguation via --pid and --index.
+    if case .selected(let w, _) = WindowSelector.select(
+        from: allMockWindows,
+        criteria: WindowSelectionCriteria(appName: "Antigravity", pid: 2002),
+        strictDisambiguation: true
+    ) {
+        assertCheck(w.windowId == 7399, "pid disambiguation selects second process")
+    } else {
+        assertCheck(false, "pid disambiguation expected .selected")
+    }
+
+    if case .selected(let w, _) = WindowSelector.select(
+        from: allMockWindows,
+        criteria: WindowSelectionCriteria(appName: "Antigravity", windowIndex: 2),
+        strictDisambiguation: true
+    ) {
+        assertCheck(w.windowId == 7399, "index disambiguation selects second window")
+    } else {
+        assertCheck(false, "index disambiguation expected .selected")
+    }
+
+    // Explicit --window title matching >1 window returns ambiguous even when one is focused.
+    let sameTitleWindows = [
+        chrome1,
+        GhostAxWindowPayload(
+            windowId: 4999,
+            pid: 1001,
+            appName: "Google Chrome",
+            windowTitle: "GitHub - Issues",
+            bounds: GhostRectPayload(x: 1440, y: 25, width: 1920, height: 1055),
+            displayIndex: 2,
+            isFocused: false,
+            isMinimized: false
+        )
+    ]
+    if case .ambiguous(let cands) = WindowSelector.select(
+        from: sameTitleWindows,
+        criteria: WindowSelectionCriteria(appName: "Google Chrome", windowTitle: "GitHub"),
+        strictDisambiguation: true
+    ) {
+        assertCheck(cands.count == 2, "ambiguous explicit windowTitle filter returns ambiguous")
+    } else {
+        assertCheck(false, "ambiguous explicit windowTitle expected .ambiguous")
+    }
+
+    // NDJSON window selector request & ambiguous response round-trip.
+    let winReqJson = #"{"id":"req-win","cmd":"list_controls","appName":"Google Chrome","windowId":4910,"windowTitle":"Bugle","pid":1001}"#
+    let decodedWinReq = try? JSONDecoder().decode(SidecarRequest.self, from: Data(winReqJson.utf8))
+    assertCheck(
+        decodedWinReq?.windowId == 4910
+            && decodedWinReq?.windowTitle == "Bugle"
+            && decodedWinReq?.pid == 1001,
+        "sidecar request window selector decode"
+    )
+    let ambigResp = SidecarResponse(
+        id: "req-ambig",
+        cmd: "act",
+        ok: false,
+        outcome: .ambiguousTarget,
+        error: "Matched 2 windows",
+        timing: GhostExecutionTiming(elapsedMs: 12),
+        windows: [ag1, ag2]
+    )
+    let decodedAmbig = (try? JSONEncoder().encode(ambigResp)).flatMap {
+        try? JSONDecoder().decode(SidecarResponse.self, from: $0)
+    }
+    assertCheck(
+        decodedAmbig?.outcome == .ambiguousTarget
+            && decodedAmbig?.windows?.count == 2
+            && decodedAmbig?.windows?[1].windowId == 7399,
+        "sidecar ambiguous response round-trip"
+    )
+
+    // 8. Bugle settings preview-only (dry-run) loader
+    let tempSettingsURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ghost-cursor-selftest-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: tempSettingsURL) }
+    let previewSettingsJSON = #"{"ghostCursor":{"enabled":true,"previewOnly":true}}"#
+    try? Data(previewSettingsJSON.utf8).write(to: tempSettingsURL)
+    assertCheck(
+        BugleSettingsLoader.loadGhostCursorSettings(from: tempSettingsURL)?.previewOnly == true,
+        "loads previewOnly=true from Bugle settings"
+    )
+    let liveSettingsJSON = #"{"ghostCursor":{"enabled":true,"previewOnly":false}}"#
+    try? Data(liveSettingsJSON.utf8).write(to: tempSettingsURL)
+    assertCheck(
+        BugleSettingsLoader.loadGhostCursorSettings(from: tempSettingsURL)?.previewOnly == false,
+        "loads previewOnly=false from Bugle settings"
+    )
+
+    print("ghost-cursor selftest: all 40 checks passed.")
+    exit(0)
+
+case "windows":
+    requireAccessibilityPermission()
+    let windows = AXEngine.listWindows(
+        criteria: opts.windowCriteria,
+        includeAllAppsWhenUnfiltered: true
+    )
+    guard !windows.isEmpty else {
+        fputs("No matching AX windows found for \(describeSelector(opts)).\n", stderr)
+        exit(1)
+    }
+    let uniquePids = Set(windows.map(\.pid))
+    let procNote = uniquePids.count > 1 && opts.appName != nil ? " (\(uniquePids.count) processes)" : ""
+    let filterLabel = opts.appName.map { " for \"\($0)\"" } ?? ""
+    printWindowTable(
+        windows,
+        heading: "Found \(windows.count) window\(windows.count == 1 ? "" : "s")\(filterLabel)\(procNote):",
+        forceShowAppName: opts.appName == nil
+    )
     exit(0)
 
 case "list":
-    let win = requireTargetWindow(opts)
-    let scanStart = DispatchTime.now().uptimeNanoseconds
-    let controls = AXEngine.listControls(in: win)
-    let scanMs = elapsedMs(since: scanStart)
-    print("App: \(win.appName) (pid \(win.pid)) · Window: \"\(win.windowTitle)\" · Frame: (\(Int(win.windowBounds.origin.x)), \(Int(win.windowBounds.origin.y)), \(Int(win.windowBounds.width))x\(Int(win.windowBounds.height)))")
-    print("Found \(controls.count) interactive AX controls in \(scanMs) ms:\n")
-    for (idx, c) in controls.prefix(opts.limit).enumerated() {
-        let flags = [
-            c.enabled ? "enabled" : "disabled",
-            c.supportsPress ? "AXPress" : "no-AXPress",
-            c.secure ? "SECURE" : nil,
-            TargetMatcher.isRiskyLabel(c.label) ? "RISKY" : nil
-        ].compactMap { $0 }.joined(separator: ",")
-        let num = String(format: "%2d", idx + 1)
-        let rolePad = c.role.padding(toLength: 18, withPad: " ", startingAt: 0)
-        let labelPad = String(c.label.prefix(34)).padding(toLength: 34, withPad: " ", startingAt: 0)
-        let coords = String(format: "(%4.0f, %4.0f) %3.0fx%-3.0f", c.center.x, c.center.y, c.bounds.width, c.bounds.height)
-        print("  \(num). [\(rolePad)] \"\(labelPad)\" @ \(coords)  (\(flags))")
+    if opts.allWindows {
+        requireAccessibilityPermission()
+        let windows = AXEngine.listWindows(
+            criteria: opts.windowCriteria,
+            includeAllAppsWhenUnfiltered: false
+        )
+        guard !windows.isEmpty else {
+            fputs("Error: Could not find matching AX window for \(describeSelector(opts)).\n", stderr)
+            exit(1)
+        }
+        if windows.count > 1 {
+            let uniquePids = Set(windows.map(\.pid))
+            let procNote = uniquePids.count > 1 ? " (\(uniquePids.count) processes)" : ""
+            let filterLabel = opts.appName.map { " for \"\($0)\"" } ?? ""
+            printWindowTable(
+                windows,
+                heading: "Matched \(windows.count) windows\(filterLabel)\(procNote):"
+            )
+            print("")
+        }
+        for (idx, win) in windows.enumerated() {
+            if idx > 0 { print("") }
+            if windows.count > 1 {
+                print("--- Window [\(idx + 1)/\(windows.count)] ---")
+            }
+            printControlsForWindow(win, limit: opts.limit)
+        }
+        exit(0)
     }
-    if controls.count > opts.limit {
-        print("\n… showing first \(opts.limit) of \(controls.count) controls (pass --limit \(controls.count) to see all).")
+
+    let (win, siblings) = requireTargetWindow(opts, strictDisambiguation: false)
+    if siblings.count > 1 {
+        let uniquePids = Set(siblings.map(\.pid))
+        let procNote = uniquePids.count > 1 ? " (\(uniquePids.count) processes)" : ""
+        let filterLabel = opts.appName.map { " for \"\($0)\"" } ?? ""
+        printWindowTable(
+            siblings,
+            heading: "Matched \(siblings.count) windows\(filterLabel)\(procNote):"
+        )
+        let selectedIdx = (siblings.firstIndex(where: { $0.toPayload() == win.toPayload() }) ?? 0) + 1
+        let widHint = win.windowId != 0 ? " (wid=\(win.windowId))" : ""
+        print("Showing controls for [\(selectedIdx)]\(widHint). Pass --window-id <wid>, --window \"<title>\", --index <n>, or --all-windows.\n")
     }
+    printControlsForWindow(win, limit: opts.limit)
     exit(0)
 
 case "preview":
     let query = opts.positional.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     guard !query.isEmpty else {
-        fputs("Usage: ghost-cursor preview <target> [--app <AppName>] [--seconds 3.5]\n", stderr)
+        fputs("Usage: ghost-cursor preview <target> [--app <AppName>] [--window-id <wid>] [--seconds 3.5]\n", stderr)
         exit(1)
     }
-    let win = requireTargetWindow(opts)
+    let (win, _) = requireTargetWindow(opts, strictDisambiguation: true)
     let controls = AXEngine.listControls(in: win)
     let matches = AXEngine.matchControls(query: query, in: controls)
     guard let top = matches.first else {
-        fputs("No AX match for \"\(query)\" in \(win.appName) (scanned \(controls.count) controls).\n", stderr)
+        fputs("No AX match for \"\(query)\" in \(win.appName) (wid=\(win.windowId), scanned \(controls.count) controls).\n", stderr)
         exit(1)
     }
     let ctrl = top.control
     let pct = Int((top.score * 100.0).rounded())
-    print("Previewing \"\(ctrl.label)\" [\(ctrl.role)] in \(win.appName) @ (\(Int(ctrl.center.x)), \(Int(ctrl.center.y))) · \(pct)% confidence (no click)")
+    print("Previewing \"\(ctrl.label)\" [\(ctrl.role)] in \(win.appName) (wid=\(win.windowId) \"\(win.windowTitle)\") @ (\(Int(ctrl.center.x)), \(Int(ctrl.center.y))) · \(pct)% confidence (no click)")
 
     runAppKit { overlay, finish in
         let ttl = opts.seconds + 0.5
@@ -389,23 +799,29 @@ case "preview":
 case "click":
     let query = opts.positional.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     guard !query.isEmpty else {
-        fputs("Usage: ghost-cursor click <target> [--app <AppName>] [--live] [--allow-risky]\n", stderr)
+        fputs("Usage: ghost-cursor click <target> [--app <AppName>] [--window-id <wid>] [--live] [--allow-risky]\n", stderr)
         exit(1)
     }
-    let win = requireTargetWindow(opts)
+    let (win, _) = requireTargetWindow(opts, strictDisambiguation: true)
     let controls = AXEngine.listControls(in: win)
     let matches = AXEngine.matchControls(query: query, in: controls)
     guard let top = matches.first else {
-        fputs("No AX match for \"\(query)\" in \(win.appName) (scanned \(controls.count) controls).\n", stderr)
+        fputs("No AX match for \"\(query)\" in \(win.appName) (wid=\(win.windowId), scanned \(controls.count) controls).\n", stderr)
         exit(1)
     }
     let ctrl = top.control
     let forbidden = ctrl.secure || TargetMatcher.isForbiddenApp(win.appName)
     let risky = TargetMatcher.isRiskyLabel(ctrl.label)
-    let shouldClick = opts.live && !forbidden && (!risky || opts.allowRisky)
+    let settingsPreviewOnly = BugleSettingsLoader.loadGhostCursorSettings()?.previewOnly ?? false
+    let previewOnly = opts.previewOnly || settingsPreviewOnly
+    let shouldClick = opts.live && !previewOnly && !forbidden && (!risky || opts.allowRisky)
 
     if forbidden {
         print("Safety guard: \"\(ctrl.label)\" in \(win.appName) is on a forbidden surface. Refusing click.")
+    } else if opts.live && opts.previewOnly {
+        print("Preview-only (dry-run) mode is enabled — downgrading --live to preview (no click).")
+    } else if opts.live && settingsPreviewOnly {
+        print("Preview-only (dry-run) mode is enabled in Bugle settings — downgrading --live to preview (no click).")
     } else if opts.live && risky && !opts.allowRisky {
         print("Safety guard: \"\(ctrl.label)\" looks destructive/side-effecting. Downgrading to preview (pass --allow-risky to override).")
     } else if !opts.live {
@@ -477,7 +893,7 @@ case "click":
     }
 
 case "demo":
-    let win = requireTargetWindow(opts)
+    let (win, _) = requireTargetWindow(opts, strictDisambiguation: true)
     let all = AXEngine.listControls(in: win).filter {
         $0.enabled && !$0.secure && $0.bounds.width >= 14 && $0.bounds.height >= 14 && !TargetMatcher.isRiskyLabel($0.label)
     }
@@ -492,13 +908,13 @@ case "demo":
         if tour.count == 4 { break }
     }
     guard !tour.isEmpty else {
-        fputs("No visible enabled AX controls found in \(win.appName) to demo.\n", stderr)
+        fputs("No visible enabled AX controls found in \(win.appName) (wid=\(win.windowId)) to demo.\n", stderr)
         exit(1)
     }
     let stepSec = opts.secondsProvided ? max(1.0, opts.seconds) : 2.6
     let leadInSec = 0.55
     let totalSec = leadInSec + Double(tour.count) * stepSec + 0.6
-    print("Running non-clicking visual demo on \(win.appName) across \(tour.count) real controls (~\(String(format: "%.1f", stepSec))s each; press Esc, click, scroll, or move mouse to stop):")
+    print("Running non-clicking visual demo on \(win.appName) (wid=\(win.windowId) \"\(win.windowTitle)\") across \(tour.count) real controls (~\(String(format: "%.1f", stepSec))s each; press Esc, click, scroll, or move mouse to stop):")
     for c in tour {
         print("  • \(c.label) [\(c.role)] @ (\(Int(c.center.x)), \(Int(c.center.y)))")
     }
@@ -568,6 +984,8 @@ case "watch", "sidecar":
                 dispatchMethod: String? = nil,
                 glideMs: UInt64 = 0,
                 anticipationMs: UInt64 = 0,
+                window: GhostAxWindowPayload? = nil,
+                windows: [GhostAxWindowPayload]? = nil,
                 snapshot: GhostAxSnapshotPayload? = nil,
                 controls: [GhostAxControlPayload]? = nil,
                 control: GhostAxControlPayload? = nil
@@ -586,6 +1004,8 @@ case "watch", "sidecar":
                             glideMs: glideMs,
                             anticipationMs: anticipationMs
                         ),
+                        window: window,
+                        windows: windows,
                         snapshot: snapshot,
                         controls: controls,
                         control: control
@@ -593,33 +1013,86 @@ case "watch", "sidecar":
                 )
             }
 
+            func requestCriteria() -> WindowSelectionCriteria {
+                WindowSelectionCriteria(
+                    appName: msg.appName,
+                    windowId: msg.windowId,
+                    windowTitle: msg.windowTitle,
+                    pid: msg.pid
+                )
+            }
+
+            func resolveSidecarWindow(
+                strictDisambiguation: Bool = true
+            ) -> (window: TargetAppWindow, siblings: [TargetAppWindow])? {
+                switch AXEngine.resolveTargetWindow(
+                    criteria: requestCriteria(),
+                    strictDisambiguation: strictDisambiguation
+                ) {
+                case .selected(let win, let siblings):
+                    return (win, siblings)
+                case .ambiguous(let candidates):
+                    respond(
+                        ok: false,
+                        outcome: .ambiguousTarget,
+                        error: "Matched \(candidates.count) windows; specify windowId or windowTitle",
+                        windows: candidates.map { $0.toPayload() }
+                    )
+                    return nil
+                case .notFound:
+                    respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
+                    return nil
+                }
+            }
+
             switch cmd {
+            case "list_windows":
+                guard AXEngine.isTrusted() else {
+                    respond(ok: false, outcome: .axError, error: "macOS Accessibility permission is not granted")
+                    return
+                }
+                let matched = AXEngine.listWindows(
+                    criteria: requestCriteria(),
+                    includeAllAppsWhenUnfiltered: true
+                )
+                respond(ok: true, outcome: .ok, windows: matched.map { $0.toPayload() })
+
             case "list_controls":
                 guard AXEngine.isTrusted() else {
                     respond(ok: false, outcome: .axError, error: "macOS Accessibility permission is not granted")
                     return
                 }
-                guard let win = AXEngine.resolveTargetWindow(appNameFilter: msg.appName) else {
-                    respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
+                guard let (win, siblings) = resolveSidecarWindow(strictDisambiguation: true) else {
                     return
                 }
                 let maxNodes = msg.maxNodes ?? 4000
                 let controls = AXEngine.listControls(in: win, maxNodes: maxNodes)
                 let payloads = controls.map { $0.toPayload(windowBounds: win.windowBounds) }
-                respond(ok: true, outcome: .ok, controls: payloads)
+                respond(
+                    ok: true,
+                    outcome: .ok,
+                    window: win.toPayload(),
+                    windows: siblings.count > 1 ? siblings.map { $0.toPayload() } : nil,
+                    controls: payloads
+                )
 
             case "snapshot_ax":
                 guard AXEngine.isTrusted() else {
                     respond(ok: false, outcome: .axError, error: "macOS Accessibility permission is not granted")
                     return
                 }
-                guard let win = AXEngine.resolveTargetWindow(appNameFilter: msg.appName) else {
-                    respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
+                guard let (win, siblings) = resolveSidecarWindow(strictDisambiguation: true) else {
                     return
                 }
                 let maxNodes = msg.maxNodes ?? 4000
                 let snapshot = AXEngine.snapshotWindow(in: win, maxNodes: maxNodes)
-                respond(ok: true, outcome: .ok, snapshot: snapshot)
+                respond(
+                    ok: true,
+                    outcome: .ok,
+                    window: win.toPayload(),
+                    windows: siblings.count > 1 ? siblings.map { $0.toPayload() } : nil,
+                    snapshot: snapshot
+                )
 
             case "preview":
                 activeOperation?.cancel(reason: .explicitAbort)
@@ -629,10 +1102,10 @@ case "watch", "sidecar":
                     respond(ok: false, outcome: .axError, error: "macOS Accessibility permission is not granted")
                     return
                 }
-                guard let win = AXEngine.resolveTargetWindow(appNameFilter: msg.appName) else {
-                    respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
+                guard let (win, _) = resolveSidecarWindow(strictDisambiguation: true) else {
                     return
                 }
+                let winPayload = win.toPayload()
                 let controls = AXEngine.listControls(in: win, maxNodes: msg.maxNodes ?? 4000)
                 guard let ctrl = resolveControl(
                     in: win,
@@ -640,7 +1113,7 @@ case "watch", "sidecar":
                     controlId: msg.controlId,
                     target: msg.target
                 ) else {
-                    respond(ok: false, outcome: .targetMissing, error: "Target control not found")
+                    respond(ok: false, outcome: .targetMissing, error: "Target control not found", window: winPayload)
                     return
                 }
 
@@ -663,6 +1136,7 @@ case "watch", "sidecar":
                         outcome: .previewed,
                         glideMs: UInt64(glideMs),
                         anticipationMs: 0,
+                        window: winPayload,
                         control: payload
                     )
                     return
@@ -689,6 +1163,7 @@ case "watch", "sidecar":
                             error: reason.humanLabel,
                             glideMs: UInt64(glideMs),
                             anticipationMs: UInt64(holdMs),
+                            window: winPayload,
                             control: payload
                         )
                     } else {
@@ -700,6 +1175,7 @@ case "watch", "sidecar":
                             outcome: .previewed,
                             glideMs: UInt64(glideMs),
                             anticipationMs: UInt64(holdMs),
+                            window: winPayload,
                             control: payload
                         )
                     }
@@ -730,15 +1206,16 @@ case "watch", "sidecar":
                     respond(ok: false, outcome: .axError, error: "macOS Accessibility permission is not granted")
                     return
                 }
-                guard let win = AXEngine.resolveTargetWindow(appNameFilter: msg.appName) else {
-                    respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
+                guard let (win, _) = resolveSidecarWindow(strictDisambiguation: true) else {
                     return
                 }
+                let winPayload = win.toPayload()
                 if TargetMatcher.isForbiddenApp(win.appName) {
                     respond(
                         ok: false,
                         outcome: .blockedForbidden,
-                        error: "Actions are permanently blocked in \(win.appName)"
+                        error: "Actions are permanently blocked in \(win.appName)",
+                        window: winPayload
                     )
                     return
                 }
@@ -749,7 +1226,7 @@ case "watch", "sidecar":
                     controlId: msg.controlId,
                     target: msg.target
                 ) else {
-                    respond(ok: false, outcome: .targetMissing, error: "Target control not found")
+                    respond(ok: false, outcome: .targetMissing, error: "Target control not found", window: winPayload)
                     return
                 }
 
@@ -759,6 +1236,7 @@ case "watch", "sidecar":
                         ok: false,
                         outcome: .blockedForbidden,
                         error: "Actions on secure password fields are permanently blocked",
+                        window: winPayload,
                         control: payload
                     )
                     return
@@ -770,12 +1248,13 @@ case "watch", "sidecar":
                         ok: false,
                         outcome: .blockedRisky,
                         error: "Risky control \"\(ctrl.label)\" requires explicit confirmation",
+                        window: winPayload,
                         control: payload
                     )
                     return
                 }
 
-                let previewOnly = msg.previewOnly ?? false
+                let previewOnly = msg.previewOnly ?? (BugleSettingsLoader.loadGhostCursorSettings()?.previewOnly ?? false)
                 let glideMs = max(0, msg.durationMs ?? 220)
                 let anticipationMs = max(0, msg.anticipationMs ?? 380)
                 let ttl = msg.ttlSeconds ?? max(3.0, Double(glideMs + anticipationMs) / 1000.0 + 1.8)
@@ -819,6 +1298,7 @@ case "watch", "sidecar":
                         error: reason.humanLabel,
                         glideMs: UInt64(glideMs),
                         anticipationMs: UInt64(anticipationMs),
+                        window: winPayload,
                         control: payload
                     )
                 }
@@ -848,6 +1328,7 @@ case "watch", "sidecar":
                             outcome: .previewOnly,
                             glideMs: UInt64(glideMs),
                             anticipationMs: UInt64(anticipationMs),
+                            window: winPayload,
                             control: payload
                         )
                         return
@@ -864,6 +1345,7 @@ case "watch", "sidecar":
                             error: "Target control moved or changed before click",
                             glideMs: UInt64(glideMs),
                             anticipationMs: UInt64(anticipationMs),
+                            window: winPayload,
                             control: payload
                         )
                         return
@@ -878,6 +1360,7 @@ case "watch", "sidecar":
                             dispatchMethod: "ax_press",
                             glideMs: UInt64(glideMs),
                             anticipationMs: UInt64(anticipationMs),
+                            window: winPayload,
                             control: payload
                         )
                         return
@@ -893,6 +1376,7 @@ case "watch", "sidecar":
                             dispatchMethod: "cg_event_restore",
                             glideMs: UInt64(glideMs),
                             anticipationMs: UInt64(anticipationMs),
+                            window: winPayload,
                             control: payload
                         )
                         return
@@ -905,6 +1389,7 @@ case "watch", "sidecar":
                         error: "AXPress failed for \"\(ctrl.label)\"",
                         glideMs: UInt64(glideMs),
                         anticipationMs: UInt64(anticipationMs),
+                        window: winPayload,
                         control: payload
                     )
                 }

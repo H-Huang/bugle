@@ -39,12 +39,38 @@ struct AXControl {
     }
 }
 
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 struct TargetAppWindow {
+    let windowId: UInt32
     let pid: pid_t
     let appName: String
     let windowTitle: String
     let windowBounds: CGRect // Quartz top-left logical coordinates
+    let displayIndex: Int
+    let isFocused: Bool
+    let isMinimized: Bool
     let windowElement: AXUIElement
+
+    func toPayload() -> GhostAxWindowPayload {
+        GhostAxWindowPayload(
+            windowId: windowId,
+            pid: pid,
+            appName: appName,
+            windowTitle: windowTitle,
+            bounds: GhostRectPayload(windowBounds),
+            displayIndex: displayIndex,
+            isFocused: isFocused,
+            isMinimized: isMinimized
+        )
+    }
+}
+
+enum TargetWindowResolution {
+    case selected(TargetAppWindow, siblings: [TargetAppWindow])
+    case ambiguous([TargetAppWindow])
+    case notFound
 }
 
 enum AXEngine {
@@ -190,69 +216,303 @@ enum AXEngine {
         AXIsProcessTrusted()
     }
 
-    /// Resolve either an explicitly named app (`--app Orca`) or the currently frontmost app.
-    static func resolveTargetWindow(appNameFilter: String?) -> TargetAppWindow? {
-        let workspace = NSWorkspace.shared
-        let selfPid = ProcessInfo.processInfo.processIdentifier
+    private struct CGWindowEntry {
+        let windowId: UInt32
+        let pid: pid_t
+        let title: String
+        let bounds: CGRect
+    }
 
-        let targetApp: NSRunningApplication?
-        if let filter = appNameFilter?.trimmingCharacters(in: .whitespacesAndNewlines), !filter.isEmpty {
-            let needle = filter.lowercased()
-            let regularApps = workspace.runningApplications.filter {
-                $0.processIdentifier != selfPid && $0.activationPolicy == .regular
+    private struct CGWindowSnapshot {
+        let zOrder: [UInt32: Int]
+        let byPid: [pid_t: [CGWindowEntry]]
+        let pidByWindowId: [UInt32: pid_t]
+    }
+
+    private static func captureCGWindowSnapshot() -> CGWindowSnapshot {
+        var zOrder: [UInt32: Int] = [:]
+        if let onScreen = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] {
+            var rank = 0
+            for dict in onScreen {
+                let layer = (dict[kCGWindowLayer as String] as? Int) ?? 0
+                guard layer == 0,
+                      let wid = dict[kCGWindowNumber as String] as? UInt32
+                else { continue }
+                if zOrder[wid] == nil {
+                    zOrder[wid] = rank
+                    rank += 1
+                }
             }
-            targetApp = regularApps.first(where: {
-                ($0.localizedName ?? "").lowercased() == needle
-            }) ?? regularApps.first(where: {
-                ($0.localizedName ?? "").lowercased().contains(needle)
-            })
-        } else {
-            targetApp = workspace.frontmostApplication
         }
 
-        guard let app = targetApp else { return nil }
-        let pid = app.processIdentifier
-        let appName = app.localizedName ?? "App(\(pid))"
-        let axApp = AXUIElementCreateApplication(pid)
+        var byPid: [pid_t: [CGWindowEntry]] = [:]
+        var pidByWindowId: [UInt32: pid_t] = [:]
+        if let allWindows = CGWindowListCopyWindowInfo(
+            [.optionAll, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] {
+            for dict in allWindows {
+                let layer = (dict[kCGWindowLayer as String] as? Int) ?? 0
+                guard layer == 0,
+                      let wid = dict[kCGWindowNumber as String] as? UInt32,
+                      let ownerPid = dict[kCGWindowOwnerPID as String] as? Int32
+                else { continue }
+                pidByWindowId[wid] = ownerPid
+                var bounds = CGRect.zero
+                if let boundsDict = dict[kCGWindowBounds as String] as? NSDictionary {
+                    CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)
+                }
+                guard bounds.width >= 40, bounds.height >= 40 else { continue }
+                let title = (dict[kCGWindowName as String] as? String) ?? ""
+                byPid[ownerPid, default: []].append(
+                    CGWindowEntry(windowId: wid, pid: ownerPid, title: title, bounds: bounds)
+                )
+            }
+        }
+        return CGWindowSnapshot(zOrder: zOrder, byPid: byPid, pidByWindowId: pidByWindowId)
+    }
 
-        // Enable accessibility trees for Electron & Chromium apps (Orca, Chrome, VS Code, Slack),
-        // matching the pattern used by Codex's SkyComputerUseService.
+    private static func windowId(
+        for axWindow: AXUIElement,
+        pid: pid_t,
+        title: String,
+        bounds: CGRect,
+        cgSnapshot: CGWindowSnapshot
+    ) -> UInt32 {
+        var wid: CGWindowID = 0
+        if _AXUIElementGetWindow(axWindow, &wid) == .success, wid != 0 {
+            return wid
+        }
+        guard let entries = cgSnapshot.byPid[pid], !entries.isEmpty else { return 0 }
+        let normTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var bestWid: UInt32 = 0
+        var bestScore = Int.min
+        for entry in entries {
+            let dx = abs(entry.bounds.origin.x - bounds.origin.x)
+            let dy = abs(entry.bounds.origin.y - bounds.origin.y)
+            let dw = abs(entry.bounds.width - bounds.width)
+            let dh = abs(entry.bounds.height - bounds.height)
+            guard dx <= 6, dy <= 6, dw <= 6, dh <= 6 else { continue }
+            var score = 100 - Int(dx + dy + dw + dh)
+            if !normTitle.isEmpty && entry.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normTitle {
+                score += 50
+            }
+            if score > bestScore {
+                bestScore = score
+                bestWid = entry.windowId
+            }
+        }
+        return bestWid
+    }
+
+    static func enableWebAccessibility(pid: pid_t) {
+        let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
 
-        var windowObj: CFTypeRef?
-        let focusedStatus = AXUIElementCopyAttributeValue(
-            axApp,
-            kAXFocusedWindowAttribute as CFString,
-            &windowObj
-        )
-        let windowEl: AXUIElement?
-        if focusedStatus == .success, let obj = windowObj {
-            windowEl = (obj as! AXUIElement)
-        } else {
-            var windowsObj: CFTypeRef?
-            let listStatus = AXUIElementCopyAttributeValue(
-                axApp,
-                kAXWindowsAttribute as CFString,
-                &windowsObj
-            )
-            if listStatus == .success, let list = windowsObj as? [AXUIElement], let first = list.first {
-                windowEl = first
+    /// Enumerate AX windows matching `criteria` across all matching processes and windows.
+    /// Ordered front-to-back (focused and non-minimized windows promoted first).
+    static func listWindows(
+        criteria: WindowSelectionCriteria = WindowSelectionCriteria(),
+        includeAllAppsWhenUnfiltered: Bool = false
+    ) -> [TargetAppWindow] {
+        let workspace = NSWorkspace.shared
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let frontmostPid = workspace.frontmostApplication?.processIdentifier
+        let cgSnapshot = captureCGWindowSnapshot()
+
+        let regularApps = workspace.runningApplications.filter {
+            $0.processIdentifier != selfPid && $0.activationPolicy == .regular
+        }
+
+        let appNeedle = criteria.appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleNeedle = criteria.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let candidateApps: [NSRunningApplication]
+        if let targetWid = criteria.windowId, targetWid != 0 {
+            if let ownerPid = cgSnapshot.pidByWindowId[targetWid],
+               let app = regularApps.first(where: { $0.processIdentifier == ownerPid }) ?? NSRunningApplication(processIdentifier: ownerPid)
+            {
+                candidateApps = [app]
             } else {
-                windowEl = nil
+                candidateApps = regularApps
+            }
+        } else if let targetPid = criteria.pid {
+            if let app = regularApps.first(where: { $0.processIdentifier == targetPid }) ?? NSRunningApplication(processIdentifier: targetPid) {
+                candidateApps = [app]
+            } else {
+                candidateApps = []
+            }
+        } else if let filter = appNeedle, !filter.isEmpty {
+            let lower = filter.lowercased()
+            let exact = regularApps.filter { ($0.localizedName ?? "").lowercased() == lower }
+            candidateApps = !exact.isEmpty
+                ? exact
+                : regularApps.filter { ($0.localizedName ?? "").lowercased().contains(lower) }
+        } else if (titleNeedle?.isEmpty == false) || includeAllAppsWhenUnfiltered {
+            candidateApps = regularApps
+        } else if let front = workspace.frontmostApplication, front.processIdentifier != selfPid {
+            candidateApps = [front]
+        } else {
+            candidateApps = []
+        }
+
+        let screenFrames = NSScreen.screens.map(\.frame)
+        let primaryHeight = screenFrames.first?.height ?? 1080
+
+        // When multiple processes match (e.g. two separate Antigravity instances, or an unfiltered
+        // `windows` listing), only the system frontmost app's focused window counts as focused.
+        let singleProcessScope = candidateApps.count == 1 && !includeAllAppsWhenUnfiltered
+
+        var rawWindows: [TargetAppWindow] = []
+        for app in candidateApps {
+            let pid = app.processIdentifier
+            let appName = app.localizedName ?? "App(\(pid))"
+            let axApp = AXUIElementCreateApplication(pid)
+
+            var focusedEl: AXUIElement? = nil
+            var focusedObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedObj) == .success,
+               let obj = focusedObj,
+               CFGetTypeID(obj) == AXUIElementGetTypeID()
+            {
+                focusedEl = (obj as! AXUIElement)
+            } else if AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &focusedObj) == .success,
+                      let obj = focusedObj,
+                      CFGetTypeID(obj) == AXUIElementGetTypeID()
+            {
+                focusedEl = (obj as! AXUIElement)
+            }
+
+            var axList: [AXUIElement] = []
+            if let f = focusedEl {
+                axList.append(f)
+            }
+            var windowsObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsObj) == .success,
+               let list = windowsObj as? [AXUIElement]
+            {
+                for el in list {
+                    if let f = focusedEl, CFEqual(el, f) { continue }
+                    axList.append(el)
+                }
+            }
+
+            let canMarkFocused = singleProcessScope || (pid == frontmostPid)
+            var focusedWid: UInt32 = 0
+            if let f = focusedEl {
+                let fBounds = copyRect(f) ?? .zero
+                let fTitle = copyStringAttr(f, kAXTitleAttribute as CFString) ?? ""
+                focusedWid = windowId(for: f, pid: pid, title: fTitle, bounds: fBounds, cgSnapshot: cgSnapshot)
+            }
+
+            var seenWids: Set<UInt32> = []
+            var seenElements: [AXUIElement] = []
+
+            for axWin in axList {
+                let role = copyStringAttr(axWin, kAXRoleAttribute as CFString) ?? ""
+                if !role.isEmpty && role != "AXWindow" {
+                    continue
+                }
+                if copyStringAttr(axWin, kAXSubroleAttribute as CFString) == "AXDesktop" {
+                    continue
+                }
+                let isMinimized = copyBoolAttr(axWin, kAXMinimizedAttribute as CFString) ?? false
+                let bounds = copyRect(axWin) ?? .zero
+                if !isMinimized && (bounds.width < 40 || bounds.height < 40) {
+                    continue
+                }
+                let title = copyStringAttr(axWin, kAXTitleAttribute as CFString) ?? ""
+                let wid = windowId(for: axWin, pid: pid, title: title, bounds: bounds, cgSnapshot: cgSnapshot)
+
+                if wid != 0 {
+                    if !seenWids.insert(wid).inserted { continue }
+                } else if seenElements.contains(where: { CFEqual($0, axWin) }) {
+                    continue
+                }
+                seenElements.append(axWin)
+
+                let matchesFocusedEl = focusedEl.map {
+                    (wid != 0 && focusedWid != 0 && wid == focusedWid) || CFEqual(axWin, $0)
+                } ?? false
+                let isFocused = canMarkFocused && matchesFocusedEl && !isMinimized
+                let displayIdx = ScreenCoordinates.displayIndex(
+                    forQuartzRect: bounds,
+                    screenFramesAppKit: screenFrames,
+                    primaryDisplayHeight: primaryHeight
+                )
+
+                rawWindows.append(
+                    TargetAppWindow(
+                        windowId: wid,
+                        pid: pid,
+                        appName: appName,
+                        windowTitle: title,
+                        windowBounds: bounds,
+                        displayIndex: displayIdx,
+                        isFocused: isFocused,
+                        isMinimized: isMinimized,
+                        windowElement: axWin
+                    )
+                )
             }
         }
 
-        guard let win = windowEl else { return nil }
-        let title = copyStringAttr(win, kAXTitleAttribute as CFString) ?? ""
-        let bounds = copyRect(win) ?? .zero
-        return TargetAppWindow(
-            pid: pid,
-            appName: appName,
-            windowTitle: title,
-            windowBounds: bounds,
-            windowElement: win
-        )
+        // Order front-to-back using macOS on-screen z-order before applying WindowSelector.
+        let zOrdered = rawWindows.enumerated().sorted { a, b in
+            let rankA = cgSnapshot.zOrder[a.element.windowId] ?? Int.max
+            let rankB = cgSnapshot.zOrder[b.element.windowId] ?? Int.max
+            if rankA != rankB { return rankA < rankB }
+            return a.offset < b.offset
+        }.map(\.element)
+
+        let payloads = zOrdered.map { $0.toPayload() }
+        let filteredPayloads = WindowSelector.filter(windows: payloads, criteria: criteria)
+        return mapPayloadsBack(filteredPayloads, from: zOrdered)
+    }
+
+    private static func mapPayloadsBack(
+        _ payloads: [GhostAxWindowPayload],
+        from windows: [TargetAppWindow]
+    ) -> [TargetAppWindow] {
+        var used = Set<Int>()
+        var result: [TargetAppWindow] = []
+        result.reserveCapacity(payloads.count)
+        for p in payloads {
+            if let idx = windows.indices.first(where: { !used.contains($0) && windows[$0].toPayload() == p }) {
+                used.insert(idx)
+                result.append(windows[idx])
+            }
+        }
+        return result
+    }
+
+    /// Resolve a target window with support for duplicate app names and multi-window disambiguation.
+    static func resolveTargetWindow(
+        criteria: WindowSelectionCriteria,
+        strictDisambiguation: Bool = true
+    ) -> TargetWindowResolution {
+        let windows = listWindows(criteria: criteria, includeAllAppsWhenUnfiltered: false)
+        let payloads = windows.map { $0.toPayload() }
+        switch WindowSelector.select(
+            from: payloads,
+            criteria: criteria,
+            strictDisambiguation: strictDisambiguation
+        ) {
+        case .notFound:
+            return .notFound
+        case .ambiguous(let candidates):
+            return .ambiguous(mapPayloadsBack(candidates, from: windows))
+        case .selected(let chosen, let siblings):
+            guard let win = mapPayloadsBack([chosen], from: windows).first else {
+                return .notFound
+            }
+            return .selected(win, siblings: mapPayloadsBack(siblings, from: windows))
+        }
     }
 
     /// Adaptive, capability-based, time-budgeted enumeration of visible interactive controls
@@ -264,6 +524,7 @@ enum AXEngine {
         maxNodes: Int = 4000,
         maxDurationMs: Int = 320
     ) -> [AXControl] {
+        enableWebAccessibility(pid: target.pid)
         var attempt = scanControlsOnce(
             in: target,
             maxNodes: maxNodes,
@@ -487,6 +748,7 @@ enum AXEngine {
         let focusedPayload = inspectFocusedControl(pid: target.pid, windowBounds: target.windowBounds)
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
         return GhostAxSnapshotPayload(
+            windowId: target.windowId != 0 ? target.windowId : nil,
             pid: target.pid,
             appName: target.appName,
             windowTitle: target.windowTitle,
