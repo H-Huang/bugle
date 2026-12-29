@@ -1271,6 +1271,8 @@ pub fn run() {
             owner_voice::clear_owner_voiceprint,
             commands::get_personal_lora_status,
             commands::start_personal_lora_training,
+            commands::run_personal_lora_eval,
+            commands::revert_personal_parakeet_model,
             commands::cancel_personal_lora_training,
             commands::set_personal_lora_schedule,
             commands::open_voice_dataset_folder,

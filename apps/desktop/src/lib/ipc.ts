@@ -270,10 +270,16 @@ export const api = {
     force?: boolean;
   }) =>
     invoke<PersonalLoraStatus>("start_personal_lora_training", {
-      includeDevRecorder: args?.includeDevRecorder ?? false,
+      includeDevRecorder: args?.includeDevRecorder,
       allowBattery: args?.allowBattery ?? true,
       force: args?.force ?? false,
     }),
+  runPersonalLoraEval: (args?: { includeDevRecorder?: boolean }) =>
+    invoke<PersonalLoraStatus>("run_personal_lora_eval", {
+      includeDevRecorder: args?.includeDevRecorder,
+    }),
+  revertPersonalParakeetModel: () =>
+    invoke<PersonalLoraStatus>("revert_personal_parakeet_model"),
   cancelPersonalLoraTraining: () =>
     invoke<PersonalLoraStatus>("cancel_personal_lora_training"),
   setPersonalLoraSchedule: (enabled: boolean, includeDevRecorder = false) =>

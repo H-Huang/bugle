@@ -22,6 +22,8 @@ const mockApi = vi.hoisted(() => ({
   getVoiceDatasetStats: vi.fn(),
   getPersonalLoraStatus: vi.fn(),
   startPersonalLoraTraining: vi.fn(),
+  runPersonalLoraEval: vi.fn(),
+  revertPersonalParakeetModel: vi.fn(),
   cancelPersonalLoraTraining: vi.fn(),
   setPersonalLoraSchedule: vi.fn(),
   onPersonalLoraStatus: vi.fn(),
@@ -1056,6 +1058,130 @@ describe("SettingsDrawer (Orca-style UI)", () => {
         force: false,
       });
     });
+  });
+
+  it("renders live Personal Voice Model progress bar, Run Eval button, and 3-bucket benchmark scorecard", async () => {
+    const user = userEvent.setup({ delay: null });
+    let onStatusCb: ((status: any) => void) | null = null;
+    mockApi.onPersonalLoraStatus.mockImplementation(async (cb: (status: any) => void) => {
+      onStatusCb = cb;
+      return () => {};
+    });
+
+    const baseStatus = {
+      toolAvailable: true,
+      toolSource: "uv project (/tmp/tools/whisper-lora)",
+      running: false,
+      scheduleInstalled: false,
+      workDir: "/tmp/whisper-lora",
+      tier: "vocab_only" as const,
+      trainable: false,
+      tierReason: "Collect 5 more clips to unlock Parakeet personalization (10/15).",
+      clipCount: 10,
+      goldCount: 3,
+      totalDurationSecs: 45,
+      usingPersonalModel: false,
+      backendKind: "parakeet" as const,
+      evalReport: {
+        evaluatedAt: "2026-12-29T20:00:00Z",
+        modelId: "parakeet-tdt-0.6b-v2",
+        hasPersonalModel: true,
+        elapsedSecs: 8.4,
+        gold: { count: 14, baseWer: 0.48, personalWer: 0.22, deltaWer: -0.26 },
+        clean: { count: 15, baseWer: 0.042, personalWer: 0.040, deltaWer: -0.002 },
+        canary: { count: 10, baseWer: 0.009, personalWer: 0.009, deltaWer: 0.0 },
+      },
+    };
+    mockApi.getPersonalLoraStatus.mockResolvedValue(baseStatus);
+    mockApi.runPersonalLoraEval.mockResolvedValue({
+      ...baseStatus,
+      running: true,
+      activeJob: "eval" as const,
+      progressPercent: 45,
+      progressPhase: "Scoring personal fixes",
+      progressMessage: "Personal fixes 6/14",
+    });
+
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+          details: "",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /^Dev$/i }));
+
+    // Parakeet denominator & 3-bucket eval scorecard visible even before training unlocks
+    expect(await screen.findByText(/10\/15 clips/i)).toBeInTheDocument();
+    const report = screen.getByTestId("personal-lora-eval-report");
+    expect(report).toHaveTextContent("Personal Fixes");
+    expect(report).toHaveTextContent("48.0% → 22.0%");
+    expect(report).toHaveTextContent("Clean Speech");
+    expect(report).toHaveTextContent("General Canary");
+
+    // Run Eval is enabled even while vocab_only so users can benchmark their baseline anytime
+    const evalBtn = screen.getByRole("button", { name: /Run Eval/i });
+    expect(evalBtn).toBeEnabled();
+    await user.click(evalBtn);
+
+    await waitFor(() => {
+      expect(mockApi.runPersonalLoraEval).toHaveBeenCalledTimes(1);
+    });
+
+    // Live animated progress bar & Cancel Eval button render immediately
+    const bar = await screen.findByRole("progressbar", {
+      name: /Voice benchmark progress/i,
+    });
+    expect(bar).toHaveAttribute("aria-valuenow", "45");
+    expect(screen.getByText("Scoring personal fixes")).toBeInTheDocument();
+    expect(screen.getByText("45%")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Cancel Eval/i })
+    ).toBeInTheDocument();
+
+    // Streaming progress update over Tauri event advances the bar smoothly
+    expect(onStatusCb).toBeTruthy();
+    await waitFor(() => {
+      onStatusCb?.({
+        ...baseStatus,
+        running: true,
+        activeJob: "train",
+        progressPercent: 78,
+        progressPhase: "Training epoch 5/6",
+        progressMessage: "Epoch 5/6 · TDT 0.91 · KL 0.04",
+      });
+    });
+    expect(
+      await screen.findByRole("progressbar", {
+        name: /Personal model update progress/i,
+      })
+    ).toHaveAttribute("aria-valuenow", "78");
+    expect(screen.getByText("78%")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Cancel Training/i })
+    ).toBeInTheDocument();
   });
 
   it("preserves backend-mutated adapter and tool flags when saving unrelated settings", async () => {

@@ -264,6 +264,8 @@ export const mockApi = {
   clearOwnerVoiceprint: vi.fn(),
   getPersonalLoraStatus: vi.fn(),
   startPersonalLoraTraining: vi.fn(),
+  runPersonalLoraEval: vi.fn(),
+  revertPersonalParakeetModel: vi.fn(),
   cancelPersonalLoraTraining: vi.fn(),
   setPersonalLoraSchedule: vi.fn(),
   onPersonalLoraStatus: vi.fn(),
@@ -773,6 +775,8 @@ export function resetHudAppMocks() {
   mockApi.clearOwnerVoiceprint.mockResolvedValue(undefined);
   mockApi.getPersonalLoraStatus.mockResolvedValue(null);
   mockApi.startPersonalLoraTraining.mockResolvedValue(null);
+  mockApi.runPersonalLoraEval.mockResolvedValue(null);
+  mockApi.revertPersonalParakeetModel.mockResolvedValue(null);
   mockApi.cancelPersonalLoraTraining.mockResolvedValue(null);
   mockApi.setPersonalLoraSchedule.mockResolvedValue(null);
   mockApi.onPersonalLoraStatus.mockResolvedValue(() => {});

@@ -1190,10 +1190,60 @@ pub(crate) fn get_voice_dataset_stats(state: State<'_, AppState>) -> VoiceDatase
 
 pub(crate) fn current_personal_lora_status(state: &AppState) -> personal_lora::PersonalLoraStatus {
     let stats = state.voice_dataset.stats();
-    let active_model_path = state.settings.read().stt.whisper_model_path.clone();
-    state
-        .personal_lora
-        .snapshot_status(&stats, active_model_path.as_deref())
+    let (model, active_model_path) = {
+        let stt = &state.settings.read().stt;
+        (stt.model.clone(), stt.whisper_model_path.clone())
+    };
+    let is_parakeet = perception::is_parakeet_model_id(&model);
+    let parakeet_personal_path = perception::parakeet::parakeet_personal_decoder_path();
+    let parakeet_has_personal = perception::parakeet::has_personal_parakeet_decoder();
+    state.personal_lora.snapshot_status_for_backend(
+        &stats,
+        active_model_path.as_deref(),
+        is_parakeet,
+        Some(&parakeet_personal_path),
+        parakeet_has_personal,
+    )
+}
+
+fn run_personal_lora_child_streaming(
+    mut child: std::process::Child,
+    pid: u32,
+    st_bg: &AppState,
+    app_bg: &AppHandle,
+) -> std::io::Result<(String, String, bool)> {
+    use std::io::{BufRead, Read};
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let mut stderr_buf = String::new();
+    if let Some(err) = stderr_pipe {
+        let reader = std::io::BufReader::new(err);
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else { break };
+            if let Some((pct, phase, msg)) = personal_lora::parse_progress_jsonl_line(&line) {
+                st_bg.personal_lora.update_progress(pid, pct, phase, msg);
+                let updated = current_personal_lora_status(st_bg);
+                let _ = app_bg.emit("personal-lora-status", &updated);
+            } else {
+                stderr_buf.push_str(&line);
+                stderr_buf.push('\n');
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    let stdout_buf = stdout_handle.join().unwrap_or_default();
+    Ok((stdout_buf, stderr_buf, status.success()))
 }
 
 #[tauri::command]
@@ -1217,25 +1267,56 @@ pub(crate) async fn start_personal_lora_training(
     let launch_guard = state
         .personal_lora
         .try_begin_launch()
-        .ok_or_else(|| "Personal LoRA training is already running.".to_string())?;
+        .ok_or_else(|| "A personal voice model job is already running.".to_string())?;
 
-    let mut args = vec![
-        "background".to_string(),
-        "run".to_string(),
-        "--min-idle-secs".to_string(),
-        "0".to_string(),
-        "--min-quiet-hud-secs".to_string(),
-        "0".to_string(),
-    ];
-    if include_dev_recorder.unwrap_or(false) {
-        args.push("--include-dev-recorder".to_string());
-    }
-    if allow_battery.unwrap_or(true) {
-        args.push("--allow-battery".to_string());
-    }
-    if force.unwrap_or(false) {
-        args.push("--force".to_string());
-    }
+    let (is_parakeet, dev_recorder_on) = {
+        let settings = state.settings.read();
+        (
+            perception::is_parakeet_model_id(&settings.stt.model),
+            cfg!(debug_assertions) || settings.dev_recorder.enabled,
+        )
+    };
+    let work_dir = personal_lora::default_work_dir();
+
+    let args = if is_parakeet {
+        let run_dir = work_dir.join("parakeet-run");
+        let mut a = vec![
+            "parakeet".to_string(),
+            "train".to_string(),
+            "--output-dir".to_string(),
+            run_dir.to_string_lossy().to_string(),
+            "--work-dir".to_string(),
+            work_dir.to_string_lossy().to_string(),
+            "--promote".to_string(),
+            "--progress-jsonl".to_string(),
+        ];
+        if include_dev_recorder.unwrap_or(dev_recorder_on) {
+            a.push("--include-dev-recorder".to_string());
+        }
+        if force.unwrap_or(false) {
+            a.push("--force".to_string());
+        }
+        a
+    } else {
+        let mut a = vec![
+            "background".to_string(),
+            "run".to_string(),
+            "--min-idle-secs".to_string(),
+            "0".to_string(),
+            "--min-quiet-hud-secs".to_string(),
+            "0".to_string(),
+        ];
+        if include_dev_recorder.unwrap_or(false) {
+            a.push("--include-dev-recorder".to_string());
+        }
+        if allow_battery.unwrap_or(true) {
+            a.push("--allow-battery".to_string());
+        }
+        if force.unwrap_or(false) {
+            a.push("--force".to_string());
+        }
+        a
+    };
 
     let child = tokio::task::spawn_blocking(move || -> Result<std::process::Child, String> {
         let trainer = personal_lora::discover_trainer_command().ok_or_else(|| {
@@ -1247,12 +1328,20 @@ pub(crate) async fn start_personal_lora_training(
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Failed to start personal LoRA trainer: {e}"))
+            .map_err(|e| format!("Failed to start personal voice model trainer: {e}"))
     })
     .await
     .map_err(|e| format!("trainer launch worker error: {e}"))??;
     let pid = child.id();
-    launch_guard.commit_pid(pid);
+    launch_guard.commit_pid_with_job(
+        pid,
+        "train",
+        if is_parakeet {
+            "Starting Parakeet personal voice model update…"
+        } else {
+            "Starting Whisper personal voice model training…"
+        },
+    );
 
     let st_status = state.inner().clone();
     let initial_status =
@@ -1264,17 +1353,29 @@ pub(crate) async fn start_personal_lora_training(
     let st_bg = state.inner().clone();
     let app_bg = app.clone();
     tauri::async_runtime::spawn(async move {
-        let outcome = tokio::task::spawn_blocking(move || child.wait_with_output()).await;
+        let st_stream = st_bg.clone();
+        let app_stream = app_bg.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            run_personal_lora_child_streaming(child, pid, &st_stream, &app_stream)
+        })
+        .await;
         match outcome {
-            Ok(Ok(output)) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let (status, msg) = personal_lora::parse_background_run_output(
-                    &stdout,
-                    &stderr,
-                    output.status.success(),
-                );
-                st_bg.personal_lora.finish_run(pid, status, Some(msg));
+            Ok(Ok((stdout, stderr, exit_ok))) => {
+                if is_parakeet {
+                    let (status, msg, promoted) =
+                        personal_lora::parse_parakeet_train_output(&stdout, &stderr, exit_ok);
+                    if promoted {
+                        let _ = tokio::task::spawn_blocking(|| {
+                            perception::parakeet::reload_parakeet_engine();
+                        })
+                        .await;
+                    }
+                    st_bg.personal_lora.finish_run(pid, status, Some(msg));
+                } else {
+                    let (status, msg) =
+                        personal_lora::parse_background_run_output(&stdout, &stderr, exit_ok);
+                    st_bg.personal_lora.finish_run(pid, status, Some(msg));
+                }
             }
             Ok(Err(e)) => {
                 st_bg.personal_lora.finish_run(
@@ -1300,6 +1401,120 @@ pub(crate) async fn start_personal_lora_training(
     });
 
     Ok(initial_status)
+}
+
+#[tauri::command]
+pub(crate) async fn run_personal_lora_eval(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    include_dev_recorder: Option<bool>,
+) -> Result<personal_lora::PersonalLoraStatus, String> {
+    let launch_guard = state
+        .personal_lora
+        .try_begin_launch()
+        .ok_or_else(|| "A personal voice model job is already running.".to_string())?;
+
+    let dev_recorder_on = {
+        let settings = state.settings.read();
+        cfg!(debug_assertions) || settings.dev_recorder.enabled
+    };
+    let work_dir = personal_lora::default_work_dir();
+    let eval_json = work_dir.join("parakeet-eval.json");
+    let cache_dir = work_dir.join("parakeet-run").join("encoder_cache");
+
+    let mut args = vec![
+        "parakeet".to_string(),
+        "eval".to_string(),
+        "--output-json".to_string(),
+        eval_json.to_string_lossy().to_string(),
+        "--cache-dir".to_string(),
+        cache_dir.to_string_lossy().to_string(),
+        "--progress-jsonl".to_string(),
+    ];
+    if include_dev_recorder.unwrap_or(dev_recorder_on) {
+        args.push("--include-dev-recorder".to_string());
+    }
+
+    let child = tokio::task::spawn_blocking(move || -> Result<std::process::Child, String> {
+        let trainer = personal_lora::discover_trainer_command().ok_or_else(|| {
+            "Standalone trainer (`tools/whisper-lora` + `uv` or `whisper-lora` on PATH) was not found."
+                .to_string()
+        })?;
+        trainer
+            .build_command(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to start voice accuracy benchmark: {e}"))
+    })
+    .await
+    .map_err(|e| format!("eval launch worker error: {e}"))??;
+    let pid = child.id();
+    launch_guard.commit_pid_with_job(pid, "eval", "Running 3-bucket voice accuracy benchmark…");
+
+    let st_status = state.inner().clone();
+    let initial_status =
+        tokio::task::spawn_blocking(move || current_personal_lora_status(&st_status))
+            .await
+            .map_err(|e| format!("eval status worker error: {e}"))?;
+    let _ = app.emit("personal-lora-status", &initial_status);
+
+    let st_bg = state.inner().clone();
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st_stream = st_bg.clone();
+        let app_stream = app_bg.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            run_personal_lora_child_streaming(child, pid, &st_stream, &app_stream)
+        })
+        .await;
+        match outcome {
+            Ok(Ok((stdout, stderr, exit_ok))) => {
+                let (status, msg) =
+                    personal_lora::parse_parakeet_eval_output(&stdout, &stderr, exit_ok);
+                st_bg.personal_lora.finish_run(pid, status, Some(msg));
+            }
+            Ok(Err(e)) => {
+                st_bg.personal_lora.finish_run(
+                    pid,
+                    "failed".to_string(),
+                    Some(format!("Eval wait error: {e}")),
+                );
+            }
+            Err(e) => {
+                st_bg.personal_lora.finish_run(
+                    pid,
+                    "failed".to_string(),
+                    Some(format!("Eval task error: {e}")),
+                );
+            }
+        }
+        let st_done = st_bg.clone();
+        if let Ok(updated) =
+            tokio::task::spawn_blocking(move || current_personal_lora_status(&st_done)).await
+        {
+            let _ = app_bg.emit("personal-lora-status", &updated);
+        }
+    });
+
+    Ok(initial_status)
+}
+
+#[tauri::command]
+pub(crate) async fn revert_personal_parakeet_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<personal_lora::PersonalLoraStatus, String> {
+    let st = state.inner().clone();
+    let updated = tokio::task::spawn_blocking(move || -> Result<personal_lora::PersonalLoraStatus, String> {
+        perception::parakeet::clear_parakeet_personal_decoder()
+            .map_err(|e| format!("Failed to revert personal Parakeet model: {e}"))?;
+        Ok(current_personal_lora_status(&st))
+    })
+    .await
+    .map_err(|e| format!("revert parakeet worker error: {e}"))??;
+    let _ = app.emit("personal-lora-status", &updated);
+    Ok(updated)
 }
 
 #[tauri::command]
