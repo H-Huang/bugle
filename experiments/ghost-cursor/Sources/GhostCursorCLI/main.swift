@@ -12,6 +12,8 @@ struct CLIOptions {
     var live: Bool = false
     var allowRisky: Bool = false
     var seconds: Double = 3.0
+    var secondsProvided: Bool = false
+    var limit: Int = 80
     var noBorder: Bool = false
 
     static func parse(_ args: [String]) -> CLIOptions {
@@ -31,6 +33,13 @@ struct CLIOptions {
             case "--seconds", "-s":
                 if i + 1 < args.count, let val = Double(args[i + 1]) {
                     opts.seconds = max(0.3, min(30.0, val))
+                    opts.secondsProvided = true
+                    i += 2
+                    continue
+                }
+            case "--limit", "-n":
+                if i + 1 < args.count, let val = Int(args[i + 1]) {
+                    opts.limit = max(1, min(400, val))
                     i += 2
                     continue
                 }
@@ -297,15 +306,26 @@ case "selftest":
         "sidecar response round-trip"
     )
 
-    print("ghost-cursor selftest: all 20 checks passed.")
+    // 6. Adaptive AX discovery helpers (subrole labels + visibility pruning)
+    assertCheck(AXEngine.friendlySubroleLabel("AXCloseButton") == "Close Window", "close button subrole label")
+    assertCheck(AXEngine.friendlySubroleLabel("AXFullScreenButton") == "Full Screen", "fullscreen button subrole label")
+    assertCheck(TargetMatcher.isRiskyLabel("Close Window"), "risky: Close Window")
+    let sampleWin = CGRect(x: 100, y: 100, width: 1200, height: 800)
+    assertCheck(AXEngine.isVisibleInWindow(CGRect(x: 200, y: 200, width: 80, height: 28), windowBounds: sampleWin), "visible control inside window")
+    assertCheck(!AXEngine.isVisibleInWindow(CGRect(x: 200, y: 1200, width: 80, height: 28), windowBounds: sampleWin), "scrolled-off control pruned")
+    assertCheck(!AXEngine.isVisibleInWindow(CGRect(x: 200, y: 200, width: 0, height: 28), windowBounds: sampleWin), "zero-width control pruned")
+
+    print("ghost-cursor selftest: all 26 checks passed.")
     exit(0)
 
 case "list":
     let win = requireTargetWindow(opts)
+    let scanStart = DispatchTime.now().uptimeNanoseconds
     let controls = AXEngine.listControls(in: win)
+    let scanMs = elapsedMs(since: scanStart)
     print("App: \(win.appName) (pid \(win.pid)) · Window: \"\(win.windowTitle)\" · Frame: (\(Int(win.windowBounds.origin.x)), \(Int(win.windowBounds.origin.y)), \(Int(win.windowBounds.width))x\(Int(win.windowBounds.height)))")
-    print("Found \(controls.count) interactive AX controls:\n")
-    for (idx, c) in controls.prefix(60).enumerated() {
+    print("Found \(controls.count) interactive AX controls in \(scanMs) ms:\n")
+    for (idx, c) in controls.prefix(opts.limit).enumerated() {
         let flags = [
             c.enabled ? "enabled" : "disabled",
             c.supportsPress ? "AXPress" : "no-AXPress",
@@ -317,6 +337,9 @@ case "list":
         let labelPad = String(c.label.prefix(34)).padding(toLength: 34, withPad: " ", startingAt: 0)
         let coords = String(format: "(%4.0f, %4.0f) %3.0fx%-3.0f", c.center.x, c.center.y, c.bounds.width, c.bounds.height)
         print("  \(num). [\(rolePad)] \"\(labelPad)\" @ \(coords)  (\(flags))")
+    }
+    if controls.count > opts.limit {
+        print("\n… showing first \(opts.limit) of \(controls.count) controls (pass --limit \(controls.count) to see all).")
     }
     exit(0)
 
@@ -352,7 +375,7 @@ case "preview":
         )
 
         let monitor = HumanTakeoverMonitor()
-        monitor.start { reason in
+        monitor.start(graceMs: 250) { reason in
             print("Dismissed early: \(reason.humanLabel)")
             finish()
         }
@@ -466,57 +489,62 @@ case "demo":
         if !tooClose {
             tour.append(c)
         }
-        if tour.count == 3 { break }
+        if tour.count == 4 { break }
     }
     guard !tour.isEmpty else {
         fputs("No visible enabled AX controls found in \(win.appName) to demo.\n", stderr)
         exit(1)
     }
-    print("Running non-clicking visual demo on \(win.appName) across \(tour.count) real controls (press Esc, click, scroll, or move mouse to stop):")
+    let stepSec = opts.secondsProvided ? max(1.0, opts.seconds) : 2.6
+    let leadInSec = 0.55
+    let totalSec = leadInSec + Double(tour.count) * stepSec + 0.6
+    print("Running non-clicking visual demo on \(win.appName) across \(tour.count) real controls (~\(String(format: "%.1f", stepSec))s each; press Esc, click, scroll, or move mouse to stop):")
     for c in tour {
         print("  • \(c.label) [\(c.role)] @ (\(Int(c.center.x)), \(Int(c.center.y)))")
     }
 
     runAppKit { overlay, finish in
         let monitor = HumanTakeoverMonitor()
-        monitor.start { reason in
+        // Short grace window so releasing Enter / settling your hand right after running the CLI
+        // doesn't immediately abort the demo (Esc still stops instantly at t = 0).
+        monitor.start(graceMs: 350) { reason in
             print("Demo stopped early by user: \(reason.humanLabel)")
             finish()
         }
 
         if !opts.noBorder {
-            overlay.showWindowBorder(quartzWindowRect: win.windowBounds, tone: .sky, ttlSeconds: 10.0)
+            overlay.showWindowBorder(quartzWindowRect: win.windowBounds, tone: .sky, ttlSeconds: totalSec + 1.0)
         }
 
+        let inspectHold = stepSec * 0.52
         for (idx, ctrl) in tour.enumerated() {
-            let baseDelay = Double(idx) * 1.45
+            let baseDelay = leadInSec + Double(idx) * stepSec
             DispatchQueue.main.asyncAfter(deadline: .now() + baseDelay) {
                 if monitor.aborted { return }
-                overlay.highlightTarget(quartzRect: ctrl.bounds, tone: .amber, dashed: true, pulsing: true, ttlSeconds: 4.0)
+                overlay.highlightTarget(quartzRect: ctrl.bounds, tone: .amber, dashed: true, pulsing: true, ttlSeconds: stepSec + 1.0)
                 overlay.moveCursor(
                     to: ctrl.center,
                     label: "Inspecting: \(ctrl.label)",
                     tone: .amber,
-                    durationMs: 320,
-                    ttlSeconds: 4.0
+                    durationMs: 480,
+                    ttlSeconds: stepSec + 1.0
                 )
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + baseDelay + 0.72) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + baseDelay + inspectHold) {
                 if monitor.aborted { return }
-                overlay.highlightTarget(quartzRect: ctrl.bounds, tone: .emerald, dashed: false, pulsing: false, ttlSeconds: 4.0)
+                overlay.highlightTarget(quartzRect: ctrl.bounds, tone: .emerald, dashed: false, pulsing: false, ttlSeconds: stepSec + 1.0)
                 overlay.moveCursor(
                     to: ctrl.center,
                     label: "Simulated click: \(ctrl.label)",
                     tone: .emerald,
-                    durationMs: 80,
-                    ttlSeconds: 4.0
+                    durationMs: 120,
+                    ttlSeconds: stepSec + 1.0
                 )
                 overlay.pulseClick(at: ctrl.center, tone: .emerald)
             }
         }
 
-        let endDelay = Double(tour.count) * 1.45 + 0.45
-        DispatchQueue.main.asyncAfter(deadline: .now() + endDelay) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + totalSec) {
             monitor.stop()
             print("Demo complete — overlay cleaned up.")
             finish()
@@ -575,7 +603,7 @@ case "watch", "sidecar":
                     respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
                     return
                 }
-                let maxNodes = msg.maxNodes ?? 550
+                let maxNodes = msg.maxNodes ?? 4000
                 let controls = AXEngine.listControls(in: win, maxNodes: maxNodes)
                 let payloads = controls.map { $0.toPayload(windowBounds: win.windowBounds) }
                 respond(ok: true, outcome: .ok, controls: payloads)
@@ -589,7 +617,7 @@ case "watch", "sidecar":
                     respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
                     return
                 }
-                let maxNodes = msg.maxNodes ?? 550
+                let maxNodes = msg.maxNodes ?? 4000
                 let snapshot = AXEngine.snapshotWindow(in: win, maxNodes: maxNodes)
                 respond(ok: true, outcome: .ok, snapshot: snapshot)
 
@@ -605,7 +633,7 @@ case "watch", "sidecar":
                     respond(ok: false, outcome: .targetMissing, error: "Could not inspect AX window")
                     return
                 }
-                let controls = AXEngine.listControls(in: win, maxNodes: msg.maxNodes ?? 550)
+                let controls = AXEngine.listControls(in: win, maxNodes: msg.maxNodes ?? 4000)
                 guard let ctrl = resolveControl(
                     in: win,
                     controls: controls,
@@ -714,7 +742,7 @@ case "watch", "sidecar":
                     )
                     return
                 }
-                let controls = AXEngine.listControls(in: win, maxNodes: msg.maxNodes ?? 550)
+                let controls = AXEngine.listControls(in: win, maxNodes: msg.maxNodes ?? 4000)
                 guard let ctrl = resolveControl(
                     in: win,
                     controls: controls,
