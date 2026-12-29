@@ -45,7 +45,7 @@ function makeSettings(): AppSettings {
     },
     watcherModel: {
       provider: "ollama",
-      model: "qwen2.5vl:7b",
+      model: "qwen3.5:4b",
       baseUrl: "http://127.0.0.1:11434",
       temperature: 0.1,
       maxTokens: 512,

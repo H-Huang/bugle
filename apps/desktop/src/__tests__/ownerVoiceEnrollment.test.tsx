@@ -6,6 +6,7 @@ import { EnrolledVoiceClipsList } from "../components/EnrolledVoiceClipsList";
 const mocks = vi.hoisted(() => ({
   getOwnerVoiceprintStatus: vi.fn(),
   startOwnerVoiceCapture: vi.fn(),
+  finishOwnerVoiceSample: vi.fn(),
   testOwnerVoiceMatch: vi.fn(),
   cancelOwnerVoiceCapture: vi.fn(),
   getOwnerVoiceEnrollmentClipWav: vi.fn(),
@@ -21,6 +22,7 @@ vi.mock("../lib/ipc", async () => {
       ...actual.api,
       getOwnerVoiceprintStatus: mocks.getOwnerVoiceprintStatus,
       startOwnerVoiceCapture: mocks.startOwnerVoiceCapture,
+      finishOwnerVoiceSample: mocks.finishOwnerVoiceSample,
       testOwnerVoiceMatch: mocks.testOwnerVoiceMatch,
       cancelOwnerVoiceCapture: mocks.cancelOwnerVoiceCapture,
       getOwnerVoiceEnrollmentClipWav: mocks.getOwnerVoiceEnrollmentClipWav,
@@ -155,5 +157,59 @@ describe("OwnerVoiceEnrollment", () => {
     });
 
     expect(playback.play).not.toHaveBeenCalled();
+  });
+
+  it("displays local biometric notice and honors opt-out of saving enrollment WAVs for training", async () => {
+    mocks.getOwnerVoiceprintStatus.mockResolvedValue({
+      enrolled: false,
+      sampleCount: 0,
+      hasCoremlEmbedder: true,
+      hasAcousticFallback: true,
+      voiceLockEnabled: false,
+      clips: [],
+    });
+    mocks.finishOwnerVoiceSample.mockResolvedValue({
+      status: {
+        enrolled: true,
+        sampleCount: 1,
+        hasCoremlEmbedder: true,
+        hasAcousticFallback: true,
+        voiceLockEnabled: true,
+        clips: [],
+      },
+      durationSecs: 2.4,
+      playbackWavBase64: null,
+      clipId: null,
+    });
+
+    render(<OwnerVoiceEnrollment micGranted={true} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const notice = screen.getByTestId("owner-voice-biometric-notice");
+    expect(notice).toHaveTextContent("Local Biometric Notice");
+    expect(notice).toHaveTextContent("voiceprints.json");
+
+    const trainingCheckbox = screen.getByTestId(
+      "owner-voice-save-training-checkbox"
+    );
+    expect(trainingCheckbox).toBeChecked();
+    fireEvent.click(trainingCheckbox);
+    expect(trainingCheckbox).not.toBeChecked();
+
+    fireEvent.click(screen.getByTestId("owner-voice-record-btn"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByTestId("owner-voice-stop-save"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(mocks.finishOwnerVoiceSample).toHaveBeenCalledWith(
+      expect.any(String),
+      false
+    );
   });
 });

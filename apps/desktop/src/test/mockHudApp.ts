@@ -89,6 +89,19 @@ export function createDefaultSettings(): AppSettings {
     clickThrough: false,
     mcpPort: 38491,
     mcpEnabled: true,
+    dashcam: {
+      enabled: true,
+      paused: false,
+      autoSystemAudio: false,
+      recordingConsentAcknowledged: true,
+      recordingConsentAcknowledgedAt: "2026-12-30T00:00:00.000Z",
+      retentionHours: 8,
+      textRetentionDays: 14,
+      maxDiskMb: 2048,
+      ignoredAudioApps: ["Spotify", "Music", "Apple Music", "Tidal"],
+      clipsDir: null,
+      saveRawAudioInClips: false,
+    },
   };
 }
 

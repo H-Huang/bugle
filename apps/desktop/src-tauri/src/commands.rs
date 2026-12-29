@@ -987,7 +987,7 @@ pub(crate) async fn update_settings(
         state.watcher_notify.notify_one();
     }
     if prev.dashcam != settings.dashcam {
-        if !settings.dashcam.enabled || settings.dashcam.paused || !settings.dashcam.auto_system_audio {
+        if !settings.dashcam.allows_auto_system_audio() {
             if (!settings.dashcam.enabled || settings.dashcam.paused)
                 && state.call_mode_active.load(Ordering::SeqCst)
                 && state.store.active_pinned_session().is_none()

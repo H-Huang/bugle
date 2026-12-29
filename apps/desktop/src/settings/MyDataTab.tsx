@@ -454,7 +454,7 @@ export function MyDataTab({
               </span>
             </div>
             <p className="mt-1 text-[10px] leading-relaxed text-slate-300">
-              Everything {BRAND.name} records stays strictly on your Mac. Inspect, search,
+              Everything {BRAND.name} records stays strictly on your device. Inspect, search,
               or wipe any store below — and choose what trains your personal on-device
               speech &amp; vocabulary models.
             </p>

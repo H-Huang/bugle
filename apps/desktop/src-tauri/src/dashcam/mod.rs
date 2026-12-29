@@ -159,7 +159,7 @@ pub async fn set_dashcam_paused(
             let _ = crate::set_call_mode_internal(state.inner(), false).await;
         }
         crate::stop_dashcam_background_audio_internal(state.inner()).await;
-    } else if settings_snapshot.dashcam.enabled && settings_snapshot.dashcam.auto_system_audio {
+    } else if settings_snapshot.dashcam.allows_auto_system_audio() {
         let _ = crate::ensure_dashcam_system_audio(state.inner()).await;
     }
 
@@ -340,7 +340,9 @@ mod tests {
         let parsed: AppSettings = serde_json::from_value(legacy).expect("legacy settings parse");
         assert!(parsed.dashcam.enabled);
         assert!(!parsed.dashcam.paused);
-        assert!(parsed.dashcam.auto_system_audio);
+        assert!(!parsed.dashcam.auto_system_audio);
+        assert!(!parsed.dashcam.recording_consent_acknowledged);
+        assert!(!parsed.dashcam.allows_auto_system_audio());
         assert_eq!(parsed.dashcam.retention_hours, 8);
         assert_eq!(parsed.dashcam.text_retention_days, 14);
         assert_eq!(parsed.dashcam.max_disk_mb, 2048);

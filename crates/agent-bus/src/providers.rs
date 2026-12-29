@@ -974,16 +974,18 @@ pub fn resolve_best_local_model(configured: &str, available: &[String]) -> Optio
     }
 
     const FAST_OPEN_PRIORITY: &[&str] = &[
-        "qwen2.5:3b",
+        "qwen3.5:4b",
+        "qwen3.5:2b",
+        "qwen3-vl:4b",
         "qwen3:4b",
+        "qwen3.5:0.8b",
+        "qwen3-vl:2b",
+        "qwen3:1.7b",
         "llama3.2:3b",
         "gemma3:4b",
         "phi4-mini",
-        "qwen2.5:1.5b",
-        "qwen3:1.7b",
-        "llama3.2:1b",
-        "qwen2.5:7b",
         "qwen3:8b",
+        "llama3.2:1b",
         "gemma3:12b",
         "llama3.1:8b",
         "mistral",
@@ -1064,7 +1066,7 @@ pub async fn probe_local_open_source_model(cfg: &ModelConfig) -> AnchorLocalMode
                         Some(format!(
                             "Ollama is running at {base}, but no models are installed yet. Run `ollama pull {}`.",
                             if configured_model.is_empty() {
-                                "qwen2.5:3b"
+                                "qwen3.5:4b"
                             } else {
                                 &configured_model
                             }
@@ -1459,6 +1461,51 @@ where
     Ok(full)
 }
 
+/// Returns `true` for Ollama hybrid-thinking models where disabling thinking (`"think": false`)
+/// prevents hidden reasoning tokens from consuming short HUD / watcher `num_predict` budgets.
+/// Non-thinking models reject `"think"` with HTTP 400 on Ollama `/api/chat`, so we only opt in
+/// for known thinking-capable families and still fall back cleanly on HTTP 400.
+fn ollama_supports_think_toggle(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let (repo, tag) = lower.split_once(':').unwrap_or((&lower, ""));
+    let base = repo.rsplit('/').next().unwrap_or(repo);
+    if tag.contains("thinking") {
+        return true;
+    }
+    matches!(base, "qwen3.5" | "qwen3")
+}
+
+fn build_ollama_chat_body(
+    config: &ModelConfig,
+    msg: &VisionMessageRef<'_>,
+    disable_thinking: bool,
+) -> Value {
+    let mut user_msg = json!({
+        "role": "user",
+        "content": msg.user_text
+    });
+    if let Some(b64) = &msg.image_base64 {
+        user_msg["images"] = json!([b64]);
+    }
+
+    let mut body = json!({
+        "model": config.model.trim(),
+        "stream": true,
+        "options": {
+            "temperature": config.temperature,
+            "num_predict": config.max_tokens
+        },
+        "messages": [
+            { "role": "system", "content": msg.system_prompt },
+            user_msg
+        ]
+    });
+    if disable_thinking {
+        body["think"] = json!(false);
+    }
+    body
+}
+
 async fn stream_ollama<F>(
     config: &ModelConfig,
     msg: &VisionMessageRef<'_>,
@@ -1476,39 +1523,42 @@ where
     let url = format!("{}/api/chat", base.trim_end_matches('/'));
     validate_provider_endpoint(&url)?;
 
-    let mut user_msg = json!({
-        "role": "user",
-        "content": msg.user_text
-    });
-    if let Some(b64) = &msg.image_base64 {
-        user_msg["images"] = json!([b64]);
-    }
-
-    let body = json!({
-        "model": config.model.trim(),
-        "stream": true,
-        "options": {
-            "temperature": config.temperature,
-            "num_predict": config.max_tokens
-        },
-        "messages": [
-            { "role": "system", "content": msg.system_prompt },
-            user_msg
-        ]
-    });
+    let disable_thinking = ollama_supports_think_toggle(&config.model);
+    let body = build_ollama_chat_body(config, msg, disable_thinking);
 
     let client = shared_http_client();
-    let resp = client
+    let mut resp = client
         .post(&url)
         .json(&body)
         .send()
         .await
         .with_context(|| format!("Ollama request failed (is Ollama running at {base}?)"))?;
 
-    let status = resp.status();
+    let mut status = resp.status();
     if !status.is_success() {
         let err_text = truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 512);
-        return Err(anyhow!("Ollama API error ({status}): {err_text}"));
+        // If a custom Ollama Modelfile or older Ollama build rejects `"think": false`, retry once
+        // without the `think` field so custom tags keep working seamlessly.
+        if disable_thinking
+            && status == reqwest::StatusCode::BAD_REQUEST
+            && err_text.to_ascii_lowercase().contains("think")
+        {
+            let fallback_body = build_ollama_chat_body(config, msg, false);
+            resp = client
+                .post(&url)
+                .json(&fallback_body)
+                .send()
+                .await
+                .with_context(|| format!("Ollama retry failed (is Ollama running at {base}?)"))?;
+            status = resp.status();
+            if !status.is_success() {
+                let retry_err =
+                    truncate_err_body(&read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await, 512);
+                return Err(anyhow!("Ollama API error ({status}): {retry_err}"));
+            }
+        } else {
+            return Err(anyhow!("Ollama API error ({status}): {err_text}"));
+        }
     }
 
     let mut stream = resp.bytes_stream();
@@ -1646,7 +1696,7 @@ mod tests {
 
         let ollama = ModelConfig {
             provider: ProviderKind::Ollama,
-            model: "qwen2.5:3b".to_string(),
+            model: "qwen3:4b".to_string(),
             base_url: Some("http://127.0.0.1:11434".to_string()),
             temperature: 0.2,
             max_tokens: 480,
@@ -1673,7 +1723,7 @@ mod tests {
 
         let local_mlx = ModelConfig {
             provider: ProviderKind::OpenAiCompatible,
-            model: "mlx-community/Qwen2.5-3B-Instruct-4bit".to_string(),
+            model: "mlx-community/Qwen3.5-4B-4bit".to_string(),
             base_url: Some("http://127.0.0.1:8080/v1".to_string()),
             temperature: 0.2,
             max_tokens: 480,
@@ -1683,16 +1733,69 @@ mod tests {
 
     #[test]
     fn resolves_configured_or_fastest_installed_local_model() {
-        let avail = vec!["llama3.1:8b".to_string(), "qwen2.5:3b".to_string()];
+        let avail = vec![
+            "llama3.1:8b".to_string(),
+            "gemma3:4b".to_string(),
+            "qwen3:4b".to_string(),
+            "qwen3.5:4b".to_string(),
+        ];
         assert_eq!(
             resolve_best_local_model("llama3.1:8b", &avail).as_deref(),
             Some("llama3.1:8b")
         );
+        // Prefers compact, Apache-2.0, multimodal `qwen3.5:4b` over older `qwen3:4b`
+        // and larger models.
         assert_eq!(
             resolve_best_local_model("missing:7b", &avail).as_deref(),
-            Some("qwen2.5:3b")
+            Some("qwen3.5:4b")
         );
-        assert_eq!(resolve_best_local_model("qwen2.5:3b", &[]), None);
+        let lighter_avail = vec![
+            "qwen3:8b".to_string(),
+            "qwen3:4b".to_string(),
+            "qwen3.5:2b".to_string(),
+        ];
+        assert_eq!(
+            resolve_best_local_model("missing:7b", &lighter_avail).as_deref(),
+            Some("qwen3.5:2b")
+        );
+        assert_eq!(resolve_best_local_model("qwen3.5:4b", &[]), None);
+    }
+
+    #[test]
+    fn ollama_think_toggle_only_applies_to_hybrid_thinking_models() {
+        assert!(ollama_supports_think_toggle("qwen3.5:4b"));
+        assert!(ollama_supports_think_toggle("qwen3.5:2b"));
+        assert!(ollama_supports_think_toggle("qwen3.5:0.8b"));
+        assert!(ollama_supports_think_toggle("qwen3:4b"));
+        assert!(ollama_supports_think_toggle("qwen3-vl:4b-thinking"));
+        assert!(!ollama_supports_think_toggle("qwen3-vl:4b"));
+        assert!(!ollama_supports_think_toggle("llama3.2:3b"));
+        assert!(!ollama_supports_think_toggle("gemma3:4b"));
+
+        let qwen35 = ModelConfig {
+            provider: ProviderKind::Ollama,
+            model: "qwen3.5:4b".to_string(),
+            base_url: Some("http://127.0.0.1:11434".to_string()),
+            temperature: 0.1,
+            max_tokens: 256,
+        };
+        let msg = VisionMessageRef {
+            system_prompt: "Be concise.",
+            user_text: std::borrow::Cow::Borrowed("Summarize."),
+            image_base64: None,
+            image_mime: "image/jpeg",
+        };
+        let with_toggle =
+            build_ollama_chat_body(&qwen35, &msg, ollama_supports_think_toggle(&qwen35.model));
+        assert_eq!(with_toggle.get("think"), Some(&json!(false)));
+
+        let llama = ModelConfig {
+            model: "llama3.2:3b".to_string(),
+            ..qwen35
+        };
+        let without_toggle =
+            build_ollama_chat_body(&llama, &msg, ollama_supports_think_toggle(&llama.model));
+        assert!(without_toggle.get("think").is_none());
     }
 
     #[test]
@@ -1788,13 +1891,13 @@ mod tests {
 
         let ollama_json = json!({
             "models": [
-                { "name": "qwen2.5vl:7b" },
+                { "name": "qwen3.5:4b" },
                 { "name": "llama3.2:3b" }
             ]
         });
         assert_eq!(
             parse_ollama_models_json(&ollama_json),
-            vec!["qwen2.5vl:7b", "llama3.2:3b"]
+            vec!["qwen3.5:4b", "llama3.2:3b"]
         );
     }
 
@@ -1802,7 +1905,7 @@ mod tests {
     async fn probe_local_open_source_model_handles_embedded_provider() {
         let cfg = ModelConfig {
             provider: ProviderKind::Embedded,
-            model: "qwen2.5-3b-instruct-q4_k_m".to_string(),
+            model: "qwen3.5-4b-q4".to_string(),
             base_url: None,
             temperature: 0.2,
             max_tokens: 256,

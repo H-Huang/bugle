@@ -1,4 +1,4 @@
-//! Idempotent schema migrations (v1 -> v13) and startup safety resets for `AppSettings`.
+//! Idempotent schema migrations (v1 -> v14) and startup safety resets for `AppSettings`.
 
 use shared_types::{AppSettings, PromptPreset, SttProviderKind};
 
@@ -11,7 +11,7 @@ fn is_english_stt_language(raw: &str) -> bool {
     base.eq_ignore_ascii_case("en")
 }
 
-/// Applies idempotent schema migrations (v1 -> v2 -> ... -> v13) and startup
+/// Applies idempotent schema migrations (v1 -> v2 -> ... -> v14) and startup
 /// safety resets to a loaded `AppSettings` instance. Returns `true` if any field was modified.
 pub fn migrate_settings_in_place_with_model(
     settings: &mut AppSettings,
@@ -270,6 +270,24 @@ pub fn migrate_settings_in_place_with_model(
         dirty = true;
     }
 
+    // One-time migration for v14: upgrade the untouched legacy Ollama watcher default
+    // (`qwen2.5vl:7b`) to the compact multimodal `qwen3.5:4b`, while preserving configs
+    // where the user explicitly enabled `use_watcher_model` or chose another model.
+    if settings.settings_version < 14 {
+        if !settings.use_watcher_model
+            && settings.watcher_model.provider == shared_types::ProviderKind::Ollama
+            && settings
+                .watcher_model
+                .model
+                .trim()
+                .eq_ignore_ascii_case("qwen2.5vl:7b")
+        {
+            settings.watcher_model.model = "qwen3.5:4b".to_string();
+        }
+        settings.settings_version = 14;
+        dirty = true;
+    }
+
     if !settings.presets.iter().any(|p| p.id == "call-copilot") {
         settings.presets.push(PromptPreset {
             id: "call-copilot".to_string(),
@@ -293,7 +311,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrates_v1_through_v13_and_is_idempotent_afterward() {
+    fn migrates_v1_through_v14_and_is_idempotent_afterward() {
         let mut s = AppSettings {
             settings_version: 1,
             click_through: true,
@@ -323,7 +341,7 @@ mod tests {
             false,
             "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(s.settings_version, 13);
+        assert_eq!(s.settings_version, 14);
         assert!(!s.click_through);
         assert!(!s.speak_agent_replies);
         assert_eq!(s.active_preset_id, "general");
@@ -374,7 +392,7 @@ mod tests {
             false,
             "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(stale_debugger.settings_version, 13);
+        assert_eq!(stale_debugger.settings_version, 14);
         assert_eq!(stale_debugger.active_preset_id, "general");
 
         let mut custom_preset = AppSettings {
@@ -393,7 +411,7 @@ mod tests {
             false,
             "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(custom_preset.settings_version, 13);
+        assert_eq!(custom_preset.settings_version, 14);
         assert_eq!(custom_preset.active_preset_id, "my-custom");
 
         // v10 installs on legacy `qwen2.5-1.5b-q4` upgrade to the Qwen3.5 default, while
@@ -409,7 +427,7 @@ mod tests {
             false,
             "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(v10_legacy.settings_version, 13);
+        assert_eq!(v10_legacy.settings_version, 14);
         assert_eq!(
             v10_legacy.anchor_pill.local_model.model,
             shared_types::default_anchor_local_model().model
@@ -440,7 +458,7 @@ mod tests {
             false,
             "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(v11_custom_hotkeys.settings_version, 13);
+        assert_eq!(v11_custom_hotkeys.settings_version, 14);
         assert_eq!(v11_custom_hotkeys.hotkeys.next_attention_item, "Alt+J");
         assert_eq!(v11_custom_hotkeys.hotkeys.toggle_auto_next, "Alt+A");
 
@@ -457,7 +475,7 @@ mod tests {
             false,
             "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(v12_default_en.settings_version, 13);
+        assert_eq!(v12_default_en.settings_version, 14);
         assert_eq!(v12_default_en.stt.model, "parakeet-tdt-0.6b-v2");
         assert_eq!(v12_default_en.stt.streaming_model, None);
 
@@ -473,7 +491,7 @@ mod tests {
             false,
             "parakeet-tdt-0.6b-v2"
         ));
-        assert_eq!(v12_multilingual.settings_version, 13);
+        assert_eq!(v12_multilingual.settings_version, 14);
         assert_eq!(v12_multilingual.stt.model, "large-v3-turbo-q8_0");
 
         // v12 custom Whisper model or custom LoRA path is preserved untouched.
@@ -505,5 +523,35 @@ mod tests {
             "parakeet-tdt-0.6b-v2"
         ));
         assert_eq!(v12_custom_model.stt.model, "base.en-q5_1");
+
+        // v13 untouched `qwen2.5vl:7b` watcher default upgrades to `qwen3.5:4b`;
+        // active `use_watcher_model = true` preserves the user's configured model.
+        let mut v13_default_watcher = AppSettings {
+            settings_version: 13,
+            use_watcher_model: false,
+            ..Default::default()
+        };
+        v13_default_watcher.watcher_model.model = "qwen2.5vl:7b".to_string();
+        assert!(migrate_settings_in_place_with_model(
+            &mut v13_default_watcher,
+            false,
+            "parakeet-tdt-0.6b-v2"
+        ));
+        assert_eq!(v13_default_watcher.settings_version, 14);
+        assert_eq!(v13_default_watcher.watcher_model.model, "qwen3.5:4b");
+
+        let mut v13_active_watcher = AppSettings {
+            settings_version: 13,
+            use_watcher_model: true,
+            ..Default::default()
+        };
+        v13_active_watcher.watcher_model.model = "qwen2.5vl:7b".to_string();
+        assert!(migrate_settings_in_place_with_model(
+            &mut v13_active_watcher,
+            false,
+            "parakeet-tdt-0.6b-v2"
+        ));
+        assert_eq!(v13_active_watcher.settings_version, 14);
+        assert_eq!(v13_active_watcher.watcher_model.model, "qwen2.5vl:7b");
     }
 }

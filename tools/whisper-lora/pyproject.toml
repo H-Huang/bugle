@@ -7,6 +7,7 @@ name = "whisper-lora"
 version = "0.1.0"
 description = "Standalone, data-gated personal Whisper LoRA training, regression-gated evaluation, and whisper.cpp GGML export pipeline for local voice datasets."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",

@@ -78,6 +78,15 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
     let dev_rec_clips = count_dir_entries(&dev_rec_dir.join("clips"));
     let dev_rec_signals = count_dir_entries(&dev_rec_dir.join("signals"));
     let dev_rec_flags = count_dir_entries(&dev_rec_dir.join("flags"));
+    let voiceprints_path = root.join("voiceprints.json");
+    let voiceprints_bytes = dir_size_bytes(&voiceprints_path);
+    let voiceprints_count = usize::from(state.owner_voiceprint.read().is_some());
+    let user_profile_path = state.user_profile.profile_path();
+    let user_profile_bytes = dir_size_bytes(&user_profile_path);
+    let user_profile_count = usize::from(user_profile_path.exists());
+    let personal_lora_dir = desktop_core::personal_lora::default_work_dir();
+    let personal_lora_bytes = dir_size_bytes(&personal_lora_dir);
+    let personal_lora_count = count_dir_entries(&personal_lora_dir);
 
     let stores = vec![
         DataStoreSummary {
@@ -162,6 +171,36 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
                 "Clips {}m · Signals 7d · Flags permanent",
                 dev_rec_cfg.clip_retention_mins
             ),
+        },
+        DataStoreSummary {
+            id: "voiceprints".to_string(),
+            label: "Owner Voiceprint (Local Biometric)".to_string(),
+            description: "192-D neural speaker embedding stored strictly on-device for Owner Voice Lock. Remote call speaker embeddings remain RAM-only and are never saved to disk.".to_string(),
+            item_count: voiceprints_count,
+            size_bytes: voiceprints_bytes,
+            path: voiceprints_path.to_string_lossy().to_string(),
+            used_for_local_training: false,
+            retention_note: "Opt-in · kept until cleared".to_string(),
+        },
+        DataStoreSummary {
+            id: "userProfile".to_string(),
+            label: "Adaptive User Profile".to_string(),
+            description: "Locally inferred domains, workspace jargon, and speech cadence preferences derived from your local logs.".to_string(),
+            item_count: user_profile_count,
+            size_bytes: user_profile_bytes,
+            path: user_profile_path.to_string_lossy().to_string(),
+            used_for_local_training: true,
+            retention_note: "Local JSON · regenerates on demand".to_string(),
+        },
+        DataStoreSummary {
+            id: "personalLora".to_string(),
+            label: "Personal Voice Models & Checkpoints".to_string(),
+            description: "On-device LoRA training runs, cached encoder features, and personal model checkpoints trained locally.".to_string(),
+            item_count: personal_lora_count,
+            size_bytes: personal_lora_bytes,
+            path: personal_lora_dir.to_string_lossy().to_string(),
+            used_for_local_training: true,
+            retention_note: "Opt-in local cache".to_string(),
         },
     ];
 
@@ -377,6 +416,50 @@ pub async fn clear_my_data_store(
                     }
                 }
             }
+            "voiceprints" => {
+                st.voiceprints
+                    .clear_owner()
+                    .map_err(|e| format!("failed to clear owner voiceprint: {e}"))?;
+                *st.owner_voiceprint.write() = None;
+                st.clear_owner_verified();
+                let updated_settings = {
+                    let mut s = st.settings.write();
+                    if s.stt.owner_voice_lock_enabled {
+                        s.stt.owner_voice_lock_enabled = false;
+                        Some(s.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(next_settings) = updated_settings {
+                    let _ = crate::settings_io::save_latest_settings(&st.settings);
+                    let _ = st
+                        .events_tx
+                        .send(shared_types::HudEvent::SettingsUpdated(Box::new(next_settings)));
+                }
+            }
+            "userProfile" => {
+                let p = st.user_profile.profile_path();
+                if p.exists() {
+                    let _ = std::fs::remove_file(&p);
+                }
+                st.user_profile.refresh_from_disk();
+            }
+            "personalLora" => {
+                let dir = desktop_core::personal_lora::default_work_dir();
+                if dir.exists() {
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let ep = entry.path();
+                            if ep.is_dir() {
+                                let _ = std::fs::remove_dir_all(&ep);
+                            } else {
+                                let _ = std::fs::remove_file(&ep);
+                            }
+                        }
+                    }
+                }
+            }
             other => {
                 return Err(format!("unknown data store: {other}"));
             }
@@ -410,6 +493,10 @@ pub async fn open_my_data_path(
             context_engine::default_clips_dir(configured_clips_dir.as_deref());
         if !allowed.contains(&custom_clips_dir) {
             allowed.push(custom_clips_dir);
+        }
+        let lora_dir = desktop_core::personal_lora::default_work_dir();
+        if !allowed.contains(&lora_dir) {
+            allowed.push(lora_dir);
         }
         let validated = validate_path_inside_hud_roots(&path, &allowed)?;
         if !validated.exists() {

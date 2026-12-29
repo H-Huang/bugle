@@ -1521,8 +1521,16 @@ pub struct DashcamSettings {
     #[serde(default)]
     pub paused: bool,
     /// Automatically buffer speech from system audio (gated by Silero VAD & ignored apps).
+    /// Off by default — requires explicit opt-in and acknowledging local recording consent laws.
     #[serde(default = "default_dashcam_auto_system_audio")]
     pub auto_system_audio: bool,
+    /// Whether the user has acknowledged local call/meeting recording consent responsibilities
+    /// (two-party / all-party wiretapping laws, workplace policies, and NDAs).
+    #[serde(default)]
+    pub recording_consent_acknowledged: bool,
+    /// ISO-8601 UTC timestamp when recording consent responsibility was last acknowledged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_consent_acknowledged_at: Option<String>,
     /// Rolling retention window in hours for unpinned keyframe images (`frames/*.jpg`).
     #[serde(default = "default_dashcam_retention_hours")]
     pub retention_hours: u32,
@@ -1548,7 +1556,7 @@ fn default_dashcam_enabled() -> bool {
     true
 }
 fn default_dashcam_auto_system_audio() -> bool {
-    true
+    false
 }
 fn default_dashcam_retention_hours() -> u32 {
     8
@@ -1569,12 +1577,25 @@ fn default_ignored_audio_apps() -> Vec<String> {
     ]
 }
 
+impl DashcamSettings {
+    /// Returns true only when automatic background system-audio capture is enabled, unpaused,
+    /// explicitly opted into, and backed by the user's call-recording consent acknowledgment.
+    pub fn allows_auto_system_audio(&self) -> bool {
+        self.enabled
+            && !self.paused
+            && self.auto_system_audio
+            && self.recording_consent_acknowledged
+    }
+}
+
 impl Default for DashcamSettings {
     fn default() -> Self {
         Self {
             enabled: default_dashcam_enabled(),
             paused: false,
             auto_system_audio: default_dashcam_auto_system_audio(),
+            recording_consent_acknowledged: false,
+            recording_consent_acknowledged_at: None,
             retention_hours: default_dashcam_retention_hours(),
             text_retention_days: default_dashcam_text_retention_days(),
             max_disk_mb: default_dashcam_max_disk_mb(),
@@ -2402,7 +2423,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 13,
+            settings_version: 14,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),
@@ -2412,7 +2433,7 @@ impl Default for AppSettings {
             },
             watcher_model: ModelConfig {
                 provider: ProviderKind::Ollama,
-                model: "qwen2.5vl:7b".to_string(),
+                model: "qwen3.5:4b".to_string(),
                 base_url: Some("http://127.0.0.1:11434".to_string()),
                 temperature: 0.1,
                 max_tokens: 256,
@@ -2738,5 +2759,35 @@ mod tests {
         let from_legacy: AppSettings =
             serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
         assert_eq!(from_legacy.hud_window_size, HudWindowSizePreset::Standard);
+    }
+
+    #[test]
+    fn dashcam_auto_system_audio_requires_opt_in_and_recording_consent() {
+        let mut cfg = DashcamSettings::default();
+        assert!(cfg.enabled);
+        assert!(!cfg.paused);
+        assert!(!cfg.auto_system_audio);
+        assert!(!cfg.recording_consent_acknowledged);
+        assert!(!cfg.allows_auto_system_audio());
+
+        // Enabling auto_system_audio without recording consent stays blocked.
+        cfg.auto_system_audio = true;
+        assert!(!cfg.allows_auto_system_audio());
+
+        // Acknowledging consent unlocks auto system audio when enabled & unpaused.
+        cfg.recording_consent_acknowledged = true;
+        assert!(cfg.allows_auto_system_audio());
+
+        // Pausing or disabling Dashcam always blocks auto system audio.
+        cfg.paused = true;
+        assert!(!cfg.allows_auto_system_audio());
+        cfg.paused = false;
+        cfg.enabled = false;
+        assert!(!cfg.allows_auto_system_audio());
+
+        // Consent without opt-in stays blocked.
+        cfg.enabled = true;
+        cfg.auto_system_audio = false;
+        assert!(!cfg.allows_auto_system_audio());
     }
 }
