@@ -2375,6 +2375,9 @@ static void walkAXElement(
     CFRelease(values);
 }
 
+// Forward declaration for helper defined below.
+static BOOL hud_ax_bool_attr(AXUIElementRef el, CFStringRef attr, BOOL *out_has_attr);
+
 // Pure decision helper (also exercised directly by Rust unit tests over FFI):
 // Returns 1 when a PID's `AXManualAccessibility` probe outcome is final and safe to cache,
 // or 0 when a transient error occurred (e.g. Electron app mid-launch timeout) so future calls retry.
@@ -2395,11 +2398,85 @@ int32_t hud_ax_should_cache_manual_ax_result(
     return 0;
 }
 
-// Electron apps (Antigravity, VS Code, Cursor, Claude Desktop, Slack, Windsurf, Notion, etc.)
-// keep their Chromium DOM accessibility tree disabled until an AX client sets
-// `AXManualAccessibility = true` on the application element. Unlike `AXEnhancedUserInterface`,
-// `AXManualAccessibility` is Electron's official opt-in for non-screen-reader utilities and
-// returns `kAXErrorAttributeUnsupported` on native AppKit apps. Cached once per PID once final.
+// Pure decision helper (also exercised directly by Rust unit tests over FFI):
+// Returns 1 when a Chromium/CEF PID's `AXEnhancedUserInterface` enablement outcome is final and
+// safe to cache. Chromium's `BrowserAccessibilityStateImplMac` often returns `kAXErrorCannotComplete`
+// (`-25204`) or `kAXErrorNotImplemented` (`-25208`) from `SetAttributeValue` while still flipping
+// the attribute to `true` asynchronously, so a verified readback (`verified_enabled == 1`) is
+// treated as final; genuine transient failures (`verified_enabled == 0`) return 0 to retry later.
+int32_t hud_ax_should_cache_enhanced_ax_result(
+    int32_t probe_err,
+    int32_t settable,
+    int32_t set_err,
+    int32_t verified_enabled
+) {
+    if (verified_enabled) {
+        return 1;
+    }
+    if (probe_err == kAXErrorAttributeUnsupported) {
+        return 1;
+    }
+    if (probe_err == kAXErrorSuccess) {
+        if (!settable) {
+            return 1;
+        }
+        return (set_err == kAXErrorSuccess) ? 1 : 0;
+    }
+    return 0;
+}
+
+// Structural detector (also exercised directly by Rust unit tests over FFI):
+// Returns 1 when an `.app` bundle embeds a Chromium or CEF framework (`Contents/Frameworks/*.framework`
+// containing `chrome_100_percent.pak` or named `Chromium Embedded Framework.framework`), covering
+// Chrome, Arc, Brave, Edge, Vivaldi, Opera, ChatGPT/Codex (`Codex Framework.framework`), and any
+// other Chromium-derived macOS app without hardcoding bundle IDs or affecting native AppKit apps.
+int32_t hud_ax_bundle_has_chromium_framework(const char *bundle_path) {
+    if (!bundle_path || bundle_path[0] == '\0') {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *root = [NSString stringWithUTF8String:bundle_path];
+        if (!root.length) {
+            return 0;
+        }
+        NSString *fwDir = [root stringByAppendingPathComponent:@"Contents/Frameworks"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:fwDir error:nil];
+        if (!entries.count) {
+            return 0;
+        }
+        for (NSString *entry in entries) {
+            if (![entry hasSuffix:@".framework"]) {
+                continue;
+            }
+            if ([entry isEqualToString:@"Chromium Embedded Framework.framework"]) {
+                return 1;
+            }
+            NSString *fwPath = [fwDir stringByAppendingPathComponent:entry];
+            NSString *pakVersioned =
+                [fwPath stringByAppendingPathComponent:@"Versions/Current/Resources/chrome_100_percent.pak"];
+            if ([fm fileExistsAtPath:pakVersioned]) {
+                return 1;
+            }
+            NSString *pakFlat =
+                [fwPath stringByAppendingPathComponent:@"Resources/chrome_100_percent.pak"];
+            if ([fm fileExistsAtPath:pakFlat]) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+}
+
+// Electron and Chromium/CEF apps keep their renderer DOM accessibility tree disabled until an AX
+// client opts in on the application element:
+// 1. Electron apps (Antigravity, VS Code, Cursor, Claude Desktop, Slack, Orca, Windsurf, Notion)
+//    expose `AXManualAccessibility`, Electron's lightweight opt-in for non-screen-reader utilities.
+// 2. Non-Electron Chromium / CEF apps (ChatGPT / `com.openai.codex`, Chrome, Arc, Brave, Edge,
+//    Vivaldi, etc.) do NOT implement `AXManualAccessibility` (`kAXErrorAttributeUnsupported`) and
+//    require `AXEnhancedUserInterface = true` to materialize `AXWebArea` / `AXTextArea` nodes.
+// Native AppKit apps (Finder, Safari, Terminal, Notes, Xcode, etc.) fail both checks and are never
+// touched. Cached once per PID once the outcome is final.
 static BOOL hud_ax_ensure_manual_accessibility_for_pid(AXUIElementRef app, int32_t pid) {
     if (!app || pid <= 0) {
         return NO;
@@ -2420,6 +2497,9 @@ static BOOL hud_ax_ensure_manual_accessibility_for_pid(AXUIElementRef app, int32
     AXError probeErr = AXUIElementIsAttributeSettable(app, CFSTR("AXManualAccessibility"), &settable);
     AXError setErr = kAXErrorFailure;
     BOOL enabledNow = NO;
+    BOOL shouldCache = NO;
+    useconds_t settleMicros = 25000;
+
     if (probeErr == kAXErrorSuccess && settable) {
         setErr = AXUIElementSetAttributeValue(
             app,
@@ -2427,9 +2507,67 @@ static BOOL hud_ax_ensure_manual_accessibility_for_pid(AXUIElementRef app, int32
             kCFBooleanTrue
         );
         enabledNow = (setErr == kAXErrorSuccess);
+        shouldCache = hud_ax_should_cache_manual_ax_result(
+            (int32_t)probeErr,
+            1,
+            (int32_t)setErr
+        ) != 0;
+    } else if (probeErr == kAXErrorAttributeUnsupported) {
+        // Not an Electron app; check structurally whether it embeds a Chromium/CEF framework.
+        NSRunningApplication *running =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        NSString *bundlePath = running.bundleURL.path;
+        BOOL isChromium = bundlePath.length > 0 &&
+            hud_ax_bundle_has_chromium_framework([bundlePath UTF8String]) != 0;
+        if (!isChromium) {
+            shouldCache = YES;
+        } else {
+            BOOL hasEnhanced = NO;
+            BOOL enhancedVal = hud_ax_bool_attr(app, CFSTR("AXEnhancedUserInterface"), &hasEnhanced);
+            if (hasEnhanced && enhancedVal) {
+                shouldCache = YES;
+            } else {
+                Boolean enhSettable = false;
+                AXError enhProbeErr = AXUIElementIsAttributeSettable(
+                    app,
+                    CFSTR("AXEnhancedUserInterface"),
+                    &enhSettable
+                );
+                AXError enhSetErr = kAXErrorFailure;
+                BOOL verifiedEnabled = NO;
+                if (enhProbeErr == kAXErrorSuccess && enhSettable) {
+                    enhSetErr = AXUIElementSetAttributeValue(
+                        app,
+                        CFSTR("AXEnhancedUserInterface"),
+                        kCFBooleanTrue
+                    );
+                    if (enhSetErr == kAXErrorSuccess) {
+                        verifiedEnabled = YES;
+                    } else {
+                        BOOL rbHas = NO;
+                        BOOL rbVal = hud_ax_bool_attr(app, CFSTR("AXEnhancedUserInterface"), &rbHas);
+                        verifiedEnabled = (rbHas && rbVal);
+                    }
+                    enabledNow = verifiedEnabled;
+                    settleMicros = 35000;
+                }
+                shouldCache = hud_ax_should_cache_enhanced_ax_result(
+                    (int32_t)enhProbeErr,
+                    enhSettable ? 1 : 0,
+                    (int32_t)enhSetErr,
+                    verifiedEnabled ? 1 : 0
+                ) != 0;
+            }
+        }
+    } else {
+        shouldCache = hud_ax_should_cache_manual_ax_result(
+            (int32_t)probeErr,
+            settable ? 1 : 0,
+            (int32_t)setErr
+        ) != 0;
     }
 
-    if (hud_ax_should_cache_manual_ax_result((int32_t)probeErr, settable ? 1 : 0, (int32_t)setErr)) {
+    if (shouldCache) {
         @synchronized(s_probedPids) {
             if (s_probedPids.count >= 256) {
                 [s_probedPids removeAllObjects];
@@ -2438,11 +2576,11 @@ static BOOL hud_ax_ensure_manual_accessibility_for_pid(AXUIElementRef app, int32
         }
     }
 
-    // The very first time we wake a freshly launched Electron process's Chromium DOM AX tree,
-    // give renderer IPC ~25ms to materialize the focused node so one-shot callers don't miss.
+    // The very first time we wake a freshly launched Electron/Chromium process's DOM AX tree,
+    // give renderer IPC ~25-35ms to materialize the focused node so one-shot callers don't miss.
     // Because `s_probedPids` caches the PID on success, this wait happens at most once per launch.
     if (enabledNow) {
-        usleep(25000);
+        usleep(settleMicros);
     }
     return enabledNow;
 }

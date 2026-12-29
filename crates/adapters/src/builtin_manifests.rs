@@ -511,6 +511,7 @@ pub fn ai_chat_agent_manifest() -> AdapterManifest {
                 "com.todesktop.230313mzl4w4u92",
                 "com.anthropic.claudefordesktop",
                 "com.openai.chat",
+                "com.openai.codex",
                 "com.raycast.macos",
             ]),
             app_names: vec_s(&[
