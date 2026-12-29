@@ -1299,7 +1299,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Dedicated Antigravity global skill (`skills/computer-hud/SKILL.md`) + legacy migration
+        // Dedicated Antigravity global skill (`skills/bugle/SKILL.md`) + legacy migration
         let agy_skill = dir
             .join("skills")
             .join(brand::APP_SLUG)

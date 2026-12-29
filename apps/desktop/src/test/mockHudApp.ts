@@ -66,6 +66,8 @@ export function createDefaultSettings(): AppSettings {
       modeInput: "Alt+1",
       modeAsk: "Alt+2",
       modeCall: "Alt+3",
+      toggleQueue: "Alt+Q",
+      focusHud: "Alt+H",
       toggleShortcutHints: "Alt+S",
       toggleClickThrough: "Alt+T",
       toggleWatching: "Alt+W",
@@ -124,6 +126,12 @@ export function createBootstrap(overrides: Partial<BootstrapState> = {}): Bootst
     mcpTokenPath: "/tmp/token",
     systemAudioBackend: "ScreenCaptureKit",
     systemAudioSupported: true,
+    attentionQueue: {
+      items: [],
+      totalCount: 0,
+      snoozedCount: 0,
+      activeWatches: 0,
+    },
     ...overrides,
   };
 }
@@ -180,6 +188,13 @@ export const mockApi = {
   captureRecordingContextSnapshot: vi.fn(),
   saveCallTranscript: vi.fn(),
   openSavedTranscript: vi.fn(),
+  listTranscriptSessions: vi.fn(),
+  getTranscriptSession: vi.fn(),
+  renameTranscriptSession: vi.fn(),
+  deleteTranscriptSession: vi.fn(),
+  mergeTranscriptSessions: vi.fn(),
+  exportTranscriptSessionMarkdown: vi.fn(),
+  startNewTranscriptSession: vi.fn(),
   clearTranscripts: vi.fn(),
   renameCallSpeaker: vi.fn(),
   mergeCallSpeakers: vi.fn(),
@@ -203,6 +218,8 @@ export const mockApi = {
   getMcpUsageStats: vi.fn(),
   getPipelinePerfStats: vi.fn(),
   resetPipelinePerfStats: vi.fn(),
+  getAppResourceUsage: vi.fn(),
+  unloadLocalAiWorker: vi.fn(),
   installMcpClient: vi.fn(),
   uninstallMcpClient: vi.fn(),
   setMcpRuleEnabled: vi.fn(),
@@ -225,6 +242,15 @@ export const mockApi = {
   checkForUpdates: vi.fn(),
   listAvailableReleases: vi.fn(),
   installUpdate: vi.fn(),
+  listAttentionItems: vi.fn(),
+  setAttentionFlowMode: vi.fn(),
+  watchCurrentOrcaThread: vi.fn(),
+  pushAttentionItem: vi.fn(),
+  focusAttentionItem: vi.fn(),
+  focusNextAttentionItem: vi.fn(),
+  snoozeAttentionItem: vi.fn(),
+  dismissAttentionItem: vi.fn(),
+  returnFocusToPreviousApp: vi.fn(),
   onUpdateProgress: vi.fn(),
   onUpdateAvailable: vi.fn(),
   onOpenUpdatesSettings: vi.fn(),
@@ -245,6 +271,7 @@ export const mockApi = {
   clearMyDataStore: vi.fn(),
   openMyDataPath: vi.fn(),
   getMyDataFrictionAnalytics: vi.fn(),
+  recordShortcutUsage: vi.fn(),
   queryMyDataDbTable: vi.fn(),
   setFrictionSignalStatus: vi.fn(),
   listMyDataWorkEpisodes: vi.fn(),
@@ -482,6 +509,38 @@ export function resetHudAppMocks() {
       recentSlowCalls: [],
     },
   });
+  mockApi.getAppResourceUsage.mockResolvedValue({
+    mainPid: 1000,
+    mainCpuPercent: 2.1,
+    mainRssBytes: 420 * 1024 * 1024,
+    llmWorkerRunning: false,
+    llmWorkerPid: null,
+    llmLoadedModel: null,
+    llmCpuPercent: 0,
+    llmRssBytes: 0,
+    llmIdleSecs: null,
+    loadedWhisperModels: ["small.en-q5_1"],
+    hotMomentCount: 4,
+    hotMomentBytes: 180 * 1024,
+    totalCpuPercent: 2.1,
+    totalRssBytes: 420 * 1024 * 1024,
+  });
+  mockApi.unloadLocalAiWorker.mockResolvedValue({
+    mainPid: 1000,
+    mainCpuPercent: 2.0,
+    mainRssBytes: 420 * 1024 * 1024,
+    llmWorkerRunning: false,
+    llmWorkerPid: null,
+    llmLoadedModel: null,
+    llmCpuPercent: 0,
+    llmRssBytes: 0,
+    llmIdleSecs: null,
+    loadedWhisperModels: ["small.en-q5_1"],
+    hotMomentCount: 4,
+    hotMomentBytes: 180 * 1024,
+    totalCpuPercent: 2.0,
+    totalRssBytes: 420 * 1024 * 1024,
+  });
   mockApi.resetPipelinePerfStats.mockResolvedValue(undefined);
   mockApi.installMcpClient.mockResolvedValue({
     client: {
@@ -551,6 +610,19 @@ export function resetHudAppMocks() {
     pageContextCount: 1,
   });
   mockApi.openSavedTranscript.mockResolvedValue(undefined);
+  mockApi.listTranscriptSessions.mockResolvedValue([]);
+  mockApi.getTranscriptSession.mockResolvedValue(null);
+  mockApi.renameTranscriptSession.mockResolvedValue(null);
+  mockApi.deleteTranscriptSession.mockResolvedValue(true);
+  mockApi.mergeTranscriptSessions.mockResolvedValue(null);
+  mockApi.exportTranscriptSessionMarkdown.mockResolvedValue({
+    fileName: "2026-12-28_11-00-00_rust-async-deep-dive.md",
+    path: "/Users/test/Documents/Bugle/Transcripts/2026-12-28_11-00-00_rust-async-deep-dive.md",
+    sectionCount: 1,
+    flagCount: 0,
+    pageContextCount: 0,
+  });
+  mockApi.startNewTranscriptSession.mockResolvedValue(null);
   mockApi.setCallMode.mockResolvedValue(false);
   mockApi.cancelCallInspect.mockResolvedValue(undefined);
   mockApi.copyToClipboard.mockResolvedValue(undefined);
@@ -631,6 +703,35 @@ export function resetHudAppMocks() {
   mockApi.onUpdateProgress.mockResolvedValue(() => {});
   mockApi.onUpdateAvailable.mockResolvedValue(() => {});
   mockApi.onOpenUpdatesSettings.mockResolvedValue(() => {});
+  mockApi.listAttentionItems.mockResolvedValue({
+    items: [],
+    totalCount: 0,
+    snoozedCount: 0,
+    activeWatches: 0,
+    flowAutoAdvance: true,
+  });
+  mockApi.setAttentionFlowMode.mockImplementation(
+    async (enabled: boolean, appScope?: string | null) => ({
+      items: [],
+      totalCount: 0,
+      snoozedCount: 0,
+      activeWatches: 0,
+      flowAutoAdvance: enabled,
+      flowAutoAdvanceApp: appScope ?? null,
+    })
+  );
+  mockApi.watchCurrentOrcaThread.mockResolvedValue({
+    items: [],
+    totalCount: 0,
+    snoozedCount: 0,
+    activeWatches: 1,
+    flowAutoAdvance: true,
+  });
+  mockApi.focusAttentionItem.mockResolvedValue(true);
+  mockApi.focusNextAttentionItem.mockResolvedValue(null);
+  mockApi.snoozeAttentionItem.mockResolvedValue(true);
+  mockApi.dismissAttentionItem.mockResolvedValue(true);
+  mockApi.returnFocusToPreviousApp.mockResolvedValue(true);
   mockApi.getOwnerVoiceprintStatus.mockResolvedValue({
     enrolled: false,
     sampleCount: 0,
@@ -661,6 +762,7 @@ export function resetHudAppMocks() {
   mockApi.clearMyDataStore.mockResolvedValue(null);
   mockApi.openMyDataPath.mockResolvedValue(undefined);
   mockApi.getMyDataFrictionAnalytics.mockResolvedValue(null);
+  mockApi.recordShortcutUsage.mockResolvedValue(undefined);
   mockApi.queryMyDataDbTable.mockResolvedValue(null);
   mockApi.setFrictionSignalStatus.mockResolvedValue(undefined);
   mockApi.listMyDataWorkEpisodes.mockResolvedValue([]);

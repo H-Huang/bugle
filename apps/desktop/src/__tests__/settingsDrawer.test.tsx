@@ -11,6 +11,8 @@ const mockApi = vi.hoisted(() => ({
   getMcpUsageStats: vi.fn(),
   getPipelinePerfStats: vi.fn(),
   resetPipelinePerfStats: vi.fn(),
+  getAppResourceUsage: vi.fn(),
+  unloadLocalAiWorker: vi.fn(),
   installMcpClient: vi.fn(),
   uninstallMcpClient: vi.fn(),
   setMcpRuleEnabled: vi.fn(),
@@ -226,6 +228,38 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       },
     });
     mockApi.resetPipelinePerfStats.mockResolvedValue(undefined);
+    mockApi.getAppResourceUsage.mockResolvedValue({
+      mainPid: 1001,
+      mainCpuPercent: 2.4,
+      mainRssBytes: 420 * 1024 * 1024,
+      llmWorkerRunning: true,
+      llmWorkerPid: 2002,
+      llmLoadedModel: "qwen3.5-2b-q4",
+      llmCpuPercent: 0.6,
+      llmRssBytes: 1200 * 1024 * 1024,
+      llmIdleSecs: 45,
+      loadedWhisperModels: ["small.en-q5_1"],
+      hotMomentCount: 3,
+      hotMomentBytes: 128 * 1024,
+      totalCpuPercent: 3.0,
+      totalRssBytes: 1620 * 1024 * 1024,
+    });
+    mockApi.unloadLocalAiWorker.mockResolvedValue({
+      mainPid: 1001,
+      mainCpuPercent: 2.1,
+      mainRssBytes: 420 * 1024 * 1024,
+      llmWorkerRunning: false,
+      llmWorkerPid: null,
+      llmLoadedModel: null,
+      llmCpuPercent: 0,
+      llmRssBytes: 0,
+      llmIdleSecs: null,
+      loadedWhisperModels: ["small.en-q5_1"],
+      hotMomentCount: 3,
+      hotMomentBytes: 128 * 1024,
+      totalCpuPercent: 2.1,
+      totalRssBytes: 420 * 1024 * 1024,
+    });
     mockApi.installMcpClient.mockResolvedValue({
       client: { ...ANTIGRAVITY_CLIENT, configured: true, ruleInstalled: true },
       message: "Configured Antigravity MCP + rule",
@@ -1390,6 +1424,133 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       );
       expect(target).not.toBeNull();
       expect(target?.className).toContain("ring-sky-400");
+    });
+  });
+
+  it("displays live Memory & CPU Usage and lets the user unload or turn off the built-in local AI assistant", async () => {
+    const user = userEvent.setup();
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsDrawer
+        initialTab="models"
+        settings={createSettings()}
+        permissions={{
+          microphone: true,
+          screenRecording: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="CoreAudio"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("resource-total-ram")).toHaveTextContent(
+        "1.58 GB"
+      );
+      expect(screen.getByTestId("resource-total-cpu")).toHaveTextContent("3.0%");
+    });
+
+    // Clicking "Unload" invokes unloadLocalAiWorker and frees worker RAM immediately
+    await user.click(screen.getByRole("button", { name: "Unload" }));
+    await waitFor(() => {
+      expect(mockApi.unloadLocalAiWorker).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("resource-total-ram")).toHaveTextContent(
+        "420 MB"
+      );
+    });
+
+    // Clicking "Pause" pauses the Built-in Local AI Assistant (localChatbotEnabled: false) and shows "Resume"
+    await user.click(screen.getByRole("button", { name: "Pause" }));
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenCalled();
+      const saved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
+      expect(saved.localChatbotEnabled).toBe(false);
+      expect(screen.getByRole("button", { name: "Resume" })).toBeInTheDocument();
+    });
+
+    // Clicking "Resume" re-enables it cleanly
+    await user.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => {
+      const saved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
+      expect(saved.localChatbotEnabled).toBe(true);
+    });
+  });
+
+  it("lets users pick Default Language presets or Auto-detect in Voice settings", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    const initial = createSettings();
+    initial.stt.language = "en-US";
+
+    render(
+      <SettingsDrawer
+        settings={initial}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    const searchBox = screen.getByLabelText("Search settings");
+    await user.type(searchBox, "default language");
+    await user.click(
+      await screen.findByText(/Speech-to-Text provider, language/i)
+    );
+
+    // Existing "en-US" setting normalizes cleanly to English ("en") in the selector
+    const langSelect = (await screen.findByLabelText(
+      "Default dictation language"
+    )) as HTMLSelectElement;
+    expect(langSelect.value).toBe("en");
+
+    // Switching to Auto-detect saves stt.language = "auto" immediately
+    await user.selectOptions(langSelect, "auto");
+    await waitFor(() => {
+      const saved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
+      expect(saved.stt.language).toBe("auto");
+    });
+
+    // Switching back to English saves stt.language = "en"
+    await user.selectOptions(langSelect, "en");
+    await waitFor(() => {
+      const saved = onSaveSettings.mock.calls.at(-1)?.[0] as AppSettings;
+      expect(saved.stt.language).toBe("en");
     });
   });
 });

@@ -3,7 +3,7 @@
 Design goals:
 - Zero resident daemon: runs as a short-lived, low-priority (`nice 19`, `ProcessType=Background`)
   worker that exits immediately (~30 ms, before importing PyTorch) whenever conditions aren't met.
-- Never disrupts Computer HUD: requires AC power (by default), user idle time, quiet HUD
+- Never disrupts Bugle: requires AC power (by default), user idle time, quiet HUD
   dictation files, sufficient reclaimable RAM, and aborts mid-run if new dictation starts.
 - Atomic promotion: trains in a staging run directory, runs WER regression gating, and atomically
   swaps the merged GGML model only when it improves over base without canary regression.
@@ -37,13 +37,13 @@ from .resources import (
 from .tiering import DatasetSummary, LoraTrainingPlan, select_training_plan
 from .train import TrainingInterruptedError, select_device, train_personal_lora
 
-LAUNCHD_LABEL = "com.computer-hud.whisper-lora"
+LAUNCHD_LABEL = "com.bugle.whisper-lora"
 
 
 def default_work_dir() -> Path:
     if platform.system() == "Darwin":
-        return Path.home() / "Library" / "Caches" / "computer-hud" / "whisper-lora"
-    return Path.home() / ".cache" / "computer-hud" / "whisper-lora"
+        return Path.home() / "Library" / "Caches" / "bugle" / "whisper-lora"
+    return Path.home() / ".cache" / "bugle" / "whisper-lora"
 
 
 def launchd_plist_path() -> Path:
@@ -81,7 +81,7 @@ class ReadinessDecision:
 
 
 def latest_hud_voice_activity_mtime(hud_dir: Path) -> float | None:
-    """Returns the latest mtime of Computer HUD voice dataset / dev-recorder activity files."""
+    """Returns the latest mtime of Bugle voice dataset / dev-recorder activity files."""
     candidates: list[Path] = [
         hud_dir / "voice-dataset" / "manifest.jsonl",
         hud_dir / "dev-recorder",
@@ -205,7 +205,7 @@ def evaluate_background_readiness(
     ):
         return _decision(
             False,
-            f"Skipped: recent Computer HUD dictation ({hud_quiet_secs:.0f}s ago < {policy.min_quiet_hud_secs:.0f}s quiet window).",
+            f"Skipped: recent Bugle dictation ({hud_quiet_secs:.0f}s ago < {policy.min_quiet_hud_secs:.0f}s quiet window).",
         )
 
     if not mem_profile.fits_in_memory:
@@ -298,7 +298,7 @@ def run_background_cycle(
             if pol.abort_on_new_dictation:
                 cur_mtime = latest_hud_voice_activity_mtime(hud)
                 if cur_mtime is not None and (start_mtime is None or cur_mtime > start_mtime + 0.5):
-                    return "Yielded cleanly: new Computer HUD dictation detected."
+                    return "Yielded cleanly: new Bugle dictation detected."
             if not pol.allow_battery:
                 res_now = probe_system_resources()
                 if res_now.on_ac_power is False:

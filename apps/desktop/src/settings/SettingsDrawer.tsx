@@ -50,6 +50,7 @@ import type {
   AlwaysOnVoiceStatus,
   AnchorLocalModelStatus,
   AnchorPillSettings,
+  AppResourceUsage,
   AppSettings,
   AudioInputDeviceInfo,
   DashcamSettings,
@@ -106,6 +107,49 @@ const LazyUpdatesPanel = lazy(() =>
   import("./UpdatesPanel").then((m) => ({ default: m.UpdatesPanel }))
 );
 import { OWNER_VOICE_PROMPTS } from "../components/OwnerVoiceEnrollment";
+
+const STT_LANGUAGE_PRESETS: ReadonlyArray<{ code: string; label: string }> = [
+  { code: "en", label: "English (en)" },
+  { code: "auto", label: "Auto-detect (multilingual)" },
+  { code: "es", label: "Spanish (es)" },
+  { code: "fr", label: "French (fr)" },
+  { code: "de", label: "German (de)" },
+  { code: "zh", label: "Chinese (zh)" },
+  { code: "ja", label: "Japanese (ja)" },
+  { code: "ko", label: "Korean (ko)" },
+  { code: "pt", label: "Portuguese (pt)" },
+  { code: "it", label: "Italian (it)" },
+  { code: "nl", label: "Dutch (nl)" },
+  { code: "pl", label: "Polish (pl)" },
+  { code: "ru", label: "Russian (ru)" },
+  { code: "hi", label: "Hindi (hi)" },
+  { code: "ar", label: "Arabic (ar)" },
+];
+
+function resolveSttLanguageSelectValue(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === "auto") return "auto";
+  const base = trimmed.split(/[-_]/)[0] ?? trimmed;
+  if (STT_LANGUAGE_PRESETS.some((p) => p.code === base)) {
+    return base;
+  }
+  return "custom";
+}
+
+function formatResourceBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) {
+    return `${(mb / 1024).toFixed(2)} GB`;
+  }
+  if (mb >= 100) {
+    return `${Math.round(mb)} MB`;
+  }
+  if (mb >= 1) {
+    return `${mb.toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
   enabled: true,
@@ -209,6 +253,20 @@ const SHORTCUT_DEFINITIONS: Array<{
     defaultValue: "Escape",
   },
   {
+    key: "nextAttentionItem",
+    label: "Next in Queue (Jump & Talk)",
+    description:
+      "Jump straight to the highest-priority focusable item in the Attention Queue from any app",
+    defaultValue: "Alt+N",
+  },
+  {
+    key: "toggleAutoNext",
+    label: "Toggle Auto-next (Current App)",
+    description:
+      "Turn within-app Auto-next ON or OFF for the currently focused app or website",
+    defaultValue: "Alt+A",
+  },
+  {
     key: "captureAndAsk",
     label: "Capture & Ask",
     description: "Capture active screen and prompt the HUD assistant",
@@ -219,6 +277,12 @@ const SHORTCUT_DEFINITIONS: Array<{
     label: "Toggle HUD",
     description: `Show or hide the floating ${BRAND.name} window`,
     defaultValue: "CommandOrControl+Shift+Space",
+  },
+  {
+    key: "focusHud",
+    label: "Focus HUD",
+    description: `Focus ${BRAND.name} for keyboard control (↑↓ / Enter / type), or press again / Esc to return to your previous app`,
+    defaultValue: "Alt+H",
   },
   {
     key: "toggleStealth",
@@ -251,9 +315,16 @@ const SHORTCUT_DEFINITIONS: Array<{
     defaultValue: "Alt+3",
   },
   {
+    key: "toggleQueue",
+    label: "Attention Queue",
+    description: "Toggle the Attention Queue backlog drawer",
+    defaultValue: "Alt+Q",
+  },
+  {
     key: "toggleShortcutHints",
-    label: "Show Shortcut Badges",
-    description: "Reveal keyboard shortcut hints across the HUD",
+    label: "Leader Key / Shortcut Palette",
+    description:
+      "Open the Quick Actions overlay so you can press a single letter (N, A, M, Q, T, P, G…) without a multi-key chord",
     defaultValue: "Alt+S",
   },
 ];
@@ -599,6 +670,37 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     null
   );
   const [refreshingPerf, setRefreshingPerf] = useState(false);
+  const [resourceUsage, setResourceUsage] = useState<AppResourceUsage | null>(
+    null
+  );
+  const [refreshingResources, setRefreshingResources] = useState(false);
+  const [unloadingLocalAi, setUnloadingLocalAi] = useState(false);
+
+  const refreshResourceUsage = useCallback(async () => {
+    if (typeof api.getAppResourceUsage !== "function") return;
+    setRefreshingResources(true);
+    try {
+      const stats = await api.getAppResourceUsage();
+      if (stats) setResourceUsage(stats);
+    } catch {
+      // Ignore transient telemetry errors
+    } finally {
+      setRefreshingResources(false);
+    }
+  }, []);
+
+  const handleUnloadLocalAi = useCallback(async () => {
+    if (typeof api.unloadLocalAiWorker !== "function") return;
+    setUnloadingLocalAi(true);
+    try {
+      const stats = await api.unloadLocalAiWorker();
+      if (stats) setResourceUsage(stats);
+    } catch {
+      await refreshResourceUsage();
+    } finally {
+      setUnloadingLocalAi(false);
+    }
+  }, [refreshResourceUsage]);
   const [wiringClientId, setWiringClientId] = useState<string | null>(null);
   const [mcpWireFeedback, setMcpWireFeedback] = useState<string | null>(null);
   const [installedTools, setInstalledTools] = useState<InstalledTool[]>([]);
@@ -1030,6 +1132,18 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     if (tab === "dashcam" || tab === "models") {
       void refreshEmbeddedLlmModels();
     }
+    if (tab === "models") {
+      void refreshResourceUsage();
+      const pollId = window.setInterval(() => {
+        if (!disposed) {
+          void refreshResourceUsage();
+        }
+      }, 3000);
+      return () => {
+        disposed = true;
+        window.clearInterval(pollId);
+      };
+    }
     if (tab === "dashcam") {
       void probeAnchorLocal();
     }
@@ -1195,7 +1309,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
         }
       }
     };
-  }, [tab, probeAnchorLocal, refreshEmbeddedLlmModels]);
+  }, [tab, probeAnchorLocal, refreshEmbeddedLlmModels, refreshResourceUsage]);
 
   const primaryBaseUrlRef = useRef<string | null>(
     draft.primaryModel.baseUrl ?? null
@@ -2934,9 +3048,9 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       <div>
                         <label className={labelClass}>
                           {draft.stt.provider === "appleSpeech"
-                            ? "Locale"
+                            ? "Default Locale"
                             : draft.stt.provider === "localWhisper"
-                              ? "Language"
+                              ? "Default Language"
                               : "Model / Language"}
                         </label>
                         <div className="flex gap-1.5">
@@ -2957,30 +3071,91 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                 onBlur={flushPendingSave}
                               />
                             )}
-                          <input
-                            className={
-                              draft.stt.provider === "appleSpeech" ||
-                              draft.stt.provider === "localWhisper"
-                                ? inputClass
-                                : "w-16 rounded-lg border border-white/12 bg-slate-950/80 px-2 py-1.5 text-[11px] text-slate-100"
-                            }
-                            value={draft.stt.language}
-                            placeholder={
-                              draft.stt.provider === "appleSpeech"
-                                ? "en-US"
-                                : "en"
-                            }
-                            onChange={(e) =>
-                              commitDraft(
-                                (prev) => ({
-                                  ...prev,
-                                  stt: { ...prev.stt, language: e.target.value },
-                                }),
-                                "debounced"
-                              )
-                            }
-                            onBlur={flushPendingSave}
-                          />
+                          {draft.stt.provider === "appleSpeech" ? (
+                            <input
+                              aria-label="Default dictation language"
+                              className={inputClass}
+                              value={draft.stt.language}
+                              placeholder="en-US"
+                              onChange={(e) =>
+                                commitDraft(
+                                  (prev) => ({
+                                    ...prev,
+                                    stt: { ...prev.stt, language: e.target.value },
+                                  }),
+                                  "debounced"
+                                )
+                              }
+                              onBlur={flushPendingSave}
+                            />
+                          ) : (
+                            (() => {
+                              const selectVal = resolveSttLanguageSelectValue(
+                                draft.stt.language
+                              );
+                              return (
+                                <>
+                                  <select
+                                    aria-label="Default dictation language"
+                                    className={
+                                      draft.stt.provider === "localWhisper"
+                                        ? inputClass
+                                        : "w-36 rounded-lg border border-white/12 bg-slate-950/80 px-2 py-1.5 text-[11px] text-slate-100"
+                                    }
+                                    value={selectVal}
+                                    onChange={(e) => {
+                                      const next = e.target.value;
+                                      if (next === "custom") {
+                                        commitDraft(
+                                          (prev) => ({
+                                            ...prev,
+                                            stt: { ...prev.stt, language: "sv" },
+                                          }),
+                                          "immediate"
+                                        );
+                                        return;
+                                      }
+                                      commitDraft(
+                                        (prev) => ({
+                                          ...prev,
+                                          stt: { ...prev.stt, language: next },
+                                        }),
+                                        "immediate"
+                                      );
+                                    }}
+                                  >
+                                    {STT_LANGUAGE_PRESETS.map((lang) => (
+                                      <option key={lang.code} value={lang.code}>
+                                        {lang.label}
+                                      </option>
+                                    ))}
+                                    <option value="custom">Custom code…</option>
+                                  </select>
+                                  {selectVal === "custom" && (
+                                    <input
+                                      aria-label="Custom language code"
+                                      className="w-20 rounded-lg border border-white/12 bg-slate-950/80 px-2 py-1.5 text-[11px] text-slate-100"
+                                      value={draft.stt.language}
+                                      placeholder="e.g. sv"
+                                      onChange={(e) =>
+                                        commitDraft(
+                                          (prev) => ({
+                                            ...prev,
+                                            stt: {
+                                              ...prev.stt,
+                                              language: e.target.value,
+                                            },
+                                          }),
+                                          "debounced"
+                                        )
+                                      }
+                                      onBlur={flushPendingSave}
+                                    />
+                                  )}
+                                </>
+                              );
+                            })()
+                          )}
                         </div>
                       </div>
                     </div>
@@ -5231,6 +5406,222 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           {tab === "models" && (
             <>
               <SettingCard
+                title="Memory & CPU Usage"
+                description="Live process memory and processor usage for this app and the built-in local AI worker."
+                icon={<HardDrive className="h-3.5 w-3.5 text-emerald-400" />}
+              >
+                <SettingRow
+                  settingId="models-resource-usage"
+                  highlighted={highlightedSettingId === "models-resource-usage"}
+                  title="Live Process Telemetry"
+                  description="Updates every 3 seconds while this tab is open."
+                  vertical
+                >
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-2">
+                      <div className="flex flex-wrap items-center gap-4">
+                        <div>
+                          <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                            Total Memory
+                          </div>
+                          <div
+                            className="font-mono text-sm font-semibold text-slate-100"
+                            data-testid="resource-total-ram"
+                          >
+                            {resourceUsage
+                              ? formatResourceBytes(resourceUsage.totalRssBytes)
+                              : "—"}
+                          </div>
+                        </div>
+                        <div className="h-6 w-px bg-white/[0.08]" />
+                        <div>
+                          <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                            Total CPU
+                          </div>
+                          <div
+                            className="font-mono text-sm font-semibold text-slate-100"
+                            data-testid="resource-total-cpu"
+                          >
+                            {resourceUsage
+                              ? `${resourceUsage.totalCpuPercent.toFixed(1)}%`
+                              : "—"}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void refreshResourceUsage()}
+                        disabled={refreshingResources}
+                        className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-white/[0.04] px-2 py-1 text-[10.5px] text-slate-300 transition hover:bg-white/[0.08] disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${refreshingResources ? "animate-spin" : ""}`}
+                        />
+                        Refresh
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div className="rounded-lg border border-white/[0.08] bg-white/[0.02] p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-slate-200">
+                            {BRAND.name} App
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-300">
+                            {resourceUsage
+                              ? `${formatResourceBytes(resourceUsage.mainRssBytes)} · ${resourceUsage.mainCpuPercent.toFixed(1)}%`
+                              : "Loading…"}
+                          </span>
+                        </div>
+                        <div className="mt-1.5 space-y-1 text-[10px] text-slate-400">
+                          <div>
+                            Speech models:{" "}
+                            <span className="font-mono text-slate-300">
+                              {resourceUsage &&
+                              resourceUsage.loadedWhisperModels.length > 0
+                                ? resourceUsage.loadedWhisperModels.join(", ")
+                                : "None loaded"}
+                            </span>
+                          </div>
+                          {resourceUsage && resourceUsage.hotMomentCount > 0 && (
+                            <div>
+                              Recent UI moments:{" "}
+                              <span className="font-mono text-slate-300">
+                                {resourceUsage.hotMomentCount} (
+                                {formatResourceBytes(
+                                  resourceUsage.hotMomentBytes
+                                )}
+                                )
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-white/[0.08] bg-white/[0.02] p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] font-medium text-slate-200">
+                              Built-in Local AI
+                            </span>
+                            <span
+                              className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-medium ${
+                                draft.localChatbotEnabled === false
+                                  ? "bg-slate-500/20 text-slate-300"
+                                  : resourceUsage?.llmWorkerRunning
+                                    ? "bg-amber-500/15 text-amber-300"
+                                    : "bg-emerald-500/15 text-emerald-300"
+                              }`}
+                            >
+                              {draft.localChatbotEnabled === false
+                                ? "Paused"
+                                : resourceUsage?.llmWorkerRunning
+                                  ? "Running"
+                                  : "Idle"}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] text-slate-300">
+                            {resourceUsage
+                              ? `${formatResourceBytes(resourceUsage.llmRssBytes)} · ${resourceUsage.llmCpuPercent.toFixed(1)}%`
+                              : "Loading…"}
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                          <div className="truncate">
+                            {draft.localChatbotEnabled === false ? (
+                              "Paused (0 MB) — models kept on disk"
+                            ) : resourceUsage?.llmWorkerRunning ? (
+                              <>
+                                Model:{" "}
+                                <span className="font-mono text-slate-300">
+                                  {resourceUsage.llmLoadedModel ?? "Warming…"}
+                                </span>
+                                {typeof resourceUsage.llmIdleSecs === "number" && (
+                                  <span className="ml-1.5 text-slate-500">
+                                    · idle {resourceUsage.llmIdleSecs}s
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              "0 MB used — wakes on demand"
+                            )}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {draft.localChatbotEnabled === false ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  commitDraft((prev) => ({
+                                    ...prev,
+                                    localChatbotEnabled: true,
+                                  }));
+                                  window.setTimeout(() => {
+                                    void refreshResourceUsage();
+                                  }, 250);
+                                }}
+                                className="rounded-md border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200 transition hover:bg-emerald-500/20"
+                              >
+                                Resume
+                              </button>
+                            ) : (
+                              <>
+                                {resourceUsage?.llmWorkerRunning && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleUnloadLocalAi()}
+                                    disabled={unloadingLocalAi}
+                                    className="rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-slate-200 transition hover:bg-white/[0.08] disabled:opacity-50"
+                                  >
+                                    {unloadingLocalAi ? "Unloading…" : "Unload"}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    commitDraft((prev) => ({
+                                      ...prev,
+                                      localChatbotEnabled: false,
+                                    }));
+                                    window.setTimeout(() => {
+                                      void refreshResourceUsage();
+                                    }, 250);
+                                  }}
+                                  className="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/20"
+                                >
+                                  Pause
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  settingId="models-local-chatbot"
+                  highlighted={highlightedSettingId === "models-local-chatbot"}
+                  title="Built-in Local AI Assistant"
+                  description="Keep on-device local chat ready for Ask HUD and the On-Page Anchor Pill. Pause it anytime to hold local AI memory at 0 MB without deleting downloaded models — Voice Type, Dashcam, Transcripts, and MCP keep running."
+                >
+                  <ToggleSwitch
+                    checked={draft.localChatbotEnabled ?? true}
+                    ariaLabel="Built-in Local AI Assistant"
+                    onChange={(enabled) => {
+                      commitDraft((prev) => ({
+                        ...prev,
+                        localChatbotEnabled: enabled,
+                      }));
+                      window.setTimeout(() => {
+                        void refreshResourceUsage();
+                      }, 250);
+                    }}
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
                 title="Primary AI Model"
                 description="Used for Ask HUD, Record answers, and Smart Accent Polish."
                 icon={<Cpu className="h-3.5 w-3.5 text-sky-400" />}
@@ -5314,6 +5705,14 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
                     {draft.primaryModel.provider === "embedded" ? (
                       <div className="space-y-1.5">
+                        {draft.localChatbotEnabled === false && (
+                          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[10.5px] text-amber-200">
+                            Built-in Local AI Assistant is paused above to save
+                            memory (downloaded models stay on disk). Resume it
+                            anytime or pick a cloud / Ollama provider to use Ask
+                            HUD.
+                          </div>
+                        )}
                         <div className="flex items-center justify-between gap-2">
                           <label className={labelClass}>
                             Built-in Open-Weight Models (Apache-2.0 · Text-Only)

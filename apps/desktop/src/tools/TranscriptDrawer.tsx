@@ -1,8 +1,8 @@
 import {
-  createContext,
+  Suspense,
+  lazy,
   memo,
   useCallback,
-  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -10,28 +10,21 @@ import {
   useState,
 } from "react";
 import {
-  BookOpen,
+  ArrowDown,
   Bug,
   Check,
   ChevronRight,
   Copy,
   ExternalLink,
+  FilePlus2,
   Flag,
   FolderOpen,
-  Globe,
-  HelpCircle,
+  History,
   Loader2,
-  MessageSquareText,
   Mic,
   MicOff,
   Pencil,
-  Puzzle,
   Save,
-  Scale,
-  Send,
-  ShieldAlert,
-  Sparkles,
-  Square,
   Timer,
   Trash2,
   X,
@@ -50,6 +43,14 @@ import {
   type TranscriptSection,
   type TranscriptSectionsSnapshot,
 } from "../lib/transcriptSections";
+import {
+  CustomTranscriptActionsContext,
+  formatCountdown,
+  remoteBadgeClasses,
+  type PresetInspectLens,
+  type RemoteSpeakerSummary,
+  type WordFixTarget,
+} from "./transcriptDrawerShared";
 import type {
   CallInspectLens,
   CustomTranscriptAction,
@@ -59,21 +60,62 @@ import type {
   SavedTranscriptSummary,
   SaveTranscriptContextInput,
   TranscriptSegment,
+  TranscriptSessionSummary,
 } from "../types";
 
-const TIMED_RECORD_PRESETS_MIN = [1, 5, 10, 15, 30] as const;
+const LazyTranscriptHistoryPanel = lazy(() =>
+  import("./TranscriptHistoryPanel").then((m) => ({
+    default: m.TranscriptHistoryPanel,
+  }))
+);
+
+const LazyInlineExcerptActions = lazy(() =>
+  import("./TranscriptDrawerOverlays").then((m) => ({
+    default: m.InlineExcerptActions,
+  }))
+);
+const LazyTimedRecordingPopover = lazy(() =>
+  import("./TranscriptDrawerOverlays").then((m) => ({
+    default: m.TimedRecordingPopover,
+  }))
+);
+const LazyWordFixComposer = lazy(() =>
+  import("./TranscriptDrawerOverlays").then((m) => ({
+    default: m.WordFixComposer,
+  }))
+);
+const LazyMishearReportComposer = lazy(() =>
+  import("./TranscriptDrawerOverlays").then((m) => ({
+    default: m.MishearReportComposer,
+  }))
+);
+const LazySpeakerRenameMergeEditor = lazy(() =>
+  import("./TranscriptDrawerOverlays").then((m) => ({
+    default: m.SpeakerRenameMergeEditor,
+  }))
+);
+
 const CONTEXT_CAPTURE_INTERVAL_MS = 20_000;
 
-function formatCountdown(totalSecs: number): string {
-  const safe = Math.max(0, Math.floor(totalSecs));
-  const hrs = Math.floor(safe / 3600);
-  const mins = Math.floor((safe % 3600) / 60);
-  const secs = safe % 60;
-  if (hrs > 0) {
-    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-  }
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-}
+const TimerButtonCountdown = memo(function TimerButtonCountdown({
+  endsAtMs,
+}: {
+  endsAtMs: number;
+}) {
+  const [remSecs, setRemSecs] = useState(() =>
+    Math.max(0, Math.ceil((endsAtMs - Date.now()) / 1000))
+  );
+
+  useEffect(() => {
+    const update = () =>
+      setRemSecs(Math.max(0, Math.ceil((endsAtMs - Date.now()) / 1000)));
+    update();
+    const id = window.setInterval(update, 1000);
+    return () => window.clearInterval(id);
+  }, [endsAtMs]);
+
+  return <>{formatCountdown(remSecs)}</>;
+});
 
 function contextFingerprint(ctx: SaveTranscriptContextInput): string {
   const words = ctx.text
@@ -108,33 +150,10 @@ function appendUniqueContext(
 
 const CALL_BAR_SCALES = [0.45, 0.85, 1.0, 0.7, 0.4] as const;
 
-const REMOTE_SPEAKER_BADGES = [
-  "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/35",
-  "bg-amber-500/20 text-amber-300 hover:bg-amber-500/35",
-  "bg-violet-500/20 text-violet-300 hover:bg-violet-500/35",
-  "bg-rose-500/20 text-rose-300 hover:bg-rose-500/35",
-  "bg-cyan-500/20 text-cyan-300 hover:bg-cyan-500/35",
-  "bg-orange-500/20 text-orange-300 hover:bg-orange-500/35",
-] as const;
-
-function remoteBadgeClasses(colorIdx?: number | null): string {
-  const idx =
-    typeof colorIdx === "number" && Number.isFinite(colorIdx)
-      ? Math.abs(Math.trunc(colorIdx)) % REMOTE_SPEAKER_BADGES.length
-      : 0;
-  return REMOTE_SPEAKER_BADGES[idx];
-}
-
 function segmentSpeakerLabel(seg: TranscriptSegment): string {
   const custom = seg.speakerLabel?.trim();
   if (custom) return custom;
   return seg.speaker === "system" ? "Them" : "You";
-}
-
-interface RemoteSpeakerSummary {
-  id: string;
-  label: string;
-  color?: number | null;
 }
 
 interface Props {
@@ -146,6 +165,9 @@ interface Props {
   message: string | null;
   recordingContext?: string | null;
   transcripts: TranscriptSegment[];
+  activeSession?: TranscriptSessionSummary | null;
+  resumeMarkersMs?: number[];
+  sessionVersion?: number;
   interimSystem: string;
   interimSystemAt?: number;
   interimUser: string;
@@ -193,6 +215,7 @@ interface Props {
   onRemoveFlag: (id: string) => void;
   onClearFlags: () => void;
   onClearTranscripts: () => void;
+  onStartNewSession?: () => void;
   onTimedRecordingSaved?: (summary: SavedTranscriptSummary | null) => void;
 }
 
@@ -279,322 +302,6 @@ function renderTextWithFlaggedPhrases(text: string, phrases: string[]) {
     )
   );
 }
-
-type PresetInspectLens = Exclude<CallInspectLens, "custom">;
-
-const CustomTranscriptActionsContext = createContext<{
-  actions: CustomTranscriptAction[];
-  onRun: (toolId: string, actionId: string, excerpt: string) => void;
-}>({
-  actions: [],
-  onRun: () => {},
-});
-
-const EXCERPT_LENS_ACTIONS: Array<{
-  id: PresetInspectLens;
-  label: string;
-  shortcut: string;
-  hint: string;
-  icon: typeof BookOpen;
-  accentClass: string;
-}> = [
-  {
-    id: "define",
-    label: "Define",
-    shortcut: "1",
-    hint: "Fast 3-bullet lookup: what it is, why it matters here & natural follow-up (press 1)",
-    icon: Zap,
-    accentClass:
-      "border-cyan-400/40 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/60 hover:bg-cyan-500/25",
-  },
-  {
-    id: "critique",
-    label: "Critique",
-    shortcut: "2",
-    hint: "Stress-test logic, gaps & counterarguments (press 2)",
-    icon: Scale,
-    accentClass:
-      "border-violet-400/35 bg-violet-500/15 text-violet-100 hover:border-violet-300/55 hover:bg-violet-500/25",
-  },
-  {
-    id: "explain",
-    label: "Explain",
-    shortcut: "3",
-    hint: "Plain-English breakdown with transcript & screen context (press 3)",
-    icon: BookOpen,
-    accentClass:
-      "border-sky-400/35 bg-sky-500/15 text-sky-100 hover:border-sky-300/55 hover:bg-sky-500/25",
-  },
-  {
-    id: "reply",
-    label: "Reply",
-    shortcut: "4",
-    hint: "Draft concise talking points to say next (press 4)",
-    icon: MessageSquareText,
-    accentClass:
-      "border-emerald-400/35 bg-emerald-500/15 text-emerald-100 hover:border-emerald-300/55 hover:bg-emerald-500/25",
-  },
-  {
-    id: "questions",
-    label: "Questions",
-    shortcut: "5",
-    hint: "Sharp follow-up questions to ask right now (press 5)",
-    icon: HelpCircle,
-    accentClass:
-      "border-amber-400/35 bg-amber-500/15 text-amber-100 hover:border-amber-300/55 hover:bg-amber-500/25",
-  },
-  {
-    id: "risks",
-    label: "Risks",
-    shortcut: "6",
-    hint: "Hidden assumptions, edge cases & claims to verify (press 6)",
-    icon: ShieldAlert,
-    accentClass:
-      "border-rose-400/30 bg-rose-500/12 text-rose-100 hover:border-rose-300/50 hover:bg-rose-500/22",
-  },
-];
-
-interface InlineExcerptActionsProps {
-  excerpt: string;
-  autoFocus?: boolean;
-  placeholder?: string;
-  cachedLenses?: Set<CallInspectLens>;
-  isFlagged?: boolean;
-  showCloseButton?: boolean;
-  onSelectLens: (lens: PresetInspectLens) => void;
-  onAskCustom: (question: string) => void;
-  onToggleFlag?: () => void;
-  onReportMishear?: () => void;
-  onClose: () => void;
-}
-
-const InlineExcerptActions = memo(function InlineExcerptActions({
-  excerpt,
-  autoFocus = true,
-  placeholder = "Ask, critique, or type an instruction...",
-  cachedLenses,
-  isFlagged = false,
-  showCloseButton = true,
-  onSelectLens,
-  onAskCustom,
-  onToggleFlag,
-  onReportMishear,
-  onClose,
-}: InlineExcerptActionsProps) {
-  const [draft, setDraft] = useState("");
-  const [copiedExcerpt, triggerCopiedExcerpt] = useTransientFlag(1300);
-  const trayRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const customTools = useContext(CustomTranscriptActionsContext);
-
-  useEffect(() => {
-    if (!autoFocus) return;
-    const trayEl = trayRef.current;
-    if (trayEl && typeof trayEl.scrollIntoView === "function") {
-      trayEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    }
-    inputRef.current?.focus({ preventScroll: true });
-  }, [autoFocus]);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const q = draft.trim();
-    if (!q) return;
-    setDraft("");
-    onAskCustom(q);
-  };
-
-  const handleCopyExcerpt = async () => {
-    const clean = excerpt.trim();
-    if (!clean) return;
-    let ok = false;
-    try {
-      await api.copyToClipboard(clean);
-      ok = true;
-    } catch {
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(clean);
-          ok = true;
-        }
-      } catch {
-        // Ignore clipboard failure
-      }
-    }
-    if (ok) {
-      triggerCopiedExcerpt();
-    }
-  };
-
-  return (
-    <div
-      ref={trayRef}
-      data-action-tray="true"
-      aria-label="Transcript text actions"
-      onClick={(e) => e.stopPropagation()}
-      onKeyDown={(e) => e.stopPropagation()}
-      className="mt-1.5 select-none rounded-lg border border-sky-400/30 bg-slate-950/92 p-1.5 shadow-[0_6px_20px_rgba(2,6,23,0.55)]"
-    >
-      {/* Inline custom question / instruction input */}
-      <form onSubmit={handleSubmit} className="flex items-center gap-1">
-        <div className="flex min-w-0 flex-1 items-center gap-1 rounded-md border border-white/12 bg-slate-900/90 px-2 py-1 focus-within:border-sky-400/55">
-          <Sparkles className="h-3 w-3 shrink-0 text-sky-400/85" />
-          <input
-            ref={inputRef}
-            type="text"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-                onClose();
-                return;
-              }
-              if (
-                !draft &&
-                !e.metaKey &&
-                !e.ctrlKey &&
-                !e.altKey &&
-                e.key >= "1" &&
-                e.key <= String(EXCERPT_LENS_ACTIONS.length)
-              ) {
-                const action = EXCERPT_LENS_ACTIONS[Number(e.key) - 1];
-                if (action) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onSelectLens(action.id);
-                }
-              }
-            }}
-            placeholder={placeholder}
-            aria-label="Ask or instruct about this excerpt"
-            className="min-w-0 flex-1 select-text bg-transparent text-[10.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={!draft.trim()}
-            onMouseDown={(e) => e.preventDefault()}
-            aria-label="Run custom question"
-            title="Ask about this text (Enter)"
-            className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-sky-500/25 text-sky-200 transition hover:bg-sky-500/40 disabled:opacity-35"
-          >
-            <Send className="h-2.5 w-2.5" />
-          </button>
-        </div>
-
-        {showCloseButton && (
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={onClose}
-            aria-label="Close text actions"
-            title="Close actions (Esc)"
-            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-white/10 hover:text-white"
-          >
-            <X className="h-3 w-3" />
-          </button>
-        )}
-      </form>
-
-      {/* Preset intent chips + lightweight utilities */}
-      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1">
-        <div className="flex flex-wrap items-center gap-1">
-          {EXCERPT_LENS_ACTIONS.map((action) => {
-            const Icon = action.icon;
-            const isCached = Boolean(cachedLenses?.has(action.id));
-            return (
-              <button
-                key={action.id}
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => onSelectLens(action.id)}
-                title={isCached ? `${action.hint} · Ready instantly` : action.hint}
-                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${action.accentClass}`}
-              >
-                <Icon className="h-2.5 w-2.5 shrink-0" />
-                <span>{action.label}</span>
-                {isCached && (
-                  <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-300"
-                    aria-hidden="true"
-                  />
-                )}
-              </button>
-            );
-          })}
-          {customTools.actions.map((toolAction) => (
-            <button
-              key={`${toolAction.toolId}:${toolAction.actionId}`}
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                customTools.onRun(toolAction.toolId, toolAction.actionId, excerpt);
-                onClose();
-              }}
-              title={
-                toolAction.hint
-                  ? `${toolAction.hint} (${toolAction.toolName})`
-                  : `Run ${toolAction.toolName}`
-              }
-              className="inline-flex items-center gap-1 rounded-md border border-fuchsia-400/35 bg-fuchsia-500/15 px-1.5 py-0.5 text-[10px] font-medium text-fuchsia-100 transition hover:border-fuchsia-300/55 hover:bg-fuchsia-500/25"
-            >
-              <Puzzle className="h-2.5 w-2.5 shrink-0 text-fuchsia-300" />
-              <span>{toolAction.label}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={handleCopyExcerpt}
-            aria-label="Copy excerpt"
-            title={copiedExcerpt ? "Copied!" : "Copy text"}
-            className="inline-flex h-5 w-5 items-center justify-center rounded text-slate-400 transition hover:bg-white/10 hover:text-white"
-          >
-            {copiedExcerpt ? (
-              <Check className="h-2.5 w-2.5 text-emerald-400" />
-            ) : (
-              <Copy className="h-2.5 w-2.5" />
-            )}
-          </button>
-          {onToggleFlag && (
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={onToggleFlag}
-              aria-label={isFlagged ? "Remove flag" : "Flag excerpt"}
-              title={isFlagged ? "Remove flag" : "Flag for later (no AI call)"}
-              className={`inline-flex h-5 w-5 items-center justify-center rounded transition ${
-                isFlagged
-                  ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
-                  : "text-slate-400 hover:bg-white/10 hover:text-amber-200"
-              }`}
-            >
-              <Flag
-                className={`h-2.5 w-2.5 ${isFlagged ? "fill-amber-400/35" : ""}`}
-              />
-            </button>
-          )}
-          {onReportMishear && (
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={onReportMishear}
-              aria-label="Report excerpt as misheard"
-              title="Report as misheard"
-              className="inline-flex h-5 w-5 items-center justify-center rounded text-slate-400 transition hover:bg-rose-500/20 hover:text-rose-200"
-            >
-              <Bug className="h-2.5 w-2.5" />
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-});
 
 interface TranscriptRowProps {
   section: TranscriptSection;
@@ -744,7 +451,7 @@ const TranscriptRow = memo(function TranscriptRow({
           ? "Click to hide actions"
           : "Click for options (ask, critique, explain, reply), or highlight a phrase"
       }
-      className={`group cursor-pointer rounded-lg border px-2.5 py-2 transition-colors ${
+      className={`group cursor-pointer rounded-md border px-2 py-1.5 transition-colors ${
         isOpen || isExpanded
           ? "border-sky-400/45 bg-sky-500/12"
           : hasAnyFlag
@@ -752,7 +459,7 @@ const TranscriptRow = memo(function TranscriptRow({
             : "border-transparent hover:border-white/10 hover:bg-white/[0.04]"
       }`}
     >
-      <div className="flex min-h-[18px] select-none items-center justify-between gap-2">
+      <div className="flex select-none items-center justify-between gap-2 leading-none">
         <div className="flex min-w-0 items-center gap-1.5">
           {canRename ? (
             <button
@@ -772,7 +479,7 @@ const TranscriptRow = memo(function TranscriptRow({
                 }
               }}
               title="Click to rename speaker or merge duplicate speaker"
-              className={`inline-flex max-w-[116px] shrink-0 items-center truncate rounded px-1.5 py-[1px] text-[9.5px] font-semibold transition ${remoteBadgeClasses(
+              className={`inline-flex max-w-[116px] shrink-0 items-center truncate rounded px-1.5 py-[1px] text-[9.5px] font-semibold leading-tight transition ${remoteBadgeClasses(
                 seg.speakerColor
               )}`}
             >
@@ -780,7 +487,7 @@ const TranscriptRow = memo(function TranscriptRow({
             </button>
           ) : (
             <span
-              className={`inline-flex max-w-[116px] shrink-0 items-center truncate rounded px-1.5 py-[1px] text-[9.5px] font-semibold ${
+              className={`inline-flex max-w-[116px] shrink-0 items-center truncate rounded px-1.5 py-[1px] text-[9.5px] font-semibold leading-tight ${
                 isThem
                   ? remoteBadgeClasses(seg.speakerColor)
                   : "bg-sky-500/20 text-sky-300"
@@ -790,7 +497,7 @@ const TranscriptRow = memo(function TranscriptRow({
             </span>
           )}
           {timeLabel && (
-            <span className="font-mono text-[9.5px] text-slate-500 tabular-nums">
+            <span className="font-mono text-[9.5px] text-slate-500/85 tabular-nums">
               {timeLabel}
             </span>
           )}
@@ -845,7 +552,7 @@ const TranscriptRow = memo(function TranscriptRow({
         </span>
       </div>
 
-      <p className="mt-1 text-[12.5px] leading-[1.55] text-slate-200 group-hover:text-slate-100">
+      <p className="mt-0.5 text-[12px] leading-[1.45] tracking-[-0.005em] text-slate-200/95 group-hover:text-slate-100">
         {isExpanded && dialTokens ? (
           <span data-testid="dial-in-text">
             {(() => {
@@ -1013,49 +720,51 @@ const TranscriptRow = memo(function TranscriptRow({
             </div>
           )}
 
-          <InlineExcerptActions
-            excerpt={dialedPhrase || section.text}
-            placeholder={
-              dialedPhrase
-                ? `Ask about “${dialedPhrase}”...`
-                : "Ask, critique, or type an instruction..."
-            }
-            cachedLenses={
-              dialedPhrase
-                ? cachedLensesBySegment?.get(
-                    `${seg.id}:phrase:${shortPhraseHash(dialedPhrase)}`
-                  )
-                : cachedLenses
-            }
-            isFlagged={
-              dialedPhrase
-                ? flaggedPhrases.some(
-                    (p) =>
-                      p.trim().toLowerCase() ===
-                      dialedPhrase.trim().toLowerCase()
-                  )
-                : isLineFlagged
-            }
-            onSelectLens={(lens) =>
-              dialedPhrase
-                ? onSelectPhraseAction(seg, dialedPhrase, { lens })
-                : onSelectAction(seg, { lens })
-            }
-            onAskCustom={(customQuestion) =>
-              dialedPhrase
-                ? onSelectPhraseAction(seg, dialedPhrase, { customQuestion })
-                : onSelectAction(seg, { customQuestion })
-            }
-            onToggleFlag={() =>
-              dialedPhrase
-                ? onFlagPhraseText(seg, dialedPhrase)
-                : onToggleFlag(seg)
-            }
-            onReportMishear={() =>
-              onReportMishear(dialedPhrase || section.text)
-            }
-            onClose={onCloseActions}
-          />
+          <Suspense fallback={null}>
+            <LazyInlineExcerptActions
+              excerpt={dialedPhrase || section.text}
+              placeholder={
+                dialedPhrase
+                  ? `Ask about “${dialedPhrase}”...`
+                  : "Ask, critique, or type an instruction..."
+              }
+              cachedLenses={
+                dialedPhrase
+                  ? cachedLensesBySegment?.get(
+                      `${seg.id}:phrase:${shortPhraseHash(dialedPhrase)}`
+                    )
+                  : cachedLenses
+              }
+              isFlagged={
+                dialedPhrase
+                  ? flaggedPhrases.some(
+                      (p) =>
+                        p.trim().toLowerCase() ===
+                        dialedPhrase.trim().toLowerCase()
+                    )
+                  : isLineFlagged
+              }
+              onSelectLens={(lens) =>
+                dialedPhrase
+                  ? onSelectPhraseAction(seg, dialedPhrase, { lens })
+                  : onSelectAction(seg, { lens })
+              }
+              onAskCustom={(customQuestion) =>
+                dialedPhrase
+                  ? onSelectPhraseAction(seg, dialedPhrase, { customQuestion })
+                  : onSelectAction(seg, { customQuestion })
+              }
+              onToggleFlag={() =>
+                dialedPhrase
+                  ? onFlagPhraseText(seg, dialedPhrase)
+                  : onToggleFlag(seg)
+              }
+              onReportMishear={() =>
+                onReportMishear(dialedPhrase || section.text)
+              }
+              onClose={onCloseActions}
+            />
+          </Suspense>
         </div>
       )}
     </div>
@@ -1066,6 +775,7 @@ const EMPTY_PHRASES: string[] = [];
 
 const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
   sections,
+  resumeMarkersMs,
   activeInspectSegmentId,
   expandedRowKey,
   exploredSegmentIds,
@@ -1085,6 +795,7 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
   onEditSpeaker,
 }: {
   sections: TranscriptSection[];
+  resumeMarkersMs?: number[];
   activeInspectSegmentId?: string | null;
   expandedRowKey?: string | null;
   exploredSegmentIds: Set<string>;
@@ -1147,45 +858,86 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
     return map;
   }, [sections, flaggedPhrasesBySegment]);
 
-  return (
-    <>
-      {sections.map((section, idx) => {
-        const isLast = idx === sections.length - 1;
+  // Precompute per-section boolean flags once per section/flag change (not on every 5-10 Hz
+  // `inlineInterimForLast` tick) while keeping all rows in a single flat sibling list so the
+  // tail `TranscriptRow` never unmounts/remounts when a new section arrives.
+  const sectionFlags = useMemo(
+    () =>
+      sections.map((section) => {
         let isLineFlagged = false;
         let isOpen = false;
         let isExplored = false;
-
         for (const segId of section.segmentIds) {
           if (flaggedLineIds.has(segId)) isLineFlagged = true;
           if (activeInspectSegmentId === segId) isOpen = true;
           if (exploredSegmentIds.has(segId)) isExplored = true;
         }
+        return { isLineFlagged, isOpen, isExplored };
+      }),
+    [sections, flaggedLineIds, activeInspectSegmentId, exploredSegmentIds]
+  );
 
+  const lastIdx = sections.length - 1;
+  return (
+    <>
+      {sections.map((section, idx) => {
+        const flags = sectionFlags[idx];
+        const secMs = Date.parse(section.timestamp);
+        const prevMs =
+          idx > 0 ? Date.parse(sections[idx - 1].timestamp) : -Infinity;
+        const markerMs =
+          resumeMarkersMs && resumeMarkersMs.length > 0 && Number.isFinite(secMs)
+            ? resumeMarkersMs.find((m) => m > prevMs && m <= secMs)
+            : undefined;
+        const markerClock =
+          markerMs !== undefined
+            ? (() => {
+                try {
+                  return new Date(markerMs).toLocaleTimeString([], {
+                    hour: "numeric",
+                    minute: "2-digit",
+                  });
+                } catch {
+                  return "";
+                }
+              })()
+            : null;
         return (
-          <TranscriptRow
-            key={section.id}
-            section={section}
-            isOpen={isOpen}
-            isExpanded={expandedRowKey === section.id}
-            isExplored={isExplored}
-            cachedLenses={sectionCachedLenses.get(section.id)}
-            cachedLensesBySegment={cachedLensesBySegment}
-            isLineFlagged={isLineFlagged}
-            flaggedPhrases={
-              sectionFlaggedPhrases.get(section.id) ?? EMPTY_PHRASES
-            }
-            inlineInterim={isLast ? inlineInterimForLast : undefined}
-            onRowClick={onRowClick}
-            onSelectAction={onSelectAction}
-            onSelectPhraseAction={onSelectPhraseAction}
-            onReportMishear={onReportMishear}
-            onQuickFlagMishear={onQuickFlagMishear}
-            onStartWordFix={onStartWordFix}
-            onCloseActions={onCloseActions}
-            onToggleFlag={onToggleFlag}
-            onFlagPhraseText={onFlagPhraseText}
-            onEditSpeaker={onEditSpeaker}
-          />
+          <div key={section.id}>
+            {markerClock !== null && (
+              <div
+                data-testid="transcript-resume-marker"
+                className="my-1.5 flex items-center gap-2 text-[9.5px] font-medium text-emerald-300/80 select-none"
+              >
+                <span className="h-px flex-1 bg-emerald-400/25" />
+                <span>Resumed{markerClock ? ` · ${markerClock}` : ""}</span>
+                <span className="h-px flex-1 bg-emerald-400/25" />
+              </div>
+            )}
+            <TranscriptRow
+              section={section}
+              isOpen={flags.isOpen}
+              isExpanded={expandedRowKey === section.id}
+              isExplored={flags.isExplored}
+              cachedLenses={sectionCachedLenses.get(section.id)}
+              cachedLensesBySegment={cachedLensesBySegment}
+              isLineFlagged={flags.isLineFlagged}
+              flaggedPhrases={
+                sectionFlaggedPhrases.get(section.id) ?? EMPTY_PHRASES
+              }
+              inlineInterim={idx === lastIdx ? inlineInterimForLast : undefined}
+              onRowClick={onRowClick}
+              onSelectAction={onSelectAction}
+              onSelectPhraseAction={onSelectPhraseAction}
+              onReportMishear={onReportMishear}
+              onQuickFlagMishear={onQuickFlagMishear}
+              onStartWordFix={onStartWordFix}
+              onCloseActions={onCloseActions}
+              onToggleFlag={onToggleFlag}
+              onFlagPhraseText={onFlagPhraseText}
+              onEditSpeaker={onEditSpeaker}
+            />
+          </div>
         );
       })}
     </>
@@ -1200,6 +952,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   message,
   recordingContext,
   transcripts,
+  activeSession = null,
+  resumeMarkersMs = [],
+  sessionVersion = 0,
   interimSystem,
   interimSystemAt,
   interimUser,
@@ -1220,11 +975,32 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   onRemoveFlag,
   onClearFlags,
   onClearTranscripts,
+  onStartNewSession,
   onTimedRecordingSaved,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyCount, setHistoryCount] = useState(0);
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    const fn = api.listTranscriptSessions;
+    if (typeof fn !== "function") return;
+    Promise.resolve(fn({ limit: 100 }))
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) {
+          setHistoryCount(list.length);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [active, sessionVersion]);
   const phraseBarRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const [scrolledUp, setScrolledUp] = useState(false);
   const pointerDownRef = useRef(false);
   const [expandedRowKey, setExpandedRowKey] = useState<string | null>(null);
   const [copied, triggerCopied] = useTransientFlag(1500);
@@ -1241,9 +1017,6 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const [includePageContext, setIncludePageContext] = useState(true);
   const [timerEndsAtMs, setTimerEndsAtMs] = useState<number | null>(null);
   const [timerStartedAtMs, setTimerStartedAtMs] = useState<number | null>(null);
-  const [timerRemainingSecs, setTimerRemainingSecs] = useState<number | null>(
-    null
-  );
   const [capturedContexts, setCapturedContexts] = useState<
     SaveTranscriptContextInput[]
   >([]);
@@ -1354,18 +1127,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const [wordReplacements, setWordReplacements] = useState<
     Array<{ sectionId: string; from: string; to: string }>
   >([]);
-  const [wordFixTarget, setWordFixTarget] = useState<{
-    sectionId: string;
-    segmentIds: string[];
-    speaker: "user" | "system";
-    speakerId?: string | null;
-    speakerLabel?: string | null;
-    speakerColor?: number | null;
-    timestamp?: string;
-    excerpt: string;
-    fullSegmentText: string;
-    mode: "flag" | "fix";
-  } | null>(null);
+  const [wordFixTarget, setWordFixTarget] = useState<WordFixTarget | null>(null);
   const [wordFixDraft, setWordFixDraft] = useState("");
   const [savingWordFix, setSavingWordFix] = useState(false);
   const wordFixInputRef = useRef<HTMLInputElement | null>(null);
@@ -1525,25 +1287,6 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const mishearInputRef = useRef<HTMLInputElement | null>(null);
   const mishearExcerptInputRef = useRef<HTMLInputElement | null>(null);
   const mishearTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (reportingMishear) {
-      if (mishearExcerpt && mishearExcerpt.trim().length > 0) {
-        mishearInputRef.current?.focus();
-      } else {
-        mishearExcerptInputRef.current?.focus();
-      }
-    }
-    // Only focus when the composer opens, not on every keystroke in mishearExcerpt.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reportingMishear]);
-
-  useEffect(() => {
-    if (wordFixTarget) {
-      wordFixInputRef.current?.focus();
-      wordFixInputRef.current?.select();
-    }
-  }, [wordFixTarget]);
 
   const showMishearNotice = useCallback((label: string) => {
     if (mishearTimerRef.current !== null) {
@@ -1864,7 +1607,6 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     );
     setTimerEndsAtMs(null);
     setTimerStartedAtMs(null);
-    setTimerRemainingSecs(null);
     setTimerMenuOpen(false);
     try {
       let contexts = capturedContextsRef.current;
@@ -1905,7 +1647,6 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       setSaveTranscriptError(null);
       setTimerStartedAtMs(now);
       setTimerEndsAtMs(now + totalSecs * 1000);
-      setTimerRemainingSecs(totalSecs);
       setTimerMenuOpen(false);
       setCustomMinutesDraft("");
       if (includePageContext) {
@@ -1919,29 +1660,25 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     finishingTimerRef.current = false;
     setTimerEndsAtMs(null);
     setTimerStartedAtMs(null);
-    setTimerRemainingSecs(null);
     setTimerMenuOpen(false);
   }, []);
 
-  // Countdown tick + periodic page-context capture while a timed recording is active
+  // Auto-finish timeout + periodic page-context capture while a timed recording is active.
+  // Per-second UI countdown lives inside leaf `<TimerButtonCountdown>` / `<LiveCountdownText>`
+  // so an active timed recording never re-renders the entire drawer at 1 Hz.
   useEffect(() => {
     if (!active || timerEndsAtMs === null) return;
-    const tick = () => {
-      const rem = Math.max(0, Math.ceil((timerEndsAtMs - Date.now()) / 1000));
-      setTimerRemainingSecs(rem);
-      if (rem <= 0) {
-        void finishTimedRecordingRef.current();
-      }
-    };
-    tick();
-    const countdownId = window.setInterval(tick, 1000);
+    const delayMs = Math.max(0, timerEndsAtMs - Date.now());
+    const finishId = window.setTimeout(() => {
+      void finishTimedRecordingRef.current();
+    }, delayMs);
     const contextId = includePageContext
       ? window.setInterval(() => {
           void captureOneContext();
         }, CONTEXT_CAPTURE_INTERVAL_MS)
       : null;
     return () => {
-      window.clearInterval(countdownId);
+      window.clearTimeout(finishId);
       if (contextId !== null) {
         window.clearInterval(contextId);
       }
@@ -1987,20 +1724,34 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     }
   };
 
+  const snapToBottom = useCallback(() => {
+    stickToBottomRef.current = true;
+    setScrolledUp(false);
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, []);
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom < 42;
+    const hasOverflow = el.scrollHeight > el.clientHeight + 4;
+    const atBottom = !hasOverflow || distanceFromBottom < 42;
+    stickToBottomRef.current = atBottom;
+    setScrolledUp(!atBottom);
   };
 
   // Reset scroll stickiness, timer & phrase highlight when Record Mode opens/closes
   useEffect(() => {
     if (active) {
       recordingStartedAtRef.current = Date.now();
+      stickToBottomRef.current = true;
+      setScrolledUp(false);
       return;
     }
     stickToBottomRef.current = true;
+    setScrolledUp(false);
     finishingTimerRef.current = false;
     interimPlacementRef.current = { system: null, user: null };
     interimStableTextRef.current = { system: null, user: null };
@@ -2029,7 +1780,6 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     setCustomMinutesDraft("");
     setTimerEndsAtMs(null);
     setTimerStartedAtMs(null);
-    setTimerRemainingSecs(null);
     setCapturedContexts([]);
     capturedContextsRef.current = [];
     if (mishearTimerRef.current !== null) {
@@ -2050,32 +1800,39 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       : "none";
     const hasLive = Boolean(interimSystem.trim() || interimUser.trim());
 
-    if (spacer) {
-      if (
-        !active ||
-        viewFilter !== "all" ||
-        Boolean(expandedRowKey) ||
-        !hasLive ||
-        liveFloorRef.current.anchorKey !== floorAnchorKey
-      ) {
-        liveFloorRef.current = {
-          anchorKey: floorAnchorKey,
-          maxContentHeight: 0,
-          padPx: 0,
-        };
+    if (
+      !spacer ||
+      !active ||
+      viewFilter !== "all" ||
+      Boolean(expandedRowKey) ||
+      !hasLive ||
+      liveFloorRef.current.anchorKey !== floorAnchorKey
+    ) {
+      if (spacer && liveFloorRef.current.padPx !== 0) {
         spacer.style.height = "0px";
-      } else if (el) {
-        const currentSpacerPx = spacer.offsetHeight;
-        const contentHeight = Math.max(0, el.scrollHeight - currentSpacerPx);
-        if (contentHeight >= liveFloorRef.current.maxContentHeight) {
-          liveFloorRef.current.maxContentHeight = contentHeight;
+      }
+      liveFloorRef.current = {
+        anchorKey: floorAnchorKey,
+        maxContentHeight: 0,
+        padPx: 0,
+      };
+    } else if (el) {
+      // Use cached `padPx` instead of reading `spacer.offsetHeight` to avoid an extra
+      // synchronous layout read on every Whisper partial tick.
+      const currentSpacerPx = liveFloorRef.current.padPx;
+      const contentHeight = Math.max(0, el.scrollHeight - currentSpacerPx);
+      if (contentHeight >= liveFloorRef.current.maxContentHeight) {
+        liveFloorRef.current.maxContentHeight = contentHeight;
+        if (currentSpacerPx !== 0) {
           liveFloorRef.current.padPx = 0;
           spacer.style.height = "0px";
-        } else {
-          const pad = Math.min(
-            120,
-            liveFloorRef.current.maxContentHeight - contentHeight
-          );
+        }
+      } else {
+        const pad = Math.min(
+          120,
+          liveFloorRef.current.maxContentHeight - contentHeight
+        );
+        if (pad !== currentSpacerPx) {
           liveFloorRef.current.padPx = pad;
           spacer.style.height = `${pad}px`;
         }
@@ -2084,6 +1841,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
 
     if (
       active &&
+      !showHistory &&
       viewFilter === "all" &&
       !selection &&
       !expandedRowKey &&
@@ -2094,6 +1852,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     }
   }, [
     active,
+    showHistory,
+    expandToFill,
+    sessionVersion,
     viewFilter,
     selection,
     expandedRowKey,
@@ -2101,6 +1862,63 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     interimSystem,
     interimUser,
   ]);
+
+  // Always snap to the latest (bottom) line when opening or returning to the live transcript view
+  // (toggling Transcript open, returning from History or Flagged filter, or starting a new session).
+  // Follow up with a single rAF snap so first-mount flex/Suspense height settling never leaves the
+  // scrollbar above the bottom.
+  useLayoutEffect(() => {
+    if (!active || showHistory || viewFilter !== "all") {
+      return;
+    }
+    snapToBottom();
+    const rafId = window.requestAnimationFrame(() => {
+      if (stickToBottomRef.current && scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [active, showHistory, viewFilter, sessionVersion, snapToBottom]);
+
+  // Re-pin to bottom when the HUD window becomes visible again after being hidden/minimized,
+  // unless the user has an active selection or inline action tray open.
+  useEffect(() => {
+    if (!active || showHistory) return;
+    const handleVisibility = () => {
+      if (
+        document.visibilityState === "visible" &&
+        viewFilter === "all" &&
+        !selection &&
+        !expandedRowKey
+      ) {
+        snapToBottom();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () =>
+      document.removeEventListener("visibilitychange", handleVisibility);
+  }, [active, showHistory, viewFilter, selection, expandedRowKey, snapToBottom]);
+
+  // Keep pinned to bottom across viewport resizes (e.g. cards appearing/disappearing or
+  // HUD expanding from compact mode) so layout shifts never accidentally detach auto-follow.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!active || showHistory || !el || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const ro = new ResizeObserver(() => {
+      if (
+        stickToBottomRef.current &&
+        viewFilter === "all" &&
+        !selection &&
+        !expandedRowKey
+      ) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [active, showHistory, viewFilter, selection, expandedRowKey]);
 
   // Collapse inline action tray whenever Deep-Dive Reader opens or filter switches
   useEffect(() => {
@@ -2522,8 +2340,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   return (
     <CustomTranscriptActionsContext.Provider value={customToolsContextValue}>
     <div
-      className={`flex min-h-0 flex-col border-b border-white/10 bg-emerald-950/20 px-3 py-2 ${
-        expandToFill ? "flex-1" : "max-h-[48%] shrink-0"
+      data-testid="transcript-drawer-root"
+      className={`flex min-h-0 flex-col border-b border-white/10 bg-emerald-950/20 px-2.5 py-1.5 ${
+        expandToFill ? "flex-1" : "max-h-[40%] shrink-0"
       }`}
     >
       {/* Compact Live Transcript Header */}
@@ -2565,30 +2384,54 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setShowHistory((prev) => !prev)}
+            aria-label="Toggle saved transcript history"
+            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+              showHistory
+                ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
+                : "border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200"
+            }`}
+            title={
+              showHistory
+                ? "Return to live transcript"
+                : "Browse past meetings and video transcripts"
+            }
+          >
+            <History className="h-2.5 w-2.5" />
+            <span>
+              {historyCount > 0 ? `History · ${historyCount}` : "History"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setTimerMenuOpen((prev) => !prev)}
             aria-label="Timed recording and page context capture"
             className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
-              timerRemainingSecs !== null
+              timerEndsAtMs !== null
                 ? "border-amber-400/50 bg-amber-500/18 text-amber-100"
                 : timerMenuOpen
                   ? "border-sky-400/40 bg-sky-500/15 text-sky-200"
                   : "border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200"
             }`}
             title={
-              timerRemainingSecs !== null
-                ? `Timed capture active (${formatCountdown(timerRemainingSecs)} left) — click to Save & Stop or cancel`
+              timerEndsAtMs !== null
+                ? "Timed capture active — click to Save & Stop or cancel"
                 : "Record transcript + page context for a set duration and auto-save"
             }
           >
             <Timer className="h-2.5 w-2.5" />
             <span
               className={
-                timerRemainingSecs !== null ? "font-mono tabular-nums" : ""
+                timerEndsAtMs !== null ? "font-mono tabular-nums" : ""
               }
             >
-              {timerRemainingSecs !== null
-                ? formatCountdown(timerRemainingSecs)
-                : "Timer"}
+              {timerEndsAtMs !== null ? (
+                <TimerButtonCountdown endsAtMs={timerEndsAtMs} />
+              ) : (
+                "Timer"
+              )}
             </span>
           </button>
 
@@ -2702,6 +2545,22 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
               <Copy className="h-3 w-3" />
             )}
           </button>
+          {onStartNewSession && (
+            <button
+              type="button"
+              disabled={transcripts.length === 0 && flagCount === 0}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setShowHistory(false);
+                onStartNewSession();
+              }}
+              aria-label="Start new transcript session"
+              className="rounded-md p-1 text-slate-400 transition hover:bg-white/10 hover:text-emerald-200 disabled:pointer-events-none disabled:opacity-35"
+              title="Save current transcript to History and start a new session"
+            >
+              <FilePlus2 className="h-3 w-3" />
+            </button>
+          )}
           <button
             type="button"
             disabled={transcripts.length === 0 && flagCount === 0}
@@ -2716,7 +2575,39 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         </div>
       </div>
 
-      {message && /warn|fail|error|stop/i.test(message) && (
+      {showHistory ? (
+        <Suspense
+          fallback={
+            <div className="flex flex-1 items-center justify-center py-6 text-slate-400">
+              <Loader2 className="h-4 w-4 animate-spin" />
+            </div>
+          }
+        >
+          <LazyTranscriptHistoryPanel
+            sessionVersion={sessionVersion}
+            onCountChange={setHistoryCount}
+            onCloseHistory={() => setShowHistory(false)}
+          />
+        </Suspense>
+      ) : (
+        <>
+          {activeSession && (
+            <div
+              data-testid="active-transcript-session-chip"
+              className="mt-1 flex shrink-0 items-center justify-between gap-1.5 rounded-md border border-white/[0.07] bg-white/[0.03] px-2 py-0.5 text-[10px] text-slate-300"
+            >
+              <span className="min-w-0 truncate font-medium text-slate-200">
+                {activeSession.title}
+              </span>
+              {activeSession.resumedCount > 0 && (
+                <span className="shrink-0 rounded bg-emerald-500/15 px-1 py-[1px] text-[9px] text-emerald-300">
+                  Resumed ×{activeSession.resumedCount}
+                </span>
+              )}
+            </div>
+          )}
+
+          {message && /warn|fail|error|stop/i.test(message) && (
         <div
           className="mt-1 truncate text-[10px] text-amber-300/90"
           title={message}
@@ -2725,317 +2616,73 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         </div>
       )}
 
-      {/* Inline Timed Recording & Page Context Capture Strip */}
+      {/* Inline Timed Recording & Page Context Capture Strip (lazy chunk) */}
       {timerMenuOpen && (
-        <div className="mt-1.5 space-y-1.5 rounded-lg border border-sky-400/30 bg-slate-900/90 px-2 py-1.5 text-[10px]">
-          {timerRemainingSecs !== null ? (
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5 text-amber-100">
-                <Timer className="h-3 w-3 shrink-0 text-amber-300" />
-                <span className="truncate">
-                  Auto-saves in{" "}
-                  <strong className="font-mono tabular-nums">
-                    {formatCountdown(timerRemainingSecs)}
-                  </strong>
-                  {includePageContext && (
-                    <span className="text-slate-400">
-                      {" "}
-                      · {capturedContexts.length}{" "}
-                      {capturedContexts.length === 1 ? "page" : "pages"}
-                    </span>
-                  )}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  disabled={savingTranscript}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void finishTimedRecording()}
-                  className="inline-flex items-center gap-1 rounded border border-emerald-400/45 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-100 transition hover:bg-emerald-500/30 disabled:opacity-50"
-                >
-                  <Square className="h-2 w-2 fill-current" />
-                  <span>Save &amp; Stop</span>
-                </button>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={cancelTimedRecording}
-                  className="rounded px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-white/10 hover:text-slate-200"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-slate-200">
-                  Timed recording &amp; auto-save
-                </span>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setIncludePageContext((prev) => !prev)}
-                  aria-pressed={includePageContext}
-                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition ${
-                    includePageContext
-                      ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
-                      : "border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200"
-                  }`}
-                  title="Capture active page URL, title, and on-screen text snapshots alongside the transcript"
-                >
-                  <Globe className="h-2.5 w-2.5" />
-                  <span>Page context {includePageContext ? "ON" : "OFF"}</span>
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-1">
-                {TIMED_RECORD_PRESETS_MIN.map((mins) => (
-                  <button
-                    key={mins}
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => startTimedRecording(mins)}
-                    className="rounded border border-white/12 bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-200 transition hover:border-sky-400/45 hover:bg-sky-500/20 hover:text-sky-100"
-                  >
-                    {mins}m
-                  </button>
-                ))}
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const parsed = Number(customMinutesDraft);
-                    if (Number.isFinite(parsed) && parsed > 0) {
-                      startTimedRecording(parsed);
-                    }
-                  }}
-                  className="ml-auto flex items-center gap-1"
-                >
-                  <input
-                    type="number"
-                    min={0.5}
-                    max={180}
-                    step="any"
-                    value={customMinutesDraft}
-                    onChange={(e) => setCustomMinutesDraft(e.target.value)}
-                    placeholder="min"
-                    aria-label="Custom recording duration in minutes"
-                    className="w-12 rounded border border-white/12 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={
-                      !customMinutesDraft.trim() ||
-                      !(Number(customMinutesDraft) > 0)
-                    }
-                    className="rounded border border-sky-400/40 bg-sky-500/18 px-1.5 py-0.5 text-[10px] font-medium text-sky-100 transition hover:bg-sky-500/30 disabled:opacity-40"
-                  >
-                    Start
-                  </button>
-                </form>
-              </div>
-            </>
-          )}
-        </div>
+        <Suspense fallback={null}>
+          <LazyTimedRecordingPopover
+            timerEndsAtMs={timerEndsAtMs}
+            includePageContext={includePageContext}
+            capturedContextsCount={capturedContexts.length}
+            savingTranscript={savingTranscript}
+            customMinutesDraft={customMinutesDraft}
+            onCustomMinutesDraftChange={setCustomMinutesDraft}
+            onToggleIncludePageContext={() =>
+              setIncludePageContext((prev) => !prev)
+            }
+            onStartTimedRecording={startTimedRecording}
+            onFinishTimedRecording={() => void finishTimedRecording()}
+            onCancelTimedRecording={cancelTimedRecording}
+          />
+        </Suspense>
       )}
 
-      {/* Inline Highlighted-Word Fix & Training Clip Composer */}
+      {/* Inline Highlighted-Word Fix & Training Clip Composer (lazy chunk) */}
       {wordFixTarget && (
-        <div
-          data-testid="record-word-fix-composer"
-          className={`mt-1.5 space-y-1 rounded-lg border px-2 py-1.5 ${
-            wordFixTarget.mode === "flag"
-              ? "border-amber-400/35 bg-amber-500/[0.08]"
-              : "border-emerald-400/35 bg-emerald-500/[0.08]"
-          }`}
-        >
-          <div
-            className={`flex items-center justify-between gap-1.5 text-[10px] ${
-              wordFixTarget.mode === "flag"
-                ? "text-amber-200/90"
-                : "text-emerald-200/90"
-            }`}
-          >
-            <span className="truncate">
-              {wordFixTarget.mode === "flag"
-                ? `Heard: “${wordFixTarget.excerpt}” → what word was actually said?`
-                : `Heard: “${wordFixTarget.excerpt}” → fix & save audio clip`}
-            </span>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setWordFixTarget(null);
-                setWordFixDraft("");
-              }}
-              aria-label="Cancel word fix"
-              className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-slate-100"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <input
-              ref={wordFixInputRef}
-              type="text"
-              value={wordFixDraft}
-              disabled={savingWordFix}
-              aria-label="Corrected word or phrase"
-              placeholder={
-                wordFixTarget.mode === "flag"
-                  ? "Type what was actually said (optional — Enter to save)..."
-                  : "Type correct word or phrase..."
-              }
-              onChange={(e) => setWordFixDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void handleSubmitWordFix(false);
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setWordFixTarget(null);
-                  setWordFixDraft("");
-                }
-              }}
-              className="min-w-0 flex-1 rounded border border-white/12 bg-slate-950/90 px-2 py-0.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/55 focus:outline-none"
-            />
-            <button
-              type="button"
-              disabled={savingWordFix}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void handleSubmitWordFix(true)}
-              title="Bookmark & save audio clip now without editing text yet"
-              className="shrink-0 rounded border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/25 disabled:opacity-50"
-            >
-              Flag Only
-            </button>
-            <button
-              type="button"
-              disabled={
-                savingWordFix ||
-                (wordFixTarget.mode === "fix" && !wordFixDraft.trim())
-              }
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void handleSubmitWordFix(false)}
-              className="shrink-0 rounded border border-emerald-400/45 bg-emerald-500/22 px-2 py-0.5 text-[10px] font-medium text-emerald-100 hover:bg-emerald-500/32 disabled:opacity-50"
-            >
-              {savingWordFix
-                ? "Saving..."
-                : wordFixDraft.trim()
-                  ? "Save Fix"
-                  : "Save Flag"}
-            </button>
-          </div>
-        </div>
+        <Suspense fallback={null}>
+          <LazyWordFixComposer
+            target={wordFixTarget}
+            draft={wordFixDraft}
+            saving={savingWordFix}
+            inputRef={wordFixInputRef}
+            onDraftChange={setWordFixDraft}
+            onCancel={() => {
+              setWordFixTarget(null);
+              setWordFixDraft("");
+            }}
+            onSubmit={(flagOnly) => void handleSubmitWordFix(flagOnly)}
+          />
+        </Suspense>
       )}
 
-      {/* Inline Record Mishear Bug Report Composer (writes drop-*-record.json to watcher inbox) */}
+      {/* Inline Record Mishear Bug Report Composer (lazy chunk) */}
       {reportingMishear && (
-        <div
-          data-testid="record-mishear-composer"
-          className="mt-1.5 space-y-1 rounded-lg border border-amber-400/35 bg-amber-500/[0.08] px-2 py-1.5"
-        >
-          <div className="flex items-center gap-1.5">
-            <span className="shrink-0 text-[10px] font-medium text-amber-200/85">
-              Misheard:
-            </span>
-            <input
-              ref={mishearExcerptInputRef}
-              type="text"
-              value={mishearExcerpt ?? ""}
-              disabled={savingMishear}
-              aria-label="Misheard word or phrase"
-              onChange={(e) => setMishearExcerpt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void submitMishearReport();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setReportingMishear(false);
-                  setMishearNote("");
-                  setMishearExcerpt(null);
-                  setMishearError(null);
-                }
-              }}
-              placeholder="Word or phrase that was misheard (optional)"
-              className="min-w-0 flex-1 rounded border border-white/10 bg-slate-950/75 px-1.5 py-0.5 text-[11px] text-amber-100 placeholder:text-slate-500 focus:border-amber-400/50 focus:outline-none"
-            />
-          </div>
-          <div className="flex items-center gap-1.5">
-            <input
-              ref={mishearInputRef}
-              type="text"
-              value={mishearNote}
-              disabled={savingMishear}
-              aria-label="What was actually said"
-              onChange={(e) => setMishearNote(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void submitMishearReport();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setReportingMishear(false);
-                  setMishearNote("");
-                  setMishearExcerpt(null);
-                  setMishearError(null);
-                }
-              }}
-              placeholder="What was actually said? (optional — Enter to save)"
-              className="min-w-0 flex-1 bg-transparent text-[11px] text-white placeholder:text-slate-400 focus:outline-none"
-            />
-            <button
-              type="button"
-              disabled={savingMishear}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                const excerpt = (mishearExcerpt ?? "").trim() || null;
-                setReportingMishear(false);
-                setMishearNote("");
-                setMishearExcerpt(null);
-                setMishearError(null);
-                void api.toggleVoiceFlag({ excerpt }).catch(() => {});
-              }}
-              aria-label="Speak mishear note"
-              title="Tap to speak your mishear note (auto-stops when you finish talking)"
-              className="inline-flex items-center gap-0.5 rounded border border-amber-400/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-100 transition hover:bg-amber-500/25 disabled:opacity-50"
-            >
-              <Mic className="h-2.5 w-2.5" />
-              <span>Speak</span>
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setReportingMishear(false);
-                setMishearNote("");
-                setMishearExcerpt(null);
-                setMishearError(null);
-              }}
-              className="rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-white/10 hover:text-slate-200"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={savingMishear}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void submitMishearReport()}
-              className="rounded border border-amber-400/45 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
-            >
-              {savingMishear ? "Saving..." : "Save"}
-            </button>
-          </div>
-          {mishearError && (
-            <div className="truncate text-[10px] text-rose-300" title={mishearError}>
-              {mishearError}
-            </div>
-          )}
-        </div>
+        <Suspense fallback={null}>
+          <LazyMishearReportComposer
+            excerpt={mishearExcerpt}
+            note={mishearNote}
+            saving={savingMishear}
+            error={mishearError}
+            excerptInputRef={mishearExcerptInputRef}
+            noteInputRef={mishearInputRef}
+            onExcerptChange={setMishearExcerpt}
+            onNoteChange={setMishearNote}
+            onCancel={() => {
+              setReportingMishear(false);
+              setMishearNote("");
+              setMishearExcerpt(null);
+              setMishearError(null);
+            }}
+            onSubmit={() => void submitMishearReport()}
+            onSpeakNote={() => {
+              const excerpt = (mishearExcerpt ?? "").trim() || null;
+              setReportingMishear(false);
+              setMishearNote("");
+              setMishearExcerpt(null);
+              setMishearError(null);
+              void api.toggleVoiceFlag({ excerpt }).catch(() => {});
+            }}
+          />
+        </Suspense>
       )}
 
       {mishearError && !reportingMishear && (
@@ -3122,10 +2769,10 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         </div>
       )}
 
-      {/* Selection / Filter / Hint Strip (fixed h-7 when idle = zero vertical jump; expands cleanly when a phrase is highlighted) */}
+      {/* Selection / Filter / Hint Strip (compact fixed min-h when idle; expands cleanly when a phrase is highlighted) */}
       <div
         ref={phraseBarRef}
-        className={`mt-1.5 flex shrink-0 items-center ${selection ? "" : "h-7"}`}
+        className={`mt-1 flex shrink-0 items-center ${selection ? "" : "min-h-[20px]"}`}
       >
           {selection ? (
             <div className="w-full rounded-lg border border-amber-400/35 bg-slate-900/95 p-1.5">
@@ -3220,52 +2867,54 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   <X className="h-3 w-3" />
                 </button>
               </div>
-              <InlineExcerptActions
-                excerpt={selection.text}
-                autoFocus={false}
-                showCloseButton={false}
-                placeholder="Ask or instruct about this phrase..."
-                onSelectLens={(lens) => {
-                  const target = selection;
-                  setSelection(null);
-                  window.getSelection()?.removeAllRanges();
-                  onInspectPhrase({
-                    segmentId: `${target.segmentId}:phrase:${shortPhraseHash(target.text)}`,
-                    excerpt: target.text,
-                    speaker: target.speaker,
-                    speakerId: target.speakerId ?? null,
-                    speakerLabel: target.speakerLabel ?? null,
-                    speakerColor: target.speakerColor ?? null,
-                    timestamp: target.timestamp,
-                    isPhrase: true,
-                    force: true,
-                    lens,
-                  });
-                }}
-                onAskCustom={(customQuestion) => {
-                  const target = selection;
-                  setSelection(null);
-                  window.getSelection()?.removeAllRanges();
-                  onInspectPhrase({
-                    segmentId: `${target.segmentId}:phrase:${shortPhraseHash(target.text)}`,
-                    excerpt: target.text,
-                    speaker: target.speaker,
-                    speakerId: target.speakerId ?? null,
-                    speakerLabel: target.speakerLabel ?? null,
-                    speakerColor: target.speakerColor ?? null,
-                    timestamp: target.timestamp,
-                    isPhrase: true,
-                    force: true,
-                    lens: "custom",
-                    customQuestion,
-                  });
-                }}
-                onReportMishear={() => handleReportExcerptMishear(selection.text)}
-                onClose={() => {
-                  setSelection(null);
-                  window.getSelection()?.removeAllRanges();
-                }}
-              />
+              <Suspense fallback={null}>
+                <LazyInlineExcerptActions
+                  excerpt={selection.text}
+                  autoFocus={false}
+                  showCloseButton={false}
+                  placeholder="Ask or instruct about this phrase..."
+                  onSelectLens={(lens) => {
+                    const target = selection;
+                    setSelection(null);
+                    window.getSelection()?.removeAllRanges();
+                    onInspectPhrase({
+                      segmentId: `${target.segmentId}:phrase:${shortPhraseHash(target.text)}`,
+                      excerpt: target.text,
+                      speaker: target.speaker,
+                      speakerId: target.speakerId ?? null,
+                      speakerLabel: target.speakerLabel ?? null,
+                      speakerColor: target.speakerColor ?? null,
+                      timestamp: target.timestamp,
+                      isPhrase: true,
+                      force: true,
+                      lens,
+                    });
+                  }}
+                  onAskCustom={(customQuestion) => {
+                    const target = selection;
+                    setSelection(null);
+                    window.getSelection()?.removeAllRanges();
+                    onInspectPhrase({
+                      segmentId: `${target.segmentId}:phrase:${shortPhraseHash(target.text)}`,
+                      excerpt: target.text,
+                      speaker: target.speaker,
+                      speakerId: target.speakerId ?? null,
+                      speakerLabel: target.speakerLabel ?? null,
+                      speakerColor: target.speakerColor ?? null,
+                      timestamp: target.timestamp,
+                      isPhrase: true,
+                      force: true,
+                      lens: "custom",
+                      customQuestion,
+                    });
+                  }}
+                  onReportMishear={() => handleReportExcerptMishear(selection.text)}
+                  onClose={() => {
+                    setSelection(null);
+                    window.getSelection()?.removeAllRanges();
+                  }}
+                />
+              </Suspense>
             </div>
           ) : flagCount > 0 ? (
             <div className="flex w-full items-center justify-between gap-2 text-[10px]">
@@ -3328,88 +2977,37 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           )}
       </div>
 
-      {/* Inline Speaker Rename & Merge Editor (opens on clicking any remote speaker badge) */}
+      {/* Inline Speaker Rename & Merge Editor (lazy chunk) */}
       {editingSpeaker && (
-        <div className="mt-1.5 rounded-lg border border-sky-400/35 bg-slate-900/95 p-1.5 text-[10.5px]">
-          <form
+        <Suspense fallback={null}>
+          <LazySpeakerRenameMergeEditor
+            editingSpeaker={editingSpeaker}
+            remoteSpeakers={remoteSpeakers}
+            speakerNameDraft={speakerNameDraft}
+            speakerSaving={speakerSaving}
+            speakerError={speakerError}
+            onNameDraftChange={setSpeakerNameDraft}
             onSubmit={handleSaveSpeakerName}
-            className="flex items-center gap-1.5"
-          >
-            <span
-              className={`shrink-0 rounded px-1 py-[1px] text-[9px] font-semibold ${remoteBadgeClasses(
-                editingSpeaker.color
-              )}`}
-            >
-              {editingSpeaker.label}
-            </span>
-            <input
-              type="text"
-              autoFocus
-              maxLength={40}
-              value={speakerNameDraft}
-              onChange={(e) => setSpeakerNameDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.stopPropagation();
-                  setEditingSpeaker(null);
-                }
-              }}
-              placeholder="Name speaker (saved for future calls)…"
-              className="min-w-0 flex-1 rounded border border-white/15 bg-slate-950/90 px-1.5 py-0.5 text-[10.5px] text-slate-100 placeholder-slate-500 outline-none focus:border-sky-400/60"
-            />
-            <button
-              type="submit"
-              disabled={speakerSaving || !speakerNameDraft.trim()}
-              className="shrink-0 rounded border border-sky-400/45 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-100 transition hover:bg-sky-500/30 disabled:opacity-40"
-            >
-              Save
-            </button>
-            <button
-              type="button"
-              onClick={() => setEditingSpeaker(null)}
-              aria-label="Close speaker editor"
-              className="rounded p-0.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          </form>
-          {speakerError && (
-            <div className="mt-1 truncate text-[9.5px] text-rose-300" title={speakerError}>
-              {speakerError}
-            </div>
-          )}
-          {remoteSpeakers.filter((s) => s.id !== editingSpeaker.id).length >
-            0 && (
-            <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-white/10 pt-1 text-[9.5px] text-slate-400">
-              <span>Merge into:</span>
-              {remoteSpeakers
-                .filter((s) => s.id !== editingSpeaker.id)
-                .map((other) => (
-                  <button
-                    key={other.id}
-                    type="button"
-                    disabled={speakerSaving}
-                    onClick={() => void handleMergeSpeakerInto(other.id)}
-                    className={`rounded px-1.5 py-[1px] font-semibold transition ${remoteBadgeClasses(
-                      other.color
-                    )}`}
-                    title={`Combine ${editingSpeaker.label} into ${other.label}`}
-                  >
-                    {other.label}
-                  </button>
-                ))}
-            </div>
-          )}
-        </div>
+            onMergeInto={(targetId) => void handleMergeSpeakerInto(targetId)}
+            onClose={() => setEditingSpeaker(null)}
+          />
+        </Suspense>
       )}
 
-      {/* Live Clickable Transcript OR Flagged View (fills available height without ever clipping PromptBar or chat feed below) */}
+      {/* Live Clickable Transcript OR Flagged View (fills dominant HUD height above compact Conversation strip) */}
+      <div
+        className={`relative mt-1 flex min-h-0 flex-col ${
+          expandToFill ? "flex-1" : "h-[180px] min-h-[96px] flex-1"
+        }`}
+      >
       <div
         ref={scrollRef}
         onScroll={handleScroll}
         data-testid="record-transcript-viewport"
-        className={`hud-scroll hud-scroll-stable mt-1.5 space-y-1.5 overflow-y-auto rounded-xl border border-white/8 bg-slate-950/65 px-2.5 py-2 select-text ${
-          expandToFill ? "min-h-0 flex-1" : "h-[220px] min-h-[100px] flex-1"
+        className={`hud-scroll hud-scroll-stable min-h-0 flex-1 overflow-y-auto rounded-xl border border-white/8 bg-slate-950/70 select-text ${
+          viewFilter === "flagged" && flagCount > 0
+            ? "space-y-1.5 px-2 py-1.5"
+            : "divide-y divide-white/[0.045] px-1.5 py-1"
         }`}
       >
         {viewFilter === "flagged" && flagCount > 0 ? (
@@ -3525,25 +3123,27 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   {item.isPhrase ? `“${item.text}”` : item.text}
                 </p>
                 {isFlagExpanded && (
-                  <InlineExcerptActions
-                    excerpt={item.text}
-                    cachedLenses={cachedLensesBySegment?.get(
-                      item.isPhrase
-                        ? `${item.segmentId}:phrase:${shortPhraseHash(item.text)}`
-                        : item.segmentId
-                    )}
-                    isFlagged
-                    onSelectLens={(lens) => runFlaggedAction({ lens })}
-                    onAskCustom={(customQuestion) =>
-                      runFlaggedAction({ customQuestion })
-                    }
-                    onToggleFlag={() => {
-                      setExpandedRowKey(null);
-                      onRemoveFlag(item.id);
-                    }}
-                    onReportMishear={() => handleReportExcerptMishear(item.text)}
-                    onClose={handleCloseExpandedActions}
-                  />
+                  <Suspense fallback={null}>
+                    <LazyInlineExcerptActions
+                      excerpt={item.text}
+                      cachedLenses={cachedLensesBySegment?.get(
+                        item.isPhrase
+                          ? `${item.segmentId}:phrase:${shortPhraseHash(item.text)}`
+                          : item.segmentId
+                      )}
+                      isFlagged
+                      onSelectLens={(lens) => runFlaggedAction({ lens })}
+                      onAskCustom={(customQuestion) =>
+                        runFlaggedAction({ customQuestion })
+                      }
+                      onToggleFlag={() => {
+                        setExpandedRowKey(null);
+                        onRemoveFlag(item.id);
+                      }}
+                      onReportMishear={() => handleReportExcerptMishear(item.text)}
+                      onClose={handleCloseExpandedActions}
+                    />
+                  </Suspense>
                 )}
               </div>
             );
@@ -3556,6 +3156,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           <>
             <FinalizedTranscriptList
               sections={sections}
+              resumeMarkersMs={resumeMarkersMs}
               activeInspectSegmentId={activeInspectSegmentId}
               expandedRowKey={expandedRowKey}
               exploredSegmentIds={exploredSegmentIds}
@@ -3590,15 +3191,15 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   }
                 }}
                 title="Live caption — click for options"
-                className={`group cursor-pointer rounded-lg border px-2.5 py-2 transition-colors ${
+                className={`group cursor-pointer rounded-md border px-2 py-1.5 transition-colors ${
                   expandedRowKey === "interim-system"
                     ? "border-sky-400/45 bg-sky-500/12"
                     : "border-transparent hover:border-white/10 hover:bg-white/[0.04]"
                 }`}
               >
-                <div className="flex min-h-[18px] select-none items-center justify-between gap-2">
+                <div className="flex select-none items-center justify-between gap-2 leading-none">
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="inline-flex max-w-[116px] shrink-0 items-center truncate rounded bg-white/[0.08] px-1.5 py-[1px] text-[9.5px] font-semibold text-slate-300">
+                    <span className="inline-flex max-w-[116px] shrink-0 items-center truncate rounded bg-white/[0.08] px-1.5 py-[1px] text-[9.5px] font-semibold leading-tight text-slate-300">
                       Them
                     </span>
                     <span
@@ -3614,25 +3215,27 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                     }`}
                   />
                 </div>
-                <p className="mt-1 text-[12.5px] leading-[1.55] text-slate-400">
+                <p className="mt-0.5 text-[12px] leading-[1.45] tracking-[-0.005em] text-slate-400">
                   {dedupedSystemInterim}
                 </p>
                 {expandedRowKey === "interim-system" && (
-                  <InlineExcerptActions
-                    excerpt={dedupedSystemInterim}
-                    onSelectLens={(lens) =>
-                      handleRunInterimAction("system", dedupedSystemInterim, { lens })
-                    }
-                    onAskCustom={(customQuestion) =>
-                      handleRunInterimAction("system", dedupedSystemInterim, {
-                        customQuestion,
-                      })
-                    }
-                    onReportMishear={() =>
-                      handleReportExcerptMishear(dedupedSystemInterim)
-                    }
-                    onClose={handleCloseExpandedActions}
-                  />
+                  <Suspense fallback={null}>
+                    <LazyInlineExcerptActions
+                      excerpt={dedupedSystemInterim}
+                      onSelectLens={(lens) =>
+                        handleRunInterimAction("system", dedupedSystemInterim, { lens })
+                      }
+                      onAskCustom={(customQuestion) =>
+                        handleRunInterimAction("system", dedupedSystemInterim, {
+                          customQuestion,
+                        })
+                      }
+                      onReportMishear={() =>
+                        handleReportExcerptMishear(dedupedSystemInterim)
+                      }
+                      onClose={handleCloseExpandedActions}
+                    />
+                  </Suspense>
                 )}
               </div>
             )}
@@ -3652,15 +3255,15 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                   }
                 }}
                 title="Live caption — click for options"
-                className={`group cursor-pointer rounded-lg border px-2.5 py-2 transition-colors ${
+                className={`group cursor-pointer rounded-md border px-2 py-1.5 transition-colors ${
                   expandedRowKey === "interim-user"
                     ? "border-sky-400/45 bg-sky-500/12"
                     : "border-transparent hover:border-white/10 hover:bg-white/[0.04]"
                 }`}
               >
-                <div className="flex min-h-[18px] select-none items-center justify-between gap-2">
+                <div className="flex select-none items-center justify-between gap-2 leading-none">
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="inline-flex max-w-[116px] shrink-0 items-center truncate rounded bg-sky-500/20 px-1.5 py-[1px] text-[9.5px] font-semibold text-sky-300">
+                    <span className="inline-flex max-w-[116px] shrink-0 items-center truncate rounded bg-sky-500/20 px-1.5 py-[1px] text-[9.5px] font-semibold leading-tight text-sky-300">
                       You
                     </span>
                     <span
@@ -3676,52 +3279,72 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
                     }`}
                   />
                 </div>
-                <p className="mt-1 text-[12.5px] leading-[1.55] text-slate-400">
+                <p className="mt-0.5 text-[12px] leading-[1.45] tracking-[-0.005em] text-slate-400">
                   {dedupedUserInterim}
                 </p>
                 {expandedRowKey === "interim-user" && (
-                  <InlineExcerptActions
-                    excerpt={dedupedUserInterim}
-                    onSelectLens={(lens) =>
-                      handleRunInterimAction("user", dedupedUserInterim, { lens })
-                    }
-                    onAskCustom={(customQuestion) =>
-                      handleRunInterimAction("user", dedupedUserInterim, {
-                        customQuestion,
-                      })
-                    }
-                    onReportMishear={() =>
-                      handleReportExcerptMishear(dedupedUserInterim)
-                    }
-                    onClose={handleCloseExpandedActions}
-                  />
+                  <Suspense fallback={null}>
+                    <LazyInlineExcerptActions
+                      excerpt={dedupedUserInterim}
+                      onSelectLens={(lens) =>
+                        handleRunInterimAction("user", dedupedUserInterim, { lens })
+                      }
+                      onAskCustom={(customQuestion) =>
+                        handleRunInterimAction("user", dedupedUserInterim, {
+                          customQuestion,
+                        })
+                      }
+                      onReportMishear={() =>
+                        handleReportExcerptMishear(dedupedUserInterim)
+                      }
+                      onClose={handleCloseExpandedActions}
+                    />
+                  </Suspense>
                 )}
               </div>
             )}
             <div
               ref={liveFloorSpacerRef}
               aria-hidden="true"
-              className="!mt-0 shrink-0"
+              className="!mt-0 !border-t-0 shrink-0"
             />
           </>
+        )}
+      </div>
+      {scrolledUp &&
+        viewFilter === "all" &&
+        (sections.length > 0 || Boolean(interimSystem.trim() || interimUser.trim())) && (
+          <button
+            type="button"
+            data-testid="transcript-jump-to-latest"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={snapToBottom}
+            aria-label="Jump to latest transcript"
+            className="absolute bottom-2.5 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-sky-400/40 bg-slate-900/90 px-2.5 py-1 text-[10.5px] font-medium text-sky-100 shadow-lg shadow-black/40 backdrop-blur-md transition hover:border-sky-300/60 hover:bg-slate-800/95"
+          >
+            <ArrowDown className="h-3 w-3 text-sky-300" />
+            <span>Latest</span>
+          </button>
         )}
       </div>
 
       {/* Contextual flagged-excerpts breakdown button (only shown when excerpts are flagged) */}
       {flagCount > 0 && (
-        <div className="mt-2 flex shrink-0">
+        <div className="mt-1.5 flex shrink-0">
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => onAsk("flagged")}
             disabled={isStreaming}
-            className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/18 px-2 py-1.5 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/28 disabled:opacity-50"
+            className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/18 px-2 py-1 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/28 disabled:opacity-50"
             title="Break down all flagged lines and phrases in context"
           >
             <Flag className="h-3 w-3 fill-amber-400/35 text-amber-300" />
             <span className="truncate">Flagged ({flagCount})</span>
           </button>
         </div>
+      )}
+        </>
       )}
     </div>
     </CustomTranscriptActionsContext.Provider>

@@ -14,8 +14,9 @@
 //!    `"Speaker N"` labels (never overwriting manual renames or saved voiceprint matches), skips
 //!    multi-speaker overlaps and self-names, and prevents duplicate name collisions across clusters.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use image::{imageops, ImageBuffer, Rgb};
 use serde::Deserialize;
@@ -50,6 +51,41 @@ pub enum ActiveSpeakerSource {
     ZoomAccessibility,
     ZoomVisualBorderOcr,
     ZoomVisualFloatingOcr,
+    MeetingAccessibility,
+    MeetingVisualBorderOcr,
+    MeetingRosterElimination,
+}
+
+/// Meeting application family used to choose AX parsing rules and active-speaker highlight palette.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MeetingAppKind {
+    Zoom,
+    GoogleMeet,
+    MicrosoftTeams,
+    SlackHuddle,
+    Discord,
+    Webex,
+    FaceTime,
+    #[default]
+    Other,
+}
+
+/// Active-speaker border color palette for visual tile-border localization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighlightPalette {
+    ZoomGreen,
+    MeetBlue,
+    TeamsPurple,
+}
+
+/// Snapshot of active-speaker & participant roster signals extracted from a meeting window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MeetingUiSnapshot {
+    pub app: MeetingAppKind,
+    pub active_speaker: Option<DetectedActiveSpeaker>,
+    pub roster: Vec<String>,
+    pub declared_participant_count: Option<usize>,
+    pub detected_self_name: Option<String>,
 }
 
 /// A single active-speaker observation from Zoom UI.
@@ -99,6 +135,178 @@ pub fn is_zoom_meeting_window_title(title: &str) -> bool {
 /// works in another app.
 pub fn is_zoom_floating_window_title(title: &str) -> bool {
     title.to_lowercase().contains("zoom floating video")
+}
+
+/// Classifies an OS window into a known meeting app if it looks like an active call/meeting.
+pub fn classify_meeting_window(win: &ZoomWindowInfo) -> Option<MeetingAppKind> {
+    if win.width < 120.0 || win.height < 45.0 {
+        return None;
+    }
+    let owner = win.owner_name.trim().to_lowercase();
+    let title = win.title.trim().to_lowercase();
+
+    if owner.contains("zoom") {
+        return is_zoom_meeting_window_title(&win.title).then_some(MeetingAppKind::Zoom);
+    }
+    if owner.contains("facetime") {
+        return (!title.is_empty()).then_some(MeetingAppKind::FaceTime);
+    }
+    if owner.contains("teams") {
+        if title.is_empty() || title == "microsoft teams" {
+            return None;
+        }
+        return Some(MeetingAppKind::MicrosoftTeams);
+    }
+    if owner.contains("webex") || owner.contains("cisco") {
+        if title.contains("meeting") || title.contains("webex") || title.contains("call") {
+            return Some(MeetingAppKind::Webex);
+        }
+        return None;
+    }
+    if owner.contains("slack") {
+        if title.contains("huddle") || title.contains("slack call") {
+            return Some(MeetingAppKind::SlackHuddle);
+        }
+        return None;
+    }
+    if owner.contains("discord") {
+        return Some(MeetingAppKind::Discord);
+    }
+
+    let is_browser = owner.contains("chrome")
+        || owner.contains("safari")
+        || owner.contains("arc")
+        || owner.contains("brave")
+        || owner.contains("edge")
+        || owner.contains("firefox")
+        || owner.contains("dia")
+        || owner.contains("zen")
+        || owner.contains("opera");
+    if is_browser {
+        if title.contains("meet - ")
+            || title.contains("google meet")
+            || title.contains("meet.google.com")
+        {
+            return Some(MeetingAppKind::GoogleMeet);
+        }
+        if title.contains("microsoft teams") || title.ends_with("| teams") {
+            return Some(MeetingAppKind::MicrosoftTeams);
+        }
+        if title.contains("slack huddle") {
+            return Some(MeetingAppKind::SlackHuddle);
+        }
+        if title.contains("webex") && title.contains("meeting") {
+            return Some(MeetingAppKind::Webex);
+        }
+        if title.contains("whereby") || title.contains("gather") || title.contains("around") {
+            return Some(MeetingAppKind::Other);
+        }
+    }
+
+    if title.contains("zoom meeting") || title.contains("zoom webinar") {
+        return Some(MeetingAppKind::Zoom);
+    }
+    if title.contains("huddle") || owner.contains("tuple") || owner.contains("gather") {
+        return Some(MeetingAppKind::Other);
+    }
+    None
+}
+
+/// Selects and ranks active meeting windows across all supported meeting apps.
+pub fn select_meeting_windows<'a>(
+    windows: &'a [ZoomWindowInfo],
+    preferred_app_hint: Option<&str>,
+) -> Vec<(MeetingAppKind, &'a ZoomWindowInfo)> {
+    let hint_low = preferred_app_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+
+    let mut matches: Vec<(MeetingAppKind, &ZoomWindowInfo)> = windows
+        .iter()
+        .filter_map(|w| classify_meeting_window(w).map(|kind| (kind, w)))
+        .collect();
+
+    matches.sort_by_key(|(kind, w)| {
+        let hint_boost = hint_low
+            .as_deref()
+            .map(|h| {
+                let owner = w.owner_name.to_lowercase();
+                let title = w.title.to_lowercase();
+                if owner.contains(h) || title.contains(h) {
+                    0i32
+                } else {
+                    1i32
+                }
+            })
+            .unwrap_or(0);
+        let is_floating = *kind == MeetingAppKind::Zoom && is_zoom_floating_window_title(&w.title);
+        let is_main_meeting = *kind != MeetingAppKind::Other && !is_floating;
+        let rank = match (w.onscreen, is_main_meeting, is_floating) {
+            (true, true, _) => 0,
+            (true, _, true) => 1,
+            (true, false, false) => 2,
+            (false, true, _) => 3,
+            (false, _, true) => 4,
+            (false, false, false) => 5,
+        };
+        (hint_boost, rank, -(w.width as i64 * w.height as i64))
+    });
+    matches
+}
+
+/// Cached local OS user full name (e.g. `"Howard Huang"`) used to exclude self-names from
+/// remote speaker attribution across all meeting apps.
+pub fn detect_local_os_user_full_name() -> Option<&'static str> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            #[cfg(unix)]
+            {
+                if let Ok(out) = std::process::Command::new("id").arg("-F").output() {
+                    if out.status.success() {
+                        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if let Some(cleaned) = clean_speaker_name(&raw, None) {
+                            return Some(cleaned);
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+/// Extracts the local user's display name from meeting AX strings when exposed
+/// (e.g. `"Zoom, Howard Huang, In a calendar event..."` or `"Howard Huang (You)"`).
+pub fn extract_local_user_name_from_ax(windows: &[AxWindowTexts]) -> Option<String> {
+    for win in windows {
+        for raw in &win.texts {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Zoom Workplace header: "Zoom, Howard Huang, In a calendar event, Pro account"
+            if let Some(rest) = strip_ascii_prefix_ci(trimmed, "zoom,") {
+                if let Some(first_part) = rest.split(',').next() {
+                    if let Some(name) = clean_speaker_name(first_part, None) {
+                        return Some(name);
+                    }
+                }
+            }
+            // Google Meet / Teams / Slack / Zoom self badges: "Howard Huang (You)" / "Howard Huang (Me)"
+            let lower = trimmed.to_lowercase();
+            for marker in [" (you)", " (me)", "(you)", "(me)"] {
+                if let Some(idx) = lower.find(marker) {
+                    let candidate = trimmed[..idx].trim();
+                    if let Some(name) = clean_speaker_name(candidate, None) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Picks the best Zoom meeting windows to probe, prioritizing onscreen meeting / floating windows.
@@ -212,24 +420,41 @@ pub fn clean_speaker_name(raw: &str, local_user_name: Option<&str>) -> Option<St
     }
 
     // Iteratively strip trailing "is talking ..." / "is speaking ..." and AX status clauses
-    // (", Audio unmuted", ", Video on", etc.) regardless of the order Zoom stacks them.
+    // (", Audio unmuted", ", Video on", ", microphone on", etc.) regardless of order.
     loop {
         let mut stripped = false;
         for suffix in [
+            "is currently speaking",
             "is talking...",
             "is talking ...",
             "is talking",
             "is speaking...",
             "is speaking ...",
             "is speaking",
+            "(speaking)",
+            ", currently speaking",
+            ", speaking",
+            ", talking",
             ", computer audio unmuted",
             ", computer audio muted",
             ", audio unmuted",
             ", audio muted",
+            ", microphone on",
+            ", microphone off",
+            ", mic on",
+            ", mic off",
+            ", unmuted",
+            ", muted",
+            ", audio on",
+            ", audio off",
             ", video on",
             ", video off",
             ", video started",
             ", video stopped",
+            ", camera on",
+            ", camera off",
+            ", in huddle",
+            ", in call",
         ] {
             if let Some(head) = strip_ascii_suffix_ci(&s, suffix) {
                 s = head.trim().to_string();
@@ -247,6 +472,9 @@ pub fn clean_speaker_name(raw: &str, local_user_name: Option<&str>) -> Option<St
     if lower_before_parens.contains("(me)")
         || lower_before_parens.contains(", me)")
         || lower_before_parens.contains("(me,")
+        || lower_before_parens.contains("(you)")
+        || lower_before_parens.contains(", you)")
+        || lower_before_parens.contains("(you,")
     {
         return None;
     }
@@ -342,12 +570,232 @@ pub fn is_generic_speaker_label(label: &str) -> bool {
     false
 }
 
+fn parse_declared_participant_count(text: &str) -> Option<usize> {
+    let lower = text.to_lowercase();
+    for marker in [
+        "participants",
+        "participant",
+        "people",
+        "in call",
+        "in this huddle",
+        "in huddle",
+    ] {
+        for (idx, _) in lower.match_indices(marker) {
+            let before = lower[..idx].trim_end();
+            let num_token = before
+                .rsplit(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            if let Ok(n) = num_token.parse::<usize>() {
+                if (1..=500).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_explicit_talking_ax_line(lower: &str) -> bool {
+    lower.starts_with("talking:")
+        || lower.starts_with("speaking:")
+        || lower.starts_with("active speaker:")
+        || lower.ends_with("is talking")
+        || lower.ends_with("is talking...")
+        || lower.ends_with("is talking ...")
+        || lower.ends_with("is speaking")
+        || lower.ends_with("is speaking...")
+        || lower.ends_with("is speaking ...")
+        || lower.ends_with("is currently speaking")
+        || lower.ends_with("(speaking)")
+        || lower.ends_with(", speaking")
+        || lower.ends_with(", currently speaking")
+        || lower.contains(" is talking,")
+        || lower.contains(" is speaking,")
+}
+
+fn is_participant_status_ax_line(lower: &str) -> bool {
+    lower.contains(", computer audio unmuted")
+        || lower.contains(", computer audio muted")
+        || lower.contains(", audio unmuted")
+        || lower.contains(", audio muted")
+        || lower.ends_with(", microphone on")
+        || lower.ends_with(", microphone off")
+        || lower.ends_with(", unmuted")
+        || lower.ends_with(", muted")
+        || lower.ends_with(", audio on")
+        || lower.ends_with(", audio off")
+        || lower.ends_with(", in huddle")
+        || lower.ends_with(", in call")
+}
+
+/// Cross-app Tier 1: Extracts active speaker, remote participant roster, participant count, and
+/// self-name from any meeting app's macOS Accessibility tree (Zoom, Google Meet, Microsoft Teams,
+/// Slack Huddles, Discord, Webex, FaceTime).
+///
+/// Recognizes:
+/// 1. Explicit active-speaker labels across all apps (`"Talking: <Name>"`, `"<Name> is speaking"`,
+///    `"<Name>, speaking"`, `"<Name> (speaking)"`).
+/// 2. Modern **Zoom Workplace Speaker View** (`"View options, Speaker"` or slot-0 unmuted
+///    participant duplicated in the thumbnail strip).
+/// 3. **1:1 Roster Elimination** when we have positive proof there are only 2 total participants
+///    (self + 1 remote person), working even when no active-speaker badge is exposed.
+pub fn extract_meeting_snapshot_from_ax(
+    app: MeetingAppKind,
+    windows: &[AxWindowTexts],
+    explicit_local_user_name: Option<&str>,
+) -> MeetingUiSnapshot {
+    let detected_self_name = extract_local_user_name_from_ax(windows);
+    let effective_local = explicit_local_user_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(detected_self_name.as_deref());
+
+    let mut explicit_names: Vec<String> = Vec::new();
+    let mut explicit_seen: HashSet<String> = HashSet::new();
+    let mut roster: Vec<String> = Vec::new();
+    let mut roster_seen: HashSet<String> = HashSet::new();
+    let mut declared_participant_count: Option<usize> = None;
+    let mut zoom_speaker_view_active_candidate: Option<String> = None;
+    let mut saw_self_in_participants = false;
+
+    for win in windows {
+        if app == MeetingAppKind::Zoom
+            && !win.title.trim().is_empty()
+            && !is_zoom_meeting_window_title(&win.title)
+        {
+            continue;
+        }
+
+        let has_zoom_speaker_view_marker = win
+            .texts
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case("view options, speaker"));
+        // Track (cleaned_name, is_unmuted, has_video_clause) for Zoom participant lines in window order.
+        let mut zoom_status_lines: Vec<(String, bool, bool)> = Vec::new();
+
+        for raw in &win.texts {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+
+            if declared_participant_count.is_none() {
+                if let Some(count) = parse_declared_participant_count(trimmed) {
+                    declared_participant_count = Some(count);
+                }
+            }
+
+            if is_explicit_talking_ax_line(&lower) {
+                if let Some(name) = clean_speaker_name(trimmed, effective_local) {
+                    let key = name.to_lowercase();
+                    if explicit_seen.insert(key) {
+                        explicit_names.push(name);
+                    }
+                }
+                continue;
+            }
+
+            if is_participant_status_ax_line(&lower) {
+                let is_muted = lower.contains("audio muted")
+                    || lower.ends_with(", muted")
+                    || lower.ends_with(", microphone off")
+                    || lower.ends_with(", audio off");
+                let has_video_clause =
+                    lower.contains(", video on") || lower.contains(", video off");
+
+                if let Some(raw_name) = clean_speaker_name(trimmed, None) {
+                    let is_self = effective_local
+                        .map(|loc| raw_name.eq_ignore_ascii_case(loc))
+                        .unwrap_or(false);
+                    if is_self {
+                        saw_self_in_participants = true;
+                    } else {
+                        let key = raw_name.to_lowercase();
+                        if roster_seen.insert(key) {
+                            roster.push(raw_name.clone());
+                        }
+                    }
+                    if app == MeetingAppKind::Zoom {
+                        zoom_status_lines.push((raw_name, !is_muted, has_video_clause));
+                    }
+                }
+            }
+        }
+
+        // Modern Zoom Workplace Speaker View puts the active speaker FIRST in AX order
+        // ("<Name>, Computer audio unmuted", without ", Video on") and repeats them inside the
+        // thumbnail strip ("<Name>, Computer audio unmuted, Video on").
+        if app == MeetingAppKind::Zoom
+            && zoom_speaker_view_active_candidate.is_none()
+            && zoom_status_lines.len() >= 2
+        {
+            let (first_name, first_unmuted, first_has_video) = &zoom_status_lines[0];
+            let duplicated_in_strip = zoom_status_lines[1..]
+                .iter()
+                .any(|(n, _, _)| n.eq_ignore_ascii_case(first_name));
+            let is_speaker_view_stage =
+                duplicated_in_strip && (has_zoom_speaker_view_marker || !*first_has_video);
+            if *first_unmuted && is_speaker_view_stage {
+                let is_self = effective_local
+                    .map(|loc| first_name.eq_ignore_ascii_case(loc))
+                    .unwrap_or(false);
+                if !is_self {
+                    zoom_speaker_view_active_candidate = Some(first_name.clone());
+                }
+            }
+        }
+    }
+
+    let ax_source = if app == MeetingAppKind::Zoom {
+        ActiveSpeakerSource::ZoomAccessibility
+    } else {
+        ActiveSpeakerSource::MeetingAccessibility
+    };
+
+    let active_speaker = if explicit_names.len() == 1 {
+        Some(DetectedActiveSpeaker {
+            name: explicit_names.remove(0),
+            source: ax_source,
+            confidence: 0.95,
+        })
+    } else if explicit_names.len() > 1 {
+        // Multiple participants explicitly marked talking simultaneously => ambiguous overlap.
+        None
+    } else if let Some(name) = zoom_speaker_view_active_candidate {
+        Some(DetectedActiveSpeaker {
+            name,
+            source: ActiveSpeakerSource::ZoomAccessibility,
+            confidence: 0.90,
+        })
+    } else if roster.len() == 1
+        && (declared_participant_count == Some(2)
+            || (saw_self_in_participants && declared_participant_count.is_none()))
+    {
+        // Verified 1:1 call (self + 1 remote participant) => unambiguous without active-speaker UI.
+        Some(DetectedActiveSpeaker {
+            name: roster[0].clone(),
+            source: ActiveSpeakerSource::MeetingRosterElimination,
+            confidence: 0.88,
+        })
+    } else {
+        None
+    };
+
+    MeetingUiSnapshot {
+        app,
+        active_speaker,
+        roster,
+        declared_participant_count,
+        detected_self_name,
+    }
+}
+
 /// Tier 1: Extracts an unambiguous active remote speaker from Zoom's macOS Accessibility windows.
 ///
-/// Recognizes Zoom's native accessibility labels:
-/// - `"Talking: <Name>"` (`LN_Accessibility_Active_Speaker_Name_69648`)
-/// - `"<Name> is talking ..."`
-/// - `"Speaking: <Name>"`
+/// Recognizes both Zoom's native `"Talking: <Name>"` / `"<Name> is talking ..."` elements and
+/// Zoom Workplace's Speaker View slot-0 + duplicated-tile layout.
 ///
 /// Returns `None` if no active speaker is reported or if multiple different remote speakers are
 /// simultaneously marked as talking.
@@ -355,48 +803,7 @@ pub fn extract_active_speaker_from_ax(
     windows: &[AxWindowTexts],
     local_user_name: Option<&str>,
 ) -> Option<DetectedActiveSpeaker> {
-    let mut found_names: Vec<String> = Vec::new();
-    let mut seen_lower: HashSet<String> = HashSet::new();
-
-    for win in windows {
-        if !win.title.trim().is_empty() && !is_zoom_meeting_window_title(&win.title) {
-            continue;
-        }
-        for raw in &win.texts {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_lowercase();
-            let explicit_talking = lower.starts_with("talking:")
-                || lower.starts_with("speaking:")
-                || lower.ends_with("is talking")
-                || lower.ends_with("is talking...")
-                || lower.ends_with("is talking ...")
-                || lower.ends_with("is speaking")
-                || lower.ends_with("is speaking...")
-                || lower.ends_with("is speaking ...");
-            if !explicit_talking {
-                continue;
-            }
-            if let Some(name) = clean_speaker_name(trimmed, local_user_name) {
-                let key = name.to_lowercase();
-                if seen_lower.insert(key) {
-                    found_names.push(name);
-                }
-            }
-        }
-    }
-
-    if found_names.len() == 1 {
-        Some(DetectedActiveSpeaker {
-            name: found_names.remove(0),
-            source: ActiveSpeakerSource::ZoomAccessibility,
-            confidence: 0.95,
-        })
-    } else {
-        None
-    }
+    extract_meeting_snapshot_from_ax(MeetingAppKind::Zoom, windows, local_user_name).active_speaker
 }
 
 /// Returns `true` if `(r, g, b)` matches Zoom's bright green / yellow-green active-speaker border.
@@ -421,6 +828,43 @@ pub fn is_zoom_active_green(r: u8, g: u8, b: u8) -> bool {
     classic_green || lime_green
 }
 
+/// Returns `true` if `(r, g, b)` matches Google Meet's bright blue active-speaker tile border
+/// (`#669DF6`, `#8AB4F8`, `#4285F4`, `#1A73E8`).
+#[inline]
+pub fn is_meet_active_blue(r: u8, g: u8, b: u8) -> bool {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    if max_c.saturating_sub(min_c) < 55 {
+        return false;
+    }
+    b >= 195 && b >= r.saturating_add(40) && b >= g.saturating_add(15) && r <= 165
+}
+
+/// Returns `true` if `(r, g, b)` matches Microsoft Teams' purple/indigo active-speaker tile border
+/// (`#6264A7`, `#7B83EB`, `#5B5FC7`, `#7F85F5`).
+#[inline]
+pub fn is_teams_active_purple(r: u8, g: u8, b: u8) -> bool {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    if max_c.saturating_sub(min_c) < 45 {
+        return false;
+    }
+    b >= 150
+        && r >= 80
+        && b >= g.saturating_add(25)
+        && b >= r.saturating_add(15)
+        && b.saturating_sub(r) <= 125
+}
+
+#[inline]
+fn pixel_matches_palette(palette: HighlightPalette, r: u8, g: u8, b: u8) -> bool {
+    match palette {
+        HighlightPalette::ZoomGreen => is_zoom_active_green(r, g, b),
+        HighlightPalette::MeetBlue => is_meet_active_blue(r, g, b),
+        HighlightPalette::TeamsPurple => is_teams_active_purple(r, g, b),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct HRun {
     y: u32,
@@ -434,13 +878,14 @@ struct HRun {
 /// coverage so tiny green UI icons (like the encryption shield or mic icon) are ignored, while
 /// rounded corners or a name pill overlapping the bottom-left border are tolerated.
 pub fn detect_zoom_green_speaker_tiles(rgb: &[u8], width: u32, height: u32) -> Vec<TileRect> {
-    detect_zoom_green_speaker_tiles_strided(
+    detect_meeting_highlight_tiles_strided(
         rgb,
         width,
         height,
         3,
         (width as usize).saturating_mul(3),
         false,
+        HighlightPalette::ZoomGreen,
     )
 }
 
@@ -454,6 +899,28 @@ pub fn detect_zoom_green_speaker_tiles_strided(
     bpp: usize,
     row_stride: usize,
     is_bgra: bool,
+) -> Vec<TileRect> {
+    detect_meeting_highlight_tiles_strided(
+        pixels,
+        width,
+        height,
+        bpp,
+        row_stride,
+        is_bgra,
+        HighlightPalette::ZoomGreen,
+    )
+}
+
+/// Cross-app strided active-speaker border detector supporting Zoom green, Google Meet blue,
+/// and Microsoft Teams purple borders (including compact Speaker-View top-strip thumbnails).
+pub fn detect_meeting_highlight_tiles_strided(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bpp: usize,
+    row_stride: usize,
+    is_bgra: bool,
+    palette: HighlightPalette,
 ) -> Vec<TileRect> {
     let w = width as usize;
     let h = height as usize;
@@ -474,16 +941,26 @@ pub fn detect_zoom_green_speaker_tiles_strided(
     }
 
     let (r_off, g_off, b_off) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
-    let min_tile_w = (width / 10).max(90);
-    let min_tile_h = (height / 10).max(50);
+    // Sized to catch compact top-strip Speaker View thumbnails (~120x68px on a 1280x800 frame)
+    // while still rejecting small status badges and encryption shield icons.
+    let min_tile_w = (width / 14).max(80);
+    let min_tile_h = (height / 18).max(40);
 
     #[inline(always)]
-    fn pixel_is_green(row: &[u8], x: usize, bpp: usize, r_off: usize, g_off: usize, b_off: usize) -> bool {
+    fn pixel_is_highlight(
+        row: &[u8],
+        x: usize,
+        bpp: usize,
+        r_off: usize,
+        g_off: usize,
+        b_off: usize,
+        palette: HighlightPalette,
+    ) -> bool {
         let off = x * bpp;
-        is_zoom_active_green(row[off + r_off], row[off + g_off], row[off + b_off])
+        pixel_matches_palette(palette, row[off + r_off], row[off + g_off], row[off + b_off])
     }
 
-    // 1. Find horizontal green runs directly from strided pixels (allowing small 3px gaps
+    // 1. Find horizontal highlight runs directly from strided pixels (allowing small 3px gaps
     //    for anti-aliasing / rounded corners).
     let mut raw_runs: Vec<HRun> = Vec::new();
     for y in 0..height {
@@ -491,16 +968,16 @@ pub fn detect_zoom_green_speaker_tiles_strided(
         let row = &pixels[row_start..row_start + min_row];
         let mut x = 0u32;
         while x < width {
-            if !pixel_is_green(row, x as usize, bpp, r_off, g_off, b_off) {
+            if !pixel_is_highlight(row, x as usize, bpp, r_off, g_off, b_off, palette) {
                 x += 1;
                 continue;
             }
             let start = x;
-            let mut last_green = x;
+            let mut last_hit = x;
             let mut gap = 0u32;
             while x < width {
-                if pixel_is_green(row, x as usize, bpp, r_off, g_off, b_off) {
-                    last_green = x;
+                if pixel_is_highlight(row, x as usize, bpp, r_off, g_off, b_off, palette) {
+                    last_hit = x;
                     gap = 0;
                 } else {
                     gap += 1;
@@ -510,12 +987,12 @@ pub fn detect_zoom_green_speaker_tiles_strided(
                 }
                 x += 1;
             }
-            let run_w = last_green.saturating_sub(start) + 1;
+            let run_w = last_hit.saturating_sub(start) + 1;
             if run_w >= min_tile_w {
                 raw_runs.push(HRun {
                     y,
                     x0: start,
-                    x1: last_green,
+                    x1: last_hit,
                 });
             }
         }
@@ -525,7 +1002,7 @@ pub fn detect_zoom_green_speaker_tiles_strided(
         return Vec::new();
     }
 
-    // 2. Collapse vertically adjacent thick border lines (e.g. a 4px-thick green stroke) into one
+    // 2. Collapse vertically adjacent thick border lines (e.g. a 4px-thick stroke) into one
     //    representative horizontal edge (keeping the widest span).
     let mut edges: Vec<HRun> = Vec::new();
     for run in raw_runs {
@@ -541,7 +1018,7 @@ pub fn detect_zoom_green_speaker_tiles_strided(
         }
     }
 
-    // Helper: fraction of rows in [y0..=y1] that have a green pixel within [x-band .. x+band].
+    // Helper: fraction of rows in [y0..=y1] that have a highlight pixel within [x-band .. x+band].
     let vert_coverage = |x_center: u32, y0: u32, y1: u32| -> f32 {
         let total = y1.saturating_sub(y0) + 1;
         if total == 0 {
@@ -553,7 +1030,9 @@ pub fn detect_zoom_green_speaker_tiles_strided(
         for y in y0..=y1 {
             let row_start = (y as usize) * row_stride;
             let row = &pixels[row_start..row_start + min_row];
-            if (x_lo..=x_hi).any(|xx| pixel_is_green(row, xx, bpp, r_off, g_off, b_off)) {
+            if (x_lo..=x_hi)
+                .any(|xx| pixel_is_highlight(row, xx, bpp, r_off, g_off, b_off, palette))
+            {
                 hits += 1;
             }
         }
@@ -774,8 +1253,46 @@ pub fn extract_speaker_from_strided_frame<F>(
 where
     F: Fn(&[u8]) -> Option<String>,
 {
-    let tiles =
-        detect_zoom_green_speaker_tiles_strided(pixels, width, height, bpp, row_stride, is_bgra);
+    extract_meeting_speaker_from_strided_frame(
+        pixels,
+        width,
+        height,
+        bpp,
+        row_stride,
+        is_bgra,
+        MeetingAppKind::Zoom,
+        is_floating_window,
+        local_user_name,
+        ocr_fn,
+    )
+}
+
+/// Cross-app strided visual active-speaker extractor using app-appropriate highlight border colors
+/// (Zoom green, Google Meet blue, Microsoft Teams purple) + bottom-left name-pill OCR.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_meeting_speaker_from_strided_frame<F>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bpp: usize,
+    row_stride: usize,
+    is_bgra: bool,
+    app: MeetingAppKind,
+    is_floating_window: bool,
+    local_user_name: Option<&str>,
+    ocr_fn: F,
+) -> Option<DetectedActiveSpeaker>
+where
+    F: Fn(&[u8]) -> Option<String>,
+{
+    let palette = match app {
+        MeetingAppKind::GoogleMeet => HighlightPalette::MeetBlue,
+        MeetingAppKind::MicrosoftTeams => HighlightPalette::TeamsPurple,
+        _ => HighlightPalette::ZoomGreen,
+    };
+    let tiles = detect_meeting_highlight_tiles_strided(
+        pixels, width, height, bpp, row_stride, is_bgra, palette,
+    );
     if tiles.len() == 1 {
         let (pill_rgb, pw, ph) =
             crop_name_pill_strided(pixels, width, height, bpp, row_stride, is_bgra, tiles[0])?;
@@ -790,9 +1307,14 @@ where
         }
         // Prefer the last valid line (name pill sits at the very bottom of the tile).
         let name = candidates.pop()?;
+        let source = if app == MeetingAppKind::Zoom {
+            ActiveSpeakerSource::ZoomVisualBorderOcr
+        } else {
+            ActiveSpeakerSource::MeetingVisualBorderOcr
+        };
         return Some(DetectedActiveSpeaker {
             name,
-            source: ActiveSpeakerSource::ZoomVisualBorderOcr,
+            source,
             confidence: 0.85,
         });
     }
@@ -899,12 +1421,16 @@ impl MeetingSpeakerAutoLabeler {
             .unwrap_or(0);
 
         let ready = match detected.source {
-            ActiveSpeakerSource::ZoomAccessibility => {
+            ActiveSpeakerSource::ZoomAccessibility | ActiveSpeakerSource::MeetingAccessibility => {
                 (count >= 1 && rival_votes == 0 && turn_dur_secs >= 1.0)
                     || count >= rival_votes.saturating_add(2)
             }
+            ActiveSpeakerSource::MeetingRosterElimination => {
+                count >= 1 && rival_votes == 0 && turn_dur_secs >= 0.8
+            }
             ActiveSpeakerSource::ZoomVisualBorderOcr
-            | ActiveSpeakerSource::ZoomVisualFloatingOcr => {
+            | ActiveSpeakerSource::ZoomVisualFloatingOcr
+            | ActiveSpeakerSource::MeetingVisualBorderOcr => {
                 (count >= 2 && count > rival_votes)
                     || (count == 1
                         && rival_votes == 0
@@ -921,6 +1447,193 @@ impl MeetingSpeakerAutoLabeler {
             None
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct TimelineSample {
+    ts_ms: u64,
+    speaker: Option<DetectedActiveSpeaker>,
+}
+
+const MAX_TIMELINE_SAMPLES: usize = 64;
+
+/// Bounded timestamped ring of background active-speaker observations (~4 KB RAM, <5 µs lookup)
+/// so finalized diarized turns correlate against who was actually speaking *during* `[start_ms, end_ms]`
+/// rather than probing once after the trailing silence boundary.
+#[derive(Debug, Default)]
+pub struct MeetingSpeakerTimeline {
+    samples: VecDeque<TimelineSample>,
+    last_self_name: Option<String>,
+}
+
+impl MeetingSpeakerTimeline {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.last_self_name = None;
+    }
+
+    pub fn cached_self_name(&self) -> Option<&str> {
+        self.last_self_name.as_deref()
+    }
+
+    pub fn record(&mut self, ts_ms: u64, snapshot: MeetingUiSnapshot) {
+        if let Some(self_name) = snapshot.detected_self_name {
+            self.last_self_name = Some(self_name);
+        }
+        self.samples.push_back(TimelineSample {
+            ts_ms,
+            speaker: snapshot.active_speaker,
+        });
+        while self.samples.len() > MAX_TIMELINE_SAMPLES {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Resolves the dominant active speaker across `[start_ms, end_ms]` (monotonic ms).
+    /// Returns `None` if there is no clear majority (>= 60% weighted score) or no recent samples.
+    pub fn dominant_speaker_for_window(
+        &self,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Option<DetectedActiveSpeaker> {
+        let win_lo = start_ms.saturating_sub(600);
+        let win_hi = end_ms.saturating_add(300);
+        let mid = start_ms.saturating_add(end_ms) / 2;
+
+        // key -> (total_weight, best_sample_distance, best_detected)
+        let mut tallies: HashMap<String, (f32, u64, DetectedActiveSpeaker)> = HashMap::new();
+        let mut total_weight = 0.0f32;
+
+        for s in &self.samples {
+            if s.ts_ms < win_lo || s.ts_ms > win_hi {
+                continue;
+            }
+            let Some(ref det) = s.speaker else {
+                continue;
+            };
+            let key = det.name.to_lowercase();
+            let dist = s.ts_ms.abs_diff(mid);
+            // Slightly weight samples closer to the middle of the spoken turn higher.
+            let proximity = 1.0 / (1.0 + (dist as f32 / 3000.0));
+            let w = det.confidence.max(0.5) * proximity;
+            total_weight += w;
+            let entry = tallies
+                .entry(key)
+                .or_insert_with(|| (0.0, dist, det.clone()));
+            entry.0 += w;
+            if dist < entry.1 || det.confidence > entry.2.confidence {
+                entry.1 = dist;
+                entry.2 = det.clone();
+            }
+        }
+
+        if total_weight > 0.0 {
+            let mut best: Option<(f32, DetectedActiveSpeaker)> = None;
+            for (_, (w, _, det)) in tallies {
+                if best.as_ref().map(|(bw, _)| w > *bw).unwrap_or(true) {
+                    best = Some((w, det));
+                }
+            }
+            if let Some((best_w, det)) = best {
+                if best_w / total_weight >= 0.60 {
+                    return Some(det);
+                }
+            }
+            return None;
+        }
+
+        // Fallback for very brief turns between polls: check the single nearest sample within ±1.5s.
+        self.samples
+            .iter()
+            .filter_map(|s| {
+                let det = s.speaker.as_ref()?;
+                let dist = s.ts_ms.abs_diff(mid);
+                (dist <= 1500).then_some((dist, det))
+            })
+            .min_by_key(|(dist, _)| *dist)
+            .map(|(_, det)| det.clone())
+    }
+}
+
+/// Probes the active meeting window across Zoom, Google Meet, Microsoft Teams, Slack Huddles,
+/// Discord, Webex, and FaceTime.
+///
+/// Runs fast AX extraction first (~1–3 ms, zero GPU, works behind other windows). Only runs
+/// per-window ScreenCaptureKit + Vision OCR fallback when `allow_visual_fallback` is `true`
+/// and AX did not yield an active speaker.
+#[cfg(target_os = "macos")]
+pub fn probe_meeting_ui_snapshot(
+    preferred_app_hint: Option<&str>,
+    local_user_name: Option<&str>,
+    allow_visual_fallback: bool,
+) -> Option<MeetingUiSnapshot> {
+    let json = crate::macos_ffi::macos_list_app_windows(None)?;
+    let all_windows: Vec<ZoomWindowInfo> = serde_json::from_str(&json).ok()?;
+    let meeting_windows = select_meeting_windows(&all_windows, preferred_app_hint);
+    let (primary_kind, primary_win) = *meeting_windows.first()?;
+
+    let effective_local = local_user_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| detect_local_os_user_full_name());
+
+    // Tier 1: Accessibility tree (~1-3 ms, zero GPU, works even when window is behind others).
+    let mut snapshot = MeetingUiSnapshot {
+        app: primary_kind,
+        ..Default::default()
+    };
+    if let Some(ax_json) = crate::macos_ffi::ax_extract_app_windows(primary_win.pid, 160, 4000) {
+        if let Ok(ax_windows) = serde_json::from_str::<Vec<AxWindowTexts>>(&ax_json) {
+            snapshot = extract_meeting_snapshot_from_ax(primary_kind, &ax_windows, effective_local);
+            if snapshot.active_speaker.is_some() || !allow_visual_fallback {
+                return Some(snapshot);
+            }
+        }
+    }
+
+    if !allow_visual_fallback {
+        return Some(snapshot);
+    }
+
+    // Tier 2: Per-window ScreenCaptureKit + app-specific highlight border + Vision OCR.
+    let self_for_ocr = effective_local.or(snapshot.detected_self_name.as_deref());
+    for (kind, win) in meeting_windows.into_iter().take(2) {
+        let Some(frame) = crate::macos_ffi::macos_capture_window_bgra(win.window_id, 1280) else {
+            continue;
+        };
+        let is_floating = kind == MeetingAppKind::Zoom && is_zoom_floating_window_title(&win.title);
+        if let Some(speaker) = extract_meeting_speaker_from_strided_frame(
+            frame.as_bytes(),
+            frame.width(),
+            frame.height(),
+            4,
+            frame.bytes_per_row(),
+            frame.is_bgra(),
+            kind,
+            is_floating,
+            self_for_ocr,
+            crate::macos_ffi::vision_ocr,
+        ) {
+            snapshot.app = kind;
+            snapshot.active_speaker = Some(speaker);
+            return Some(snapshot);
+        }
+    }
+
+    Some(snapshot)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn probe_meeting_ui_snapshot(
+    _preferred_app_hint: Option<&str>,
+    _local_user_name: Option<&str>,
+    _allow_visual_fallback: bool,
+) -> Option<MeetingUiSnapshot> {
+    None
 }
 
 /// Probes any active Zoom meeting window on macOS (AX first, per-window visual border + Vision OCR
@@ -1391,5 +2104,162 @@ mod tests {
             .as_deref(),
             Some("Bob Smith")
         );
+    }
+
+    #[test]
+    fn zoom_workplace_speaker_view_ax_extracts_active_speaker_and_ignores_muted_or_self() {
+        let active_kan = vec![AxWindowTexts {
+            title: "Zoom Meeting".into(),
+            texts: vec![
+                "Zoom Meeting".into(),
+                "Kan Wang, Computer audio unmuted".into(),
+                "Kan Wang".into(),
+                "Yilun Zhou, Computer audio unmuted, Video on".into(),
+                "Yilun Zhou".into(),
+                "Quentin Gendre Robin, Computer audio unmuted, Video on".into(),
+                "Quentin Gendre Robin".into(),
+                "Howard Huang, Computer audio unmuted, Video on".into(),
+                "Howard Huang".into(),
+                "Kan Wang, Computer audio unmuted, Video on".into(),
+                "Open participants panel, closed, 4 participants".into(),
+                "View options, Speaker".into(),
+            ],
+        }];
+        let snap =
+            extract_meeting_snapshot_from_ax(MeetingAppKind::Zoom, &active_kan, Some("Howard Huang"));
+        assert_eq!(
+            snap.active_speaker.as_ref().map(|s| s.name.as_str()),
+            Some("Kan Wang")
+        );
+        assert_eq!(snap.declared_participant_count, Some(4));
+        assert_eq!(snap.roster.len(), 3);
+        assert!(!snap.roster.iter().any(|n| n.eq_ignore_ascii_case("Howard Huang")));
+
+        // Muted slot-0 speaker must NOT be reported as actively talking.
+        let muted_kan = vec![AxWindowTexts {
+            title: "Zoom Meeting".into(),
+            texts: vec![
+                "Zoom Meeting".into(),
+                "Kan Wang, Computer audio muted".into(),
+                "Kan Wang, Computer audio muted, Video on".into(),
+                "Howard Huang, Computer audio unmuted, Video on".into(),
+                "Open participants panel, closed, 4 participants".into(),
+                "View options, Speaker".into(),
+            ],
+        }];
+        let muted_snap =
+            extract_meeting_snapshot_from_ax(MeetingAppKind::Zoom, &muted_kan, Some("Howard Huang"));
+        assert!(muted_snap.active_speaker.is_none());
+    }
+
+    #[test]
+    fn cross_app_ax_handles_google_meet_teams_and_one_on_one_roster_elimination() {
+        let meet = vec![AxWindowTexts {
+            title: "Meet - abc-defg-hij".into(),
+            texts: vec![
+                "Howard Huang (You)".into(),
+                "Priya Patel is speaking".into(),
+                "3 people".into(),
+            ],
+        }];
+        let snap = extract_meeting_snapshot_from_ax(MeetingAppKind::GoogleMeet, &meet, None);
+        assert_eq!(snap.detected_self_name.as_deref(), Some("Howard Huang"));
+        assert_eq!(
+            snap.active_speaker.as_ref().map(|s| s.name.as_str()),
+            Some("Priya Patel")
+        );
+        assert_eq!(
+            snap.active_speaker.as_ref().map(|s| s.source),
+            Some(ActiveSpeakerSource::MeetingAccessibility)
+        );
+
+        // 1:1 call without explicit "is speaking" badge resolves via roster elimination.
+        let one_on_one = vec![AxWindowTexts {
+            title: "Zoom Meeting".into(),
+            texts: vec![
+                "Howard Huang, Computer audio unmuted, Video on".into(),
+                "Sarah Lin, Computer audio unmuted, Video on".into(),
+                "Open participants panel, closed, 2 participants".into(),
+            ],
+        }];
+        let elim = extract_meeting_snapshot_from_ax(
+            MeetingAppKind::Zoom,
+            &one_on_one,
+            Some("Howard Huang"),
+        );
+        assert_eq!(
+            elim.active_speaker.as_ref().map(|s| s.name.as_str()),
+            Some("Sarah Lin")
+        );
+        assert_eq!(
+            elim.active_speaker.as_ref().map(|s| s.source),
+            Some(ActiveSpeakerSource::MeetingRosterElimination)
+        );
+    }
+
+    #[test]
+    fn visual_detector_catches_compact_speaker_view_thumbnail_and_meet_blue_border() {
+        // 1280x800 frame with a compact 134x72 top-strip thumbnail (Speaker View layout).
+        let (w, h) = (1280u32, 800u32);
+        let mut rgb = vec![16u8; (w * h * 3) as usize];
+        let thumb = TileRect {
+            x: 500,
+            y: 44,
+            width: 134,
+            height: 72,
+        };
+        fill_rect(&mut rgb, w, thumb.x, thumb.y, thumb.width, thumb.height, [42, 46, 56]);
+        stroke_rect(&mut rgb, w, thumb, 3, [76, 217, 100]);
+        let tiles = detect_zoom_green_speaker_tiles(&rgb, w, h);
+        assert_eq!(tiles.len(), 1, "must detect compact top-strip Speaker View tile");
+
+        // Google Meet blue border on a standard tile.
+        let mut meet_rgb = vec![20u8; (w * h * 3) as usize];
+        let tile = TileRect {
+            x: 80,
+            y: 100,
+            width: 520,
+            height: 300,
+        };
+        fill_rect(&mut meet_rgb, w, tile.x, tile.y, tile.width, tile.height, [36, 38, 44]);
+        stroke_rect(&mut meet_rgb, w, tile, 4, [102, 157, 246]);
+        let meet_tiles = detect_meeting_highlight_tiles_strided(
+            &meet_rgb,
+            w,
+            h,
+            3,
+            (w * 3) as usize,
+            false,
+            HighlightPalette::MeetBlue,
+        );
+        assert_eq!(meet_tiles.len(), 1, "must detect Google Meet blue border");
+    }
+
+    #[test]
+    fn meeting_speaker_timeline_resolves_per_turn_windows_and_rejects_ties() {
+        let mut timeline = MeetingSpeakerTimeline::new();
+        let make_snap = |name: &str| MeetingUiSnapshot {
+            app: MeetingAppKind::Zoom,
+            active_speaker: Some(DetectedActiveSpeaker {
+                name: name.into(),
+                source: ActiveSpeakerSource::ZoomAccessibility,
+                confidence: 0.90,
+            }),
+            ..Default::default()
+        };
+        timeline.record(10_000, make_snap("Quentin Gendre Robin"));
+        timeline.record(11_200, make_snap("Quentin Gendre Robin"));
+        timeline.record(12_400, make_snap("Kan Wang"));
+        timeline.record(13_600, make_snap("Kan Wang"));
+        timeline.record(14_800, make_snap("Kan Wang"));
+
+        let turn1 = timeline.dominant_speaker_for_window(9_800, 11_500).unwrap();
+        assert_eq!(turn1.name, "Quentin Gendre Robin");
+
+        let turn2 = timeline.dominant_speaker_for_window(12_500, 15_000).unwrap();
+        assert_eq!(turn2.name, "Kan Wang");
+
+        // Equal 50/50 split across a handoff window must return None rather than guess.
+        assert!(timeline.dominant_speaker_for_window(11_100, 12_500).is_none());
     }
 }

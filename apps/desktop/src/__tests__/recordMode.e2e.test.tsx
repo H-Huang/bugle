@@ -342,7 +342,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
 
     // Click Speaker 1 badge -> rename to "Alice"
     await user.click(screen.getByRole("button", { name: "Speaker 1" }));
-    const nameInput = screen.getByPlaceholderText(/Name speaker/i);
+    const nameInput = await screen.findByPlaceholderText(/Name speaker/i);
     await user.clear(nameInput);
     await user.type(nameInput, "Alice");
     await user.click(screen.getByRole("button", { name: "Save" }));
@@ -391,7 +391,9 @@ describe("Record Mode End-to-End UI Workflows", () => {
       name: "Report misheard audio to watcher",
     });
     await user.click(bugBtns[0]);
-    const noteInput = screen.getByPlaceholderText(/What was actually said/i);
+    const noteInput = await screen.findByPlaceholderText(
+      /What was actually said/i
+    );
     await user.type(noteInput, "I said cargo check{Enter}");
     await waitFor(() => {
       expect(mockApi.flagRecordMishear).toHaveBeenCalledWith({
@@ -549,7 +551,7 @@ describe("Record Mode End-to-End UI Workflows", () => {
       name: "Timed recording and page context capture",
     });
     await user.click(timerBtn);
-    expect(screen.getByText(/Page context ON/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Page context ON/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "5m" }));
     await waitFor(() => {
@@ -807,5 +809,650 @@ describe("Record Mode End-to-End UI Workflows", () => {
     expect(
       screen.getByText(/1 flagged excerpt attached to your next question/i)
     ).toBeInTheDocument();
+  });
+
+  it("auto-focuses lazy MishearReportComposer on open (closing on Escape) and preserves expanded tail row draft when a new section arrives", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("tail-1", 0, "Initial discussion about raft snapshots.", {
+        speakerId: "spk-1",
+        speakerLabel: "Speaker 1",
+        speakerColor: 0,
+      }),
+    });
+    const firstRow = await screen.findByText("Initial discussion about raft snapshots.");
+
+    // Open MishearReportComposer -> auto-focuses excerpt input on mount and closes on Escape
+    const bugBtns = screen.getAllByRole("button", {
+      name: "Report misheard audio to watcher",
+    });
+    await user.click(bugBtns[0]);
+    const excerptInput = await screen.findByLabelText("Misheard word or phrase");
+    await waitFor(() => {
+      expect(excerptInput).toHaveFocus();
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByTestId("record-mishear-composer")).not.toBeInTheDocument();
+    });
+
+    // Click the tail finalized row to expand InlineExcerptActions and type an unsent draft
+    await user.click(firstRow);
+    const draftInput = await screen.findByPlaceholderText(
+      /Ask, critique, or type an instruction/i
+    );
+    await user.type(draftInput, "Compare snapshot compaction costs");
+    expect(draftInput).toHaveValue("Compare snapshot compaction costs");
+
+    // A new finalized section arrives from another speaker (moving tail-1 out of the last slot):
+    // tail-1 MUST stay mounted and keep its local draft intact.
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("tail-2", 6_000, "Follow-up point about WAL replay.", {
+        speaker: "user",
+        source: "vad",
+        speakerId: "you",
+        speakerLabel: "You",
+        speakerColor: null,
+      }),
+    });
+    await screen.findByText("Follow-up point about WAL replay.");
+    expect(
+      screen.getByPlaceholderText(/Ask, critique, or type an instruction/i)
+    ).toHaveValue("Compare snapshot compaction costs");
+  });
+
+  it("browses saved transcript history, renames/merges/deletes sessions, and reflects auto-resume events live", async () => {
+    const user = userEvent.setup();
+    const nowMs = Date.now();
+    const olderSession = {
+      id: "sess-older",
+      title: "Weekly Design Review",
+      sourceKind: "meeting" as const,
+      sourceKey: "meeting:meet.google.com:abc-defg-hij",
+      sourceUrl: "https://meet.google.com/abc-defg-hij",
+      contextLabel: "Google Chrome — Weekly Design Review",
+      startedAtMs: nowMs - 3_600_000,
+      endedAtMs: nowMs - 3_000_000,
+      durationSecs: 600,
+      segmentCount: 1,
+      wordCount: 8,
+      speakers: ["Sarah"],
+      previewText: "Let's finalize the sidebar layout before Friday.",
+      cutoffReason: "meetingEnded" as const,
+      isActive: false,
+      resumedCount: 0,
+      markdownFileName: "2026-12-28_10-00-00_weekly-design-review.md",
+      markdownPath: "/tmp/2026-12-28_10-00-00_weekly-design-review.md",
+    };
+    const newerSession = {
+      id: "sess-video",
+      title: "Rust Async Deep Dive",
+      sourceKind: "video" as const,
+      sourceKey: "youtube:vidA",
+      sourceUrl: "https://www.youtube.com/watch?v=vidA",
+      contextLabel: "Google Chrome — Rust Async Deep Dive - YouTube",
+      startedAtMs: nowMs - 1_200_000,
+      endedAtMs: nowMs - 600_000,
+      durationSecs: 600,
+      segmentCount: 2,
+      wordCount: 14,
+      speakers: ["Speaker 1"],
+      previewText: "Tokio schedules tasks across worker threads.",
+      cutoffReason: "stopped" as const,
+      isActive: false,
+      resumedCount: 1,
+      markdownFileName: "2026-12-28_11-00-00_rust-async-deep-dive.md",
+      markdownPath: "/tmp/2026-12-28_11-00-00_rust-async-deep-dive.md",
+    };
+
+    const sessionsList = [newerSession, olderSession];
+    mockApi.listTranscriptSessions.mockImplementation(async () => [...sessionsList]);
+    mockApi.getTranscriptSession.mockImplementation(async (id: string) => {
+      if (id === newerSession.id) {
+        return {
+          summary: newerSession,
+          segments: [
+            seg("v1", 0, "Tokio schedules tasks across worker threads."),
+            seg("v2", 120_000, "Now let's look at work stealing queues."),
+          ],
+          resumeMarkersMs: [Date.parse(isoAt(110_000))],
+          flaggedExcerpts: [],
+          pageContexts: [],
+        };
+      }
+      return null;
+    });
+    mockApi.renameTranscriptSession.mockImplementation(
+      async (_id: string, title: string) => ({
+        ...newerSession,
+        title,
+      })
+    );
+    mockApi.startNewTranscriptSession.mockResolvedValueOnce(newerSession);
+
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: true,
+        recentTranscripts: [seg("live-1", 0, "Initial live sentence.")],
+      })
+    );
+
+    render(<App />);
+    await screen.findByText("Initial live sentence.");
+
+    // History button displays saved count
+    const historyBtn = await screen.findByRole("button", {
+      name: "Toggle saved transcript history",
+    });
+    await waitFor(() => {
+      expect(historyBtn).toHaveTextContent("History · 2");
+    });
+
+    // Open History list -> shows both saved sessions
+    await user.click(historyBtn);
+    await screen.findByTestId("transcript-history-list");
+    await screen.findByText("Rust Async Deep Dive");
+    expect(screen.getByText("Weekly Design Review")).toBeInTheDocument();
+
+    // Click into video session detail -> shows transcript + Resumed marker, NO manual Resume button
+    await user.click(screen.getByText("Rust Async Deep Dive"));
+    await screen.findByTestId("transcript-history-detail");
+    expect(
+      screen.getByText("Tokio schedules tasks across worker threads.")
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Resumed ·/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^Resume$/i })
+    ).not.toBeInTheDocument();
+
+    // Rename session inline
+    await user.click(screen.getByRole("button", { name: "Rename session" }));
+    const titleInput = screen.getByLabelText("Session title");
+    await user.clear(titleInput);
+    await user.type(titleInput, "Tokio Runtime Notes{Enter}");
+    await waitFor(() => {
+      expect(mockApi.renameTranscriptSession).toHaveBeenCalledWith(
+        "sess-video",
+        "Tokio Runtime Notes"
+      );
+    });
+    await screen.findByText("Tokio Runtime Notes");
+
+    // Export session to Markdown on demand
+    await user.click(
+      screen.getByRole("button", { name: "Export session to Markdown" })
+    );
+    await waitFor(() => {
+      expect(mockApi.exportTranscriptSessionMarkdown).toHaveBeenCalledWith(
+        "sess-video"
+      );
+    });
+
+    // Return to Live view
+    await user.click(historyBtn);
+    await screen.findByText("Initial live sentence.");
+
+    // Backend emits auto-resume event for paused video -> updates live segments, chip & Resumed divider
+    emitHudEvent({
+      type: "transcriptSessionChanged",
+      data: {
+        kind: "resumed",
+        activeSession: { ...newerSession, isActive: true, resumedCount: 1 },
+        sealedSession: null,
+        liveSegments: [
+          seg("v1", 0, "Tokio schedules tasks across worker threads."),
+          seg("v2", 120_000, "Continuing right where we paused."),
+        ],
+        resumeMarkersMs: [Date.parse(isoAt(110_000))],
+      },
+    });
+    await screen.findByText("Continuing right where we paused.");
+    expect(
+      screen.getByTestId("active-transcript-session-chip")
+    ).toHaveTextContent("Rust Async Deep Dive");
+    expect(screen.getByTestId("transcript-resume-marker")).toBeInTheDocument();
+
+    // Start new session archives current & clears live view
+    await user.click(
+      screen.getByRole("button", { name: "Start new transcript session" })
+    );
+    await waitFor(() => {
+      expect(mockApi.startNewTranscriptSession).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("shows floating Latest button when scrolled up, snaps to bottom on click, and auto-snaps to bottom when returning from History", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    const viewport = await screen.findByTestId("record-transcript-viewport");
+
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("scroll-1", 0, "Earlier transcript line."),
+    });
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("scroll-2", 5_000, "Latest transcript line."),
+    });
+    await screen.findByText(/Latest transcript line\./);
+
+    // Simulate a scrollable viewport in jsdom
+    let scrollHeightVal = 800;
+    const clientHeightVal = 220;
+    Object.defineProperty(viewport, "scrollHeight", {
+      configurable: true,
+      get: () => scrollHeightVal,
+    });
+    Object.defineProperty(viewport, "clientHeight", {
+      configurable: true,
+      get: () => clientHeightVal,
+    });
+
+    // User scrolls up to read earlier content -> floating Latest button appears
+    viewport.scrollTop = 100;
+    fireEvent.scroll(viewport);
+    const jumpBtn = await screen.findByTestId("transcript-jump-to-latest");
+    expect(jumpBtn).toBeInTheDocument();
+
+    // New segment arrives while scrolled up -> should NOT yank scrollTop down
+    scrollHeightVal = 920;
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("scroll-3", 10_000, "Brand new line while reading above."),
+    });
+    await screen.findByText(/Brand new line while reading above\./);
+    expect(viewport.scrollTop).toBe(100);
+
+    // Clicking Latest snaps straight to the bottom and hides the button
+    await user.click(jumpBtn);
+    expect(viewport.scrollTop).toBe(920);
+    expect(screen.queryByTestId("transcript-jump-to-latest")).not.toBeInTheDocument();
+
+    // Scroll up again, leave to History, and return -> automatically snaps to bottom
+    viewport.scrollTop = 80;
+    fireEvent.scroll(viewport);
+    await screen.findByTestId("transcript-jump-to-latest");
+
+    const historyBtn = screen.getByRole("button", {
+      name: "Toggle saved transcript history",
+    });
+    await user.click(historyBtn);
+    await user.click(historyBtn);
+
+    const returnedViewport = await screen.findByTestId("record-transcript-viewport");
+    Object.defineProperty(returnedViewport, "scrollHeight", {
+      configurable: true,
+      get: () => 960,
+    });
+    Object.defineProperty(returnedViewport, "clientHeight", {
+      configurable: true,
+      get: () => clientHeightVal,
+    });
+    // Next incoming line confirms auto-follow was re-armed on return
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("scroll-4", 15_000, "Line after returning to transcript."),
+    });
+    await screen.findByText(/Line after returning to transcript\./);
+    expect(returnedViewport.scrollTop).toBe(960);
+    expect(screen.queryByTestId("transcript-jump-to-latest")).not.toBeInTheDocument();
+  });
+
+  it("auto-collapses Conversation history in Transcript mode while keeping live dictation visible", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    // Emit a completed conversation card while in Transcript mode
+    emitHudEvent({
+      type: "cardUpserted",
+      data: {
+        id: "card-conv-1",
+        title: "Record · Quick Answer",
+        markdown: "Latency dropped after enabling pipelining.",
+        source: "call:ask",
+        status: "done",
+        createdAt: isoAt(10_000),
+        updatedAt: isoAt(10_000),
+        actions: [],
+      },
+    });
+
+    // Conversation pane starts collapsed by default so Transcript owns full height
+    const convPane = await screen.findByTestId("transcript-conversation-pane");
+    expect(convPane.className).toContain("shrink-0");
+    expect(convPane.className).not.toContain("flex-1");
+    expect(
+      screen.queryByText(/Latency dropped after enabling pipelining\./i)
+    ).not.toBeInTheDocument();
+
+    // Transcript root remains flex-1 (dominant height) rather than capped at max-h-[48%]
+    const drawerRoot = screen.getByTestId("transcript-drawer-root");
+    expect(drawerRoot.className).toContain("flex-1");
+    expect(drawerRoot.className).not.toContain("max-h-[48%]");
+
+    // Active live dictation stays pinned and visible even while history is collapsed
+    emitHudEvent({
+      type: "cardUpserted",
+      data: {
+        id: "card-live-dictation-1",
+        title: "Dictating to Orca",
+        markdown: "Ship the queue shortcut fix",
+        source: "live-dictation",
+        status: "streaming",
+        createdAt: isoAt(12_000),
+        updatedAt: isoAt(12_000),
+        actions: [],
+      },
+    });
+    expect(
+      await screen.findByTestId("docked-live-dictation-pane")
+    ).toHaveTextContent(/Ship the queue shortcut fix/i);
+    expect(
+      screen.queryByText(/Latency dropped after enabling pipelining\./i)
+    ).not.toBeInTheDocument();
+
+    // Clicking header expands to compact Conversation strip (26%), then 48%, then back to 26%, then collapses
+    await user.click(
+      screen.getByRole("button", { name: "Show conversation pane" })
+    );
+    await screen.findByText(/Latency dropped after enabling pipelining\./i);
+    expect(convPane.className).toContain("max-h-[26%]");
+
+    await user.click(
+      screen.getByRole("button", { name: "Expand conversation pane" })
+    );
+    expect(convPane.className).toContain("max-h-[48%]");
+    await user.click(
+      screen.getByRole("button", { name: "Compact conversation pane" })
+    );
+    expect(convPane.className).toContain("max-h-[26%]");
+
+    await user.click(
+      screen.getByRole("button", { name: "Collapse conversation pane" })
+    );
+    expect(
+      screen.queryByText(/Latency dropped after enabling pipelining\./i)
+    ).not.toBeInTheDocument();
+
+    // Switching to Queue mode also auto-collapses Activity Log history while keeping live dictation pinned
+    await user.click(screen.getByTestId("rail-attention-queue-btn"));
+    await screen.findByTestId("attention-queue-drawer");
+    expect(
+      await screen.findByTestId("docked-live-dictation-pane")
+    ).toHaveTextContent(/Ship the queue shortcut fix/i);
+    expect(screen.getByTestId("queue-activity-pane")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Latency dropped after enabling pipelining\./i)
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Show activity log" }));
+    await screen.findByText(/Latency dropped after enabling pipelining\./i);
+  });
+
+  it("enforces mutually exclusive Transcript and Queue panes and shows the Activity Log when both are off", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    // Seed a card so the full Activity Log feed is clearly observable when both panes are off
+    emitHudEvent({
+      type: "cardUpserted",
+      data: {
+        id: "card-activity-1",
+        title: "Activity Check",
+        markdown: "Full activity log entry visible.",
+        source: "ask",
+        status: "done",
+        createdAt: isoAt(15_000),
+        updatedAt: isoAt(15_000),
+        actions: [],
+      },
+    });
+
+    const transcriptBtn = screen.getByRole("button", { name: /Transcript tool/i });
+    const queueBtn = screen.getByTestId("rail-attention-queue-btn");
+
+    // 1. Starts with only Transcript active
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+
+    // 2. Activating Queue turns Transcript off so only Queue is active
+    await user.click(queueBtn);
+    await screen.findByTestId("attention-queue-drawer");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "true");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+
+    // 3. Turning Queue off leaves BOTH panes off and reveals the full Activity Log
+    await user.click(queueBtn);
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    await screen.findByText(/Full activity log entry visible\./i);
+
+    // 4. Turning Transcript on from Activity Log activates only Transcript
+    await user.click(transcriptBtn);
+    await screen.findByTestId("record-transcript-viewport");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+
+    // 5. Turning Transcript off reveals the full Activity Log again
+    await user.click(transcriptBtn);
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    await screen.findByText(/Full activity log entry visible\./i);
+
+    // 6. Direct switch Queue -> Transcript in a single click keeps only Transcript active
+    await user.click(queueBtn);
+    await screen.findByTestId("attention-queue-drawer");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "true");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+
+    await user.click(transcriptBtn);
+    await screen.findByTestId("record-transcript-viewport");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+  });
+
+  it("keeps the top attention banner hidden when Queue mode is off while showing the left rail count badge", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    emitHudEvent({
+      type: "attentionQueueUpdated",
+      data: {
+        items: [
+          {
+            id: "attn-banner-off-1",
+            dedupeKey: "orca:term-banner-off-1",
+            sourceId: "orca",
+            sourceLabel: "Orca",
+            priority: "blocked",
+            reason: "Needs approval",
+            title: "Claude Code",
+            subtitle: "computer-hud · main",
+            preview: "Waiting on bash approval.",
+            focusTarget: {
+              kind: "adapterTarget",
+              adapterId: "orca",
+              payload: { handle: "term-banner-off-1" },
+            },
+            autoResolve: { contextKeyPrefix: "orca:wt-1" },
+            snoozedUntil: null,
+            createdAt: isoAt(20_000),
+            updatedAt: isoAt(20_000),
+            expiresAt: null,
+          },
+        ],
+        totalCount: 1,
+        snoozedCount: 0,
+        activeWatches: 1,
+      },
+    });
+
+    // Left rail badge reflects the pending item, but no top banner interrupts Transcript view
+    expect(await screen.findByTestId("rail-attention-count-badge")).toHaveTextContent("1");
+    expect(screen.queryByTestId("attention-queue-strip")).not.toBeInTheDocument();
+
+    // Turning Transcript off to show Activity Log still keeps the top banner hidden
+    await user.click(screen.getByRole("button", { name: /Transcript tool/i }));
+    expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    expect(screen.getByTestId("rail-attention-count-badge")).toHaveTextContent("1");
+    expect(screen.queryByTestId("attention-queue-strip")).not.toBeInTheDocument();
+
+    // Opening Queue mode reveals the item inside the Queue drawer
+    await user.click(screen.getByTestId("rail-attention-queue-btn"));
+    const drawer = await screen.findByTestId("attention-queue-drawer");
+    expect(drawer).toHaveTextContent(/Waiting on bash approval\./i);
+    expect(screen.queryByTestId("attention-queue-strip")).not.toBeInTheDocument();
+  });
+
+  it("toggles Transcript and Queue pages on and off via their global shortcuts", async () => {
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    const transcriptBtn = screen.getByRole("button", { name: /Transcript tool/i });
+    const queueBtn = screen.getByTestId("rail-attention-queue-btn");
+
+    // 1. Starts in Transcript view; pressing Transcript shortcut toggles it OFF
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    emitHudEvent({ type: "transcriptToggled" });
+    await waitFor(() => {
+      expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+      expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    });
+
+    // 2. Pressing Queue shortcut turns Queue ON
+    emitHudEvent({ type: "attentionQueueToggled" });
+    await screen.findByTestId("attention-queue-drawer");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "true");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+
+    // 3. Pressing Queue shortcut a second time turns Queue OFF
+    emitHudEvent({ type: "attentionQueueToggled" });
+    await waitFor(() => {
+      expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+      expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+    });
+
+    // 4. Direct switch via shortcuts: Queue ON -> Transcript ON -> Transcript OFF
+    emitHudEvent({ type: "attentionQueueToggled" });
+    await screen.findByTestId("attention-queue-drawer");
+    emitHudEvent({ type: "transcriptToggled" });
+    await screen.findByTestId("record-transcript-viewport");
+    expect(transcriptBtn).toHaveAttribute("aria-pressed", "true");
+    expect(queueBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+
+    emitHudEvent({ type: "transcriptToggled" });
+    await waitFor(() => {
+      expect(transcriptBtn).toHaveAttribute("aria-pressed", "false");
+      expect(screen.queryByTestId("record-transcript-viewport")).not.toBeInTheDocument();
+    });
+  });
+
+  it("focuses Queue drawer or Prompt input on hudFocused and returns focus to previous app on Escape", async () => {
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    emitHudEvent({
+      type: "attentionQueueUpdated",
+      data: {
+        items: [
+          {
+            id: "attn-focus-1",
+            dedupeKey: "orca:term-focus-1",
+            sourceId: "orca",
+            sourceLabel: "Orca",
+            priority: "blocked",
+            reason: "Needs approval",
+            title: "Agent One",
+            subtitle: "computer-hud · main",
+            preview: "Approve command?",
+            focusTarget: {
+              kind: "adapterTarget",
+              adapterId: "orca",
+              payload: { handle: "term-focus-1" },
+            },
+            autoResolve: { contextKeyPrefix: "orca:wt-1" },
+            snoozedUntil: null,
+            createdAt: isoAt(30_000),
+            updatedAt: isoAt(30_000),
+            expiresAt: null,
+          },
+          {
+            id: "attn-focus-2",
+            dedupeKey: "orca:term-focus-2",
+            sourceId: "orca",
+            sourceLabel: "Orca",
+            priority: "ready",
+            reason: "Finished",
+            title: "Agent Two",
+            subtitle: "computer-hud · feat",
+            preview: "Tests green.",
+            focusTarget: {
+              kind: "adapterTarget",
+              adapterId: "orca",
+              payload: { handle: "term-focus-2" },
+            },
+            autoResolve: { contextKeyPrefix: "orca:wt-2" },
+            snoozedUntil: null,
+            createdAt: isoAt(31_000),
+            updatedAt: isoAt(31_000),
+            expiresAt: null,
+          },
+        ],
+        totalCount: 2,
+        snoozedCount: 0,
+        activeWatches: 1,
+      },
+    });
+
+    // Open Queue, then fire hudFocused -> focuses the Queue drawer so ArrowDown + Enter works immediately
+    emitHudEvent({ type: "attentionQueueToggled" });
+    const drawer = await screen.findByTestId("attention-queue-drawer");
+    emitHudEvent({ type: "hudFocused" });
+    await waitFor(() => {
+      expect(drawer).toHaveFocus();
+    });
+
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() => {
+      expect(mockApi.focusAttentionItem).toHaveBeenCalledWith("attn-focus-2");
+    });
+
+    // Pressing Escape when no overlay is open returns focus to the previous external app
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(mockApi.returnFocusToPreviousApp).toHaveBeenCalledTimes(1);
+    });
+
+    // Close Queue -> firing hudFocused now focuses the Prompt input
+    emitHudEvent({ type: "attentionQueueToggled" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("attention-queue-drawer")).not.toBeInTheDocument();
+    });
+    emitHudEvent({ type: "hudFocused" });
+    const promptInput = screen.getByLabelText("Prompt input");
+    await waitFor(() => {
+      expect(promptInput).toHaveFocus();
+    });
+
+    // Pressing Escape from Prompt input blurs it and returns focus to the previous app
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(mockApi.returnFocusToPreviousApp).toHaveBeenCalledTimes(2);
+    });
   });
 });

@@ -12,9 +12,47 @@ pub(crate) use desktop_core::dictation_policy::{
     should_run_mid_session_voice_lock, slice_live_utterance_pcm, trim_pcm_vec_in_place,
     user_interacted_after_injection, window_matches_live_context, DictationWhisperPassKind,
     RecentSpeechFastPath, StreamingPreviewPoll, StreamingPreviewPoller,
-    BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES, MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES,
-    PREVIEW_MIN_NEW_SAMPLES, PREVIEW_MIN_POLL_DELTA_SAMPLES, PREVIEW_WINDOW_SAMPLES,
+    BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES, MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES,
+    MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES, PREVIEW_MIN_NEW_SAMPLES, PREVIEW_MIN_POLL_DELTA_SAMPLES,
+    PREVIEW_WINDOW_SAMPLES,
 };
+
+/// Re-warms the primary Whisper polish model (`large-v3-turbo*`) on a background blocking thread
+/// after idle Metal RAM eviction so dual-model `pause_polish` automatically resumes without
+/// blocking fast streaming passes (`small.en` cache hits never contend with `load_lock`).
+fn spawn_primary_whisper_rewarm_if_needed(stt_cfg: &SttConfig) {
+    static PRIMARY_REWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if !is_dual_model_active(stt_cfg) || is_primary_whisper_model_cached(stt_cfg) {
+        return;
+    }
+    if PRIMARY_REWARM_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            PRIMARY_REWARM_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
+    let primary_cfg = stt_cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = ResetGuard;
+        match prewarm_primary_whisper_model(&primary_cfg) {
+            Ok(()) => tracing::info!(
+                model = %primary_cfg.model,
+                "re-warmed evicted primary Whisper model in background for dual-model polish"
+            ),
+            Err(err) => tracing::debug!(
+                model = %primary_cfg.model,
+                error = %err,
+                "background primary Whisper re-warm skipped/failed"
+            ),
+        }
+    });
+}
 
 /// Dispatches structured `tracing::warn!` + bounded JSONL persistence (`slow-dictation-passes.jsonl`)
 /// on a blocking worker whenever a live dictation pass or active inter-pass gap exceeds 1,000 ms.
@@ -380,6 +418,28 @@ pub(crate) fn build_active_whisper_prompt(
         build_whisper_initial_prompt(&canonical_vocab, &learned_terms, &screen_terms)
     };
     (prompt, screen_terms)
+}
+
+/// Builds the zero-latency deterministic post-processing pipeline for dictation by layering
+/// user-pinned `custom_vocabulary` first, followed by auto-learned personal terms, active
+/// window/screen terms, and unambiguous built-in developer/AI proper nouns (`ChatGPT`, `Claude`,
+/// `GitLab`, `Antigravity`, `TypeScript`, etc.) without adding Whisper `initial_prompt` latency.
+pub(crate) fn build_active_text_pipeline(
+    state: &AppState,
+    stt_cfg: &SttConfig,
+    screen_terms: &[String],
+) -> dictation_core::DictationTextPipeline {
+    let learned_terms = if stt_cfg.auto_learn_vocabulary {
+        state.voice_dataset.top_learned_pipeline_entries(24)
+    } else {
+        Vec::new()
+    };
+    dictation_core::DictationTextPipeline::with_context_vocabulary(
+        stt_cfg.remove_filler_words,
+        &stt_cfg.custom_vocabulary,
+        &learned_terms,
+        screen_terms,
+    )
 }
 
 /// Confidence-gated few-shot LLM polish for low-confidence accented/ambiguous utterances.
@@ -760,6 +820,7 @@ pub(crate) fn maybe_start_live_dictation(
 
     crate::live_dictation::register_perception_vad();
     let dual_model = is_dual_model_active(&stt_cfg);
+    spawn_primary_whisper_rewarm_if_needed(&stt_cfg);
     let vad_threshold = stt_cfg.vad_threshold;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let split_episode_requested = Arc::new(AtomicBool::new(false));
@@ -780,7 +841,7 @@ pub(crate) fn maybe_start_live_dictation(
     )));
     let last_infer_ms = Arc::new(Mutex::new(None::<f64>));
     let last_model_id = Arc::new(Mutex::new(None::<String>));
-    let (built_prompt, _) = build_active_whisper_prompt(state, &stt_cfg);
+    let (built_prompt, initial_screen_terms) = build_active_whisper_prompt(state, &stt_cfg);
     let initial_prompt = Arc::new(Mutex::new(built_prompt));
 
     let st = state.clone();
@@ -865,10 +926,8 @@ pub(crate) fn maybe_start_live_dictation(
         let mut current_context_key = initial_context_key;
         let mut current_meta = initial_meta;
         let mut current_card_id = card_id_clone.lock().clone();
-        let text_pipeline = dictation_core::DictationTextPipeline::new(
-            stt_cfg.remove_filler_words,
-            &stt_cfg.custom_vocabulary,
-        );
+        let mut text_pipeline =
+            build_active_text_pipeline(&st, &stt_cfg, &initial_screen_terms);
         // Tracks when the previous active streaming pass ended so we can detect >1s inter-pass
         // stalls during continuous speech (reset whenever the loop intentionally parks idle,
         // pauses for HUD focus, or switches contexts).
@@ -1109,6 +1168,13 @@ pub(crate) fn maybe_start_live_dictation(
                             false
                         };
                         if delivered {
+                            if let Some((wt_id, pane_key)) = orca_pane.clone() {
+                                crate::attention::spawn_watch_orca_pane(
+                                    st.clone(),
+                                    wt_id,
+                                    pane_key,
+                                );
+                            }
                             last_injected_at = Some(std::time::Instant::now());
                             last_word_injected_at = None;
                             cancel_pending_turn_eval(&mut pending_turn_eval);
@@ -1476,8 +1542,11 @@ pub(crate) fn maybe_start_live_dictation(
                         if let Some(c) = updated {
                             let _ = st.events_tx.send(HudEvent::CardUpserted(Box::new(c)));
                         }
-                        let (refreshed_prompt, _) = build_active_whisper_prompt(&st, &stt_cfg);
+                        let (refreshed_prompt, refreshed_screen_terms) =
+                            build_active_whisper_prompt(&st, &stt_cfg);
                         *initial_prompt_clone.lock() = refreshed_prompt;
+                        text_pipeline =
+                            build_active_text_pipeline(&st, &stt_cfg, &refreshed_screen_terms);
                     }
                     LiveContextTransition::SwitchContext => {
                     let next_display = format_window_context_display(&latest_win);
@@ -1661,6 +1730,13 @@ pub(crate) fn maybe_start_live_dictation(
                                     "accelerated external dictation submit on context switch"
                                 );
                                 if delivered {
+                                    if let Some((wt_id, pane_key)) = cd.target.orca_pane.clone() {
+                                        crate::attention::spawn_watch_orca_pane(
+                                            st.clone(),
+                                            wt_id,
+                                            pane_key,
+                                        );
+                                    }
                                     accelerated_status = Some((
                                         "accelerated",
                                         format!("✓ Sent to {current_display} on switch"),
@@ -1950,8 +2026,11 @@ pub(crate) fn maybe_start_live_dictation(
                     *target_pid_clone.lock() = current_pid;
                     *target_app_name_clone.lock() = current_display.clone();
                     *target_context_key_clone.lock() = current_context_key.clone();
-                    let (refreshed_prompt, _) = build_active_whisper_prompt(&st, &stt_cfg);
+                    let (refreshed_prompt, refreshed_screen_terms) =
+                        build_active_whisper_prompt(&st, &stt_cfg);
                     *initial_prompt_clone.lock() = refreshed_prompt;
+                    text_pipeline =
+                        build_active_text_pipeline(&st, &stt_cfg, &refreshed_screen_terms);
 
                     if mode_changed {
                         let msg = if next_dictates {
@@ -2007,6 +2086,10 @@ pub(crate) fn maybe_start_live_dictation(
                     )
                     .await;
                     if delivered {
+                        crate::attention::maybe_auto_advance_within_app_after_submit(
+                            st.clone(),
+                            current_win.clone(),
+                        );
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
                         cancel_pending_turn_eval(&mut pending_turn_eval);
@@ -2746,6 +2829,10 @@ pub(crate) fn maybe_start_live_dictation(
                     )
                     .await;
                     if delivered {
+                        crate::attention::maybe_auto_advance_within_app_after_submit(
+                            st.clone(),
+                            current_win.clone(),
+                        );
                         last_injected_at = Some(std::time::Instant::now());
                         last_word_injected_at = None;
                         cancel_pending_turn_eval(&mut pending_turn_eval);
@@ -2823,6 +2910,10 @@ pub(crate) fn maybe_start_live_dictation(
                     )
                     .await;
                     if delivered {
+                        crate::attention::maybe_auto_advance_within_app_after_submit(
+                            st.clone(),
+                            current_win.clone(),
+                        );
                         let final_submitted = if !engine.typed_text.trim().is_empty() {
                             engine.typed_text.trim().to_string()
                         } else {
@@ -3347,8 +3438,9 @@ pub(crate) fn maybe_start_live_dictation(
                     if !primary_cached {
                         tracing::debug!(
                             model = %stt_cfg.model,
-                            "skipping mid-utterance pause-polish because primary Whisper model is not cached"
+                            "skipping mid-utterance pause-polish because primary Whisper model is not cached; scheduling background re-warm"
                         );
+                        spawn_primary_whisper_rewarm_if_needed(&stt_cfg);
                     }
                     if primary_cached && !has_user_interacted_since(last_injected_at) {
                         let polish_pcm = polish_slice.to_vec();
@@ -3997,7 +4089,12 @@ pub(crate) fn maybe_start_live_dictation(
                         .saturating_sub(crate::owner_voice::OWNER_VERIFY_MAX_PROBE_SAMPLES);
                     let pcm_vp = pcm_window[vp_start..].to_vec();
                     let verify_opt = tokio::task::spawn_blocking(move || {
-                        crate::owner_voice::verify_owner_pcm(&st_vp, &pcm_vp, vp_threshold)
+                        crate::owner_voice::verify_owner_pcm_with_min_voiced(
+                            &st_vp,
+                            &pcm_vp,
+                            vp_threshold,
+                            MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES,
+                        )
                     })
                     .await
                     .ok()
@@ -4010,11 +4107,13 @@ pub(crate) fn maybe_start_live_dictation(
                         } else {
                             mid_session_voice_lock_rejects =
                                 mid_session_voice_lock_rejects.saturating_add(1);
+                            let typed_words = engine.typed_text.split_whitespace().count();
                             if should_hard_reject_mid_session_voice_lock(
                                 outcome.similarity(),
                                 vp_threshold,
                                 outcome.rival_similarity(),
                                 mid_session_voice_lock_rejects,
+                                typed_words,
                             ) {
                                 let sys_speaking =
                                     crate::always_on_voice::is_system_audio_recently_speaking(&st);
@@ -4025,7 +4124,7 @@ pub(crate) fn maybe_start_live_dictation(
                                     rival = ?outcome.rival_similarity(),
                                     threshold = format!("{:.2}", vp_threshold),
                                     rejects = mid_session_voice_lock_rejects,
-                                    typed_words = engine.typed_text.split_whitespace().count(),
+                                    typed_words,
                                     sys_speaking,
                                     "mid-session owner voice lock rejected non-owner speech"
                                 );
@@ -4730,6 +4829,10 @@ pub(crate) fn maybe_start_live_dictation(
                                         )
                                         .await;
                                         if delivered {
+                                            crate::attention::maybe_auto_advance_within_app_after_submit(
+                                                st.clone(),
+                                                current_win.clone(),
+                                            );
                                             last_injected_at = Some(std::time::Instant::now());
                                             last_word_injected_at = None;
                                             auto_fsm.reset_external_episode();
@@ -7541,10 +7644,6 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
 
         let stt_cfg = state.settings.read().stt.clone();
         let is_local_whisper = stt_cfg.provider == SttProviderKind::LocalWhisper;
-        let text_pipeline = dictation_core::DictationTextPipeline::new(
-            stt_cfg.remove_filler_words,
-            &stt_cfg.custom_vocabulary,
-        );
 
         // Adaptive stop-tail capture (max 250 ms):
         // Prevents clipping the final syllable when the user releases the hotkey right as they
@@ -7809,6 +7908,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
         };
 
         let (fresh_prompt, screen_terms) = build_active_whisper_prompt(&state, &stt_cfg);
+        let text_pipeline = build_active_text_pipeline(&state, &stt_cfg, &screen_terms);
         let active_initial_prompt = finished_live
             .as_ref()
             .and_then(|f| f.10.clone())
@@ -8718,8 +8818,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                             TranscriptSource::PushToTalk,
                             display_text,
                         );
-                        state.store.push_transcript(seg.clone());
-                        let _ = state.events_tx.send(HudEvent::VoiceTranscribed(seg));
+                        crate::transcript_sessions::record_live_transcript_segment(&state, seg);
                     }
                     if !superseded {
                         let _ = state.events_tx.send(HudEvent::VoiceStateChanged {

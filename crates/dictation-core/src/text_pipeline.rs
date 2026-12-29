@@ -9,7 +9,6 @@
 //!    - conservative phonetic + edit-distance near-miss matching (terms >= 5 ASCII letters,
 //!      guarded by a common-English-word protection filter so ordinary words are never rewritten).
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Parsed personal vocabulary entry (`"Term"` or `"Term = alias 1 | alias 2"`).
@@ -75,6 +74,7 @@ pub struct DictationTextPipeline {
     entries: Vec<CompiledEntry>,
     aliases: Vec<CompiledAlias>,
     single_word_terms: Vec<CompiledNearMissTerm>,
+    hyphen_near_miss_by_first: HashMap<String, Vec<CompiledHyphenNearMiss>>,
     entries_by_first: HashMap<String, Vec<usize>>,
     aliases_by_first: HashMap<String, Vec<usize>>,
     compound_by_joined: HashMap<String, usize>,
@@ -94,18 +94,487 @@ struct CompiledAlias {
     term: String,
 }
 
+/// Unambiguous modern developer & AI proper nouns that Whisper's pre-2023 tokenizer routinely
+/// splits, lowercases, or voices-assimilates (`"chat gpt"` / `"ChadGBT"` -> `"ChatGPT"`,
+/// `"anti-gravity"` -> `"Antigravity"`, `"gitlab"` -> `"GitLab"`, `"claude"` -> `"Claude"`).
+///
+/// Every entry MUST be a genuine non-common technical identifier (never an everyday English
+/// word like `"whisper"` or `"agent"`) so default normalization carries zero prose-rewrite risk.
+pub const BUILTIN_TECH_VOCABULARY: &[&str] = &[
+    "Anthropic",
+    "Antigravity",
+    "ChatGPT",
+    "Claude",
+    "Codex",
+    "CoreML",
+    "Datadog",
+    "FastAPI",
+    "GitHub",
+    "GitLab",
+    "GraphQL",
+    "iOS",
+    "JavaScript",
+    "Kubernetes",
+    "macOS",
+    "Next.js",
+    "Node.js",
+    "NumPy",
+    "OAuth",
+    "ONNX",
+    "OpenAI",
+    "PostgreSQL",
+    "pytest",
+    "PyTorch",
+    "Qwen",
+    "SciPy",
+    "SQLite",
+    "Tauri",
+    "TypeScript",
+    "VSCode",
+    "WebSocket",
+    "Xcode",
+];
+
+/// Returns `true` when `term` is unmistakably a structural technical identifier — CamelCase /
+/// internal uppercase (`GitLab`, `ChatGPT`, `macOS`), a non-common all-caps acronym (`GPU`,
+/// `ONNX`, `MCP`), or an identifier with digits/code punctuation (`Next.js`, `computer-hud`).
+///
+/// Used to filter noisy window/screen terms so ordinary TitleCase prose words in window titles
+/// (e.g. `"Debugging"`, `"Improving"`, `"Submission"`) never force mid-sentence capitalization.
+pub fn is_structural_tech_identifier(term: &str) -> bool {
+    let trimmed = term.trim();
+    if trimmed.len() < 2 || trimmed.len() > 40 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_all_caps_acronym = trimmed.len() >= 2
+        && trimmed.len() <= 6
+        && trimmed.bytes().all(|b| b.is_ascii_uppercase());
+    if is_all_caps_acronym {
+        return !is_common_english_word(&lower);
+    }
+    let has_internal_upper = trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase());
+    let has_tech_punct_or_digit = trimmed
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    has_internal_upper || has_tech_punct_or_digit
+}
+
+/// Returns `true` when a user-learned term (from explicit corrections in `learned-vocab.json`)
+/// is safe to include in `DictationTextPipeline` without capitalizing common English words.
+pub fn is_safe_auto_pipeline_term(term: &str) -> bool {
+    let trimmed = term.trim();
+    if is_structural_tech_identifier(trimmed) {
+        return true;
+    }
+    if trimmed.len() < 4 || trimmed.len() > 40 {
+        return false;
+    }
+    !is_common_english_word(&trimmed.to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone)]
 struct CompiledNearMissTerm {
     term: String,
     lower: String,
     sound: String,
+    voiced_sound: String,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledHyphenNearMiss {
+    term: String,
+    second_lower: String,
+    second_sound: String,
+    second_reduced_sound: String,
+}
+
+/// Strips a single word-final alveolar stop (`t`/`d`) after a consonant (`s`/`k`/`p`/`n`/`f`/`l`)
+/// from a [`sound_key`] to model standard English word-final consonant-cluster reduction
+/// (e.g. `"next"` -> `"nakst"` -> `"naks"`, matching `"necks"` -> `"naks"`).
+fn strip_final_stop_cluster(sound: &str) -> &str {
+    let bytes = sound.as_bytes();
+    if bytes.len() >= 4
+        && matches!(bytes[bytes.len() - 1], b't' | b'd')
+        && matches!(
+            bytes[bytes.len() - 2],
+            b's' | b'k' | b'p' | b'n' | b'f' | b'l'
+        )
+    {
+        &sound[..bytes.len() - 1]
+    } else {
+        sound
+    }
+}
+
+fn trim_alias_outer_punct(s: &str) -> &str {
+    s.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ','
+                | '!'
+                | '?'
+                | ';'
+                | ':'
+                | '"'
+                | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '…'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+        )
+    })
+}
+
+/// Returns `true` when `(heard -> intended)` learned from an explicit user edit is safe to run
+/// deterministically in [`DictationTextPipeline`] without risking false rewrites on ordinary
+/// English prose.
+pub fn is_safe_learned_alias(heard: &str, intended: &str) -> bool {
+    let heard = trim_alias_outer_punct(heard);
+    let intended = trim_alias_outer_punct(intended);
+    if heard.is_empty()
+        || intended.is_empty()
+        || heard.len() > 40
+        || intended.len() > 40
+        || heard.eq_ignore_ascii_case(intended)
+        || heard.contains('=')
+        || heard.contains('|')
+        || intended.contains('=')
+        || intended.contains('|')
+        || !heard.bytes().any(|b| b.is_ascii_alphabetic())
+        || !intended.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    }
+
+    let heard_tokens = split_match_tokens(heard);
+    let intended_tokens = split_match_tokens(intended);
+    if heard_tokens.is_empty()
+        || heard_tokens.len() > 4
+        || intended_tokens.is_empty()
+        || intended_tokens.len() > 4
+    {
+        return false;
+    }
+
+    // Target must be a distinctive/technical term (never rewrite into ordinary everyday prose
+    // like `"read" -> "ran"`, `"more" -> "for"`, or `"pillow" -> "pill"`).
+    let intended_distinctive = is_structural_tech_identifier(intended)
+        || intended_tokens
+            .iter()
+            .any(|t| t.len() >= 5 && !is_common_english_word(t));
+    if !intended_distinctive {
+        return false;
+    }
+
+    // Require acoustic/phonetic plausibility so semantic rephrases (e.g. `"the app"` ->
+    // `"Antigravity"`, `"auto-save"` -> `"auto-next"`) never become deterministic aliases while
+    // genuine Whisper mishearings (`"auto-necks"` -> `"auto-next"`, `"Goodlam"` -> `"GitLab"`,
+    // `"ParcTree"` -> `"worktree"`, `"work for you Triad"` -> `"worktree add"`) always qualify.
+    let heard_joined = heard_tokens.concat();
+    let intended_joined = intended_tokens.concat();
+    let hs_raw = sound_key(&heard_joined);
+    let is_raw = sound_key(&intended_joined);
+    let hs = voiced_folded_sound_key(strip_final_stop_cluster(&hs_raw));
+    let is = voiced_folded_sound_key(strip_final_stop_cluster(&is_raw));
+    let max_sound_len = hs.len().max(is.len());
+    if max_sound_len == 0 || levenshtein_ascii(&hs, &is) * 100 > max_sound_len * 50 {
+        return false;
+    }
+
+    if heard_tokens.len() == 1 {
+        return heard.len() >= 4 && !is_common_english_word(&heard_tokens[0]);
+    }
+
+    if heard.len() < 5 {
+        return false;
+    }
+
+    // Never turn an article-headed noun phrase (`"the app"`, `"a tool"`) into a global alias
+    // unless the intended target shares that leading article.
+    if matches!(heard_tokens[0].as_str(), "the" | "a" | "an")
+        && intended_tokens.first() != heard_tokens.first()
+    {
+        return false;
+    }
+
+    // Multi-token / hyphenated heard form: safe when it contains a non-common token (e.g.
+    // `"auto-necks"`, `"work for you Triad"`, `"chat gpt"`), OR when its joined sound matches the
+    // joined intended sound (e.g. `"type script"` -> `"TypeScript"`, `"work-tree"` -> `"worktree"`).
+    let has_non_common_heard = heard_tokens
+        .iter()
+        .any(|t| t.len() >= 3 && !is_common_english_word(t));
+    if has_non_common_heard {
+        return true;
+    }
+
+    hs == is
+}
+
+/// Extracts safe `(heard, intended)` deterministic alias pairs from an explicit user edit
+/// (`raw_text` -> `corrected_text`) using word-level LCS diffing, so edits anywhere in a long
+/// utterance are captured and ordinary prose edits are filtered out.
+pub fn extract_safe_correction_aliases(raw_text: &str, corrected_text: &str) -> Vec<(String, String)> {
+    let a: Vec<&str> = raw_text.split_whitespace().collect();
+    let b: Vec<&str> = corrected_text.split_whitespace().collect();
+    let n = a.len();
+    let m = b.len();
+    if n == 0 || m == 0 || n.saturating_mul(m) > 250_000 {
+        return Vec::new();
+    }
+
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut del: Vec<&str> = Vec::new();
+    let mut ins: Vec<&str> = Vec::new();
+
+    let flush = |del: &mut Vec<&str>,
+                 ins: &mut Vec<&str>,
+                 out: &mut Vec<(String, String)>,
+                 seen: &mut HashSet<String>| {
+        if !del.is_empty() && !ins.is_empty() && del.len() <= 4 && ins.len() <= 4 {
+            let heard_joined = del.join(" ");
+            let intended_joined = ins.join(" ");
+            let heard = trim_alias_outer_punct(&heard_joined);
+            let intended = trim_alias_outer_punct(&intended_joined);
+            if is_safe_learned_alias(heard, intended) {
+                let key = heard.to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push((heard.to_string(), intended.to_string()));
+                }
+            }
+        }
+        del.clear();
+        ins.clear();
+    };
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            flush(&mut del, &mut ins, &mut out, &mut seen);
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            del.push(a[i]);
+            i += 1;
+        } else {
+            ins.push(b[j]);
+            j += 1;
+        }
+    }
+    while i < n {
+        del.push(a[i]);
+        i += 1;
+    }
+    while j < m {
+        ins.push(b[j]);
+        j += 1;
+    }
+    flush(&mut del, &mut ins, &mut out, &mut seen);
+
+    out
+}
+
+/// Extracts a focused `(heard, intended)` window of at most `max_chars` centered around the first
+/// differing word between `raw_text` and `corrected_text`, avoiding blind 0..160 truncation that
+/// drops edits occurring later in multi-sentence utterances.
+pub fn extract_focused_correction_window(
+    raw_text: &str,
+    corrected_text: &str,
+    max_chars: usize,
+) -> (String, String) {
+    let raw = raw_text.trim();
+    let corr = corrected_text.trim();
+    if max_chars == 0 || (raw.chars().count() <= max_chars && corr.chars().count() <= max_chars) {
+        return (raw.to_string(), corr.to_string());
+    }
+    let a: Vec<&str> = raw.split_whitespace().collect();
+    let b: Vec<&str> = corr.split_whitespace().collect();
+    let mut diff_idx = 0usize;
+    while diff_idx < a.len() && diff_idx < b.len() && a[diff_idx] == b[diff_idx] {
+        diff_idx += 1;
+    }
+    let slice_window = |words: &[&str], center: usize| -> String {
+        if words.is_empty() {
+            return String::new();
+        }
+        let start = center.min(words.len() - 1).saturating_sub(6);
+        let mut out = String::new();
+        for &w in &words[start..] {
+            let extra = if out.is_empty() {
+                w.chars().count()
+            } else {
+                w.chars().count() + 1
+            };
+            if out.chars().count() + extra > max_chars {
+                if out.is_empty() {
+                    return w.chars().take(max_chars).collect();
+                }
+                break;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(w);
+        }
+        out
+    };
+    (slice_window(&a, diff_idx), slice_window(&b, diff_idx))
 }
 
 impl DictationTextPipeline {
+    /// Builds a text pipeline that layers user-pinned vocabulary (`custom_vocabulary`) first,
+    /// followed by safe auto-learned terms (and safe `"Term = alias1 | alias2"` learned aliases),
+    /// structural screen/window identifiers, and [`BUILTIN_TECH_VOCABULARY`], deduplicated
+    /// case-insensitively so user preferences always win.
+    pub fn with_context_vocabulary(
+        remove_fillers: bool,
+        user_vocabulary: &[String],
+        learned_terms: &[String],
+        screen_terms: &[String],
+    ) -> Self {
+        let mut merged_entries: Vec<VocabEntry> = Vec::with_capacity(
+            user_vocabulary.len()
+                + learned_terms.len()
+                + screen_terms.len()
+                + BUILTIN_TECH_VOCABULARY.len(),
+        );
+        let mut idx_by_lower: HashMap<String, usize> = HashMap::new();
+
+        for raw in user_vocabulary {
+            if let Some(parsed) = parse_vocabulary_entry(raw) {
+                let key = parsed.term.to_ascii_lowercase();
+                if let Some(&idx) = idx_by_lower.get(&key) {
+                    for alias in parsed.heard_as {
+                        if !merged_entries[idx]
+                            .heard_as
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(&alias))
+                        {
+                            merged_entries[idx].heard_as.push(alias);
+                        }
+                    }
+                } else {
+                    idx_by_lower.insert(key, merged_entries.len());
+                    merged_entries.push(parsed);
+                }
+            }
+        }
+        for raw in learned_terms {
+            let Some(mut parsed) = parse_vocabulary_entry(raw) else {
+                continue;
+            };
+            if !is_safe_auto_pipeline_term(&parsed.term) {
+                continue;
+            }
+            // Prefer richer canonical builtin casing when an auto-learned term matches a builtin
+            // proper noun (e.g. learned "Gitlab = Goodlam" -> canonical "GitLab = Goodlam")
+            // unless user_vocabulary already pinned its own casing.
+            let key = parsed.term.to_ascii_lowercase();
+            if !idx_by_lower.contains_key(&key) {
+                if let Some(&builtin) = BUILTIN_TECH_VOCABULARY
+                    .iter()
+                    .find(|b| b.eq_ignore_ascii_case(&parsed.term))
+                {
+                    let builtin_up = builtin.chars().filter(|c| c.is_ascii_uppercase()).count();
+                    let learned_up = parsed
+                        .term
+                        .chars()
+                        .filter(|c| c.is_ascii_uppercase())
+                        .count();
+                    if builtin_up > learned_up {
+                        parsed.term = builtin.to_string();
+                    }
+                }
+            }
+            let safe_aliases: Vec<String> = parsed
+                .heard_as
+                .into_iter()
+                .filter(|alias| is_safe_learned_alias(alias, &parsed.term))
+                .collect();
+            if let Some(&idx) = idx_by_lower.get(&key) {
+                for alias in safe_aliases {
+                    if !merged_entries[idx]
+                        .heard_as
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&alias))
+                    {
+                        merged_entries[idx].heard_as.push(alias);
+                    }
+                }
+            } else {
+                idx_by_lower.insert(key, merged_entries.len());
+                merged_entries.push(VocabEntry {
+                    term: parsed.term,
+                    heard_as: safe_aliases,
+                });
+            }
+        }
+        for term in screen_terms {
+            let trimmed = term.trim();
+            if is_structural_tech_identifier(trimmed) {
+                let key = trimmed.to_ascii_lowercase();
+                if let std::collections::hash_map::Entry::Vacant(slot) = idx_by_lower.entry(key) {
+                    slot.insert(merged_entries.len());
+                    merged_entries.push(VocabEntry {
+                        term: trimmed.to_string(),
+                        heard_as: Vec::new(),
+                    });
+                }
+            }
+        }
+        for &builtin in BUILTIN_TECH_VOCABULARY {
+            let key = builtin.to_ascii_lowercase();
+            if let std::collections::hash_map::Entry::Vacant(slot) = idx_by_lower.entry(key) {
+                slot.insert(merged_entries.len());
+                merged_entries.push(VocabEntry {
+                    term: builtin.to_string(),
+                    heard_as: Vec::new(),
+                });
+            }
+        }
+
+        let merged: Vec<String> = merged_entries
+            .into_iter()
+            .map(|entry| {
+                if entry.heard_as.is_empty() {
+                    entry.term
+                } else {
+                    format!("{} = {}", entry.term, entry.heard_as.join(" | "))
+                }
+            })
+            .collect();
+
+        Self::new(remove_fillers, &merged)
+    }
+
     pub fn new(remove_fillers: bool, raw_vocabulary: &[String]) -> Self {
         let mut entries = Vec::new();
         let mut aliases = Vec::new();
         let mut single_word_terms = Vec::new();
+        let mut hyphen_near_miss_by_first: HashMap<String, Vec<CompiledHyphenNearMiss>> =
+            HashMap::new();
 
         for raw in raw_vocabulary {
             let Some(parsed) = parse_vocabulary_entry(raw) else {
@@ -134,12 +603,30 @@ impl DictationTextPipeline {
                 let lower = parsed.term.to_ascii_lowercase();
                 if !is_common_english_word(&lower) {
                     let sound = sound_key(&lower);
+                    let voiced_sound = voiced_folded_sound_key(&sound);
                     single_word_terms.push(CompiledNearMissTerm {
                         term: parsed.term.clone(),
                         lower,
                         sound,
+                        voiced_sound,
                     });
                 }
+            } else if parsed.term.contains('-')
+                && lower_tokens.len() == 2
+                && lower_tokens[1].len() >= 4
+                && lower_tokens[1].bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                let second_sound = sound_key(&lower_tokens[1]);
+                let second_reduced_sound = strip_final_stop_cluster(&second_sound).to_string();
+                hyphen_near_miss_by_first
+                    .entry(lower_tokens[0].clone())
+                    .or_default()
+                    .push(CompiledHyphenNearMiss {
+                        term: parsed.term.clone(),
+                        second_lower: lower_tokens[1].clone(),
+                        second_sound,
+                        second_reduced_sound,
+                    });
             }
 
             entries.push(CompiledEntry {
@@ -191,6 +678,7 @@ impl DictationTextPipeline {
             entries,
             aliases,
             single_word_terms,
+            hyphen_near_miss_by_first,
             entries_by_first,
             aliases_by_first,
             compound_by_joined,
@@ -203,51 +691,28 @@ impl DictationTextPipeline {
     }
 
     /// Applies filler removal, unambiguous built-in compound joins (`work tree` -> `worktree`),
-    /// Applies filler removal, built-in compound normalization, and personal dictionary
-    /// normalization in <1 ms, reusing scanned word spans across stages whenever earlier
-    /// passes make no changes.
+    /// and personal dictionary normalization in <1 ms.
     pub fn apply(&self, text: &str) -> String {
         if text.trim().is_empty() {
             return text.to_string();
         }
-        let mut spans_opt: Option<Vec<WordSpan<'_>>> = None;
-        let step1: Cow<'_, str> = if self.remove_fillers {
-            let scanned = scan_word_spans(text);
-            match remove_filler_words_from_spans(text, &scanned) {
-                Some(cleaned) => Cow::Owned(cleaned),
-                None => {
-                    spans_opt = Some(scanned);
-                    Cow::Borrowed(text)
-                }
-            }
+        let step1 = if self.remove_fillers {
+            remove_filler_words(text)
         } else {
-            Cow::Borrowed(text)
+            text.to_string()
         };
         if step1.trim().is_empty() {
-            return step1.into_owned();
+            return step1;
         }
-        let step2: Cow<'_, str> = match normalize_builtin_compounds_cow(&step1) {
-            Some(normalized) => {
-                spans_opt = None;
-                Cow::Owned(normalized)
-            }
-            None => step1,
-        };
+        let step2 = normalize_builtin_compounds(&step1);
         if self.entries.is_empty() {
-            return step2.into_owned();
+            return step2;
         }
-        match (&step2, spans_opt) {
-            (Cow::Borrowed(borrowed), Some(spans)) => {
-                self.apply_dictionary_with_spans(borrowed, &spans)
-            }
-            _ => {
-                let spans = scan_word_spans(&step2);
-                self.apply_dictionary_with_spans(&step2, &spans)
-            }
-        }
+        self.apply_dictionary(&step2)
     }
 
-    fn apply_dictionary_with_spans(&self, text: &str, spans: &[WordSpan<'_>]) -> String {
+    fn apply_dictionary(&self, text: &str) -> String {
+        let spans = scan_word_spans(text);
         if spans.is_empty() {
             return text.to_string();
         }
@@ -255,11 +720,10 @@ impl DictationTextPipeline {
         let mut out = String::with_capacity(text.len() + 16);
         let mut byte_cursor = 0usize;
         let mut i = 0usize;
-        let mut join_buf = [0u8; 64];
 
         while i < spans.len() {
             // 1. Explicit `heard_as` aliases (longest token sequence first)
-            if let Some((consumed, replacement)) = self.match_alias_at(text, spans, i) {
+            if let Some((consumed, replacement)) = self.match_alias_at(text, &spans, i) {
                 let start = spans[i].start;
                 let end = spans[i + consumed - 1].end;
                 out.push_str(&text[byte_cursor..start]);
@@ -270,7 +734,7 @@ impl DictationTextPipeline {
             }
 
             // 2. Exact case-insensitive canonical term (multi-word or single-word, including `whisper.cpp`)
-            if let Some((consumed, replacement)) = self.match_exact_term_at(text, spans, i) {
+            if let Some((consumed, replacement)) = self.match_exact_term_at(text, &spans, i) {
                 let start = spans[i].start;
                 let end = spans[i + consumed - 1].end;
                 out.push_str(&text[byte_cursor..start]);
@@ -286,24 +750,30 @@ impl DictationTextPipeline {
                 && spans[i].lower.len() + spans[i + 1].lower.len() >= 6
                 && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start])
             {
-                let a = spans[i].lower.as_bytes();
-                let b = spans[i + 1].lower.as_bytes();
-                let total = a.len() + b.len();
-                let hit = if total <= join_buf.len() {
-                    join_buf[..a.len()].copy_from_slice(a);
-                    join_buf[a.len()..total].copy_from_slice(b);
-                    // Both `a` and `b` are valid UTF-8 `&str` slices, so their concatenation is valid UTF-8.
-                    let joined = std::str::from_utf8(&join_buf[..total]).unwrap_or("");
-                    self.compound_by_joined.get(joined).copied()
-                } else {
-                    let mut joined = String::with_capacity(total);
-                    joined.push_str(&spans[i].lower);
-                    joined.push_str(&spans[i + 1].lower);
-                    self.compound_by_joined.get(&joined).copied()
-                };
-                if let Some(entry_idx) = hit {
+                let mut joined =
+                    String::with_capacity(spans[i].lower.len() + spans[i + 1].lower.len());
+                joined.push_str(&spans[i].lower);
+                joined.push_str(&spans[i + 1].lower);
+                if let Some(&entry_idx) = self.compound_by_joined.get(&joined) {
                     out.push_str(&text[byte_cursor..spans[i].start]);
                     out.push_str(&self.entries[entry_idx].term);
+                    byte_cursor = spans[i + 1].end;
+                    i += 2;
+                    continue;
+                }
+            }
+
+            // 3b. Conservative phonetic near-miss for hyphenated 2-token technical terms
+            //     (e.g. `"auto-necks"` -> `"auto-next"` when `"auto-next"` is in context/vocab).
+            if !self.hyphen_near_miss_by_first.is_empty()
+                && i + 1 < spans.len()
+                && &text[spans[i].end..spans[i + 1].start] == "-"
+            {
+                if let Some(replacement) =
+                    self.match_hyphen_near_miss(&spans[i].lower, &spans[i + 1].lower)
+                {
+                    out.push_str(&text[byte_cursor..spans[i].start]);
+                    out.push_str(replacement);
                     byte_cursor = spans[i + 1].end;
                     i += 2;
                     continue;
@@ -322,9 +792,6 @@ impl DictationTextPipeline {
             i += 1;
         }
 
-        if byte_cursor == 0 {
-            return text.to_string();
-        }
         out.push_str(&text[byte_cursor..]);
         out
     }
@@ -335,7 +802,7 @@ impl DictationTextPipeline {
         spans: &[WordSpan],
         idx: usize,
     ) -> Option<(usize, &'a str)> {
-        let indices = self.aliases_by_first.get(spans[idx].lower.as_ref())?;
+        let indices = self.aliases_by_first.get(&spans[idx].lower)?;
         for &alias_idx in indices {
             let alias = &self.aliases[alias_idx];
             let n = alias.alias_tokens.len();
@@ -370,7 +837,7 @@ impl DictationTextPipeline {
         spans: &[WordSpan],
         idx: usize,
     ) -> Option<(usize, &'a str)> {
-        let indices = self.entries_by_first.get(spans[idx].lower.as_ref())?;
+        let indices = self.entries_by_first.get(&spans[idx].lower)?;
         for &entry_idx in indices {
             let entry = &self.entries[entry_idx];
             let n = entry.lower_tokens.len();
@@ -409,14 +876,8 @@ impl DictationTextPipeline {
             return None;
         }
 
-        let mut sound_buf = [0u8; 96];
-        let owned_sound: String;
-        let word_sound: &str = if word_lower.len() <= 48 {
-            sound_key_ascii_lower_buf(word_lower.as_bytes(), &mut sound_buf)
-        } else {
-            owned_sound = sound_key(word_lower);
-            &owned_sound
-        };
+        let word_sound = sound_key(word_lower);
+        let word_voiced_sound = voiced_folded_sound_key(&word_sound);
         let mut best: Option<(&str, usize)> = None;
 
         for candidate in &self.single_word_terms {
@@ -425,18 +886,26 @@ impl DictationTextPipeline {
                 continue;
             }
             let sound_eq = !word_sound.is_empty() && word_sound == candidate.sound;
-            let can_be_strict_typo = candidate.lower.len() >= 7
-                && len_diff <= 1
-                && word_lower.as_bytes().first() == candidate.lower.as_bytes().first();
-            if !sound_eq && !can_be_strict_typo {
+            let same_first = word_lower.as_bytes().first() == candidate.lower.as_bytes().first();
+            // Long distinctive non-common terms (>=7 letters): also match voiced/unvoiced stop
+            // assimilation in fast speech (t<->d, p<->b, k<->g, e.g. "ChadGBT" -> "ChatGPT").
+            let voiced_stop_eq = candidate.lower.len() >= 7
+                && word_lower.len() >= 7
+                && same_first
+                && !word_voiced_sound.is_empty()
+                && word_voiced_sound == candidate.voiced_sound;
+            let can_be_strict_typo =
+                candidate.lower.len() >= 7 && len_diff <= 1 && same_first;
+            if !sound_eq && !voiced_stop_eq && !can_be_strict_typo {
                 continue;
             }
             let dist = levenshtein_ascii(word_lower, &candidate.lower);
             let max_phonetic_dist = if candidate.lower.len() >= 8 { 3 } else { 2 };
             let phonetic_match = sound_eq && dist <= max_phonetic_dist;
+            let voiced_match = voiced_stop_eq && dist <= 2;
             let strict_typo_match = can_be_strict_typo && dist == 1;
 
-            if phonetic_match || strict_typo_match {
+            if phonetic_match || voiced_match || strict_typo_match {
                 match best {
                     None => best = Some((&candidate.term, dist)),
                     Some((_, prev_dist)) if dist < prev_dist => {
@@ -449,6 +918,46 @@ impl DictationTextPipeline {
 
         best.map(|(term, _)| term)
     }
+
+    fn match_hyphen_near_miss(&self, first_lower: &str, second_lower: &str) -> Option<&str> {
+        if second_lower.len() < 4
+            || !second_lower.bytes().all(|b| b.is_ascii_alphabetic())
+            || is_common_english_word(second_lower)
+        {
+            return None;
+        }
+        let candidates = self.hyphen_near_miss_by_first.get(first_lower)?;
+        let word_sound = sound_key(second_lower);
+        let word_reduced = strip_final_stop_cluster(&word_sound);
+        let mut best: Option<(&str, usize)> = None;
+
+        for candidate in candidates {
+            if second_lower == candidate.second_lower
+                || second_lower.as_bytes().first() != candidate.second_lower.as_bytes().first()
+                || second_lower.len().abs_diff(candidate.second_lower.len()) > 1
+            {
+                continue;
+            }
+            let exact_sound = !word_sound.is_empty() && word_sound == candidate.second_sound;
+            let reduced_sound =
+                !word_reduced.is_empty() && word_reduced == candidate.second_reduced_sound;
+            if !exact_sound && !reduced_sound {
+                continue;
+            }
+            let dist = levenshtein_ascii(second_lower, &candidate.second_lower);
+            let matched = (exact_sound && dist <= 2) || (reduced_sound && dist <= 3);
+            if matched {
+                match best {
+                    None => best = Some((&candidate.term, dist)),
+                    Some((_, prev_dist)) if dist < prev_dist => {
+                        best = Some((&candidate.term, dist));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best.map(|(term, _)| term)
+    }
 }
 
 /// Drops standalone non-lexical filler sounds (`um`, `uh`, `er`, `erm`, `ah`, `hmm`, etc.)
@@ -457,19 +966,10 @@ pub fn remove_filler_words(text: &str) -> String {
     if text.trim().is_empty() {
         return text.to_string();
     }
+
     let spans = scan_word_spans(text);
-    remove_filler_words_from_spans(text, &spans).unwrap_or_else(|| text.to_string())
-}
-
-fn remove_filler_words_from_spans(text: &str, spans: &[WordSpan<'_>]) -> Option<String> {
     if spans.is_empty() {
-        return None;
-    }
-
-    // Fast path: most sentences contain zero filler tokens; avoid scanning `caseless` or
-    // allocating `is_filler_span` unless a candidate filler token actually appears.
-    if !spans.iter().any(|s| is_filler_token(&s.lower)) {
-        return None;
+        return text.to_string();
     }
 
     let caseless = !text.chars().any(|c| c.is_lowercase());
@@ -499,7 +999,7 @@ fn remove_filler_words_from_spans(text: &str, spans: &[WordSpan<'_>]) -> Option<
     }
 
     if !has_any_filler {
-        return None;
+        return text.to_string();
     }
 
     let mut out = String::with_capacity(text.len());
@@ -579,7 +1079,7 @@ fn remove_filler_words_from_spans(text: &str, spans: &[WordSpan<'_>]) -> Option<
         append_with_optional_cap(&mut out, &text[cursor..], &mut capitalize_next);
     }
 
-    Some(normalize_cleaned_spacing(&out))
+    normalize_cleaned_spacing(&out)
 }
 
 fn append_with_optional_cap(out: &mut String, chunk: &str, capitalize_next: &mut bool) {
@@ -676,65 +1176,19 @@ fn is_filler_token(lower: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct WordSpan<'a> {
+struct WordSpan {
     start: usize,
     end: usize,
-    lower: Cow<'a, str>,
+    lower: String,
 }
 
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '\'' || ch == '’'
 }
 
-#[inline]
-fn is_ascii_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'\''
-}
-
 /// Scans word tokens (allowing internal dots/plus like `whisper.cpp` or `c++` when glued).
-/// Uses a zero-intermediate-Vec ASCII byte fast path and borrows lowercase words directly.
-fn scan_word_spans(text: &str) -> Vec<WordSpan<'_>> {
-    let mut spans = Vec::with_capacity(text.len() / 5 + 1);
-    if text.is_ascii() {
-        let bytes = text.as_bytes();
-        let n = bytes.len();
-        let mut i = 0usize;
-        while i < n {
-            if !is_ascii_word_byte(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            let mut has_upper = bytes[i].is_ascii_uppercase();
-            i += 1;
-            while i < n {
-                let b = bytes[i];
-                if is_ascii_word_byte(b) {
-                    has_upper |= b.is_ascii_uppercase();
-                    i += 1;
-                } else if b == b'.' && i + 1 < n && bytes[i + 1].is_ascii_alphanumeric() {
-                    i += 1;
-                } else if b == b'+' && i + 1 < n && bytes[i + 1] == b'+' {
-                    i += 2;
-                } else {
-                    break;
-                }
-            }
-            let raw = &text[start..i];
-            let lower = if has_upper {
-                Cow::Owned(raw.to_ascii_lowercase())
-            } else {
-                Cow::Borrowed(raw)
-            };
-            spans.push(WordSpan {
-                start,
-                end: i,
-                lower,
-            });
-        }
-        return spans;
-    }
-
+fn scan_word_spans(text: &str) -> Vec<WordSpan> {
+    let mut spans = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut i = 0usize;
 
@@ -745,12 +1199,10 @@ fn scan_word_spans(text: &str) -> Vec<WordSpan<'_>> {
         }
         let start = chars[i].0;
         let mut end = start + chars[i].1.len_utf8();
-        let mut has_upper = chars[i].1.is_uppercase();
         i += 1;
         while i < chars.len() {
             let (b, ch) = chars[i];
             if is_word_char(ch) {
-                has_upper |= ch.is_uppercase();
                 end = b + ch.len_utf8();
                 i += 1;
             } else if ch == '.' && i + 1 < chars.len() && chars[i + 1].1.is_alphanumeric() {
@@ -766,92 +1218,22 @@ fn scan_word_spans(text: &str) -> Vec<WordSpan<'_>> {
             }
         }
         let raw = &text[start..end];
-        let lower = if has_upper {
-            Cow::Owned(raw.to_lowercase())
-        } else {
-            Cow::Borrowed(raw)
-        };
-        spans.push(WordSpan { start, end, lower });
+        spans.push(WordSpan {
+            start,
+            end,
+            lower: raw.to_lowercase(),
+        });
     }
 
     spans
 }
 
 fn split_match_tokens(s: &str) -> Vec<String> {
-    scan_word_spans(s)
-        .into_iter()
-        .map(|w| w.lower.into_owned())
-        .collect()
+    scan_word_spans(s).into_iter().map(|w| w.lower).collect()
 }
 
 fn is_simple_word_gap(gap: &str) -> bool {
     !gap.is_empty() && gap.chars().all(|c| c.is_whitespace() || c == '-')
-}
-
-#[inline]
-fn is_ascii_vowel_byte(b: u8) -> bool {
-    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
-}
-
-/// Zero-allocation stack-buffer phonetic key for lowercase ASCII inputs (`bytes.len() <= 48`).
-fn sound_key_ascii_lower_buf<'a>(bytes: &[u8], out_buf: &'a mut [u8; 96]) -> &'a str {
-    let mut step1 = [0u8; 96];
-    let mut s1_len = 0usize;
-    let n = bytes.len();
-    let mut i = 0usize;
-    while i < n {
-        let ch = bytes[i];
-        if ch == b'p' && i + 1 < n && bytes[i + 1] == b'h' {
-            step1[s1_len] = b'f';
-            s1_len += 1;
-            i += 2;
-        } else if ch == b'c' {
-            step1[s1_len] = if i + 1 < n && matches!(bytes[i + 1], b'e' | b'i' | b'y') {
-                b's'
-            } else {
-                b'k'
-            };
-            s1_len += 1;
-            i += 1;
-        } else if ch == b'q' {
-            step1[s1_len] = b'k';
-            s1_len += 1;
-            i += 1;
-        } else if ch == b'x' {
-            step1[s1_len] = b'k';
-            step1[s1_len + 1] = b's';
-            s1_len += 2;
-            i += 1;
-        } else if ch == b'z' {
-            step1[s1_len] = b's';
-            s1_len += 1;
-            i += 1;
-        } else {
-            step1[s1_len] = ch;
-            s1_len += 1;
-            i += 1;
-        }
-    }
-
-    let mut out_len = 0usize;
-    let mut prev: u8 = 0;
-    for idx in 0..s1_len {
-        let cur = step1[idx];
-        if cur == b'r'
-            && idx > 0
-            && is_ascii_vowel_byte(step1[idx - 1])
-            && (idx + 1 >= s1_len || !is_ascii_vowel_byte(step1[idx + 1]))
-        {
-            continue;
-        }
-        let mapped = if is_ascii_vowel_byte(cur) { b'a' } else { cur };
-        if out_len == 0 || prev != mapped {
-            out_buf[out_len] = mapped;
-            out_len += 1;
-            prev = mapped;
-        }
-    }
-    std::str::from_utf8(&out_buf[..out_len]).unwrap_or("")
 }
 
 /// Rough English phonetic sound key (inspired by Orca's `dictation-near-miss.ts`):
@@ -859,14 +1241,6 @@ fn sound_key_ascii_lower_buf<'a>(bytes: &[u8], out_buf: &'a mut [u8; 96]) -> &'a
 /// `z->s`, non-rhotic trailing `r`), collapses ASCII vowels to `a`, and deduplicates repeated chars.
 /// Unicode-safe on arbitrary UTF-8 input.
 pub fn sound_key(input: &str) -> String {
-    if input.is_ascii() && input.len() <= 48 {
-        let mut lower_buf = [0u8; 48];
-        for (dst, &b) in lower_buf.iter_mut().zip(input.as_bytes().iter()) {
-            *dst = b.to_ascii_lowercase();
-        }
-        let mut out_buf = [0u8; 96];
-        return sound_key_ascii_lower_buf(&lower_buf[..input.len()], &mut out_buf).to_string();
-    }
     let lowered = input.to_lowercase();
     let chars: Vec<char> = lowered.chars().collect();
     let mut step1: Vec<char> = Vec::with_capacity(chars.len());
@@ -913,6 +1287,27 @@ pub fn sound_key(input: &str) -> String {
             continue;
         }
         let mapped = if is_ascii_vowel_char(cur) { 'a' } else { cur };
+        if prev != Some(mapped) {
+            out.push(mapped);
+            prev = Some(mapped);
+        }
+    }
+    out
+}
+
+/// Folds English voiced/unvoiced stop consonant pairs (`d->t`, `b->p`, `g->k`) on top of
+/// [`sound_key`] so fast-speech stop assimilation on long technical proper nouns (e.g.
+/// `"ChadGBT"` -> `"ChatGPT"`) matches cleanly without hardcoded per-word aliases.
+fn voiced_folded_sound_key(sound: &str) -> String {
+    let mut out = String::with_capacity(sound.len());
+    let mut prev: Option<char> = None;
+    for ch in sound.chars() {
+        let mapped = match ch {
+            'd' => 't',
+            'b' => 'p',
+            'g' => 'k',
+            other => other,
+        };
         if prev != Some(mapped) {
             out.push(mapped);
             prev = Some(mapped);
@@ -1119,7 +1514,7 @@ fn is_grammatically_attached_keyword(
         return false;
     }
 
-    let prev: &str = &spans[kw_start_idx - 1].lower;
+    let prev = spans[kw_start_idx - 1].lower.as_str();
     const GRAMMAR_CONNECTORS: &[&str] = &[
         // Infinitive & prepositions
         "to", "on", "for", "of", "in", "at", "by", "with", "without", "before", "after", "upon",
@@ -1164,7 +1559,7 @@ fn is_grammatically_attached_keyword(
             "did", "does", "do", "didn't", "doesn't", "don't", "is", "are", "was", "were", "will",
             "won't", "would", "can", "could", "should", "why", "how", "when", "if", "whether",
         ];
-        if QUESTION_AUX_STARTERS.contains(&spans[clause_start].lower.as_ref()) {
+        if QUESTION_AUX_STARTERS.contains(&spans[clause_start].lower.as_str()) {
             return true;
         }
     }
@@ -1201,16 +1596,16 @@ const BUILTIN_TWO_WORD_COMPOUNDS: &[(&str, &str, &str)] = &[
     ("work", "trees", "worktrees"),
 ];
 
-fn normalize_builtin_compounds_cow(text: &str) -> Option<String> {
+fn normalize_builtin_compounds(text: &str) -> String {
     // Fast-path ASCII check so ordinary sentences allocate zero extra buffers.
     let lower_bytes = text.as_bytes();
     let has_work = lower_bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"work"));
     if !has_work {
-        return None;
+        return text.to_string();
     }
     let spans = scan_word_spans(text);
     if spans.len() < 2 {
-        return None;
+        return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut byte_cursor = 0usize;
@@ -1245,10 +1640,10 @@ fn normalize_builtin_compounds_cow(text: &str) -> Option<String> {
         i += 1;
     }
     if !changed {
-        return None;
+        return text.to_string();
     }
     out.push_str(&text[byte_cursor..]);
-    Some(out)
+    out
 }
 
 /// Curated set of common English words that phonetic near-miss matching must NEVER rewrite,
@@ -1445,7 +1840,7 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "windows", "wine", "wing", "winner", "winter", "wipe", "wire", "wired", "wireless", "wise",
     "wish", "with", "withdraw", "within", "without", "wizard", "woke", "woman", "women", "wonder",
     "wood", "word", "wording", "words", "work", "worked", "worker", "workers", "working",
-    "workload", "works", "workshop", "worktree", "world", "worry", "worse", "worst", "worth",
+    "workload", "works", "workshop", "world", "worry", "worse", "worst", "worth",
     "would", "wrap", "wrapped", "wrapper", "write", "writer", "writes", "writing", "written",
     "wrong", "wrote", "yard", "yeah", "year", "years", "yellow", "yesterday", "yield", "young",
     "your", "yours", "yourself", "youtube", "zero", "zombie", "zone", "zoom",
@@ -1796,5 +2191,141 @@ mod tests {
         assert!(is_common_english_word("feature"));
         assert!(is_common_english_word("data"));
         assert!(!is_common_english_word("kubernetes"));
+        assert!(!is_common_english_word("worktree"));
+    }
+
+    #[test]
+    fn scan_word_spans_lowercases_unicode_titlecase_letters() {
+        let spans = scan_word_spans("ǅezva");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].lower, "ǆezva");
+
+        let pipe = DictationTextPipeline::new(false, &["ǆezva".to_string()]);
+        assert_eq!(pipe.apply("ǅezva"), "ǆezva");
+    }
+
+    #[test]
+    fn context_vocabulary_normalizes_builtin_ai_tech_terms_and_protects_common_words() {
+        let learned = vec!["Orca".to_string(), "GPU".to_string()];
+        // Window titles often contain ordinary TitleCase words — even ones outside the small
+        // common-word table ("Debugging", "Improving", "Submission") — they must NOT force
+        // mid-sentence capitalization in prose, while structural identifiers ("computer-hud",
+        // "MyService", "MCP") are preserved.
+        let screen = vec![
+            "Screen".to_string(),
+            "Agent".to_string(),
+            "Widget".to_string(),
+            "Debugging".to_string(),
+            "Improving".to_string(),
+            "Submission".to_string(),
+            "MyService".to_string(),
+            "MCP".to_string(),
+            "computer-hud".to_string(),
+        ];
+        let pipe = DictationTextPipeline::with_context_vocabulary(true, &[], &learned, &screen);
+
+        assert_eq!(
+            pipe.apply(
+                "Does it work on agent workflows like anti-gravity and claude and ChadGBT?"
+            ),
+            "Does it work on agent workflows like Antigravity and Claude and ChatGPT?"
+        );
+        assert_eq!(
+            pipe.apply("Test chatgbt, chat gpt, gitlab, and type script on orca gpu."),
+            "Test ChatGPT, ChatGPT, GitLab, and TypeScript on Orca GPU."
+        );
+        // Plain TitleCase window-title words stay lowercase in prose; structural identifiers normalize.
+        assert_eq!(
+            pipe.apply(
+                "debugging and improving submission in myservice over mcp for computer-hud"
+            ),
+            "debugging and improving submission in MyService over MCP for computer-hud"
+        );
+    }
+
+    #[test]
+    fn extracts_safe_correction_aliases_and_normalizes_hyphenated_near_misses() {
+        // 1. Safe correction alias extraction from real user edits (both early and late in long text)
+        let aliases = extract_safe_correction_aliases(
+            "I think the auto-necks should be pretty conservative",
+            "I think the auto-next should be pretty conservative",
+        );
+        assert_eq!(
+            aliases,
+            vec![("auto-necks".to_string(), "auto-next".to_string())]
+        );
+
+        assert_eq!(
+            extract_safe_correction_aliases(
+                "So we're able to run a DD Ray job in Goodlam.",
+                "So we're able to run a DD Ray job in GitLab."
+            ),
+            vec![("Goodlam".to_string(), "GitLab".to_string())]
+        );
+        assert_eq!(
+            extract_safe_correction_aliases(
+                "What does this work for you Triad? And why did we create it",
+                "What does this worktree add? And why did we create it"
+            ),
+            vec![("work for you Triad".to_string(), "worktree add".to_string())]
+        );
+
+        // 2. Negative guards: ordinary English edits MUST NOT become deterministic aliases!
+        for (raw, corr) in [
+            ("I just read it.", "I just ran it."),
+            ("Any other things that we should test more?", "Any other things that we should test for?"),
+            ("Okay, let's use the HN workflow", "Okay, let's use the agent workflow"),
+            ("I think the anchor pillow is good", "I think the anchor pill is good"),
+            ("Use auto-save for drafts", "Use auto-next for drafts"),
+            ("Open it in the app", "Open it in Antigravity"),
+        ] {
+            assert!(
+                extract_safe_correction_aliases(raw, corr).is_empty(),
+                "ordinary edit `{raw}` -> `{corr}` must not yield a deterministic alias"
+            );
+        }
+
+        // 3. Focused correction window preserves edits past char 160 (avoiding blind 0..160 truncation)
+        let long_prefix = "This is a long opening sentence that goes well past one hundred and sixty characters so any naive prefix truncation would completely drop the actual misheard term at the end of the dictation before ";
+        let long_raw = format!("{long_prefix}Goodlam failed.");
+        let long_corr = format!("{long_prefix}GitLab failed.");
+        let (win_raw, win_corr) = extract_focused_correction_window(&long_raw, &long_corr, 160);
+        assert!(win_raw.contains("Goodlam"), "window lost raw edit: {win_raw}");
+        assert!(win_corr.contains("GitLab"), "window lost corrected edit: {win_corr}");
+
+        // 4. Learned alias entries flow through `with_context_vocabulary` (with richer builtin casing
+        //    and safety filtering against unsafe entries like `"ran = read"`).
+        let pipe_with_learned = DictationTextPipeline::with_context_vocabulary(
+            true,
+            &[],
+            &[
+                "auto-next = auto-necks".to_string(),
+                "Gitlab = Goodlam".to_string(),
+                "ran = read".to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(
+            pipe_with_learned.apply("I think the auto-necks and auto necks in Goodlam should read cleanly."),
+            "I think the auto-next and auto-next in GitLab should read cleanly."
+        );
+
+        // 5. Hyphenated 2-token compound near-miss works even BEFORE the first user correction
+        //    when the canonical hyphenated term is in screen/learned/custom vocabulary, while
+        //    protecting common hyphenated words and standalone prose.
+        let pipe_screen = DictationTextPipeline::with_context_vocabulary(
+            true,
+            &[],
+            &[],
+            &["auto-next".to_string(), "pre-commit".to_string()],
+        );
+        assert_eq!(
+            pipe_screen.apply("I think the auto-necks should be conservative."),
+            "I think the auto-next should be conservative."
+        );
+        assert_eq!(
+            pipe_screen.apply("Keep auto-save, auto-test, and long necks untouched."),
+            "Keep auto-save, auto-test, and long necks untouched."
+        );
     }
 }

@@ -1,7 +1,13 @@
+pub mod attention;
 pub mod brand;
 pub mod ghost_cursor;
 pub mod redact;
 
+pub use attention::{
+    is_safe_attention_url, sanitize_attention_request, AttentionAutoResolve, AttentionFocusTarget,
+    AttentionItem, AttentionPriority, AttentionQueueSnapshot, AttentionQueueState,
+    PushAttentionItemRequest, MAX_ATTENTION_ITEMS,
+};
 pub use ghost_cursor::{
     default_ghost_cursor_allowed_apps, GhostAbortReason, GhostActionOutcome, GhostAxControl,
     GhostAxDiff, GhostAxSnapshot, GhostAxValueChange, GhostAxWindow, GhostControlRiskTier,
@@ -201,7 +207,7 @@ pub enum TranscriptSource {
     SystemAudio,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptSegment {
     pub id: Uuid,
@@ -940,6 +946,22 @@ fn default_toggle_voice_mute_hotkey() -> String {
     "Alt+Shift+M".to_string()
 }
 
+fn default_next_attention_item_hotkey() -> String {
+    "Alt+N".to_string()
+}
+
+fn default_toggle_auto_next_hotkey() -> String {
+    "Alt+A".to_string()
+}
+
+fn default_toggle_queue_hotkey() -> String {
+    "Alt+Q".to_string()
+}
+
+fn default_focus_hud_hotkey() -> String {
+    "Alt+H".to_string()
+}
+
 fn default_dev_recorder_enabled() -> bool {
     cfg!(debug_assertions)
 }
@@ -1073,6 +1095,14 @@ pub struct HotkeyConfig {
     pub toggle_stealth: String,
     #[serde(default = "default_toggle_voice_mute_hotkey")]
     pub toggle_voice_mute: String,
+    #[serde(default = "default_next_attention_item_hotkey")]
+    pub next_attention_item: String,
+    #[serde(default = "default_toggle_auto_next_hotkey")]
+    pub toggle_auto_next: String,
+    #[serde(default = "default_toggle_queue_hotkey")]
+    pub toggle_queue: String,
+    #[serde(default = "default_focus_hud_hotkey")]
+    pub focus_hud: String,
 }
 
 impl Default for HotkeyConfig {
@@ -1093,6 +1123,10 @@ impl Default for HotkeyConfig {
             flag_issue: default_flag_issue_hotkey(),
             toggle_stealth: default_toggle_stealth_hotkey(),
             toggle_voice_mute: default_toggle_voice_mute_hotkey(),
+            next_attention_item: default_next_attention_item_hotkey(),
+            toggle_auto_next: default_toggle_auto_next_hotkey(),
+            toggle_queue: default_toggle_queue_hotkey(),
+            focus_hud: default_focus_hud_hotkey(),
         }
     }
 }
@@ -1294,6 +1328,9 @@ pub enum HudEvent {
         settings: Box<AppSettings>,
     },
     ShortcutHintsToggled,
+    TranscriptToggled,
+    AttentionQueueToggled,
+    HudFocused,
     FocusedWindowChanged {
         window: Box<ActiveWindowInfo>,
         redacted: bool,
@@ -1317,6 +1354,18 @@ pub enum HudEvent {
     TtsSpeakingChanged {
         speaking: bool,
         card_id: Option<String>,
+    },
+    AttentionQueueUpdated(AttentionQueueSnapshot),
+    TranscriptSessionChanged {
+        kind: TranscriptSessionChangeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_session: Option<Box<TranscriptSessionSummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sealed_session: Option<Box<TranscriptSessionSummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_segments: Option<Vec<TranscriptSegment>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_markers_ms: Option<Vec<i64>>,
     },
 }
 
@@ -1348,7 +1397,7 @@ pub struct DashcamSettings {
     /// Whether saved Dashcam clips/sessions also bundle raw audio alongside Markdown + keyframes.
     #[serde(default)]
     pub save_raw_audio_in_clips: bool,
-    /// Optional custom directory for saved Dashcam clips/sessions (defaults to `~/Documents/Computer HUD/Clips`).
+    /// Optional custom directory for saved Dashcam clips/sessions (defaults to `~/Documents/Bugle/Clips`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clips_dir: Option<String>,
 }
@@ -1487,6 +1536,155 @@ pub struct SavedDashcamClip {
     pub snapshot_count: usize,
     pub transcript_count: usize,
     pub frame_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TranscriptSessionSourceKind {
+    Meeting,
+    Video,
+    Media,
+    #[default]
+    Recording,
+}
+
+impl TranscriptSessionSourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Meeting => "meeting",
+            Self::Video => "video",
+            Self::Media => "media",
+            Self::Recording => "recording",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "meeting" => Self::Meeting,
+            "video" => Self::Video,
+            "media" => Self::Media,
+            _ => Self::Recording,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TranscriptSessionCutoffReason {
+    #[default]
+    Active,
+    MediaSwitch,
+    MeetingEnded,
+    SilenceGap,
+    Stopped,
+    Manual,
+}
+
+impl TranscriptSessionCutoffReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::MediaSwitch => "media_switch",
+            Self::MeetingEnded => "meeting_ended",
+            Self::SilenceGap => "silence_gap",
+            Self::Stopped => "stopped",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "media_switch" | "mediaswitch" => Self::MediaSwitch,
+            "meeting_ended" | "meetingended" => Self::MeetingEnded,
+            "silence_gap" | "silencegap" => Self::SilenceGap,
+            "stopped" => Self::Stopped,
+            "manual" => Self::Manual,
+            _ => Self::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TranscriptSessionChangeKind {
+    Started,
+    Resumed,
+    Sealed,
+    Updated,
+    Renamed,
+    Merged,
+    Deleted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSessionFlag {
+    pub speaker_label: String,
+    pub text: String,
+    #[serde(default)]
+    pub is_phrase: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSessionPageContext {
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default)]
+    pub window_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSessionSummary {
+    pub id: String,
+    pub title: String,
+    pub source_kind: TranscriptSessionSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_label: Option<String>,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub duration_secs: u64,
+    pub segment_count: usize,
+    pub word_count: usize,
+    #[serde(default)]
+    pub speakers: Vec<String>,
+    #[serde(default)]
+    pub preview_text: String,
+    pub cutoff_reason: TranscriptSessionCutoffReason,
+    pub is_active: bool,
+    #[serde(default)]
+    pub resumed_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSessionDetail {
+    pub summary: TranscriptSessionSummary,
+    #[serde(default)]
+    pub segments: Vec<TranscriptSegment>,
+    #[serde(default)]
+    pub resume_markers_ms: Vec<i64>,
+    #[serde(default)]
+    pub flagged_excerpts: Vec<TranscriptSessionFlag>,
+    #[serde(default)]
+    pub page_contexts: Vec<TranscriptSessionPageContext>,
 }
 
 /// Controls when Input mode (`⌥1` live dictation / paste) automatically appends
@@ -1680,6 +1878,11 @@ pub struct AppSettings {
     /// Context switches are always persisted to `activity-log.jsonl` for full workflow trajectory capture.
     #[serde(default)]
     pub show_context_switches_in_activity_log: bool,
+    /// Enable the built-in on-device AI assistant (`bugle-llm` Metal/CPU worker) for Ask HUD and Anchor Pill.
+    /// Turning this off immediately unloads the local LLM worker (0 MB) and prevents startup prewarm
+    /// while keeping Voice Dictation, Dashcam, Transcripts, MCP, and cloud/Ollama providers active.
+    #[serde(default = "default_true")]
+    pub local_chatbot_enabled: bool,
     /// Last active top-level HUD feature ("input" | "ask" | "call") so restarts/rebuilds
     /// restore the exact mode the user was on (including Record / Call Copilot mode).
     #[serde(default)]
@@ -1693,13 +1896,13 @@ pub struct AppSettings {
     /// Floating OS-level Anchor Pill (Highlight-to-Ask + Ambient Pre-Answered Pill).
     #[serde(default)]
     pub anchor_pill: AnchorPillSettings,
-    /// User-approved IDs of installed disk tools (`<config>/computer-hud/tools/*`).
+    /// User-approved IDs of installed disk tools (`<config>/bugle/tools/*`).
     #[serde(default)]
     pub enabled_tools: Vec<String>,
     /// SHA-256 security fingerprints of user-approved disk tool manifests (`tool_id -> sha256`).
     #[serde(default)]
     pub approved_tool_hashes: HashMap<String, String>,
-    /// User-approved IDs of opt-in disk/external app adapters (`<config>/computer-hud/adapters/*`).
+    /// User-approved IDs of opt-in disk/external app adapters (`<config>/bugle/adapters/*`).
     #[serde(default)]
     pub enabled_adapters: Vec<String>,
     /// SHA-256 security fingerprints of user-approved opt-in disk adapter manifests (`adapter_id -> sha256`).
@@ -1708,6 +1911,11 @@ pub struct AppSettings {
     /// IDs of built-in or declarative app adapters explicitly disabled by the user.
     #[serde(default)]
     pub disabled_adapters: Vec<String>,
+    /// Canonical app/site scopes (e.g. `"orca"`, `"antigravity"`, `"cursor"`, `"claude.ai"`)
+    /// where within-app Attention Queue `Auto-next` has been turned OFF by the user.
+    /// Empty = default ON for every app (opt-out per app).
+    #[serde(default)]
+    pub attention_auto_next_disabled_apps: Vec<String>,
     /// Whether the conversational first-run welcome flow has been completed or skipped.
     /// Defaults to `true` when deserializing existing settings files that predate this field,
     /// and `false` for brand-new installs (`AppSettings::default()`).
@@ -2047,7 +2255,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_version: 11,
+            settings_version: 12,
             primary_model: ModelConfig {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-4o".to_string(),
@@ -2116,6 +2324,7 @@ impl Default for AppSettings {
             dev_recorder: DevRecorderConfig::default(),
             input_context_mode: InputContextMode::CodingApps,
             show_context_switches_in_activity_log: false,
+            local_chatbot_enabled: true,
             last_hud_mode: None,
             dashcam: DashcamSettings::default(),
             voice_app_routing: VoiceAppRoutingConfig::default(),
@@ -2125,6 +2334,7 @@ impl Default for AppSettings {
             enabled_adapters: Vec::new(),
             approved_adapter_hashes: HashMap::new(),
             disabled_adapters: Vec::new(),
+            attention_auto_next_disabled_apps: Vec::new(),
             onboarding_completed: false,
             speak_agent_replies: false,
             hud_window_size: HudWindowSizePreset::Standard,
@@ -2134,6 +2344,29 @@ impl Default for AppSettings {
             ghost_cursor: GhostCursorSettings::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppResourceUsage {
+    pub main_pid: u32,
+    pub main_cpu_percent: f32,
+    pub main_rss_bytes: u64,
+    pub llm_worker_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_worker_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_loaded_model: Option<String>,
+    pub llm_cpu_percent: f32,
+    pub llm_rss_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_idle_secs: Option<u64>,
+    #[serde(default)]
+    pub loaded_whisper_models: Vec<String>,
+    pub hot_moment_count: usize,
+    pub hot_moment_bytes: u64,
+    pub total_cpu_percent: f32,
+    pub total_rss_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

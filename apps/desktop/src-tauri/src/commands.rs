@@ -62,6 +62,12 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
         let sys_audio = DefaultSystemAudioCapturer;
         let mut recent_transcripts = st.store.recent_transcripts(200);
         recent_transcripts.reverse();
+        let active_session_detail = st.store.active_transcript_session();
+        let active_transcript_session = active_session_detail.as_ref().map(|d| d.summary.clone());
+        let active_resume_markers_ms = active_session_detail
+            .as_ref()
+            .map(|d| d.resume_markers_ms.clone())
+            .unwrap_or_default();
         let cached_window = st.focused_window.read().clone();
         let cached_redaction = if cached_window.is_some() {
             st.focused_window_redaction.read().clone()
@@ -96,6 +102,8 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
             focused_window_redacted: redaction_reason.is_some(),
             focused_window_redaction_reason: redaction_reason,
             recent_transcripts,
+            active_transcript_session,
+            active_resume_markers_ms,
             call_active: st.call_mode_active.load(Ordering::Relaxed),
             call_mic_active: st.call_mic_active.load(Ordering::Relaxed),
             call_auto_answer: st.call_auto_answer.load(Ordering::Relaxed),
@@ -104,6 +112,7 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
             dashcam_status: crate::dashcam::current_dashcam_status(&st),
             tool_route: crate::tools::compute_tool_route_state(&st),
             always_on_voice: crate::always_on_voice::compute_always_on_voice_status(&st, None),
+            attention_queue: crate::attention::current_snapshot(&st),
         }
     })
     .await
@@ -260,8 +269,35 @@ pub(crate) async fn save_call_transcript(
             }
         });
 
+    let active_session = state.store.active_transcript_session();
+    let effective_existing_file = existing_file_name.or_else(|| {
+        active_session
+            .as_ref()
+            .and_then(|d| d.summary.markdown_file_name.clone())
+    });
+
     let dir = saved_transcripts_dir();
     let flags = flagged_excerpts.unwrap_or_default();
+    let flags_for_session: Vec<shared_types::TranscriptSessionFlag> = flags
+        .iter()
+        .map(|f| shared_types::TranscriptSessionFlag {
+            speaker_label: f.speaker_label.clone(),
+            text: f.text.clone(),
+            is_phrase: f.is_phrase,
+            timestamp_ms: None,
+        })
+        .collect();
+    let contexts_for_session: Vec<shared_types::TranscriptSessionPageContext> = resolved_contexts
+        .iter()
+        .map(|c| shared_types::TranscriptSessionPageContext {
+            app_name: c.app_name.clone(),
+            window_title: c.window_title.clone(),
+            url: c.url.clone(),
+            captured_at: c.captured_at.clone(),
+            text: c.text.clone(),
+        })
+        .collect();
+    let title_for_session = title.clone();
     let summary = tokio::task::spawn_blocking(move || {
         write_saved_transcript_to_dir(
             &dir,
@@ -271,12 +307,34 @@ pub(crate) async fn save_call_transcript(
             &flags,
             &resolved_contexts,
             duration_secs,
-            existing_file_name.as_deref(),
+            effective_existing_file.as_deref(),
             chrono::Local::now(),
         )
     })
     .await
     .map_err(|e| format!("save transcript worker error: {e}"))??;
+    if let Some(active) = active_session {
+        let sid = active.summary.id.clone();
+        state.store.update_transcript_session_markdown_meta(
+            &sid,
+            &summary.file_name,
+            &summary.path,
+        );
+        if let Some(updated) = state.store.sync_transcript_session_extras(
+            &sid,
+            flags_for_session,
+            contexts_for_session,
+            title_for_session.as_deref(),
+        ) {
+            let _ = state.events_tx.send(HudEvent::TranscriptSessionChanged {
+                kind: shared_types::TranscriptSessionChangeKind::Updated,
+                active_session: Some(Box::new(updated.summary)),
+                sealed_session: None,
+                live_segments: None,
+                resume_markers_ms: Some(updated.resume_markers_ms),
+            });
+        }
+    }
     tracing::info!(
         file = %summary.file_name,
         sections = summary.section_count,
@@ -317,6 +375,207 @@ pub(crate) async fn open_saved_transcript(
     })
     .await
     .map_err(|e| format!("open transcript worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn list_transcript_sessions(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    query: Option<String>,
+) -> Result<Vec<shared_types::TranscriptSessionSummary>, String> {
+    let store = state.store.clone();
+    let lim = limit.unwrap_or(100);
+    tokio::task::spawn_blocking(move || store.list_transcript_sessions(lim, query.as_deref()))
+        .await
+        .map_err(|e| format!("list transcript sessions worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn get_transcript_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Option<shared_types::TranscriptSessionDetail>, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || store.get_transcript_session(&session_id))
+        .await
+        .map_err(|e| format!("get transcript session worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn rename_transcript_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    title: String,
+) -> Result<shared_types::TranscriptSessionSummary, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let summary = st.store.rename_transcript_session(&session_id, &title)?;
+        let active_summary = if summary.is_active {
+            Some(Box::new(summary.clone()))
+        } else {
+            st.store
+                .active_transcript_session()
+                .map(|d| Box::new(d.summary))
+        };
+        let _ = st.events_tx.send(HudEvent::TranscriptSessionChanged {
+            kind: shared_types::TranscriptSessionChangeKind::Renamed,
+            active_session: active_summary,
+            sealed_session: if summary.is_active {
+                None
+            } else {
+                Some(Box::new(summary.clone()))
+            },
+            live_segments: None,
+            resume_markers_ms: None,
+        });
+        Ok(summary)
+    })
+    .await
+    .map_err(|e| format!("rename transcript session worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn delete_transcript_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let was_active = st
+            .store
+            .get_transcript_session(&session_id)
+            .map(|d| d.summary.is_active)
+            .unwrap_or(false);
+        let _ = st.store.delete_transcript_session(&session_id)?;
+        if was_active {
+            st.store.clear_transcripts();
+        }
+        let active_summary = st
+            .store
+            .active_transcript_session()
+            .map(|d| Box::new(d.summary));
+        let _ = st.events_tx.send(HudEvent::TranscriptSessionChanged {
+            kind: shared_types::TranscriptSessionChangeKind::Deleted,
+            active_session: active_summary,
+            sealed_session: None,
+            live_segments: if was_active { Some(Vec::new()) } else { None },
+            resume_markers_ms: if was_active { Some(Vec::new()) } else { None },
+        });
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("delete transcript session worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn merge_transcript_sessions(
+    state: State<'_, AppState>,
+    older_session_id: String,
+    newer_session_id: String,
+) -> Result<shared_types::TranscriptSessionDetail, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let (merged, _removed_md) = st
+            .store
+            .merge_transcript_sessions(&older_session_id, &newer_session_id)?;
+        let _ = st.events_tx.send(HudEvent::TranscriptSessionChanged {
+            kind: shared_types::TranscriptSessionChangeKind::Merged,
+            active_session: if merged.summary.is_active {
+                Some(Box::new(merged.summary.clone()))
+            } else {
+                st.store
+                    .active_transcript_session()
+                    .map(|d| Box::new(d.summary))
+            },
+            sealed_session: if merged.summary.is_active {
+                None
+            } else {
+                Some(Box::new(merged.summary.clone()))
+            },
+            live_segments: if merged.summary.is_active {
+                Some(merged.segments.clone())
+            } else {
+                None
+            },
+            resume_markers_ms: if merged.summary.is_active {
+                Some(merged.resume_markers_ms.clone())
+            } else {
+                None
+            },
+        });
+        Ok(merged)
+    })
+    .await
+    .map_err(|e| format!("merge transcript sessions worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn export_transcript_session_markdown(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<SavedTranscriptSummary, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let detail = st
+            .store
+            .get_transcript_session(&session_id)
+            .ok_or_else(|| "Transcript session not found".to_string())?;
+        let saved =
+            crate::transcript_sessions::export_session_markdown_blocking(&st.store, &detail)?;
+        let updated_summary = st.store.get_transcript_session(&session_id).map(|d| d.summary);
+        let active_summary = st
+            .store
+            .active_transcript_session()
+            .map(|d| Box::new(d.summary));
+        let _ = st.events_tx.send(HudEvent::TranscriptSessionChanged {
+            kind: shared_types::TranscriptSessionChangeKind::Updated,
+            active_session: active_summary,
+            sealed_session: updated_summary
+                .filter(|s| !s.is_active)
+                .map(Box::new),
+            live_segments: None,
+            resume_markers_ms: None,
+        });
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| format!("export transcript session worker error: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn start_new_transcript_session(
+    state: State<'_, AppState>,
+) -> Result<Option<shared_types::TranscriptSessionSummary>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        st.cancel_call_inspect_internal();
+        let archived = crate::transcript_sessions::seal_active_session_and_sync(
+            &st,
+            shared_types::TranscriptSessionCutoffReason::Manual,
+            true,
+        );
+        st.call_echo_dedup.lock().clear();
+        st.call_diarizer.lock().reset_session();
+        st.call_speaker_labeler.lock().reset();
+        st.meeting_speaker_timeline.lock().clear();
+        st.call_words_since_ai.store(0, Ordering::Relaxed);
+        *st.last_call_ai_at.lock() = None;
+        let inspect_ids: Vec<String> = st
+            .cards
+            .read()
+            .iter()
+            .filter(|c| c.source.starts_with("call-inspect:"))
+            .map(|c| c.id.clone())
+            .collect();
+        for id in inspect_ids {
+            st.dismiss_card(&id);
+        }
+        emit_call_interim(&st, TranscriptSpeaker::System, String::new(), None);
+        emit_call_interim(&st, TranscriptSpeaker::User, String::new(), None);
+        Ok(archived)
+    })
+    .await
+    .map_err(|e| format!("start new transcript session worker error: {e}"))?
 }
 
 #[tauri::command]
@@ -494,10 +753,12 @@ pub(crate) async fn reveal_local_path(
 #[tauri::command]
 pub(crate) fn clear_transcripts(state: State<'_, AppState>) {
     state.cancel_call_inspect_internal();
+    let preserved = state.store.clear_active_transcript_session_on_discard();
     state.store.clear_transcripts();
     state.call_echo_dedup.lock().clear();
     state.call_diarizer.lock().reset_session();
     state.call_speaker_labeler.lock().reset();
+    state.meeting_speaker_timeline.lock().clear();
     state.call_words_since_ai.store(0, Ordering::Relaxed);
     *state.last_call_ai_at.lock() = None;
     let inspect_ids: Vec<String> = state
@@ -512,6 +773,13 @@ pub(crate) fn clear_transcripts(state: State<'_, AppState>) {
     }
     emit_call_interim(&state, TranscriptSpeaker::System, String::new(), None);
     emit_call_interim(&state, TranscriptSpeaker::User, String::new(), None);
+    let _ = state.events_tx.send(HudEvent::TranscriptSessionChanged {
+        kind: shared_types::TranscriptSessionChangeKind::Sealed,
+        active_session: None,
+        sealed_session: preserved.map(|d| Box::new(d.summary)),
+        live_segments: Some(Vec::new()),
+        resume_markers_ms: Some(Vec::new()),
+    });
 }
 
 #[tauri::command]
@@ -755,6 +1023,18 @@ pub(crate) async fn update_settings(
     let _ = state
         .events_tx
         .send(HudEvent::SettingsUpdated(Box::new(fresh_settings.clone())));
+
+    if prev.local_chatbot_enabled && !fresh_settings.local_chatbot_enabled {
+        crate::anchor_pill::stop_embedded_llm_preload(state.inner());
+        if let Some(prev_task) = state.pending_ask_prewarm_task.lock().take() {
+            prev_task.abort();
+        }
+        *state.pending_ask_prewarm.lock() = None;
+        let _ = tokio::task::spawn_blocking(embedded_llm::clear_embedded_llm_cache).await;
+    } else if !prev.local_chatbot_enabled && fresh_settings.local_chatbot_enabled {
+        state.anchor_pill.lock().local_probe_cache = None;
+        crate::anchor_pill::spawn_embedded_llm_preload(state.inner().clone(), false);
+    }
 
     let stt_model_changed = prev.stt.provider != fresh_settings.stt.provider
         || prev.stt.model != fresh_settings.stt.model
@@ -2826,6 +3106,9 @@ pub(crate) fn clear_cards(state: State<'_, AppState>, scope: Option<String>) {
     for id in ids {
         state.dismiss_card(&id);
     }
+    if scope_str == "all" || scope_str == "activity" {
+        save_activity_log_ui_cutoff(Utc::now());
+    }
 }
 
 #[tauri::command]
@@ -3081,4 +3364,236 @@ pub(crate) async fn set_mcp_rule_enabled(
     })
     .await
     .map_err(|e| format!("MCP rule worker error: {e}"))?
+}
+
+fn round_one_decimal(v: f32) -> f32 {
+    if !v.is_finite() || v < 0.0 {
+        return 0.0;
+    }
+    (v * 10.0).round() / 10.0
+}
+
+pub(crate) fn parse_ps_resource_output(stdout: &str) -> std::collections::HashMap<u32, (f32, u64)> {
+    let mut out = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid_raw) = parts.next() else {
+            continue;
+        };
+        let Some(cpu_raw) = parts.next() else {
+            continue;
+        };
+        let Some(rss_raw) = parts.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_raw.parse::<u32>() else {
+            continue;
+        };
+        let cpu = cpu_raw
+            .replace(',', ".")
+            .parse::<f32>()
+            .unwrap_or(0.0);
+        let rss_kb = rss_raw.parse::<u64>().unwrap_or(0);
+        out.insert(pid, (round_one_decimal(cpu), rss_kb.saturating_mul(1024)));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn sample_process_resources(pids: &[u32]) -> std::collections::HashMap<u32, (f32, u64)> {
+    if pids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let pids_csv = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(output) = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", "pid=,%cpu=,rss=", "-p", &pids_csv])
+        .output()
+    else {
+        return std::collections::HashMap::new();
+    };
+    if !output.status.success() {
+        return std::collections::HashMap::new();
+    }
+    parse_ps_resource_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(unix))]
+fn sample_process_resources(_pids: &[u32]) -> std::collections::HashMap<u32, (f32, u64)> {
+    std::collections::HashMap::new()
+}
+
+fn collect_app_resource_usage_sync(
+    store: &context_engine::ContextStore,
+) -> shared_types::AppResourceUsage {
+    let main_pid = std::process::id();
+    let llm_status = embedded_llm::embedded_llm_worker_status();
+    let mut pids = vec![main_pid];
+    if let Some(worker_pid) = llm_status.pid {
+        if worker_pid != main_pid {
+            pids.push(worker_pid);
+        }
+    }
+    let samples = sample_process_resources(&pids);
+    let (main_cpu_percent, main_rss_bytes) = samples.get(&main_pid).copied().unwrap_or((0.0, 0));
+
+    let (llm_worker_running, llm_worker_pid, llm_loaded_model, llm_cpu_percent, llm_rss_bytes, llm_idle_secs) =
+        if let Some(worker_pid) = llm_status.pid {
+            let live_sample = samples.get(&worker_pid).copied();
+            #[cfg(unix)]
+            let alive = live_sample.is_some();
+            #[cfg(not(unix))]
+            let alive = llm_status.running;
+
+            if alive {
+                let (cpu, rss) = live_sample.unwrap_or((0.0, 0));
+                (
+                    true,
+                    Some(worker_pid),
+                    llm_status.loaded_model_id,
+                    cpu,
+                    rss,
+                    llm_status.idle_secs,
+                )
+            } else {
+                (false, None, None, 0.0, 0, None)
+            }
+        } else {
+            (false, None, None, 0.0, 0, None)
+        };
+
+    let loaded_whisper_models = perception::loaded_whisper_models();
+    let (hot_moment_count, hot_moment_bytes) = store.hot_moment_stats();
+    let total_cpu_percent = round_one_decimal(main_cpu_percent + llm_cpu_percent);
+    let total_rss_bytes = main_rss_bytes.saturating_add(llm_rss_bytes);
+
+    shared_types::AppResourceUsage {
+        main_pid,
+        main_cpu_percent,
+        main_rss_bytes,
+        llm_worker_running,
+        llm_worker_pid,
+        llm_loaded_model,
+        llm_cpu_percent,
+        llm_rss_bytes,
+        llm_idle_secs,
+        loaded_whisper_models,
+        hot_moment_count,
+        hot_moment_bytes,
+        total_cpu_percent,
+        total_rss_bytes,
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn get_app_resource_usage(
+    state: State<'_, AppState>,
+) -> Result<shared_types::AppResourceUsage, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || collect_app_resource_usage_sync(&store))
+        .await
+        .map_err(|e| format!("resource telemetry worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn unload_local_ai_worker(
+    state: State<'_, AppState>,
+) -> Result<shared_types::AppResourceUsage, String> {
+    crate::anchor_pill::stop_embedded_llm_preload(state.inner());
+    if let Some(prev_task) = state.pending_ask_prewarm_task.lock().take() {
+        prev_task.abort();
+    }
+    *state.pending_ask_prewarm.lock() = None;
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        embedded_llm::clear_embedded_llm_cache();
+        collect_app_resource_usage_sync(&store)
+    })
+    .await
+    .map_err(|e| format!("unload local AI worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) fn list_attention_items(
+    state: State<'_, AppState>,
+) -> shared_types::AttentionQueueSnapshot {
+    crate::attention::current_snapshot(state.inner())
+}
+
+#[tauri::command]
+pub(crate) fn set_attention_flow_mode(
+    state: State<'_, AppState>,
+    enabled: bool,
+    app_scope: Option<String>,
+) -> shared_types::AttentionQueueSnapshot {
+    crate::attention::set_flow_auto_advance_impl(state.inner(), enabled, app_scope)
+}
+
+#[tauri::command]
+pub(crate) async fn watch_current_orca_thread(
+    state: State<'_, AppState>,
+) -> Result<shared_types::AttentionQueueSnapshot, String> {
+    crate::attention::watch_current_orca_thread_impl(state.inner()).await
+}
+
+#[tauri::command]
+pub(crate) fn push_attention_item(
+    state: State<'_, AppState>,
+    request: shared_types::PushAttentionItemRequest,
+) -> Result<shared_types::AttentionItem, String> {
+    crate::attention::upsert_item(state.inner(), request)
+}
+
+#[tauri::command]
+pub(crate) async fn focus_attention_item(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    crate::attention::focus_attention_item_impl(state.inner(), &id).await
+}
+
+#[tauri::command]
+pub(crate) async fn focus_next_attention_item(
+    state: State<'_, AppState>,
+) -> Result<Option<shared_types::AttentionItem>, String> {
+    crate::attention::focus_next_attention_item_impl(state.inner()).await
+}
+
+#[tauri::command]
+pub(crate) fn snooze_attention_item(
+    state: State<'_, AppState>,
+    id: String,
+    duration_secs: Option<u64>,
+) -> bool {
+    crate::attention::snooze_item(state.inner(), &id, duration_secs.unwrap_or(15 * 60))
+}
+
+#[tauri::command]
+pub(crate) fn dismiss_attention_item(state: State<'_, AppState>, id: String) -> bool {
+    crate::attention::dismiss_item(state.inner(), &id)
+}
+
+#[tauri::command]
+pub(crate) async fn return_focus_to_previous_app(
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    Ok(crate::background::return_focus_to_previous_app_impl(state.inner()).await)
+}
+
+#[cfg(test)]
+mod resource_usage_tests {
+    use super::*;
+
+    #[test]
+    fn parse_ps_resource_output_handles_multiple_pids_and_locales() {
+        let sample = " 12345  14.7  456789\n  67890   0,0  1048576\n\ninvalid line\n";
+        let map = parse_ps_resource_output(sample);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&12345), Some(&(14.7, 456789 * 1024)));
+        assert_eq!(map.get(&67890), Some(&(0.0, 1048576 * 1024)));
+    }
 }

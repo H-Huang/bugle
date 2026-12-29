@@ -955,4 +955,74 @@ describe("MyDataTab", () => {
       Element.prototype.scrollIntoView = origScrollIntoView;
     }
   });
+
+  it("renders Shortcut Usage frequency analytics and Shorten candidate badges in memory.db Inspector", async () => {
+    mockApi.getMyDataFrictionAnalytics.mockResolvedValue({
+      dbPath: "/Users/test/Library/Application Support/bugle/dashcam/memory.db",
+      tableCounts: {
+        snapshots: 0,
+        transcripts: 0,
+        transcriptSessions: 0,
+        clips: 0,
+        devUtterances: 0,
+        devFrictionSignals: 0,
+        devFlags: 0,
+        shortcutUsageEvents: 14,
+        workEpisodes: 0,
+        workEvents: 0,
+      },
+      analytics: {
+        sinceDays: 30,
+        totalUtterances: 0,
+        totalSignals: 0,
+        totalFlags: 0,
+        overallFrictionRate: 0,
+        byApp: [],
+        byCommit: [],
+        recentSignals: [],
+      },
+      shortcutUsage: {
+        sinceDays: 30,
+        totalEvents: 14,
+        byAction: [
+          {
+            actionId: "voice_mute_or_ptt",
+            shortcut: "Alt+Space",
+            triggerKind: "global_hotkey",
+            keyCount: 2,
+            count: 8,
+            share: 8 / 14,
+            lastUsedMs: Date.now(),
+            highKeyCountCandidate: false,
+          },
+          {
+            actionId: "toggle_auto_next",
+            shortcut: "Alt+S -> A",
+            triggerKind: "leader_key",
+            keyCount: 3,
+            count: 6,
+            share: 6 / 14,
+            lastUsedMs: Date.now(),
+            highKeyCountCandidate: true,
+          },
+        ],
+      },
+    });
+
+    render(
+      <MyDataTab
+        draft={makeSettings()}
+        commitDraft={vi.fn()}
+        highlightedSettingId={null}
+      />
+    );
+
+    const panel = await screen.findByTestId("shortcut-usage-analytics");
+    expect(panel).toHaveTextContent("14 triggers");
+    expect(panel).toHaveTextContent("voice mute or ptt");
+    expect(panel).toHaveTextContent("Alt+Space");
+    expect(panel).toHaveTextContent("toggle auto next");
+    expect(panel).toHaveTextContent("Alt+S -> A");
+    expect(panel).toHaveTextContent("Shorten? (3 keys)");
+  });
 });

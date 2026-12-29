@@ -4,14 +4,16 @@ pub mod moments;
 pub mod retriever;
 pub mod store;
 pub mod trace_export;
+pub mod transcript_sessions;
 pub mod work_traces;
 
 pub use clips::{
     default_clips_dir, export_pinned_session_clip, export_retroactive_clip, ExportClipOptions,
 };
 pub use dev_telemetry::{
-    DevFlagRow, DevFrictionAnalyticsSummary, DevFrictionBucketStats, DevFrictionSignalRow,
-    DevUtteranceRow, MemoryDbTableCounts, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
+    count_shortcut_keys, DevFlagRow, DevFrictionAnalyticsSummary, DevFrictionBucketStats,
+    DevFrictionSignalRow, DevUtteranceRow, MemoryDbTableCounts, ShortcutUsageAnalyticsSummary,
+    ShortcutUsageBucketStats, ShortcutUsageEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
 };
 pub use moments::{
     CaptureTrigger, HotUiMoment, HotUiMomentSummary, MAX_HOT_MOMENTS, MAX_HOT_MOMENT_AGE_SECS,
@@ -25,6 +27,11 @@ pub use store::{clean_screen_excerpt, sanitize_fts_query, ContextStore, PruneRep
 pub use trace_export::{
     scrub_trace_text, TraceExportManifest, TraceExportOptions, TraceExportPreview,
     TraceExportResult, TraceRedactionSample, WorkEpisodeExportRecord,
+};
+pub use transcript_sessions::{
+    TranscriptSessionContext, TranscriptSessionIngestOutcome,
+    DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES, DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
+    DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS,
 };
 pub use work_traces::{
     extract_url_domain, WorkEpisodeDetail, WorkEpisodeRow, WorkEventInput, WorkEventRow,

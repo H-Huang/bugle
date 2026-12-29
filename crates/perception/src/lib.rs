@@ -22,14 +22,15 @@ pub mod zoom_speaker;
 pub use audio::{
     check_always_on_raw_near_field, check_always_on_wake_rms, compute_rms, dedup_overlap_prefix,
     effective_mic_vad_threshold, encode_pcm_16khz_to_wav, encode_pcm_16khz_to_wav_base64,
-    encode_pcm_to_wav_16khz, is_record_stt_noise, list_input_devices,
+    encode_pcm_to_wav_16khz, evaluate_always_on_wake_gate,
+    evaluate_always_on_wake_gate_with_stats, is_record_stt_noise, list_input_devices,
     passes_always_on_wake_gate, passes_always_on_wake_gate_with_stats, passes_silero_speech_gate,
     process_mic_pcm, process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample,
     transcribe_wav, transcribe_wav_with_context, transcribe_wav_with_progress,
-    AudioRecorderHandle, CallSessionState, CallSessionTracker, DefaultSystemAudioCapturer,
-    EchoDeduplicator, MicLevelTracker, RecordAudioChunker, RecoveryAction, SegmentDisposition,
-    StreamRecoveryPolicy, SystemAudioCapturer, SystemAudioHandle, SystemAudioStatus,
-    VadWakeSnapshot, DEV_RING_CAPACITY_SAMPLES,
+    AlwaysOnWakeGateRejection, AudioRecorderHandle, CallSessionState, CallSessionTracker,
+    DefaultSystemAudioCapturer, EchoDeduplicator, MicLevelTracker, RecordAudioChunker,
+    RecoveryAction, SegmentDisposition, StreamRecoveryPolicy, SystemAudioCapturer,
+    SystemAudioHandle, SystemAudioStatus, VadWakeSnapshot, DEV_RING_CAPACITY_SAMPLES,
 };
 pub use capture::{
     capture_fast_preview, capture_fast_preview_excluding, capture_screen_png,
@@ -79,7 +80,7 @@ pub use process_tree::{
 pub use platform_window::{
     activate_app_by_pid, check_permissions, configure_anchor_window, configure_hud_window,
     copy_png_to_clipboard, copy_text_to_clipboard_native,
-    copy_text_to_clipboard_transient_native, paste_into_focused_app,
+    copy_text_to_clipboard_transient_native, focus_app_window_by_title, paste_into_focused_app,
     press_submit_key_in_app, register_hud_dock_icon_png, replace_tail_in_focused_app,
     request_permission, seconds_since_last_user_input, show_anchor_window_without_focus,
     type_text_into_focused_app, verify_hud_stealth,
@@ -115,7 +116,8 @@ pub use voice_prompt::{
 pub use whisper::{
     clear_whisper_cache, delete_whisper_model, download_whisper_model,
     evict_idle_whisper_engines, is_dual_model_active, is_primary_whisper_model_cached,
-    list_whisper_models, prewarm_primary_whisper_model, prewarm_streaming_whisper_model,
+    list_whisper_models, loaded_whisper_models, prewarm_primary_whisper_model,
+    prewarm_streaming_whisper_model,
     prewarm_whisper_model, resolve_streaming_whisper_model_target, resolve_whisper_model_target,
     streaming_max_tokens_for_samples, transcribe_embedded_whisper_pcm,
     transcribe_embedded_whisper_pcm_configured, transcribe_embedded_whisper_pcm_detailed,
@@ -133,9 +135,12 @@ pub use window::{
     SelectedTextInfo, WindowContext, WindowInspector,
 };
 pub use zoom_speaker::{
-    clean_speaker_name, crop_name_pill_rgb, detect_zoom_green_speaker_tiles,
-    extract_active_speaker_from_ax, extract_speaker_from_visual_frame, is_generic_speaker_label,
-    is_zoom_floating_window_title, is_zoom_meeting_window_title, probe_zoom_active_speaker,
-    ActiveSpeakerSource, AxWindowTexts, DetectedActiveSpeaker, MeetingSpeakerAutoLabeler, TileRect,
-    ZoomWindowInfo,
+    classify_meeting_window, clean_speaker_name, crop_name_pill_rgb, detect_local_os_user_full_name,
+    detect_meeting_highlight_tiles_strided, detect_zoom_green_speaker_tiles,
+    extract_active_speaker_from_ax, extract_local_user_name_from_ax,
+    extract_meeting_snapshot_from_ax, extract_speaker_from_visual_frame, is_generic_speaker_label,
+    is_zoom_floating_window_title, is_zoom_meeting_window_title, probe_meeting_ui_snapshot,
+    probe_zoom_active_speaker, select_meeting_windows, ActiveSpeakerSource, AxWindowTexts,
+    DetectedActiveSpeaker, HighlightPalette, MeetingAppKind, MeetingSpeakerAutoLabeler,
+    MeetingSpeakerTimeline, MeetingUiSnapshot, TileRect, ZoomWindowInfo,
 };

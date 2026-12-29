@@ -172,4 +172,32 @@ describe("MarkdownContent rich code blocks", () => {
     );
     expect(await screen.findByText("Copied")).toBeInTheDocument();
   });
+
+  it("keeps loose ordered lists in a single <ol> and closes CRLF fenced code blocks cleanly", () => {
+    const looseListMd = [
+      "1. First item",
+      "",
+      "1. Second item",
+      "",
+      "1. Third item",
+    ].join("\n");
+
+    const { container, rerender } = render(
+      <MarkdownContent markdown={looseListMd} streaming />
+    );
+    expect(container.querySelectorAll("ol")).toHaveLength(1);
+    expect(container.querySelectorAll("li")).toHaveLength(3);
+
+    // Transitioning streaming true -> false must preserve the single <ol> without splitting items.
+    rerender(<MarkdownContent markdown={looseListMd} streaming={false} />);
+    expect(container.querySelectorAll("ol")).toHaveLength(1);
+    expect(container.querySelectorAll("li")).toHaveLength(3);
+
+    // CRLF fenced code blocks must close on "```\r\n" rather than swallowing following text.
+    const crlfMd = "```ts\r\nconst x = 1;\r\n```\r\n\r\nAfter paragraph";
+    rerender(<MarkdownContent markdown={crlfMd} streaming={false} />);
+    expect(screen.getByText("TypeScript")).toBeInTheDocument();
+    expect(screen.getByText("After paragraph")).toBeInTheDocument();
+    expect(container.querySelector("code")?.textContent).not.toContain("After paragraph");
+  });
 });

@@ -287,6 +287,10 @@ struct CachedWhisperEngine {
     model_path: PathBuf,
     model_size_bytes: u64,
     last_used_ms: AtomicU64,
+    /// Precomputed token IDs (`0..eot_id`) to suppress on multilingual models whenever the user
+    /// explicitly locks `stt.language` to English (`en*`). Prevents multilingual Whisper models
+    /// (such as `large-v3-turbo`) from slipping into Polish/Cyrillic/CJK/Hangul on quiet clips.
+    english_suppressed_tokens: Vec<i32>,
     // Drop `state` before `ctx` because whisper_state references the underlying whisper_context.
     state: Mutex<WhisperState>,
     ctx: WhisperContext,
@@ -337,6 +341,28 @@ pub fn clear_whisper_cache() {
         }
         drop(engines);
     }
+}
+
+/// Returns the filenames/IDs of Whisper models currently loaded in Metal/GGML RAM
+/// (non-blocking `try_lock` so UI telemetry never stalls active dictation).
+pub fn loaded_whisper_models() -> Vec<String> {
+    let Some(cache) = CONTEXT_CACHE.get() else {
+        return Vec::new();
+    };
+    let Some(guard) = cache.try_lock() else {
+        return Vec::new();
+    };
+    guard
+        .iter()
+        .map(|engine| {
+            engine
+                .model_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.trim_start_matches("ggml-").trim_end_matches(".bin").to_string())
+                .unwrap_or_else(|| engine.model_path.to_string_lossy().to_string())
+        })
+        .collect()
 }
 
 /// Evicts cached Whisper Metal/GGML engines that have been idle for at least `idle_after`
@@ -982,10 +1008,12 @@ fn load_or_get_engine(model_path: &Path) -> Result<Arc<CachedWhisperEngine>> {
         .create_state()
         .map_err(|e| anyhow!("failed to allocate persistent Whisper state: {e}"))?;
     let model_size_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    let english_suppressed_tokens = build_english_suppressed_tokens(&ctx);
     let engine = Arc::new(CachedWhisperEngine {
         model_path: model_path.to_path_buf(),
         model_size_bytes,
         last_used_ms: AtomicU64::new(monotonic_ms()),
+        english_suppressed_tokens,
         state: Mutex::new(state),
         ctx,
     });
@@ -1015,6 +1043,50 @@ fn load_or_get_engine(model_path: &Path) -> Result<Arc<CachedWhisperEngine>> {
 struct LogitsRepetitionGuard {
     eot_id: i32,
     n_vocab: usize,
+    suppressed_tokens: *const i32,
+    suppressed_len: usize,
+}
+
+/// Returns `true` if a Whisper BPE token's raw UTF-8 bytes are compatible with English speech
+/// transcription (ASCII, Latin-1 Supplement loanword accents/symbols like `café`/`£`, and General
+/// Punctuation/Currency like `’`/`—`/`…`/`€`). Rejects Polish/Central-European (`U+0100..`),
+/// Greek, Cyrillic, Arabic, Hebrew, Indic, Thai, CJK, and Hangul tokens (including partial UTF-8
+/// lead-byte fragments that could assemble those scripts byte-by-byte).
+fn is_english_allowed_token_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.chars().all(|c| {
+            c.is_ascii()
+                || ('\u{00A0}'..='\u{00FF}').contains(&c)
+                || ('\u{2000}'..='\u{20CF}').contains(&c)
+        });
+    }
+    // Partial UTF-8 byte-level BPE fragment: allow ASCII, UTF-8 continuation bytes (`0x80..=0xBF`),
+    // and only the lead bytes (`0xC2`, `0xC3`, `0xE2`) used by Latin-1 Supplement & General
+    // Punctuation/Currency. Block all other lead bytes (`0xC4..=0xE1`, `0xE3..=0xFF`).
+    bytes.iter().all(|&b| {
+        b < 0x80 || (0x80..=0xBF).contains(&b) || matches!(b, 0xC2 | 0xC3 | 0xE2)
+    })
+}
+
+fn build_english_suppressed_tokens(ctx: &WhisperContext) -> Vec<i32> {
+    if !ctx.is_multilingual() {
+        return Vec::new();
+    }
+    let eot_id = ctx.token_eot();
+    let n_vocab = ctx.n_vocab().max(0);
+    let upper = eot_id.min(n_vocab).max(0);
+    let mut suppressed = Vec::new();
+    for id in 0..upper {
+        if let Ok(bytes) = ctx.token_to_bytes(id) {
+            if !is_english_allowed_token_bytes(bytes) {
+                suppressed.push(id);
+            }
+        }
+    }
+    suppressed
 }
 
 /// Identifies text token IDs that would extend an active consecutive repetition loop at the tail
@@ -1057,8 +1129,12 @@ fn find_looping_next_tokens(text_tokens: &[i32]) -> ([i32; 8], usize) {
     (suppressed, count)
 }
 
-/// Per-token `whisper.cpp` logits filter that prevents autoregressive decode loops from burning
-/// 100–224 tokens (1.5–3.0s GPU stall) in greedy streaming or beam search.
+/// Per-token `whisper.cpp` logits filter that:
+/// 1. Enforces the cached English-script mask on multilingual models when language is locked to
+///    English (preventing silent slips into Polish/Cyrillic/CJK/Hangul on quiet or short clips).
+/// 2. Prevents autoregressive decode loops from burning 100–224 tokens (1.5–3.0s GPU stall) in
+///    greedy streaming or beam search.
+///
 /// Never suppresses special/EOT/timestamp tokens (`id >= eot_id`), so decoding always terminates.
 unsafe extern "C" fn filter_whisper_loop_logits(
     _ctx: *mut WhisperSysContext,
@@ -1068,11 +1144,22 @@ unsafe extern "C" fn filter_whisper_loop_logits(
     logits: *mut f32,
     user_data: *mut std::ffi::c_void,
 ) {
-    if tokens.is_null() || logits.is_null() || n_tokens <= 0 || user_data.is_null() {
+    if logits.is_null() || user_data.is_null() {
         return;
     }
     let guard = &*(user_data as *const LogitsRepetitionGuard);
     if guard.eot_id <= 0 || guard.n_vocab == 0 {
+        return;
+    }
+    if !guard.suppressed_tokens.is_null() && guard.suppressed_len > 0 {
+        let suppressed = std::slice::from_raw_parts(guard.suppressed_tokens, guard.suppressed_len);
+        for &tok_id in suppressed {
+            if tok_id >= 0 && (tok_id as usize) < guard.n_vocab {
+                *logits.add(tok_id as usize) = f32::NEG_INFINITY;
+            }
+        }
+    }
+    if tokens.is_null() || n_tokens <= 0 {
         return;
     }
     let slice = std::slice::from_raw_parts(tokens, n_tokens as usize);
@@ -1323,14 +1410,27 @@ fn run_whisper_pass_locked(
 
     let lang = normalize_whisper_language(lang_cfg, engine.ctx.is_multilingual());
     params.set_language(lang.as_deref());
+    let enforce_english_script =
+        lang.as_deref() == Some("en") && !engine.english_suppressed_tokens.is_empty();
 
-    // Always install abort callback (for immediate shutdown/cancel) and live repetition logits
-    // guard (breaks 1..=8-token autoregressive decode loops before they stall for 1.5–3.0s).
+    // Always install abort callback (for immediate shutdown/cancel) and live logits guard
+    // (English-script mask when locked to English + 1..=8-token autoregressive loop breaker).
     // Safety: `abort_flag` (if Some) and `logits_guard` stay alive on the stack for the entire
-    // synchronous `state.full` call.
+    // synchronous `state.full` call, and `engine.english_suppressed_tokens` is borrowed for the
+    // full lifetime of `engine`.
     let logits_guard = LogitsRepetitionGuard {
         eot_id: engine.ctx.token_eot(),
         n_vocab: engine.ctx.n_vocab().max(0) as usize,
+        suppressed_tokens: if enforce_english_script {
+            engine.english_suppressed_tokens.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        suppressed_len: if enforce_english_script {
+            engine.english_suppressed_tokens.len()
+        } else {
+            0
+        },
     };
     unsafe {
         params.set_abort_callback(Some(abort_on_atomic_bool));
@@ -2444,6 +2544,72 @@ mod tests {
         assert_eq!(normalize_whisper_language("auto", true), None);
         assert_eq!(normalize_whisper_language("", true), None);
         assert_eq!(normalize_whisper_language("fr", false), Some("en".into()));
+    }
+
+    #[test]
+    fn english_script_token_guard_blocks_foreign_scripts_and_preserves_english_tokens() {
+        // Allowed: ASCII, common English loanword accents (Latin-1), smart punctuation/currency,
+        // and valid byte-level BPE continuation/lead fragments for those ranges.
+        for ok in [
+            b" test".as_slice(),
+            b"caf\xC3\xA9".as_slice(), // café
+            "résumé".as_bytes(),
+            "it’s — fine… €10 £5".as_bytes(),
+            b"\xC3".as_slice(),     // Latin-1 lead byte
+            b"\xE2\x80".as_slice(), // General punctuation prefix
+            b"\x99".as_slice(),     // UTF-8 continuation byte
+        ] {
+            assert!(
+                is_english_allowed_token_bytes(ok),
+                "expected allowed token: {ok:?}"
+            );
+        }
+
+        // Blocked: Polish (e.g. "Cześć"), Cyrillic, CJK, Korean, Japanese, Arabic, and raw
+        // foreign UTF-8 lead-byte BPE fragments.
+        for blocked in [
+            "Cześć".as_bytes(),
+            "ść".as_bytes(),
+            "ł".as_bytes(),
+            "Спасибо".as_bytes(),
+            "谢谢".as_bytes(),
+            "안녕".as_bytes(),
+            "ありがとう".as_bytes(),
+            "مرحبا".as_bytes(),
+            b"\xC5".as_slice(), // Polish/Latin-Extended-A lead byte
+            b"\xD0".as_slice(), // Cyrillic lead byte
+            b"\xE4".as_slice(), // CJK lead byte
+        ] {
+            assert!(
+                !is_english_allowed_token_bytes(blocked),
+                "expected blocked token: {blocked:?}"
+            );
+        }
+
+        // Verify the C logits callback enforces `suppressed_tokens` even at token 0 (`n_tokens == 0`).
+        let mut logits = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        let suppressed = [1i32, 3];
+        let guard = LogitsRepetitionGuard {
+            eot_id: 4,
+            n_vocab: logits.len(),
+            suppressed_tokens: suppressed.as_ptr(),
+            suppressed_len: suppressed.len(),
+        };
+        unsafe {
+            filter_whisper_loop_logits(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                logits.as_mut_ptr(),
+                &guard as *const LogitsRepetitionGuard as *mut std::ffi::c_void,
+            );
+        }
+        assert_eq!(logits[0], 1.0);
+        assert!(logits[1].is_infinite() && logits[1].is_sign_negative());
+        assert_eq!(logits[2], 3.0);
+        assert!(logits[3].is_infinite() && logits[3].is_sign_negative());
+        assert_eq!(logits[4], 5.0);
     }
 
     #[test]

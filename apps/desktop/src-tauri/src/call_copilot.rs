@@ -130,8 +130,7 @@ pub(crate) fn handle_completed_transcript(
 
     if state.call_mic_active.load(Ordering::Relaxed) {
         let seg = TranscriptSegment::new(TranscriptSpeaker::User, source, transcript.clone());
-        state.store.push_transcript(seg.clone());
-        let _ = state.events_tx.send(HudEvent::VoiceTranscribed(seg));
+        crate::transcript_sessions::record_live_transcript_segment(state, seg);
     }
     let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
         state: VoiceState::Idle,
@@ -273,6 +272,18 @@ pub(crate) fn spawn_vad_consumer(state: AppState) {
             // non-editable webpage never triggers rogue Ask HUD transcriptions or GPU work.
             if !in_call && (!stt_cfg.enable_vad || perception::is_tts_speaking_or_recent(500)) {
                 continue;
+            }
+            if in_call {
+                let explicit_recording = state.call_mode_active.load(Ordering::Relaxed)
+                    || state.store.active_pinned_session().is_some();
+                if !explicit_recording && is_remote_cloud_stt(&stt_cfg) {
+                    // Never silently stream passive background meeting mic audio to a remote
+                    // cloud STT provider; mirror `spawn_call_audio_consumer`'s local-only guard.
+                    state
+                        .last_finalized_mic_epoch
+                        .fetch_max(epoch, Ordering::SeqCst);
+                    continue;
+                }
             }
             if stt_cfg.provider == SttProviderKind::LocalWhisper {
                 // Yield Metal GPU & Whisper model mutexes to active foreground dictation first;
@@ -452,8 +463,9 @@ pub(crate) fn spawn_vad_consumer(state: AppState) {
                                                 seg_pcm,
                                             );
                                         }
-                                        state.store.push_transcript(seg.clone());
-                                        let _ = state.events_tx.send(HudEvent::VoiceTranscribed(seg));
+                                        crate::transcript_sessions::record_live_transcript_segment(
+                                            &state, seg,
+                                        );
                                     }
                                 }
                             }
@@ -688,6 +700,10 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             };
+            // Snapshot arrival timestamp immediately (before dictation-priority yield or Whisper
+            // inference) so each diarized turn `[start_ms, end_ms]` aligns tightly with the
+            // background `MeetingSpeakerTimeline` ring.
+            let chunk_received_ms = state.app_boot_instant.elapsed().as_millis() as u64;
             let Some(seg_session_id) = state.call_session.lock().active_or_draining_id() else {
                 state
                     .last_finalized_sys_epoch
@@ -779,27 +795,10 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
             let pcm_for_turns = pcm_16k.clone();
             let embedder = state.call_embedder.clone();
             // Run full-chunk speaker embedding in parallel with Whisper so single-turn chunks
-            // pay ~0ms diarization latency.
+            // pay ~0ms diarization latency. Meeting active-speaker UI attribution is sampled
+            // asynchronously by `spawn_computer_activity_watcher` into `meeting_speaker_timeline`
+            // (0ms added to the audio consumer path and covers all turns within multi-turn chunks).
             let emb_task = tokio::task::spawn_blocking(move || embedder.embed(&emb_pcm));
-
-            // Probe Zoom active speaker (AX first, per-window visual border + Vision OCR fallback)
-            // in parallel with Whisper so we snapshot who Zoom shows speaking right now with ~0ms
-            // extra latency. Skip when clearly focused on a non-Zoom media tab (YouTube, etc.).
-            let should_probe_zoom = match chunk_media_scope.as_deref() {
-                None => true,
-                Some(scope) => {
-                    scope.starts_with("zoom:")
-                        || scope.starts_with("meeting:")
-                        || scope.contains("zoom")
-                }
-            };
-            let zoom_speaker_task = if should_probe_zoom {
-                Some(tokio::task::spawn_blocking(|| {
-                    perception::probe_zoom_active_speaker(None)
-                }))
-            } else {
-                None
-            };
 
             let progress_tx = state.events_tx.clone();
             let stt_res: Result<(String, Vec<WhisperTimedSegment>, Option<u32>)> =
@@ -838,10 +837,6 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                     }
                 };
             let embedding_opt = emb_task.await.ok().flatten();
-            let zoom_speaker_opt = match zoom_speaker_task {
-                Some(task) => task.await.ok().flatten(),
-                None => None,
-            };
 
             // Evaluate session disposition AFTER async STT completes:
             // - Active(same session): commit transcript + allow auto-copilot.
@@ -859,7 +854,9 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                     let prev_line_owned = prev_line.clone();
                     let chunk_media_scope_for_turns = chunk_media_scope.clone();
                     let now_ms = state.app_boot_instant.elapsed().as_millis() as u64;
-                    let (turns, auto_saved_vp) = tokio::task::spawn_blocking(move || {
+                    let chunk_dur_ms = ((pcm_for_turns.len() as u64) * 1000) / 16_000;
+                    let chunk_start_ms = chunk_received_ms.saturating_sub(chunk_dur_ms);
+                    let (turns, auto_saved_vps) = tokio::task::spawn_blocking(move || {
                         sync_diarizer_backend(&state_for_turns);
                         let mut diarizer = state_for_turns.call_diarizer.lock();
                         if chunk_media_scope_for_turns.is_some() {
@@ -899,18 +896,24 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                             fallback_last_speaker,
                         );
                         if turns.is_empty() {
-                            return (turns, None);
+                            return (turns, Vec::new());
                         }
 
-                        // Auto-label anonymous Zoom speakers ("Speaker 1", "Speaker 2", ...)
-                        // when a single clean turn correlates with Zoom's active-speaker UI.
-                        let mut auto_saved_vp = None;
-                        if turns.len() == 1 {
-                            if let Some(detected) = zoom_speaker_opt.as_ref() {
-                                if let (Some(spk_id), Some(cur_label)) = (
-                                    turns[0].speaker_id.clone(),
-                                    turns[0].speaker_label.clone(),
-                                ) {
+                        // Auto-label anonymous meeting speakers ("Speaker 1", "Speaker 2", ...)
+                        // by correlating each diarized turn's exact `[start_ms, end_ms]` window
+                        // against the background `MeetingSpeakerTimeline` ring (<5us in-memory).
+                        let mut auto_saved_vps = Vec::new();
+                        for turn in &mut turns {
+                            let turn_start_ms = chunk_start_ms.saturating_add(turn.start_ms as u64);
+                            let turn_end_ms = chunk_start_ms.saturating_add(turn.end_ms as u64);
+                            let detected_opt = state_for_turns
+                                .meeting_speaker_timeline
+                                .lock()
+                                .dominant_speaker_for_window(turn_start_ms, turn_end_ms);
+                            if let Some(detected) = detected_opt {
+                                if let (Some(spk_id), Some(cur_label)) =
+                                    (turn.speaker_id.clone(), turn.speaker_label.clone())
+                                {
                                     let other_labels: Vec<String> = diarizer
                                         .clusters()
                                         .iter()
@@ -924,15 +927,18 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                                             &spk_id,
                                             &cur_label,
                                             &other_labels,
-                                            detected,
-                                            turns[0].dur_secs,
+                                            &detected,
+                                            turn.dur_secs,
                                         );
                                     if let Some(auto_name) = agreed_name {
-                                        auto_saved_vp = diarizer.rename_speaker(&spk_id, &auto_name);
+                                        if let Some(vp) = diarizer.rename_speaker(&spk_id, &auto_name)
+                                        {
+                                            auto_saved_vps.push(vp);
+                                        }
                                         state_for_turns
                                             .store
                                             .rename_transcript_speaker(&spk_id, &auto_name);
-                                        turns[0].speaker_label = Some(auto_name.clone());
+                                        turn.speaker_label = Some(auto_name.clone());
                                         let _ = state_for_turns.events_tx.send(
                                             HudEvent::SpeakerRenamed {
                                                 speaker_id: spk_id.clone(),
@@ -943,7 +949,7 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                                             speaker_id = %spk_id,
                                             label = %auto_name,
                                             source = ?detected.source,
-                                            "auto-labeled Zoom active speaker"
+                                            "auto-labeled meeting active speaker"
                                         );
                                     }
                                 }
@@ -986,17 +992,17 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                                 seg.text.clone(),
                                 chunk_pcm.clone(),
                             );
-                            state_for_turns.store.push_transcript(seg.clone());
-                            let _ = state_for_turns
-                                .events_tx
-                                .send(HudEvent::VoiceTranscribed(seg));
+                            crate::transcript_sessions::record_live_transcript_segment(
+                                &state_for_turns,
+                                seg,
+                            );
                         }
-                        (turns, auto_saved_vp)
+                        (turns, auto_saved_vps)
                     })
                     .await
                     .unwrap_or_default();
 
-                    if let Some(vp) = auto_saved_vp {
+                    for vp in auto_saved_vps {
                         let profile_id = vp.id.clone();
                         spawn_upsert_voiceprint(
                             state.call_diarizer.clone(),
@@ -1885,6 +1891,7 @@ pub(crate) async fn prepare_system_audio_transcription(state: &AppState, stt_cfg
         if state_for_diarizer.store.recent_transcripts(1).is_empty() {
             diarizer.reset_session();
             state_for_diarizer.call_speaker_labeler.lock().reset();
+            state_for_diarizer.meeting_speaker_timeline.lock().clear();
         }
         diarizer.load_saved_voiceprints(saved);
     })
@@ -1933,6 +1940,7 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
         };
         let was_active = state.call_mode_active.swap(false, Ordering::SeqCst);
         let was_mic = state.call_mic_active.load(Ordering::SeqCst);
+        state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
         state.cancel_call_inspect_internal();
 
         if was_mic {
@@ -1963,6 +1971,16 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
             // Keep always-on Dashcam system audio running silently in the background without
             // leaving foreground Record Mode active (no Ask-mode hijacking or privacy bypass).
             state.dashcam_sys_audio_active.store(true, Ordering::SeqCst);
+            if was_active {
+                let st_seal = state.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = crate::transcript_sessions::seal_active_session_and_sync(
+                        &st_seal,
+                        shared_types::TranscriptSessionCutoffReason::Stopped,
+                        false,
+                    );
+                });
+            }
             emit_call_state(state, 0.0, None);
             crate::always_on_voice::emit_always_on_voice_status(state);
             return Ok(false);
@@ -1972,6 +1990,16 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
             // An extensibility tool holds an active system-audio transcription lease:
             // exit foreground Record Mode without stopping the shared `sys_audio` capture.
             state.dashcam_sys_audio_active.store(false, Ordering::SeqCst);
+            if was_active {
+                let st_seal = state.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = crate::transcript_sessions::seal_active_session_and_sync(
+                        &st_seal,
+                        shared_types::TranscriptSessionCutoffReason::Stopped,
+                        false,
+                    );
+                });
+            }
             emit_call_state(state, 0.0, None);
             crate::always_on_voice::emit_always_on_voice_status(state);
             return Ok(false);
@@ -2001,6 +2029,26 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
                 state_drain.call_session.lock().finish_drain(sid);
+                if !state_drain.call_mode_active.load(Ordering::SeqCst) {
+                    let st_seal = state_drain.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::transcript_sessions::seal_active_session_and_sync(
+                            &st_seal,
+                            shared_types::TranscriptSessionCutoffReason::Stopped,
+                            false,
+                        )
+                    })
+                    .await;
+                }
+            });
+        } else if was_active {
+            let st_seal = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = crate::transcript_sessions::seal_active_session_and_sync(
+                    &st_seal,
+                    shared_types::TranscriptSessionCutoffReason::Stopped,
+                    false,
+                );
             });
         }
         if state.dictation_priority_count.load(Ordering::SeqCst) == 0
@@ -2020,17 +2068,19 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
     }
 
     let stt_cfg = state.settings.read().stt.clone();
-    let will_take_mic = should_abort_mic_on_call_mode_start(allow_auto_mic, stt_cfg.call_mic_default_on);
+    let already_mic = state.call_mic_active.load(Ordering::SeqCst);
+    let will_take_mic = (allow_auto_mic && already_mic)
+        || should_abort_mic_on_call_mode_start(allow_auto_mic, stt_cfg.call_mic_default_on);
 
-    if will_take_mic {
+    if will_take_mic && !already_mic {
         abort_active_mic_dictation_for_call(state).await;
     }
 
     // Auto-enable the user's mic ("You") BEFORE starting the system audio tap so macOS CoreAudio
     // initializes the physical input device prior to creating a Process Tap aggregate device.
     // If mic access is unavailable, degrade gracefully to system-audio-only without failing Record Mode.
-    let mut mic_started = false;
-    if will_take_mic {
+    let mut mic_started = already_mic && allow_auto_mic;
+    if will_take_mic && !already_mic {
         let audio = state.audio.clone();
         let vad_threshold = stt_cfg.vad_threshold;
         match tokio::task::spawn_blocking(move || audio.configure_vad(true, vad_threshold)).await {
@@ -2080,13 +2130,18 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
         state.call_session.lock().begin_session();
     }
 
+    let final_mic = if allow_auto_mic {
+        mic_started
+    } else {
+        already_mic
+    };
     state.call_mode_active.store(true, Ordering::SeqCst);
-    state.call_mic_active.store(mic_started, Ordering::SeqCst);
+    state.call_mic_active.store(final_mic, Ordering::SeqCst);
     state.call_words_since_ai.store(0, Ordering::Relaxed);
     emit_call_state(
         state,
         0.0,
-        Some(if mic_started {
+        Some(if final_mic {
             "Listening to call audio + your mic (You)".to_string()
         } else {
             format!(
@@ -2167,6 +2222,32 @@ pub(crate) async fn stop_dashcam_background_audio_internal(state: &AppState) {
     }
     if !was_bg && !state.sys_audio.is_active() && state.sys_audio.status().reconnecting.is_none() {
         return;
+    }
+    if state.meeting_auto_mic_active.swap(false, Ordering::SeqCst)
+        && state.call_mic_active.load(Ordering::SeqCst)
+    {
+        drain_call_mic_before_disable(state).await;
+        let (enable_vad, always_on, vad_threshold) = {
+            let s = state.settings.read();
+            (
+                s.stt.enable_vad,
+                s.stt.always_on_voice_type,
+                s.stt.vad_threshold,
+            )
+        };
+        let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
+            enable_vad,
+            always_on,
+            state.always_on_voice_muted.load(Ordering::Relaxed),
+            false,
+        );
+        let audio = state.audio.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            audio.configure_vad(effective_vad, vad_threshold)
+        })
+        .await;
+        emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+        crate::always_on_voice::emit_always_on_voice_status(state);
     }
     let draining_session = state.call_session.lock().begin_drain();
     state.call_interim_abort.store(true, Ordering::SeqCst);
@@ -2293,6 +2374,11 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
         .with_dashcam_status_callback(dashcam_status_cb)
         .with_clips_dir(state.mcp_clips_dir.clone())
         .with_mcp_usage(state.mcp_usage.clone())
+        .with_attention_queue(
+            state.attention_queue.clone(),
+            state.thread_watches.active_count_arc(),
+            state.thread_watches.flow_auto_advance_arc(),
+        )
         .with_tool_runtime(
             state.tool_registry.clone(),
             state.tool_tokens.clone(),
@@ -2420,17 +2506,29 @@ pub(crate) async fn toggle_call_mic_internal(state: &AppState) -> Result<bool, S
         .await
         .map_err(|e| format!("audio worker error: {e}"))?
         .map_err(|e| e.to_string())?;
+    let in_detected_meeting =
+        context_engine::detect_active_meeting_from_activity(&state.computer_activity.read())
+            .is_some();
     state.call_mic_active.store(next, Ordering::SeqCst);
-    // Persist the user's mic preference so future Record Mode sessions remember it.
-    let to_save = {
-        let mut s = state.settings.write();
-        s.stt.call_mic_default_on = next;
-        s.clone()
-    };
-    let _ = state
-        .events_tx
-        .send(HudEvent::SettingsUpdated(Box::new(to_save)));
-    spawn_save_settings(state.settings.clone());
+    // Explicit user toggle supersedes automatic meeting mic management for this meeting.
+    state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
+    state
+        .meeting_mic_user_muted
+        .store(in_detected_meeting && !next, Ordering::SeqCst);
+    // Persist the user's mic preference so future Record Mode sessions remember it, except when
+    // muting mid-meeting (one-off mute during a call shouldn't permanently disable "You" capture
+    // for all future meetings).
+    if should_persist_call_mic_default_on(next, in_detected_meeting) {
+        let to_save = {
+            let mut s = state.settings.write();
+            s.stt.call_mic_default_on = next;
+            s.clone()
+        };
+        let _ = state
+            .events_tx
+            .send(HudEvent::SettingsUpdated(Box::new(to_save)));
+        spawn_save_settings(state.settings.clone());
+    }
     if !next {
         emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
     }
@@ -2445,6 +2543,193 @@ pub(crate) async fn toggle_call_mic_internal(state: &AppState) -> Result<bool, S
     );
     crate::always_on_voice::emit_always_on_voice_status(state);
     Ok(next)
+}
+
+/// Returns `true` when at least one remote diarizer cluster is still unnamed (or no remote
+/// clusters have been observed yet). Used by the background meeting-speaker sampler so Tier-2
+/// visual border/OCR capture is completely skipped once every remote speaker has a real name.
+pub(crate) fn has_unlabeled_remote_speakers(state: &AppState) -> bool {
+    let diarizer = state.call_diarizer.lock();
+    let clusters = diarizer.clusters();
+    clusters.is_empty()
+        || clusters
+            .iter()
+            .any(|c| perception::is_generic_speaker_label(&c.label))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_auto_enable_meeting_mic(
+    meeting_active: bool,
+    sys_audio_active: bool,
+    skip_sys_audio: bool,
+    passive_remote_cloud_stt: bool,
+    call_mic_active: bool,
+    user_muted_this_meeting: bool,
+    mic_recording_or_dictating: bool,
+    mic_startup_deferred: bool,
+) -> bool {
+    meeting_active
+        && sys_audio_active
+        && !skip_sys_audio
+        && !passive_remote_cloud_stt
+        && !call_mic_active
+        && !user_muted_this_meeting
+        && !mic_recording_or_dictating
+        && !mic_startup_deferred
+}
+
+pub(crate) fn should_persist_call_mic_default_on(next: bool, in_detected_meeting: bool) -> bool {
+    next || !in_detected_meeting
+}
+
+/// Automatically arms/disarms `call_mic_active` ("You") whenever a live video/audio meeting is
+/// detected alongside an active system-audio capture session (foreground Record Mode or passive
+/// Dashcam), so the user's own voice is captured alongside remote participants without requiring
+/// manual mic toggling. Steady-state ticks are lock-free and allocate nothing.
+pub(crate) async fn sync_meeting_auto_mic(state: &AppState, meeting_app: Option<&str>) {
+    let meeting_active = meeting_app.is_some();
+    if !meeting_active {
+        state.meeting_mic_user_muted.store(false, Ordering::SeqCst);
+        if !state.meeting_auto_mic_active.load(Ordering::Relaxed) {
+            return;
+        }
+        let _mode_guard = state.mode_lock.lock().await;
+        if state.meeting_auto_mic_active.swap(false, Ordering::SeqCst)
+            && state.call_mic_active.load(Ordering::SeqCst)
+        {
+            drain_call_mic_before_disable(state).await;
+            let (enable_vad, always_on, vad_threshold) = {
+                let s = state.settings.read();
+                (
+                    s.stt.enable_vad,
+                    s.stt.always_on_voice_type,
+                    s.stt.vad_threshold,
+                )
+            };
+            let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
+                enable_vad,
+                always_on,
+                state.always_on_voice_muted.load(Ordering::Relaxed),
+                false,
+            );
+            let audio = state.audio.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                audio.configure_vad(effective_vad, vad_threshold)
+            })
+            .await;
+            emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+            emit_call_state(state, state.sys_audio.current_level(), None);
+            crate::always_on_voice::emit_always_on_voice_status(state);
+            tracing::info!("disarmed auto-started meeting mic capture after meeting ended");
+        }
+        return;
+    }
+
+    let sys_audio_active = state.is_any_system_audio_session_active();
+    let skip_sys_audio = crate::dashcam::should_skip_system_audio_transcription(state);
+    let explicit_recording = state.call_mode_active.load(Ordering::Relaxed)
+        || state.store.active_pinned_session().is_some();
+    let (passive_remote_cloud_stt, vad_threshold) = {
+        let s = state.settings.read();
+        (
+            !explicit_recording && is_remote_cloud_stt(&s.stt),
+            s.stt.vad_threshold,
+        )
+    };
+
+    // If system audio paused or switched to privacy-redacted/cloud-only mid-meeting, disarm any
+    // auto-started meeting mic promptly.
+    if state.meeting_auto_mic_active.load(Ordering::Relaxed)
+        && (!sys_audio_active || skip_sys_audio || passive_remote_cloud_stt)
+    {
+        let _mode_guard = state.mode_lock.lock().await;
+        if state.meeting_auto_mic_active.swap(false, Ordering::SeqCst)
+            && state.call_mic_active.load(Ordering::SeqCst)
+        {
+            drain_call_mic_before_disable(state).await;
+            let (enable_vad, always_on, threshold) = {
+                let s = state.settings.read();
+                (
+                    s.stt.enable_vad,
+                    s.stt.always_on_voice_type,
+                    s.stt.vad_threshold,
+                )
+            };
+            let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
+                enable_vad,
+                always_on,
+                state.always_on_voice_muted.load(Ordering::Relaxed),
+                false,
+            );
+            let audio = state.audio.clone();
+            let _ = tokio::task::spawn_blocking(move || audio.configure_vad(effective_vad, threshold))
+                .await;
+            emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+            emit_call_state(state, state.sys_audio.current_level(), None);
+            crate::always_on_voice::emit_always_on_voice_status(state);
+        }
+        return;
+    }
+
+    let mic_busy = state.audio.is_recording() || state.live_dictation.lock().is_some();
+    if !should_auto_enable_meeting_mic(
+        true,
+        sys_audio_active,
+        skip_sys_audio,
+        passive_remote_cloud_stt,
+        state.call_mic_active.load(Ordering::Relaxed),
+        state.meeting_mic_user_muted.load(Ordering::Relaxed),
+        mic_busy,
+        state.mic_startup_deferred.load(Ordering::Relaxed),
+    ) {
+        return;
+    }
+
+    let _mode_guard = state.mode_lock.lock().await;
+    // Re-validate under `mode_lock` so a concurrent toggle or dictation start always wins.
+    let mic_busy_locked = state.audio.is_recording() || state.live_dictation.lock().is_some();
+    if !should_auto_enable_meeting_mic(
+        true,
+        state.is_any_system_audio_session_active(),
+        crate::dashcam::should_skip_system_audio_transcription(state),
+        passive_remote_cloud_stt,
+        state.call_mic_active.load(Ordering::SeqCst),
+        state.meeting_mic_user_muted.load(Ordering::SeqCst),
+        mic_busy_locked,
+        state.mic_startup_deferred.load(Ordering::Relaxed),
+    ) {
+        return;
+    }
+
+    let audio = state.audio.clone();
+    match tokio::task::spawn_blocking(move || audio.configure_vad(true, vad_threshold)).await {
+        Ok(Ok(())) => {
+            {
+                let mut sess = state.call_session.lock();
+                if !sess.is_active() {
+                    sess.begin_session();
+                }
+            }
+            state.call_mic_active.store(true, Ordering::SeqCst);
+            state.meeting_auto_mic_active.store(true, Ordering::SeqCst);
+            emit_call_state(
+                state,
+                state.sys_audio.current_level(),
+                Some("Capturing meeting audio + your mic (You)".to_string()),
+            );
+            crate::always_on_voice::emit_always_on_voice_status(state);
+            tracing::info!(
+                meeting = ?meeting_app,
+                "auto-enabled meeting mic capture (You) for active meeting"
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(%err, meeting = ?meeting_app, "failed to auto-enable meeting mic capture");
+        }
+        Err(err) => {
+            tracing::warn!(%err, meeting = ?meeting_app, "meeting auto-mic worker error");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2475,5 +2760,48 @@ mod egress_tests {
 
         cfg.base_url = Some("https://api.groq.com/openai/v1".to_string());
         assert!(is_remote_cloud_stt(&cfg));
+    }
+
+    #[test]
+    fn meeting_auto_mic_policy_guards_privacy_mute_and_onboarding() {
+        use super::{should_auto_enable_meeting_mic, should_persist_call_mic_default_on};
+
+        // Active meeting + local system audio -> auto-enable You mic.
+        assert!(should_auto_enable_meeting_mic(
+            true, true, false, false, false, false, false, false
+        ));
+        // Not in a meeting or no system audio capture -> never auto-enable.
+        assert!(!should_auto_enable_meeting_mic(
+            false, true, false, false, false, false, false, false
+        ));
+        assert!(!should_auto_enable_meeting_mic(
+            true, false, false, false, false, false, false, false
+        ));
+        // Privacy paused / redacted or passive remote cloud STT -> never auto-enable.
+        assert!(!should_auto_enable_meeting_mic(
+            true, true, true, false, false, false, false, false
+        ));
+        assert!(!should_auto_enable_meeting_mic(
+            true, true, false, true, false, false, false, false
+        ));
+        // Already enabled, user muted for this meeting, active PTT dictation, or onboarding -> skip.
+        assert!(!should_auto_enable_meeting_mic(
+            true, true, false, false, true, false, false, false
+        ));
+        assert!(!should_auto_enable_meeting_mic(
+            true, true, false, false, false, true, false, false
+        ));
+        assert!(!should_auto_enable_meeting_mic(
+            true, true, false, false, false, false, true, false
+        ));
+        assert!(!should_auto_enable_meeting_mic(
+            true, true, false, false, false, false, false, true
+        ));
+
+        // Muting mid-meeting should NOT permanently clobber `call_mic_default_on` for future meetings.
+        assert!(!should_persist_call_mic_default_on(false, true));
+        assert!(should_persist_call_mic_default_on(true, true));
+        assert!(should_persist_call_mic_default_on(false, false));
+        assert!(should_persist_call_mic_default_on(true, false));
     }
 }

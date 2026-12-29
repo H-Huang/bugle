@@ -28,6 +28,7 @@ use crate::always_on_voice::{
 };
 use crate::owner_voice::{
     build_owner_voiceprint_status, refresh_owner_voiceprint_cache, verify_owner_pcm,
+    verify_owner_pcm_with_min_voiced,
 };
 use crate::{
     check_target_window_privacy_blocked, scrub_window_if_redacted, AppState, LiveDictationSession,
@@ -79,6 +80,8 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
     AppState {
         settings: Arc::new(RwLock::new(AppSettings::default())),
         store,
+        attention_queue: Arc::new(RwLock::new(shared_types::AttentionQueueState::new())),
+        thread_watches: Arc::new(crate::attention::ThreadWatchManager::new()),
         voice_dataset,
         personal_lora: Arc::new(crate::personal_lora::PersonalLoraManager::new()),
         cards: Arc::new(RwLock::new(Vec::new())),
@@ -89,6 +92,8 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         dashcam_sys_audio_active: Arc::new(AtomicBool::new(false)),
         tool_sys_audio_lease_active: Arc::new(AtomicBool::new(false)),
         call_mic_active: Arc::new(AtomicBool::new(false)),
+        meeting_auto_mic_active: Arc::new(AtomicBool::new(false)),
+        meeting_mic_user_muted: Arc::new(AtomicBool::new(false)),
         call_auto_answer: Arc::new(AtomicBool::new(false)),
         always_on_voice_muted: Arc::new(AtomicBool::new(false)),
         mic_startup_deferred: Arc::new(AtomicBool::new(false)),
@@ -98,6 +103,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         call_embedder,
         call_diarizer: Arc::new(Mutex::new(initial_diarizer)),
         call_speaker_labeler: Arc::new(Mutex::new(perception::MeetingSpeakerAutoLabeler::new())),
+        meeting_speaker_timeline: Arc::new(Mutex::new(perception::MeetingSpeakerTimeline::new())),
         voiceprints,
         owner_voiceprint: Arc::new(RwLock::new(None)),
         room_conversation_cooldown: Arc::new(Mutex::new(None)),
@@ -132,6 +138,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         sent_context_tracker: Arc::new(Mutex::new(SentContextTracker::default())),
         hud_focused: Arc::new(AtomicBool::new(false)),
         prompt_bar_focused: Arc::new(AtomicBool::new(false)),
+        pre_hud_focus_target: Arc::new(Mutex::new(None)),
         last_system_speech_at: Arc::new(Mutex::new(None)),
         tool_overrides: Arc::new(RwLock::new(ToolOverrides::default())),
         tool_registry: Arc::new(hud_sdk::ToolRegistry::new(tmp_dir.join("tools"))),
@@ -429,6 +436,23 @@ fn owner_voiceprint_status_and_verify_handle_unenrolled_legacy_and_active_profil
             );
         }
         other => panic!("expected OwnerVerifyOutcome::Accept for identical owner voice, got {other:?}"),
+    }
+
+    // Mid-session probe dominated by a thinking pause (< 1.0s voiced speech inside a 3s window)
+    // must return None when Silero VAD is active, rather than scoring a brief onset fragment.
+    if perception::silero_vad::is_silero_vad_available() && speech_for_enroll.len() >= 10_000 {
+        let mut pause_dominated = vec![0.0f32; 38_000];
+        pause_dominated.extend_from_slice(&speech_for_enroll[..9_600]); // ~0.6s voiced tail
+        assert!(
+            verify_owner_pcm_with_min_voiced(
+                &state,
+                &pause_dominated,
+                0.55,
+                desktop_core::dictation_policy::MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES,
+            )
+            .is_none(),
+            "mid-session probe with <1.0s voiced speech must return None instead of risking a false reject"
+        );
     }
 
     // Clearing owner voiceprint resets status and cache

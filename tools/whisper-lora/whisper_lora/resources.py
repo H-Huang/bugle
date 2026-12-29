@@ -213,7 +213,7 @@ def select_memory_profile(
         grad_accum = grad_accum_override if grad_accum_override is not None else max(1, 8 // max(1, batch_size))
         grad_ckpt = True
         estimated_peak = 4.2 if is_large else 1.6
-        # Leave extra headroom when running alongside Computer HUD in background mode.
+        # Leave extra headroom when running alongside Bugle in background mode.
         safety_margin = 0.8 if background else 0.4
         min_avail = estimated_peak + safety_margin
         mps_fraction = 0.45 if background else 0.65

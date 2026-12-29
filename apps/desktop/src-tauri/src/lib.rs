@@ -5,6 +5,7 @@ extern crate hud_dev_dylib;
 pub mod adapters_ext;
 pub mod always_on_voice;
 pub mod anchor_pill;
+pub mod attention;
 mod background;
 mod call_copilot;
 mod commands;
@@ -24,6 +25,7 @@ mod security_and_runtime_tests;
 #[cfg(test)]
 mod tests;
 pub mod tools;
+mod transcript_sessions;
 pub mod updater;
 pub mod voice_flag;
 mod window_state;
@@ -110,7 +112,7 @@ pub(crate) use perception::{
     enrich_granular_context, ensure_silero_vad_model,
     ensure_smart_turn_model, evict_idle_whisper_engines, extract_correction_new_terms,
     extract_rare_spoken_terms,
-    extract_screen_terms, extract_window_terms, inspect_clicked_element,
+    extract_screen_terms, extract_window_terms, focus_app_window_by_title, inspect_clicked_element,
     inspect_focused_element_editable, inspect_focused_window_basic,
     inspect_focused_window_for_privacy, inspect_selected_text, invalidate_context_enricher_for,
     is_dual_model_active, is_primary_whisper_model_cached, is_record_stt_noise,
@@ -151,6 +153,8 @@ pub(crate) use tokio::sync::broadcast;
 
 type RunningMcpServer = (u16, tauri::async_runtime::JoinHandle<()>);
 
+pub(crate) type ReturnFocusTarget = (u32, Option<String>);
+
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<RwLock<AppSettings>>,
@@ -158,6 +162,8 @@ pub struct AppState {
     pub voice_dataset: Arc<VoiceDatasetStore>,
     pub personal_lora: Arc<personal_lora::PersonalLoraManager>,
     pub cards: Arc<RwLock<Vec<HudCard>>>,
+    pub attention_queue: Arc<RwLock<shared_types::AttentionQueueState>>,
+    pub thread_watches: Arc<crate::attention::ThreadWatchManager>,
     pub secrets: SecretStore,
     pub audio: AudioRecorderHandle,
     pub sys_audio: SystemAudioHandle,
@@ -165,6 +171,12 @@ pub struct AppState {
     pub dashcam_sys_audio_active: Arc<AtomicBool>,
     pub tool_sys_audio_lease_active: Arc<AtomicBool>,
     pub call_mic_active: Arc<AtomicBool>,
+    /// True when `call_mic_active` was automatically armed for a detected live meeting (so we
+    /// cleanly disarm it once the meeting ends without clobbering manual Record Mode sessions).
+    pub meeting_auto_mic_active: Arc<AtomicBool>,
+    /// True when the user explicitly muted their mic during the current detected meeting;
+    /// cleared automatically once the meeting ends so future meetings still auto-capture "You".
+    pub meeting_mic_user_muted: Arc<AtomicBool>,
     pub call_auto_answer: Arc<AtomicBool>,
     pub always_on_voice_muted: Arc<AtomicBool>,
     /// True when first-run onboarding deferred opening the CoreAudio mic stream until mic
@@ -176,6 +188,7 @@ pub struct AppState {
     call_embedder: Arc<HybridSpeakerEmbedder>,
     call_diarizer: Arc<Mutex<SpeakerClusterer>>,
     call_speaker_labeler: Arc<Mutex<perception::MeetingSpeakerAutoLabeler>>,
+    pub meeting_speaker_timeline: Arc<Mutex<perception::MeetingSpeakerTimeline>>,
     voiceprints: Arc<VoiceprintStore>,
     /// In-RAM cached owner voiceprint for the active speaker backend (zero disk I/O in hot voice loops).
     owner_voiceprint: Arc<RwLock<Option<dictation_core::SavedVoiceprint>>>,
@@ -227,6 +240,9 @@ pub struct AppState {
     pub sent_context_tracker: Arc<Mutex<SentContextTracker>>,
     pub hud_focused: Arc<AtomicBool>,
     pub prompt_bar_focused: Arc<AtomicBool>,
+    /// External `(pid, optional window_title)` captured right before focusing the HUD so
+    /// pressing `Esc` or the Focus HUD hotkey again returns keyboard focus to the previous app.
+    pub pre_hud_focus_target: Arc<Mutex<Option<ReturnFocusTarget>>>,
     pub last_system_speech_at: Arc<Mutex<Option<DateTime<Utc>>>>,
     pub tool_overrides: Arc<RwLock<ToolOverrides>>,
     pub tool_registry: Arc<hud_sdk::ToolRegistry>,
@@ -868,12 +884,20 @@ pub fn run() {
     }));
 
     let initial_clips_dir = settings.dashcam.clips_dir.clone();
+    let initial_cards = load_recent_activity_log_cards(
+        &activity_log_path(),
+        load_activity_log_ui_cutoff(),
+        settings.show_context_switches_in_activity_log,
+        shared_types::MAX_HUD_CARDS,
+    );
     let app_state = AppState {
         settings: Arc::new(RwLock::new(settings)),
         store: persistent_store.clone(),
         voice_dataset: Arc::new(VoiceDatasetStore::default()),
         personal_lora: Arc::new(personal_lora::PersonalLoraManager::new()),
-        cards: Arc::new(RwLock::new(Vec::new())),
+        cards: Arc::new(RwLock::new(initial_cards)),
+        attention_queue: Arc::new(RwLock::new(shared_types::AttentionQueueState::new())),
+        thread_watches: Arc::new(crate::attention::ThreadWatchManager::new()),
         secrets,
         audio: AudioRecorderHandle::spawn(),
         sys_audio: SystemAudioHandle::spawn(),
@@ -881,6 +905,8 @@ pub fn run() {
         dashcam_sys_audio_active: Arc::new(AtomicBool::new(false)),
         tool_sys_audio_lease_active: Arc::new(AtomicBool::new(false)),
         call_mic_active: Arc::new(AtomicBool::new(false)),
+        meeting_auto_mic_active: Arc::new(AtomicBool::new(false)),
+        meeting_mic_user_muted: Arc::new(AtomicBool::new(false)),
         call_auto_answer: Arc::new(AtomicBool::new(false)),
         always_on_voice_muted: Arc::new(AtomicBool::new(false)),
         mic_startup_deferred: Arc::new(AtomicBool::new(false)),
@@ -890,6 +916,7 @@ pub fn run() {
         call_embedder,
         call_diarizer: Arc::new(Mutex::new(initial_diarizer)),
         call_speaker_labeler: Arc::new(Mutex::new(perception::MeetingSpeakerAutoLabeler::new())),
+        meeting_speaker_timeline: Arc::new(Mutex::new(perception::MeetingSpeakerTimeline::new())),
         voiceprints,
         owner_voiceprint: Arc::new(RwLock::new(initial_owner_voiceprint)),
         room_conversation_cooldown: Arc::new(Mutex::new(None)),
@@ -922,6 +949,7 @@ pub fn run() {
         sent_context_tracker: Arc::new(Mutex::new(SentContextTracker::default())),
         hud_focused: Arc::new(AtomicBool::new(false)),
         prompt_bar_focused: Arc::new(AtomicBool::new(false)),
+        pre_hud_focus_target: Arc::new(Mutex::new(None)),
         last_system_speech_at: Arc::new(Mutex::new(None)),
         tool_overrides: Arc::new(RwLock::new(ToolOverrides::default())),
         tool_registry: Arc::new(hud_sdk::ToolRegistry::new(
@@ -1038,6 +1066,7 @@ pub fn run() {
             spawn_vad_consumer(setup_state.clone());
             crate::always_on_voice::spawn_computer_activity_watcher(setup_state.clone());
             crate::always_on_voice::spawn_always_on_voice_watcher(setup_state.clone());
+            crate::attention::spawn_orca_agent_poller(setup_state.clone());
             spawn_call_audio_consumer(setup_state.clone());
             spawn_call_live_interim_worker(setup_state.clone());
             spawn_whisper_preload(setup_state.clone(), true);
@@ -1095,6 +1124,9 @@ pub fn run() {
                 if let Some(state) = window.try_state::<AppState>() {
                     if window.label() == "main" {
                         state.hud_focused.store(*focused, Ordering::Relaxed);
+                        if !*focused {
+                            *state.pre_hud_focus_target.lock() = None;
+                        }
                         // Keep `prompt_bar_focused` intact across window blur/focus transitions:
                         // `is_prompt_bar_dictation_target_active` already gates on `hud_focused`,
                         // and macOS WKWebView preserves `document.activeElement === input` across
@@ -1182,6 +1214,13 @@ pub fn run() {
             commands::capture_recording_context_snapshot,
             commands::save_call_transcript,
             commands::open_saved_transcript,
+            commands::list_transcript_sessions,
+            commands::get_transcript_session,
+            commands::rename_transcript_session,
+            commands::delete_transcript_session,
+            commands::merge_transcript_sessions,
+            commands::export_transcript_session_markdown,
+            commands::start_new_transcript_session,
             commands::pick_local_path,
             commands::reveal_local_path,
             commands::clear_transcripts,
@@ -1214,6 +1253,8 @@ pub fn run() {
             commands::get_mcp_usage_stats,
             commands::get_pipeline_perf_stats,
             commands::reset_pipeline_perf_stats,
+            commands::get_app_resource_usage,
+            commands::unload_local_ai_worker,
             commands::install_mcp_client,
             commands::uninstall_mcp_client,
             commands::set_mcp_rule_enabled,
@@ -1259,6 +1300,7 @@ pub fn run() {
             my_data::clear_my_data_store,
             my_data::open_my_data_path,
             my_data::get_my_data_friction_analytics,
+            my_data::record_shortcut_usage,
             my_data::query_my_data_db_table,
             my_data::set_friction_signal_status,
             my_data::list_my_data_work_episodes,
@@ -1274,6 +1316,15 @@ pub fn run() {
             updater::check_for_updates,
             updater::list_available_releases,
             updater::install_update,
+            commands::list_attention_items,
+            commands::set_attention_flow_mode,
+            commands::watch_current_orca_thread,
+            commands::push_attention_item,
+            commands::focus_attention_item,
+            commands::focus_next_attention_item,
+            commands::snooze_attention_item,
+            commands::dismiss_attention_item,
+            commands::return_focus_to_previous_app,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| panic!("error while building {}: {e}", shared_types::brand::APP_NAME))

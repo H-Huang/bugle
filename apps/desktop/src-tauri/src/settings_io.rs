@@ -14,6 +14,8 @@ pub(crate) struct BootstrapState {
     pub(crate) focused_window_redacted: bool,
     pub(crate) focused_window_redaction_reason: Option<String>,
     pub(crate) recent_transcripts: Vec<TranscriptSegment>,
+    pub(crate) active_transcript_session: Option<shared_types::TranscriptSessionSummary>,
+    pub(crate) active_resume_markers_ms: Vec<i64>,
     pub(crate) call_active: bool,
     pub(crate) call_mic_active: bool,
     pub(crate) call_auto_answer: bool,
@@ -24,6 +26,7 @@ pub(crate) struct BootstrapState {
     pub(crate) dashcam_status: shared_types::DashcamStatus,
     pub(crate) tool_route: ToolRouteState,
     pub(crate) always_on_voice: shared_types::AlwaysOnVoiceStatus,
+    pub(crate) attention_queue: shared_types::AttentionQueueSnapshot,
 }
 
 pub(crate) fn build_card_context_metadata(
@@ -127,6 +130,174 @@ pub(crate) fn activity_log_path() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join(shared_types::brand::APP_SLUG)
         .join("activity-log.jsonl")
+}
+
+pub(crate) fn activity_log_ui_cutoff_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(shared_types::brand::APP_SLUG)
+        .join("activity-log-ui-cutoff.txt")
+}
+
+pub(crate) fn load_activity_log_ui_cutoff() -> Option<DateTime<Utc>> {
+    let raw = std::fs::read_to_string(activity_log_ui_cutoff_path()).ok()?;
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+pub(crate) fn save_activity_log_ui_cutoff(ts: DateTime<Utc>) {
+    let path = activity_log_ui_cutoff_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, ts.to_rfc3339());
+}
+
+/// Hydrates recent Activity Log cards from `activity-log.jsonl` (O(1) tail read up to 1 MB)
+/// so restarting the app preserves the user's Activity Log feed.
+pub(crate) fn load_recent_activity_log_cards(
+    path: &std::path::Path,
+    cutoff: Option<DateTime<Utc>>,
+    include_context_switches: bool,
+    max_cards: usize,
+) -> Vec<HudCard> {
+    use std::collections::HashSet;
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_TAIL_BYTES: u64 = 1024 * 1024;
+    if max_cards == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(MAX_TAIL_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity((len - start).min(MAX_TAIL_BYTES) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if start > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        text.as_ref()
+    };
+
+    let mut cards = Vec::with_capacity(max_cards.min(64));
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for line in slice.lines().rev() {
+        if cards.len() >= max_cards {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let source = v
+            .get("source")
+            .and_then(|s| s.as_str())
+            .unwrap_or("activity")
+            .to_string();
+        if !include_context_switches && source == "context-switch" {
+            continue;
+        }
+        let markdown = v
+            .get("text")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        if markdown.trim().is_empty() {
+            continue;
+        }
+        let ts = v
+            .get("timestamp")
+            .and_then(|s| s.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        if let Some(c) = cutoff {
+            if ts <= c {
+                continue;
+            }
+        }
+        let id = v
+            .get("id")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("restored-{}", cards.len()));
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let title = v
+            .get("title")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Activity")
+            .to_string();
+        let subtitle = v
+            .get("subtitle")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let status = match v.get("status").and_then(|s| s.as_str()) {
+            Some("info") => HudCardStatus::Info,
+            Some("error") => HudCardStatus::Error,
+            _ => HudCardStatus::Done,
+        };
+
+        let mut meta = serde_json::Map::new();
+        for key in [
+            "appName",
+            "windowTitle",
+            "contextLabel",
+            "contextKey",
+            "triggerAction",
+            "clickedElement",
+            "bundleId",
+            "url",
+            "pid",
+            "targetMode",
+            "talkingTo",
+        ] {
+            if let Some(val) = v.get(key) {
+                if !val.is_null() {
+                    meta.insert(key.to_string(), val.clone());
+                }
+            }
+        }
+
+        cards.push(HudCard {
+            id,
+            title,
+            subtitle,
+            markdown,
+            status,
+            source,
+            created_at: ts,
+            updated_at: ts,
+            actions: Vec::new(),
+            metadata: serde_json::Value::Object(meta),
+        });
+    }
+
+    cards
 }
 
 pub(crate) const MAX_ACTIVITY_LOG_BYTES: u64 = 20 * 1024 * 1024;
@@ -763,5 +934,91 @@ mod tests {
         // All self -> None.
         let picked = resolve_external_target_window(self_win.clone(), Some(self_win.clone()), &[self_win], own_pid);
         assert!(picked.is_none());
+    }
+
+    #[test]
+    fn load_recent_activity_log_cards_restores_newest_first_dedups_and_respects_cutoff() {
+        let dir = std::env::temp_dir().join(format!("hud-act-restore-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("activity-log.jsonl");
+        let lines = [
+            json!({
+                "timestamp": "2026-12-27T10:00:00+00:00",
+                "id": "old-card",
+                "title": "Live Dictation",
+                "source": "live-dictation",
+                "status": "done",
+                "appName": "Orca",
+                "text": "Before clear cutoff"
+            }),
+            json!({
+                "timestamp": "2026-12-27T11:00:00+00:00",
+                "id": "card-1",
+                "title": "Live Dictation",
+                "subtitle": "Sent to Orca",
+                "source": "live-dictation",
+                "status": "streaming",
+                "appName": "Orca",
+                "contextLabel": "computer-hud / main",
+                "text": "Draft text"
+            }),
+            json!({
+                "timestamp": "2026-12-27T11:00:05+00:00",
+                "id": "card-1",
+                "title": "Live Dictation",
+                "subtitle": "✓ Auto-sent to Orca",
+                "source": "live-dictation",
+                "status": "done",
+                "appName": "Orca",
+                "contextLabel": "computer-hud / main",
+                "text": "Final dictated text"
+            }),
+            json!({
+                "timestamp": "2026-12-27T11:01:00+00:00",
+                "id": "switch-1",
+                "title": "Context Switch",
+                "source": "context-switch",
+                "status": "done",
+                "appName": "Google Chrome",
+                "text": "Switched to Google Chrome"
+            }),
+            json!({
+                "timestamp": "2026-12-27T11:02:00+00:00",
+                "id": "ask-1",
+                "title": "Ask HUD · qwen3.5-4b-q4",
+                "source": "manual",
+                "status": "done",
+                "appName": "Orca",
+                "text": "Here is your recap."
+            }),
+        ];
+        let content = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, content).unwrap();
+
+        let cutoff = DateTime::parse_from_rfc3339("2026-12-27T10:30:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let without_switches = load_recent_activity_log_cards(&path, Some(cutoff), false, 60);
+        assert_eq!(without_switches.len(), 2);
+        assert_eq!(without_switches[0].id, "ask-1");
+        assert_eq!(without_switches[1].id, "card-1");
+        assert_eq!(without_switches[1].markdown, "Final dictated text");
+        assert_eq!(without_switches[1].status, HudCardStatus::Done);
+        assert_eq!(
+            without_switches[1].metadata.get("contextLabel").and_then(|v| v.as_str()),
+            Some("computer-hud / main")
+        );
+
+        let with_switches = load_recent_activity_log_cards(&path, Some(cutoff), true, 60);
+        assert_eq!(with_switches.len(), 3);
+        assert_eq!(with_switches[1].id, "switch-1");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

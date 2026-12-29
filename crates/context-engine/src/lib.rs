@@ -12,15 +12,19 @@ pub use perf::{
 };
 pub use memory::store;
 pub use memory::{
-    clean_screen_excerpt, default_clips_dir, export_pinned_session_clip, export_retroactive_clip,
-    extract_url_domain, parse_memory_query, retrieve_dashcam_context, sanitize_fts_query,
-    scrub_trace_text, CaptureTrigger, ContextStore, DevFlagRow, DevFrictionAnalyticsSummary,
-    DevFrictionBucketStats, DevFrictionSignalRow, DevUtteranceRow, ExportClipOptions, HotUiMoment,
-    HotUiMomentSummary, MemoryDbTableCounts, MemoryQueryIntent, ParsedMemoryQuery, PruneReport,
-    RetrievedMemoryContext, TraceExportManifest, TraceExportOptions, TraceExportPreview,
-    TraceExportResult, TraceRedactionSample, WorkEpisodeDetail, WorkEpisodeExportRecord,
+    clean_screen_excerpt, count_shortcut_keys, default_clips_dir, export_pinned_session_clip,
+    export_retroactive_clip, extract_url_domain, parse_memory_query, retrieve_dashcam_context,
+    sanitize_fts_query, scrub_trace_text, CaptureTrigger, ContextStore, DevFlagRow,
+    DevFrictionAnalyticsSummary, DevFrictionBucketStats, DevFrictionSignalRow, DevUtteranceRow,
+    ExportClipOptions, HotUiMoment, HotUiMomentSummary, MemoryDbTableCounts, MemoryQueryIntent,
+    ParsedMemoryQuery, PruneReport, RetrievedMemoryContext, ShortcutUsageAnalyticsSummary,
+    ShortcutUsageBucketStats, ShortcutUsageEventRow, TraceExportManifest, TraceExportOptions, TraceExportPreview,
+    TraceExportResult, TraceRedactionSample, TranscriptSessionContext,
+    TranscriptSessionIngestOutcome, WorkEpisodeDetail, WorkEpisodeExportRecord,
     WorkEpisodeRow, WorkEventInput, WorkEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
-    EPISODE_IDLE_GAP_MS, MAX_HOT_MOMENTS, MAX_HOT_MOMENT_AGE_SECS, MAX_HOT_MOMENT_BYTES,
+    DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES, DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
+    DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS, EPISODE_IDLE_GAP_MS, MAX_HOT_MOMENTS,
+    MAX_HOT_MOMENT_AGE_SECS, MAX_HOT_MOMENT_BYTES,
 };
 pub use privacy::PrivacyGuard;
 pub use routing::context_router as router;

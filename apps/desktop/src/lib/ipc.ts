@@ -28,7 +28,10 @@ import type {
   AnchorPillPayload,
   AnchorPillVoiceEvent,
   AppReleaseInfo,
+  AppResourceUsage,
   AppSettings,
+  AttentionItem,
+  AttentionQueueSnapshot,
   AudioInputDeviceInfo,
   BootstrapState,
   CallInspectLens,
@@ -68,6 +71,7 @@ import type {
   PersonalLoraStatus,
   PromptBarVoiceEvent,
   ProviderKind,
+  PushAttentionItemRequest,
   RecentWindowEntry,
   RecordAssistMode,
   RecordWordCorrectionResult,
@@ -80,6 +84,8 @@ import type {
   StealthVerification,
   ToolOverrides,
   ToolRouteState,
+  TranscriptSessionDetail,
+  TranscriptSessionSummary,
   UpdateChannel,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -359,6 +365,16 @@ export const api = {
       sinceDays: args?.sinceDays ?? null,
       recentLimit: args?.recentLimit ?? null,
     }),
+  recordShortcutUsage: (
+    actionId: string,
+    triggerKind: "global_hotkey" | "leader_key" | "hud_local",
+    shortcut: string
+  ) =>
+    invoke<void>("record_shortcut_usage", {
+      actionId,
+      triggerKind,
+      shortcut,
+    }),
   queryMyDataDbTable: (args: {
     table: MyDataDbTableName;
     query?: string | null;
@@ -544,6 +560,33 @@ export const api = {
       fileName: args?.fileName ?? null,
       reveal: args?.reveal ?? false,
     }),
+  listTranscriptSessions: (args?: { limit?: number; query?: string | null }) =>
+    invoke<TranscriptSessionSummary[]>("list_transcript_sessions", {
+      limit: args?.limit ?? 100,
+      query: args?.query?.trim() ? args.query.trim() : null,
+    }),
+  getTranscriptSession: (sessionId: string) =>
+    invoke<TranscriptSessionDetail | null>("get_transcript_session", {
+      sessionId,
+    }),
+  renameTranscriptSession: (sessionId: string, title: string) =>
+    invoke<TranscriptSessionSummary>("rename_transcript_session", {
+      sessionId,
+      title,
+    }),
+  deleteTranscriptSession: (sessionId: string) =>
+    invoke<boolean>("delete_transcript_session", { sessionId }),
+  mergeTranscriptSessions: (olderSessionId: string, newerSessionId: string) =>
+    invoke<TranscriptSessionDetail>("merge_transcript_sessions", {
+      olderSessionId,
+      newerSessionId,
+    }),
+  exportTranscriptSessionMarkdown: (sessionId: string) =>
+    invoke<SavedTranscriptSummary>("export_transcript_session_markdown", {
+      sessionId,
+    }),
+  startNewTranscriptSession: () =>
+    invoke<TranscriptSessionSummary | null>("start_new_transcript_session"),
   clearTranscripts: () => invoke<void>("clear_transcripts"),
   renameCallSpeaker: (speakerId: string, label: string) =>
     invoke<string>("rename_call_speaker", { speakerId, label }),
@@ -613,6 +656,10 @@ export const api = {
   getPipelinePerfStats: () =>
     invoke<PipelinePerfReport>("get_pipeline_perf_stats"),
   resetPipelinePerfStats: () => invoke<void>("reset_pipeline_perf_stats"),
+  getAppResourceUsage: () =>
+    invoke<AppResourceUsage>("get_app_resource_usage"),
+  unloadLocalAiWorker: () =>
+    invoke<AppResourceUsage>("unload_local_ai_worker"),
   installMcpClient: (clientId: string, includeRule = false) =>
     invoke<McpInstallResult>("install_mcp_client", { clientId, includeRule }),
   uninstallMcpClient: (clientId: string) =>
@@ -644,6 +691,30 @@ export const api = {
       channel: args?.channel ?? null,
       restartAfter: args?.restartAfter ?? true,
     }),
+  listAttentionItems: () =>
+    invoke<AttentionQueueSnapshot>("list_attention_items"),
+  setAttentionFlowMode: (enabled: boolean, appScope?: string | null) =>
+    invoke<AttentionQueueSnapshot>("set_attention_flow_mode", {
+      enabled,
+      appScope: appScope ?? null,
+    }),
+  watchCurrentOrcaThread: () =>
+    invoke<AttentionQueueSnapshot>("watch_current_orca_thread"),
+  pushAttentionItem: (request: PushAttentionItemRequest) =>
+    invoke<AttentionItem>("push_attention_item", { request }),
+  focusAttentionItem: (id: string) =>
+    invoke<boolean>("focus_attention_item", { id }),
+  focusNextAttentionItem: () =>
+    invoke<AttentionItem | null>("focus_next_attention_item"),
+  snoozeAttentionItem: (id: string, durationSecs?: number) =>
+    invoke<boolean>("snooze_attention_item", {
+      id,
+      durationSecs: durationSecs ?? null,
+    }),
+  dismissAttentionItem: (id: string) =>
+    invoke<boolean>("dismiss_attention_item", { id }),
+  returnFocusToPreviousApp: () =>
+    invoke<boolean>("return_focus_to_previous_app"),
   onUpdateProgress: (
     cb: (evt: UpdateProgressEvent) => void
   ): Promise<UnlistenFn> =>
