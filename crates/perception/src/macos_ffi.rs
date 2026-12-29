@@ -1101,6 +1101,13 @@ mod tests {
             settable: i32,
             set_err: i32,
         ) -> i32;
+        fn hud_ax_should_cache_enhanced_ax_result(
+            probe_err: i32,
+            settable: i32,
+            set_err: i32,
+            verified_enabled: i32,
+        ) -> i32;
+        fn hud_ax_bundle_has_chromium_framework(bundle_path: *const c_char) -> i32;
         fn hud_ax_classify_editable_snapshot(
             role: *const c_char,
             subrole: *const c_char,
@@ -1213,6 +1220,110 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn enhanced_ax_cache_and_chromium_bundle_detector_cover_chromium_cef_and_guard_native_apps() {
+        const K_AX_ERROR_NOT_IMPLEMENTED: i32 = -25208;
+        unsafe {
+            // Chromium async mode flip often returns -25208 / -25204 while flipping the attribute
+            // to true on readback -> verified_enabled=1 must cache cleanly.
+            assert_eq!(
+                hud_ax_should_cache_enhanced_ax_result(
+                    K_AX_ERROR_SUCCESS,
+                    1,
+                    K_AX_ERROR_NOT_IMPLEMENTED,
+                    1
+                ),
+                1
+            );
+            // Genuine transient failure (readback still false) -> must retry on next poll.
+            assert_eq!(
+                hud_ax_should_cache_enhanced_ax_result(
+                    K_AX_ERROR_SUCCESS,
+                    1,
+                    K_AX_ERROR_CANNOT_COMPLETE,
+                    0
+                ),
+                0
+            );
+            // Clean success -> cache.
+            assert_eq!(
+                hud_ax_should_cache_enhanced_ax_result(
+                    K_AX_ERROR_SUCCESS,
+                    1,
+                    K_AX_ERROR_SUCCESS,
+                    1
+                ),
+                1
+            );
+            // Unsupported or read-only attribute -> cache as final.
+            assert_eq!(
+                hud_ax_should_cache_enhanced_ax_result(
+                    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED,
+                    0,
+                    K_AX_ERROR_FAILURE,
+                    0
+                ),
+                1
+            );
+            assert_eq!(
+                hud_ax_should_cache_enhanced_ax_result(
+                    K_AX_ERROR_SUCCESS,
+                    0,
+                    K_AX_ERROR_FAILURE,
+                    0
+                ),
+                1
+            );
+
+            // Null/empty/nonexistent bundle paths must safely return 0.
+            assert_eq!(hud_ax_bundle_has_chromium_framework(ptr::null()), 0);
+            let empty = CString::new("").unwrap();
+            assert_eq!(hud_ax_bundle_has_chromium_framework(empty.as_ptr()), 0);
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hud-chromium-fw-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 1. Versioned Chromium framework (ChatGPT `Codex Framework.framework`, Chrome, Arc, Brave).
+        let codex_app = tmp.join("ChatGPT.app");
+        let codex_pak = codex_app.join(
+            "Contents/Frameworks/Codex Framework.framework/Versions/Current/Resources/chrome_100_percent.pak",
+        );
+        std::fs::create_dir_all(codex_pak.parent().unwrap()).unwrap();
+        std::fs::write(&codex_pak, b"pak").unwrap();
+        let c_codex = CString::new(codex_app.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(
+            unsafe { hud_ax_bundle_has_chromium_framework(c_codex.as_ptr()) },
+            1
+        );
+
+        // 2. CEF framework (`Chromium Embedded Framework.framework`).
+        let cef_app = tmp.join("CefClient.app");
+        std::fs::create_dir_all(
+            cef_app.join("Contents/Frameworks/Chromium Embedded Framework.framework"),
+        )
+        .unwrap();
+        let c_cef = CString::new(cef_app.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(
+            unsafe { hud_ax_bundle_has_chromium_framework(c_cef.as_ptr()) },
+            1
+        );
+
+        // 3. Negative guard: native AppKit app with non-Chromium frameworks must return 0.
+        let native_app = tmp.join("NativeNotes.app");
+        std::fs::create_dir_all(native_app.join("Contents/Frameworks/Sparkle.framework")).unwrap();
+        let c_native = CString::new(native_app.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(
+            unsafe { hud_ax_bundle_has_chromium_framework(c_native.as_ptr()) },
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

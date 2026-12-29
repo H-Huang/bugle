@@ -730,6 +730,11 @@ mod tests {
                 ..Default::default()
             },
             ActiveWindowInfo {
+                app_name: "ChatGPT".to_string(),
+                bundle_id: Some("com.openai.codex".to_string()),
+                ..Default::default()
+            },
+            ActiveWindowInfo {
                 app_name: "Google Chrome".to_string(),
                 url: Some("https://claude.ai/new".to_string()),
                 ..Default::default()
