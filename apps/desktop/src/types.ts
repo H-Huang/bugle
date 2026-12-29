@@ -757,6 +757,7 @@ export interface AppSettings {
   approvedAdapterHashes?: Record<string, string>;
   disabledAdapters?: string[];
   attentionAutoNextDisabledApps?: string[];
+  attentionAutoNextMode?: AttentionAutoNextMode;
   inputContextMode?: InputContextMode;
   showContextSwitchesInActivityLog?: boolean;
   localChatbotEnabled?: boolean;
@@ -1012,6 +1013,8 @@ export interface PushAttentionItemRequest {
   ttlSecs?: number | null;
 }
 
+export type AttentionAutoNextMode = "needsInput" | "allWaiting";
+
 export interface AttentionQueueSnapshot {
   items: AttentionItem[];
   totalCount: number;
@@ -1020,6 +1023,7 @@ export interface AttentionQueueSnapshot {
   flowAutoAdvance?: boolean;
   flowAutoAdvanceApp?: string | null;
   flowAutoAdvanceDisabledApps?: string[];
+  flowAutoAdvanceMode?: AttentionAutoNextMode;
   lastAutoAdvancedTitle?: string | null;
   lastAutoAdvanceWasAutomatic?: boolean;
   lastFlowToggleNotice?: string | null;

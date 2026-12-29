@@ -365,6 +365,21 @@ impl SpeakerClusterer {
         }
     }
 
+    /// Renames a speaker cluster in place strictly for the active session, without creating or
+    /// updating any cross-session saved voiceprint profile.
+    pub fn rename_speaker_session_only(&mut self, speaker_id: &str, new_label: &str) -> bool {
+        let clean = new_label.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let Some(cluster) = self.clusters.iter_mut().find(|c| c.id == speaker_id) else {
+            return false;
+        };
+        cluster.label = clean.to_string();
+        cluster.saved_profile_id = None;
+        true
+    }
+
     /// Renames a speaker cluster in place and returns a [`SavedVoiceprint`] so the host can
     /// persist it for automatic recognition in future calls.
     pub fn rename_speaker(&mut self, speaker_id: &str, new_label: &str) -> Option<SavedVoiceprint> {
@@ -1197,5 +1212,28 @@ mod tests {
             "fallback turn duration should be credited to talk_stats (expected {expected}, got {})",
             spk.speech_secs
         );
+    }
+
+    #[test]
+    fn rename_speaker_session_only_updates_current_call_without_leaking_to_next_session() {
+        let mut clusterer = SpeakerClusterer::new("test-backend", 0.55, 6);
+        let emb_a = [1.0, 0.0, 0.0, 0.0];
+        let first = clusterer.assign(&emb_a, 2.5);
+        assert_eq!(first.label, "Speaker 1");
+
+        assert!(clusterer.rename_speaker_session_only(&first.speaker_id, "Alice Chen"));
+        assert!(!clusterer.rename_speaker_session_only(&first.speaker_id, "   "));
+        assert!(!clusterer.rename_speaker_session_only("spk-999", "Ghost"));
+
+        // Same session keeps the renamed label.
+        let second = clusterer.assign(&emb_a, 2.0);
+        assert_eq!(second.speaker_id, first.speaker_id);
+        assert_eq!(second.label, "Alice Chen");
+        assert!(clusterer.clusters()[0].saved_profile_id.is_none());
+
+        // Starting a new session must NOT auto-match "Alice Chen" via cross-session voiceprints.
+        clusterer.reset_session();
+        let next_call = clusterer.assign(&emb_a, 2.5);
+        assert_eq!(next_call.label, "Speaker 1");
     }
 }

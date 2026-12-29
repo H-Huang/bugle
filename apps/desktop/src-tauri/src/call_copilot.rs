@@ -563,26 +563,6 @@ pub(crate) fn emit_call_state(state: &AppState, level: f32, message: Option<Stri
 pub(crate) static SPEAKER_MODEL_DOWNLOAD_INFLIGHT: AtomicBool = AtomicBool::new(false);
 pub(crate) static VOICEPRINT_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn spawn_upsert_voiceprint(
-    call_diarizer: Arc<Mutex<SpeakerClusterer>>,
-    voiceprints: Arc<VoiceprintStore>,
-    profile_id: String,
-    fallback_vp: dictation_core::SavedVoiceprint,
-) {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Re-read the latest in-memory voiceprint snapshot for this profile under the IO lock
-        // so out-of-order blocking tasks from rapid renames/merges can never overwrite newer state.
-        let latest = call_diarizer
-            .lock()
-            .saved_voiceprint_by_id(&profile_id)
-            .unwrap_or(fallback_vp);
-        if let Err(err) = voiceprints.upsert(latest) {
-            tracing::warn!(%err, profile_id = %profile_id, "failed to persist speaker voiceprint");
-        }
-    });
-}
-
 pub(crate) fn sync_diarizer_backend(state: &AppState) {
     let target_backend = state.call_embedder.backend_id();
     let target_threshold = state.call_embedder.default_threshold();
@@ -590,15 +570,10 @@ pub(crate) fn sync_diarizer_backend(state: &AppState) {
     if !needs_upgrade {
         return;
     }
-    let saved = {
-        let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        state.voiceprints.load_remote_only()
-    };
     let mut diarizer = state.call_diarizer.lock();
     if diarizer.backend_id() != target_backend {
         let prev_scope = diarizer.active_source_scope().map(str::to_string);
         let mut next = SpeakerClusterer::new(target_backend, target_threshold, 8);
-        next.load_saved_voiceprints(saved);
         next.set_source_scope(prev_scope);
         *diarizer = next;
         tracing::info!(
@@ -856,11 +831,13 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                     let now_ms = state.app_boot_instant.elapsed().as_millis() as u64;
                     let chunk_dur_ms = ((pcm_for_turns.len() as u64) * 1000) / 16_000;
                     let chunk_start_ms = chunk_received_ms.saturating_sub(chunk_dur_ms);
-                    let (turns, auto_saved_vps) = tokio::task::spawn_blocking(move || {
+                    let turns = tokio::task::spawn_blocking(move || {
                         sync_diarizer_backend(&state_for_turns);
                         let mut diarizer = state_for_turns.call_diarizer.lock();
-                        if chunk_media_scope_for_turns.is_some() {
-                            diarizer.set_source_scope(chunk_media_scope_for_turns.clone());
+                        if chunk_media_scope_for_turns.is_some()
+                            && diarizer.set_source_scope(chunk_media_scope_for_turns.clone())
+                        {
+                            state_for_turns.call_speaker_labeler.lock().reset();
                         }
                         let fallback_last_speaker = if diarizer.active_source_scope().is_some() {
                             diarizer.last_speaker_in_active_scope()
@@ -896,14 +873,16 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                             fallback_last_speaker,
                         );
                         if turns.is_empty() {
-                            return (turns, Vec::new());
+                            return turns;
                         }
 
                         // Auto-label anonymous meeting speakers ("Speaker 1", "Speaker 2", ...)
-                        // by correlating each diarized turn's exact `[start_ms, end_ms]` window
+                        // strictly for the active session (never persisting remote voiceprints) by
+                        // correlating each diarized turn's exact `[start_ms, end_ms]` window
                         // against the background `MeetingSpeakerTimeline` ring (<5us in-memory).
-                        let mut auto_saved_vps = Vec::new();
-                        for turn in &mut turns {
+                        let mut pending_updates: Vec<(perception::SpeakerLabelUpdate, perception::ActiveSpeakerSource)> =
+                            Vec::new();
+                        for turn in &turns {
                             let turn_start_ms = chunk_start_ms.saturating_add(turn.start_ms as u64);
                             let turn_end_ms = chunk_start_ms.saturating_add(turn.end_ms as u64);
                             let detected_opt = state_for_turns
@@ -912,7 +891,7 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                                 .dominant_speaker_for_window(turn_start_ms, turn_end_ms);
                             if let Some(detected) = detected_opt {
                                 if let (Some(spk_id), Some(cur_label)) =
-                                    (turn.speaker_id.clone(), turn.speaker_label.clone())
+                                    (turn.speaker_id.as_deref(), turn.speaker_label.as_deref())
                                 {
                                     let other_labels: Vec<String> = diarizer
                                         .clusters()
@@ -920,38 +899,45 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                                         .filter(|c| c.id != spk_id)
                                         .map(|c| c.label.clone())
                                         .collect();
-                                    let agreed_name = state_for_turns
+                                    let updates = state_for_turns
                                         .call_speaker_labeler
                                         .lock()
-                                        .observe(
-                                            &spk_id,
-                                            &cur_label,
+                                        .observe_updates(
+                                            spk_id,
+                                            cur_label,
                                             &other_labels,
                                             &detected,
                                             turn.dur_secs,
                                         );
-                                    if let Some(auto_name) = agreed_name {
-                                        if let Some(vp) = diarizer.rename_speaker(&spk_id, &auto_name)
-                                        {
-                                            auto_saved_vps.push(vp);
-                                        }
+                                    for upd in updates {
+                                        diarizer.rename_speaker_session_only(
+                                            &upd.speaker_id,
+                                            &upd.label,
+                                        );
                                         state_for_turns
                                             .store
-                                            .rename_transcript_speaker(&spk_id, &auto_name);
-                                        turn.speaker_label = Some(auto_name.clone());
+                                            .rename_transcript_speaker(&upd.speaker_id, &upd.label);
                                         let _ = state_for_turns.events_tx.send(
                                             HudEvent::SpeakerRenamed {
-                                                speaker_id: spk_id.clone(),
-                                                label: auto_name.clone(),
+                                                speaker_id: upd.speaker_id.clone(),
+                                                label: upd.label.clone(),
                                             },
                                         );
                                         tracing::info!(
-                                            speaker_id = %spk_id,
-                                            label = %auto_name,
+                                            speaker_id = %upd.speaker_id,
+                                            label = %upd.label,
                                             source = ?detected.source,
-                                            "auto-labeled meeting active speaker"
+                                            "auto-labeled meeting active speaker (session-only)"
                                         );
+                                        pending_updates.push((upd, detected.source));
                                     }
+                                }
+                            }
+                        }
+                        for (upd, _) in &pending_updates {
+                            for turn in &mut turns {
+                                if turn.speaker_id.as_deref() == Some(upd.speaker_id.as_str()) {
+                                    turn.speaker_label = Some(upd.label.clone());
                                 }
                             }
                         }
@@ -997,20 +983,10 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                                 seg,
                             );
                         }
-                        (turns, auto_saved_vps)
+                        turns
                     })
                     .await
                     .unwrap_or_default();
-
-                    for vp in auto_saved_vps {
-                        let profile_id = vp.id.clone();
-                        spawn_upsert_voiceprint(
-                            state.call_diarizer.clone(),
-                            state.voiceprints.clone(),
-                            profile_id,
-                            vp,
-                        );
-                    }
 
                     // Clear interim AFTER diarization + VoiceTranscribed emission so the UI
                     // swaps interim -> finalized text in one atomic render (zero blink/collapse).
@@ -1880,10 +1856,6 @@ pub(crate) async fn prepare_system_audio_transcription(state: &AppState, stt_cfg
     let state_for_diarizer = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
         sync_diarizer_backend(&state_for_diarizer);
-        let saved = {
-            let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            state_for_diarizer.voiceprints.load_remote_only()
-        };
         let mut diarizer = state_for_diarizer.call_diarizer.lock();
         // Only reset active session clusters when the transcript store is empty; pausing/resuming
         // Record Mode with existing transcripts must keep active clusters & `spk-N` numbering intact
@@ -1893,7 +1865,6 @@ pub(crate) async fn prepare_system_audio_transcription(state: &AppState, stt_cfg
             state_for_diarizer.call_speaker_labeler.lock().reset();
             state_for_diarizer.meeting_speaker_timeline.lock().clear();
         }
-        diarizer.load_saved_voiceprints(saved);
     })
     .await;
     spawn_speaker_model_ensure(state.clone());
@@ -2502,6 +2473,7 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
                 "autoNext": {
                     "flowAutoAdvance": state_for_runtime.thread_watches.flow_auto_advance(),
                     "enabledForFocusedApp": auto_next_for_focused,
+                    "mode": s.attention_auto_next_mode,
                     "disabledApps": s.attention_auto_next_disabled_apps,
                     "activeAttentionItems": attention_snap.total_count,
                     "snoozedAttentionItems": attention_snap.snoozed_count,

@@ -5421,6 +5421,22 @@ export default function App() {
                   onToggleFlowAutoAdvance={async (enabled) => {
                     await handleSetAutoNextForApp(enabled);
                   }}
+                  onChangeFlowAutoAdvanceMode={async (mode) => {
+                    if (!settings) return;
+                    await handleSaveSettings(
+                      { ...settings, attentionAutoNextMode: mode },
+                      { close: false, silent: true }
+                    );
+                    setAttentionQueue((prev) => ({
+                      ...prev,
+                      flowAutoAdvanceMode: mode,
+                    }));
+                    notify(
+                      mode === "allWaiting"
+                        ? "Auto-next: all waiting tabs (including Ready)"
+                        : "Auto-next: approvals, errors & follow-ups only"
+                    );
+                  }}
                   onWatchOrca={async () => {
                     const next = await api.watchCurrentOrcaThread();
                     setAttentionQueue(next);

@@ -20,6 +20,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+parakeet = [
+    "onnx>=1.16",
+    "onnxruntime>=1.19",
+]
 dev = [
     "pytest>=8.0",
 ]

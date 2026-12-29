@@ -40,9 +40,10 @@ pub use routing::context_router::{
 };
 pub use routing::tool_router::{
     detect_active_meeting_from_activity, evaluate_active_tools, is_coding_or_text_window,
-    is_ignored_audio_app, is_meeting_window, is_visible_meeting_window,
-    resolve_voice_app_dictate_with_hint, AdapterRouteHint, ContextSignals, HudScenario,
-    ToolOverrides, ToolRouteState, VoiceHotkeyAction,
+    is_dedicated_meeting_audio_app, is_ignored_audio_app, is_meeting_compatible_audio_app,
+    is_meeting_window, is_visible_meeting_window, resolve_voice_app_dictate_with_hint,
+    AdapterRouteHint, ContextSignals, HudScenario, ToolOverrides, ToolRouteState,
+    VoiceHotkeyAction,
 };
 pub use triggers::{TriggerEngine, TriggerMatch};
 
@@ -103,13 +104,53 @@ pub fn is_browser_app_name(app_name: &str) -> bool {
 }
 
 /// Minimum interval between repeated heavy Vision OCR passes for passive background Dashcam
-/// captures when the user stays on the exact same app, window title, and URL (e.g. watching a
-/// video or typing in an IDE). App/tab/URL changes, click bursts, forced Ask captures, and
-/// substantial visual jumps (modals/toasts/error banners) bypass this cooldown immediately.
+/// captures when the user stays on the exact same app, window title, URL, and context key (e.g.
+/// watching a video, streaming agent output, or typing in an IDE). App/tab/URL/pane changes,
+/// forced Ask captures, and major visual jumps (modals/drawers/page changes) bypass this immediately.
 const BACKGROUND_OCR_COOLDOWN_SECS: i64 = 20;
-/// Visual dHash Hamming distance that indicates a new modal, toast, drawer, or scroll even when
-/// `(app_name, window_title, url)` stayed unchanged — wakes up OCR immediately.
-const VISUAL_OCR_WAKEUP_HAMMING: u32 = 8;
+/// Minimum interval between persistent Tier-3 SQLite + JPEG Dashcam snapshots while staying on
+/// the exact same `(app_name, window_title, url, context_key)` during passive background polling.
+/// Rapid visual changes within this window are still captured at full speed into the Tier-1
+/// in-RAM `HotUiMoment` ring (`get_recent_moments` + contact sheets) without flooding `memory.db`,
+/// FTS5 search, or `frames/` with near-duplicate JPEGs.
+const SAME_WINDOW_PERSIST_COOLDOWN_SECS: i64 = 12;
+/// Visual dHash Hamming distance (>= 25% of 64 bits) that indicates a major layout transition
+/// (modal, drawer, full page change) even when `(app_name, window_title, url, context_key)` stayed
+/// unchanged — wakes up OCR immediately without firing on small scrolls/cursor/video motion.
+const VISUAL_OCR_WAKEUP_HAMMING: u32 = 16;
+
+fn is_same_window_identity(prev: &ContextSnapshot, cur: &ContextSnapshot) -> bool {
+    prev.window.app_name == cur.window.app_name
+        && prev.window.window_title == cur.window.window_title
+        && prev.window.url == cur.window.url
+        && prev.window.context_key == cur.window.context_key
+}
+
+fn should_persist_snapshot(
+    prev: Option<&ContextSnapshot>,
+    cur: &ContextSnapshot,
+    force_capture: bool,
+    trigger_kind: &str,
+) -> bool {
+    if force_capture {
+        return true;
+    }
+    if matches!(
+        trigger_kind,
+        "app_switch" | "manual" | "auto_next" | "attention_jump"
+    ) {
+        return true;
+    }
+    let Some(p) = prev else {
+        return true;
+    };
+    if p.redacted != cur.redacted || !is_same_window_identity(p, cur) {
+        return true;
+    }
+    let elapsed = cur.timestamp.signed_duration_since(p.timestamp);
+    elapsed < chrono::Duration::zero()
+        || elapsed >= chrono::Duration::seconds(SAME_WINDOW_PERSIST_COOLDOWN_SECS)
+}
 
 fn should_reuse_prev_ocr(
     prev: Option<&ContextSnapshot>,
@@ -126,14 +167,11 @@ fn should_reuse_prev_ocr(
     if p.redacted || p.ocr_text.is_none() {
         return false;
     }
-    if p.window.app_name != cur.window.app_name
-        || p.window.window_title != cur.window.window_title
-        || p.window.url != cur.window.url
-    {
+    if !is_same_window_identity(p, cur) {
         return false;
     }
-    // If pixels jumped substantially on the same URL/title (e.g. error toast, popover, modal),
-    // wake OCR immediately so transient UI becomes searchable in memory.
+    // If pixels jumped substantially on the same URL/title/context (e.g. modal, drawer, full page
+    // transition), wake OCR immediately so transient UI becomes searchable in memory.
     if let (Some(h1), Some(h2)) = (p.image_hash, cur.image_hash) {
         if perception::hamming_distance(h1, h2) >= VISUAL_OCR_WAKEUP_HAMMING {
             return false;
@@ -361,6 +399,7 @@ pub fn collect_context_snapshot_with_trigger(
                 || p.window.app_name != win_ctx.info.app_name
                 || p.window.window_title != win_ctx.info.window_title
                 || p.window.url != win_ctx.info.url
+                || p.window.context_key != win_ctx.info.context_key
                 || token_change_ratio(
                     p.ax_text.as_deref().unwrap_or(""),
                     win_ctx.ax_text.as_deref().unwrap_or(""),
@@ -456,11 +495,14 @@ pub fn collect_context_snapshot_with_trigger(
             _ => false,
         };
 
+    let persist_snapshot =
+        changed && should_persist_snapshot(prev.as_ref(), &snapshot, force_capture, &trigger.kind);
+
     let mut ocr_ms = 0.0;
     let mut ocr_ran = false;
     let mut ocr_reused = false;
     let force_ocr = force_capture || trigger.force_ocr;
-    if changed
+    if (persist_snapshot || (changed && force_ocr))
         && enable_ocr
         && should_run_ocr(
             &snapshot.window.app_name,
@@ -492,6 +534,13 @@ pub fn collect_context_snapshot_with_trigger(
             }
             ocr_ms = ocr_start.elapsed().as_secs_f64() * 1000.0;
         }
+    } else if changed && !persist_snapshot {
+        // Carry forward the previous OCR text for Tier-1 Hot UI Moment excerpts without burning
+        // heavy Vision OCR on rapid same-window visual motion.
+        if let Some(prev_ocr) = prev.as_ref().and_then(|p| p.ocr_text.clone()) {
+            snapshot.ocr_text = Some(prev_ocr);
+            ocr_reused = true;
+        }
     }
 
     // Scrub OCR text (window_title, url, and ax_text were already scrubbed above before
@@ -511,19 +560,19 @@ pub fn collect_context_snapshot_with_trigger(
     let redact_ms = pre_redact_ms + post_redact_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut store_ms = 0.0;
-    if changed {
+    if persist_snapshot {
         let store_start = std::time::Instant::now();
         store.push_snapshot(snapshot.clone());
         store_ms = store_start.elapsed().as_secs_f64() * 1000.0;
-    } else if let Some(ref saved_path) = snapshot.screenshot_path {
+    } else if let Some(saved_path) = snapshot.screenshot_path.take() {
         // Avoid leaking an unstored freshly captured JPEG in `frames_dir` when a pass
-        // concludes `!changed`.
+        // concludes `!changed` or buffers into Tier-1 RAM `HotUiMoment` only.
         let is_same_as_prev = prev
             .as_ref()
             .and_then(|p| p.screenshot_path.as_deref())
             == Some(saved_path.as_str());
         if !is_same_as_prev {
-            let _ = std::fs::remove_file(saved_path);
+            let _ = std::fs::remove_file(&saved_path);
         }
     }
 
@@ -578,8 +627,10 @@ pub fn collect_context_snapshot_with_trigger(
     let perf_tick = PipelineTickSample {
         ts_ms: Utc::now().timestamp_millis(),
         force_capture,
-        outcome: if changed {
+        outcome: if persist_snapshot {
             "changed".to_string()
+        } else if changed {
+            "hot_moment_only".to_string()
         } else {
             "unchanged_post_capture".to_string()
         },
@@ -597,7 +648,7 @@ pub fn collect_context_snapshot_with_trigger(
     Ok(CollectionResult {
         snapshot,
         frame,
-        changed,
+        changed: persist_snapshot,
         perf_tick,
     })
 }
@@ -1039,6 +1090,175 @@ mod tests {
         )
         .unwrap();
         assert!(blocked_res.snapshot.redacted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_window_persist_cooldown_buffers_tier1_hot_moments_without_tier3_spam() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DynamicInspector {
+            context_key: std::sync::Mutex<Option<String>>,
+        }
+        impl WindowInspector for DynamicInspector {
+            fn inspect_active_window(&self) -> Result<WindowContext> {
+                Ok(WindowContext {
+                    info: ActiveWindowInfo {
+                        app_name: "Orca".into(),
+                        window_title: "● Orca".into(),
+                        context_key: self.context_key.lock().unwrap().clone(),
+                        ..Default::default()
+                    },
+                    ax_text: Some("● Orca".into()),
+                })
+            }
+        }
+
+        struct ChangingCapturer {
+            dir: std::path::PathBuf,
+            seq: AtomicUsize,
+        }
+        impl ScreenCapturer for ChangingCapturer {
+            fn capture_active(
+                &self,
+                _active_window: Option<&ActiveWindowInfo>,
+            ) -> Result<CapturedFrame> {
+                let n = self.seq.fetch_add(1, Ordering::SeqCst);
+                let hash = if n % 2 == 0 {
+                    0x0000_0000_0000_0000
+                } else {
+                    0xFFFF_FFFF_FFFF_FFFF
+                };
+                let saved = self.dir.join(format!("snap-{n}.jpg"));
+                let bytes = vec![0xABu8; 64];
+                std::fs::write(&saved, &bytes)?;
+                Ok(CapturedFrame {
+                    bytes,
+                    mime_type: "image/jpeg".into(),
+                    width: 640,
+                    height: 360,
+                    image_hash: hash,
+                    saved_path: Some(saved.to_string_lossy().to_string()),
+                    thumb_base64: None,
+                })
+            }
+        }
+
+        struct CountingOcr {
+            calls: AtomicUsize,
+        }
+        impl OcrEngine for CountingOcr {
+            fn extract_text(&self, _image_bytes: &[u8]) -> Result<Option<String>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(Some(format!("ocr pass {n}")))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("hud-tier-dedup-{}", Uuid::new_v4()));
+        let frames_dir = dir.join("frames");
+        let store = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            frames_dir.clone(),
+            dir.join("latest.json"),
+        )
+        .expect("open store");
+        let inspector = DynamicInspector {
+            context_key: std::sync::Mutex::new(Some("orca:pane-A".into())),
+        };
+        let capturer = ChangingCapturer {
+            dir: frames_dir.clone(),
+            seq: AtomicUsize::new(0),
+        };
+        let ocr = CountingOcr {
+            calls: AtomicUsize::new(0),
+        };
+        let privacy = PrivacyConfig::default();
+        let detector = ChangeDetector::default();
+
+        // 1. Initial snapshot persists to Tier-3 SQLite + runs OCR + pushes Tier-1 HotUiMoment.
+        let r1 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            false,
+            &CaptureTrigger::poll(),
+        )
+        .expect("first capture");
+        assert!(r1.changed);
+        assert_eq!(r1.perf_tick.outcome, "changed");
+        assert_eq!(store.list_snapshots(10).len(), 1);
+        assert_eq!(store.hot_moment_stats().0, 1);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 1);
+
+        // 2. Rapid visual change (<12s) on the EXACT same Orca pane:
+        //    - Buffered into Tier-1 RAM HotUiMoment (now 2 moments)
+        //    - NOT duplicated into Tier-3 SQLite (still 1 snapshot)
+        //    - Does NOT re-run Vision OCR (still 1 OCR call)
+        //    - Unlinks temporary JPEG on disk so no orphan leaks!
+        let r2 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            false,
+            &CaptureTrigger::poll(),
+        )
+        .expect("second capture");
+        assert!(!r2.changed);
+        assert_eq!(r2.perf_tick.outcome, "hot_moment_only");
+        assert_eq!(store.list_snapshots(10).len(), 1);
+        assert_eq!(store.hot_moment_stats().0, 2);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !frames_dir.join("snap-1.jpg").exists(),
+            "unpersisted temp JPEG must be unlinked immediately"
+        );
+
+        // 3. Switching Orca pane (`context_key` changes even though title is still "● Orca"):
+        //    persists immediately to Tier-3 SQLite and runs fresh OCR!
+        *inspector.context_key.lock().unwrap() = Some("orca:pane-B".into());
+        let r3 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            false,
+            &CaptureTrigger::poll(),
+        )
+        .expect("pane switch capture");
+        assert!(r3.changed);
+        assert_eq!(r3.perf_tick.outcome, "changed");
+        assert_eq!(store.list_snapshots(10).len(), 2);
+        assert_eq!(store.hot_moment_stats().0, 3);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 2);
+
+        // 4. Explicit force_capture (e.g. Ask HUD) bypasses cooldown immediately.
+        let r4 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            true,
+            &CaptureTrigger::manual(),
+        )
+        .expect("forced capture");
+        assert!(r4.changed);
+        assert_eq!(store.list_snapshots(10).len(), 3);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

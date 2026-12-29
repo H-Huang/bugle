@@ -19,7 +19,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use dictation_core::{extract_nemo_128_mel_features, NEMO_FRAME_MS, NEMO_N_MELS};
+use dictation_core::{
+    extract_nemo_128_mel_features, BpeTokenizer, ContextBiasConfig, ContextBiasTrie, NEMO_FRAME_MS,
+    NEMO_N_MELS,
+};
 use futures_util::StreamExt;
 use ort::environment::Environment;
 use ort::ep::CPU;
@@ -41,6 +44,9 @@ pub const PARAKEET_TDT_V2_LABEL: &str =
     "Parakeet TDT 0.6B v2 (English) — Recommended (~616 MB)";
 pub const PARAKEET_TDT_V2_DIRNAME: &str = "parakeet-tdt-0.6b-v2-int8";
 pub const PARAKEET_TDT_V2_SIZE_MB: u64 = 616;
+/// Optional Stage 2 personalized `decoder_joint` overlay produced by `whisper-lora parakeet train`.
+/// Stored alongside stock `decoder_joint-model.int8.onnx` so rollback is instant and lossless.
+pub const PARAKEET_PERSONAL_DECODER_FILENAME: &str = "decoder_joint-personal.int8.onnx";
 
 const HF_REPO_BASE: &str =
     "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/13288b36e8b7a7e90d46f10cae60d9c5ec7b1d45";
@@ -165,8 +171,21 @@ impl ParakeetVocab {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecoderFileFingerprint {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
 struct CachedParakeetEngine {
     model_dir: PathBuf,
+    /// Fingerprint of the active decoder candidate (`decoder_joint-personal.int8.onnx` if present
+    /// and non-empty, else stock `decoder_joint-model.int8.onnx`) observed when this engine was
+    /// loaded. Tracking the candidate fingerprint enables automatic hot-reload whenever a Stage 2
+    /// overlay is promoted, updated, or reverted on disk without thrashing on a corrupt overlay.
+    decoder_fingerprint: DecoderFileFingerprint,
+    using_personal_decoder: bool,
     _env: Environment,
     state: Mutex<ParakeetSessions>,
     last_used_ms: AtomicU64,
@@ -177,6 +196,10 @@ struct ParakeetSessions {
     encoder_run_options: RunOptions,
     decoder_joint: Session,
     vocab: ParakeetVocab,
+    tokenizer: BpeTokenizer,
+    /// Cached compiled shallow-fusion context-bias trie keyed by the normalized hotword list,
+    /// avoiding any per-pass BPE encoding or Aho-Corasick rebuild across live streaming passes.
+    cached_bias: Option<(Vec<String>, Arc<ContextBiasTrie>)>,
 }
 
 static PARAKEET_CACHE: OnceLock<Mutex<Option<Arc<CachedParakeetEngine>>>> = OnceLock::new();
@@ -200,6 +223,118 @@ fn parakeet_download_lock() -> &'static tokio::sync::Mutex<()> {
 fn monotonic_ms() -> u64 {
     let start = PARAKEET_PROCESS_START.get_or_init(Instant::now);
     start.elapsed().as_millis() as u64
+}
+
+/// Returns the path where Stage 2 personalized `decoder_joint` ONNX overlays live.
+pub fn parakeet_personal_decoder_path() -> PathBuf {
+    parakeet_model_dir().join(PARAKEET_PERSONAL_DECODER_FILENAME)
+}
+
+/// Returns `true` when a non-empty personalized `decoder_joint-personal.int8.onnx` exists on disk.
+pub fn has_personal_parakeet_decoder() -> bool {
+    let p = parakeet_personal_decoder_path();
+    std::fs::metadata(&p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+/// Returns `true` when the currently cached Parakeet engine is serving a personalized decoder.
+pub fn is_parakeet_using_personal_decoder() -> bool {
+    PARAKEET_CACHE
+        .get()
+        .and_then(|c| c.try_lock())
+        .and_then(|g| g.as_ref().map(|e| e.using_personal_decoder))
+        .unwrap_or(false)
+}
+
+/// Evicts the cached Parakeet ONNX sessions without poisoning process shutdown so the next
+/// transcription reloads fresh weights (e.g. immediately after promoting or reverting a Stage 2
+/// `decoder_joint-personal.int8.onnx` overlay).
+pub fn reload_parakeet_engine() -> bool {
+    if PARAKEET_SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return false;
+    }
+    let _load_guard = parakeet_load_lock().lock();
+    let evicted = PARAKEET_CACHE.get().and_then(|c| c.lock().take());
+    if let Some(engine) = evicted {
+        let _in_flight = engine.state.lock();
+        drop(_in_flight);
+        drop(engine);
+        true
+    } else {
+        false
+    }
+}
+
+/// Deletes any installed `decoder_joint-personal.int8.onnx` overlay and reloads stock Parakeet
+/// on the next transcription.
+pub fn clear_parakeet_personal_decoder() -> Result<bool> {
+    let p = parakeet_personal_decoder_path();
+    let removed = if p.is_file() {
+        std::fs::remove_file(&p)
+            .with_context(|| format!("failed removing personal Parakeet decoder {}", p.display()))?;
+        true
+    } else {
+        false
+    };
+    reload_parakeet_engine();
+    Ok(removed)
+}
+
+/// Picks `decoder_joint-personal.int8.onnx` when present & non-empty, otherwise stock
+/// `decoder_joint-model.int8.onnx`.
+fn resolve_active_decoder_path(model_dir: &Path) -> (PathBuf, bool) {
+    let personal = model_dir.join(PARAKEET_PERSONAL_DECODER_FILENAME);
+    if std::fs::metadata(&personal)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+    {
+        (personal, true)
+    } else {
+        (model_dir.join("decoder_joint-model.int8.onnx"), false)
+    }
+}
+
+/// Captures `(resolved_path, byte_len, mtime)` of the active decoder candidate on disk so
+/// `load_or_get_parakeet_engine` can hot-reload automatically when an overlay is promoted,
+/// replaced, or reverted while Bugle is running.
+fn active_decoder_fingerprint(model_dir: &Path) -> DecoderFileFingerprint {
+    let (path, _) = resolve_active_decoder_path(model_dir);
+    let (len, modified) = std::fs::metadata(&path)
+        .map(|m| (m.len(), m.modified().ok()))
+        .unwrap_or((0, None));
+    DecoderFileFingerprint {
+        path,
+        len,
+        modified,
+    }
+}
+
+fn build_parakeet_decoder_session(
+    env: &Environment,
+    decoder_path: &Path,
+    dec_intra_threads: usize,
+) -> Result<Session> {
+    Session::builder(env)
+        .map_err(|e| anyhow!("failed creating Parakeet decoder SessionBuilder: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| anyhow!("failed setting decoder opt level: {e}"))?
+        .with_intra_threads(dec_intra_threads)
+        .map_err(|e| anyhow!("failed setting decoder intra threads: {e}"))?
+        .with_inter_threads(1)
+        .map_err(|e| anyhow!("failed setting decoder inter threads: {e}"))?
+        .with_parallel_execution(false)
+        .map_err(|e| anyhow!("failed setting decoder sequential execution: {e}"))?
+        .with_memory_pattern(true)
+        .map_err(|e| anyhow!("failed configuring decoder memory pattern: {e}"))?
+        .with_execution_providers([CPU::default().with_arena_allocator(true).build()])
+        .map_err(|e| anyhow!("failed configuring decoder CPU EP: {e}"))?
+        .with_intra_op_spinning(true)
+        .map_err(|e| anyhow!("failed configuring decoder intra-op spinning: {e}"))?
+        .with_inter_op_spinning(false)
+        .map_err(|e| anyhow!("failed configuring decoder inter-op spinning: {e}"))?
+        .with_flush_to_zero()
+        .map_err(|e| anyhow!("failed enabling decoder flush-to-zero: {e}"))?
+        .commit_from_file(decoder_path)
+        .map_err(|e| anyhow!("failed loading Parakeet decoder {}: {e}", decoder_path.display()))
 }
 
 /// Returns `true` when the Parakeet ONNX sessions are already hot in memory.
@@ -474,8 +609,9 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
         return Err(anyhow!("Parakeet engine is shutting down"));
     }
     let dir = parakeet_model_dir();
+    let current_fp = active_decoder_fingerprint(&dir);
     if let Some(existing) = parakeet_cache().lock().as_ref() {
-        if existing.model_dir == dir {
+        if existing.model_dir == dir && existing.decoder_fingerprint == current_fp {
             existing.last_used_ms.store(monotonic_ms(), Ordering::Relaxed);
             return Ok(Arc::clone(existing));
         }
@@ -485,8 +621,9 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
     if PARAKEET_SHUTTING_DOWN.load(Ordering::Relaxed) {
         return Err(anyhow!("Parakeet engine is shutting down"));
     }
+    let current_fp = active_decoder_fingerprint(&dir);
     if let Some(existing) = parakeet_cache().lock().as_ref() {
-        if existing.model_dir == dir {
+        if existing.model_dir == dir && existing.decoder_fingerprint == current_fp {
             existing.last_used_ms.store(monotonic_ms(), Ordering::Relaxed);
             return Ok(Arc::clone(existing));
         }
@@ -494,7 +631,8 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
 
     let t0 = Instant::now();
     let encoder_path = dir.join("encoder-model.int8.onnx");
-    let decoder_path = dir.join("decoder_joint-model.int8.onnx");
+    let stock_decoder_path = dir.join("decoder_joint-model.int8.onnx");
+    let (candidate_decoder_path, candidate_is_personal) = resolve_active_decoder_path(&dir);
     let vocab_path = dir.join("vocab.txt");
 
     let vocab = ParakeetVocab::load(&vocab_path)?;
@@ -543,37 +681,41 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
         .set("memory.enable_memory_arena_shrinkage", "cpu:0")
         .map_err(|e| anyhow!("failed enabling Parakeet CPU arena shrinkage: {e}"))?;
 
-    let decoder_joint = Session::builder(&env)
-        .map_err(|e| anyhow!("failed creating Parakeet decoder SessionBuilder: {e}"))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| anyhow!("failed setting decoder opt level: {e}"))?
-        .with_intra_threads(dec_intra_threads)
-        .map_err(|e| anyhow!("failed setting decoder intra threads: {e}"))?
-        .with_inter_threads(1)
-        .map_err(|e| anyhow!("failed setting decoder inter threads: {e}"))?
-        .with_parallel_execution(false)
-        .map_err(|e| anyhow!("failed setting decoder sequential execution: {e}"))?
-        .with_memory_pattern(true)
-        .map_err(|e| anyhow!("failed configuring decoder memory pattern: {e}"))?
-        .with_execution_providers([CPU::default().with_arena_allocator(true).build()])
-        .map_err(|e| anyhow!("failed configuring decoder CPU EP: {e}"))?
-        .with_intra_op_spinning(true)
-        .map_err(|e| anyhow!("failed configuring decoder intra-op spinning: {e}"))?
-        .with_inter_op_spinning(false)
-        .map_err(|e| anyhow!("failed configuring decoder inter-op spinning: {e}"))?
-        .with_flush_to_zero()
-        .map_err(|e| anyhow!("failed enabling decoder flush-to-zero: {e}"))?
-        .commit_from_file(&decoder_path)
-        .map_err(|e| anyhow!("failed loading Parakeet decoder {}: {e}", decoder_path.display()))?;
+    let (decoder_joint, using_personal_decoder) = if candidate_is_personal {
+        match build_parakeet_decoder_session(&env, &candidate_decoder_path, dec_intra_threads) {
+            Ok(sess) => (sess, true),
+            Err(err) => {
+                tracing::warn!(
+                    personal_path = %candidate_decoder_path.display(),
+                    error = %err,
+                    "parakeet: failed loading personal decoder overlay; falling back to stock decoder"
+                );
+                (
+                    build_parakeet_decoder_session(&env, &stock_decoder_path, dec_intra_threads)?,
+                    false,
+                )
+            }
+        }
+    } else {
+        (
+            build_parakeet_decoder_session(&env, &stock_decoder_path, dec_intra_threads)?,
+            false,
+        )
+    };
 
+    let tokenizer = BpeTokenizer::new(vocab.tokens.clone(), vocab.blank_idx);
     let engine = Arc::new(CachedParakeetEngine {
         model_dir: dir,
+        decoder_fingerprint: current_fp,
+        using_personal_decoder,
         _env: env,
         state: Mutex::new(ParakeetSessions {
             encoder,
             encoder_run_options,
             decoder_joint,
             vocab,
+            tokenizer,
+            cached_bias: None,
         }),
         last_used_ms: AtomicU64::new(monotonic_ms()),
     });
@@ -582,6 +724,7 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
         load_ms = format!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         enc_intra_threads,
         dec_intra_threads,
+        using_personal_decoder,
         "parakeet: loaded TDT 0.6B v2 INT8 ONNX sessions on CPU"
     );
     Ok(engine)
@@ -594,7 +737,7 @@ pub fn prewarm_parakeet_model() -> Result<()> {
     }
     let engine = load_or_get_parakeet_engine()?;
     let warmup_pcm = vec![0.0f32; 8_000]; // 0.5s silence warmup
-    let _ = run_parakeet_inference_inner(&engine, &warmup_pcm, None);
+    let _ = run_parakeet_inference_inner(&engine, &warmup_pcm, &[], None);
     Ok(())
 }
 
@@ -611,21 +754,38 @@ struct EmittedToken {
 }
 
 fn softmax_prob_at(logits: &[f32], target_idx: usize) -> f32 {
+    softmax_prob_at_with_boost(logits, target_idx, 0.0)
+}
+
+/// Computes `softmax(z')[target_idx]` where `z'[target_idx] = logits[target_idx] + target_boost`
+/// and `z'[i] = logits[i]` for `i != target_idx`. Under shallow-fusion hotword biasing this gives
+/// the true fused posterior probability so downstream confidence gates (`smart_polish`, Always-On
+/// Voice Type noise guard) do not misclassify cleanly biased technical terms as low-confidence
+/// ambient noise.
+fn softmax_prob_at_with_boost(logits: &[f32], target_idx: usize, target_boost: f32) -> f32 {
     if logits.is_empty() || target_idx >= logits.len() {
         return 0.0;
     }
+    let target_v = logits[target_idx] + target_boost;
     let max_v = logits
         .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
+        .enumerate()
+        .fold(f32::NEG_INFINITY, |acc, (i, &v)| {
+            let eff = if i == target_idx { target_v } else { v };
+            acc.max(eff)
+        });
+    if !max_v.is_finite() {
+        return 0.0;
+    }
     let mut sum_exp = 0.0f64;
-    for &v in logits {
-        sum_exp += ((v - max_v) as f64).exp();
+    for (i, &v) in logits.iter().enumerate() {
+        let eff = if i == target_idx { target_v } else { v };
+        sum_exp += ((eff - max_v) as f64).exp();
     }
     if sum_exp <= 0.0 {
         return 0.0;
     }
-    (((logits[target_idx] - max_v) as f64).exp() / sum_exp) as f32
+    (((target_v - max_v) as f64).exp() / sum_exp) as f32
 }
 
 fn build_text_and_segments(
@@ -705,6 +865,7 @@ struct ParakeetRunOutput {
 fn run_parakeet_inference_inner(
     engine: &CachedParakeetEngine,
     pcm_16k: &[f32],
+    hotwords: &[String],
     abort_flag: Option<&AtomicBool>,
 ) -> Result<ParakeetRunOutput> {
     let _qos = crate::qos::InteractiveQosGuard::enter();
@@ -781,6 +942,33 @@ fn run_parakeet_inference_inner(
     }
     drop(enc_outputs);
 
+    // Resolve cached shallow-fusion context-bias trie (0 ms on cache hit or empty hotwords).
+    let bias_trie: Option<Arc<ContextBiasTrie>> = if hotwords.is_empty() {
+        None
+    } else {
+        let cache_hit = sessions_ref
+            .cached_bias
+            .as_ref()
+            .filter(|(cached_terms, _)| cached_terms.as_slice() == hotwords)
+            .map(|(_, trie)| Arc::clone(trie));
+        if let Some(trie) = cache_hit {
+            Some(trie)
+        } else {
+            let compiled = Arc::new(ContextBiasTrie::build(
+                &sessions_ref.tokenizer,
+                hotwords,
+                ContextBiasConfig::default(),
+            ));
+            let active = if compiled.is_empty() {
+                None
+            } else {
+                Some(Arc::clone(&compiled))
+            };
+            sessions_ref.cached_bias = Some((hotwords.to_vec(), compiled));
+            active
+        }
+    };
+
     // 2. Greedy TDT decoding loop (zero heap allocations per step via TensorRef views)
     let vocab_size = sessions_ref.vocab.vocab_size();
     let blank_idx = sessions_ref.vocab.blank_idx;
@@ -790,6 +978,7 @@ fn run_parakeet_inference_inner(
     let mut emitted: Vec<EmittedToken> = Vec::with_capacity(encoded_len / 2);
     let mut last_token_arr = [blank_idx as i32];
     let target_len_arr = [1i32];
+    let mut bias_state = 0usize;
 
     let mut t = 0usize;
     let mut emitted_on_frame = 0usize;
@@ -852,7 +1041,7 @@ fn run_parakeet_inference_inner(
         let token_logits = &out_logits[..vocab_size];
         let duration_logits = &out_logits[vocab_size..];
 
-        let (token_idx, _) = token_logits
+        let (raw_token_idx, raw_token_logit) = token_logits
             .iter()
             .enumerate()
             .fold((0usize, f32::NEG_INFINITY), |(best_i, best_v), (i, &v)| {
@@ -862,6 +1051,21 @@ fn run_parakeet_inference_inner(
                     (best_i, best_v)
                 }
             });
+
+        let (token_idx, applied_boost) = if let Some(ref trie) = bias_trie {
+            let prev_state = bias_state;
+            let (selected, next_state) =
+                trie.select_token(token_logits, raw_token_idx, raw_token_logit, bias_state);
+            let boost = if selected != raw_token_idx {
+                trie.boost_for(prev_state, selected)
+            } else {
+                0.0
+            };
+            bias_state = next_state;
+            (selected, boost)
+        } else {
+            (raw_token_idx, 0.0)
+        };
 
         let step = if duration_logits.is_empty() {
             0usize
@@ -890,7 +1094,11 @@ fn run_parakeet_inference_inner(
                 state_1.copy_from_slice(next_s1);
                 state_2.copy_from_slice(next_s2);
             }
-            let prob = softmax_prob_at(token_logits, token_idx);
+            let prob = if applied_boost > 0.0 {
+                softmax_prob_at_with_boost(token_logits, token_idx, applied_boost)
+            } else {
+                softmax_prob_at(token_logits, token_idx)
+            };
             last_token_arr[0] = token_idx as i32;
             emitted.push(EmittedToken {
                 id: token_idx,
@@ -929,6 +1137,22 @@ fn run_parakeet_inference_inner(
 /// so Parakeet TDT drops cleanly into every dictation, Ask, Anchor Pill, and Call Transcription path.
 pub async fn transcribe_parakeet_pcm<F>(
     pcm_16k: Vec<f32>,
+    abort_flag: Option<Arc<AtomicBool>>,
+    on_download_progress: F,
+) -> Result<WhisperTranscriptionResult>
+where
+    F: FnMut(DownloadProgress) + Send,
+{
+    transcribe_parakeet_pcm_with_hotwords(pcm_16k, Vec::new(), abort_flag, on_download_progress)
+        .await
+}
+
+/// Async direct-PCM Parakeet TDT transcription with optional decoder-level phrase/hotword
+/// shallow-fusion biasing (`hotwords` should be pre-filtered canonical terms from
+/// `dictation_core::extract_context_bias_terms`).
+pub async fn transcribe_parakeet_pcm_with_hotwords<F>(
+    pcm_16k: Vec<f32>,
+    hotwords: Vec<String>,
     abort_flag: Option<Arc<AtomicBool>>,
     on_download_progress: F,
 ) -> Result<WhisperTranscriptionResult>
@@ -986,7 +1210,12 @@ where
         let load_t0 = Instant::now();
         let engine = load_or_get_parakeet_engine()?;
         let model_load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
-        let res = run_parakeet_inference_inner(&engine, &pcm_16k, abort_flag.as_deref())?;
+        let res = run_parakeet_inference_inner(
+            &engine,
+            &pcm_16k,
+            &hotwords,
+            abort_flag.as_deref(),
+        )?;
         Ok((res, queue_ms, model_load_ms))
     })
     .await
@@ -1089,5 +1318,87 @@ mod tests {
         assert_eq!(segs[1].end_ms, 1120);
         assert!((min_p.unwrap() - 0.8).abs() < 1e-5);
         assert!(avg_p.unwrap() > 0.85);
+    }
+
+    #[test]
+    fn softmax_prob_with_shallow_fusion_boost_reflects_fused_posterior() {
+        // Mirrors real Parakeet TDT logit scale: raw winner "P" = 50.40, runner-up "C" = 46.05,
+        // shallow-fusion boost on "C" = +4.85 (fused "C" = 50.90 > 50.40).
+        let logits = [40.0f32, 50.40, 46.05, 42.56];
+        let raw_p = softmax_prob_at(&logits, 2);
+        let fused_p = softmax_prob_at_with_boost(&logits, 2, 4.85);
+        assert!(raw_p < 0.02, "raw posterior should be tiny ({raw_p})");
+        assert!(
+            fused_p > 0.55 && fused_p < 0.70,
+            "fused posterior should reflect winning shallow-fusion margin ({fused_p})"
+        );
+        // Zero boost must match raw softmax_prob_at exactly.
+        assert!((softmax_prob_at_with_boost(&logits, 1, 0.0) - softmax_prob_at(&logits, 1)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_active_decoder_prefers_non_empty_personal_overlay_and_ignores_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-parakeet-overlay-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stock = dir.join("decoder_joint-model.int8.onnx");
+        let personal = dir.join(PARAKEET_PERSONAL_DECODER_FILENAME);
+        std::fs::write(&stock, b"stock-onnx").unwrap();
+
+        // No overlay -> stock
+        let (path, is_personal) = resolve_active_decoder_path(&dir);
+        assert_eq!(path, stock);
+        assert!(!is_personal);
+
+        // Empty (0-byte) overlay -> still stock (guard against interrupted writes)
+        std::fs::write(&personal, b"").unwrap();
+        let (path, is_personal) = resolve_active_decoder_path(&dir);
+        assert_eq!(path, stock);
+        assert!(!is_personal);
+
+        // Non-empty overlay -> personal
+        std::fs::write(&personal, b"personal-onnx").unwrap();
+        let (path, is_personal) = resolve_active_decoder_path(&dir);
+        assert_eq!(path, personal);
+        assert!(is_personal);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_decoder_fingerprint_detects_promote_update_and_revert_for_hot_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-parakeet-fp-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stock = dir.join("decoder_joint-model.int8.onnx");
+        let personal = dir.join(PARAKEET_PERSONAL_DECODER_FILENAME);
+        std::fs::write(&stock, b"stock-onnx").unwrap();
+
+        let fp_stock = active_decoder_fingerprint(&dir);
+        assert_eq!(fp_stock.path, stock);
+        assert_eq!(fp_stock.len, 10);
+
+        // Promoting a personal overlay changes the fingerprint (triggers hot-reload).
+        std::fs::write(&personal, b"personal-v1").unwrap();
+        let fp_v1 = active_decoder_fingerprint(&dir);
+        assert_eq!(fp_v1.path, personal);
+        assert_ne!(fp_v1, fp_stock);
+
+        // Replacing the personal overlay with a newer/different build changes the fingerprint.
+        std::fs::write(&personal, b"personal-v2-longer").unwrap();
+        let fp_v2 = active_decoder_fingerprint(&dir);
+        assert_eq!(fp_v2.path, personal);
+        assert_ne!(fp_v2, fp_v1);
+
+        // Reverting (removing the overlay) restores the stock fingerprint (triggers hot-reload).
+        std::fs::remove_file(&personal).unwrap();
+        let fp_reverted = active_decoder_fingerprint(&dir);
+        assert_eq!(fp_reverted, fp_stock);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

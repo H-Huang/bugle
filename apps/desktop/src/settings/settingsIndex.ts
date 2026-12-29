@@ -169,6 +169,26 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
   {
+    id: "voice-auto-next-mode",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Auto-next after submit",
+    description:
+      "Choose whether within-app Auto-next jumps only to approvals, errors & follow-up questions or to all waiting tabs including Ready turns",
+    keywords: [
+      "auto-next",
+      "auto next",
+      "flow",
+      "queue",
+      "attention",
+      "follow-up",
+      "ready",
+      "orca",
+      "tabs",
+      "waiting",
+    ],
+  },
+  {
     id: "voice-wake-word",
     tab: "voice",
     tabLabel: "Voice",

@@ -57,6 +57,17 @@ pub struct VoiceClipRecord {
     pub initial_prompt_used: Option<String>,
     pub app_category: String,
     pub sync_status: VoiceSyncStatus,
+    /// Set when the user flagged this utterance or heavily backspaced it without supplying a
+    /// corrected transcript, preventing an unverified mishear from polluting clean pseudo-label
+    /// replay. Cleared automatically if the clip is later upgraded to `GoldUserEdit`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub excluded_from_pseudo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusion_reason: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone)]
@@ -688,6 +699,8 @@ impl VoiceDatasetStore {
             if let Some(rec) = records.iter_mut().find(|r| r.id == cid) {
                 rec.user_corrected_text = Some(intended.to_string());
                 rec.label_quality = VoiceLabelQuality::GoldUserEdit;
+                rec.excluded_from_pseudo = false;
+                rec.exclusion_reason = None;
                 updated_clip = true;
             }
             if updated_clip {
@@ -696,6 +709,62 @@ impl VoiceDatasetStore {
         }
 
         Ok(updated_clip)
+    }
+
+    /// Marks an unedited pseudo/silver clip as excluded from clean replay training (e.g. after
+    /// an explicit user flag or `auto_heavy_backspace` friction event) so silent mishears never
+    /// poison Stage 2 replay. Existing `GoldUserEdit` clips are never excluded.
+    pub fn mark_pseudo_clip_excluded(
+        &self,
+        clip_id: Option<&str>,
+        matching_text: Option<&str>,
+        reason: &str,
+    ) -> Result<bool> {
+        let target_id = clip_id.map(str::trim).filter(|s| !s.is_empty());
+        let target_text = matching_text.map(str::trim).filter(|s| !s.is_empty());
+        if target_id.is_none() && target_text.is_none() {
+            return Ok(false);
+        }
+
+        let _io = self.io_lock.lock();
+        let mut records = self.read_manifest_locked();
+        if records.is_empty() {
+            return Ok(false);
+        }
+
+        let now = Utc::now();
+        let matched_idx = if let Some(cid) = target_id {
+            records.iter().rposition(|r| r.id == cid)
+        } else {
+            None
+        }
+        .or_else(|| {
+            let needle = target_text?;
+            records.iter().rposition(|r| {
+                r.label_quality != VoiceLabelQuality::GoldUserEdit
+                    && (now - r.timestamp).num_minutes().abs() <= 10
+                    && (r.raw_final_text.trim().eq_ignore_ascii_case(needle)
+                        || r.polished_text
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(needle)))
+            })
+        });
+
+        let Some(idx) = matched_idx else {
+            return Ok(false);
+        };
+        let rec = &mut records[idx];
+        if rec.label_quality == VoiceLabelQuality::GoldUserEdit {
+            return Ok(false);
+        }
+        if rec.excluded_from_pseudo && rec.exclusion_reason.as_deref() == Some(reason) {
+            return Ok(false);
+        }
+        rec.excluded_from_pseudo = true;
+        rec.exclusion_reason = Some(reason.to_string());
+        self.write_manifest_locked(&records)?;
+        Ok(true)
     }
 
     /// Saves a single 16 kHz mono WAV clip + appends its metadata record to `manifest.jsonl`,
@@ -757,6 +826,8 @@ impl VoiceDatasetStore {
             initial_prompt_used: input.initial_prompt_used,
             app_category: input.app_category,
             sync_status: VoiceSyncStatus::LocalOnly,
+            excluded_from_pseudo: false,
+            exclusion_reason: None,
         };
 
         let line = match serde_json::to_string(&record) {
@@ -834,6 +905,8 @@ impl VoiceDatasetStore {
             initial_prompt_used: None,
             app_category: VOICE_ENROLLMENT_APP_CATEGORY.to_string(),
             sync_status: VoiceSyncStatus::LocalOnly,
+            excluded_from_pseudo: false,
+            exclusion_reason: None,
         };
 
         let line = match serde_json::to_string(&record) {
@@ -1458,6 +1531,90 @@ mod tests {
         assert!(backfilled.iter().any(|e| e == "auto-next = auto-necks"));
         assert!(backfilled.iter().any(|e| e == "GitLab = Goodlam"));
         assert!(!backfilled.iter().any(|e| e.contains("read")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_pseudo_clip_excluded_guards_gold_and_clears_on_correction() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-voice-dataset-exclude-{}",
+            Uuid::new_v4()
+        ));
+        let store = VoiceDatasetStore::new(dir.clone());
+        let pcm = vec![0.05f32; 16_000];
+
+        let clip_a = store
+            .save_clip(NewVoiceClipInput {
+                pcm_16k: pcm.clone(),
+                speaker_id: "owner".to_string(),
+                language: "en".to_string(),
+                streaming_model: None,
+                final_model: "parakeet-tdt-0.6b-v2".to_string(),
+                beam_size: 1,
+                raw_streaming_text: None,
+                raw_final_text: "Check things don't work.".to_string(),
+                polished_text: None,
+                avg_token_prob: Some(0.95),
+                min_token_prob: Some(0.60),
+                initial_prompt_used: None,
+                app_category: "coding".to_string(),
+                max_storage_mb: 250,
+            })
+            .unwrap()
+            .expect("clip_a saved");
+
+        let clip_b = store
+            .save_clip(NewVoiceClipInput {
+                pcm_16k: pcm,
+                speaker_id: "owner".to_string(),
+                language: "en".to_string(),
+                streaming_model: None,
+                final_model: "parakeet-tdt-0.6b-v2".to_string(),
+                beam_size: 1,
+                raw_streaming_text: None,
+                raw_final_text: "Deploy the service now.".to_string(),
+                polished_text: None,
+                avg_token_prob: Some(0.98),
+                min_token_prob: Some(0.82),
+                initial_prompt_used: None,
+                app_category: "coding".to_string(),
+                max_storage_mb: 250,
+            })
+            .unwrap()
+            .expect("clip_b saved");
+
+        // Text-matched exclusion from heavy backspace marks clip_a without touching clip_b.
+        assert!(store
+            .mark_pseudo_clip_excluded(None, Some("check things don't work."), "auto_heavy_backspace")
+            .unwrap());
+        let recs = store.read_manifest_locked();
+        let rec_a = recs.iter().find(|r| r.id == clip_a).unwrap();
+        let rec_b = recs.iter().find(|r| r.id == clip_b).unwrap();
+        assert!(rec_a.excluded_from_pseudo);
+        assert_eq!(
+            rec_a.exclusion_reason.as_deref(),
+            Some("auto_heavy_backspace")
+        );
+        assert!(!rec_b.excluded_from_pseudo);
+
+        // User supplies a gold correction for clip_a: exclusion clears and gold clips cannot be excluded.
+        assert!(store
+            .record_user_correction(
+                Some(&clip_a),
+                "Check things don't work.",
+                "Check things still work.",
+                &[],
+            )
+            .unwrap());
+        assert!(!store
+            .mark_pseudo_clip_excluded(Some(&clip_a), None, "user_flag")
+            .unwrap());
+        let recs_after = store.read_manifest_locked();
+        let rec_a_after = recs_after.iter().find(|r| r.id == clip_a).unwrap();
+        assert_eq!(rec_a_after.label_quality, VoiceLabelQuality::GoldUserEdit);
+        assert!(!rec_a_after.excluded_from_pseudo);
+        assert!(rec_a_after.exclusion_reason.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

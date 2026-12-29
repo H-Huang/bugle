@@ -36,6 +36,20 @@ impl AttentionPriority {
     }
 }
 
+/// Eligibility policy controlling which waiting items in the same app `Auto-next` jumps to
+/// after the user submits a prompt.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AttentionAutoNextMode {
+    /// Default: jump to threads waiting on approval, errors, blocking questions, or actionable
+    /// next-step follow-up proposals (`Blocked` & `Urgent`), skipping concluded `Ready` turns.
+    #[default]
+    NeedsInput,
+    /// Jump to any focusable waiting thread in the same app (`Blocked`, `Urgent`, and `Ready`,
+    /// keeping `Blocked` / `Urgent` prioritized first; `Info` never interrupts).
+    AllWaiting,
+}
+
 /// Universal "how to jump directly to this thing" primitive.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -213,6 +227,8 @@ pub struct AttentionQueueSnapshot {
     pub flow_auto_advance_app: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_auto_advance_disabled_apps: Vec<String>,
+    #[serde(default)]
+    pub flow_auto_advance_mode: AttentionAutoNextMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_auto_advanced_title: Option<String>,
     #[serde(default)]
@@ -586,6 +602,7 @@ impl AttentionQueueState {
             flow_auto_advance: true,
             flow_auto_advance_app: None,
             flow_auto_advance_disabled_apps: Vec::new(),
+            flow_auto_advance_mode: AttentionAutoNextMode::default(),
             last_auto_advanced_title: None,
             last_auto_advance_was_automatic: false,
             last_flow_toggle_notice: None,

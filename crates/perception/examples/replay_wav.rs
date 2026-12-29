@@ -525,6 +525,63 @@ async fn main() {
         );
     }
 
+    if prompt == Some("--parakeet") {
+        let hotwords_arg = args.get(3).map(|s| s.as_str());
+        let cfg = SttConfig {
+            model: perception::parakeet::PARAKEET_TDT_V2_MODEL_ID.to_string(),
+            language: "en-US".to_string(),
+            ..SttConfig::default()
+        };
+        // Warmup pass
+        let _ = transcribe_embedded_whisper_pcm_detailed(
+            &cfg,
+            pcm[..pcm.len().min(32_000)].to_vec(),
+            None,
+            false,
+            true,
+            None,
+            |_| {},
+        )
+        .await
+        .expect("parakeet warmup");
+
+        let base = transcribe_embedded_whisper_pcm_detailed(
+            &cfg,
+            pcm.clone(),
+            None,
+            false,
+            true,
+            None,
+            |_| {},
+        )
+        .await
+        .expect("parakeet baseline");
+        println!(
+            "\n[Parakeet TDT baseline (NO hotwords)]\n  ms={:.1}  avg_prob={:?}  min_prob={:?}\n  text: {}",
+            base.inference_ms, base.avg_token_prob, base.min_token_prob, base.text
+        );
+
+        if let Some(hw) = hotwords_arg {
+            let biased = transcribe_embedded_whisper_pcm_detailed(
+                &cfg,
+                pcm.clone(),
+                Some(hw),
+                false,
+                true,
+                None,
+                |_| {},
+            )
+            .await
+            .expect("parakeet biased");
+            println!(
+                "\n[Parakeet TDT WITH shallow-fusion hotwords]\n  prompt: {hw}\n  ms={:.1}  avg_prob={:?}  min_prob={:?}\n  text: {}",
+                biased.inference_ms, biased.avg_token_prob, biased.min_token_prob, biased.text
+            );
+        }
+        perception::parakeet::clear_parakeet_cache();
+        return;
+    }
+
     if prompt == Some("--bench") {
         // Slice active 4s speech window (08s..12s) to match typical live streaming pass size.
         let slice_4s = if pcm.len() >= 12 * 16_000 {

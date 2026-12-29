@@ -4,9 +4,9 @@
 use crate::*;
 use serde_json::json;
 use shared_types::{
-    is_safe_attention_url, sanitize_attention_request, ActiveWindowInfo, AttentionAutoResolve,
-    AttentionFocusTarget, AttentionItem, AttentionPriority, AttentionQueueSnapshot, HudEvent,
-    PushAttentionItemRequest,
+    is_safe_attention_url, sanitize_attention_request, ActiveWindowInfo, AttentionAutoNextMode,
+    AttentionAutoResolve, AttentionFocusTarget, AttentionItem, AttentionPriority,
+    AttentionQueueSnapshot, HudEvent, PushAttentionItemRequest,
 };
 use std::collections::HashMap;
 use std::time::Instant;
@@ -427,11 +427,13 @@ fn enrich_snapshot(
     last_auto_advance_was_automatic: bool,
     last_flow_toggle_notice: Option<String>,
 ) -> AttentionQueueSnapshot {
-    let disabled_apps = state
-        .settings
-        .read()
-        .attention_auto_next_disabled_apps
-        .clone();
+    let (disabled_apps, auto_next_mode) = {
+        let s = state.settings.read();
+        (
+            s.attention_auto_next_disabled_apps.clone(),
+            s.attention_auto_next_mode,
+        )
+    };
     let active_scope = resolve_active_auto_next_scope(state, &snapshot.items);
     let enabled = active_scope
         .as_ref()
@@ -443,6 +445,7 @@ fn enrich_snapshot(
     snapshot.flow_auto_advance = enabled;
     snapshot.flow_auto_advance_app = active_scope.map(|(_, label)| label);
     snapshot.flow_auto_advance_disabled_apps = disabled_apps;
+    snapshot.flow_auto_advance_mode = auto_next_mode;
     snapshot.last_auto_advanced_title = last_auto_advanced_title;
     snapshot.last_auto_advance_was_automatic = last_auto_advance_was_automatic;
     snapshot.last_flow_toggle_notice = last_flow_toggle_notice;
@@ -1449,37 +1452,42 @@ fn check_auto_next_preconditions(
     })
 }
 
-/// Conservative eligibility gate for automatic focus-stealing Auto-next.
-///
-/// Auto-next only jumps to items that genuinely need the user's input or intervention:
-/// - `Blocked`: approval/permission prompts or blocking questions/decisions waiting on the user
-/// - `Urgent`: failed builds/tests, runtime errors, or urgent mentions
-/// - `Ready`: ONLY for external/unclassified items whose complete preview asks a blocking question;
-///   already-classified concluded Orca turns and plain finished summaries remain in the Queue for
-///   manual review (`⌥N` / click) without yanking focus.
-/// - `Info`: never auto-advanced.
-fn is_item_eligible_for_auto_next(item: &AttentionItem) -> bool {
+/// Eligibility gate for automatic within-app Auto-next, honoring the user's configured
+/// [`AttentionAutoNextMode`]:
+/// - `Blocked` & `Urgent`: always eligible (approvals, blocking questions, actionable next-step
+///   follow-up proposals, and errors).
+/// - `Ready`:
+///   - `AttentionAutoNextMode::AllWaiting`: eligible (after any higher-priority `Blocked`/`Urgent`
+///     items because the queue is priority-sorted).
+///   - `AttentionAutoNextMode::NeedsInput` (default): only eligible for external/unclassified items
+///     whose untruncated preview asks a blocking question or actionable follow-up; already-classified
+///     concluded Orca turns remain in the Queue for manual review (`⌥N` / click).
+/// - `Info`: never auto-advanced in either mode.
+fn is_item_eligible_for_auto_next(item: &AttentionItem, mode: AttentionAutoNextMode) -> bool {
     match item.priority {
         AttentionPriority::Blocked | AttentionPriority::Urgent => true,
-        AttentionPriority::Ready => {
-            if item.source_id.eq_ignore_ascii_case("orca")
-                || item.reason.eq_ignore_ascii_case("Finished turn")
-            {
-                return false;
+        AttentionPriority::Ready => match mode {
+            AttentionAutoNextMode::AllWaiting => true,
+            AttentionAutoNextMode::NeedsInput => {
+                if item.source_id.eq_ignore_ascii_case("orca")
+                    || item.reason.eq_ignore_ascii_case("Finished turn")
+                {
+                    return false;
+                }
+                let preview = item.preview.trim();
+                if preview.is_empty() || preview.ends_with('…') {
+                    return false;
+                }
+                adapters::text_asks_blocking_question(preview)
             }
-            let preview = item.preview.trim();
-            if preview.is_empty() || preview.ends_with('…') {
-                return false;
-            }
-            adapters::text_asks_blocking_question(preview)
-        }
+        },
         AttentionPriority::Info => false,
     }
 }
 
 /// Selects the highest-priority focusable queue item belonging strictly to the **same app** as
-/// `submitted_win` (never jumping across different apps) that passes the conservative Auto-next
-/// eligibility gate, skipping the thread/window/URL just submitted to.
+/// `submitted_win` (never jumping across different apps) that passes the configured Auto-next
+/// eligibility policy (`mode`), skipping the thread/window/URL just submitted to.
 ///
 /// - **Orca:** matches focusable Orca pane/worktree items (`canCliFocus == true`) outside the
 ///   submitted `context_key`.
@@ -1491,6 +1499,7 @@ fn is_item_eligible_for_auto_next(item: &AttentionItem) -> bool {
 fn select_next_same_app_flow_item<'a>(
     items: &'a [AttentionItem],
     submitted_win: &ActiveWindowInfo,
+    mode: AttentionAutoNextMode,
 ) -> Option<&'a AttentionItem> {
     let submitted_ctx_lower = submitted_win
         .context_key
@@ -1509,7 +1518,7 @@ fn select_next_same_app_flow_item<'a>(
         .filter(|s| !s.is_empty());
 
     items.iter().find(|item| {
-        if !is_item_eligible_for_auto_next(item) {
+        if !is_item_eligible_for_auto_next(item, mode) {
             return false;
         }
         if item
@@ -1801,8 +1810,49 @@ pub(crate) fn maybe_auto_advance_within_app_after_submit(
             return;
         }
         let snapshot = current_snapshot(&state);
-        let Some(next) = select_next_same_app_flow_item(&snapshot.items, &submitted_win).cloned()
+        let auto_next_mode = snapshot.flow_auto_advance_mode;
+        let Some(next) =
+            select_next_same_app_flow_item(&snapshot.items, &submitted_win, auto_next_mode)
+                .cloned()
         else {
+            if !snapshot.items.is_empty() {
+                let elapsed_ms = scheduled_at.elapsed().as_millis() as u64;
+                let has_ready_same_app = auto_next_mode == AttentionAutoNextMode::NeedsInput
+                    && select_next_same_app_flow_item(
+                        &snapshot.items,
+                        &submitted_win,
+                        AttentionAutoNextMode::AllWaiting,
+                    )
+                    .is_some();
+                let skip_reason = if has_ready_same_app {
+                    format!(
+                        "needs_input_only_ready_waiting:queued={}",
+                        snapshot.items.len()
+                    )
+                } else {
+                    format!("no_eligible_same_app_item:queued={}", snapshot.items.len())
+                };
+                tracing::debug!(
+                    skip_reason = %skip_reason,
+                    app = %submitted_win.app_name,
+                    mode = ?auto_next_mode,
+                    queued = snapshot.items.len(),
+                    elapsed_ms,
+                    "Auto-next skipped: no eligible same-app candidate"
+                );
+                spawn_dev_auto_next_event(
+                    &state,
+                    "skipped",
+                    episode_id,
+                    submitted_win.app_name.clone(),
+                    from_context_label,
+                    None,
+                    None,
+                    prune_ms,
+                    Some(elapsed_ms),
+                    Some(skip_reason),
+                );
+            }
             return;
         };
         match focus_attention_item_with_trigger(
@@ -2397,15 +2447,42 @@ mod tests {
             context_key: Some("orca:repo::/tmp/current|pane:tab-1:leaf-1".to_string()),
             ..Default::default()
         };
-        // Conservative Auto-next skips the concluded Ready chat and picks the Blocked question chat
-        let picked = select_next_same_app_flow_item(&items, &orca_win)
-            .expect("should pick next focusable actionable Orca item");
+        // NeedsInput Auto-next skips the concluded Ready chat and picks the Blocked question chat
+        let picked = select_next_same_app_flow_item(
+            &items,
+            &orca_win,
+            AttentionAutoNextMode::NeedsInput,
+        )
+        .expect("should pick next focusable actionable Orca item");
         assert_eq!(picked.title, "Next chat");
 
-        // When only a concluded Ready Orca thread exists, Auto-next stays put (does not yank focus),
-        // while manual Next in Queue (`⌥N`) still lets the user jump to review it.
+        // In a priority-sorted queue (Blocked ahead of Ready), AllWaiting still picks Blocked first
+        let mut sorted_items = items.clone();
+        sorted_items.sort_by_key(|item| item.priority);
+        let picked_all_priority = select_next_same_app_flow_item(
+            &sorted_items,
+            &orca_win,
+            AttentionAutoNextMode::AllWaiting,
+        )
+        .expect("AllWaiting should pick the highest-priority focusable Orca item");
+        assert_eq!(picked_all_priority.title, "Next chat");
+
+        // When only a concluded Ready Orca thread exists, NeedsInput stays put while AllWaiting
+        // advances directly to it and manual Next in Queue (`⌥N`) still lets the user jump.
         let concluded_only = vec![next_concluded_chat];
-        assert!(select_next_same_app_flow_item(&concluded_only, &orca_win).is_none());
+        assert!(select_next_same_app_flow_item(
+            &concluded_only,
+            &orca_win,
+            AttentionAutoNextMode::NeedsInput,
+        )
+        .is_none());
+        let picked_ready_all = select_next_same_app_flow_item(
+            &concluded_only,
+            &orca_win,
+            AttentionAutoNextMode::AllWaiting,
+        )
+        .expect("AllWaiting should advance to focusable Ready Orca items");
+        assert_eq!(picked_ready_all.title, "Concluded chat");
         let manual_next = select_next_focusable_attention_item(
             &concluded_only,
             Some("orca:repo::/tmp/current|pane:tab-1:leaf-1"),
@@ -2588,8 +2665,12 @@ mod tests {
             pid: Some(4200),
             ..Default::default()
         };
-        let picked_agy = select_next_same_app_flow_item(&items, &submitted_agy)
-            .expect("should pick sibling Antigravity window asking a question");
+        let picked_agy = select_next_same_app_flow_item(
+            &items,
+            &submitted_agy,
+            AttentionAutoNextMode::NeedsInput,
+        )
+        .expect("should pick sibling Antigravity window asking a question");
         assert_eq!(picked_agy.title, "billing-service");
 
         // Browser same-site scoping: submitting on claude.ai only advances to another claude.ai chat,
@@ -2659,8 +2740,12 @@ mod tests {
             url: Some("https://claude.ai/chat/111/".into()),
             ..Default::default()
         };
-        let picked_claude = select_next_same_app_flow_item(&web_items, &submitted_chrome)
-            .expect("should pick sibling claude.ai tab");
+        let picked_claude = select_next_same_app_flow_item(
+            &web_items,
+            &submitted_chrome,
+            AttentionAutoNextMode::NeedsInput,
+        )
+        .expect("should pick sibling claude.ai tab");
         assert_eq!(picked_claude.title, "Second Claude chat");
     }
 
@@ -2915,53 +3000,105 @@ mod tests {
             .unwrap()
         };
 
-        // Blocked & Urgent are always Auto-next eligible
-        assert!(is_item_eligible_for_auto_next(&make(
-            "orca",
-            AttentionPriority::Blocked,
-            Some("Asking a question"),
-            "Which branch should I push to?",
-        )));
-        assert!(is_item_eligible_for_auto_next(&make(
-            "orca",
-            AttentionPriority::Urgent,
-            Some("Finished with error"),
-            "test result: FAILED",
-        )));
+        // Blocked & Urgent are always Auto-next eligible in both modes
+        for mode in [
+            AttentionAutoNextMode::NeedsInput,
+            AttentionAutoNextMode::AllWaiting,
+        ] {
+            assert!(is_item_eligible_for_auto_next(
+                &make(
+                    "orca",
+                    AttentionPriority::Blocked,
+                    Some("Asking a question"),
+                    "Which branch should I push to?",
+                ),
+                mode,
+            ));
+            assert!(is_item_eligible_for_auto_next(
+                &make(
+                    "orca",
+                    AttentionPriority::Urgent,
+                    Some("Finished with error"),
+                    "test result: FAILED",
+                ),
+                mode,
+            ));
+        }
 
-        // Concluded Orca Ready turns are NEVER Auto-next eligible (even if preview mentions a `?`)
-        assert!(!is_item_eligible_for_auto_next(&make(
+        // Concluded Orca Ready turns are skipped in NeedsInput, eligible in AllWaiting
+        let concluded_orca = make(
             "orca",
             AttentionPriority::Ready,
             Some("Finished turn"),
             "You asked why? Fixed it.",
-        )));
+        );
+        assert!(!is_item_eligible_for_auto_next(
+            &concluded_orca,
+            AttentionAutoNextMode::NeedsInput,
+        ));
+        assert!(is_item_eligible_for_auto_next(
+            &concluded_orca,
+            AttentionAutoNextMode::AllWaiting,
+        ));
 
-        // External Ready items are eligible only when their untruncated preview asks a blocking question
-        assert!(is_item_eligible_for_auto_next(&make(
-            "antigravity",
-            AttentionPriority::Ready,
-            None,
-            "Should we migrate the old table or create a new one?",
-        )));
-        assert!(!is_item_eligible_for_auto_next(&make(
+        // External Ready items in NeedsInput are eligible only when untruncated preview asks a
+        // blocking question or actionable follow-up proposal; AllWaiting allows all Ready items.
+        assert!(is_item_eligible_for_auto_next(
+            &make(
+                "antigravity",
+                AttentionPriority::Ready,
+                None,
+                "Should we migrate the old table or create a new one?",
+            ),
+            AttentionAutoNextMode::NeedsInput,
+        ));
+        assert!(is_item_eligible_for_auto_next(
+            &make(
+                "antigravity",
+                AttentionPriority::Ready,
+                None,
+                "Want me to build the eval harness and run the baseline benchmark?",
+            ),
+            AttentionAutoNextMode::NeedsInput,
+        ));
+        let concluded_ext = make(
             "antigravity",
             AttentionPriority::Ready,
             None,
             "All 18 tests passed. Want me to commit and push?",
-        )));
-        assert!(!is_item_eligible_for_auto_next(&make(
-            "antigravity",
-            AttentionPriority::Ready,
-            None,
-            "Which option? (truncated preview)…",
-        )));
-        assert!(!is_item_eligible_for_auto_next(&make(
-            "antigravity",
-            AttentionPriority::Info,
-            None,
-            "Which option do you prefer?",
-        )));
+        );
+        assert!(!is_item_eligible_for_auto_next(
+            &concluded_ext,
+            AttentionAutoNextMode::NeedsInput,
+        ));
+        assert!(is_item_eligible_for_auto_next(
+            &concluded_ext,
+            AttentionAutoNextMode::AllWaiting,
+        ));
+        assert!(!is_item_eligible_for_auto_next(
+            &make(
+                "antigravity",
+                AttentionPriority::Ready,
+                None,
+                "Which option? (truncated preview)…",
+            ),
+            AttentionAutoNextMode::NeedsInput,
+        ));
+        // Info is NEVER auto-advanced in either mode
+        for mode in [
+            AttentionAutoNextMode::NeedsInput,
+            AttentionAutoNextMode::AllWaiting,
+        ] {
+            assert!(!is_item_eligible_for_auto_next(
+                &make(
+                    "antigravity",
+                    AttentionPriority::Info,
+                    None,
+                    "Which option do you prefer?",
+                ),
+                mode,
+            ));
+        }
     }
 
     #[test]

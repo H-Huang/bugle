@@ -93,14 +93,44 @@ pub fn trigger_room_conversation_cooldown(state: &AppState) {
     emit_always_on_voice_status(state);
 }
 
-/// Returns `true` when system-audio loopback (YouTube, call audio, media playback) detected
-/// speech within the last 5 seconds, helping distinguish speaker bleed from live room voices.
+/// Minimum live system-audio RMS level treated as active playback speech/audio for
+/// immediate speaker-bleed protection before Whisper finalizes a transcript chunk.
+const LIVE_SYS_AUDIO_SPEECH_RMS: f32 = 0.012;
+
+/// Pure helper deciding whether system-audio loopback is currently carrying speech or spoke
+/// within `max_transcript_age_secs`. Combines lock-free live Silero VAD progress and RMS
+/// (~35 ms latency) with finalized transcript recency so speaker-bleed guards are never blind
+/// during the 5–15 s window before a remote turn finalizes.
+pub(crate) fn is_system_audio_speech_live(
+    sys_audio_active: bool,
+    live_speech_samples: usize,
+    live_rms: f32,
+    secs_since_last_transcript: Option<i64>,
+    max_transcript_age_secs: i64,
+) -> bool {
+    if !sys_audio_active {
+        return false;
+    }
+    live_speech_samples > 0
+        || (live_rms.is_finite() && live_rms >= LIVE_SYS_AUDIO_SPEECH_RMS)
+        || secs_since_last_transcript.is_some_and(|secs| secs <= max_transcript_age_secs)
+}
+
+/// Returns `true` when system-audio loopback (YouTube, call audio, media playback) is actively
+/// carrying speech right now or detected speech within the last 5 seconds, helping distinguish
+/// speaker bleed from live room voices without waiting 5–15 s for Whisper batch finalization.
 pub fn is_system_audio_recently_speaking(state: &AppState) -> bool {
-    state.sys_audio.is_active()
-        && state
-            .last_system_speech_at
-            .lock()
-            .is_some_and(|ts| (Utc::now() - ts).num_seconds() <= 5)
+    let sys_active = state.sys_audio.is_active();
+    if !sys_active {
+        return false;
+    }
+    let (_, live_samples) = state.sys_audio.speech_progress();
+    let live_rms = state.sys_audio.current_level();
+    let secs_since_last = state
+        .last_system_speech_at
+        .lock()
+        .map(|ts| (Utc::now() - ts).num_seconds());
+    is_system_audio_speech_live(sys_active, live_samples, live_rms, secs_since_last, 5)
 }
 
 /// Clears any active room-conversation Always-On pause. Returns `true` if one was active.
@@ -390,30 +420,120 @@ pub fn is_wake_word_standby_eligible(
     true
 }
 
-/// Returns `true` when computer-wide hardware/window activity indicates a live call or meeting
-/// in the background (external mic in use, camera active with a meeting/browser app, or visible
-/// meeting window playing audio / recent meeting window with active system speech).
+/// Pure policy deciding whether a background call/meeting is currently live.
+///
+/// Combines OS hardware/window activity (`detect_active_meeting_from_activity`) with Bugle's own
+/// live system-audio speech signal, active `meeting:*` media scope, and rolling recent-window
+/// history — while explicitly guarding against non-meeting media (e.g. YouTube) and unrelated
+/// audio players (e.g. Spotify/Music) after leaving a call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_background_meeting_live(
+    computer_meeting_detected: bool,
+    sys_audio_active: bool,
+    live_sys_speech_samples: usize,
+    secs_since_last_sys_transcript: Option<i64>,
+    active_media_scope_key: Option<&str>,
+    recent_has_meeting_window: bool,
+    has_active_audio_apps: bool,
+    has_meeting_compatible_audio_app: bool,
+) -> bool {
+    if computer_meeting_detected {
+        return true;
+    }
+    if !sys_audio_active {
+        return false;
+    }
+    let scope_is_meeting = active_media_scope_key.is_some_and(|k| k.starts_with("meeting:"));
+    let scope_is_non_meeting_media =
+        active_media_scope_key.is_some_and(|k| !k.is_empty() && !k.starts_with("meeting:"));
+    if scope_is_non_meeting_media {
+        return false;
+    }
+    if !scope_is_meeting && !recent_has_meeting_window {
+        return false;
+    }
+    // If CoreAudio reports active audio apps, require at least one meeting-compatible app
+    // (dedicated meeting app, browser, Slack, or Discord) so playing Spotify/Music/VLC right
+    // after leaving a call never holds Always-On paused.
+    if has_active_audio_apps && !has_meeting_compatible_audio_app {
+        return false;
+    }
+    if live_sys_speech_samples > 0 {
+        return true;
+    }
+    // Keep a full 45 s turn-pause window while a meeting-compatible app is actively outputting
+    // audio (e.g. Google Meet in a background Chrome tab); if no CoreAudio output process is
+    // running at all (e.g. user just clicked "Leave meeting", or platform lacks per-app audio),
+    // decay promptly after 12 s.
+    let tail_secs = if has_meeting_compatible_audio_app {
+        45
+    } else {
+        12
+    };
+    secs_since_last_sys_transcript.is_some_and(|secs| secs <= tail_secs)
+}
+
+/// Returns `true` when computer-wide hardware/window activity or live system-audio meeting
+/// context indicates a call or meeting is active in the background (external mic in use, camera
+/// active with a meeting/browser app, dedicated meeting app playing audio even when occluded or
+/// minimized, or an active meeting session/recent meeting window with live system speech).
 pub fn is_background_meeting_live(state: &AppState) -> bool {
-    let computer_meeting_app =
-        context_engine::detect_active_meeting_from_activity(&state.computer_activity.read());
-    let recent_system_speech = state
+    let (computer_meeting_detected, has_active_audio_apps, has_meeting_compatible_audio_app) = {
+        let activity = state.computer_activity.read();
+        let detected = context_engine::detect_active_meeting_from_activity(&activity).is_some();
+        let mut any_output = false;
+        let mut compat_output = false;
+        for app in &activity.active_audio_apps {
+            if app.is_running_output {
+                any_output = true;
+                if context_engine::is_meeting_compatible_audio_app(
+                    &app.app_name,
+                    app.bundle_id.as_deref(),
+                ) {
+                    compat_output = true;
+                    break;
+                }
+            }
+        }
+        (detected, any_output, compat_output)
+    };
+    if computer_meeting_detected {
+        return true;
+    }
+    let sys_audio_active = state.sys_audio.is_active();
+    if !sys_audio_active {
+        return false;
+    }
+    let (_, live_sys_speech_samples) = state.sys_audio.speech_progress();
+    let secs_since_last_sys_transcript = state
         .last_system_speech_at
         .lock()
-        .is_some_and(|ts| (Utc::now() - ts).num_seconds() <= 45);
-    computer_meeting_app.is_some()
-        || (state.sys_audio.is_active()
-            && recent_system_speech
-            && state
-                .recent_windows
-                .lock()
-                .list()
-                .iter()
-                .take(3)
-                .any(|entry| {
-                    context_engine::is_meeting_window(&entry.window)
-                        || state.adapter_registry.resolve(&entry.window).category
-                            == hud_sdk::AdapterCategory::Meeting
-                }))
+        .map(|ts| (Utc::now() - ts).num_seconds());
+    let active_media_scope_key = state
+        .active_media_scope
+        .read()
+        .as_ref()
+        .map(|s| s.key.clone());
+    let recent_has_meeting_window = state
+        .recent_windows
+        .lock()
+        .list()
+        .iter()
+        .any(|entry| {
+            context_engine::is_meeting_window(&entry.window)
+                || state.adapter_registry.resolve(&entry.window).category
+                    == hud_sdk::AdapterCategory::Meeting
+        });
+    evaluate_background_meeting_live(
+        computer_meeting_detected,
+        sys_audio_active,
+        live_sys_speech_samples,
+        secs_since_last_sys_transcript,
+        active_media_scope_key.as_deref(),
+        recent_has_meeting_window,
+        has_active_audio_apps,
+        has_meeting_compatible_audio_app,
+    )
 }
 
 /// Returns `true` when Always-On Voice Type is currently paused due to an active meeting or call
@@ -1446,10 +1566,30 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                     if outcome.similarity() >= vp_threshold {
                         state.record_owner_verified_now();
                     }
-                } else if snap_len < dictation_core::OWNER_VERIFY_MIN_SAMPLES {
-                    // Wait ~100–250ms for 0.5s of speech to accumulate in the VAD ring so ANE
-                    // verification runs before waking (start_from_vad preserves full pre-roll).
-                    continue;
+                } else {
+                    match desktop_core::dictation_policy::evaluate_unverified_voice_lock_action(
+                        snap_len,
+                        system_audio_speaking,
+                    ) {
+                        desktop_core::dictation_policy::UnverifiedVoiceLockAction::WaitForMoreSpeech => {
+                            // Wait for >= 0.5 s of Silero-confirmed voiced speech (accounting for
+                            // leading pre-roll silence) so CAM++ scores before waking.
+                            continue;
+                        }
+                        desktop_core::dictation_policy::UnverifiedVoiceLockAction::RejectSystemAudioBleed => {
+                            tracing::info!(
+                                epoch,
+                                snap_len,
+                                system_audio_speaking,
+                                app = %live_win.app_name,
+                                "always-on voice lock skipped unverifiable speech during active system audio"
+                            );
+                            last_checked_epoch = epoch;
+                            last_checked_window_sig = live_sig;
+                            continue;
+                        }
+                        desktop_core::dictation_policy::UnverifiedVoiceLockAction::AllowFallback => {}
+                    }
                 }
             }
 
@@ -1994,5 +2134,97 @@ mod tests {
         assert!(!merged_other.is_private);
         assert!(merged_other.url.is_none());
         assert!(merged_other.focused_element_role.is_none());
+    }
+
+    #[test]
+    fn system_audio_speech_live_detects_in_progress_speech_without_transcript_lag() {
+        // Inactive system audio is always false regardless of stale timestamps or RMS.
+        assert!(!is_system_audio_speech_live(false, 4_000, 0.05, Some(1), 5));
+
+        // Live Silero speech samples catch a remote speaker immediately before Whisper finalizes.
+        assert!(is_system_audio_speech_live(true, 1_600, 0.002, None, 5));
+        assert!(is_system_audio_speech_live(true, 1_600, 0.002, Some(30), 5));
+
+        // Live system-audio RMS above floor catches speech immediately too.
+        assert!(is_system_audio_speech_live(true, 0, 0.02, Some(30), 5));
+
+        // Recent finalized transcript within window stays true during brief inter-word silence.
+        assert!(is_system_audio_speech_live(true, 0, 0.001, Some(4), 5));
+
+        // Quiet system audio with stale transcript returns false.
+        assert!(!is_system_audio_speech_live(true, 0, 0.001, Some(10), 5));
+        assert!(!is_system_audio_speech_live(true, 0, 0.001, None, 5));
+    }
+
+    #[test]
+    fn background_meeting_live_persists_across_app_switches_and_clears_for_media_or_silence() {
+        // 1. OS hardware/window detection wins immediately (e.g. occluded Zoom playing audio).
+        assert!(evaluate_background_meeting_live(
+            true, false, 0, None, None, false, false, false
+        ));
+
+        // 2. Hidden browser Google Meet after switching through 4+ Orca panes (evicted from
+        //    recent_windows): active `meeting:*` scope + live speech + Chrome audio -> live!
+        assert!(evaluate_background_meeting_live(
+            false,
+            true,
+            3_200,
+            Some(14),
+            Some("meeting:google-meet:abc-defg-hij"),
+            false,
+            true,
+            true
+        ));
+
+        // 3. Same hidden Google Meet during a 25s silent pause while Chrome audio stays open -> live!
+        assert!(evaluate_background_meeting_live(
+            false,
+            true,
+            0,
+            Some(25),
+            Some("meeting:google-meet:abc-defg-hij"),
+            false,
+            true,
+            true
+        ));
+
+        // 4. Negative guard: switching to YouTube (`youtube:*` scope) immediately unblocks Always-On
+        //    even if a meeting window is still in recent_windows and system audio is speaking!
+        assert!(!evaluate_background_meeting_live(
+            false,
+            true,
+            4_800,
+            Some(1),
+            Some("youtube:dQw4w9WgXcQ"),
+            true,
+            true,
+            true
+        ));
+
+        // 5. Negative guard: leaving meeting and playing Spotify (not meeting-compatible audio app)
+        //    unblocks Always-On immediately even if stale `meeting:*` scope hasn't sealed yet.
+        assert!(!evaluate_background_meeting_live(
+            false,
+            true,
+            4_800,
+            Some(2),
+            Some("meeting:zoom:zoom-meeting"),
+            true,
+            true,
+            false
+        ));
+
+        // 6. Negative guard: after leaving meeting into silence (no audio apps running, >12s since
+        //    last speech) Always-On re-arms promptly.
+        assert!(!evaluate_background_meeting_live(
+            false,
+            true,
+            0,
+            Some(15),
+            Some("meeting:zoom:zoom-meeting"),
+            true,
+            false,
+            false
+        ));
     }
 }

@@ -792,26 +792,18 @@ pub(crate) fn rename_call_speaker(
     if clean.is_empty() {
         return Err("Speaker name cannot be empty".to_string());
     }
-    let clean: String = clean.chars().take(40).collect();
-    let saved_vp = {
+    let clean: String = clean.chars().take(64).collect();
+    {
         let mut diarizer = state.call_diarizer.lock();
         state.call_speaker_labeler.lock().mark_locked(&speaker_id);
-        let vp = diarizer.rename_speaker(&speaker_id, &clean);
+        // Session-only rename: updates the active meeting/transcript without persisting a
+        // cross-session remote voiceprint.
+        let _ = diarizer.rename_speaker_session_only(&speaker_id, &clean);
         state.store.rename_transcript_speaker(&speaker_id, &clean);
         let _ = state.events_tx.send(HudEvent::SpeakerRenamed {
             speaker_id,
             label: clean.clone(),
         });
-        vp
-    };
-    if let Some(vp) = saved_vp {
-        let profile_id = vp.id.clone();
-        spawn_upsert_voiceprint(
-            state.call_diarizer.clone(),
-            state.voiceprints.clone(),
-            profile_id,
-            vp,
-        );
     }
     Ok(clean)
 }
@@ -825,11 +817,15 @@ pub(crate) fn merge_call_speakers(
     if source_id == target_id {
         return Err("Cannot merge a speaker into itself".to_string());
     }
-    let (target_label, updated_vp) = {
+    let target_label = {
         let mut diarizer = state.call_diarizer.lock();
-        let Some((label, vp)) = diarizer.merge_speakers(&source_id, &target_id) else {
+        let Some((label, _)) = diarizer.merge_speakers(&source_id, &target_id) else {
             return Err("Could not find both speakers to merge".to_string());
         };
+        state
+            .call_speaker_labeler
+            .lock()
+            .on_speaker_merged(&source_id, &target_id);
         let color = diarizer
             .clusters()
             .iter()
@@ -844,17 +840,8 @@ pub(crate) fn merge_call_speakers(
             target_label: label.clone(),
             target_color: color,
         });
-        (label, vp)
+        label
     };
-    if let Some(vp) = updated_vp {
-        let profile_id = vp.id.clone();
-        spawn_upsert_voiceprint(
-            state.call_diarizer.clone(),
-            state.voiceprints.clone(),
-            profile_id,
-            vp,
-        );
-    }
     Ok(target_label)
 }
 
@@ -1023,6 +1010,12 @@ pub(crate) async fn update_settings(
     let _ = state
         .events_tx
         .send(HudEvent::SettingsUpdated(Box::new(fresh_settings.clone())));
+    if prev.attention_auto_next_mode != fresh_settings.attention_auto_next_mode
+        || prev.attention_auto_next_disabled_apps
+            != fresh_settings.attention_auto_next_disabled_apps
+    {
+        crate::attention::emit_attention_snapshot(state.inner());
+    }
 
     if prev.local_chatbot_enabled && !fresh_settings.local_chatbot_enabled {
         crate::anchor_pill::stop_embedded_llm_preload(state.inner());
@@ -1674,17 +1667,26 @@ pub(crate) async fn flag_dictation_drop(
             ) {
                 tracing::warn!(error = %err, "failed to record flagged edit in voice dataset");
             }
-        } else if let Some(ref note) = note_bg {
-            // Even when the user only typed a flag note (e.g. "instead of ParcTree it should be
-            // worktree"), purge any rare/CamelCase term from the flagged card that the note calls out.
-            let note_lower = note.to_ascii_lowercase();
-            let flagged_terms: Vec<String> = extract_rare_spoken_terms(&card_text_bg)
-                .into_iter()
-                .filter(|term| note_lower.contains(&term.to_ascii_lowercase()))
-                .collect();
-            if !flagged_terms.is_empty() {
-                if let Err(err) = voice_ds_bg.remove_learned_terms(&flagged_terms) {
-                    tracing::warn!(error = %err, "failed to purge flagged misheard terms from learned vocab");
+        } else {
+            if !positive_only {
+                let _ = voice_ds_bg.mark_pseudo_clip_excluded(
+                    clip_id_bg.as_deref(),
+                    Some(&card_text_bg),
+                    "card_flag",
+                );
+            }
+            if let Some(ref note) = note_bg {
+                // Even when the user only typed a flag note (e.g. "instead of ParcTree it should be
+                // worktree"), purge any rare/CamelCase term from the flagged card that the note calls out.
+                let note_lower = note.to_ascii_lowercase();
+                let flagged_terms: Vec<String> = extract_rare_spoken_terms(&card_text_bg)
+                    .into_iter()
+                    .filter(|term| note_lower.contains(&term.to_ascii_lowercase()))
+                    .collect();
+                if !flagged_terms.is_empty() {
+                    if let Err(err) = voice_ds_bg.remove_learned_terms(&flagged_terms) {
+                        tracing::warn!(error = %err, "failed to purge flagged misheard terms from learned vocab");
+                    }
                 }
             }
         }
@@ -1974,6 +1976,19 @@ pub(crate) fn spawn_auto_friction_signal(
     state: AppState,
     flag: hud_devtools::friction_detector::AutoFrictionFlag,
 ) {
+    // Always exclude heavily-backspaced utterances from clean Stage 2 pseudo-label replay
+    // (even when Dev Flight Recorder is disabled) so silent mishears never poison local LoRA.
+    if flag.trigger == "auto_heavy_backspace" && !flag.typed_text.trim().is_empty() {
+        let voice_ds = state.voice_dataset.clone();
+        let typed = flag.typed_text.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                voice_ds.mark_pseudo_clip_excluded(None, Some(&typed), "auto_heavy_backspace")
+            })
+            .await;
+        });
+    }
+
     let cfg = state.settings.read().dev_recorder.clone();
     if !effective_dev_recorder_enabled(&cfg) || state.audio.is_dev_ring_privacy_paused() {
         return;
@@ -2202,6 +2217,16 @@ pub(crate) async fn flag_dev_issue_internal(
     let window = state.focused_window.read().clone();
     let note_bg = note.clone();
     let store_bg = state.store.clone();
+    let voice_ds_bg = state.voice_dataset.clone();
+    let clip_id_for_flag = card_id_opt.as_deref().and_then(|cid| {
+        state
+            .cards
+            .read()
+            .iter()
+            .find(|c| c.id == cid)
+            .and_then(|c| c.metadata.get("clipId").and_then(|v| v.as_str()))
+            .map(str::to_string)
+    });
 
     let summary = tokio::task::spawn_blocking(move || {
         let summary = save_dev_flag_bundle(
@@ -2232,6 +2257,11 @@ pub(crate) async fn flag_dev_issue_internal(
             .as_ref()
             .map(|t| t.typed_text.clone())
             .filter(|s| !s.trim().is_empty());
+        let _ = voice_ds_bg.mark_pseudo_clip_excluded(
+            clip_id_for_flag.as_deref(),
+            flag_typed.as_deref(),
+            "user_flag",
+        );
         let _ = store_bg.record_dev_flag_row(&DevFlagRow {
             id: summary.id.clone(),
             ts_ms: flag_ts_ms,

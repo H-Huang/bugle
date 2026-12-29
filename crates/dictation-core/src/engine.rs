@@ -1731,11 +1731,18 @@ pub struct LiveDictationEngine {
     pub context_start_sample: usize,
     pub window_start_sample: usize,
     pub committed_window_prefix: String,
+    /// Terminal sentence punctuation (`.`, `?`, `!`) held back from live streaming right before a
+    /// `PauseBoundary` rollover so it is cleanly restored when the next utterance opens a new
+    /// capitalized sentence (or when the session stops during post-rollover silence), without
+    /// inserting a bogus period before a lowercase mid-sentence continuation.
+    pub pending_pause_terminal_punct: Option<char>,
     pub last_rollover_had_overlap: bool,
     pub prev_transcript: String,
     pub stable_same_passes: usize,
     pub typed_text: String,
     pub last_transcript: String,
+    pub last_avg_token_prob: Option<f32>,
+    pub last_min_token_prob: Option<f32>,
     pub last_transcribed_samples: usize,
     pub last_typed_advance_samples: usize,
     pub idle_silence_checked_samples: usize,
@@ -1776,11 +1783,14 @@ impl LiveDictationEngine {
             context_start_sample: 0,
             window_start_sample: 0,
             committed_window_prefix: String::new(),
+            pending_pause_terminal_punct: None,
             last_rollover_had_overlap: false,
             prev_transcript: String::new(),
             stable_same_passes: 0,
             typed_text: String::new(),
             last_transcript: String::new(),
+            last_avg_token_prob: None,
+            last_min_token_prob: None,
             last_transcribed_samples: 0,
             last_typed_advance_samples: 0,
             idle_silence_checked_samples: 0,
@@ -1812,11 +1822,14 @@ impl LiveDictationEngine {
         self.context_start_sample = sample_count;
         self.window_start_sample = sample_count;
         self.committed_window_prefix.clear();
+        self.pending_pause_terminal_punct = None;
         self.last_rollover_had_overlap = false;
         self.prev_transcript.clear();
         self.stable_same_passes = 0;
         self.typed_text.clear();
         self.last_transcript.clear();
+        self.last_avg_token_prob = None;
+        self.last_min_token_prob = None;
         self.last_transcribed_samples = sample_count;
         self.last_typed_advance_samples = sample_count;
         self.idle_silence_checked_samples = sample_count;
@@ -1850,10 +1863,13 @@ impl LiveDictationEngine {
         self.speech_scan_cursor = sample_count;
         self.pending_resume_onset = None;
         self.window_start_sample = sample_count;
+        self.pending_pause_terminal_punct = None;
         self.last_rollover_had_overlap = false;
         self.prev_transcript = self.committed_window_prefix.clone();
         self.stable_same_passes = 0;
         self.last_transcribed_samples = sample_count;
+        self.last_avg_token_prob = None;
+        self.last_min_token_prob = None;
         self.idle_silence_checked_samples = sample_count;
         self.stalled_new_word_passes = 0;
         self.stalled_unagreed_passes = 0;
@@ -2266,10 +2282,36 @@ impl LiveDictationEngine {
             String::new()
         };
         let prev_window_start = self.window_start_sample;
+        let pending_punct = if kind == RolloverKind::PauseBoundary
+            && !anchor.is_empty()
+            && !anchor.ends_with(['.', '?', '!', ':', ';', ','])
+        {
+            let last = self.last_transcript.trim();
+            let last_punct = last.chars().last().filter(|c| matches!(c, '.' | '?' | '!'));
+            let anchor_last_word = anchor
+                .split_whitespace()
+                .last()
+                .map(normalize_stream_word)
+                .unwrap_or_default();
+            let last_word = last
+                .split_whitespace()
+                .last()
+                .map(normalize_stream_word)
+                .unwrap_or_default();
+            if !anchor_last_word.is_empty() && anchor_last_word == last_word {
+                last_punct
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if !anchor.is_empty() {
             self.committed_window_prefix = anchor;
+            self.pending_pause_terminal_punct = pending_punct;
         } else {
             self.committed_window_prefix.clear();
+            self.pending_pause_terminal_punct = None;
             self.last_transcript.clear();
         }
         self.window_start_sample = new_window_start;
@@ -3044,6 +3086,14 @@ impl LiveDictationEngine {
             p.to_string()
         } else if self.last_rollover_had_overlap {
             merge_windowed_live_transcript(p, w)
+        } else if let Some(punct) = self.pending_pause_terminal_punct {
+            if !p.ends_with(['.', '?', '!', ':', ';', ','])
+                && w.chars().next().is_some_and(|c| c.is_uppercase())
+            {
+                format!("{p}{punct} {w}")
+            } else {
+                format!("{p} {w}")
+            }
         } else {
             format!("{p} {w}")
         }
@@ -3218,6 +3268,8 @@ impl LiveDictationEngine {
 
         self.last_transcript = curr.to_string();
         self.last_transcribed_samples = sample_count;
+        self.last_avg_token_prob = None;
+        self.last_min_token_prob = None;
         self.idle_silence_checked_samples = sample_count;
 
         let same_as_prev = {
@@ -3779,13 +3831,19 @@ impl LiveDictationEngine {
             {
                 let prefix_words = self.committed_window_prefix.split_whitespace().count();
                 let typed_words = self.typed_text.split_whitespace().count();
-                let fallback = if prefix_words > typed_words {
+                let mut fallback = if prefix_words > typed_words {
                     self.committed_window_prefix.clone()
                 } else if !self.typed_text.trim().is_empty() {
                     self.typed_text.clone()
                 } else {
                     self.committed_window_prefix.clone()
                 };
+                if let Some(punct) = self.pending_pause_terminal_punct {
+                    let trimmed = fallback.trim_end();
+                    if !trimmed.is_empty() && !trimmed.ends_with(['.', '?', '!', ':', ';', ',']) {
+                        fallback = format!("{trimmed}{punct}");
+                    }
+                }
                 return FinalAudioPlan::ReuseText(fallback);
             }
             if self.can_reuse_last_pass_from(base_sample, final_pcm) {
@@ -6952,5 +7010,96 @@ mod tests {
             .expect("should append new sentence cleanly");
         assert_eq!(diff2.backspaces, 0);
         assert_eq!(diff2.insert, " Also check tests");
+    }
+
+    #[test]
+    fn pause_rollover_restores_held_back_terminal_punct_before_new_sentence_only() {
+        // 1. Completed sentence whose trailing `.` / `?` was held back during streaming, followed
+        //    by a PauseBoundary rollover and a new capitalized sentence: must restore `.` / `?`
+        //    with 0 backspaces instead of concatenating `"work Things still work."`.
+        for (first_raw, first_typed, punct, second_raw, expected_final) in [
+            (
+                "Run a smoke test to make sure things don't work.",
+                "Run a smoke test to make sure things don't work",
+                '.',
+                "Things still work.",
+                "Run a smoke test to make sure things don't work. Things still work.",
+            ),
+            (
+                "Is that right?",
+                "Is that right",
+                '?',
+                "Let's double check.",
+                "Is that right? Let's double check.",
+            ),
+        ] {
+            let mut engine = LiveDictationEngine::new(false);
+            let p1 = engine.plan_pass(32_000, first_raw).expect("pass 1");
+            engine.commit_pass(&p1, true);
+            let p2 = engine.plan_pass(36_000, first_raw).expect("pass 2");
+            engine.commit_pass(&p2, true);
+            assert_eq!(engine.typed_text, first_typed);
+
+            engine.commit_prefix_and_roll_window(80_000, RolloverKind::PauseBoundary, 80_000);
+            assert_eq!(engine.pending_pause_terminal_punct, Some(punct));
+
+            // Next capitalized sentence arrives after pause rollover.
+            let p3 = engine.plan_pass(96_000, second_raw).expect("pass 3");
+            assert_eq!(p3.merged_transcript, expected_final);
+            if let Some((bs, _)) = p3.delta {
+                assert_eq!(bs, 0, "restoring held-back terminal punct must use 0 backspaces");
+            }
+            engine.commit_pass(&p3, true);
+            let p4 = engine.plan_pass(100_000, second_raw).expect("pass 4");
+            engine.commit_pass(&p4, true);
+
+            let final_plan = engine
+                .plan_final_diff(&p4.merged_transcript)
+                .expect("final plan");
+            assert_eq!(final_plan.final_text, expected_final);
+            let (bs, ins) = final_plan.delta.expect("final punct delta");
+            assert_eq!(bs, 0);
+            assert_eq!(ins, ".");
+            assert_eq!(
+                apply_tail_edit(&engine.typed_text, bs, &ins),
+                expected_final
+            );
+        }
+
+        // 2. Negative guard: if the user resumes in lowercase after a pause rollover, NEVER insert
+        //    a bogus period before the lowercase continuation.
+        let mut engine = LiveDictationEngine::new(false);
+        let p1 = engine
+            .plan_pass(32_000, "I think we should.")
+            .expect("pass 1");
+        engine.commit_pass(&p1, true);
+        let p2 = engine
+            .plan_pass(36_000, "I think we should.")
+            .expect("pass 2");
+        engine.commit_pass(&p2, true);
+        engine.commit_prefix_and_roll_window(80_000, RolloverKind::PauseBoundary, 80_000);
+        let p3 = engine
+            .plan_pass(96_000, "update the branch soon.")
+            .expect("pass 3");
+        assert_eq!(
+            p3.merged_transcript,
+            "I think we should update the branch soon."
+        );
+
+        // 3. Silent post-rollover stop: `plan_final_audio_from` restores held-back terminal punct.
+        let mut silent_engine = LiveDictationEngine::new(false);
+        let s1 = silent_engine
+            .plan_pass(32_000, "Hello world.")
+            .expect("pass 1");
+        silent_engine.commit_pass(&s1, true);
+        let s2 = silent_engine
+            .plan_pass(36_000, "Hello world.")
+            .expect("pass 2");
+        silent_engine.commit_pass(&s2, true);
+        silent_engine.commit_prefix_and_roll_window(80_000, RolloverKind::PauseBoundary, 80_000);
+        match silent_engine.plan_final_audio_from(80_000, &vec![0.0f32; 8_000]) {
+            FinalAudioPlan::ReuseText(text) => assert_eq!(text, "Hello world."),
+            other => panic!("expected ReuseText with restored period, got {other:?}"),
+        }
     }
 }

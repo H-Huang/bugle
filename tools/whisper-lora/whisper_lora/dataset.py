@@ -156,6 +156,11 @@ def load_voice_dataset_manifest(
             # Never train on un-corrected `record_flag` mishears (known wrong text until fixed!).
             if app_category.startswith("record_flag") and quality != "gold_user_edit":
                 continue
+            # Never train clean replay on clips the user flagged or heavily backspaced without editing.
+            if (
+                rec.get("excludedFromPseudo") or rec.get("excluded_from_pseudo")
+            ) and quality != "gold_user_edit":
+                continue
             # Keep YouTube / system-audio clips separate from personal-voice LoRA unless opted in.
             if speaker_id == "system_audio" and not include_system_audio:
                 continue

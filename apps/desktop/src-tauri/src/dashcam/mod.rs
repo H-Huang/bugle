@@ -341,9 +341,9 @@ mod tests {
         assert!(parsed.dashcam.enabled);
         assert!(!parsed.dashcam.paused);
         assert!(parsed.dashcam.auto_system_audio);
-        assert_eq!(parsed.dashcam.retention_hours, 4);
+        assert_eq!(parsed.dashcam.retention_hours, 8);
         assert_eq!(parsed.dashcam.text_retention_days, 14);
-        assert_eq!(parsed.dashcam.max_disk_mb, 500);
+        assert_eq!(parsed.dashcam.max_disk_mb, 2048);
         assert!(parsed
             .dashcam
             .ignored_audio_apps

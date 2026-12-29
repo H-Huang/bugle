@@ -166,8 +166,9 @@ pub use zoom_speaker::{
     detect_meeting_highlight_tiles_strided, detect_zoom_green_speaker_tiles,
     extract_active_speaker_from_ax, extract_local_user_name_from_ax,
     extract_meeting_snapshot_from_ax, extract_speaker_from_visual_frame, is_generic_speaker_label,
-    is_zoom_floating_window_title, is_zoom_meeting_window_title, probe_meeting_ui_snapshot,
-    probe_zoom_active_speaker, select_meeting_windows, ActiveSpeakerSource, AxWindowTexts,
-    DetectedActiveSpeaker, HighlightPalette, MeetingAppKind, MeetingSpeakerAutoLabeler,
-    MeetingSpeakerTimeline, MeetingUiSnapshot, TileRect, ZoomWindowInfo,
+    is_likely_conference_room_name, is_zoom_floating_window_title, is_zoom_meeting_window_title,
+    probe_meeting_ui_snapshot, probe_zoom_active_speaker, select_meeting_windows,
+    ActiveSpeakerSource, AxWindowTexts, DetectedActiveSpeaker, HighlightPalette, MeetingAppKind,
+    MeetingSpeakerAutoLabeler, MeetingSpeakerTimeline, MeetingUiSnapshot, SpeakerLabelUpdate,
+    TileRect, ZoomWindowInfo,
 };

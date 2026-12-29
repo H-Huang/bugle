@@ -2211,8 +2211,14 @@ where
 
     let model_path = if crate::parakeet::is_parakeet_model_id(&model_id) {
         if crate::parakeet::is_parakeet_cached() || crate::parakeet::is_parakeet_downloaded() {
-            return crate::parakeet::transcribe_parakeet_pcm(
+            let hotwords = dictation_core::extract_context_bias_terms(
+                initial_prompt,
+                &config.custom_vocabulary,
+                dictation_core::DEFAULT_MAX_BIAS_TERMS,
+            );
+            return crate::parakeet::transcribe_parakeet_pcm_with_hotwords(
                 pcm_16k,
+                hotwords,
                 abort_flag,
                 on_download_progress,
             )
@@ -2237,8 +2243,14 @@ where
             model_id = fallback_id;
             fallback_path
         } else {
-            return crate::parakeet::transcribe_parakeet_pcm(
+            let hotwords = dictation_core::extract_context_bias_terms(
+                initial_prompt,
+                &config.custom_vocabulary,
+                dictation_core::DEFAULT_MAX_BIAS_TERMS,
+            );
+            return crate::parakeet::transcribe_parakeet_pcm_with_hotwords(
                 pcm_16k,
+                hotwords,
                 abort_flag,
                 on_download_progress,
             )
@@ -2266,8 +2278,14 @@ where
                         fallback_model = crate::parakeet::PARAKEET_TDT_V2_MODEL_ID,
                         "target Whisper model not yet downloaded; serving immediately via cached Parakeet model"
                     );
-                    return crate::parakeet::transcribe_parakeet_pcm(
+                    let hotwords = dictation_core::extract_context_bias_terms(
+                        initial_prompt,
+                        &config.custom_vocabulary,
+                        dictation_core::DEFAULT_MAX_BIAS_TERMS,
+                    );
+                    return crate::parakeet::transcribe_parakeet_pcm_with_hotwords(
                         pcm_16k,
+                        hotwords,
                         abort_flag,
                         on_download_progress,
                     )
@@ -2598,7 +2616,18 @@ where
         let pcm = tokio::task::spawn_blocking(move || decode_wav_to_f32_mono_16k(&wav_owned))
             .await
             .map_err(|e| anyhow!("Parakeet WAV decode task panicked: {e}"))??;
-        let res = crate::parakeet::transcribe_parakeet_pcm(pcm, None, on_download_progress).await?;
+        let hotwords = dictation_core::extract_context_bias_terms(
+            initial_prompt,
+            &config.custom_vocabulary,
+            dictation_core::DEFAULT_MAX_BIAS_TERMS,
+        );
+        let res = crate::parakeet::transcribe_parakeet_pcm_with_hotwords(
+            pcm,
+            hotwords,
+            None,
+            on_download_progress,
+        )
+        .await?;
         return Ok(res.text);
     }
     let model_path = if is_engine_cached(&model_path_only) {

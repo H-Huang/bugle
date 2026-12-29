@@ -821,6 +821,8 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                             .call_diarizer
                                             .lock()
                                             .set_source_scope(Some(media_scope.key.clone()));
+                                        state.call_speaker_labeler.lock().reset();
+                                        state.meeting_speaker_timeline.lock().clear();
                                         tracing::info!(
                                             media_scope = %media_scope.key,
                                             media_label = media_scope.label.as_deref().unwrap_or(""),

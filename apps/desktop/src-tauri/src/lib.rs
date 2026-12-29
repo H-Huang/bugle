@@ -924,12 +924,13 @@ pub fn run() {
     // main-thread app startup; `spawn_speaker_model_ensure` hot-upgrades to CoreML asynchronously
     // right after `.setup()` completes.
     let call_embedder = Arc::new(HybridSpeakerEmbedder::acoustic_only());
-    let mut initial_diarizer = SpeakerClusterer::new(
+    let initial_diarizer = SpeakerClusterer::new(
         call_embedder.backend_id(),
         call_embedder.default_threshold(),
         8,
     );
-    initial_diarizer.load_saved_voiceprints(voiceprints.load_remote_only());
+    // Remote speaker labels stay strictly session-only; `voiceprints.json` persists only the
+    // user's own enrolled Voice Lock profile (`__owner_me__`).
     let initial_owner_voiceprint = voiceprints.load_owner(call_embedder.backend_id());
 
     let persistent_store = Arc::new(ContextStore::open_persistent_default().unwrap_or_else(|err| {
